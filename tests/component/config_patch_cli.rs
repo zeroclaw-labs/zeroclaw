@@ -1,4 +1,4 @@
-//! Regression coverage for `zeroclaw config patch --json` output.
+//! Regression coverage for `rusty config patch --json` output.
 
 use axum::{Router, routing::patch};
 use parking_lot::Mutex;
@@ -7,11 +7,11 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt;
-use zeroclaw::gateway::{self, AppState};
-use zeroclaw::providers::Provider;
-use zeroclaw_config::schema::Config;
-use zeroclaw_memory::NoneMemory;
-use zeroclaw_runtime::security::PairingGuard;
+use rusty::gateway::{self, AppState};
+use rusty::providers::Provider;
+use rusty_config::schema::Config;
+use rusty_memory::NoneMemory;
+use rusty_runtime::security::PairingGuard;
 
 struct MockProvider;
 
@@ -53,7 +53,7 @@ fn test_state(config: Config) -> AppState {
         nextcloud_talk_webhook_secret: None,
         wati: None,
         gmail_push: None,
-        observer: Arc::new(zeroclaw_runtime::observability::NoopObserver),
+        observer: Arc::new(rusty_runtime::observability::NoopObserver),
         tools_registry: Arc::new(Vec::new()),
         cost_tracker: None,
         event_tx: tokio::sync::broadcast::channel(16).0,
@@ -67,7 +67,7 @@ fn test_state(config: Config) -> AppState {
         session_queue: Arc::new(gateway::session_queue::SessionActorQueue::new(8, 30, 600)),
         device_registry: None,
         pending_pairings: None,
-        canvas_store: zeroclaw_runtime::tools::CanvasStore::new(),
+        canvas_store: rusty_runtime::tools::CanvasStore::new(),
         #[cfg(feature = "webauthn")]
         webauthn: None,
         cancel_tokens: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -75,9 +75,9 @@ fn test_state(config: Config) -> AppState {
 }
 
 fn run_cli_patch_output(config_dir: &std::path::Path, patch_doc: &[u8]) -> Output {
-    let bin = env!("CARGO_BIN_EXE_zeroclaw");
+    let bin = env!("CARGO_BIN_EXE_rusty");
     Command::new(bin)
-        .env("ZEROCLAW_CONFIG_DIR", config_dir)
+        .env("RUSTY_CONFIG_DIR", config_dir)
         .env("RUST_LOG", "off")
         .args(["config", "patch", "--json", "-"])
         .stdin(Stdio::piped())
@@ -95,7 +95,7 @@ fn run_cli_patch_output(config_dir: &std::path::Path, patch_doc: &[u8]) -> Outpu
             }
             child.wait_with_output()
         })
-        .expect("run zeroclaw config patch")
+        .expect("run rusty config patch")
 }
 
 fn run_cli_patch(config_dir: &std::path::Path, patch_doc: &[u8]) -> serde_json::Value {

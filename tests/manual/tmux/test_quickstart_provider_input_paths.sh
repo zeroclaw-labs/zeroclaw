@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Exercise zeroclaw quickstart's provider input paths via its non-interactive flags.
+# Exercise rusty quickstart's provider input paths via its non-interactive flags.
 # Replaces test_onboard_provider_input_paths.sh (deleted #6848).
 set -euo pipefail
 
-BIN="${BIN:-./target/debug/zeroclaw}"
+BIN="${BIN:-./target/debug/rusty}"
 TMPROOT="$(mktemp -d)"
 trap 'rm -rf "$TMPROOT"' EXIT
 
@@ -12,7 +12,7 @@ run_case() {
   local cfgdir="$TMPROOT/$label"
   mkdir -p "$cfgdir"
   echo "─── $label ───"
-  env ZEROCLAW_CONFIG_DIR="$cfgdir" "$BIN" quickstart "$@"
+  env RUSTY_CONFIG_DIR="$cfgdir" "$BIN" quickstart "$@"
   echo
   echo "→ resulting config.toml:"
   cat "$cfgdir/config.toml" 2>/dev/null || echo "(no config written)"

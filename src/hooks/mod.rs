@@ -1,1 +1,1 @@
-pub use zeroclaw_runtime::hooks::*;
+pub use rusty_runtime::hooks::*;

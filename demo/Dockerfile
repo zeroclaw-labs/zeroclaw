@@ -1,12 +1,12 @@
-# ZeroClaw ESP32 Smart Room demo container.
+# Rusty ESP32 Smart Room demo container.
 #
 # Full stack:
 # - esp32_sim (axum + socat pty + WebSocket SVG visualizer)
-# - ZeroClaw agent with hardware + dev-sim features
+# - Rusty agent with hardware + dev-sim features
 # - Uses smartroom tools (set_device / read_device) when board = "esp32-sim"
 #
 # The simulator and agent share /tmp so the pty at /tmp/zc-sim-esp32 is visible
-# to both. Simulator runs by default on :8080; use run-zeroclaw.sh for the agent.
+# to both. Simulator runs by default on :8080; use run-rusty.sh for the agent.
 
 # ─── Stage 1: build ────────────────────────────────────────────────────────
 # Rust 1.91 (matches the workspace's actual feature usage — let-chains, etc.;
@@ -27,18 +27,18 @@ COPY . .
 # Build the simulator example first, then the main binary.
 # Requires the dev-sim feature (from the split) so /tmp/zc-sim-* paths are allowed.
 # BuildKit cache mounts keep rebuilds fast.
-RUN --mount=type=cache,id=zeroclaw-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=zeroclaw-cargo-git,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=zeroclaw-target-debug,target=/build/target,sharing=locked \
+RUN --mount=type=cache,id=rusty-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=rusty-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=rusty-target-debug,target=/build/target,sharing=locked \
     cargo build \
-        -p zeroclaw-hardware \
+        -p rusty-hardware \
         --example esp32_sim \
         --features "hardware dev-sim" \
     && cargo build \
-        --bin zeroclaw \
+        --bin rusty \
         --no-default-features \
         --features "agent-runtime hardware dev-sim" \
-    && cp /build/target/debug/zeroclaw /tmp/zeroclaw \
+    && cp /build/target/debug/rusty /tmp/rusty \
     && cp /build/target/debug/examples/esp32_sim /tmp/esp32_sim
 
 # ─── Stage 2: runtime ──────────────────────────────────────────────────────
@@ -52,15 +52,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-COPY --from=builder /tmp/zeroclaw /usr/local/bin/zeroclaw
+COPY --from=builder /tmp/rusty /usr/local/bin/rusty
 COPY --from=builder /tmp/esp32_sim /usr/local/bin/esp32_sim
 
 RUN mkdir -p /app/data/config /app/data/workspace
-COPY demo/zeroclaw.toml.example /app/data/config/config.toml
+COPY demo/rusty.toml.example /app/data/config/config.toml
 
-ENV ZEROCLAW_CONFIG_DIR=/app/data/config \
-    ZEROCLAW_WORKSPACE=/app/data/workspace \
-    RUST_LOG=zeroclaw=info,zeroclaw_hardware=info,esp32_sim=info
+ENV RUSTY_CONFIG_DIR=/app/data/config \
+    RUSTY_WORKSPACE=/app/data/workspace \
+    RUST_LOG=rusty=info,rusty_hardware=info,esp32_sim=info
 
 EXPOSE 8080
 

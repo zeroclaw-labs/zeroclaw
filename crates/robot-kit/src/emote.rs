@@ -123,8 +123,8 @@ pub struct EmoteTool {
 impl EmoteTool {
     pub fn new(config: RobotConfig) -> Self {
         let sounds_dir = directories::UserDirs::new()
-            .map(|d| d.home_dir().join(".zeroclaw/sounds"))
-            .unwrap_or_else(|| PathBuf::from("/usr/local/share/zeroclaw/sounds"));
+            .map(|d| d.home_dir().join(".rusty/sounds"))
+            .unwrap_or_else(|| PathBuf::from("/usr/local/share/rusty/sounds"));
 
         Self { config, sounds_dir }
     }
@@ -139,14 +139,14 @@ impl EmoteTool {
 
         // Try to write to LED controller
         // Option 1: Write to FIFO/socket if LED daemon is running
-        let led_fifo = PathBuf::from("/tmp/zeroclaw_led.fifo");
+        let led_fifo = PathBuf::from("/tmp/rusty_led.fifo");
         if led_fifo.exists() {
             tokio::fs::write(&led_fifo, pattern_json).await?;
             return Ok(());
         }
 
         // Option 2: Shell out to LED control script
-        let output = tokio::process::Command::new("zeroclaw-led")
+        let output = tokio::process::Command::new("rusty-led")
             .args(["--pattern", &format!("{:?}", expr)])
             .output()
             .await;
@@ -154,9 +154,9 @@ impl EmoteTool {
         match output {
             Ok(out) if out.status.success() => Ok(()),
             _ => {
-                ::zeroclaw_log::record!(
+                ::rusty_log::record!(
                     INFO,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note),
                     &format!("LED display: {:?} (hardware not connected)", expr)
                 );
                 Ok(()) // Don't fail if LED hardware isn't available
@@ -169,9 +169,9 @@ impl EmoteTool {
         let sound_file = self.sounds_dir.join(format!("{}.wav", emotion));
 
         if !sound_file.exists() {
-            ::zeroclaw_log::record!(
+            ::rusty_log::record!(
                 DEBUG,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note),
                 &format!("No sound file for emotion: {}", emotion)
             );
             return Ok(());
@@ -197,16 +197,16 @@ impl EmoteTool {
             }
             "nod" => {
                 // Would control servo if available
-                ::zeroclaw_log::record!(
+                ::rusty_log::record!(
                     INFO,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note),
                     "Animation: nod"
                 );
             }
             "shake" => {
-                ::zeroclaw_log::record!(
+                ::rusty_log::record!(
                     INFO,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                    ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note),
                     "Animation: shake"
                 );
             }

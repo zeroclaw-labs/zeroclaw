@@ -1,1 +1,1 @@
-pub use zeroclaw_plugins::*;
+pub use rusty_plugins::*;

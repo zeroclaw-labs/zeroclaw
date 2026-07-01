@@ -3,7 +3,7 @@ name = "zerocode"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Interactive TUI config manager for ZeroClaw."
+description = "Interactive TUI config manager for Rusty."
 publish = false
 
 [[bin]]

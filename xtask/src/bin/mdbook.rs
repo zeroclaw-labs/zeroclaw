@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use xtask::cmd;
 
 #[derive(Parser)]
-#[command(name = "mdbook", about = "ZeroClaw documentation tooling")]
+#[command(name = "mdbook", about = "Rusty documentation tooling")]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -44,7 +44,7 @@ enum Cmd {
         #[arg(long)]
         model_provider: Option<String>,
         /// Config directory holding config.toml and .secret-key (default:
-        /// ~/.zeroclaw). Mirrors `zeroclaw --config-dir`.
+        /// ~/.rusty). Mirrors `rusty --config-dir`.
         #[arg(long)]
         config_dir: Option<String>,
         /// Entries per API call (default: 50)

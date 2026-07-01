@@ -62,7 +62,7 @@ jobs:
           duration_seconds=$SECONDS
           set -e
 
-          workspace_path_compiles="$(grep -E -c 'Compiling.*\([^)]*zeroclaw' "$cargo_log" || true)"
+          workspace_path_compiles="$(grep -E -c 'Compiling.*\([^)]*rusty' "$cargo_log" || true)"
           total_compiles="$(grep -c 'Compiling' "$cargo_log" || true)"
           downloaded_crates="$(grep -c 'Downloaded' "$cargo_log" || true)"
           cache_hit="${RUST_CACHE_HIT:-unknown}"

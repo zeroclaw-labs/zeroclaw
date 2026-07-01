@@ -1,10 +1,10 @@
 # Android Setup
 
-ZeroClaw provides prebuilt binaries for Android devices.
+Rusty provides prebuilt binaries for Android devices.
 
 ## Supported Architectures
 
-ZeroClaw publishes a prebuilt `aarch64-linux-android` binary for modern 64-bit
+Rusty publishes a prebuilt `aarch64-linux-android` binary for modern 64-bit
 Android devices. The full set of prebuilt release targets (derived from the
 release workflow) is:
 
@@ -16,7 +16,7 @@ on a 32-bit device, build from source (see below).
 
 ## Installation via Termux
 
-The easiest way to run ZeroClaw on Android is via [Termux](https://termux.dev/).
+The easiest way to run Rusty on Android is via [Termux](https://termux.dev/).
 
 ### 1. Install Termux
 
@@ -24,7 +24,7 @@ Download from [F-Droid](https://f-droid.org/packages/com.termux/) (recommended) 
 
 > ⚠️ **Note:** The Play Store version is outdated and unsupported.
 
-### 2. Download ZeroClaw
+### 2. Download Rusty
 
 <div class="os-tabs-src">
 
@@ -37,8 +37,8 @@ uname -m
 # armv7l/armv8l = 32-bit (build from source — no prebuilt binary)
 
 # Download the prebuilt 64-bit (aarch64) binary
-curl -LO https://github.com/zeroclaw-labs/zeroclaw/releases/latest/download/zeroclaw-aarch64-linux-android.tar.gz
-tar xzf zeroclaw-aarch64-linux-android.tar.gz
+curl -LO https://github.com/dimaneuron/rusty/releases/latest/download/rusty-aarch64-linux-android.tar.gz
+tar xzf rusty-aarch64-linux-android.tar.gz
 ```
 
 </div>
@@ -50,21 +50,21 @@ tar xzf zeroclaw-aarch64-linux-android.tar.gz
 #### sh
 
 ```sh
-chmod +x zeroclaw
-mv zeroclaw $PREFIX/bin/
+chmod +x rusty
+mv rusty $PREFIX/bin/
 
 # Verify installation
-zeroclaw --version
+rusty --version
 
 # Run setup
-zeroclaw quickstart
+rusty quickstart
 ```
 
 </div>
 
 ## Direct Installation via ADB
 
-For advanced users who want to run ZeroClaw outside Termux:
+For advanced users who want to run Rusty outside Termux:
 
 <div class="os-tabs-src">
 
@@ -72,9 +72,9 @@ For advanced users who want to run ZeroClaw outside Termux:
 
 ```sh
 # From your computer with ADB
-adb push zeroclaw /data/local/tmp/
-adb shell chmod +x /data/local/tmp/zeroclaw
-adb shell /data/local/tmp/zeroclaw --version
+adb push rusty /data/local/tmp/
+adb shell chmod +x /data/local/tmp/rusty
+adb shell /data/local/tmp/rusty --version
 ```
 
 </div>
@@ -120,7 +120,7 @@ cargo build --release --target aarch64-linux-android
 #### sh
 
 ```sh
-chmod +x zeroclaw
+chmod +x rusty
 ```
 
 </div>

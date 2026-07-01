@@ -25,21 +25,21 @@ To run multiple models, run multiple agents, each binding to one model provider.
 
 ## Cross-vendor reliability: use OpenRouter
 
-OpenRouter is treated as a single first-class provider. It handles vendor fan-out and uptime behind one endpoint. If your goal is "one provider goes down, automatically use another", that's OpenRouter's job, not ZeroClaw's. The runtime sees one provider; OpenRouter does the cross-vendor work upstream.
+OpenRouter is treated as a single first-class provider. It handles vendor fan-out and uptime behind one endpoint. If your goal is "one provider goes down, automatically use another", that's OpenRouter's job, not Rusty's. The runtime sees one provider; OpenRouter does the cross-vendor work upstream.
 
 ## Same-vendor retry
 
-For transient errors (network blip, 503, timeout) against the *same* provider, ZeroClaw retries with exponential backoff, configurable globally under `reliability` (defaults: 2 retries, 500 ms initial backoff). These are inside-one-provider retries.
+For transient errors (network blip, 503, timeout) against the *same* provider, Rusty retries with exponential backoff, configurable globally under `reliability` (defaults: 2 retries, 500 ms initial backoff). These are inside-one-provider retries.
 
 ## API key rotation
 
-For providers that frequently encounter rate limits, supply additional API keys on the provider entry that ZeroClaw rotates through on `429` responses. The primary `api_key` is always tried first; extras are rotated on rate-limit errors. All keys must belong to the same provider account class; this is rate-limit smoothing, not multi-tenant key juggling.
+For providers that frequently encounter rate limits, supply additional API keys on the provider entry that Rusty rotates through on `429` responses. The primary `api_key` is always tried first; extras are rotated on rate-limit errors. All keys must belong to the same provider account class; this is rate-limit smoothing, not multi-tenant key juggling.
 
 ## Local development with hosted alternative
 
 Run a local-Ollama agent and a hosted-provider agent side by side; route each channel to whichever you want it to use.
 
-The `dev` agent runs from the CLI (no channel binding required, `zeroclaw agent -a dev` is enough). When Ollama is down, the dev agent fails fast and surfaces the error. The prod channels are unaffected.
+The `dev` agent runs from the CLI (no channel binding required, `rusty agent -a dev` is enough). When Ollama is down, the dev agent fails fast and surfaces the error. The prod channels are unaffected.
 
 ## Local-small no-text-fallback profile
 
@@ -77,7 +77,7 @@ This profile composes existing primitives:
 - `strict_tool_parsing` treats XML/JSON-looking fallback text as assistant text unless the provider returns native tool calls.
 - `max_tool_iterations`, `max_context_tokens`, and `max_tool_result_chars` bound runaway loops and oversized tool context.
 
-With Ollama, this is a no-text-fallback profile: authorized tools remain configured in `risk_profile`, but text-form tool markup from the model is not executed. Use it for chat-first local agents, or for providers that return native/structured tool calls. If a local model must use ZeroClaw's text fallback tool syntax, set `strict_tool_parsing = false` and keep the other small-model limits.
+With Ollama, this is a no-text-fallback profile: authorized tools remain configured in `risk_profile`, but text-form tool markup from the model is not executed. Use it for chat-first local agents, or for providers that return native/structured tool calls. If a local model must use Rusty's text fallback tool syntax, set `strict_tool_parsing = false` and keep the other small-model limits.
 
 ## Cost tiering: heavy model when needed, fast model otherwise
 
@@ -111,9 +111,9 @@ Persisted logs (`"rolling"` is the default) capture retry and key-rotation behav
 #### sh
 
 ```sh
-zeroclaw doctor traces --contains "retry"
-zeroclaw doctor traces --contains "429"
-zeroclaw doctor traces --contains "model_provider"
+rusty doctor traces --contains "retry"
+rusty doctor traces --contains "429"
+rusty doctor traces --contains "model_provider"
 ```
 
 </div>
@@ -123,9 +123,9 @@ zeroclaw doctor traces --contains "model_provider"
 1. **One agent per routing intent.** If two channels need different model behavior, name two agents.
 2. **Use OpenRouter for cross-vendor reliability.** Cross-vendor "if Claude fails, try OpenAI" is OpenRouter's job; configure it as one provider and let its endpoint handle the fan-out.
 3. **Keep API key rotation pools homogeneous.** All keys in `[reliability] api_keys` should be from the same provider account, this is rate-limit smoothing, not multi-tenancy.
-4. **Smoke-test each agent in isolation.** `zeroclaw agent -a <alias>` runs an agent without channel plumbing in the way.
+4. **Smoke-test each agent in isolation.** `rusty agent -a <alias>` runs an agent without channel plumbing in the way.
 5. **Document agent intent.** Add `# comment` lines explaining which channels each agent serves and why.
-6. **Inject secrets via env, not inline.** `ZEROCLAW_providers__models__<type>__<alias>__api_key=...` sets `api_key` at startup; see [Environment variables](../reference/env-vars.md).
+6. **Inject secrets via env, not inline.** `RUSTY_providers__models__<type>__<alias>__api_key=...` sets `api_key` at startup; see [Environment variables](../reference/env-vars.md).
 7. **Separate dev and prod agents.** Each environment gets its own `[agents.<alias>]` entry bound to its own channels.
 
 ## Credential resolution
@@ -133,8 +133,8 @@ zeroclaw doctor traces --contains "model_provider"
 Each provider entry resolves credentials in this order:
 
 1. **Inline `api_key`** on the provider entry.
-2. **Secrets store** at `~/.zeroclaw/secrets`.
-3. **Generic env override**: `ZEROCLAW_providers__models__<type>__<alias>__api_key=...` at startup. See [Environment variables](../reference/env-vars.md) for the full grammar.
+2. **Secrets store** at `~/.rusty/secrets`.
+3. **Generic env override**: `RUSTY_providers__models__<type>__<alias>__api_key=...` at startup. See [Environment variables](../reference/env-vars.md) for the full grammar.
 4. **Per-vendor env var** when the family supports it (e.g. `ANTHROPIC_API_KEY` / `ANTHROPIC_OAUTH_TOKEN` for Anthropic; `OPENROUTER_API_KEY` for OpenRouter).
 
 Credentials are not shared between providers, set them per provider entry.

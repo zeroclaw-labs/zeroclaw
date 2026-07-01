@@ -22,7 +22,7 @@ Use [PR lanes](./pr-workflow.md#pr-lanes) for routing expectations; use this pla
 | Risk label | Typical paths | Minimum depth | Required evidence |
 |---|---|---|---|
 | `risk:low` | Docs, tests, chore, isolated non-runtime | 1 reviewer + CI gate | Coherent local validation, no behavior ambiguity |
-| `risk:medium` | `crates/zeroclaw-providers/`, `crates/zeroclaw-channels/`, `crates/zeroclaw-memory/`, `crates/zeroclaw-config/` | 1 subsystem-aware reviewer + behavior verification | Focused scenario proof, explicit side effects |
+| `risk:medium` | `crates/rusty-providers/`, `crates/rusty-channels/`, `crates/rusty-memory/`, `crates/rusty-config/` | 1 subsystem-aware reviewer + behavior verification | Focused scenario proof, explicit side effects |
 | `risk:high` | The [canonical high-risk path set](./labels.md#risk-labels) (runtime, gateway, tools, security, `.github/workflows/`) | Fast triage + deep review + rollback readiness | Security and failure-mode checks, rollback clarity |
 
 When uncertain, treat as higher risk.

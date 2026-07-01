@@ -1,1 +1,1 @@
-pub use zeroclaw_config::traits::*;
+pub use rusty_config::traits::*;

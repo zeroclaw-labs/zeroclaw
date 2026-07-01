@@ -1,30 +1,30 @@
 # Extension Examples
 
-ZeroClaw's architecture is trait-driven and modular.
+Rusty's architecture is trait-driven and modular.
 To add a new provider, channel, tool, or memory backend, implement the corresponding trait and register it in the factory module.
 
 This page contains minimal examples for each core extension point.
 For the architecture checklist that applies to built-in provider, channel, tool,
 memory, and hardware changes, read [First-party extensions](./first-party-extensions.md).
 
-> **Source of truth**: the trait definitions live in `crates/zeroclaw-api/src/`.
+> **Source of truth**: the trait definitions live in `crates/rusty-api/src/`.
 > If an example here conflicts with the trait file, the trait file wins. Real
 > first-party implementations must also satisfy current supertraits such as
 > attribution.
 
 ---
 
-## Tool (`crates/zeroclaw-api/src/tool.rs`)
+## Tool (`crates/rusty-api/src/tool.rs`)
 
 Tools are the agent's hands: they let it interact with the world.
 
 **Required methods**: `name()`, `description()`, `parameters_schema()`, `execute()`.
 The `spec()` method has a default implementation that composes the others.
 
-Register your tool in `crates/zeroclaw-tools/src/lib.rs` via `default_tools()`.
+Register your tool in `crates/rusty-tools/src/lib.rs` via `default_tools()`.
 
 ```rust
-// In your crate: use zeroclaw::tools::traits::{Tool, ToolResult};
+// In your crate: use rusty::tools::traits::{Tool, ToolResult};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -80,23 +80,23 @@ impl Tool for HttpGetTool {
 
 ---
 
-## Channel (`crates/zeroclaw-api/src/channel.rs`)
+## Channel (`crates/rusty-api/src/channel.rs`)
 
-Channels let ZeroClaw communicate through any messaging platform.
+Channels let Rusty communicate through any messaging platform.
 
 **Required methods**: `name()`, `send(&SendMessage)`, `listen()`.
 Default implementations exist for `health_check()`, `start_typing()`, `stop_typing()`,
 draft methods (`send_draft`, `update_draft`, `finalize_draft`, `cancel_draft`),
 and reaction methods (`add_reaction`, `remove_reaction`).
 
-Register your channel in `crates/zeroclaw-channels/src/lib.rs` and add config to `ChannelsConfig` in `crates/zeroclaw-config/src/schema.rs`.
+Register your channel in `crates/rusty-channels/src/lib.rs` and add config to `ChannelsConfig` in `crates/rusty-config/src/schema.rs`.
 The example below shows platform polling only. Pairing, peer groups, and sender
 authorization belong to the canonical config/IAM path; do not store long-lived
 allowlist snapshots such as `allowed_users: Vec<String>` inside the channel
 handle.
 
 ```rust
-// In your crate: use zeroclaw::channels::traits::{Channel, ChannelMessage, SendMessage};
+// In your crate: use rusty::channels::traits::{Channel, ChannelMessage, SendMessage};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -196,9 +196,9 @@ impl Channel for TelegramChannel {
 
 ---
 
-## Model provider (`crates/zeroclaw-api/src/model_provider.rs`)
+## Model provider (`crates/rusty-api/src/model_provider.rs`)
 
-Model providers are LLM backend adapters. Each implementation connects ZeroClaw to a different model API.
+Model providers are LLM backend adapters. Each implementation connects Rusty to a different model API.
 
 **Required method**: `chat_with_system(system_prompt: Option<&str>, message: &str, model: &str, temperature: Option<f64>) -> Result<String>`.
 Everything else has default implementations:
@@ -206,10 +206,10 @@ Everything else has default implementations:
 `capabilities()` returns no native tool calling by default;
 streaming methods return empty/error streams by default.
 
-Register your provider in `crates/zeroclaw-providers/src/lib.rs`.
+Register your provider in `crates/rusty-providers/src/lib.rs`.
 
 ```rust
-// In your crate: use zeroclaw_api::model_provider::ModelProvider;
+// In your crate: use rusty_api::model_provider::ModelProvider;
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -271,17 +271,17 @@ impl ModelProvider for OllamaModelProvider {
 
 ---
 
-## Memory (`crates/zeroclaw-api/src/memory_traits.rs`)
+## Memory (`crates/rusty-api/src/memory_traits.rs`)
 
 Memory backends provide pluggable persistence for the agent's knowledge.
 
 **Required methods**: `name()`, `store()`, `recall()`, `get()`, `list()`, `forget()`, `count()`, `health_check()`.
 Both `store()` and `recall()` accept an optional `session_id` for scoping.
 
-Register your backend in `crates/zeroclaw-memory/src/lib.rs`.
+Register your backend in `crates/rusty-memory/src/lib.rs`.
 
 ```rust
-// In your crate: use zeroclaw::memory::traits::{Memory, MemoryEntry, MemoryCategory};
+// In your crate: use rusty::memory::traits::{Memory, MemoryEntry, MemoryCategory};
 
 use async_trait::async_trait;
 use std::collections::HashMap;

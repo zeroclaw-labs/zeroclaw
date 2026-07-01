@@ -43,7 +43,7 @@ use std::fmt::Write as _;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use zeroclaw_config::api_error::{ConfigApiCode, ConfigApiError};
+use rusty_config::api_error::{ConfigApiCode, ConfigApiError};
 
 /// Resolve a `cli-*` Fluent key for CLI output. Routes through the runtime
 /// i18n catalogue under `agent-runtime` (default + CI/release); without that
@@ -52,7 +52,7 @@ use zeroclaw_config::api_error::{ConfigApiCode, ConfigApiError};
 fn t(key: &str, fallback: &str) -> String {
     #[cfg(feature = "agent-runtime")]
     {
-        zeroclaw_runtime::i18n::get_required_cli_string(key)
+        rusty_runtime::i18n::get_required_cli_string(key)
     }
     #[cfg(not(feature = "agent-runtime"))]
     {
@@ -65,7 +65,7 @@ fn t(key: &str, fallback: &str) -> String {
 fn ta(key: &str, args: &[(&str, &str)], fallback: &str) -> String {
     #[cfg(feature = "agent-runtime")]
     {
-        zeroclaw_runtime::i18n::get_required_cli_string_with_args(key, args)
+        rusty_runtime::i18n::get_required_cli_string_with_args(key, args)
     }
     #[cfg(not(feature = "agent-runtime"))]
     {
@@ -75,7 +75,7 @@ fn ta(key: &str, args: &[(&str, &str)], fallback: &str) -> String {
 
 #[cfg(feature = "agent-runtime")]
 fn qta(key: &str, args: &[(&str, &str)]) -> String {
-    zeroclaw_runtime::i18n::get_required_cli_string_with_args(key, args)
+    rusty_runtime::i18n::get_required_cli_string_with_args(key, args)
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -84,7 +84,7 @@ fn quickstart_row(key: &str, glyph: &str, summary: &str) -> String {
 }
 
 #[cfg(feature = "agent-runtime")]
-fn quickstart_step_label(step: zeroclaw_runtime::quickstart::QuickstartStep) -> String {
+fn quickstart_step_label(step: rusty_runtime::quickstart::QuickstartStep) -> String {
     t(step.label_key(), step.label())
 }
 
@@ -97,7 +97,7 @@ async fn apply_comment_inline(
     path: &str,
     comment: &str,
 ) -> Result<()> {
-    zeroclaw_config::comment_writer::apply_comments(
+    rusty_config::comment_writer::apply_comments(
         config_path,
         &[(path.to_string(), comment.to_string())],
     )
@@ -119,11 +119,11 @@ fn json_value_to_setprop_string(
     path: &str,
 ) -> Result<String> {
     let kind = config_patch_prop_kind(config, path);
-    zeroclaw_config::typed_value::coerce_for_set_prop(value, kind).map_err(|e| {
-        ::zeroclaw_log::record!(
+    rusty_config::typed_value::coerce_for_set_prop(value, kind).map_err(|e| {
+        ::rusty_log::record!(
             WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Reject)
+                .with_outcome(::rusty_log::EventOutcome::Failure)
                 .with_attrs(::serde_json::json!({"path": path, "error": e.message.clone()})),
             "config patch coercion rejected JSON value"
         );
@@ -194,7 +194,7 @@ fn print_no_command_help(cmd: clap::Command) -> Result<()> {
             "{}",
             crate::i18n::get_cli_string("cli-try-quickstart")
                 .as_deref()
-                .unwrap_or("Try `zeroclaw quickstart` to create your first agent.")
+                .unwrap_or("Try `rusty quickstart` to create your first agent.")
         );
     }
     #[cfg(not(feature = "agent-runtime"))]
@@ -204,7 +204,7 @@ fn print_no_command_help(cmd: clap::Command) -> Result<()> {
             "{}",
             t(
                 "cli-try-quickstart",
-                "Try `zeroclaw quickstart` to create your first agent."
+                "Try `rusty quickstart` to create your first agent."
             )
         );
     }
@@ -243,7 +243,7 @@ mod cli_input;
 mod commands;
 #[cfg(feature = "agent-runtime")]
 mod rag {
-    pub use zeroclaw::rag::*;
+    pub use rusty::rag::*;
 }
 #[cfg(feature = "agent-runtime")]
 mod browse;
@@ -314,7 +314,7 @@ mod verifiable_intent;
 use config::Config;
 
 // Re-export so binary modules can use crate::<CommandEnum> while keeping a single source of truth.
-pub use zeroclaw::{
+pub use rusty::{
     AgentsCommands, ChannelCommands, ChannelsCommands, CronCommands, GatewayCommands,
     HardwareCommands, IntegrationCommands, MigrateCommands, PeripheralCommands, ProvidersCommands,
     ServiceCommands, SkillBundleCommands, SkillCommands, SopCommands,
@@ -346,9 +346,9 @@ enum EstopLevelArg {
     ToolFreeze,
 }
 
-/// `ZeroClaw` - Zero overhead. Zero compromise. 100% Rust.
+/// `Rusty` - Zero overhead. Zero compromise. 100% Rust.
 #[derive(Parser, Debug)]
-#[command(name = "zeroclaw")]
+#[command(name = "rusty")]
 #[command(author = "theonlyhennygod")]
 #[command(version)]
 // i18n-exempt: clap derive help — framework requires a compile-time literal
@@ -398,7 +398,7 @@ impl LogLevel {
     }
 }
 
-/// Subcommands for `zeroclaw eval`.
+/// Subcommands for `rusty eval`.
 #[cfg(feature = "agent-runtime")]
 #[derive(Subcommand, Debug)]
 enum EvalCommands {
@@ -443,11 +443,11 @@ enum Commands {
         agent: Option<String>,
     },
 
-    /// Deprecated. Use `zeroclaw quickstart`. Any flags error.
+    /// Deprecated. Use `rusty quickstart`. Any flags error.
     Onboard {
         /// Configure a specific section only. Omit to run the full flow.
         #[command(subcommand)]
-        section: Option<zeroclaw_config::sections::Section>,
+        section: Option<rusty_config::sections::Section>,
 
         /// Skip interactive prompts; read from --api-key/--model-provider/--model/--memory.
         #[arg(long, hide = true)]
@@ -509,10 +509,10 @@ Launches an interactive chat session with the configured AI model_provider. \
 Use --message for single-shot queries without entering interactive mode.
 
 Examples:
-  zeroclaw agent -a assistant                                          # interactive session
-  zeroclaw agent -a assistant -m \"Summarize today's logs\"              # single message
-  zeroclaw agent -a assistant -p anthropic --model claude-sonnet-4-20250514
-  zeroclaw agent -a assistant --peripheral nucleo-f401re:/dev/ttyACM0")]
+  rusty agent -a assistant                                          # interactive session
+  rusty agent -a assistant -m \"Summarize today's logs\"              # single message
+  rusty agent -a assistant -p anthropic --model claude-sonnet-4-20250514
+  rusty agent -a assistant --peripheral nucleo-f401re:/dev/ttyACM0")]
     Agent {
         /// Configured agent alias to run as (must match `[agents.<alias>]`).
         /// Required — there is no default agent.
@@ -553,12 +553,12 @@ Start, restart, or inspect the HTTP/WebSocket gateway that accepts \
 incoming webhook events and WebSocket connections.
 
 Examples:
-  zeroclaw gateway start              # start gateway
-  zeroclaw gateway restart            # restart gateway
-  zeroclaw gateway get-paircode       # show pairing code")]
+  rusty gateway start              # start gateway
+  rusty gateway restart            # restart gateway
+  rusty gateway get-paircode       # show pairing code")]
     Gateway {
         #[command(subcommand)]
-        gateway_command: Option<zeroclaw::GatewayCommands>,
+        gateway_command: Option<rusty::GatewayCommands>,
     },
 
     /// Start ACP (Agent Control Protocol) server over stdio
@@ -573,8 +573,8 @@ responses as notifications.
 Methods: initialize, session/new, session/prompt, session/stop.
 
 Examples:
-  zeroclaw acp                        # start ACP server
-  zeroclaw acp --max-sessions 5       # limit concurrent sessions")]
+  rusty acp                        # start ACP server
+  rusty acp --max-sessions 5       # limit concurrent sessions")]
     Acp {
         /// Maximum concurrent sessions (default: 10)
         #[arg(long)]
@@ -590,18 +590,18 @@ Examples:
     #[command(long_about = "\
 Start the long-running autonomous daemon.
 
-Launches the full ZeroClaw runtime: gateway server, all configured \
+Launches the full Rusty runtime: gateway server, all configured \
 channels (Telegram, Discord, Slack, etc.), heartbeat monitor, and \
-the cron scheduler. This is the recommended way to run ZeroClaw in \
+the cron scheduler. This is the recommended way to run Rusty in \
 production or as an always-on assistant.
 
-Use 'zeroclaw service install' to register the daemon as an OS \
+Use 'rusty service install' to register the daemon as an OS \
 service (systemd/launchd) for auto-start on boot.
 
 Examples:
-  zeroclaw daemon                   # use config defaults
-  zeroclaw daemon -p 9090           # gateway on port 9090
-  zeroclaw daemon --host 127.0.0.1  # localhost only")]
+  rusty daemon                   # use config defaults
+  rusty daemon -p 9090           # gateway on port 9090
+  rusty daemon --host 127.0.0.1  # localhost only")]
     Daemon {
         /// Port to listen on (use 0 for random available port); defaults to config gateway.port
         #[arg(short, long)]
@@ -656,19 +656,19 @@ Examples:
     /// Engage, inspect, and resume emergency-stop states.
     ///
     /// Examples:
-    /// - `zeroclaw estop`
-    /// - `zeroclaw estop --level network-kill`
-    /// - `zeroclaw estop --level domain-block --domain "*.chase.com"`
-    /// - `zeroclaw estop --level tool-freeze --tool shell --tool browser`
-    /// - `zeroclaw estop status`
-    /// - `zeroclaw estop resume --network`
-    /// - `zeroclaw estop resume --domain "*.chase.com"`
-    /// - `zeroclaw estop resume --tool shell`
+    /// - `rusty estop`
+    /// - `rusty estop --level network-kill`
+    /// - `rusty estop --level domain-block --domain "*.chase.com"`
+    /// - `rusty estop --level tool-freeze --tool shell --tool browser`
+    /// - `rusty estop status`
+    /// - `rusty estop resume --network`
+    /// - `rusty estop resume --domain "*.chase.com"`
+    /// - `rusty estop resume --tool shell`
     Estop {
         #[command(subcommand)]
         estop_command: Option<EstopSubcommands>,
 
-        /// Level used when engaging estop from `zeroclaw estop`.
+        /// Level used when engaging estop from `rusty estop`.
         #[arg(long, value_enum)]
         level: Option<EstopLevelArg>,
 
@@ -696,15 +696,15 @@ the runtime local timezone. For user-facing schedules, pass --tz with \
 an explicit IANA timezone.
 
 Examples:
-  zeroclaw cron list
-  zeroclaw cron add '0 9 * * 1-5' 'Good morning' --tz America/New_York --agent
-  zeroclaw cron add '*/30 * * * *' 'Check system health' --agent
-  zeroclaw cron add '*/5 * * * *' 'echo ok'
-  zeroclaw cron add-at 2025-01-15T14:00:00Z 'Send reminder' --agent
-  zeroclaw cron add-every 60000 'Ping heartbeat'
-  zeroclaw cron once 30m 'Run backup in 30 minutes' --agent
-  zeroclaw cron pause TASK_ID
-  zeroclaw cron update TASK_ID --expression '0 8 * * *' --tz Europe/London")]
+  rusty cron list
+  rusty cron add '0 9 * * 1-5' 'Good morning' --tz America/New_York --agent
+  rusty cron add '*/30 * * * *' 'Check system health' --agent
+  rusty cron add '*/5 * * * *' 'echo ok'
+  rusty cron add-at 2025-01-15T14:00:00Z 'Send reminder' --agent
+  rusty cron add-every 60000 'Ping heartbeat'
+  rusty cron once 30m 'Run backup in 30 minutes' --agent
+  rusty cron pause TASK_ID
+  rusty cron update TASK_ID --expression '0 8 * * *' --tz Europe/London")]
     Cron {
         #[command(subcommand)]
         cron_command: CronCommands,
@@ -731,17 +731,17 @@ Examples:
     #[command(long_about = "\
 Manage communication channels.
 
-Add, remove, list, send, and health-check channels that connect ZeroClaw \
+Add, remove, list, send, and health-check channels that connect Rusty \
 to messaging platforms. Supported channel types: telegram, discord, \
 slack, whatsapp, matrix, imessage, email.
 
 Examples:
-  zeroclaw channel list
-  zeroclaw channel doctor
-  zeroclaw channel add telegram '{\"bot_token\":\"...\",\"name\":\"my-bot\"}'
-  zeroclaw channel remove my-bot
-  zeroclaw channel bind-telegram zeroclaw_user
-  zeroclaw channel send 'Alert!' --channel-id telegram --recipient 123456789")]
+  rusty channel list
+  rusty channel doctor
+  rusty channel add telegram '{\"bot_token\":\"...\",\"name\":\"my-bot\"}'
+  rusty channel remove my-bot
+  rusty channel bind-telegram rusty_user
+  rusty channel send 'Alert!' --channel-id telegram --recipient 123456789")]
     Channel {
         #[command(subcommand)]
         channel_command: ChannelCommands,
@@ -781,9 +781,9 @@ rejected. Used by the dashboard's skill-bundle directory picker and by \
 operators who want to inspect what's installed.
 
 Examples:
-  zeroclaw browse                  # list shared/ root
-  zeroclaw browse skills           # list shared/skills/
-  zeroclaw browse skills/coding    # list shared/skills/coding/")]
+  rusty browse                  # list shared/ root
+  rusty browse skills           # list shared/skills/
+  rusty browse skills/coding    # list shared/skills/coding/")]
     Browse {
         /// Path relative to `<install>/shared/`. Empty = root.
         #[arg(default_value = "")]
@@ -818,12 +818,12 @@ Enumerate connected USB devices, identify known development boards \
 probe-rs / ST-Link.
 
 Examples:
-  zeroclaw hardware discover
-  zeroclaw hardware introspect /dev/ttyACM0
-  zeroclaw hardware info --chip STM32F401RETx")]
+  rusty hardware discover
+  rusty hardware introspect /dev/ttyACM0
+  rusty hardware info --chip STM32F401RETx")]
     Hardware {
         #[command(subcommand)]
-        hardware_command: zeroclaw::HardwareCommands,
+        hardware_command: rusty::HardwareCommands,
     },
 
     /// Manage hardware peripherals (STM32, RPi GPIO, etc.)
@@ -836,14 +836,14 @@ to the agent (GPIO, sensors, actuators). Supported boards: \
 nucleo-f401re, rpi-gpio, esp32, arduino-uno.
 
 Examples:
-  zeroclaw peripheral list
-  zeroclaw peripheral add nucleo-f401re /dev/ttyACM0
-  zeroclaw peripheral add rpi-gpio native
-  zeroclaw peripheral flash --port /dev/cu.usbmodem12345
-  zeroclaw peripheral flash-nucleo")]
+  rusty peripheral list
+  rusty peripheral add nucleo-f401re /dev/ttyACM0
+  rusty peripheral add rpi-gpio native
+  rusty peripheral flash --port /dev/cu.usbmodem12345
+  rusty peripheral flash-nucleo")]
     Peripheral {
         #[command(subcommand)]
-        peripheral_command: zeroclaw::PeripheralCommands,
+        peripheral_command: rusty::PeripheralCommands,
     },
 
     /// Manage agent memory (list, get, stats, clear)
@@ -856,11 +856,11 @@ Supports filtering by category and session, pagination, and \
 batch clearing with confirmation.
 
 Examples:
-  zeroclaw memory stats
-  zeroclaw memory list
-  zeroclaw memory list --category core --limit 10
-  zeroclaw memory get KEY
-  zeroclaw memory clear --category conversation --yes")]
+  rusty memory stats
+  rusty memory list
+  rusty memory list --category core --limit 10
+  rusty memory get KEY
+  rusty memory clear --category conversation --yes")]
     Memory {
         #[command(subcommand)]
         memory_command: MemoryCommands,
@@ -869,7 +869,7 @@ Examples:
     /// Manage configuration
     // i18n-exempt: clap derive help — framework requires a compile-time literal
     #[command(long_about = "\
-Manage ZeroClaw configuration.
+Manage Rusty configuration.
 
 View, set, or initialize config properties by dotted path. \
 Use 'schema' to dump the full JSON Schema for the config file.
@@ -879,18 +879,18 @@ Secret fields (API keys, tokens) automatically use masked input.
 Enum fields offer interactive selection when value is omitted.
 
 Examples:
-  zeroclaw config list                                  # list all properties
-  zeroclaw config list --secrets                        # list only secrets
-  zeroclaw config list --filter channels.matrix         # filter by prefix
-  zeroclaw config get channels.matrix.mention-only      # get a value
-  zeroclaw config set channels.matrix.mention-only true # set a value
-  zeroclaw config set channels.matrix.access-token      # secret: masked input
-  zeroclaw config set channels.matrix.stream-mode       # enum: interactive select
-  zeroclaw config init channels.matrix                  # init section with defaults
-  zeroclaw config schema                                # print JSON Schema to stdout
-  zeroclaw config schema > schema.json
+  rusty config list                                  # list all properties
+  rusty config list --secrets                        # list only secrets
+  rusty config list --filter channels.matrix         # filter by prefix
+  rusty config get channels.matrix.mention-only      # get a value
+  rusty config set channels.matrix.mention-only true # set a value
+  rusty config set channels.matrix.access-token      # secret: masked input
+  rusty config set channels.matrix.stream-mode       # enum: interactive select
+  rusty config init channels.matrix                  # init section with defaults
+  rusty config schema                                # print JSON Schema to stdout
+  rusty config schema > schema.json
 
-Property path tab completion is included automatically in `zeroclaw completions <shell>`.")]
+Property path tab completion is included automatically in `rusty completions <shell>`.")]
     Config {
         #[command(subcommand)]
         config_command: ConfigCommands,
@@ -899,7 +899,7 @@ Property path tab completion is included automatically in `zeroclaw completions 
     /// Check for and apply updates
     // i18n-exempt: clap derive help — framework requires a compile-time literal
     #[command(long_about = "\
-Check for and apply ZeroClaw updates.
+Check for and apply Rusty updates.
 
 By default, downloads and installs the latest release with a \
 6-phase pipeline: preflight, download, backup, validate, swap, \
@@ -910,10 +910,10 @@ Use --force to skip the confirmation prompt.
 Use --version to target a specific release instead of latest.
 
 Examples:
-  zeroclaw update                      # download and install latest
-  zeroclaw update --check              # check only, don't install
-  zeroclaw update --force              # install without confirmation
-  zeroclaw update --version 0.6.0      # install specific version")]
+  rusty update                      # download and install latest
+  rusty update --check              # check only, don't install
+  rusty update --force              # install without confirmation
+  rusty update --version 0.6.0      # install specific version")]
     Update {
         /// Only check for updates, don't install
         #[arg(long)]
@@ -929,15 +929,15 @@ Examples:
     /// Run diagnostic self-tests
     // i18n-exempt: clap derive help — framework requires a compile-time literal
     #[command(long_about = "\
-Run diagnostic self-tests to verify the ZeroClaw installation.
+Run diagnostic self-tests to verify the Rusty installation.
 
 By default, runs the full test suite including network checks \
 (gateway health, memory round-trip). Use --quick to skip network \
 checks for faster offline validation.
 
 Examples:
-  zeroclaw self-test             # full suite
-  zeroclaw self-test --quick     # quick checks only (no network)")]
+  rusty self-test             # full suite
+  rusty self-test --quick     # quick checks only (no network)")]
     SelfTest {
         /// Run quick checks only (no network)
         #[arg(long)]
@@ -956,8 +956,8 @@ expectations. No network calls, fully deterministic. Exits non-zero if any case 
 so it can gate CI.
 
 Examples:
-  zeroclaw eval run                                  # replay ./evals
-  zeroclaw eval run --suite evals --format json")]
+  rusty eval run                                  # replay ./evals
+  rusty eval run --suite evals --format json")]
     Eval {
         #[command(subcommand)]
         eval_command: EvalCommands,
@@ -966,18 +966,18 @@ Examples:
     /// Generate shell completion script to stdout
     // i18n-exempt: clap derive help — framework requires a compile-time literal
     #[command(long_about = "\
-Generate shell completion scripts for `zeroclaw`.
+Generate shell completion scripts for `rusty`.
 
 The script is printed to stdout so it can be sourced directly:
 
 Examples (Unix shells):
-  source <(zeroclaw completions bash)
-  zeroclaw completions zsh > ~/.zfunc/_zeroclaw
-  zeroclaw completions fish > ~/.config/fish/completions/zeroclaw.fish
+  source <(rusty completions bash)
+  rusty completions zsh > ~/.zfunc/_rusty
+  rusty completions fish > ~/.config/fish/completions/rusty.fish
 
 Examples (Windows PowerShell):
-  zeroclaw completions powershell | Out-String | Invoke-Expression
-  zeroclaw completions powershell > $PROFILE.CurrentUserAllHosts")]
+  rusty completions powershell | Out-String | Invoke-Expression
+  rusty completions powershell > $PROFILE.CurrentUserAllHosts")]
     Completions {
         /// Target shell
         #[arg(value_enum)]
@@ -992,7 +992,7 @@ Examples (Windows PowerShell):
     #[command(hide = true)]
     MarkdownSchema,
 
-    /// Deprecated: use `zeroclaw config` instead
+    /// Deprecated: use `rusty config` instead
     #[command(hide = true)]
     Props {
         #[command(subcommand)]
@@ -1017,9 +1017,9 @@ Pass a single locale. By default every catalogue is fetched; restrict with \
 --catalog (comma-separated): cli, tools, zerocode.
 
 Examples:
-  zeroclaw locales fetch ja
-  zeroclaw locales fetch fr --catalog cli,tools
-  zeroclaw locales fetch zh-CN --catalog zerocode")]
+  rusty locales fetch ja
+  rusty locales fetch fr --catalog cli,tools
+  rusty locales fetch zh-CN --catalog zerocode")]
     Locales {
         #[command(subcommand)]
         locales_command: LocalesCommands,
@@ -1040,14 +1040,14 @@ enum LocalesCommands {
     },
 }
 
-// `zeroclaw onboard <section>` parses its positional subcommand into
-// `zeroclaw_config::sections::Section` directly via clap's
+// `rusty onboard <section>` parses its positional subcommand into
+// `rusty_config::sections::Section` directly via clap's
 // `Subcommand` derive (gated on the `clap` feature there). No mirror
 // enum, no parallel variant list — the canonical `Section` enum IS
 // the clap surface.
 
 /// Stub enum that mirrors the old `props` subcommands so clap can still parse
-/// `zeroclaw props <anything>` and print a deprecation message.
+/// `rusty props <anything>` and print a deprecation message.
 #[derive(Subcommand, Debug)]
 enum DeprecatedPropsCommands {
     #[command(external_subcommand)]
@@ -1057,8 +1057,8 @@ enum DeprecatedPropsCommands {
 #[cfg(feature = "agent-runtime")]
 fn runtime_dir_env_is_explicit(name: &str, value: &str) -> bool {
     match name {
-        "ZEROCLAW_CONFIG_DIR" | "ZEROCLAW_DATA_DIR" => !value.trim().is_empty(),
-        "ZEROCLAW_WORKSPACE" => !value.is_empty(),
+        "RUSTY_CONFIG_DIR" | "RUSTY_DATA_DIR" => !value.trim().is_empty(),
+        "RUSTY_WORKSPACE" => !value.is_empty(),
         _ => false,
     }
 }
@@ -1069,9 +1069,9 @@ fn resolve_homebrew_onboard_config_dir(
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Option<PathBuf> {
     let explicit_runtime_dir = [
-        "ZEROCLAW_CONFIG_DIR",
-        "ZEROCLAW_DATA_DIR",
-        "ZEROCLAW_WORKSPACE",
+        "RUSTY_CONFIG_DIR",
+        "RUSTY_DATA_DIR",
+        "RUSTY_WORKSPACE",
     ]
     .iter()
     .any(|name| env_lookup(name).is_some_and(|value| runtime_dir_env_is_explicit(name, &value)));
@@ -1080,7 +1080,7 @@ fn resolve_homebrew_onboard_config_dir(
         return None;
     }
 
-    zeroclaw_runtime::service::homebrew_var_dir_from_exe(exe)
+    rusty_runtime::service::homebrew_var_dir_from_exe(exe)
 }
 
 #[cfg(feature = "agent-runtime")]
@@ -1090,7 +1090,7 @@ fn apply_homebrew_onboard_config_dir_with(
     mut set_env: impl FnMut(&'static str, &Path),
 ) -> Option<PathBuf> {
     let config_dir = resolve_homebrew_onboard_config_dir(exe, env_lookup)?;
-    set_env("ZEROCLAW_CONFIG_DIR", &config_dir);
+    set_env("RUSTY_CONFIG_DIR", &config_dir);
     Some(config_dir)
 }
 
@@ -1110,7 +1110,7 @@ fn apply_homebrew_onboard_config_dir() {
     );
 }
 
-/// `zeroclaw quickstart` CLI entry — checklist UX, not a wizard.
+/// `rusty quickstart` CLI entry — checklist UX, not a wizard.
 ///
 /// Mirrors the TUI Quickstart pane's structure: a single screen
 /// listing all six selectors with `[ ]` / `[✓]` status and a one-line
@@ -1123,9 +1123,9 @@ fn apply_homebrew_onboard_config_dir() {
 /// "Create new" entry).
 ///
 /// All option lists, field shapes, presets, and the apply path come
-/// directly from `zeroclaw_runtime::quickstart` — the same module the
+/// directly from `rusty_runtime::quickstart` — the same module the
 /// gateway and TUI surfaces consume. No RPC, no daemon: the CLI is
-/// compiled in-process with `zeroclaw-runtime` and calls
+/// compiled in-process with `rusty-runtime` and calls
 /// `snapshot_state` / `field_shape` / `apply_with_surface` as plain
 /// functions.
 ///
@@ -1141,11 +1141,11 @@ async fn run_quickstart_cli(
     agent: Option<String>,
 ) -> anyhow::Result<()> {
     use dialoguer::{Confirm, Editor, FuzzySelect, Input, Password};
-    use zeroclaw_config::presets::{
+    use rusty_config::presets::{
         AgentIdentity, BuilderSubmission, ChannelQuickStart, MemoryChoice, ModelProviderChoice,
         RISK_PRESETS, SelectorChoice,
     };
-    use zeroclaw_runtime::quickstart::{
+    use rusty_runtime::quickstart::{
         FieldSection, QuickstartTypeOption, Surface, apply_with_surface, field_shape,
         snapshot_state,
     };
@@ -1167,7 +1167,7 @@ async fn run_quickstart_cli(
                 "cli-quickstart-needs-tty",
                 "Quickstart is interactive and needs a terminal on stdin and stderr. \
                  Run it from an interactive shell, or use \
-                 `zeroclaw config set <path> <value>` for headless configuration."
+                 `rusty config set <path> <value>` for headless configuration."
             )
         );
     }
@@ -1189,7 +1189,7 @@ async fn run_quickstart_cli(
         // `channels_visited == false` is *not* satisfied — the
         // selector still shows `[ ]`.
         channels_visited: bool,
-        peer_groups: Vec<zeroclaw_config::presets::QuickstartPeerGroup>,
+        peer_groups: Vec<rusty_config::presets::QuickstartPeerGroup>,
         // Mirrors `channels_visited`: peer groups are optional, so an
         // empty `peer_groups` Vec only counts as satisfied once the
         // user has actually opened the selector and left it. Until
@@ -1231,7 +1231,7 @@ async fn run_quickstart_cli(
     struct AgentChoice {
         name: String,
         system_prompt: String,
-        personality_files: Vec<zeroclaw_config::presets::QuickstartPersonalityFile>,
+        personality_files: Vec<rusty_config::presets::QuickstartPersonalityFile>,
     }
 
     impl Form {
@@ -1273,7 +1273,7 @@ async fn run_quickstart_cli(
     if providers.is_empty() {
         anyhow::bail!(
             "Quickstart could not enumerate model providers — \
-             zeroclaw_providers::list_model_providers() returned no entries."
+             rusty_providers::list_model_providers() returned no entries."
         );
     }
 
@@ -1386,7 +1386,7 @@ async fn run_quickstart_cli(
         } else if form.channels.is_empty() {
             t(
                 "cli-quickstart-summary-channels-none",
-                "none (chat via `zeroclaw agent` only)",
+                "none (chat via `rusty agent` only)",
             )
         } else {
             form.channels
@@ -1586,7 +1586,7 @@ async fn run_quickstart_cli(
                     .default("default".to_string())
                     .allow_empty(false)
                     .validate_with(|input: &String| {
-                        zeroclaw_config::helpers::validate_alias_key(input)
+                        rusty_config::helpers::validate_alias_key(input)
                     })
                     .interact_text()
                 else {
@@ -1606,10 +1606,10 @@ async fn run_quickstart_cli(
                     let upgraded;
                     let d_used = if d.key.eq_ignore_ascii_case("model") {
                         let (models, _pricing, live) =
-                            zeroclaw_runtime::quickstart::model_catalog(&chosen.kind).await;
+                            rusty_runtime::quickstart::model_catalog(&chosen.kind).await;
                         if live && !models.is_empty() {
-                            upgraded = zeroclaw_runtime::quickstart::FieldDescriptor {
-                                kind: zeroclaw_config::traits::PropKind::Enum,
+                            upgraded = rusty_runtime::quickstart::FieldDescriptor {
+                                kind: rusty_config::traits::PropKind::Enum,
                                 enum_variants: Some(models),
                                 ..d.clone()
                             };
@@ -1631,7 +1631,7 @@ async fn run_quickstart_cli(
                     // its schema identifier — no cherry-picking.
                     if d.key.eq_ignore_ascii_case("model") {
                         model = value;
-                    } else if !value.is_empty() && value != zeroclaw_config::traits::UNSET_DISPLAY {
+                    } else if !value.is_empty() && value != rusty_config::traits::UNSET_DISPLAY {
                         field_buf.insert(d.key.clone(), value);
                     }
                 }
@@ -1691,7 +1691,7 @@ async fn run_quickstart_cli(
             Action::Memory => {
                 // Schema-derived list — six variants today, more as
                 // soon as someone adds them to
-                // `zeroclaw_config::multi_agent::MemoryBackendKind`.
+                // `rusty_config::multi_agent::MemoryBackendKind`.
                 // The exhaustive `match` here keeps the variant
                 // array honest at compile time.
                 let kinds: [MemoryChoice; 6] = [
@@ -1806,7 +1806,7 @@ async fn run_quickstart_cli(
                                     "{}",
                                     t(
                                         "cli-quickstart-all-channels-bound",
-                                        "  Every configured channel is already bound to an agent. Free one with `zeroclaw config set agents.<alias>.channels ...` before reusing it here.",
+                                        "  Every configured channel is already bound to an agent. Free one with `rusty config set agents.<alias>.channels ...` before reusing it here.",
                                     )
                                 );
                                 continue;
@@ -1872,7 +1872,7 @@ async fn run_quickstart_cli(
                                 aborted = true;
                                 break;
                             };
-                            if !value.is_empty() && value != zeroclaw_config::traits::UNSET_DISPLAY
+                            if !value.is_empty() && value != rusty_config::traits::UNSET_DISPLAY
                             {
                                 extras.insert(d.key.clone(), value);
                             }
@@ -1988,7 +1988,7 @@ async fn run_quickstart_cli(
                             .filter(|s| !s.is_empty())
                             .collect();
                         form.peer_groups
-                            .push(zeroclaw_config::presets::QuickstartPeerGroup {
+                            .push(rusty_config::presets::QuickstartPeerGroup {
                                 name,
                                 channel,
                                 external_peers,
@@ -2019,7 +2019,7 @@ async fn run_quickstart_cli(
                     .with_prompt(t("cli-quickstart-agent-alias-prompt", "Agent alias"))
                     .allow_empty(false)
                     .validate_with(|input: &String| {
-                        zeroclaw_config::helpers::validate_alias_key(input)
+                        rusty_config::helpers::validate_alias_key(input)
                     });
                 if !default_name.is_empty() {
                     input = input.default(default_name);
@@ -2061,14 +2061,14 @@ async fn run_quickstart_cli(
                 // Pre-render the default template set once; the per-file
                 // [t] Use template option seeds the editor from this map.
                 let template_ctx =
-                    zeroclaw_runtime::agent::personality_templates::TemplateContext {
+                    rusty_runtime::agent::personality_templates::TemplateContext {
                         agent: trimmed_agent_name_for_templates(
                             form.agent.as_ref().map(|a| a.name.as_str()),
                         ),
                         ..Default::default()
                     };
                 let templates: std::collections::HashMap<String, String> =
-                    zeroclaw_runtime::agent::personality_templates::render_preset_default(
+                    rusty_runtime::agent::personality_templates::render_preset_default(
                         &template_ctx,
                     )
                     .into_iter()
@@ -2202,12 +2202,12 @@ async fn run_quickstart_cli(
                     continue;
                 }
                 // Materialize in canonical file order; only files with content.
-                let personality_files: Vec<zeroclaw_config::presets::QuickstartPersonalityFile> =
+                let personality_files: Vec<rusty_config::presets::QuickstartPersonalityFile> =
                     files
                         .iter()
                         .filter_map(|filename| {
                             personality_results.get(*filename).map(|content| {
-                                zeroclaw_config::presets::QuickstartPersonalityFile {
+                                rusty_config::presets::QuickstartPersonalityFile {
                                     filename: (*filename).to_string(),
                                     content: content.clone(),
                                 }
@@ -2362,7 +2362,7 @@ fn model_path_provider_type(path: &str) -> Option<&'static str> {
         return None;
     }
     let family = parts[2];
-    zeroclaw_providers::list_model_providers()
+    rusty_providers::list_model_providers()
         .iter()
         .find(|p| p.name == family)
         .map(|p| p.name)
@@ -2380,7 +2380,7 @@ fn ensure_map_key_for_prop_path(config: &mut Config, prop_path: &str) -> Result<
     let Some((section_path, key)) = Config::map_key_sections()
         .into_iter()
         .filter(|section| section.path.starts_with("providers."))
-        .filter(|section| section.kind == zeroclaw_config::traits::MapKeyKind::Map)
+        .filter(|section| section.kind == rusty_config::traits::MapKeyKind::Map)
         .filter_map(|section| {
             let key = map_key_for_prop_path(section.path, prop_path)?;
             Some((section.path, key))
@@ -2405,17 +2405,17 @@ fn trimmed_agent_name_for_templates(prior_name: Option<&str>) -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
-            zeroclaw_runtime::agent::personality_templates::TemplateContext::default().agent
+            rusty_runtime::agent::personality_templates::TemplateContext::default().agent
         })
 }
 
 #[cfg(feature = "agent-runtime")]
 fn prompt_for_field(
-    desc: &zeroclaw_runtime::quickstart::FieldDescriptor,
+    desc: &rusty_runtime::quickstart::FieldDescriptor,
     seed: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
     use dialoguer::{FuzzySelect, Input, Password};
-    use zeroclaw_config::traits::PropKind;
+    use rusty_config::traits::PropKind;
     if !desc.help.is_empty() {
         println!("  {}", desc.help);
     }
@@ -2459,7 +2459,7 @@ fn prompt_for_field(
         input = input.default(s.to_string());
     } else if let Some(d) = desc.default.as_deref()
         && !d.is_empty()
-        && d != zeroclaw_config::traits::UNSET_DISPLAY
+        && d != rusty_config::traits::UNSET_DISPLAY
     {
         // `<unset>` is a display placeholder for an unset Option, not a
         // real default. Seeding it pre-fills the prompt so a bare Enter
@@ -2592,13 +2592,13 @@ enum PluginCommands {
 #[cfg(feature = "plugins-wasm")]
 fn plugin_host_with_configured_security(
     config: &crate::config::schema::Config,
-) -> Result<zeroclaw::plugins::host::PluginHost> {
-    let mode = zeroclaw::plugins::host::PluginHost::resolve_signature_mode(
+) -> Result<rusty::plugins::host::PluginHost> {
+    let mode = rusty::plugins::host::PluginHost::resolve_signature_mode(
         &config.plugins.security.signature_mode,
     );
     let trusted = config.plugins.security.trusted_publisher_keys.clone();
     Ok(
-        zeroclaw::plugins::host::PluginHost::from_plugins_dir_with_security(
+        rusty::plugins::host::PluginHost::from_plugins_dir_with_security(
             &config.plugins.resolved_plugins_dir(),
             mode,
             trusted,
@@ -2928,7 +2928,7 @@ enum MemoryCommands {
     },
     /// Rebuild backend indexes: FTS tables + any missing embedding vectors.
     ///
-    /// Run after `zeroclaw migrate openclaw` or other bulk writes that land
+    /// Run after `rusty migrate openclaw` or other bulk writes that land
     /// rows with `embedding = NULL`. Safe to re-run; only touches entries
     /// whose vector is missing. No-op for backends without a vector index.
     Reindex,
@@ -2985,7 +2985,7 @@ fn validated_locale(locale: &str) -> Result<String> {
     if !ok_shape {
         bail!("invalid locale code '{locale}'");
     }
-    let known = zeroclaw_runtime::i18n::available_locales();
+    let known = rusty_runtime::i18n::available_locales();
     if !known.iter().any(|o| o.code == locale) {
         let codes: Vec<&str> = known.iter().map(|o| o.code.as_str()).collect();
         bail!(
@@ -3009,7 +3009,7 @@ async fn fetch_locales(locale: &str, catalog: Option<&str>) -> Result<()> {
     let locale = validated_locale(locale)?;
 
     let selected: Vec<&(&str, &str, &str)> = match catalog {
-        None => zeroclaw_config::schema::FTL_CATALOGS.iter().collect(),
+        None => rusty_config::schema::FTL_CATALOGS.iter().collect(),
         Some(list) => {
             let names: Vec<&str> = list
                 .split(',')
@@ -3018,13 +3018,13 @@ async fn fetch_locales(locale: &str, catalog: Option<&str>) -> Result<()> {
                 .collect();
             let mut out = Vec::new();
             for name in &names {
-                match zeroclaw_config::schema::FTL_CATALOGS
+                match rusty_config::schema::FTL_CATALOGS
                     .iter()
                     .find(|(n, _, _)| n == name)
                 {
                     Some(entry) => out.push(entry),
                     None => {
-                        let valid = zeroclaw_config::schema::FTL_CATALOGS
+                        let valid = rusty_config::schema::FTL_CATALOGS
                             .iter()
                             .map(|(n, _, _)| *n)
                             .collect::<Vec<_>>()
@@ -3037,7 +3037,7 @@ async fn fetch_locales(locale: &str, catalog: Option<&str>) -> Result<()> {
         }
     };
 
-    let dest = zeroclaw_config::schema::ftl_locale_dir(&locale)?;
+    let dest = rusty_config::schema::ftl_locale_dir(&locale)?;
     std::fs::create_dir_all(&dest).with_context(|| format!("creating {}", dest.display()))?;
     // Confinement check: the resolved dest must live under the data-dir FTL root.
     let ftl_root = dest
@@ -3061,7 +3061,7 @@ async fn fetch_locales(locale: &str, catalog: Option<&str>) -> Result<()> {
         let mut body: Option<String> = None;
         for git_ref in &refs {
             let url = format!(
-                "https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/{git_ref}/{repo_path}"
+                "https://raw.githubusercontent.com/dimaneuron/rusty/{git_ref}/{repo_path}"
             );
             let resp = client.get(&url).send().await?;
             if resp.status().is_success() {
@@ -3153,7 +3153,7 @@ async fn main() -> Result<()> {
             bail!("--config-dir cannot be empty");
         }
         // SAFETY: called early in main before any threads are spawned.
-        unsafe { std::env::set_var("ZEROCLAW_CONFIG_DIR", config_dir) };
+        unsafe { std::env::set_var("RUSTY_CONFIG_DIR", config_dir) };
     }
 
     // Completions must remain stdout-only and should not load config or initialize logging.
@@ -3176,12 +3176,12 @@ async fn main() -> Result<()> {
                 let schema = schemars::schema_for!(config::Config);
                 print!(
                     "{}",
-                    zeroclaw_config::schema_markdown::generate(&schema.to_value())
+                    rusty_config::schema_markdown::generate(&schema.to_value())
                 );
                 return Ok(());
             }
             #[cfg(not(feature = "schema-export"))]
-            anyhow::bail!("zeroclaw was built without the 'schema-export' feature");
+            anyhow::bail!("rusty was built without the 'schema-export' feature");
         }
         _ => {}
     }
@@ -3226,14 +3226,14 @@ async fn main() -> Result<()> {
     let default_filter =
         format!("{default_floor},matrix_sdk=warn,matrix_sdk_base=warn,matrix_sdk_crypto=warn");
 
-    zeroclaw_log::install_global_subscriber(
+    rusty_log::install_global_subscriber(
         recording_filter.as_deref(),
         &default_filter,
         cli.verbose,
     );
 
-    // `zeroclaw onboard` is deprecated. The legacy section-by-section
-    // wizard is gone; new installs run `zeroclaw quickstart`. Any old
+    // `rusty onboard` is deprecated. The legacy section-by-section
+    // wizard is gone; new installs run `rusty quickstart`. Any old
     // flags (`--api-key`, `--model-provider`, `--quick`, `--<section>-only`,
     // positional section subcommands) error so scripted callers fail
     // loudly rather than silently doing the wrong thing.
@@ -3272,8 +3272,8 @@ async fn main() -> Result<()> {
             || *tunnel_only;
         if any_legacy_flag {
             eprintln!(
-                "error: `zeroclaw onboard` is deprecated and its flags no longer apply. \
-                 Use `zeroclaw quickstart` to create a new agent, or `zeroclaw config set <path>=<value>` \
+                "error: `rusty onboard` is deprecated and its flags no longer apply. \
+                 Use `rusty quickstart` to create a new agent, or `rusty config set <path>=<value>` \
                  for headless updates."
             );
             std::process::exit(2);
@@ -3282,7 +3282,7 @@ async fn main() -> Result<()> {
             "{}",
             t(
                 "cli-onboard-deprecated",
-                "`zeroclaw onboard` is deprecated — use `zeroclaw quickstart`."
+                "`rusty onboard` is deprecated — use `rusty quickstart`."
             )
         );
         return Ok(());
@@ -3306,7 +3306,7 @@ async fn main() -> Result<()> {
                 "{}",
                 t(
                     "cli-otp-initialized",
-                    "Initialized OTP secret for ZeroClaw."
+                    "Initialized OTP secret for Rusty."
                 )
             );
             println!(
@@ -3330,7 +3330,7 @@ async fn main() -> Result<()> {
             } => {
                 if config.agent(&agent_alias).is_none() {
                     anyhow::bail!(
-                        "`zeroclaw agent --agent {agent_alias}` is not configured (no [agents.{agent_alias}] entry)"
+                        "`rusty agent --agent {agent_alias}` is not configured (no [agents.{agent_alias}] entry)"
                     );
                 }
                 let agent_entry = config.model_provider_for_agent(&agent_alias);
@@ -3345,19 +3345,19 @@ async fn main() -> Result<()> {
                         .models
                         .ensure(type_key, alias_key)
                         .ok_or_else(|| {
-                            ::zeroclaw_log::record!(
+                            ::rusty_log::record!(
                                 WARN,
-                                ::zeroclaw_log::Event::new(
+                                ::rusty_log::Event::new(
                                     module_path!(),
-                                    ::zeroclaw_log::Action::Reject
+                                    ::rusty_log::Action::Reject
                                 )
-                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                .with_outcome(::rusty_log::EventOutcome::Failure)
                                 .with_attrs(::serde_json::json!({"family": type_key})),
                                 "ask CLI refused: --model-provider names an unknown family"
                             );
                             anyhow::Error::msg(format!(
                                 "Unknown model_provider family: {type_key}. \
-                             Configure a provider via `zeroclaw quickstart` or the /config editor."
+                             Configure a provider via `rusty quickstart` or the /config editor."
                             ))
                         })?;
                     if let Some(m) = &model {
@@ -3371,7 +3371,7 @@ async fn main() -> Result<()> {
                 } else if config.model_provider_for_agent(&agent_alias).is_none() {
                     anyhow::bail!(
                         "No model model_provider configured for agent {agent_alias}. \
-                         Pass --model-provider <type> or run `zeroclaw quickstart` to configure one."
+                         Pass --model-provider <type> or run `rusty quickstart` to configure one."
                     );
                 }
 
@@ -3379,7 +3379,7 @@ async fn main() -> Result<()> {
                     .resolved_model_provider_for_agent(&agent_alias)
                     .map(|(ty, _alias, entry)| (ty, Some(entry)))
                     .unwrap_or(("openai", None));
-                let model_provider = zeroclaw::providers::create_model_provider(
+                let model_provider = rusty::providers::create_model_provider(
                     provider_name,
                     resolved_entry.and_then(|e| e.api_key.as_deref()),
                 )?;
@@ -3389,7 +3389,7 @@ async fn main() -> Result<()> {
                 match message {
                     Some(msg) => {
                         let response =
-                            zeroclaw_providers::ProviderDispatch::from_ref(&*model_provider)
+                            rusty_providers::ProviderDispatch::from_ref(&*model_provider)
                                 .simple_chat(&msg, model_name, Some(final_temperature))
                                 .await?;
                         println!("{response}");
@@ -3405,7 +3405,7 @@ async fn main() -> Result<()> {
                                 break;
                             }
                             let response =
-                                zeroclaw_providers::ProviderDispatch::from_ref(&*model_provider)
+                                rusty_providers::ProviderDispatch::from_ref(&*model_provider)
                                     .simple_chat(line.trim(), model_name, Some(final_temperature))
                                     .await?;
                             println!("{response}");
@@ -3431,14 +3431,14 @@ async fn main() -> Result<()> {
         // dispatch so that *any* command path that may execute cron jobs —
         // `daemon`, `gateway start`, or a one-shot `cron run` — has a working
         // delivery handler. Previously this lived only inside the daemon
-        // branch, which left `zeroclaw gateway start` unable to deliver
+        // branch, which left `rusty gateway start` unable to deliver
         // manually-triggered cron announcements ("no delivery handler
         // registered"). `register_delivery_fn` is idempotent (backed by
         // `OnceLock::set`), so calling it once here is safe.
-        zeroclaw_runtime::cron::scheduler::register_delivery_fn(Box::new(
+        rusty_runtime::cron::scheduler::register_delivery_fn(Box::new(
             |config, channel, target, thread_id, output| {
                 Box::pin(async move {
-                    zeroclaw_channels::orchestrator::deliver_announcement(
+                    rusty_channels::orchestrator::deliver_announcement(
                         &config, &channel, &target, thread_id, &output,
                     )
                     .await
@@ -3484,28 +3484,28 @@ async fn main() -> Result<()> {
             // catches typos before any subsystem spins up.
             if config.agent(&agent_alias).is_none() {
                 anyhow::bail!(
-                    "`zeroclaw agent --agent {agent_alias}` is not configured (no [agents.{agent_alias}] entry)"
+                    "`rusty agent --agent {agent_alias}` is not configured (no [agents.{agent_alias}] entry)"
                 );
             }
 
             // Wire CLI channel for interactive mode
-            zeroclaw_runtime::agent::loop_::register_cli_channel_fn(Box::new(|| {
-                Box::new(zeroclaw_channels::cli::CliChannel::new("cli"))
+            rusty_runtime::agent::loop_::register_cli_channel_fn(Box::new(|| {
+                Box::new(rusty_channels::cli::CliChannel::new("cli"))
             }));
 
-            // Wire peripheral tools (gpio_read/gpio_write etc.) for `zeroclaw agent`.
+            // Wire peripheral tools (gpio_read/gpio_write etc.) for `rusty agent`.
             // Mirrors the registration done for the daemon command.
             #[cfg(feature = "hardware")]
-            zeroclaw_runtime::agent::loop_::register_peripheral_tools_fn(Box::new(|config| {
+            rusty_runtime::agent::loop_::register_peripheral_tools_fn(Box::new(|config| {
                 Box::pin(async move {
-                    zeroclaw_hardware::peripherals::create_peripheral_tools(&config).await
+                    rusty_hardware::peripherals::create_peripheral_tools(&config).await
                 })
             }));
 
             // Register channel map factory for late-bound tool handle population.
-            zeroclaw_runtime::agent::loop_::register_channel_map_fn(Box::new({
+            rusty_runtime::agent::loop_::register_channel_map_fn(Box::new({
                 let config_clone = config.clone();
-                move || zeroclaw_channels::orchestrator::build_channel_map(&config_clone)
+                move || rusty_channels::orchestrator::build_channel_map(&config_clone)
             }));
 
             Box::pin(agent::run(
@@ -3519,7 +3519,7 @@ async fn main() -> Result<()> {
                 true,
                 session_state_file,
                 None,
-                zeroclaw_runtime::agent::loop_::AgentRunOverrides::default(),
+                rusty_runtime::agent::loop_::AgentRunOverrides::default(),
             ))
             .await
             .map(|_| ())
@@ -3542,16 +3542,16 @@ async fn main() -> Result<()> {
                     acp_config.session_timeout_secs = timeout;
                 }
                 let store =
-                    zeroclaw_infra::acp_session_store::AcpSessionStore::new(&config.data_dir)
+                    rusty_infra::acp_session_store::AcpSessionStore::new(&config.data_dir)
                         .map(std::sync::Arc::new)
                         .inspect_err(|e| {
-                            ::zeroclaw_log::record!(
+                            ::rusty_log::record!(
                                 WARN,
-                                ::zeroclaw_log::Event::new(
+                                ::rusty_log::Event::new(
                                     module_path!(),
-                                    ::zeroclaw_log::Action::Note
+                                    ::rusty_log::Action::Note
                                 )
-                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                .with_outcome(::rusty_log::EventOutcome::Unknown)
                                 .with_attrs(::serde_json::json!({"error": e.to_string()})),
                                 "Failed to open ACP session store"
                             );
@@ -3575,7 +3575,7 @@ async fn main() -> Result<()> {
 
         Commands::Gateway { gateway_command } => {
             match gateway_command {
-                Some(zeroclaw::GatewayCommands::Restart {
+                Some(rusty::GatewayCommands::Restart {
                     port,
                     host,
                     allow_degraded_security,
@@ -3583,22 +3583,22 @@ async fn main() -> Result<()> {
                     let _nag = gate_security_posture(&config, allow_degraded_security)?;
                     let (port, host) = resolve_gateway_addr(&config, port, host);
                     let addr = format!("{host}:{port}");
-                    ::zeroclaw_log::record!(
+                    ::rusty_log::record!(
                         INFO,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note)
                             .with_attrs(::serde_json::json!({"addr": addr})),
-                        "🔄 Restarting ZeroClaw Gateway on"
+                        "🔄 Restarting Rusty Gateway on"
                     );
 
                     // Try to gracefully shutdown existing gateway via admin endpoint
                     match shutdown_gateway(&host, port, config.gateway.path_prefix.as_deref()).await
                     {
                         Ok(()) => {
-                            ::zeroclaw_log::record!(
+                            ::rusty_log::record!(
                                 INFO,
-                                ::zeroclaw_log::Event::new(
+                                ::rusty_log::Event::new(
                                     module_path!(),
-                                    ::zeroclaw_log::Action::Note
+                                    ::rusty_log::Action::Note
                                 )
                                 .with_attrs(::serde_json::json!({"addr": addr})),
                                 "✓ Existing gateway on shut down gracefully"
@@ -3610,13 +3610,13 @@ async fn main() -> Result<()> {
                                 match tokio::net::TcpStream::connect(&addr).await {
                                     Err(_) => break, // port is free
                                     Ok(_) if tokio::time::Instant::now() >= deadline => {
-                                        ::zeroclaw_log::record!(
+                                        ::rusty_log::record!(
                                             WARN,
-                                            ::zeroclaw_log::Event::new(
+                                            ::rusty_log::Event::new(
                                                 module_path!(),
-                                                ::zeroclaw_log::Action::Note
+                                                ::rusty_log::Action::Note
                                             )
-                                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                            .with_outcome(::rusty_log::EventOutcome::Unknown)
                                             .with_attrs(::serde_json::json!({"port": port})),
                                             "Timed out waiting for port to be released"
                                         );
@@ -3630,11 +3630,11 @@ async fn main() -> Result<()> {
                             }
                         }
                         Err(e) => {
-                            ::zeroclaw_log::record!(
+                            ::rusty_log::record!(
                                 INFO,
-                                ::zeroclaw_log::Event::new(
+                                ::rusty_log::Event::new(
                                     module_path!(),
-                                    ::zeroclaw_log::Action::Note
+                                    ::rusty_log::Action::Note
                                 )
                                 .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                                 "   No existing gateway to shut down"
@@ -3645,7 +3645,7 @@ async fn main() -> Result<()> {
                     log_gateway_start(&host, port);
                     Box::pin(run_gateway_if_enabled(&host, port, config, None)).await
                 }
-                Some(zeroclaw::GatewayCommands::GetPaircode {
+                Some(rusty::GatewayCommands::GetPaircode {
                     new,
                     rotate,
                     rotate_device,
@@ -3735,12 +3735,12 @@ async fn main() -> Result<()> {
                                     "   Is the gateway running? Start it with:"
                                 )
                             );
-                            println!("     zeroclaw gateway start"); // i18n-exempt: literal command/identifier example
+                            println!("     rusty gateway start"); // i18n-exempt: literal command/identifier example
                         }
                     }
                     Ok(())
                 }
-                Some(zeroclaw::GatewayCommands::Start {
+                Some(rusty::GatewayCommands::Start {
                     port,
                     host,
                     allow_degraded_security,
@@ -3751,7 +3751,7 @@ async fn main() -> Result<()> {
                     Box::pin(run_gateway_if_enabled(&host, port, config, None)).await
                 }
                 None => {
-                    // Bare `zeroclaw gateway` has no flag, so degraded security
+                    // Bare `rusty gateway` has no flag, so degraded security
                     // is never auto-allowed here — fail closed.
                     let _nag = gate_security_posture(&config, false)?;
                     let port = config.gateway.port;
@@ -3781,16 +3781,16 @@ async fn main() -> Result<()> {
                     .is_some_and(|home| exe.starts_with(&home));
                 if under_home {
                     let install_hint = if cfg!(windows) {
-                        "Consider installing to a system-wide location (e.g. C:\\Program Files\\ZeroClaw) for service use."
+                        "Consider installing to a system-wide location (e.g. C:\\Program Files\\Rusty) for service use."
                     } else if cfg!(target_os = "macos") {
                         "Consider installing to /usr/local/bin or /opt/homebrew/bin for system-wide service."
                     } else {
                         "Consider installing to /usr/local/bin for system-wide service."
                     };
-                    ::zeroclaw_log::record!(
+                    ::rusty_log::record!(
                         WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                        ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note)
+                            .with_outcome(::rusty_log::EventOutcome::Unknown),
                         &format!(
                             "Daemon running from user home directory: {}. {install_hint}",
                             exe.display()
@@ -3801,24 +3801,24 @@ async fn main() -> Result<()> {
             let port = port.unwrap_or(config.gateway.port);
             let host = host.unwrap_or_else(|| config.gateway.host.clone());
             if port == 0 {
-                ::zeroclaw_log::record!(
+                ::rusty_log::record!(
                     INFO,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note)
                         .with_attrs(::serde_json::json!({"host": host})),
-                    "🧠 Starting ZeroClaw Daemon on (random port)"
+                    "🧠 Starting Rusty Daemon on (random port)"
                 );
             } else {
-                ::zeroclaw_log::record!(
+                ::rusty_log::record!(
                     INFO,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note)
                         .with_attrs(::serde_json::json!({"host": host, "port": port})),
-                    "🧠 Starting ZeroClaw Daemon on"
+                    "🧠 Starting Rusty Daemon on"
                 );
             }
 
             #[cfg(target_os = "linux")]
             {
-                use zeroclaw_config::schema::SandboxBackend;
+                use rusty_config::schema::SandboxBackend;
                 // Any enabled agent whose risk_profile uses the docker
                 // sandbox triggers the warning — we just need to know
                 // *some* agent is using it.
@@ -3829,14 +3829,14 @@ async fn main() -> Result<()> {
                     .filter_map(|(alias, _)| config.risk_profile_for_agent(alias))
                     .any(|p| matches!(p.sandbox_config().backend, SandboxBackend::Docker));
                 let runtime_docker_mem = config.runtime.kind
-                    == zeroclaw_config::schema::RuntimeKind::Docker
+                    == rusty_config::schema::RuntimeKind::Docker
                     && config
                         .runtime
                         .docker
                         .memory_limit_mb
                         .is_some_and(|mb| mb > 0);
                 if (sandbox_docker || runtime_docker_mem)
-                    && !zeroclaw_runtime::security::linux_memcg_available()
+                    && !rusty_runtime::security::linux_memcg_available()
                 {
                     let which = match (sandbox_docker, runtime_docker_mem) {
                         (true, true) => {
@@ -3845,10 +3845,10 @@ async fn main() -> Result<()> {
                         (true, false) => "security.sandbox.backend = \"docker\"",
                         _ => "runtime.kind = \"docker\"",
                     };
-                    ::zeroclaw_log::record!(
+                    ::rusty_log::record!(
                         WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note)
+                            .with_outcome(::rusty_log::EventOutcome::Unknown)
                             .with_attrs(::serde_json::json!({"which": which})),
                         "Docker memory limits are configured but the Linux kernel has no memcg support. Affected config: . Consequence: --memory limits are silently ignored; agents can OOM the host. Fix: add 'cgroup_memory=1 cgroup_enable=memory' to /boot/firmware/cmdline.txt (Raspberry Pi) or enable CONFIG_MEMCG in your kernel, then reboot."
                     );
@@ -3857,15 +3857,15 @@ async fn main() -> Result<()> {
 
             // Wire CLI channel for interactive mode
             #[cfg(feature = "agent-runtime")]
-            zeroclaw_runtime::agent::loop_::register_cli_channel_fn(Box::new(|| {
-                Box::new(zeroclaw_channels::cli::CliChannel::new("cli"))
+            rusty_runtime::agent::loop_::register_cli_channel_fn(Box::new(|| {
+                Box::new(rusty_channels::cli::CliChannel::new("cli"))
             }));
 
-            // Wire peripheral tools from zeroclaw-hardware
+            // Wire peripheral tools from rusty-hardware
             #[cfg(feature = "hardware")]
-            zeroclaw_runtime::agent::loop_::register_peripheral_tools_fn(Box::new(|config| {
+            rusty_runtime::agent::loop_::register_peripheral_tools_fn(Box::new(|config| {
                 Box::pin(async move {
-                    zeroclaw_hardware::peripherals::create_peripheral_tools(&config).await
+                    rusty_hardware::peripherals::create_peripheral_tools(&config).await
                 })
             }));
 
@@ -3877,7 +3877,7 @@ async fn main() -> Result<()> {
             // from Telegram / Discord / Slack reach the same subscribers the
             // web UI serves. Without this, channels build an orphaned
             // CanvasStore::default() and frames are silently dropped.
-            let canvas_store = zeroclaw_runtime::tools::CanvasStore::new();
+            let canvas_store = rusty_runtime::tools::CanvasStore::new();
             let canvas_store_for_gateway = canvas_store.clone();
             let canvas_store_for_channels = canvas_store.clone();
 
@@ -3904,13 +3904,13 @@ async fn main() -> Result<()> {
                 // This ensures reload picks up config changes (new sops_dir,
                 // changed path, or removed sops_dir).
                 let (sop_engine, sop_audit) = if current_config.sop.sops_dir.is_some() {
-                    let mem: Arc<dyn zeroclaw_memory::Memory> =
-                        Arc::from(zeroclaw_memory::create_memory(
+                    let mem: Arc<dyn rusty_memory::Memory> =
+                        Arc::from(rusty_memory::create_memory(
                             &current_config.memory,
                             &current_config.data_dir,
                             None,
                         )?);
-                    let (engine, audit) = zeroclaw_runtime::sop::build_sop_engine(
+                    let (engine, audit) = rusty_runtime::sop::build_sop_engine(
                         current_config.sop.clone(),
                         &current_config.data_dir,
                         mem,
@@ -3937,7 +3937,7 @@ async fn main() -> Result<()> {
                         let sop_engine = sop_e.clone();
                         let sop_audit = sop_a.clone();
                         Box::pin(async move {
-                            Box::pin(zeroclaw_gateway::run_gateway(
+                            Box::pin(rusty_gateway::run_gateway(
                                 &host,
                                 port,
                                 config,
@@ -3961,7 +3961,7 @@ async fn main() -> Result<()> {
                         let sop_engine = sop_e.clone();
                         let sop_audit = sop_a.clone();
                         Box::pin(async move {
-                            Box::pin(zeroclaw_channels::orchestrator::start_channels(
+                            Box::pin(rusty_channels::orchestrator::start_channels(
                                 config,
                                 Some(canvas_store),
                                 cancel,
@@ -3982,7 +3982,7 @@ async fn main() -> Result<()> {
                         let audit = audit.clone();
                         Box::pin(async move {
                             if let (Some(engine), Some(audit)) = (engine, audit) {
-                                zeroclaw_channels::orchestrator::mqtt::run_mqtt_sop_listener(
+                                rusty_channels::orchestrator::mqtt::run_mqtt_sop_listener(
                                     &mqtt_config,
                                     engine,
                                     audit,
@@ -3992,11 +3992,11 @@ async fn main() -> Result<()> {
                                 // No SOPs directory configured — this is a valid
                                 // user state, not a misconfiguration. Skip the
                                 // listener gracefully.
-                                ::zeroclaw_log::record!(
+                                ::rusty_log::record!(
                                     INFO,
-                                    ::zeroclaw_log::Event::new(
+                                    ::rusty_log::Event::new(
                                         module_path!(),
-                                        ::zeroclaw_log::Action::Skip
+                                        ::rusty_log::Action::Skip
                                     ),
                                     "MQTT SOP listener skipped — no SOPs directory configured"
                                 );
@@ -4008,7 +4008,7 @@ async fn main() -> Result<()> {
 
                 registry.register_socket(Box::new(|ctx, cancel, client_count| {
                     Box::pin(async move {
-                        zeroclaw_runtime::rpc::local::run_local_listener(ctx, cancel, client_count)
+                        rusty_runtime::rpc::local::run_local_listener(ctx, cancel, client_count)
                             .await
                     })
                 }));
@@ -4021,13 +4021,13 @@ async fn main() -> Result<()> {
                             cancel.cancelled().await;
                             return Ok(());
                         }
-                        let tls_acceptor = zeroclaw_runtime::rpc::wss::build_tls_acceptor(
+                        let tls_acceptor = rusty_runtime::rpc::wss::build_tls_acceptor(
                             &wss_cfg.cert_path,
                             &wss_cfg.key_path,
                         )?;
                         let bind_addr: std::net::SocketAddr =
                             format!("{}:{}", wss_cfg.bind, wss_cfg.port).parse()?;
-                        zeroclaw_runtime::rpc::wss::run_wss_listener(
+                        rusty_runtime::rpc::wss::run_wss_listener(
                             ctx,
                             cancel,
                             client_count,
@@ -4057,11 +4057,11 @@ async fn main() -> Result<()> {
                 match exit {
                     daemon::DaemonExit::Shutdown => break,
                     daemon::DaemonExit::Reload => {
-                        ::zeroclaw_log::record!(
+                        ::rusty_log::record!(
                             INFO,
-                            ::zeroclaw_log::Event::new(
+                            ::rusty_log::Event::new(
                                 module_path!(),
-                                ::zeroclaw_log::Action::Note
+                                ::rusty_log::Action::Note
                             ),
                             "🔄 Daemon reload — re-reading config from disk"
                         );
@@ -4110,7 +4110,7 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            println!("{}", t("cli-status-title", "🦀 ZeroClaw Status"));
+            println!("{}", t("cli-status-title", "🦀 Rusty Status"));
             println!();
             println!(
                 "{}",
@@ -4450,7 +4450,7 @@ async fn main() -> Result<()> {
             println!();
             println!("{}", t("cli-status-channels", "Channels:"));
             println!("{}", t("cli-status-cli-always", "  CLI:      ✅ always"));
-            for entry in zeroclaw_channels::listing::compiled_channels(&config.channels) {
+            for entry in rusty_channels::listing::compiled_channels(&config.channels) {
                 let channel_status = if entry.configured {
                     t("cli-status-word-configured", "configured")
                 } else {
@@ -4467,7 +4467,7 @@ async fn main() -> Result<()> {
                 );
             }
             let uncompiled =
-                zeroclaw_channels::listing::configured_uncompiled_channels(&config.channels);
+                rusty_channels::listing::configured_uncompiled_channels(&config.channels);
             if !uncompiled.is_empty() {
                 println!(
                     "{}",
@@ -4570,7 +4570,7 @@ async fn main() -> Result<()> {
         Commands::Providers {
             providers_command: None,
         } => {
-            let model_providers = zeroclaw_providers::list_model_providers();
+            let model_providers = rusty_providers::list_model_providers();
             let configured_types: std::collections::HashSet<&str> = config
                 .providers
                 .models
@@ -4583,7 +4583,7 @@ async fn main() -> Result<()> {
             );
             println!("  ID (use in config)  DESCRIPTION"); // i18n-exempt: literal command/identifier example
             println!("  ─────────────────── ───────────");
-            for category in zeroclaw_providers::ModelProviderCategory::all() {
+            for category in rusty_providers::ModelProviderCategory::all() {
                 let in_category: Vec<_> = model_providers
                     .iter()
                     .filter(|p| p.category == *category)
@@ -4642,18 +4642,18 @@ async fn main() -> Result<()> {
         Commands::Channel { channel_command } => match channel_command {
             ChannelCommands::Start => {
                 #[cfg(feature = "hardware")]
-                zeroclaw_runtime::agent::loop_::register_peripheral_tools_fn(Box::new(|config| {
+                rusty_runtime::agent::loop_::register_peripheral_tools_fn(Box::new(|config| {
                     Box::pin(async move {
-                        zeroclaw_hardware::peripherals::create_peripheral_tools(&config).await
+                        rusty_hardware::peripherals::create_peripheral_tools(&config).await
                     })
                 }));
 
                 let cancel = tokio_util::sync::CancellationToken::new();
                 let (sop_engine, sop_audit) = if config.sop.sops_dir.is_some() {
-                    let mem: Arc<dyn zeroclaw_memory::Memory> = Arc::from(
-                        zeroclaw_memory::create_memory(&config.memory, &config.data_dir, None)?,
+                    let mem: Arc<dyn rusty_memory::Memory> = Arc::from(
+                        rusty_memory::create_memory(&config.memory, &config.data_dir, None)?,
                     );
-                    let (engine, audit) = zeroclaw_runtime::sop::build_sop_engine(
+                    let (engine, audit) = rusty_runtime::sop::build_sop_engine(
                         config.sop.clone(),
                         &config.data_dir,
                         mem,
@@ -4790,7 +4790,7 @@ async fn main() -> Result<()> {
                 format,
             } => {
                 let suite_dir = suite.unwrap_or_else(|| config.eval.suite_dir.clone());
-                let mode: zeroclaw_eval::Mode =
+                let mode: rusty_eval::Mode =
                     mode.unwrap_or_else(|| config.eval.mode.clone()).parse()?;
                 let report = commands::eval::run(std::path::PathBuf::from(suite_dir), mode).await?;
                 commands::eval::print_report(&report, format);
@@ -4820,7 +4820,7 @@ async fn main() -> Result<()> {
                             let mut out = full;
                             if let serde_json::Value::Object(ref mut map) = out {
                                 map.insert(
-                                    "x-zeroclaw-requested-path".into(),
+                                    "x-rusty-requested-path".into(),
                                     serde_json::Value::String(prop_path.into()),
                                 );
                             }
@@ -4833,7 +4833,7 @@ async fn main() -> Result<()> {
                 #[cfg(not(feature = "schema-export"))]
                 {
                     let _ = path;
-                    anyhow::bail!("zeroclaw was built without the 'schema-export' feature")
+                    anyhow::bail!("rusty was built without the 'schema-export' feature")
                 }
             }
             ConfigCommands::List { filter, secrets } => {
@@ -4879,7 +4879,7 @@ async fn main() -> Result<()> {
             ConfigCommands::Get { path, json } => {
                 let known_paths: Vec<String> =
                     config.prop_fields().into_iter().map(|f| f.name).collect();
-                let path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
+                let path = rusty_config::helpers::resolve_field_path(&known_paths, &path);
                 if Config::prop_is_secret(&path) {
                     let entries = config.prop_fields();
                     let populated = entries
@@ -4935,7 +4935,7 @@ async fn main() -> Result<()> {
                             // Same single-source-of-truth helper the gateway
                             // uses; never hardcode a code at the call site.
                             let api_err =
-                                zeroclaw_config::api_error::ConfigApiError::from_validation(
+                                rusty_config::api_error::ConfigApiError::from_validation(
                                     anyhow::Error::msg(e.to_string()),
                                 )
                                 .with_path(&path);
@@ -4959,23 +4959,23 @@ async fn main() -> Result<()> {
                 crate::config::migration::ensure_disk_at_current_version(&config.config_path)?;
                 let known_paths: Vec<String> =
                     config.prop_fields().into_iter().map(|f| f.name).collect();
-                let mut path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
+                let mut path = rusty_config::helpers::resolve_field_path(&known_paths, &path);
                 if ensure_map_key_for_prop_path(&mut config, &path)? {
                     let known_paths: Vec<String> =
                         config.prop_fields().into_iter().map(|f| f.name).collect();
-                    path = zeroclaw_config::helpers::resolve_field_path(&known_paths, &path);
+                    path = rusty_config::helpers::resolve_field_path(&known_paths, &path);
                 }
                 if no_interactive {
                     let val = value.ok_or_else(|| {
-                        ::zeroclaw_log::record!(
+                        ::rusty_log::record!(
                             WARN,
-                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Reject)
+                                .with_outcome(::rusty_log::EventOutcome::Failure)
                                 .with_attrs(::serde_json::json!({"path": path})),
                             "config set --no-interactive refused: positional value missing"
                         );
                         anyhow::Error::msg(format!(
-                            "Value required in --no-interactive mode. Usage: zeroclaw config set --no-interactive {path} <value>"
+                            "Value required in --no-interactive mode. Usage: rusty config set --no-interactive {path} <value>"
                         ))
                     })?;
                     config.set_prop_persistent(&path, &val)?;
@@ -5004,7 +5004,7 @@ async fn main() -> Result<()> {
                     // (unknown provider, fetch failed, catalog empty).
                     use dialoguer::{FuzzySelect, Input};
                     let (models, _pricing, live) =
-                        zeroclaw_runtime::quickstart::model_catalog(provider_type).await;
+                        rusty_runtime::quickstart::model_catalog(provider_type).await;
                     if live && !models.is_empty() {
                         let current = config.get_prop(&path).unwrap_or_default();
                         let default = models.iter().position(|m| m == &current).unwrap_or(0);
@@ -5084,7 +5084,7 @@ async fn main() -> Result<()> {
                             .join(", ");
                         config.set_prop_persistent(&path, &val)?;
                     } else {
-                        anyhow::bail!("Value required. Usage: zeroclaw config set {path} <value>");
+                        anyhow::bail!("Value required. Usage: rusty config set {path} <value>");
                     }
                 }
                 Box::pin(config.save_dirty()).await?;
@@ -5145,7 +5145,7 @@ async fn main() -> Result<()> {
                         "\n{}",
                         t(
                             "cli-config-review-hint",
-                            "Run `zeroclaw config list` to review, then set required fields."
+                            "Run `rusty config list` to review, then set required fields."
                         )
                     );
                 }
@@ -5331,13 +5331,13 @@ async fn main() -> Result<()> {
                     let result_entry: serde_json::Value = match op_name {
                         "add" | "replace" => {
                             let value = op.get("value").ok_or_else(|| {
-                                ::zeroclaw_log::record!(
+                                ::rusty_log::record!(
                                     WARN,
-                                    ::zeroclaw_log::Event::new(
+                                    ::rusty_log::Event::new(
                                         module_path!(),
-                                        ::zeroclaw_log::Action::Reject
+                                        ::rusty_log::Action::Reject
                                     )
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                    .with_outcome(::rusty_log::EventOutcome::Failure)
                                     .with_attrs(
                                         ::serde_json::json!({
                                             "op": op_name,
@@ -5424,7 +5424,7 @@ async fn main() -> Result<()> {
                                     config_patch_fail_json_or_human(json, api_err, human)?
                                 }
                             };
-                            let want_str = match zeroclaw_config::typed_value::coerce_for_set_prop(
+                            let want_str = match rusty_config::typed_value::coerce_for_set_prop(
                                 want,
                                 config_patch_prop_kind(&config, &path),
                             ) {
@@ -5539,7 +5539,7 @@ async fn main() -> Result<()> {
                 if !daemon_running {
                     eprintln!(
                         "Note: gateway does not appear to be running at {host}:{port}. \
-                         Start it with `zeroclaw service start` (background) or `zeroclaw daemon` (foreground) to load the explorer."
+                         Start it with `rusty service start` (background) or `rusty daemon` (foreground) to load the explorer."
                     );
                 }
                 Ok(())
@@ -5555,13 +5555,13 @@ async fn main() -> Result<()> {
             }
             ConfigCommands::Generate { version, encrypt } => {
                 let target = version.unwrap_or(crate::config::migration::CURRENT_SCHEMA_VERSION);
-                let zeroclaw_dir = config
+                let rusty_dir = config
                     .config_path
                     .parent()
                     .map(std::path::Path::to_path_buf);
                 let opts = crate::config::migration::GenerateOptions {
                     encrypt_secrets: encrypt,
-                    secret_store_dir: zeroclaw_dir.as_deref(),
+                    secret_store_dir: rusty_dir.as_deref(),
                 };
                 let toml_out = crate::config::migration::generate(target, &opts)?;
                 print!("{toml_out}");
@@ -5571,7 +5571,7 @@ async fn main() -> Result<()> {
 
         Commands::Props { .. } => {
             anyhow::bail!(
-                "`zeroclaw props` has been renamed to `zeroclaw config`. \
+                "`rusty props` has been renamed to `rusty config`. \
                  Replace `props` with `config` in your command and try again."
             );
         }
@@ -5602,7 +5602,7 @@ async fn main() -> Result<()> {
                             "cli-plugin-legacy-detected",
                             &[("path", &legacy.display().to_string()), ("target", &target)],
                             "Note: plugins in a legacy location are not loaded by the agent — \
-                             run `zeroclaw plugin migrate` to move them.",
+                             run `rusty plugin migrate` to move them.",
                         )
                     );
                 }
@@ -5658,7 +5658,7 @@ async fn main() -> Result<()> {
             PluginCommands::Install { source, registry } => {
                 if plugin_registry::looks_like_url(&source) {
                     bail!(
-                        "`zeroclaw plugin install <url>` is not supported; use `--registry <url>` with a plugin name, or install a local plugin path"
+                        "`rusty plugin install <url>` is not supported; use `--registry <url>` with a plugin name, or install a local plugin path"
                     );
                 }
                 let mut host = plugin_host_with_configured_security(&config)?;
@@ -5775,7 +5775,7 @@ async fn main() -> Result<()> {
                 let legacy_dirs = crate::config::schema::legacy_plugin_dirs_with_entries(&config);
                 let mut total = 0usize;
                 for legacy in &legacy_dirs {
-                    let moved = zeroclaw::plugins::host::migrate_plugins_dir(legacy, &target)?;
+                    let moved = rusty::plugins::host::migrate_plugins_dir(legacy, &target)?;
                     if moved > 0 {
                         println!(
                             "{}",
@@ -5854,7 +5854,7 @@ fn handle_estop_command(
                         "{}",
                         t(
                             "cli-otp-initialized",
-                            "Initialized OTP secret for ZeroClaw."
+                            "Initialized OTP secret for Rusty."
                         )
                     );
                     println!(
@@ -6014,22 +6014,22 @@ fn write_shell_completion<W: Write>(shell: CompletionShell, writer: &mut W) -> R
     match shell {
         CompletionShell::Bash => {
             generate(shells::Bash, &mut cmd, bin_name.clone(), writer);
-            // Wrap clap's _zeroclaw to inject dynamic config path completion
+            // Wrap clap's _rusty to inject dynamic config path completion
             writeln!(
                 writer,
                 r#"
-# Dynamic completion for zeroclaw config get/set paths
-if type _zeroclaw &>/dev/null; then
+# Dynamic completion for rusty config get/set paths
+if type _rusty &>/dev/null; then
     # Capture the original clap-generated function body so the wrapper
     # can fall back to it without entering an infinite recursion loop.
-    eval "$(declare -f _zeroclaw | sed '1s/_zeroclaw/_zeroclaw_clap_orig/')"
-    _zeroclaw() {{
+    eval "$(declare -f _rusty | sed '1s/_rusty/_rusty_clap_orig/')"
+    _rusty() {{
         local cur="${{COMP_WORDS[COMP_CWORD]}}"
         if [[ "${{COMP_WORDS[*]}}" =~ "config "(get|set)" " ]]; then
-            COMPREPLY=($(compgen -W "$(zeroclaw config complete "$cur" 2>/dev/null)" -- "$cur"))
+            COMPREPLY=($(compgen -W "$(rusty config complete "$cur" 2>/dev/null)" -- "$cur"))
             return
         fi
-        _zeroclaw_clap_orig "$@"
+        _rusty_clap_orig "$@"
     }}
 fi"#
             )?;
@@ -6039,28 +6039,28 @@ fi"#
             writeln!(
                 writer,
                 r#"
-# Dynamic completion for zeroclaw config get/set paths
-complete -c zeroclaw -n '__fish_seen_subcommand_from config; and __fish_seen_subcommand_from get set' \
-    -a '(zeroclaw config complete (commandline -ct) 2>/dev/null)' -f"#
+# Dynamic completion for rusty config get/set paths
+complete -c rusty -n '__fish_seen_subcommand_from config; and __fish_seen_subcommand_from get set' \
+    -a '(rusty config complete (commandline -ct) 2>/dev/null)' -f"#
             )?;
         }
         CompletionShell::Zsh => {
             generate(shells::Zsh, &mut cmd, bin_name.clone(), writer);
-            // Wrap clap's _zeroclaw to inject dynamic config path completion
+            // Wrap clap's _rusty to inject dynamic config path completion
             writeln!(
                 writer,
                 r#"
-# Dynamic completion for zeroclaw config get/set paths
-if (( $+functions[_zeroclaw] )); then
-    functions[_zeroclaw_clap_orig]=$functions[_zeroclaw]
-    _zeroclaw() {{
+# Dynamic completion for rusty config get/set paths
+if (( $+functions[_rusty] )); then
+    functions[_rusty_clap_orig]=$functions[_rusty]
+    _rusty() {{
         if [[ "${{words[*]}}" == *"config "(get|set)* ]] && (( CURRENT > 3 )); then
             local -a props
-            props=(${{(f)"$(zeroclaw config complete "$words[CURRENT]" 2>/dev/null)"}})
+            props=(${{(f)"$(rusty config complete "$words[CURRENT]" 2>/dev/null)"}})
             compadd -a props
             return
         fi
-        _zeroclaw_clap_orig "$@"
+        _rusty_clap_orig "$@"
     }}
 fi"#
             )?;
@@ -6087,18 +6087,18 @@ fn resolve_gateway_addr(config: &Config, port: Option<u16>, host: Option<String>
 /// Log gateway startup message.
 fn log_gateway_start(host: &str, port: u16) {
     if port == 0 {
-        ::zeroclaw_log::record!(
+        ::rusty_log::record!(
             INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note)
                 .with_attrs(::serde_json::json!({"host": host})),
-            "🚀 Starting ZeroClaw Gateway on (random port)"
+            "🚀 Starting Rusty Gateway on (random port)"
         );
     } else {
-        ::zeroclaw_log::record!(
+        ::rusty_log::record!(
             INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+            ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note)
                 .with_attrs(::serde_json::json!({"host": host, "port": port})),
-            "🚀 Starting ZeroClaw Gateway on"
+            "🚀 Starting Rusty Gateway on"
         );
     }
 }
@@ -6118,10 +6118,10 @@ async fn shutdown_gateway(host: &str, port: u16, path_prefix: Option<&str>) -> R
         Ok(response) if response.status().is_success() => Ok(()),
         Ok(response) => {
             let status = response.status();
-            ::zeroclaw_log::record!(
+            ::rusty_log::record!(
                 WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Fail)
+                    .with_outcome(::rusty_log::EventOutcome::Failure)
                     .with_attrs(::serde_json::json!({"endpoint": url, "status": status.as_u16()})),
                 "gateway admin shutdown returned non-success status"
             );
@@ -6130,10 +6130,10 @@ async fn shutdown_gateway(host: &str, port: u16, path_prefix: Option<&str>) -> R
             )))
         }
         Err(e) => {
-            ::zeroclaw_log::record!(
+            ::rusty_log::record!(
                 WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Fail)
+                    .with_outcome(::rusty_log::EventOutcome::Failure)
                     .with_attrs(::serde_json::json!({"endpoint": url, "error": format!("{}", e)})),
                 "gateway admin shutdown: connect failed"
             );
@@ -6156,7 +6156,7 @@ async fn sop_admin_dispatch(cmd: SopCommands, config: &crate::config::Config) ->
     {
         let _ = (cmd, config);
         anyhow::bail!(
-            "`zeroclaw sop approve/deny/pending` requires the agent-runtime build (the gateway client)"
+            "`rusty sop approve/deny/pending` requires the agent-runtime build (the gateway client)"
         )
     }
 }
@@ -6376,10 +6376,10 @@ async fn fetch_paircode(
     };
 
     let response = response.map_err(|e| {
-        ::zeroclaw_log::record!(
+        ::rusty_log::record!(
             WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Fail)
+                .with_outcome(::rusty_log::EventOutcome::Failure)
                 .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
             "gateway paircode fetch: connect failed"
         );
@@ -6393,10 +6393,10 @@ async fn fetch_paircode(
     // state the gateway is in after the revoke attempt.
     let status = response.status();
     let json: serde_json::Value = response.json().await.map_err(|e| {
-        ::zeroclaw_log::record!(
+        ::rusty_log::record!(
             WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Fail)
+                .with_outcome(::rusty_log::EventOutcome::Failure)
                 .with_attrs(
                     ::serde_json::json!({"error": format!("{}", e), "status": status.as_u16()})
                 ),
@@ -6412,10 +6412,10 @@ async fn fetch_paircode(
 
     if json.get("success").and_then(|v| v.as_bool()) != Some(true) {
         if !status.is_success() {
-            ::zeroclaw_log::record!(
+            ::rusty_log::record!(
                 WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Fail)
+                    .with_outcome(::rusty_log::EventOutcome::Failure)
                     .with_attrs(::serde_json::json!({"status": status.as_u16()})),
                 "gateway paircode fetch returned non-success status"
             );
@@ -6469,7 +6469,7 @@ fn paircode_no_code_message(
     match action {
         PaircodeAction::Show => {
             lines.push(
-                "`zeroclaw gateway get-paircode` only displays an existing active code; it does not mint a new one."
+                "`rusty gateway get-paircode` only displays an existing active code; it does not mint a new one."
                     .into(),
             );
             lines.push("To pair another device, run:".into());
@@ -6534,7 +6534,7 @@ fn paircode_command(
     default_port: u16,
     flag: Option<&str>,
 ) -> String {
-    let mut command = "    zeroclaw gateway get-paircode".to_string();
+    let mut command = "    rusty gateway get-paircode".to_string();
     if let Some(flag) = flag {
         command.push(' ');
         command.push_str(flag);
@@ -6565,7 +6565,7 @@ fn indent_paircode_lines(lines: Vec<String>) -> String {
 
 // Interactive CLI input helpers used by `auth paste-token` /
 // `auth setup-token` / `auth paste-redirect`. The dialoguer dep belongs
-// to the binary; auth/mod.rs in zeroclaw-providers shouldn't pull it in,
+// to the binary; auth/mod.rs in rusty-providers shouldn't pull it in,
 // so reads live here and trait flows accept the resulting string.
 
 #[cfg(feature = "agent-runtime")]
@@ -6761,7 +6761,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 }
                 auth::RefreshStatus::NoProfile => {
                     bail!(
-                        "No auth profile found. Run `zeroclaw auth login --model-provider <provider>` first.",
+                        "No auth profile found. Run `rusty auth login --model-provider <provider>` first.",
                     )
                 }
             }
@@ -6928,7 +6928,7 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
 /// allowed, boots but returns the `JoinHandle` of a repeating-WARN nag task so
 /// the caller can abort it on reload; `Ok(None)` means a clean posture.
 fn gate_security_posture(
-    config: &zeroclaw::config::Config,
+    config: &rusty::config::Config,
     allow_degraded: bool,
 ) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
     if config.degraded_security.is_empty() {
@@ -6940,7 +6940,7 @@ fn gate_security_posture(
             "Config contains malformed security-critical sections ({sections}); \
              they were reset to defaults, so the running posture may be weaker \
              than intended. Refusing to serve with a degraded security posture. \
-             Repair these sections in {} and restart — run `zeroclaw config \
+             Repair these sections in {} and restart — run `rusty config \
              migrate` to see the precise error. To boot anyway (e.g. to reach \
              the gateway config editor and repair from there), re-run with \
              `--allow-degraded-security`.",
@@ -6948,20 +6948,20 @@ fn gate_security_posture(
         );
     }
     let config_path = config.config_path.display().to_string();
-    let handle = ::zeroclaw_spawn::spawn!(async move {
+    let handle = ::rusty_spawn::spawn!(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(30));
         loop {
             ticker.tick().await;
-            ::zeroclaw_log::record!(
+            ::rusty_log::record!(
                 WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note)
+                    .with_outcome(::rusty_log::EventOutcome::Unknown)
                     .with_attrs(::serde_json::json!({ "degraded_security": sections })),
                 &format!(
                     "Running with DEGRADED security: sections ({sections}) were reset to \
                      defaults and `--allow-degraded-security` was set. The posture may be \
                      weaker than intended — repair {config_path} and reload \
-                     (SIGUSR1 / `zeroclaw admin reload`) as soon as possible."
+                     (SIGUSR1 / `rusty admin reload`) as soon as possible."
                 )
             );
         }
@@ -6979,8 +6979,8 @@ fn gate_security_posture(
 /// `approval_timeout_action` (default `escalate`, fail-closed).
 #[cfg(feature = "agent-runtime")]
 fn spawn_sop_maintenance(
-    sop_engine: Option<&std::sync::Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
-    sop_audit: Option<&std::sync::Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
+    sop_engine: Option<&std::sync::Arc<std::sync::Mutex<rusty_runtime::sop::SopEngine>>>,
+    sop_audit: Option<&std::sync::Arc<rusty_runtime::sop::SopAuditLogger>>,
     interval_secs: u64,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if interval_secs == 0 {
@@ -6990,8 +6990,8 @@ fn spawn_sop_maintenance(
     let audit = sop_audit.cloned();
     let cron_cache = audit
         .as_ref()
-        .map(|_| zeroclaw_runtime::sop::dispatch::SopCronCache::from_engine(&engine));
-    Some(::zeroclaw_spawn::spawn!(async move {
+        .map(|_| rusty_runtime::sop::dispatch::SopCronCache::from_engine(&engine));
+    Some(::rusty_spawn::spawn!(async move {
         let mut ticker = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut last_cron_check = chrono::Utc::now();
@@ -7008,9 +7008,9 @@ fn spawn_sop_maintenance(
                 continue;
             };
             if !report.is_empty() {
-                ::zeroclaw_log::record!(
+                ::rusty_log::record!(
                     INFO,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note)
                         .with_attrs(::serde_json::json!({
                             "timed_out": report.maintenance.timed_out,
                             "reaped_claims": report.maintenance.reaped_claims,
@@ -7029,7 +7029,7 @@ fn spawn_sop_maintenance(
 #[cfg(feature = "agent-runtime")]
 #[derive(Default)]
 struct SopMaintenanceTickReport {
-    maintenance: zeroclaw_runtime::sop::MaintenanceSummary,
+    maintenance: rusty_runtime::sop::MaintenanceSummary,
     cron_started: usize,
     cron_skipped: usize,
     cron_blocked_unsafe: usize,
@@ -7049,18 +7049,18 @@ impl SopMaintenanceTickReport {
 
 #[cfg(feature = "agent-runtime")]
 async fn run_sop_maintenance_tick(
-    engine: &std::sync::Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>,
-    audit: Option<&std::sync::Arc<zeroclaw_runtime::sop::SopAuditLogger>>,
-    cron_cache: Option<&zeroclaw_runtime::sop::dispatch::SopCronCache>,
+    engine: &std::sync::Arc<std::sync::Mutex<rusty_runtime::sop::SopEngine>>,
+    audit: Option<&std::sync::Arc<rusty_runtime::sop::SopAuditLogger>>,
+    cron_cache: Option<&rusty_runtime::sop::dispatch::SopCronCache>,
     last_cron_check: &mut chrono::DateTime<chrono::Utc>,
 ) -> Option<SopMaintenanceTickReport> {
     let maintenance = match engine.lock() {
         Ok(mut e) => e.run_maintenance_tick(),
         Err(_) => {
-            ::zeroclaw_log::record!(
+            ::rusty_log::record!(
                 WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note)
+                    .with_outcome(::rusty_log::EventOutcome::Unknown),
                 "SOP maintenance tick: engine lock poisoned; skipping this pass"
             );
             return None;
@@ -7073,7 +7073,7 @@ async fn run_sop_maintenance_tick(
     };
 
     if let (Some(audit), Some(cache)) = (audit, cron_cache) {
-        let results = zeroclaw_runtime::sop::dispatch::check_sop_cron_triggers(
+        let results = rusty_runtime::sop::dispatch::check_sop_cron_triggers(
             engine,
             audit,
             cache,
@@ -7082,21 +7082,21 @@ async fn run_sop_maintenance_tick(
         .await;
         for result in &results {
             match result {
-                zeroclaw_runtime::sop::dispatch::DispatchResult::Started { .. } => {
+                rusty_runtime::sop::dispatch::DispatchResult::Started { .. } => {
                     report.cron_started += 1;
                 }
-                zeroclaw_runtime::sop::dispatch::DispatchResult::Skipped { .. } => {
+                rusty_runtime::sop::dispatch::DispatchResult::Skipped { .. } => {
                     report.cron_skipped += 1;
                 }
-                zeroclaw_runtime::sop::dispatch::DispatchResult::BlockedUnsafe { .. } => {
+                rusty_runtime::sop::dispatch::DispatchResult::BlockedUnsafe { .. } => {
                     report.cron_blocked_unsafe += 1;
                 }
-                zeroclaw_runtime::sop::dispatch::DispatchResult::NoMatch => {
+                rusty_runtime::sop::dispatch::DispatchResult::NoMatch => {
                     report.cron_no_match += 1;
                 }
             }
         }
-        zeroclaw_runtime::sop::dispatch::process_headless_results(&results);
+        rusty_runtime::sop::dispatch::process_headless_results(&results);
     }
 
     Some(report)
@@ -7106,7 +7106,7 @@ async fn run_sop_maintenance_tick(
 async fn run_gateway_if_enabled(
     host: &str,
     port: u16,
-    config: zeroclaw::config::Config,
+    config: rusty::config::Config,
     tx: Option<tokio::sync::broadcast::Sender<serde_json::Value>>,
 ) -> anyhow::Result<()> {
     let default_host = config.gateway.host.clone();
@@ -7136,7 +7136,7 @@ async fn run_gateway_if_enabled(
 async fn run_gateway_if_enabled(
     _host: &str,
     _port: u16,
-    _config: zeroclaw::config::Config,
+    _config: rusty::config::Config,
     _tx: Option<tokio::sync::broadcast::Sender<serde_json::Value>>,
 ) -> anyhow::Result<()> {
     anyhow::bail!("Gateway feature is not enabled. Rebuild with --features gateway")
@@ -7164,7 +7164,7 @@ fn gateway_addr_in_use_message(
     let mut lines = vec![
         format!("Port {port} is already in use, so the gateway could not start."),
         String::new(),
-        "A ZeroClaw daemon or another service may already be running on this port.".to_string(),
+        "A Rusty daemon or another service may already be running on this port.".to_string(),
         "Try one of:".to_string(),
         String::new(),
     ];
@@ -7195,7 +7195,7 @@ fn gateway_addr_in_use_message(
 }
 
 fn gateway_restart_recovery_command(host: &str, port: u16, default_host: &str) -> String {
-    let mut command = format!("    zeroclaw gateway start --port {port}");
+    let mut command = format!("    rusty gateway start --port {port}");
     if host != default_host {
         write!(command, " --host {host}").expect("writing to String cannot fail");
     }
@@ -7209,10 +7209,10 @@ fn gateway_paircode_recovery_command(
     default_port: u16,
 ) -> String {
     if host == default_host && port == default_port {
-        return "    zeroclaw gateway get-paircode".to_string();
+        return "    rusty gateway get-paircode".to_string();
     }
 
-    let mut command = format!("    zeroclaw gateway get-paircode --port {port}");
+    let mut command = format!("    rusty gateway get-paircode --port {port}");
     if host != default_host {
         write!(command, " --host {host}").expect("writing to String cannot fail");
     }
@@ -7226,7 +7226,7 @@ fn available_gateway_restart_hint_port(host: &str, port: u16) -> Option<u16> {
         let Some(candidate) = port.checked_add(offset) else {
             break;
         };
-        if std::net::TcpListener::bind(zeroclaw_infra::effective_gateway_bind_socket_addr(
+        if std::net::TcpListener::bind(rusty_infra::effective_gateway_bind_socket_addr(
             host, candidate,
         ))
         .is_ok()
@@ -7250,7 +7250,7 @@ async fn handle_models_set(config: &mut Config, model: &str) -> Result<()> {
             .find(|(_, _, entry)| entry.model.as_ref().map_or(false, |m| !m.trim().is_empty()))
             .ok_or_else(|| {
                 anyhow::Error::msg(
-                    "No model provider configured. Run `zeroclaw config init` first.",
+                    "No model provider configured. Run `rusty config init` first.",
                 )
             })?;
         (entry.0, entry.1.to_string())
@@ -7274,7 +7274,7 @@ async fn handle_models_set(config: &mut Config, model: &str) -> Result<()> {
 /// Dispatch `ModelCommands` variants to their handlers.
 ///
 /// Extracted from `main()` so that the #7087 regression test enters the
-/// same dispatch boundary that `zeroclaw models set <model>` uses.  If
+/// same dispatch boundary that `rusty models set <model>` uses.  If
 /// someone changes the `Set` arm back to the read-only doctor path, the
 /// test will fail.
 #[cfg(feature = "agent-runtime")]
@@ -7393,8 +7393,8 @@ mod tests {
     #[cfg(feature = "agent-runtime")]
     fn gateway_admin_url_prepends_configured_path_prefix() {
         assert_eq!(
-            gateway_admin_url("localhost", 42617, Some("/zeroclaw"), "/admin/paircode/new"),
-            "http://localhost:42617/zeroclaw/admin/paircode/new"
+            gateway_admin_url("localhost", 42617, Some("/rusty"), "/admin/paircode/new"),
+            "http://localhost:42617/rusty/admin/paircode/new"
         );
     }
 
@@ -7402,7 +7402,7 @@ mod tests {
     #[cfg(feature = "agent-runtime")]
     fn onboard_cli_accepts_model_provider_and_api_key_in_quick_mode() {
         let cli = Cli::try_parse_from([
-            "zeroclaw",
+            "rusty",
             "onboard",
             "--model-provider",
             "openrouter",
@@ -7436,7 +7436,7 @@ mod tests {
     #[cfg(feature = "agent-runtime")]
     fn completions_cli_parses_supported_shells() {
         for shell in ["bash", "fish", "zsh", "powershell", "elvish"] {
-            let cli = Cli::try_parse_from(["zeroclaw", "completions", shell])
+            let cli = Cli::try_parse_from(["rusty", "completions", shell])
                 .expect("completions invocation should parse");
             match cli.command {
                 Commands::Completions { .. } => {}
@@ -7453,7 +7453,7 @@ mod tests {
             .expect("completion generation should succeed");
         let script = String::from_utf8(output).expect("completion output should be valid utf-8");
         assert!(
-            script.contains("zeroclaw"),
+            script.contains("rusty"),
             "completion script should reference binary name"
         );
     }
@@ -7466,22 +7466,22 @@ mod tests {
             .expect("completion generation should succeed");
         let script = String::from_utf8(output).expect("completion output should be valid utf-8");
         // The wrapper must capture the original clap-generated function body
-        // (via declare -f) rather than calling _zeroclaw by name, which would
-        // create an infinite recursion loop after _zeroclaw is redefined.
+        // (via declare -f) rather than calling _rusty by name, which would
+        // create an infinite recursion loop after _rusty is redefined.
         assert!(
-            script.contains("declare -f _zeroclaw"),
-            "bash completion should use declare -f to capture the original _zeroclaw function body"
+            script.contains("declare -f _rusty"),
+            "bash completion should use declare -f to capture the original _rusty function body"
         );
         assert!(
-            !script.contains("_zeroclaw_clap_orig() { _zeroclaw \"$@\"; }"),
-            "bash completion must not define _zeroclaw_clap_orig as a simple forwarder to _zeroclaw"
+            !script.contains("_rusty_clap_orig() { _rusty \"$@\"; }"),
+            "bash completion must not define _rusty_clap_orig as a simple forwarder to _rusty"
         );
     }
 
     #[test]
     #[cfg(feature = "agent-runtime")]
     fn onboard_cli_accepts_force_flag() {
-        let cli = Cli::try_parse_from(["zeroclaw", "onboard", "--force"])
+        let cli = Cli::try_parse_from(["rusty", "onboard", "--force"])
             .expect("onboard --force should parse");
 
         match cli.command {
@@ -7494,13 +7494,13 @@ mod tests {
     #[cfg(feature = "agent-runtime")]
     fn onboard_cli_rejects_removed_interactive_flag() {
         // --interactive was removed; onboard auto-detects TTY instead.
-        assert!(Cli::try_parse_from(["zeroclaw", "onboard", "--interactive"]).is_err());
+        assert!(Cli::try_parse_from(["rusty", "onboard", "--interactive"]).is_err());
     }
 
     #[test]
     #[cfg(feature = "agent-runtime")]
     fn onboard_cli_parses_quick_flag() {
-        let cli = Cli::try_parse_from(["zeroclaw", "onboard", "--quick"])
+        let cli = Cli::try_parse_from(["rusty", "onboard", "--quick"])
             .expect("onboard --quick should parse");
 
         match cli.command {
@@ -7513,7 +7513,7 @@ mod tests {
     #[cfg(feature = "agent-runtime")]
     fn gateway_get_paircode_cli_accepts_port_and_host_overrides() {
         let cli = Cli::try_parse_from([
-            "zeroclaw",
+            "rusty",
             "gateway",
             "get-paircode",
             "--new",
@@ -7527,7 +7527,7 @@ mod tests {
         match cli.command {
             Commands::Gateway {
                 gateway_command:
-                    Some(zeroclaw::GatewayCommands::GetPaircode {
+                    Some(rusty::GatewayCommands::GetPaircode {
                         new,
                         rotate,
                         rotate_device,
@@ -7548,12 +7548,12 @@ mod tests {
     #[test]
     #[cfg(feature = "agent-runtime")]
     fn security_status_cli_requires_agent_and_parses_json_form() {
-        let err = Cli::try_parse_from(["zeroclaw", "security", "status"])
+        let err = Cli::try_parse_from(["rusty", "security", "status"])
             .expect_err("security status requires --agent");
         assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
 
         let cli =
-            Cli::try_parse_from(["zeroclaw", "security", "status", "--agent", "ops", "--json"])
+            Cli::try_parse_from(["rusty", "security", "status", "--agent", "ops", "--json"])
                 .expect("security status --agent --json should parse");
         match cli.command {
             Commands::Security {
@@ -7572,17 +7572,17 @@ mod tests {
     #[test]
     #[cfg(feature = "agent-runtime")]
     fn gateway_get_paircode_rotate_flags_parse_and_conflict() {
-        let cli = Cli::try_parse_from(["zeroclaw", "gateway", "get-paircode", "--rotate"])
+        let cli = Cli::try_parse_from(["rusty", "gateway", "get-paircode", "--rotate"])
             .expect("gateway get-paircode --rotate should parse");
         match cli.command {
             Commands::Gateway {
-                gateway_command: Some(zeroclaw::GatewayCommands::GetPaircode { rotate, .. }),
+                gateway_command: Some(rusty::GatewayCommands::GetPaircode { rotate, .. }),
             } => assert!(rotate),
             other => panic!("expected gateway get-paircode command, got {other:?}"),
         }
 
         let cli = Cli::try_parse_from([
-            "zeroclaw",
+            "rusty",
             "gateway",
             "get-paircode",
             "--rotate-device",
@@ -7591,19 +7591,19 @@ mod tests {
         .expect("gateway get-paircode --rotate-device should parse");
         match cli.command {
             Commands::Gateway {
-                gateway_command: Some(zeroclaw::GatewayCommands::GetPaircode { rotate_device, .. }),
+                gateway_command: Some(rusty::GatewayCommands::GetPaircode { rotate_device, .. }),
             } => assert_eq!(rotate_device.as_deref(), Some("dash-1")),
             other => panic!("expected gateway get-paircode command, got {other:?}"),
         }
 
         assert!(
-            Cli::try_parse_from(["zeroclaw", "gateway", "get-paircode", "--new", "--rotate"])
+            Cli::try_parse_from(["rusty", "gateway", "get-paircode", "--new", "--rotate"])
                 .is_err(),
             "--new and --rotate must conflict"
         );
         assert!(
             Cli::try_parse_from([
-                "zeroclaw",
+                "rusty",
                 "gateway",
                 "get-paircode",
                 "--rotate",
@@ -7653,8 +7653,8 @@ mod tests {
         );
 
         assert!(msg.contains("only displays an existing active code; it does not mint"));
-        assert!(msg.contains("zeroclaw gateway get-paircode --new"));
-        assert!(msg.contains("zeroclaw gateway get-paircode --rotate"));
+        assert!(msg.contains("rusty gateway get-paircode --new"));
+        assert!(msg.contains("rusty gateway get-paircode --rotate"));
         assert!(msg.contains("open http://127.0.0.1:42617"));
     }
 
@@ -7673,10 +7673,10 @@ mod tests {
         );
 
         assert!(
-            msg.contains("zeroclaw gateway get-paircode --new --port 9001 --host 192.168.1.20")
+            msg.contains("rusty gateway get-paircode --new --port 9001 --host 192.168.1.20")
         );
         assert!(
-            msg.contains("zeroclaw gateway get-paircode --rotate --port 9001 --host 192.168.1.20")
+            msg.contains("rusty gateway get-paircode --rotate --port 9001 --host 192.168.1.20")
         );
         assert!(msg.contains("open http://192.168.1.20:9001"));
     }
@@ -7694,8 +7694,8 @@ mod tests {
             None,
         );
 
-        assert!(msg.contains("zeroclaw gateway get-paircode --new\n"));
-        assert!(msg.contains("zeroclaw gateway get-paircode --rotate\n"));
+        assert!(msg.contains("rusty gateway get-paircode --new\n"));
+        assert!(msg.contains("rusty gateway get-paircode --rotate\n"));
         assert!(!msg.contains("--port 9001"));
         assert!(!msg.contains("--host 192.168.1.20"));
     }
@@ -7715,7 +7715,7 @@ mod tests {
         );
 
         assert!(msg.contains("did not mint a new pairing code"));
-        assert!(msg.contains("zeroclaw gateway get-paircode --rotate"));
+        assert!(msg.contains("rusty gateway get-paircode --rotate"));
     }
 
     #[test]
@@ -7731,8 +7731,8 @@ mod tests {
 
         assert!(msg.contains("Port 42617 is already in use"));
         assert!(msg.contains("open http://127.0.0.1:42617"));
-        assert!(msg.contains("zeroclaw gateway get-paircode\n"));
-        assert!(msg.contains("zeroclaw gateway start --port 42618"));
+        assert!(msg.contains("rusty gateway get-paircode\n"));
+        assert!(msg.contains("rusty gateway start --port 42618"));
         assert!(msg.contains("lsof -nP -iTCP:42617 -sTCP:LISTEN"));
     }
 
@@ -7743,8 +7743,8 @@ mod tests {
             gateway_addr_in_use_message("0.0.0.0", 9001, &default.host, default.port, Some(9002));
 
         assert!(!msg.contains("open http://127.0.0.1:42617"));
-        assert!(msg.contains("zeroclaw gateway get-paircode --port 9001 --host 0.0.0.0"));
-        assert!(msg.contains("zeroclaw gateway start --port 9002 --host 0.0.0.0"));
+        assert!(msg.contains("rusty gateway get-paircode --port 9001 --host 0.0.0.0"));
+        assert!(msg.contains("rusty gateway start --port 9002 --host 0.0.0.0"));
         assert!(msg.contains("lsof -nP -iTCP:9001 -sTCP:LISTEN"));
     }
 
@@ -7754,8 +7754,8 @@ mod tests {
         let msg =
             gateway_addr_in_use_message("127.0.0.1", 42617, &default.host, default.port, None);
 
-        assert!(msg.contains("zeroclaw gateway get-paircode\n"));
-        assert!(!msg.contains("zeroclaw gateway start --port"));
+        assert!(msg.contains("rusty gateway get-paircode\n"));
+        assert!(!msg.contains("rusty gateway start --port"));
         assert!(msg.contains("lsof -nP -iTCP:42617 -sTCP:LISTEN"));
     }
 
@@ -7776,11 +7776,11 @@ mod tests {
         );
 
         assert!(
-            !msg.contains(&format!("zeroclaw gateway start --port {}", port + 1)),
+            !msg.contains(&format!("rusty gateway start --port {}", port + 1)),
             "{msg}"
         );
         assert!(
-            msg.contains(&format!("zeroclaw gateway start --port {available_port}")),
+            msg.contains(&format!("rusty gateway start --port {available_port}")),
             "{msg}"
         );
     }
@@ -7790,7 +7790,7 @@ mod tests {
         let msg = gateway_addr_in_use_message("192.168.1.20", 9001, "192.168.1.20", 9001, None);
 
         assert!(msg.contains("open http://192.168.1.20:9001"));
-        assert!(msg.contains("zeroclaw gateway get-paircode\n"));
+        assert!(msg.contains("rusty gateway get-paircode\n"));
         assert!(!msg.contains("get-paircode --port 9001"));
     }
 
@@ -7808,7 +7808,7 @@ mod tests {
 
     #[test]
     fn gateway_bind_addr_resolver_accepts_bracketed_ipv6_hosts() {
-        let addr = zeroclaw_infra::effective_gateway_bind_socket_addr("[::1]", 9001);
+        let addr = rusty_infra::effective_gateway_bind_socket_addr("[::1]", 9001);
 
         assert_eq!(addr.port(), 9001);
         assert!(addr.is_ipv6());
@@ -7857,7 +7857,7 @@ mod tests {
     fn onboard_cli_quick_and_channels_only_conflict() {
         // --quick and --channels-only should both parse at the CLI level
         // (the conflict is checked at runtime), but we verify both flags parse.
-        let cli = Cli::try_parse_from(["zeroclaw", "onboard", "--quick", "--channels-only"]);
+        let cli = Cli::try_parse_from(["rusty", "onboard", "--quick", "--channels-only"]);
         assert!(
             cli.is_ok(),
             "--quick --channels-only should parse at CLI level"
@@ -7867,7 +7867,7 @@ mod tests {
     #[test]
     #[cfg(feature = "agent-runtime")]
     fn onboard_cli_bare_parses() {
-        let cli = Cli::try_parse_from(["zeroclaw", "onboard"]).expect("bare onboard should parse");
+        let cli = Cli::try_parse_from(["rusty", "onboard"]).expect("bare onboard should parse");
 
         match cli.command {
             Commands::Onboard { section, .. } => assert!(section.is_none()),
@@ -7883,8 +7883,8 @@ mod tests {
         // section's `as_str()` keys (snake_case) verbatim, set via
         // `#[command(name = $key)]` inside the `sections!` macro that
         // also defines the enum.
-        for w in zeroclaw_config::sections::QUICKSTART_SECTIONS {
-            let cli = Cli::try_parse_from(["zeroclaw", "onboard", w.as_str()])
+        for w in rusty_config::sections::QUICKSTART_SECTIONS {
+            let cli = Cli::try_parse_from(["rusty", "onboard", w.as_str()])
                 .unwrap_or_else(|_| panic!("onboard {} should parse", w.as_str()));
             match cli.command {
                 Commands::Onboard { section, .. } => assert_eq!(section, Some(*w)),
@@ -7898,17 +7898,17 @@ mod tests {
     fn homebrew_onboard_config_dir_detects_cellar_paths() {
         assert_eq!(
             resolve_homebrew_onboard_config_dir(
-                Path::new("/opt/homebrew/Cellar/zeroclaw/0.8.0/bin/zeroclaw"),
+                Path::new("/opt/homebrew/Cellar/rusty/0.8.0/bin/rusty"),
                 |_| None,
             ),
-            Some(PathBuf::from("/opt/homebrew/var/zeroclaw")),
+            Some(PathBuf::from("/opt/homebrew/var/rusty")),
         );
         assert_eq!(
             resolve_homebrew_onboard_config_dir(
-                Path::new("/usr/local/Cellar/zeroclaw/0.8.0/bin/zeroclaw"),
+                Path::new("/usr/local/Cellar/rusty/0.8.0/bin/rusty"),
                 |_| None,
             ),
-            Some(PathBuf::from("/usr/local/var/zeroclaw")),
+            Some(PathBuf::from("/usr/local/var/rusty")),
         );
     }
 
@@ -7918,27 +7918,27 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let prefix = temp.path().join("homebrew");
         std::fs::create_dir_all(prefix.join("Cellar")).expect("create Cellar marker");
-        let exe = prefix.join("bin/zeroclaw");
+        let exe = prefix.join("bin/rusty");
 
         assert_eq!(
             resolve_homebrew_onboard_config_dir(&exe, |_| None),
-            Some(prefix.join("var/zeroclaw")),
+            Some(prefix.join("var/rusty")),
         );
     }
 
     #[test]
     #[cfg(feature = "agent-runtime")]
     fn homebrew_onboard_config_dir_preserves_explicit_runtime_paths() {
-        let exe = Path::new("/opt/homebrew/Cellar/zeroclaw/0.8.0/bin/zeroclaw");
+        let exe = Path::new("/opt/homebrew/Cellar/rusty/0.8.0/bin/rusty");
 
         for var in [
-            "ZEROCLAW_CONFIG_DIR",
-            "ZEROCLAW_DATA_DIR",
-            "ZEROCLAW_WORKSPACE",
+            "RUSTY_CONFIG_DIR",
+            "RUSTY_DATA_DIR",
+            "RUSTY_WORKSPACE",
         ] {
             assert_eq!(
                 resolve_homebrew_onboard_config_dir(exe, |name| {
-                    (name == var).then(|| "/tmp/zeroclaw-explicit".to_string())
+                    (name == var).then(|| "/tmp/rusty-explicit".to_string())
                 }),
                 None,
                 "{var} should take precedence over Homebrew detection",
@@ -7949,11 +7949,11 @@ mod tests {
     #[test]
     #[cfg(feature = "agent-runtime")]
     fn homebrew_onboard_config_dir_treats_workspace_whitespace_as_explicit() {
-        let exe = Path::new("/opt/homebrew/Cellar/zeroclaw/0.8.0/bin/zeroclaw");
+        let exe = Path::new("/opt/homebrew/Cellar/rusty/0.8.0/bin/rusty");
 
         assert_eq!(
             resolve_homebrew_onboard_config_dir(exe, |name| {
-                (name == "ZEROCLAW_WORKSPACE").then(|| "   ".to_string())
+                (name == "RUSTY_WORKSPACE").then(|| "   ".to_string())
             }),
             None,
         );
@@ -7962,7 +7962,7 @@ mod tests {
     #[test]
     #[cfg(feature = "agent-runtime")]
     fn apply_homebrew_onboard_config_dir_sets_detected_config_dir() {
-        let exe = Path::new("/opt/homebrew/Cellar/zeroclaw/0.8.0/bin/zeroclaw");
+        let exe = Path::new("/opt/homebrew/Cellar/rusty/0.8.0/bin/rusty");
         let mut applied = None;
 
         let detected = apply_homebrew_onboard_config_dir_with(
@@ -7971,12 +7971,12 @@ mod tests {
             |name, value| applied = Some((name, value.to_path_buf())),
         );
 
-        assert_eq!(detected, Some(PathBuf::from("/opt/homebrew/var/zeroclaw")));
+        assert_eq!(detected, Some(PathBuf::from("/opt/homebrew/var/rusty")));
         assert_eq!(
             applied,
             Some((
-                "ZEROCLAW_CONFIG_DIR",
-                PathBuf::from("/opt/homebrew/var/zeroclaw"),
+                "RUSTY_CONFIG_DIR",
+                PathBuf::from("/opt/homebrew/var/rusty"),
             )),
         );
     }
@@ -7984,12 +7984,12 @@ mod tests {
     #[test]
     #[cfg(feature = "agent-runtime")]
     fn apply_homebrew_onboard_config_dir_skips_explicit_config_dir() {
-        let exe = Path::new("/opt/homebrew/Cellar/zeroclaw/0.8.0/bin/zeroclaw");
+        let exe = Path::new("/opt/homebrew/Cellar/rusty/0.8.0/bin/rusty");
         let mut applied = None;
 
         let detected = apply_homebrew_onboard_config_dir_with(
             exe,
-            |name| (name == "ZEROCLAW_CONFIG_DIR").then(|| "/tmp/zeroclaw".to_string()),
+            |name| (name == "RUSTY_CONFIG_DIR").then(|| "/tmp/rusty".to_string()),
             |name, value| applied = Some((name, value.to_path_buf())),
         );
 
@@ -8000,7 +8000,7 @@ mod tests {
     #[test]
     #[cfg(feature = "agent-runtime")]
     fn cli_parses_estop_default_engage() {
-        let cli = Cli::try_parse_from(["zeroclaw", "estop"]).expect("estop command should parse");
+        let cli = Cli::try_parse_from(["rusty", "estop"]).expect("estop command should parse");
 
         match cli.command {
             Commands::Estop {
@@ -8021,7 +8021,7 @@ mod tests {
     #[test]
     #[cfg(feature = "agent-runtime")]
     fn cli_parses_estop_resume_domain() {
-        let cli = Cli::try_parse_from(["zeroclaw", "estop", "resume", "--domain", "*.chase.com"])
+        let cli = Cli::try_parse_from(["rusty", "estop", "resume", "--domain", "*.chase.com"])
             .expect("estop resume command should parse");
 
         match cli.command {
@@ -8037,7 +8037,7 @@ mod tests {
     #[cfg(feature = "agent-runtime")]
     fn agent_command_parses_with_temperature() {
         let cli = Cli::try_parse_from([
-            "zeroclaw",
+            "rusty",
             "agent",
             "--agent",
             "morning-shift",
@@ -8058,7 +8058,7 @@ mod tests {
     #[cfg(feature = "agent-runtime")]
     fn agent_command_parses_without_temperature() {
         let cli = Cli::try_parse_from([
-            "zeroclaw",
+            "rusty",
             "agent",
             "--agent",
             "morning-shift",
@@ -8079,7 +8079,7 @@ mod tests {
     #[cfg(feature = "agent-runtime")]
     fn agent_command_parses_session_state_file() {
         let cli = Cli::try_parse_from([
-            "zeroclaw",
+            "rusty",
             "agent",
             "--agent",
             "morning-shift",
@@ -8157,7 +8157,7 @@ mod tests {
         );
 
         let known_paths: Vec<String> = config.prop_fields().into_iter().map(|f| f.name).collect();
-        let api_key_path = zeroclaw_config::helpers::resolve_field_path(
+        let api_key_path = rusty_config::helpers::resolve_field_path(
             &known_paths,
             "providers.models.deepseek.default.api-key",
         );
@@ -8226,12 +8226,12 @@ mod tests {
         // Mirror the CLI `config set` path exactly: resolve, materialize the
         // map key, then re-resolve so the now-present alias field is found.
         let known: Vec<String> = config.prop_fields().into_iter().map(|f| f.name).collect();
-        let mut path = zeroclaw_config::helpers::resolve_field_path(&known, raw);
+        let mut path = rusty_config::helpers::resolve_field_path(&known, raw);
         let created = ensure_map_key_for_prop_path(&mut config, &path)
             .expect("known typed transcription provider path should be materialized");
         assert!(created, "missing transcription alias should be created");
         let known: Vec<String> = config.prop_fields().into_iter().map(|f| f.name).collect();
-        path = zeroclaw_config::helpers::resolve_field_path(&known, &path);
+        path = rusty_config::helpers::resolve_field_path(&known, &path);
 
         config
             .set_prop_persistent(&path, "whisper-large-v3")
@@ -8265,9 +8265,9 @@ mod tests {
     #[cfg(feature = "agent-runtime")]
     async fn sop_maintenance_tick_dispatches_cached_cron_triggers() {
         use std::sync::{Arc, Mutex};
-        use zeroclaw_config::schema::{MemoryConfig, SopConfig};
-        use zeroclaw_memory::traits::Memory;
-        use zeroclaw_runtime::sop::{
+        use rusty_config::schema::{MemoryConfig, SopConfig};
+        use rusty_memory::traits::Memory;
+        use rusty_runtime::sop::{
             Sop, SopEngine, SopExecutionMode, SopPriority, SopStep, SopStepKind, SopTrigger,
         };
 
@@ -8304,9 +8304,9 @@ mod tests {
             ..MemoryConfig::default()
         };
         let memory: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
-        let audit = Arc::new(zeroclaw_runtime::sop::SopAuditLogger::new(memory));
-        let cache = zeroclaw_runtime::sop::dispatch::SopCronCache::from_engine(&engine);
+            Arc::from(rusty_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        let audit = Arc::new(rusty_runtime::sop::SopAuditLogger::new(memory));
+        let cache = rusty_runtime::sop::dispatch::SopCronCache::from_engine(&engine);
 
         let mut last_cron_check = chrono::Utc::now() - chrono::Duration::minutes(2);
         let report =

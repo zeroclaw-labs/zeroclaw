@@ -1,1 +1,1 @@
-pub use zeroclaw_tools::mcp_client::*;
+pub use rusty_tools::mcp_client::*;

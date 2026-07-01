@@ -1,6 +1,6 @@
 # Config pane
 
-zerocode's **Config** pane is the way to configure a running ZeroClaw. Each
+zerocode's **Config** pane is the way to configure a running Rusty. Each
 setting has a typed control, validation, and an inline explanation of what it
 does, and most settings apply live without a daemon restart. Open it from any
 zerocode session and edit settings there rather than hand editing the config

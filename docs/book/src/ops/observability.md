@@ -1,6 +1,6 @@
 # Logs & observability
 
-Every event ZeroClaw emits flows through one crate: `zeroclaw-log`. The crate
+Every event Rusty emits flows through one crate: `rusty-log`. The crate
 owns the on-disk JSONL schema, the in-process broadcast stream the dashboard
 reads, the bridge to the typed `Observer` (Prometheus / OTel), and the
 macros (`record!`, `scope!`, `spawn!`) that subsystems call.
@@ -14,7 +14,7 @@ Defaults: `log_persistence = "rolling"`, `log_persistence_max_entries = 200`,
 `log_tool_io = "redacted"`, `log_tool_io_truncate_bytes = 40960`,
 `log_llm_request_payload = "off"`. A fresh
 install produces a 200-event rolling JSONL at
-`~/.zeroclaw/data/state/runtime-trace.jsonl`, and the dashboard's Logs page
+`~/.rusty/data/state/runtime-trace.jsonl`, and the dashboard's Logs page
 works without further configuration.
 
 `log_persistence = "none"` disables persistence entirely. The broadcast
@@ -23,7 +23,7 @@ events; only the JSONL writer is gated.
 
 ### Archive rotation (`log_persistence = "rotating"`)
 
-`rotating` persists every event like `full`, but ZeroClaw manages the active
+`rotating` persists every event like `full`, but Rusty manages the active
 file: it is rotated to a timestamped archive on a size and/or daily boundary,
 and old archives are pruned by count and age. This differs from `rolling`,
 which trims old entries out of the active file; rotated events are preserved in
@@ -65,7 +65,7 @@ unchanged.
 
 `log_llm_request_payload` controls whether the `llm_request` event records the
 outbound prompt and conversation in addition to its `messages_count`. It is
-**off by default** and is a privacy-sensitive surface: when enabled, ZeroClaw
+**off by default** and is a privacy-sensitive surface: when enabled, Rusty
 persists the full system prompt plus the entire conversation history on every
 turn.
 
@@ -87,7 +87,7 @@ JSONL: one event per line, UTF-8, `0o600` permissions on Unix. Every
 line is `sync_data`'d after write, the line is durable before the
 emitting code returns.
 
-Line shape mirrors `zeroclaw_log::event::LogEvent`. Top-level keys:
+Line shape mirrors `rusty_log::event::LogEvent`. Top-level keys:
 
 | Key | Type | Notes |
 | --- | --- | --- |
@@ -98,19 +98,19 @@ Line shape mirrors `zeroclaw_log::event::LogEvent`. Top-level keys:
 | `event.category` | string | `agent`, `channel`, `cron`, `memory`, `tool`, `provider`, `session`, `system`, or `internal`. |
 | `event.action` | string | Stable identifier (`llm_request`, `channel_message_inbound`, …). |
 | `event.outcome` | string \| omitted | `success`, `failure`, `unknown` (omitted when `unknown`). |
-| `service.name` | string | Constant `"zeroclaw"`. |
+| `service.name` | string | Constant `"rusty"`. |
 | `service.version` | string | Crate version of the running daemon. |
 | `trace_id` | hex string \| omitted | Per-turn correlation. One agent turn = one trace_id. |
 | `span_id` | hex string \| omitted | Sub-span within a turn. |
-| `zeroclaw.*` | flat string map | Alias-bound attribution (see below). |
+| `rusty.*` | flat string map | Alias-bound attribution (see below). |
 | `message` | string \| omitted | Human-readable line body. |
 | `attributes` | object \| omitted | Free-form per-action payload. |
 | `schema_version` | u8 | Currently `2`. v1 rows migrate in-place on startup. |
 
-### `zeroclaw.*` attribution
+### `rusty.*` attribution
 
 The Rust source of truth is `ATTRIBUTION_FIELDS` + `COMPOSITE_PREFIXES`
-in `crates/zeroclaw-log/src/event.rs`. The `/api/logs` response carries
+in `crates/rusty-log/src/event.rs`. The `/api/logs` response carries
 the canonical list as `attribution_keys`; fetch it instead of
 hard-coding.
 
@@ -152,16 +152,16 @@ Examples:
 
 ```sh
 # All WARN+ events since the daemon started.
-curl "$ZEROCLAW_GATEWAY/api/logs?severity_min=13"
+curl "$RUSTY_GATEWAY/api/logs?severity_min=13"
 
 # A specific agent's events:
-curl "$ZEROCLAW_GATEWAY/api/logs?agent_alias=glados"
+curl "$RUSTY_GATEWAY/api/logs?agent_alias=glados"
 
 # Discord traffic for one bot:
-curl "$ZEROCLAW_GATEWAY/api/logs?channel=discord.glados"
+curl "$RUSTY_GATEWAY/api/logs?channel=discord.glados"
 
 # A single agent turn:
-curl "$ZEROCLAW_GATEWAY/api/logs?trace_id=<value-from-a-prior-event>"
+curl "$RUSTY_GATEWAY/api/logs?trace_id=<value-from-a-prior-event>"
 ```
 
 </div>
@@ -179,10 +179,10 @@ extra round-trip.
 
 The JSONL schema is an OTel-logs + ECS hybrid: `@timestamp`,
 `severity_number` + `severity_text`, `event.{category,action,outcome}`,
-`service.{name,version}`, `attributes`, plus the `zeroclaw.*` vendor
+`service.{name,version}`, `attributes`, plus the `rusty.*` vendor
 namespace. Most log viewers ingest it with little or no transform.
 Replace `<install>` with the absolute path to your install dir in the
-examples below (typically `~/.zeroclaw` expanded).
+examples below (typically `~/.rusty` expanded).
 
 ### Grafana Loki
 
@@ -191,17 +191,17 @@ they're filterable in Grafana:
 
 ```yaml
 scrape_configs:
-  - job_name: zeroclaw
+  - job_name: rusty
     static_configs:
       - targets: [localhost]
         labels:
-          job: zeroclaw
+          job: rusty
           __path__: <install>/data/state/runtime-trace.jsonl
     pipeline_stages:
       - json:
           expressions:
-            agent: zeroclaw.agent_alias
-            channel: zeroclaw.channel
+            agent: rusty.agent_alias
+            channel: rusty.channel
             level: severity_text
       - labels:
           agent:
@@ -219,7 +219,7 @@ sink afterward (Tempo, Honeycomb, Datadog, etc.):
 
 ```yaml
 receivers:
-  filelog/zeroclaw:
+  filelog/rusty:
     include: [<install>/data/state/runtime-trace.jsonl]
     operators:
       - type: json_parser
@@ -280,19 +280,19 @@ volume governor for genuine errors.
 
 ## Files of interest
 
-- `crates/zeroclaw-log/src/event.rs`: the canonical `LogEvent` shape.
-- `crates/zeroclaw-log/src/layer.rs`: the `tracing-subscriber` Layer
+- `crates/rusty-log/src/event.rs`: the canonical `LogEvent` shape.
+- `crates/rusty-log/src/layer.rs`: the `tracing-subscriber` Layer
   that captures every `tracing::*` call and feeds the pipeline.
-- `crates/zeroclaw-log/src/macro.rs`: `record!`, `scope!`, `spawn!`.
-- `crates/zeroclaw-log/src/writer.rs`: append, rolling trim, and archive
+- `crates/rusty-log/src/macro.rs`: `record!`, `scope!`, `spawn!`.
+- `crates/rusty-log/src/writer.rs`: append, rolling trim, and archive
   rotation.
-- `crates/zeroclaw-log/src/reader.rs`: `/api/logs` reader.
-- `crates/zeroclaw-log/src/config.rs`: `StoragePolicy`, `ToolIoPolicy`,
+- `crates/rusty-log/src/reader.rs`: `/api/logs` reader.
+- `crates/rusty-log/src/config.rs`: `StoragePolicy`, `ToolIoPolicy`,
   `ResolvedPolicy`.
-- `crates/zeroclaw-log/src/migrate.rs`: schema-1 → schema-2 streaming
+- `crates/rusty-log/src/migrate.rs`: schema-1 → schema-2 streaming
   migration.
-- `crates/zeroclaw-log/src/observer_bridge.rs`: typed `Observer`
+- `crates/rusty-log/src/observer_bridge.rs`: typed `Observer`
   projection for Prometheus / OTel consumers.
-- `crates/zeroclaw-gateway/src/api_logs.rs`: the HTTP adapter.
+- `crates/rusty-gateway/src/api_logs.rs`: the HTTP adapter.
 
 Touch the source before you trust the prose on this page.

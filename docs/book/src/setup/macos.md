@@ -15,12 +15,12 @@ That is the whole install. Run it from a clone, or pipe it from `curl`:
 #### sh
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh | bash
 ```
 
 </div>
 
-The installer picks a prebuilt binary or builds from source (interactive by default), installs to `~/.cargo/bin/zeroclaw`, and offers to run [`zeroclaw quickstart`](../getting-started/quickstart.md) for first-time setup. Pass `--help` for the full flag reference, or `--skip-quickstart` to install only.
+The installer picks a prebuilt binary or builds from source (interactive by default), installs to `~/.cargo/bin/rusty`, and offers to run [`rusty quickstart`](../getting-started/quickstart.md) for first-time setup. Pass `--help` for the full flag reference, or `--skip-quickstart` to install only.
 
 ### Homebrew
 
@@ -29,21 +29,21 @@ The installer picks a prebuilt binary or builds from source (interactive by defa
 #### sh
 
 ```sh
-brew install zeroclaw
+brew install rusty
 ```
 
 </div>
 
-Gets you `brew services` integration. Binary lives at `$HOMEBREW_PREFIX/bin/zeroclaw`.
+Gets you `brew services` integration. Binary lives at `$HOMEBREW_PREFIX/bin/rusty`.
 
-**Workspace location gotcha:** with Homebrew, the service user and the CLI user may be different, so the workspace lives at `$HOMEBREW_PREFIX/var/zeroclaw/` rather than `~/.zeroclaw/`. Point CLI invocations at the same workspace:
+**Workspace location gotcha:** with Homebrew, the service user and the CLI user may be different, so the workspace lives at `$HOMEBREW_PREFIX/var/rusty/` rather than `~/.rusty/`. Point CLI invocations at the same workspace:
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-export ZEROCLAW_WORKSPACE="$HOMEBREW_PREFIX/var/zeroclaw"
+export RUSTY_WORKSPACE="$HOMEBREW_PREFIX/var/rusty"
 ```
 
 </div>
@@ -68,21 +68,21 @@ Most features work with a stock macOS install. Optional extras:
 #### sh
 
 ```sh
-zeroclaw service install   # writes ~/Library/LaunchAgents/com.zeroclaw.daemon.plist
-zeroclaw service start
-zeroclaw service status
+rusty service install   # writes ~/Library/LaunchAgents/com.rusty.daemon.plist
+rusty service start
+rusty service status
 ```
 
 </div>
 
-Logs go to `~/.zeroclaw/logs/` (Homebrew installs: `$HOMEBREW_PREFIX/var/zeroclaw/logs/`):
+Logs go to `~/.rusty/logs/` (Homebrew installs: `$HOMEBREW_PREFIX/var/rusty/logs/`):
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-tail -f ~/.zeroclaw/logs/daemon.stdout.log
+tail -f ~/.rusty/logs/daemon.stdout.log
 ```
 
 </div>
@@ -94,8 +94,8 @@ For Homebrew installs, prefer:
 #### sh
 
 ```sh
-brew services start zeroclaw
-brew services info zeroclaw
+brew services start rusty
+brew services info rusty
 ```
 
 </div>
@@ -113,8 +113,8 @@ Re-run the installer, it detects the existing install and upgrades in place:
 #### sh
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/install.sh | bash -s -- --skip-quickstart
-zeroclaw service restart
+curl -fsSL https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh | bash -s -- --skip-quickstart
+rusty service restart
 ```
 
 </div>
@@ -126,10 +126,10 @@ Or from a clone:
 #### sh
 
 ```sh
-cd /path/to/zeroclaw
+cd /path/to/rusty
 git pull
 ./install.sh --skip-quickstart
-zeroclaw service restart
+rusty service restart
 ```
 
 </div>
@@ -141,8 +141,8 @@ If installed via Homebrew instead:
 #### sh
 
 ```sh
-brew update && brew upgrade zeroclaw
-brew services restart zeroclaw
+brew update && brew upgrade rusty
+brew services restart rusty
 ```
 
 </div>
@@ -155,14 +155,14 @@ brew services restart zeroclaw
 
 ```sh
 # stop and unregister the service
-zeroclaw service stop
-zeroclaw service uninstall
+rusty service stop
+rusty service uninstall
 
 # Homebrew
-brew uninstall zeroclaw
+brew uninstall rusty
 
 # bootstrap / cargo
-rm ~/.cargo/bin/zeroclaw
+rm ~/.cargo/bin/rusty
 ```
 
 </div>
@@ -175,17 +175,17 @@ Remove config and workspace (optional: this deletes conversation history):
 
 ```sh
 # Homebrew workspace
-rm -rf "$HOMEBREW_PREFIX/var/zeroclaw"
+rm -rf "$HOMEBREW_PREFIX/var/rusty"
 
-# Default workspace (includes logs at ~/.zeroclaw/logs)
-rm -rf ~/.zeroclaw ~/.config/zeroclaw
+# Default workspace (includes logs at ~/.rusty/logs)
+rm -rf ~/.rusty ~/.config/rusty
 ```
 
 </div>
 
 ## Gotchas
 
-- **Homebrew config path mismatch.** The `brew services` daemon reads config from `$HOMEBREW_PREFIX/var/zeroclaw/`, not `~/.zeroclaw/`. If your service is reading stale config, check which one the daemon sees and set `ZEROCLAW_WORKSPACE` accordingly.
+- **Homebrew config path mismatch.** The `brew services` daemon reads config from `$HOMEBREW_PREFIX/var/rusty/`, not `~/.rusty/`. If your service is reading stale config, check which one the daemon sees and set `RUSTY_WORKSPACE` accordingly.
 - **First launch of the browser tool** downloads Chromium (~150 MB) via Playwright.
 - **Apple Silicon** and **Intel** builds are both released. The bootstrap script auto-detects. Homebrew auto-selects.
 

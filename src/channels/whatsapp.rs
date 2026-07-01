@@ -1,1 +1,1 @@
-pub use zeroclaw_channels::whatsapp::*;
+pub use rusty_channels::whatsapp::*;

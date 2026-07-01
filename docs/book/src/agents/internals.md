@@ -24,7 +24,7 @@ SubAgent spawns enforce the rule that a child cannot escalate beyond its parent.
 
 ## Memory model
 
-Each agent has its own `Arc<dyn Memory>` instance. The factory (`zeroclaw_memory::create_memory_for_agent`) dispatches by backend kind:
+Each agent has its own `Arc<dyn Memory>` instance. The factory (`rusty_memory::create_memory_for_agent`) dispatches by backend kind:
 
 - **SQLite / Postgres / Lucid**: shared install-wide store. The `agents` table maps alias → UUID, and the `memories` table carries `agent_id` referencing that UUID. The factory wraps the inner backend in `AgentScopedMemory`, which stamps the bound agent's UUID on every store via `store_with_agent` and filters every recall via `recall_for_agents` with the resolved allowlist.
 - **Markdown**: per-agent dir. Each agent's `MarkdownMemory` writes to `<install>/agents/<alias>/workspace/MEMORY.md` and `memory/YYYY-MM-DD.md`. Cross-agent recall is composed by `AgentScopedMarkdownMemory`, which holds the bound agent's `MarkdownMemory` plus a peer set of `(alias, MarkdownMemory)` pairs and unions their results with `[<alias>] ` attribution prefixes on each row.
@@ -40,4 +40,4 @@ Cross-backend cross-agent memory is not supported: the schema validator at confi
 3. Pre-delete archive and restore.
 4. Per-agent secret namespacing: there is a single workspace-wide `SecretStore`.
 5. Lucid wire-format extensions for cross-agent scoping.
-6. A dedicated `zeroclaw agents` management CLI for creating/deleting/listing agents.
+6. A dedicated `rusty agents` management CLI for creating/deleting/listing agents.

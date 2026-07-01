@@ -3,8 +3,8 @@
 > Starting v0.7.0 · Type: Governance · Rev. 5
 >
 > **Canonical reference** · Ratified by the team · Rev. 5
-> Original governance discussion: [#5577](https://github.com/zeroclaw-labs/zeroclaw/issues/5577)
-> Follow-up work-lane and label-governance policy: [#6808](https://github.com/zeroclaw-labs/zeroclaw/issues/6808)
+> Original governance discussion: [#5577](https://github.com/dimaneuron/rusty/issues/5577)
+> Follow-up work-lane and label-governance policy: [#6808](https://github.com/dimaneuron/rusty/issues/6808)
 
 ---
 
@@ -58,7 +58,7 @@ Every project without an intentional coordination system develops an accidental 
 
 This is not a criticism of anyone's effort. It is a description of what happens by default. The solution is not more process. It is the right process, applied at the right level for the size and maturity of the team.
 
-ZeroClaw needs three things:
+Rusty needs three things:
 
 1. **A pipeline** for turning ideas into shipped code, with visible stages and clear gates at each transition
 2. **A maintained discussion lane** for community questions, ideas, showcases, and early exploration that are not ready for the pipeline yet, without losing them or cluttering the active work
@@ -372,7 +372,7 @@ Team membership is recorded in two places:
 
 **`CONTRIBUTORS.md`** at the repository root: a public record of everyone who has contributed, organized by tier. Updated by Core Team members as contributors are recognized.
 
-**GitHub Teams** in the organization settings: `zeroclaw-core` and `zeroclaw-contributors` teams, referenced in CODEOWNERS and used for notification routing.
+**GitHub Teams** in the organization settings: `rusty-core` and `rusty-contributors` teams, referenced in CODEOWNERS and used for notification routing.
 
 ---
 
@@ -391,29 +391,29 @@ Create `.github/CODEOWNERS`:
 
 # ── High Risk: requires Core Team approval ──────────────────────────────────
 
-src/security/**                 @zeroclaw-labs/zeroclaw-core
-src/gateway/**                  @zeroclaw-labs/zeroclaw-core
-src/runtime/**                  @zeroclaw-labs/zeroclaw-core
-src/tools/shell.rs              @zeroclaw-labs/zeroclaw-core
-src/tools/file_write.rs         @zeroclaw-labs/zeroclaw-core
-src/tools/security_ops.rs       @zeroclaw-labs/zeroclaw-core
+src/security/**                 @dimaneuron/rusty-core
+src/gateway/**                  @dimaneuron/rusty-core
+src/runtime/**                  @dimaneuron/rusty-core
+src/tools/shell.rs              @dimaneuron/rusty-core
+src/tools/file_write.rs         @dimaneuron/rusty-core
+src/tools/security_ops.rs       @dimaneuron/rusty-core
 
 # ── Governance and configuration: requires Core Team approval ───────────────
 
-.github/**                      @zeroclaw-labs/zeroclaw-core
-CODEOWNERS                      @zeroclaw-labs/zeroclaw-core
-Cargo.toml                      @zeroclaw-labs/zeroclaw-core
-deny.toml                       @zeroclaw-labs/zeroclaw-core
+.github/**                      @dimaneuron/rusty-core
+CODEOWNERS                      @dimaneuron/rusty-core
+Cargo.toml                      @dimaneuron/rusty-core
+deny.toml                       @dimaneuron/rusty-core
 
 # ── Architecture documents: requires Core Team review ───────────────────────
 
-docs/proposals/**               @zeroclaw-labs/zeroclaw-core
-docs/architecture/decisions/**  @zeroclaw-labs/zeroclaw-core
-AGENTS.md                       @zeroclaw-labs/zeroclaw-core
+docs/proposals/**               @dimaneuron/rusty-core
+docs/architecture/decisions/**  @dimaneuron/rusty-core
+AGENTS.md                       @dimaneuron/rusty-core
 
 # ── Default: any Contributor or Core Team member can review ─────────────────
 
-*                               @zeroclaw-labs/zeroclaw-contributors
+*                               @dimaneuron/rusty-contributors
 ```
 
 As specific Core Team members take ownership of components, add their individual handles alongside the team handle. Specificity wins in CODEOWNERS: a more specific path rule overrides a more general one.
@@ -446,7 +446,7 @@ fmt                     ← cargo fmt --all -- --check
 clippy                  ← cargo clippy --all-targets -- -D warnings
 ```
 
-As the workspace decomposes into crates (per the architecture RFC), add per-crate checks. A change to `crates/zeroclaw-api` should run that crate's test suite independently.
+As the workspace decomposes into crates (per the architecture RFC), add per-crate checks. A change to `crates/rusty-api` should run that crate's test suite independently.
 
 ### 6.4 Architectural Compliance: Human Review, AI Support
 
@@ -460,7 +460,7 @@ This section exists because the question will come up (it already has) and it de
 
 **There are two fundamentally different kinds of quality enforcement, and they require different mechanisms.**
 
-The first kind is *structural compliance*: does this code violate a mechanical rule? Does `zeroclaw-kernel` import `TelegramChannel`? Do the dependency graph edges point the wrong way? Are there clippy warnings? These are binary questions. Either the code violates the rule or it does not. The compiler, `cargo deny`, and `cargo clippy --workspace` already enforce this. No human is needed. No AI is needed. The machine is authoritative, fast, and never wrong about a factual violation.
+The first kind is *structural compliance*: does this code violate a mechanical rule? Does `rusty-kernel` import `TelegramChannel`? Do the dependency graph edges point the wrong way? Are there clippy warnings? These are binary questions. Either the code violates the rule or it does not. The compiler, `cargo deny`, and `cargo clippy --workspace` already enforce this. No human is needed. No AI is needed. The machine is authoritative, fast, and never wrong about a factual violation.
 
 The second kind is *architectural intent*: does this decision belong here? Is this abstraction at the right layer? Does this trade-off align with the vision? Is this coupling going to be painful in Phase 3? Will this PR create a maintenance burden that isn't visible in the diff today? These questions require judgment, context, and an understanding of *why* the architecture exists, not just what the rules are. No automated tool can answer them reliably, because the answer depends on information that is not in the diff: the roadmap, the team's current priorities, the contributor's intent, and the long-term cost of the decision.
 
@@ -797,7 +797,7 @@ Establish the full workflow and populate the backlog from the accepted RFCs.
 - [ ] Add the `CONTRIBUTORS.md` file with current team members in their tiers
 - [ ] Implement the auto-label by path Actions workflow
 - [ ] Implement the stale issue management workflow
-- [ ] Create the `zeroclaw-core` and `zeroclaw-contributors` GitHub Teams
+- [ ] Create the `rusty-core` and `rusty-contributors` GitHub Teams
 
 **Success signal:** The team is using the board daily. Items move through stages with visible gate checks. The RFC for the microkernel architecture has a recorded vote outcome.
 
@@ -864,6 +864,6 @@ By v1.0.0, the governance model should be self-sustaining: the team should not n
 
 ---
 
-*This proposal was developed in the context of ZeroClaw v0.6.8 and the two preceding architecture and documentation RFCs. The governance model proposed here is intentionally lightweight for a student-led project at an early stage of community growth. It is designed to scale: adding process as the team grows, not all at once.*
+*This proposal was developed in the context of Rusty v0.6.8 and the two preceding architecture and documentation RFCs. The governance model proposed here is intentionally lightweight for a student-led project at an early stage of community growth. It is designed to scale: adding process as the team grows, not all at once.*
 
 *The best governance model is the simplest one the team will actually follow. Start here. Adjust based on what you learn.*

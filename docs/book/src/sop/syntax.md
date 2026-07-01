@@ -84,7 +84,7 @@ context.
 
 | Type | Fields | Notes |
 |---|---|---|
-| `manual` | none | Triggered by tool `sop_execute` (not a `zeroclaw sop run` CLI command). |
+| `manual` | none | Triggered by tool `sop_execute` (not a `rusty sop run` CLI command). |
 | `webhook` | `path` | Exact match against the event `path`. Defined and matched, but no live event source is wired (see [Connectivity](./connectivity.md)). |
 | `mqtt` | `topic`, optional `condition` | MQTT topic supports `+` and `#` wildcards. |
 | `filesystem` | `path`, optional `events`, optional `condition` | `path` supports `*`/`**`/`?` globs; a bare directory matches changes at or under it. `events` narrows by kind (`created`, `modified`, `deleted`, `renamed`); empty matches all. |
@@ -108,8 +108,8 @@ Use:
 #### sh
 
 ```sh
-zeroclaw sop validate
-zeroclaw sop validate <name>
+rusty sop validate
+rusty sop validate <name>
 ```
 
 </div>

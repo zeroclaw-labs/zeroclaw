@@ -1,1 +1,1 @@
-pub use zeroclaw_channels::nextcloud_talk::*;
+pub use rusty_channels::nextcloud_talk::*;

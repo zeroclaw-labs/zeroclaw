@@ -10,7 +10,7 @@ where you are.
 
 {{#include ../_snippets/install.md}}
 
-This builds and installs both `zeroclaw` and the `zerocode` terminal interface.
+This builds and installs both `rusty` and the `zerocode` terminal interface.
 Run it with no flags for an interactive picker that lets you choose the build
 type, which apps to install, and which optional features to compile in.
 
@@ -31,7 +31,7 @@ The fastest path on a headless box or over SSH:
 #### sh
 
 ```sh
-zeroclaw quickstart
+rusty quickstart
 ```
 
 </div>
@@ -68,13 +68,13 @@ With the daemon running, open the dashboard in a browser:
 #### sh
 
 ```sh
-zeroclaw daemon
+rusty daemon
 ```
 
 </div>
 
-`zeroclaw daemon` runs the full runtime: the gateway, your configured channels,
-the scheduler, and the heartbeat monitor. (`zeroclaw gateway` starts only the
+`rusty daemon` runs the full runtime: the gateway, your configured channels,
+the scheduler, and the heartbeat monitor. (`rusty gateway` starts only the
 HTTP gateway if that is all you need.)
 
 Then visit `http://127.0.0.1:42617/quickstart`. A fresh install with no agents
@@ -93,7 +93,7 @@ for clients that want to validate first.
 - **Drive it from [zerocode](./zerocode.md):** the terminal interface is the best
   way to chat, watch live logs, manage config, and monitor the daemon, all in
   one place. Just run `zerocode`.
-- **Quick one-off from the shell:** `zeroclaw agent -a <alias> -m "your message"`.
-- **Run always-on:** `zeroclaw service install && zeroclaw service start`.
+- **Quick one-off from the shell:** `rusty agent -a <alias> -m "your message"`.
+- **Run always-on:** `rusty service install && rusty service start`.
 - **Add channels later:** [Channels → Overview](../channels/overview.md).
 - **Tune autonomy and budgets:** [Reference → Config](../reference/config.md).

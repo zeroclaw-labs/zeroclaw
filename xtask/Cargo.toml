@@ -35,11 +35,11 @@ cargo_metadata = "0.18"
 schemars = { version = "1.2" }
 tokio = { version = "1.50", default-features = false, features = ["rt-multi-thread", "macros", "net"] }
 tower-http = { version = "0.6", default-features = false, features = ["fs"] }
-zeroclaw-api = { workspace = true }
-zeroclaw-config = { workspace = true }
-zeroclaw-hardware = { workspace = true }
-zeroclaw-providers = { workspace = true }
-zeroclaw-gateway = { workspace = true, features = ["schema-export"] }
+rusty-api = { workspace = true }
+rusty-config = { workspace = true }
+rusty-hardware = { workspace = true }
+rusty-providers = { workspace = true }
+rusty-gateway = { workspace = true, features = ["schema-export"] }
 zerocode = { workspace = true }
 
 [dev-dependencies]

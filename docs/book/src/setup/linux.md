@@ -15,12 +15,12 @@ That is the whole install. Run it from a clone, or pipe it from `curl`:
 #### sh
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh | bash
 ```
 
 </div>
 
-The installer detects your distribution and architecture, picks a prebuilt binary or builds from source (interactive by default; non-interactive shells take the prebuilt when available), installs to `~/.cargo/bin/zeroclaw`, and offers to run [`zeroclaw quickstart`](../getting-started/quickstart.md) for first-time setup. Pass `--help` for the full flag reference, or `--skip-quickstart` to install only.
+The installer detects your distribution and architecture, picks a prebuilt binary or builds from source (interactive by default; non-interactive shells take the prebuilt when available), installs to `~/.cargo/bin/rusty`, and offers to run [`rusty quickstart`](../getting-started/quickstart.md) for first-time setup. Pass `--help` for the full flag reference, or `--skip-quickstart` to install only.
 
 ### Homebrew (Linuxbrew)
 
@@ -29,12 +29,12 @@ The installer detects your distribution and architecture, picks a prebuilt binar
 #### sh
 
 ```sh
-brew install zeroclaw
+brew install rusty
 ```
 
 </div>
 
-Homebrew-on-Linux installs follow Homebrew's service path convention, your workspace lives under `$HOMEBREW_PREFIX/var/zeroclaw/` instead of `~/.zeroclaw/`. See [Service management](./service.md) for why this matters.
+Homebrew-on-Linux installs follow Homebrew's service path convention, your workspace lives under `$HOMEBREW_PREFIX/var/rusty/` instead of `~/.rusty/`. See [Service management](./service.md) for why this matters.
 
 ### NixOS
 
@@ -42,11 +42,11 @@ A multi-instance NixOS module is shipped in-tree. See [NixOS](./nixos.md).
 
 ### A note on `cargo binstall` and `nix run`
 
-Neither works yet. `cargo binstall zeroclaw` resolves crate metadata from
-crates.io, but ZeroClaw is not published there (`publish = false`), so there is
-nothing for it to fetch; `nix run github:zeroclaw-labs/zeroclaw` does not launch
+Neither works yet. `cargo binstall rusty` resolves crate metadata from
+crates.io, but Rusty is not published there (`publish = false`), so there is
+nothing for it to fetch; `nix run github:dimaneuron/rusty` does not launch
 the agent because the flake exposes only a dev toolchain, not a runnable package
-([#5987](https://github.com/zeroclaw-labs/zeroclaw/issues/5987)). `install.sh`
+([#5987](https://github.com/dimaneuron/rusty/issues/5987)). `install.sh`
 already does what `binstall` would (download a prebuilt release binary), so it
 remains the supported one-liner.
 
@@ -73,9 +73,9 @@ Systemd is the default. OpenRC is detected and supported as a fallback.
 #### sh
 
 ```sh
-zeroclaw service install
-zeroclaw service start
-zeroclaw service status
+rusty service install
+rusty service start
+rusty service status
 ```
 
 </div>
@@ -87,7 +87,7 @@ Logs go to the systemd journal by default:
 #### sh
 
 ```sh
-journalctl --user -u zeroclaw -f
+journalctl --user -u rusty -f
 ```
 
 </div>
@@ -108,7 +108,7 @@ On a Raspberry Pi or similar SBC, build with the hardware feature:
 
 </div>
 
-For hardware access without running as root, the service user needs the `gpio`, `spi`, and `i2c` groups. The user-level unit that `zeroclaw service install` writes does not set these; use the system-level Pi unit template at [`scripts/zeroclaw.service`](https://github.com/zeroclaw-labs/zeroclaw/blob/master/scripts/zeroclaw.service), which includes `SupplementaryGroups=gpio spi i2c`. Either way, verify your user is in those groups:
+For hardware access without running as root, the service user needs the `gpio`, `spi`, and `i2c` groups. The user-level unit that `rusty service install` writes does not set these; use the system-level Pi unit template at [`scripts/rusty.service`](https://github.com/dimaneuron/rusty/blob/master/scripts/rusty.service), which includes `SupplementaryGroups=gpio spi i2c`. Either way, verify your user is in those groups:
 
 <div class="os-tabs-src">
 
@@ -131,7 +131,7 @@ Re-run the installer, it detects the existing install and upgrades in place:
 #### sh
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/install.sh | bash -s -- --skip-quickstart
+curl -fsSL https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh | bash -s -- --skip-quickstart
 ```
 
 </div>
@@ -143,7 +143,7 @@ Or from a clone:
 #### sh
 
 ```sh
-cd /path/to/zeroclaw
+cd /path/to/rusty
 git pull
 ./install.sh --skip-quickstart
 ```
@@ -157,7 +157,7 @@ If installed via Homebrew instead:
 #### sh
 
 ```sh
-brew update && brew upgrade zeroclaw
+brew update && brew upgrade rusty
 ```
 
 </div>
@@ -169,7 +169,7 @@ After updating, restart the service:
 #### sh
 
 ```sh
-zeroclaw service restart
+rusty service restart
 ```
 
 </div>
@@ -195,8 +195,8 @@ Stop and remove the service:
 #### sh
 
 ```sh
-zeroclaw service stop
-zeroclaw service uninstall
+rusty service stop
+rusty service uninstall
 ```
 
 </div>
@@ -209,10 +209,10 @@ Remove the binary:
 
 ```sh
 # cargo install / bootstrap
-rm ~/.cargo/bin/zeroclaw
+rm ~/.cargo/bin/rusty
 
 # Homebrew
-brew uninstall zeroclaw
+brew uninstall rusty
 ```
 
 </div>
@@ -224,7 +224,7 @@ Remove config and workspace (optional: this deletes conversation history):
 #### sh
 
 ```sh
-rm -rf ~/.zeroclaw ~/.config/zeroclaw
+rm -rf ~/.rusty ~/.config/rusty
 ```
 
 </div>

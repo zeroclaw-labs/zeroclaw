@@ -75,12 +75,12 @@ Outbound messages go back through the same channel adapter. Adapters with multi-
 
 ## Where it lives in code
 
-- Agent loop: `crates/zeroclaw-runtime/src/agent/turn/` (`run_tool_call_loop`), with entry points in `crates/zeroclaw-runtime/src/agent/loop_.rs` (`process_message`, `run`)
-- Tool-call access checks: `crates/zeroclaw-runtime/src/security/` (`iam_policy.rs` `evaluate_tool_access`)
-- Channel orchestration: `crates/zeroclaw-channels/src/orchestrator/`
-- Provider streaming: `crates/zeroclaw-api/src/model_provider.rs` (`StreamEvent` enum, re-exported from `zeroclaw-providers`), `compatible.rs` (SSE parser)
+- Agent loop: `crates/rusty-runtime/src/agent/turn/` (`run_tool_call_loop`), with entry points in `crates/rusty-runtime/src/agent/loop_.rs` (`process_message`, `run`)
+- Tool-call access checks: `crates/rusty-runtime/src/security/` (`iam_policy.rs` `evaluate_tool_access`)
+- Channel orchestration: `crates/rusty-channels/src/orchestrator/`
+- Provider streaming: `crates/rusty-api/src/model_provider.rs` (`StreamEvent` enum, re-exported from `rusty-providers`), `compatible.rs` (SSE parser)
 
-Since #7415, every transport (channels, CLI, cron, gateway WebSocket, RPC/zerocode, ACP, and the embedded `Agent` API) runs the same turn engine: `run_tool_call_loop` in `crates/zeroclaw-runtime/src/agent/turn/`. The streaming and embedded entry points are thin wrappers in `agent.rs` that set per-caller knobs (dedup, iteration-cap behavior, event emission) around the shared loop. The `turn/` module is one file per step:
+Since #7415, every transport (channels, CLI, cron, gateway WebSocket, RPC/zerocode, ACP, and the embedded `Agent` API) runs the same turn engine: `run_tool_call_loop` in `crates/rusty-runtime/src/agent/turn/`. The streaming and embedded entry points are thin wrappers in `agent.rs` that set per-caller knobs (dedup, iteration-cap behavior, event emission) around the shared loop. The `turn/` module is one file per step:
 
 | File(s) | Step |
 |---|---|

@@ -12,9 +12,9 @@ use ratatui::{
 use std::sync::Arc;
 
 /// Display placeholder the daemon emits for an unset `Option` field,
-/// mirroring `zeroclaw_config::traits::UNSET_DISPLAY`. zerocode talks to
+/// mirroring `rusty_config::traits::UNSET_DISPLAY`. zerocode talks to
 /// the daemon over RPC and mirrors config types on the wire rather than
-/// depending on `zeroclaw-config`, so the sentinel is duplicated here.
+/// depending on `rusty-config`, so the sentinel is duplicated here.
 /// It is a *display* value, never a real default — seeding a field
 /// buffer with it or submitting it makes the daemon validate `<unset>`
 /// against the field's true type (e.g. a bool), which fails with
@@ -337,10 +337,10 @@ fn memory_options() -> Vec<PickerOption> {
 
 fn provider_type_options(snapshot: Option<&QuickstartStateResult>) -> Vec<PickerOption> {
     // Source of truth is the daemon-side
-    // `zeroclaw_runtime::quickstart::snapshot_state`, which maps the
-    // canonical `zeroclaw_providers::list_model_providers()` registry
+    // `rusty_runtime::quickstart::snapshot_state`, which maps the
+    // canonical `rusty_providers::list_model_providers()` registry
     // into wire rows. Adding a model provider in
-    // `zeroclaw-providers` lights up here automatically — Quickstart
+    // `rusty-providers` lights up here automatically — Quickstart
     // never maintains its own list.
     let Some(snap) = snapshot else {
         return Vec::new();

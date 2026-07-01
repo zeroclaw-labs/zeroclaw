@@ -15,7 +15,7 @@ Channels:
 - `#dev`: in-flight development discussion
 - `#releases`: announcements, release notes, breaking-change pre-warnings
 
-[Invite link in the repo README.](https://github.com/zeroclaw-labs/zeroclaw)
+[Invite link in the repo README.](https://github.com/dimaneuron/rusty)
 
 **Discord is ephemeral**: if the conversation leads to a bug or a feature idea, capture it as a GitHub issue afterwards so the record persists. Discord is for conversation; GitHub is for memory.
 
@@ -25,7 +25,7 @@ Use a GitHub handoff when Discord produces something the project must remember. 
 
 For bugs, feature requests, and anything that needs to be tracked.
 
-- **Bug reports**: use the bug template (`.github/ISSUE_TEMPLATE/bug_report.yml`). Include `zeroclaw --version`, OS, and the output of `zeroclaw doctor`.
+- **Bug reports**: use the bug template (`.github/ISSUE_TEMPLATE/bug_report.yml`). Include `rusty --version`, OS, and the output of `rusty doctor`.
 - **Feature requests**: use the feature template (`.github/ISSUE_TEMPLATE/feature_request.yml`). Focus on user value and constraints; implementation details are for RFCs or PR discussion.
 - **RFCs**: see [RFC process](./rfcs.md).
 
@@ -53,7 +53,7 @@ Discussion categories should make the expected outcome obvious. Use Q&A for answ
 
 Close the loop when a Discussion moves. Add a short summary and link to the issue, RFC, PR, or doc that now owns the outcome. If the category supports accepted answers, mark the summary or tracked-work link as the answer when that accurately reflects the result.
 
-[github.com/zeroclaw-labs/zeroclaw/discussions](https://github.com/zeroclaw-labs/zeroclaw/discussions)
+[github.com/dimaneuron/rusty/discussions](https://github.com/dimaneuron/rusty/discussions)
 
 ## Maintainer contacts
 
@@ -74,7 +74,7 @@ Core maintainers and their focus areas:
 
 Do not file public issues for security vulnerabilities.
 
-Report privately through GitHub's [private vulnerability reporting](https://github.com/zeroclaw-labs/zeroclaw/security/advisories/new) (Security Advisories).
+Report privately through GitHub's [private vulnerability reporting](https://github.com/dimaneuron/rusty/security/advisories/new) (Security Advisories).
 
 Include:
 
@@ -91,7 +91,7 @@ See `SECURITY.md` in the repo root for the full policy.
 Subscribe to the GitHub release feed to be notified when new versions ship:
 
 ```
-https://github.com/zeroclaw-labs/zeroclaw/releases.atom
+https://github.com/dimaneuron/rusty/releases.atom
 ```
 
 Or watch the repo on GitHub (Watch → Custom → Releases).
@@ -100,7 +100,7 @@ Release notes are cross-posted to Discord `#releases` and the community Twitter.
 
 ## Commercial support
 
-None offered. ZeroClaw is maintained by the community. If you're deploying at scale and want SLAs, sponsor a maintainer directly or fund a dedicated support arrangement through the core team. Reach out via `hello@zeroclaw.dev`.
+None offered. Rusty is maintained by the community. If you're deploying at scale and want SLAs, sponsor a maintainer directly or fund a dedicated support arrangement through the core team. Reach out via `hello@rusty.dev`.
 
 ## Feedback
 

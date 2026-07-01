@@ -1,5 +1,5 @@
-# ZeroClaw Robot Kit Configuration
-# Copy to ~/.zeroclaw/robot.toml
+# Rusty Robot Kit Configuration
+# Copy to ~/.rusty/robot.toml
 
 # =============================================================================
 # DRIVE SYSTEM

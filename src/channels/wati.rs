@@ -1,1 +1,1 @@
-pub use zeroclaw_channels::wati::*;
+pub use rusty_channels::wati::*;

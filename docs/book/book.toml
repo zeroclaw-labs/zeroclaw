@@ -1,15 +1,15 @@
 [book]
-title = "ZeroClaw Docs"
-description = "Documentation for the ZeroClaw personal AI assistant."
-authors = ["ZeroClaw Labs"]
+title = "Rusty Docs"
+description = "Documentation for the Rusty personal AI assistant."
+authors = ["Rusty Labs"]
 language = "en"
 src = "src"
 
 [output.html]
 default-theme = "default-dark"
 preferred-dark-theme = "default-dark"
-git-repository-url = "https://github.com/zeroclaw-labs/zeroclaw"
-edit-url-template = "https://github.com/zeroclaw-labs/zeroclaw/edit/master/docs/book/{path}"
+git-repository-url = "https://github.com/dimaneuron/rusty"
+edit-url-template = "https://github.com/dimaneuron/rusty/edit/master/docs/book/{path}"
 site-url = "/"
 additional-js = [
   "theme/version-selector.js",

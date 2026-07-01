@@ -1,1 +1,1 @@
-pub use zeroclaw_channels::bluesky::*;
+pub use rusty_channels::bluesky::*;

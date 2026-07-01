@@ -107,14 +107,14 @@ bump "marketplace/dokploy/meta-entry.json" \
   '"version": "[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]*)?"' \
   "\"version\": \"${VERSION}\""
 
-bump "marketplace/dokploy/blueprints/zeroclaw/docker-compose.yml" \
-  'ghcr\.io/zeroclaw-labs/zeroclaw:[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]*)?' \
-  "ghcr.io/zeroclaw-labs/zeroclaw:${VERSION}"
+bump "marketplace/dokploy/blueprints/rusty/docker-compose.yml" \
+  'ghcr\.io/dimaneuron/rusty:[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]*)?' \
+  "ghcr.io/dimaneuron/rusty:${VERSION}"
 
 # ── Marketplace: EasyPanel ─────────────────────────────────────────
 bump "marketplace/easypanel/meta.yaml" \
-  'ghcr\.io/zeroclaw-labs/zeroclaw:[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]*)?' \
-  "ghcr.io/zeroclaw-labs/zeroclaw:${VERSION}"
+  'ghcr\.io/dimaneuron/rusty:[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]*)?' \
+  "ghcr.io/dimaneuron/rusty:${VERSION}"
 
 # ── Workflow description examples ──────────────────────────────────
 echo "Workflow descriptions..."
@@ -130,12 +130,12 @@ done
 # history lines like "Last verified: May 2026 (v0.7.4 cycle)" or
 # "scheduled for deletion in v0.7.4 (#5915)" which intentionally pin
 # to the version they were written for:
-#   - container image tags    `zeroclawlabs/zeroclaw:vX.Y.Z`
+#   - container image tags    `rustylabs/rusty:vX.Y.Z`
 #   - /health response example `"version": "X.Y.Z"`
 #   - RPC initialize example     `"serverVersion": "X.Y.Z"`
 # Sweeping `docs/book/src/**/*.md` keeps user-facing examples in step
 # with the release. The translation catalogues (`docs/book/po`) live in the
-# zeroclaw-docs-translations submodule and own their own version-literal swaps,
+# rusty-docs-translations submodule and own their own version-literal swaps,
 # so they are not touched here; refresh-translations.sh tags and pins them.
 echo "Docs book examples..."
 docs_files=()
@@ -145,8 +145,8 @@ done < <(find "$REPO_ROOT/docs/book/src" -type f -name '*.md' -print0)
 for f in "${docs_files[@]}"; do
   rel="${f#$REPO_ROOT/}"
   bump "$rel" \
-    'zeroclawlabs/zeroclaw:v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]*)?' \
-    "zeroclawlabs/zeroclaw:v${VERSION}"
+    'rustylabs/rusty:v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]*)?' \
+    "rustylabs/rusty:v${VERSION}"
   bump "$rel" \
     '"version": "[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]*)?"' \
     "\"version\": \"${VERSION}\""
@@ -199,7 +199,7 @@ fi
 # ── Generated install surfaces (single source of truth) ───────────
 # After the workspace version is bumped, regenerate every spec-driven install
 # surface so version and feature sets stay canonical. This OWNS the version and
-# feature content of setup.bat, dist/aur/PKGBUILD, dist/scoop/zeroclaw.json,
+# feature content of setup.bat, dist/aur/PKGBUILD, dist/scoop/rusty.json,
 # flake.nix, the Dockerfiles/Containerfile feature sets, and
 # dev/ci/docker-tags.toml. No per-file sed hacks for those. CI's Installer
 # Drift gate fails if this is skipped.

@@ -226,12 +226,12 @@ impl LogDetail {
     }
 
     fn duration_ms(&self) -> Option<u64> {
-        self.raw.get("zeroclaw")?.get("duration_ms")?.as_u64()
+        self.raw.get("rusty")?.get("duration_ms")?.as_u64()
     }
 
-    fn zeroclaw(&self) -> BTreeMap<String, String> {
+    fn rusty(&self) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
-        if let Some(Value::Object(map)) = self.raw.get("zeroclaw") {
+        if let Some(Value::Object(map)) = self.raw.get("rusty") {
             for (k, val) in map {
                 if k == "duration_ms" {
                     continue;
@@ -341,7 +341,7 @@ impl LogDetail {
             }
         }
 
-        let zc = self.zeroclaw();
+        let zc = self.rusty();
         if !zc.is_empty() {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
@@ -437,7 +437,7 @@ impl LogDetail {
                 out.push_str(&format!("span_id    {sid}\n"));
             }
         }
-        let zc = self.zeroclaw();
+        let zc = self.rusty();
         if !zc.is_empty() {
             out.push_str("\nAttribution\n");
             for (k, v) in &zc {

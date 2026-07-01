@@ -1,6 +1,6 @@
 # Architecture Overview
 
-ZeroClaw is a layered Rust workspace. At the top is the agent runtime; below it are pluggable providers, channels, tools, and memory; supporting crates handle config, sandboxing, and hardware.
+Rusty is a layered Rust workspace. At the top is the agent runtime; below it are pluggable providers, channels, tools, and memory; supporting crates handle config, sandboxing, and hardware.
 
 ## High-level shape
 
@@ -13,16 +13,16 @@ flowchart TB
     end
 
     subgraph Edges["Edge crates — talk to the outside"]
-        CH["zeroclaw-channels<br/>30+ messaging integrations"]
-        GW["zeroclaw-gateway<br/>REST · WebSocket · dashboard"]
-        PR["zeroclaw-providers<br/>LLM clients · retry · routing"]
-        TL["zeroclaw-tools<br/>browser · HTTP · PDF · hardware"]
+        CH["rusty-channels<br/>30+ messaging integrations"]
+        GW["rusty-gateway<br/>REST · WebSocket · dashboard"]
+        PR["rusty-providers<br/>LLM clients · retry · routing"]
+        TL["rusty-tools<br/>browser · HTTP · PDF · hardware"]
     end
 
     subgraph Core["Core"]
-        RT["zeroclaw-runtime<br/>agent loop · security · SOP · cron · subagents"]
-        MEM["zeroclaw-memory<br/>SQLite · embeddings · consolidation"]
-        CFG["zeroclaw-config<br/>schema · autonomy · secrets"]
+        RT["rusty-runtime<br/>agent loop · security · SOP · cron · subagents"]
+        MEM["rusty-memory<br/>SQLite · embeddings · consolidation"]
+        CFG["rusty-config<br/>schema · autonomy · secrets"]
     end
 
     UI --> CH
@@ -41,25 +41,25 @@ flowchart TB
 
 | Crate | Role |
 |---|---|
-| `zeroclaw-runtime` | Agent loop, security policy enforcement, SOP engine, cron scheduler, SubAgents, RPC layer for zerocode |
-| `zeroclaw-config` | TOML schema, secrets encryption, autonomy levels, workspace resolution |
-| `zeroclaw-api` | Public traits: `ModelProvider`, `Channel`, `Tool`, `Memory`, `Observer`, `RuntimeAdapter`, and `Peripheral`. The kernel ABI |
-| `zeroclaw-providers` | All LLM client impls (Anthropic, OpenAI, Ollama, …) plus the hint-based router and same-provider retry wrapper |
-| `zeroclaw-channels` | 30+ messaging integrations (Discord, Slack, Telegram, Matrix, email, voice, …) |
-| `zeroclaw-gateway` | HTTP / WebSocket gateway, web dashboard, webhook ingress |
-| `zeroclaw-tools` | Callable tool implementations the agent invokes (browser, HTTP, PDF, hardware probes) |
-| `zeroclaw-tool-call-parser` | Model-side tool-call syntax parsing and normalisation |
-| `zeroclaw-memory` | Conversation memory, embeddings, vector retrieval |
-| `zeroclaw-plugins` | Dynamic plugin loading |
-| `zeroclaw-hardware` | Hardware abstraction layer (GPIO, I2C, SPI, USB) |
-| `zeroclaw-infra` | Process-level support: SQLite session backend, debouncers, stall watchdog |
-| `zeroclaw-log` | The single log-emission surface: JSONL schema, attribution, `record!`/`scope!` macros, `/api/logs` reader, `Observer` bridge |
-| `zeroclaw-spawn` | Sanctioned `tokio::spawn` wrapper (`spawn!` macro) that propagates attribution |
-| `zeroclaw-macros` | Derive macros for config, tool registration |
+| `rusty-runtime` | Agent loop, security policy enforcement, SOP engine, cron scheduler, SubAgents, RPC layer for zerocode |
+| `rusty-config` | TOML schema, secrets encryption, autonomy levels, workspace resolution |
+| `rusty-api` | Public traits: `ModelProvider`, `Channel`, `Tool`, `Memory`, `Observer`, `RuntimeAdapter`, and `Peripheral`. The kernel ABI |
+| `rusty-providers` | All LLM client impls (Anthropic, OpenAI, Ollama, …) plus the hint-based router and same-provider retry wrapper |
+| `rusty-channels` | 30+ messaging integrations (Discord, Slack, Telegram, Matrix, email, voice, …) |
+| `rusty-gateway` | HTTP / WebSocket gateway, web dashboard, webhook ingress |
+| `rusty-tools` | Callable tool implementations the agent invokes (browser, HTTP, PDF, hardware probes) |
+| `rusty-tool-call-parser` | Model-side tool-call syntax parsing and normalisation |
+| `rusty-memory` | Conversation memory, embeddings, vector retrieval |
+| `rusty-plugins` | Dynamic plugin loading |
+| `rusty-hardware` | Hardware abstraction layer (GPIO, I2C, SPI, USB) |
+| `rusty-infra` | Process-level support: SQLite session backend, debouncers, stall watchdog |
+| `rusty-log` | The single log-emission surface: JSONL schema, attribution, `record!`/`scope!` macros, `/api/logs` reader, `Observer` bridge |
+| `rusty-spawn` | Sanctioned `tokio::spawn` wrapper (`spawn!` macro) that propagates attribution |
+| `rusty-macros` | Derive macros for config, tool registration |
 | `zerocode` | Terminal UI |
 | `aardvark-sys`, `robot-kit` | Specialised hardware support |
 
-The microkernel roadmap (RFC #5574) is actively splitting `zeroclaw-runtime` further: the kernel layer will shrink to the agent loop and policy enforcement, with everything else moving behind feature flags.
+The microkernel roadmap (RFC #5574) is actively splitting `rusty-runtime` further: the kernel layer will shrink to the agent loop and policy enforcement, with everything else moving behind feature flags.
 
 ## Request lifecycle (short)
 
@@ -90,7 +90,7 @@ Full detail: [Request lifecycle](./request-lifecycle.md).
 
 ## Extension points
 
-Trait-based extension contracts live in `zeroclaw-api`. For built-in providers, channels, tools, memory backends, and peripherals, start with [First-party extensions](../developing/first-party-extensions.md); the bullets below point to the closest adjacent docs.
+Trait-based extension contracts live in `rusty-api`. For built-in providers, channels, tools, memory backends, and peripherals, start with [First-party extensions](../developing/first-party-extensions.md); the bullets below point to the closest adjacent docs.
 
 - **`ModelProvider`**: use `custom` or an existing provider family for OpenAI-compatible endpoints; implement this trait when adding a new provider family, auth model, capability declaration, or wire protocol. See [Custom providers](../providers/custom.md).
 - **`Channel`**: implement for a new messaging platform. Inbound and outbound are separate hooks. See [Channels overview](../channels/overview.md).
@@ -100,7 +100,7 @@ Trait-based extension contracts live in `zeroclaw-api`. For built-in providers, 
 
 Other public traits, including `Observer` and `RuntimeAdapter`, are lower-level contracts. Use the [architecture map](../contributing/architecture-map.md) and [RFC process](../contributing/rfcs.md) before changing them.
 
-New implementations should stay behind the `zeroclaw-api` trait contracts and wire through the owning factory, registry, or feature gate for that surface. RFC #5574 continues shrinking runtime implementation dependencies, so avoid adding new concrete runtime dependencies unless the design requires them.
+New implementations should stay behind the `rusty-api` trait contracts and wire through the owning factory, registry, or feature gate for that surface. RFC #5574 continues shrinking runtime implementation dependencies, so avoid adding new concrete runtime dependencies unless the design requires them.
 
 ## Where to read next
 

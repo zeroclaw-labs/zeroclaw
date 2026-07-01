@@ -1,6 +1,6 @@
 # WhatsApp
 
-ZeroClaw supports two WhatsApp backends under the same `channels.whatsapp` config family:
+Rusty supports two WhatsApp backends under the same `channels.whatsapp` config family:
 
 | Mode | Use it when | Required selector |
 |---|---|---|
@@ -24,12 +24,12 @@ instance that should receive it: `GET`/`POST https://<your-public-url>/whatsapp/
 (e.g. `[channels.whatsapp.work]` → `/whatsapp/work`). This per-alias routing
 (#6312) lets multiple WhatsApp numbers run side by side. The bare `/whatsapp`
 path still works but is **deprecated**: it resolves to the lexicographically-first
-alias (deterministic across restarts) and sets an `X-Zeroclaw-Deprecation` response
+alias (deterministic across restarts) and sets an `X-Rusty-Deprecation` response
 header. An unknown alias returns `404`. Single-instance deployments need no change.
 
 ## Web mode
 
-WhatsApp Web mode links a regular WhatsApp account through the optional Web backend. It does not need a Meta Business account. It does need a ZeroClaw build with the `whatsapp-web` feature enabled and a persistent session database path.
+WhatsApp Web mode links a regular WhatsApp account through the optional Web backend. It does not need a Meta Business account. It does need a Rusty build with the `whatsapp-web` feature enabled and a persistent session database path.
 
 On first start, the Web backend pairs the account using QR or pair-code linking (`pair_phone` seeds pair-code linking; leave it unset for QR). Keep `session_path` on persistent storage; removing it forces a fresh device link. Bind the channel to an agent via that agent's `channels` list.
 
@@ -60,7 +60,7 @@ Each entry matches either the full group JID (`123456789012345@g.us`) or the JID
 ```toml
 [channels.whatsapp.myaccount]
 enabled = true
-session_path = "/var/lib/zeroclaw/wa.db"
+session_path = "/var/lib/rusty/wa.db"
 # Only operate in these two groups; all other groups are dropped.
 allowed_groups = ["120363012345678901@g.us", "120363098765432109"]
 ```
@@ -84,9 +84,9 @@ After configuring one mode, start the channel runner:
 #### sh
 
 ```sh
-zeroclaw channel start
+rusty channel start
 ```
 
 </div>
 
-Use `zeroclaw channel doctor` for a first check. For Web mode, also confirm the binary was built with `whatsapp-web`; for Cloud API mode, confirm the webhook tunnel and Meta verify token agree.
+Use `rusty channel doctor` for a first check. For Web mode, also confirm the binary was built with `whatsapp-web`; for Cloud API mode, confirm the webhook tunnel and Meta verify token agree.

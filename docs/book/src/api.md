@@ -2,12 +2,12 @@
 
 Full rustdoc for every public type in the workspace, auto-generated from the `///` comments on each type, function, and module. Use this when you need to know the exact shape of a struct, the methods on a trait, or what a function returns: anything the generated reference exposes better than prose can.
 
-**[Open the rustdoc →](/api/zeroclaw/index.html)**
+**[Open the rustdoc →](/api/rusty/index.html)**
 
 ## How to navigate it
 
 - The sidebar on the left lists every crate in the workspace
-- Click `zeroclaw-api` first; that's where the public traits (`Provider`, `Channel`, `Tool`) live
+- Click `rusty-api` first; that's where the public traits (`Provider`, `Channel`, `Tool`) live
 - Use `cmd/ctrl+F` in the rustdoc page to search within a crate
 - Click on any trait to see implementors across the workspace
 
@@ -15,18 +15,18 @@ Full rustdoc for every public type in the workspace, auto-generated from the `//
 
 | Crate | What it exposes |
 |---|---|
-| [`zeroclaw`](/api/zeroclaw/index.html) | Top-level umbrella with re-exports |
-| [`zeroclaw-api`](/api/zeroclaw_api/index.html) | Public traits: `Provider`, `Channel`, `Tool`, `StreamEvent` |
-| [`zeroclaw-config`](/api/zeroclaw_config/index.html) | Config schema, autonomy types, secrets |
-| [`zeroclaw-runtime`](/api/zeroclaw_runtime/index.html) | Agent loop, security, SOP, onboarding |
-| [`zeroclaw-providers`](/api/zeroclaw_providers/index.html) | Every LLM-provider implementation |
-| [`zeroclaw-channels`](/api/zeroclaw_channels/index.html) | Messaging integrations |
-| [`zeroclaw-gateway`](/api/zeroclaw_gateway/index.html) | HTTP/WebSocket gateway |
-| [`zeroclaw-tools`](/api/zeroclaw_tools/index.html) | Agent-callable tools |
-| [`zeroclaw-memory`](/api/zeroclaw_memory/index.html) | Conversation memory, embeddings |
-| [`zeroclaw-plugins`](/api/zeroclaw_plugins/index.html) | WASM plugin host |
-| [`zeroclaw-hardware`](/api/zeroclaw_hardware/index.html) | GPIO / I2C / SPI / USB |
-| [`zeroclaw-infra`](/api/zeroclaw_infra/index.html) | Tracing, metrics |
+| [`rusty`](/api/rusty/index.html) | Top-level umbrella with re-exports |
+| [`rusty-api`](/api/rusty_api/index.html) | Public traits: `Provider`, `Channel`, `Tool`, `StreamEvent` |
+| [`rusty-config`](/api/rusty_config/index.html) | Config schema, autonomy types, secrets |
+| [`rusty-runtime`](/api/rusty_runtime/index.html) | Agent loop, security, SOP, onboarding |
+| [`rusty-providers`](/api/rusty_providers/index.html) | Every LLM-provider implementation |
+| [`rusty-channels`](/api/rusty_channels/index.html) | Messaging integrations |
+| [`rusty-gateway`](/api/rusty_gateway/index.html) | HTTP/WebSocket gateway |
+| [`rusty-tools`](/api/rusty_tools/index.html) | Agent-callable tools |
+| [`rusty-memory`](/api/rusty_memory/index.html) | Conversation memory, embeddings |
+| [`rusty-plugins`](/api/rusty_plugins/index.html) | WASM plugin host |
+| [`rusty-hardware`](/api/rusty_hardware/index.html) | GPIO / I2C / SPI / USB |
+| [`rusty-infra`](/api/rusty_infra/index.html) | Tracing, metrics |
 
 See [Architecture → Crates](./architecture/crates.md) for a plain-English description of how the crates fit together.
 

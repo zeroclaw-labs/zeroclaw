@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 transport — copied from `zeroclaw-api::jsonrpc` so
+//! JSON-RPC 2.0 transport — copied from `rusty-api::jsonrpc` so
 //! `apps/zerocode` does not depend on that crate. Wire shape is the
 //! contract; if the daemon evolves its envelope, this file evolves
 //! to match.

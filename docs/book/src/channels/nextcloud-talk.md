@@ -15,7 +15,7 @@ Nextcloud Talk integration via the Talk Bot webhook protocol. Self-hosted, feder
 ## Prerequisites
 
 - **Nextcloud server** with the Talk app enabled (v17 or later recommended)
-- **Bot account** in Talk settings, give it a display name (e.g. `zeroclaw-bot`)
+- **Bot account** in Talk settings, give it a display name (e.g. `rusty-bot`)
 - **Bot app token** from the Talk admin UI for OCS API bearer auth (used for outbound replies)
 - **Webhook secret** from the Talk admin UI if you want signature verification (strongly recommended)
 - **Publicly-reachable gateway**: see [Setup → Container](../setup/container.md) for tunnel options if self-hosted
@@ -37,7 +37,7 @@ The channel is read from the `default` alias. Set it through any config surface:
 #### sh
 
 ```sh
-zeroclaw daemon
+rusty daemon
 ```
 
 </div>
@@ -53,7 +53,7 @@ deliver each one's webhooks to the right instance.
 
 The bare `https://<your-public-url>/nextcloud-talk` path still works but is
 **deprecated**: it resolves to the lexicographically-first alias (deterministic
-across restarts) and returns an `X-Zeroclaw-Deprecation` response header.
+across restarts) and returns an `X-Rusty-Deprecation` response header.
 Single-instance deployments can keep using it unchanged. An unknown alias returns `404`.
 
 Local development? Configure `[tunnel]` in your config (ngrok, Cloudflare, or Tailscale) and the gateway exposes itself on startup: see [Operations → Network deployment](../ops/network-deployment.md).
@@ -65,7 +65,7 @@ When `webhook_secret` is set, inbound requests must carry:
 - `X-Nextcloud-Talk-Random` header
 - `X-Nextcloud-Talk-Signature` header
 
-ZeroClaw verifies:
+Rusty verifies:
 
 ```
 expected_sig = hex(hmac_sha256(secret, random + raw_request_body))
@@ -87,7 +87,7 @@ Without a secret, no verification: don't expose this endpoint publicly in that m
 
 1. Set `external_peers = ["*"]` in the peer group for first-time testing
 2. Send a test message in the configured Talk room
-3. Confirm ZeroClaw receives and replies in the same room
+3. Confirm Rusty receives and replies in the same room
 4. Tighten the peer group to explicit actor IDs (e.g. `["alice", "bob"]`)
 
 ## Troubleshooting

@@ -1,1 +1,1 @@
-pub use zeroclaw_runtime::platform::*;
+pub use rusty_runtime::platform::*;

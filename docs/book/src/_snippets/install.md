@@ -6,7 +6,7 @@
 **One-liner (`install.sh` via curl):**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh | sh
 ```
 
 **From a clone:**
@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/insta
 **Homebrew (Linuxbrew):**
 
 ```sh
-brew install zeroclaw
+brew install rusty
 ```
 <!-- ANCHOR_END: linux -->
 
@@ -28,7 +28,7 @@ brew install zeroclaw
 **One-liner (`install.sh` via curl):**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh | sh
 ```
 
 **From a clone:**
@@ -40,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/insta
 **Homebrew:**
 
 ```sh
-brew install zeroclaw
+brew install rusty
 ```
 <!-- ANCHOR_END: macos -->
 
@@ -56,7 +56,7 @@ setup.bat
 **Scoop:**
 
 ```cmd
-scoop install zeroclaw
+scoop install rusty
 ```
 
 **From source:**

@@ -1,4 +1,4 @@
-IMAGE_NAME    = zeroclaw
+IMAGE_NAME    = rusty
 IMAGE_TAG     = stagex
 IMAGE_FAT_TAG = stagex-fat
 
@@ -14,22 +14,22 @@ extract:
 	@if ! podman image exists $(IMAGE_NAME):$(IMAGE_TAG) 2>/dev/null; then \
 		$(MAKE) build; \
 	fi
-	podman create --name zeroclaw-extract $(IMAGE_NAME):$(IMAGE_TAG)
-	podman cp zeroclaw-extract:/usr/bin/zeroclaw .
-	podman cp zeroclaw-extract:/usr/bin/zerocode .
-	podman rm zeroclaw-extract
-	ls -lh zeroclaw zerocode
+	podman create --name rusty-extract $(IMAGE_NAME):$(IMAGE_TAG)
+	podman cp rusty-extract:/usr/bin/rusty .
+	podman cp rusty-extract:/usr/bin/zerocode .
+	podman rm rusty-extract
+	ls -lh rusty zerocode
 
 extract-fat:
 	@if ! podman image exists $(IMAGE_NAME):$(IMAGE_FAT_TAG) 2>/dev/null; then \
 		$(MAKE) build-fat; \
 	fi
-	podman create --name zeroclaw-fat-extract $(IMAGE_NAME):$(IMAGE_FAT_TAG)
-	podman cp zeroclaw-fat-extract:/usr/bin/zeroclaw .
-	podman cp zeroclaw-fat-extract:/usr/bin/zerocode .
-	podman rm zeroclaw-fat-extract
-	mv zeroclaw zeroclaw-fat
-	ls -lh zeroclaw-fat
+	podman create --name rusty-fat-extract $(IMAGE_NAME):$(IMAGE_FAT_TAG)
+	podman cp rusty-fat-extract:/usr/bin/rusty .
+	podman cp rusty-fat-extract:/usr/bin/zerocode .
+	podman rm rusty-fat-extract
+	mv rusty rusty-fat
+	ls -lh rusty-fat
 
 shell-debug:
 	podman run --rm -it \
@@ -38,4 +38,4 @@ shell-debug:
 
 clean:
 	-podman rmi $(IMAGE_NAME):$(IMAGE_TAG) $(IMAGE_NAME):$(IMAGE_FAT_TAG) 2>/dev/null
-	rm -f zeroclaw zerocode zeroclaw-fat
+	rm -f rusty zerocode rusty-fat

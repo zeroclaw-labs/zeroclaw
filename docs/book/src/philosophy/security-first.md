@@ -9,6 +9,6 @@ The runtime ships with:
 - Shell-policy validation
 - OS-level sandboxes (Docker, Firejail, Bubblewrap, Landlock on Linux; Seatbelt on macOS)
 - Tool receipts: a cryptographically-linked audit log of every tool call
-- Emergency stop (`zeroclaw estop`) and OTP-gated actions
+- Emergency stop (`rusty estop`) and OTP-gated actions
 
 For developers and home-lab users who understand the trade-offs, there's [YOLO mode](../getting-started/yolo.md): one config preset that disables the guardrails. It's loud, logged, and obviously named. Not the default.

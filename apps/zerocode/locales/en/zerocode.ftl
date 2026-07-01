@@ -298,7 +298,7 @@ zc-quickstart-status-more-errors = { " " }(+{ $count } more)
 zc-quickstart-status-can-create = All required selectors ✓. Press `{ $chord }` to Create.
 zc-quickstart-status-hint = ↑/↓ to move, Enter to open. `{ $chord }` enables when all required selectors are ✓.
 
-zc-quickstart-channels-empty = No channels configured. An agent without channels still works via `zeroclaw agent <name>` from the CLI.
+zc-quickstart-channels-empty = No channels configured. An agent without channels still works via `rusty agent <name>` from the CLI.
 zc-quickstart-channels-add = + Add channel
 zc-quickstart-peers-add = + Add peer group
 zc-quickstart-block-channels = Channels

@@ -1,1 +1,1 @@
-pub use zeroclaw_channels::dingtalk::*;
+pub use rusty_channels::dingtalk::*;

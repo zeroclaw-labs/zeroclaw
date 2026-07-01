@@ -1,19 +1,19 @@
-# Maintainer: zeroclaw-labs <bot@zeroclaw.dev>
-pkgname=zeroclawlabs
-_reponame=zeroclaw
+# Maintainer: dimaneuron <bot@rusty.dev>
+pkgname=rustylabs
+_reponame=rusty
 # >>> generated:pkgbuild-version by `cargo generate installers` - do not edit <<<
 pkgver=0.8.2
 # >>> end generated:pkgbuild-version <<<
 pkgrel=1
 pkgdesc="Zero overhead. Zero compromise. 100% Rust. The fastest, smallest AI assistant."
 arch=('x86_64' 'aarch64')
-url="https://github.com/zeroclaw-labs/zeroclaw"
+url="https://github.com/dimaneuron/rusty"
 license=('MIT' 'Apache-2.0')
 depends=('gcc-libs' 'openssl')
 makedepends=('cargo' 'git' 'nodejs' 'npm')
-provides=('zeroclaw' 'zerocode')
-conflicts=('zeroclaw' 'zerocode')
-source=("${pkgname}-${pkgver}.tar.gz::https://github.com/zeroclaw-labs/zeroclaw/archive/refs/tags/v${pkgver}.tar.gz")
+provides=('rusty' 'zerocode')
+conflicts=('rusty' 'zerocode')
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/dimaneuron/rusty/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
 prepare() {
@@ -40,7 +40,7 @@ build() {
 
 package() {
   cd "${_reponame}-${pkgver}"
-  install -Dm0755 -t "${pkgdir}/usr/bin/" "target/dist/zeroclaw"
+  install -Dm0755 -t "${pkgdir}/usr/bin/" "target/dist/rusty"
   install -Dm0755 -t "${pkgdir}/usr/bin/" "target/dist/zerocode"
 
   # Install web dashboard assets (served from filesystem at runtime)

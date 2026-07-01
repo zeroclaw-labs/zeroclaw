@@ -4,8 +4,8 @@
 //! through the public ModelProvider trait, ensuring the agent loop selects the
 //! right tool-calling strategy (prompt-guided, not native).
 
-use zeroclaw::providers::create_model_provider_with_url;
-use zeroclaw::providers::traits::ModelProvider;
+use rusty::providers::create_model_provider_with_url;
+use rusty::providers::traits::ModelProvider;
 
 fn gemini_model_provider() -> Box<dyn ModelProvider> {
     create_model_provider_with_url("gemini", Some("test-key"), None)
@@ -54,8 +54,8 @@ fn gemini_supports_vision_returns_true() {
 
 #[test]
 fn gemini_convert_tools_returns_prompt_guided() {
-    use zeroclaw::providers::traits::ToolsPayload;
-    use zeroclaw::tools::ToolSpec;
+    use rusty::providers::traits::ToolsPayload;
+    use rusty::tools::ToolSpec;
 
     let model_provider = gemini_model_provider();
     let tools = vec![ToolSpec {

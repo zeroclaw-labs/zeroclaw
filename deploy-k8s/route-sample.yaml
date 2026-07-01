@@ -1,15 +1,15 @@
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
-  name: zeroclaw
-  namespace: zeroclaw
+  name: rusty
+  namespace: rusty
   labels:
-    app.kubernetes.io/name: zeroclaw
-    app.kubernetes.io/part-of: zeroclaw
+    app.kubernetes.io/name: rusty
+    app.kubernetes.io/part-of: rusty
 spec:
   to:
     kind: Service
-    name: zeroclaw
+    name: rusty
     weight: 100
   port:
     targetPort: gateway

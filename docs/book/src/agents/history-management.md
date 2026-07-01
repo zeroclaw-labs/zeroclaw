@@ -13,7 +13,7 @@ This page documents both, disambiguates them from the adjacent operations
 people conflate them with, and describes the user-visible signals they emit.
 
 Everything here is sourced from the runtime code in
-`crates/zeroclaw-runtime/src/agent/`. Where a behavior is named, the function
+`crates/rusty-runtime/src/agent/`. Where a behavior is named, the function
 that implements it is named with it.
 
 ## Whole-turn trimming (primary)

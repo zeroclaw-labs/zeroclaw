@@ -13,12 +13,12 @@
 # ---------------------------------------------------------------------------
 # Audacity-primary areas (runtime, agent, tools, gateway, config, memory)
 # ---------------------------------------------------------------------------
-/crates/zeroclaw-runtime/**          @Audacity88
-/crates/zeroclaw-tools/**            @Audacity88
-/crates/zeroclaw-gateway/**          @Audacity88
-/crates/zeroclaw-config/**           @Audacity88 @singlerider
-/crates/zeroclaw-memory/**           @Audacity88
-/crates/zeroclaw-tool-call-parser/** @Audacity88
+/crates/rusty-runtime/**          @Audacity88
+/crates/rusty-tools/**            @Audacity88
+/crates/rusty-gateway/**          @Audacity88
+/crates/rusty-config/**           @Audacity88 @singlerider
+/crates/rusty-memory/**           @Audacity88
+/crates/rusty-tool-call-parser/** @Audacity88
 /src/agent/**                        @Audacity88
 /src/gateway/**                      @Audacity88
 /src/tools/**                        @Audacity88
@@ -29,13 +29,13 @@
 # ---------------------------------------------------------------------------
 # singlerider-primary areas (providers, API, infra, hardware, firmware, web)
 # ---------------------------------------------------------------------------
-/crates/zeroclaw-providers/** @singlerider @Nillth
-/crates/zeroclaw-api/**       @singlerider
-/crates/zeroclaw-infra/**     @singlerider
-/crates/zeroclaw-hardware/**  @singlerider
+/crates/rusty-providers/** @singlerider @Nillth
+/crates/rusty-api/**       @singlerider
+/crates/rusty-infra/**     @singlerider
+/crates/rusty-hardware/**  @singlerider
 /crates/aardvark-sys/**       @singlerider
 /crates/robot-kit/**          @singlerider
-/crates/zeroclaw-macros/**    @singlerider
+/crates/rusty-macros/**    @singlerider
 /firmware/**                  @singlerider
 /src/providers/**             @singlerider @Nillth
 /src/hardware/**              @singlerider
@@ -106,15 +106,15 @@
 # ---------------------------------------------------------------------------
 # Channels (Audacity primary + singlerider specialist)
 # ---------------------------------------------------------------------------
-/crates/zeroclaw-channels/** @Audacity88 @singlerider @Nillth
+/crates/rusty-channels/** @Audacity88 @singlerider @Nillth
 /src/channels/**             @Audacity88 @singlerider @Nillth
 
 # ---------------------------------------------------------------------------
 # Skills, plugins (per Jordan's suggested patch on PR #6537)
 # ---------------------------------------------------------------------------
-/crates/zeroclaw-plugins/**                @JordanTheJet @WareWolf-MoonWall @Audacity88
-/crates/zeroclaw-runtime/src/skills/**     @JordanTheJet @WareWolf-MoonWall @Audacity88
-/crates/zeroclaw-runtime/src/skillforge/** @JordanTheJet @WareWolf-MoonWall @Audacity88
+/crates/rusty-plugins/**                @JordanTheJet @WareWolf-MoonWall @Audacity88
+/crates/rusty-runtime/src/skills/**     @JordanTheJet @WareWolf-MoonWall @Audacity88
+/crates/rusty-runtime/src/skillforge/** @JordanTheJet @WareWolf-MoonWall @Audacity88
 /plugins/**                                @JordanTheJet @WareWolf-MoonWall @Audacity88
 /src/plugins/**                            @JordanTheJet @WareWolf-MoonWall @Audacity88
 /src/skills/**                             @JordanTheJet @WareWolf-MoonWall @Audacity88
@@ -127,13 +127,13 @@
 # ---------------------------------------------------------------------------
 /locales.toml                       @singlerider
 /src/i18n.rs                        @singlerider
-/crates/zeroclaw-runtime/locales/** @singlerider
+/crates/rusty-runtime/locales/** @singlerider
 /tools/fill-translations/**         @singlerider
 /TRANSLATIONS.md                    @singlerider
 
 # Explicit i18n files Audacity flagged on PR #6537. Would otherwise resolve
 # to their broader area without the i18n specialist on them.
-/crates/zeroclaw-runtime/src/i18n.rs @Audacity88 @singlerider
+/crates/rusty-runtime/src/i18n.rs @Audacity88 @singlerider
 /web/src/lib/i18n.ts                 @singlerider
 
 # ---------------------------------------------------------------------------
@@ -178,7 +178,7 @@
 /SECURITY.md                             @Audacity88 @singlerider
 /deny.toml                               @Audacity88 @singlerider
 /src/security/**                         @Audacity88 @singlerider
-/crates/zeroclaw-runtime/src/security/** @Audacity88 @singlerider
+/crates/rusty-runtime/src/security/** @Audacity88 @singlerider
 /.github/codeql/**                       @Audacity88 @singlerider
 /.github/dependabot.yml                  @Audacity88 @singlerider
 
@@ -209,10 +209,10 @@ Cargo.lock @JordanTheJet
 # Specific overrides (must be last)
 # ---------------------------------------------------------------------------
 # Channels-crate Cargo.toml: legacy steward + channels owners
-/crates/zeroclaw-channels/Cargo.toml @Audacity88 @singlerider @JordanTheJet @Nillth
+/crates/rusty-channels/Cargo.toml @Audacity88 @singlerider @JordanTheJet @Nillth
 
 # Matrix backend
-/crates/zeroclaw-channels/src/matrix.rs @tidux @Audacity88 @singlerider
+/crates/rusty-channels/src/matrix.rs @tidux @Audacity88 @singlerider
 
 # ACP server (per @tidux's request on PR #6537)
-/crates/zeroclaw-channels/src/orchestrator/acp_server.rs @tidux @Audacity88 @singlerider
+/crates/rusty-channels/src/orchestrator/acp_server.rs @tidux @Audacity88 @singlerider

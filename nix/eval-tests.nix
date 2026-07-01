@@ -8,17 +8,17 @@ let
   lib = pkgs.lib;
 
   stubPackage =
-    pkgs.runCommand "zeroclaw-eval-stub"
+    pkgs.runCommand "rusty-eval-stub"
       {
-        meta.mainProgram = "zeroclaw";
+        meta.mainProgram = "rusty";
       }
       ''
         mkdir -p $out/bin
-        cat > $out/bin/zeroclaw <<'EOF'
+        cat > $out/bin/rusty <<'EOF'
         #!${pkgs.runtimeShell}
         exit 0
         EOF
-        chmod +x $out/bin/zeroclaw
+        chmod +x $out/bin/rusty
       '';
 
   mkInstance =
@@ -44,7 +44,7 @@ let
           system.stateVersion = "26.05";
         }
         {
-          services.zeroclaw.instances = instances;
+          services.rusty.instances = instances;
         }
       ];
     }).config;
@@ -81,29 +81,29 @@ in
 {
   duplicateCreatedUsersFail = assertFailsWith "duplicate created users" "same `user` while also setting `createUser = true`" {
     first = mkInstance {
-      user = "zeroclaw-shared";
+      user = "rusty-shared";
     };
     second = mkInstance {
-      user = "zeroclaw-shared";
+      user = "rusty-shared";
     };
   };
 
   sharedUserWithSingleCreatorPasses = assertPasses "shared user with one creator" {
     owner = mkInstance { };
     shared = mkInstance {
-      user = "zeroclaw-owner";
-      group = "zeroclaw-owner";
+      user = "rusty-owner";
+      group = "rusty-owner";
       createUser = false;
-      dataDir = "/var/lib/zeroclaw-shared";
+      dataDir = "/var/lib/rusty-shared";
     };
   };
 
   distinctCreatedUsersMayShareGroup = assertPasses "distinct created users sharing group" {
     first = mkInstance {
-      group = "zeroclaw-shared-group";
+      group = "rusty-shared-group";
     };
     second = mkInstance {
-      group = "zeroclaw-shared-group";
+      group = "rusty-shared-group";
     };
   };
 }

@@ -1,32 +1,32 @@
 # Service Management
 
-ZeroClaw ships with first-class service integration for systemd (Linux), launchctl (macOS), and Task Scheduler (Windows). All three are driven by one CLI surface:
+Rusty ships with first-class service integration for systemd (Linux), launchctl (macOS), and Task Scheduler (Windows). All three are driven by one CLI surface:
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-zeroclaw service install     # register the service
-zeroclaw service start       # start it
-zeroclaw service stop        # stop it
-zeroclaw service restart     # stop + start
-zeroclaw service status      # running / stopped, last exit code
-zeroclaw service uninstall   # remove it
+rusty service install     # register the service
+rusty service start       # start it
+rusty service stop        # stop it
+rusty service restart     # stop + start
+rusty service status      # running / stopped, last exit code
+rusty service uninstall   # remove it
 ```
 
 </div>
 
-The platform-specific backends are implemented in `crates/zeroclaw-runtime/src/service/`. You don't have to think about them, but knowing what they produce helps when debugging.
+The platform-specific backends are implemented in `crates/rusty-runtime/src/service/`. You don't have to think about them, but knowing what they produce helps when debugging.
 
 ## Linux: systemd
 
-`zeroclaw service install` writes a user-scoped unit at `~/.config/systemd/user/zeroclaw.service`.
+`rusty service install` writes a user-scoped unit at `~/.config/systemd/user/rusty.service`.
 
 The unit:
 
 - `Type=simple` with the agent process staying in the foreground
-- `ExecStart={cargo-bin}/zeroclaw daemon`
+- `ExecStart={cargo-bin}/rusty daemon`
 - `Restart=always` with `RestartSec=3`
 - `Environment=HOME=%h` and `PassEnvironment=DISPLAY XDG_RUNTIME_DIR` so headless browser tools can create profile/cache dirs and reach the user session
 - `WantedBy=default.target`
@@ -38,10 +38,10 @@ The unit:
 #### sh
 
 ```sh
-systemctl --user start zeroclaw
-systemctl --user stop zeroclaw
-systemctl --user status zeroclaw
-systemctl --user enable zeroclaw     # start on login
+systemctl --user start rusty
+systemctl --user stop rusty
+systemctl --user status rusty
+systemctl --user enable rusty     # start on login
 ```
 
 </div>
@@ -53,15 +53,15 @@ systemctl --user enable zeroclaw     # start on login
 #### sh
 
 ```sh
-journalctl --user -u zeroclaw -f        # follow
-journalctl --user -u zeroclaw --since "1h ago"
+journalctl --user -u rusty -f        # follow
+journalctl --user -u rusty --since "1h ago"
 ```
 
 </div>
 
 ### Starting before user login
 
-The CLI only ever writes a user-scoped unit (`systemctl --user`), which by default starts at login and stops at logout. To keep ZeroClaw running on a headless box without an active session, enable lingering for the service user:
+The CLI only ever writes a user-scoped unit (`systemctl --user`), which by default starts at login and stops at logout. To keep Rusty running on a headless box without an active session, enable lingering for the service user:
 
 <div class="os-tabs-src">
 
@@ -69,12 +69,12 @@ The CLI only ever writes a user-scoped unit (`systemctl --user`), which by defau
 
 ```sh
 sudo loginctl enable-linger $USER
-systemctl --user enable --now zeroclaw
+systemctl --user enable --now rusty
 ```
 
 </div>
 
-If you need a true system-scope unit (root-owned, `/etc/systemd/system/`, dedicated service account, or hardware groups via `SupplementaryGroups`), the CLI does not generate one; adapt the system-level template at [`scripts/zeroclaw.service`](https://github.com/zeroclaw-labs/zeroclaw/blob/master/scripts/zeroclaw.service) and install it yourself. On OpenRC hosts, `sudo zeroclaw service install` does provision a dedicated `zeroclaw` user and system paths (see below).
+If you need a true system-scope unit (root-owned, `/etc/systemd/system/`, dedicated service account, or hardware groups via `SupplementaryGroups`), the CLI does not generate one; adapt the system-level template at [`scripts/rusty.service`](https://github.com/dimaneuron/rusty/blob/master/scripts/rusty.service) and install it yourself. On OpenRC hosts, `sudo rusty service install` does provision a dedicated `rusty` user and system paths (see below).
 
 ## Linux: OpenRC
 
@@ -85,30 +85,30 @@ Detected automatically when `/run/openrc` exists (Alpine, some Gentoo configs).
 #### sh
 
 ```sh
-zeroclaw service install   # writes /etc/init.d/zeroclaw
-rc-service zeroclaw start
-rc-update add zeroclaw default    # start on boot
+rusty service install   # writes /etc/init.d/rusty
+rc-service rusty start
+rc-update add rusty default    # start on boot
 ```
 
 </div>
 
 ## macOS: LaunchAgent
 
-`zeroclaw service install` writes `~/Library/LaunchAgents/com.zeroclaw.daemon.plist` and loads it.
+`rusty service install` writes `~/Library/LaunchAgents/com.rusty.daemon.plist` and loads it.
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-launchctl list | grep zeroclaw
-launchctl unload ~/Library/LaunchAgents/com.zeroclaw.daemon.plist
-launchctl load ~/Library/LaunchAgents/com.zeroclaw.daemon.plist
+launchctl list | grep rusty
+launchctl unload ~/Library/LaunchAgents/com.rusty.daemon.plist
+launchctl load ~/Library/LaunchAgents/com.rusty.daemon.plist
 ```
 
 </div>
 
-Logs go to `<config-dir>/logs/` as `daemon.stdout.log` and `daemon.stderr.log` (for a default install, `~/.zeroclaw/logs/`). Homebrew installs write to `$HOMEBREW_PREFIX/var/zeroclaw/logs/` instead.
+Logs go to `<config-dir>/logs/` as `daemon.stdout.log` and `daemon.stderr.log` (for a default install, `~/.rusty/logs/`). Homebrew installs write to `$HOMEBREW_PREFIX/var/rusty/logs/` instead.
 
 ### Homebrew-managed
 
@@ -119,49 +119,49 @@ If installed via Homebrew, `brew services` is the preferred interface:
 #### sh
 
 ```sh
-brew services start zeroclaw
-brew services restart zeroclaw
-brew services info zeroclaw
+brew services start rusty
+brew services restart rusty
+brew services info rusty
 ```
 
 </div>
 
-Don't mix `zeroclaw service` CLI commands with `brew services`, pick one. Both end up writing a plist; having both around confuses `launchctl`.
+Don't mix `rusty service` CLI commands with `brew services`, pick one. Both end up writing a plist; having both around confuses `launchctl`.
 
 ## Windows: Task Scheduler
 
-`zeroclaw service install` creates a per-user scheduled task named **ZeroClaw Daemon**:
+`rusty service install` creates a per-user scheduled task named **Rusty Daemon**:
 
 - Trigger: at logon (`/SC ONLOGON`)
 - Run level: `LIMITED` (runs as the current user, not elevated)
-- Action: runs the install wrapper `zeroclaw-daemon.cmd`, which launches `zeroclaw daemon`
+- Action: runs the install wrapper `rusty-daemon.cmd`, which launches `rusty daemon`
 
-Verify in Task Scheduler GUI (`taskschd.msc`) under Task Scheduler Library → ZeroClaw Daemon.
+Verify in Task Scheduler GUI (`taskschd.msc`) under Task Scheduler Library → Rusty Daemon.
 
-Logs go to `<config-dir>\logs\` as `daemon.stdout.log` and `daemon.stderr.log` (for a default install, `%USERPROFILE%\.zeroclaw\logs\`):
+Logs go to `<config-dir>\logs\` as `daemon.stdout.log` and `daemon.stderr.log` (for a default install, `%USERPROFILE%\.rusty\logs\`):
 
 <div class="os-tabs-src">
 
 #### cmd
 
 ```cmd
-type %USERPROFILE%\.zeroclaw\logs\daemon.stdout.log
+type %USERPROFILE%\.rusty\logs\daemon.stdout.log
 ```
 
 </div>
 
 ### Manual control (Task Scheduler)
 
-The task is driven through `zeroclaw service start|stop|status`, which wrap `schtasks /Run`, `/End`, and `/Query` against the **ZeroClaw Daemon** task. You can also manage it directly:
+The task is driven through `rusty service start|stop|status`, which wrap `schtasks /Run`, `/End`, and `/Query` against the **Rusty Daemon** task. You can also manage it directly:
 
 <div class="os-tabs-src">
 
 #### cmd
 
 ```cmd
-schtasks /Run /TN "ZeroClaw Daemon"
-schtasks /End /TN "ZeroClaw Daemon"
-schtasks /Query /TN "ZeroClaw Daemon" /FO LIST
+schtasks /Run /TN "Rusty Daemon"
+schtasks /End /TN "Rusty Daemon"
+schtasks /Query /TN "Rusty Daemon" /FO LIST
 ```
 
 </div>
@@ -172,22 +172,22 @@ The CLI installs only a per-user ONLOGON task; it does not register a `LocalSyst
 
 The service reads config from whichever directory resolved at install time. Precedence (first match wins):
 
-1. `$ZEROCLAW_CONFIG_DIR` (config lives directly under `$ZEROCLAW_CONFIG_DIR`)
-2. `$ZEROCLAW_DATA_DIR`
-3. `$ZEROCLAW_WORKSPACE` (**deprecated**, prefer `ZEROCLAW_DATA_DIR`; resolves either `$ZEROCLAW_WORKSPACE` or the legacy sibling `.zeroclaw/`)
-4. On macOS only, the Homebrew config dir (`$HOMEBREW_PREFIX/var/zeroclaw/`) when installed via Homebrew
-5. Default `~/.zeroclaw/` (Linux/macOS) or `%USERPROFILE%\.zeroclaw\` (Windows)
+1. `$RUSTY_CONFIG_DIR` (config lives directly under `$RUSTY_CONFIG_DIR`)
+2. `$RUSTY_DATA_DIR`
+3. `$RUSTY_WORKSPACE` (**deprecated**, prefer `RUSTY_DATA_DIR`; resolves either `$RUSTY_WORKSPACE` or the legacy sibling `.rusty/`)
+4. On macOS only, the Homebrew config dir (`$HOMEBREW_PREFIX/var/rusty/`) when installed via Homebrew
+5. Default `~/.rusty/` (Linux/macOS) or `%USERPROFILE%\.rusty\` (Windows)
 
-`ZEROCLAW_CONFIG_DIR` overrides everything; setting it alongside `ZEROCLAW_DATA_DIR` or `ZEROCLAW_WORKSPACE` logs a warning and ignores the others.
+`RUSTY_CONFIG_DIR` overrides everything; setting it alongside `RUSTY_DATA_DIR` or `RUSTY_WORKSPACE` logs a warning and ignores the others.
 
-If your service seems to ignore config changes, check which path the daemon resolved against, `zeroclaw status` reports the active config file, and the runtime logs a resolution-source line at startup:
+If your service seems to ignore config changes, check which path the daemon resolved against, `rusty status` reports the active config file, and the runtime logs a resolution-source line at startup:
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-zeroclaw status
+rusty status
 ```
 
 </div>

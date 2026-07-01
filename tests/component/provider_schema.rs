@@ -7,8 +7,8 @@
 //! for each model_provider's API specification. Validates ChatMessage, ChatResponse,
 //! ToolCall, and AuthStyle serialization contracts.
 
-use zeroclaw::providers::compatible::AuthStyle;
-use zeroclaw::providers::traits::{ChatMessage, ChatResponse, ToolCall};
+use rusty::providers::compatible::AuthStyle;
+use rusty::providers::traits::{ChatMessage, ChatResponse, ToolCall};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ChatMessage serialization
@@ -255,7 +255,7 @@ fn auth_style_custom_header() {
 
 #[test]
 fn provider_construction_with_different_names() {
-    use zeroclaw::providers::compatible::OpenAiCompatibleModelProvider;
+    use rusty::providers::compatible::OpenAiCompatibleModelProvider;
 
     // Construction with various names should succeed
     let _p1 = OpenAiCompatibleModelProvider::new(
@@ -276,7 +276,7 @@ fn provider_construction_with_different_names() {
 
 #[test]
 fn provider_construction_with_different_auth_styles() {
-    use zeroclaw::providers::compatible::OpenAiCompatibleModelProvider;
+    use rusty::providers::compatible::OpenAiCompatibleModelProvider;
 
     let _bearer = OpenAiCompatibleModelProvider::new(
         "test",

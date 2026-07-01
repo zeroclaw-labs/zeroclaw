@@ -1,1 +1,1 @@
-pub use zeroclaw_tools::browser_open::*;
+pub use rusty_tools::browser_open::*;

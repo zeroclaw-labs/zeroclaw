@@ -1,1 +1,1 @@
-pub use zeroclaw_channels::webhook::*;
+pub use rusty_channels::webhook::*;

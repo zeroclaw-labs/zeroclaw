@@ -8,8 +8,8 @@ pub struct ProtectedLiteral {
 }
 
 const DOC_LOCAL_TERMS: &[&str] = &[
-    "ZeroClaw",
-    "ZeroClaw Maturity Framework",
+    "Rusty",
+    "Rusty Maturity Framework",
     "zerocode",
     "ACP",
     "MCP",
@@ -25,7 +25,7 @@ const DOC_LOCAL_TERMS: &[&str] = &[
 const COMMAND_PREFIXES: &[&str] = &[
     "bash",
     "cd",
-    "zeroclaw",
+    "rusty",
     "zerocode",
     "cargo",
     "git",
@@ -152,13 +152,13 @@ fn protected_terms() -> &'static [String] {
             .map(|term| (*term).to_string())
             .collect();
 
-        for provider in zeroclaw_providers::list_model_providers() {
+        for provider in rusty_providers::list_model_providers() {
             if is_protected_registry_term(provider.display_name) {
                 terms.insert(provider.display_name.to_string());
             }
         }
 
-        for channel in zeroclaw_config::schema::Config::default()
+        for channel in rusty_config::schema::Config::default()
             .channels
             .channels()
         {
@@ -646,8 +646,8 @@ mod tests {
 
     #[test]
     fn extracts_cli_command_and_placeholders() {
-        let literals = texts("Run `zeroclaw [OPTIONS] <COMMAND>`.");
-        assert!(literals.contains(&"zeroclaw".to_string()));
+        let literals = texts("Run `rusty [OPTIONS] <COMMAND>`.");
+        assert!(literals.contains(&"rusty".to_string()));
         assert!(!literals.contains(&"[OPTIONS]".to_string()));
         assert!(!literals.contains(&"<COMMAND>".to_string()));
     }
@@ -663,22 +663,22 @@ mod tests {
     #[test]
     fn does_not_synthesize_shell_operator_commands() {
         let literals =
-            texts("Run `systemctl --user daemon-reload && systemctl --user restart zeroclaw`.");
+            texts("Run `systemctl --user daemon-reload && systemctl --user restart rusty`.");
         assert!(!literals.contains(&"systemctl --user --user".to_string()));
         assert!(literals.contains(&"systemctl --user daemon-reload".to_string()));
-        assert!(literals.contains(&"systemctl --user restart zeroclaw".to_string()));
+        assert!(literals.contains(&"systemctl --user restart rusty".to_string()));
         assert!(literals.contains(&"--user".to_string()));
     }
 
     #[test]
     fn extracts_compound_shell_command_segments() {
         let literals = texts(
-            "Run `git clone https://github.com/zeroclaw-labs/zeroclaw && cd zeroclaw && source ~/.cargo/env`.",
+            "Run `git clone https://github.com/dimaneuron/rusty && cd rusty && source ~/.cargo/env`.",
         );
         assert!(
-            literals.contains(&"git clone https://github.com/zeroclaw-labs/zeroclaw".to_string())
+            literals.contains(&"git clone https://github.com/dimaneuron/rusty".to_string())
         );
-        assert!(literals.contains(&"cd zeroclaw".to_string()));
+        assert!(literals.contains(&"cd rusty".to_string()));
         assert!(literals.contains(&"source ~/.cargo/env".to_string()));
     }
 
@@ -748,8 +748,8 @@ mod tests {
 
     #[test]
     fn preservation_prompt_lists_literals() {
-        let prompt = preservation_prompt("Run `zeroclaw daemon` with OpenAI.").unwrap();
-        assert!(prompt.contains("- zeroclaw daemon"));
+        let prompt = preservation_prompt("Run `rusty daemon` with OpenAI.").unwrap();
+        assert!(prompt.contains("- rusty daemon"));
         assert!(prompt.contains("- OpenAI"));
     }
 

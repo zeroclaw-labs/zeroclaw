@@ -1,8 +1,8 @@
 // `apps/zerocode` is a standalone TUI client, not daemon-path code.
-// It speaks JSON-RPC to whatever ZeroClaw daemon is at the configured
+// It speaks JSON-RPC to whatever Rusty daemon is at the configured
 // address; the daemon owns attribution, the TUI owns its session id.
 // Bare `tokio::spawn` is the right primitive here — the workspace-wide
-// `zeroclaw_spawn::spawn!` rule is daemon-path only (see
+// `rusty_spawn::spawn!` rule is daemon-path only (see
 // `clippy.toml`'s commentary; this matches the `robot-kit/src/safety.rs`
 // exemption pattern).
 #![allow(clippy::disallowed_methods)]
@@ -55,18 +55,18 @@ static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[derive(Parser)]
 #[command(
     name = "zerocode",
-    about = "Interactive TUI config manager for ZeroClaw",
+    about = "Interactive TUI config manager for Rusty",
     version,
     long_version = concat!(
         env!("CARGO_PKG_VERSION"),
-        "\n\nThis version must exactly match the running zeroclaw daemon. ",
+        "\n\nThis version must exactly match the running rusty daemon. ",
         "The TUI and daemon share a wire protocol with no cross-version ",
         "compatibility guarantee; mismatched versions may fail to connect ",
         "or behave unpredictably."
     )
 )]
 struct Cli {
-    /// Path to the ZeroClaw config directory
+    /// Path to the Rusty config directory
     #[arg(long)]
     config_dir: Option<PathBuf>,
 
@@ -405,8 +405,8 @@ async fn run_until_exit(
 pub(crate) fn spawn_ephemeral_daemon(config_dir: &std::path::Path) -> anyhow::Result<()> {
     let exe = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("zeroclaw")))
-        .unwrap_or_else(|| PathBuf::from("zeroclaw"));
+        .and_then(|p| p.parent().map(|d| d.join("rusty")))
+        .unwrap_or_else(|| PathBuf::from("rusty"));
 
     let mut cmd = std::process::Command::new(&exe);
     cmd.arg("daemon")

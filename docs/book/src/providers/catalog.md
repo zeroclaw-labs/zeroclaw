@@ -1,6 +1,6 @@
 # Provider Catalog
 
-Every model-provider family ZeroClaw ships with. For each: config shape, notes on auth and endpoint behavior, and the slot key to use under `[providers.models.<type>.<alias>]`.
+Every model-provider family Rusty ships with. For each: config shape, notes on auth and endpoint behavior, and the slot key to use under `[providers.models.<type>.<alias>]`.
 
 See [Configuration](./configuration.md) for universal fields (`api_key`, `uri`, `model`, ...) and resolution order.
 
@@ -88,7 +88,7 @@ For a worked example per family, see [Configuration](./configuration.md). If you
 Each of these is a standard OpenAI-compatible slot: set `model` and `api_key`, leave
 `uri` off (the typed endpoint supplies it). None of them ship a public model index,
 so the model picker stays empty until you paste a credential. Once a key is set,
-ZeroClaw lists models from the provider's live `/models` endpoint. The model IDs
+Rusty lists models from the provider's live `/models` endpoint. The model IDs
 below are illustrative; confirm the current catalog in the vendor dashboard.
 
 **Morph**: slot `morph`. Fast apply-edits models (`morph-v3-large`, `morph-v3-fast`, or
@@ -132,8 +132,8 @@ api_key = "..."
 
 The `nearai` slot uses `https://cloud-api.near.ai/v1` by default and sends
 `Authorization: Bearer <api_key>`. To bridge an existing `NEARAI_API_KEY`
-shell variable into ZeroClaw's schema-mirror env surface, set
-`ZEROCLAW_providers__models__nearai__tee__api_key="$NEARAI_API_KEY"`.
+shell variable into Rusty's schema-mirror env surface, set
+`RUSTY_providers__models__nearai__tee__api_key="$NEARAI_API_KEY"`.
 
 ---
 

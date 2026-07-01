@@ -1,15 +1,15 @@
 # NixOS
 
-ZeroClaw ships a multi-instance NixOS module at
-[`nix/module.nix`](https://github.com/zeroclaw-labs/zeroclaw/blob/master/nix/module.nix).
+Rusty ships a multi-instance NixOS module at
+[`nix/module.nix`](https://github.com/dimaneuron/rusty/blob/master/nix/module.nix).
 It runs one or more agents under systemd with hardening defaults appropriate
 for an internet-facing process, modelled on `services.restic.backups`.
 
 ## The package
 
-The module invokes `${pkgs.zeroclaw}/bin/zeroclaw daemon`. `pkgs.zeroclaw` is
+The module invokes `${pkgs.rusty}/bin/rusty daemon`. `pkgs.rusty` is
 not yet in nixpkgs; it is tracked in
-[#5987](https://github.com/zeroclaw-labs/zeroclaw/issues/5987). Until it lands,
+[#5987](https://github.com/dimaneuron/rusty/issues/5987). Until it lands,
 build the binary yourself and point the module at it with the `package` option:
 
 <div class="os-tabs-src">
@@ -17,22 +17,22 @@ build the binary yourself and point the module at it with the `package` option:
 #### nix
 
 ```nix
-services.zeroclaw.instances.me.package =
-  pkgs.callPackage ./zeroclaw.nix { };
+services.rusty.instances.me.package =
+  pkgs.callPackage ./rusty.nix { };
 ```
 
 </div>
 
-For the same reason, `nix run github:zeroclaw-labs/zeroclaw` does not launch the
+For the same reason, `nix run github:dimaneuron/rusty` does not launch the
 agent. `nix run` resolves `apps.<system>.default` then `packages.<system>.default`;
 this flake defines no `apps`, and its `packages.default` is the Rust toolchain
 (for the dev shell), so the command would run the toolchain derivation, not
-ZeroClaw. On any other platform, [`install.sh`](./linux.md) is the supported
+Rusty. On any other platform, [`install.sh`](./linux.md) is the supported
 path.
 
 ## Single instance
 
-Membership in `services.zeroclaw.instances.<name>` is the activation signal;
+Membership in `services.rusty.instances.<name>` is the activation signal;
 there is no top-level `enable`. Each instance gets its own systemd unit, state
 directory, and system user.
 
@@ -42,12 +42,12 @@ directory, and system user.
 
 ```nix
 { config, pkgs, ... }: {
-  imports = [ ./path/to/zeroclaw/nix/module.nix ];
+  imports = [ ./path/to/rusty/nix/module.nix ];
 
-  age.secrets.zeroclaw-bot-token.file = ./secrets/zeroclaw-bot-token.age;
+  age.secrets.rusty-bot-token.file = ./secrets/rusty-bot-token.age;
 
-  services.zeroclaw.instances.me = {
-    environmentFile = config.age.secrets.zeroclaw-bot-token.path;
+  services.rusty.instances.me = {
+    environmentFile = config.age.secrets.rusty-bot-token.path;
     settings = {
       providers.models.anthropic.home.model = "claude-sonnet-4-6";
       agents.assistant = {
@@ -68,7 +68,7 @@ directory, and system user.
 
 </div>
 
-`settings` mirrors `~/.zeroclaw/config.toml` as a Nix attrset, rendered to
+`settings` mirrors `~/.rusty/config.toml` as a Nix attrset, rendered to
 `${dataDir}/config.toml` (mode `0600`). Secrets travel through
 `environmentFile`, never `settings`: the unit's `ExecStartPre` runs `envsubst`
 so `$VAR` references resolve at start, keeping the `/nix/store` copy free of
@@ -86,7 +86,7 @@ as one. Instances may share a user when exactly one creates it and the rest set
 #### nix
 
 ```nix
-services.zeroclaw.instances = {
+services.rusty.instances = {
   alice = { environmentFile = "/run/secrets/alice/identity.env"; settings = { /* … */ }; };
   bob   = { environmentFile = "/run/secrets/bob/identity.env";   settings = { /* … */ }; };
 };
@@ -99,7 +99,7 @@ services.zeroclaw.instances = {
 The full option surface (`package`, `user`, `group`, `createUser`, `dataDir`,
 `settings`, `environmentFile`, `extraConfig`, `bindReadOnlyPaths`) and the
 secrets pattern are documented in
-[`nix/README.md`](https://github.com/zeroclaw-labs/zeroclaw/blob/master/nix/README.md).
+[`nix/README.md`](https://github.com/dimaneuron/rusty/blob/master/nix/README.md).
 To override a `serviceConfig` field, use the standard NixOS escape hatch rather
 than a module option:
 
@@ -108,12 +108,12 @@ than a module option:
 #### nix
 
 ```nix
-systemd.services."zeroclaw-me".serviceConfig.MemoryMax = "512M";
+systemd.services."rusty-me".serviceConfig.MemoryMax = "512M";
 ```
 
 </div>
 
 ## Next
 
-- [Service management](./service.md): the systemd unit ZeroClaw generates on non-Nix hosts
+- [Service management](./service.md): the systemd unit Rusty generates on non-Nix hosts
 - [Providers → Configuration](../providers/configuration.md): the config schema `settings` mirrors

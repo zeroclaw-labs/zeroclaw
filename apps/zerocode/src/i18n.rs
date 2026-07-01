@@ -111,11 +111,11 @@ fn format_ftl_messages(ftl_source: &str, locale: &str) -> HashMap<String, String
 }
 
 /// Disk lookup for a locale's zerocode catalogue. Reads the canonical shared
-/// location written by `zeroclaw locales fetch`:
+/// location written by `rusty locales fetch`:
 /// `<config_dir>/data/ftl/<locale>/zerocode.ftl`, where `<config_dir>` honors
-/// `ZEROCLAW_CONFIG_DIR` and otherwise defaults to `~/.zeroclaw`. This mirrors
-/// the runtime loader's path (zeroclaw-config::ftl_locale_dir) — kept inline
-/// because zerocode carries no `zeroclaw-*` dependency. `ZEROCODE_LOCALE_DIR`
+/// `RUSTY_CONFIG_DIR` and otherwise defaults to `~/.rusty`. This mirrors
+/// the runtime loader's path (rusty-config::ftl_locale_dir) — kept inline
+/// because zerocode carries no `rusty-*` dependency. `ZEROCODE_LOCALE_DIR`
 /// remains an explicit override for testing.
 fn load_ftl_from_disk(locale: &str) -> Option<String> {
     let filename = format!("{locale}/zerocode.ftl");
@@ -132,28 +132,28 @@ fn load_ftl_from_disk(locale: &str) -> Option<String> {
     None
 }
 
-/// Resolve the ZeroClaw config directory with the same precedence as
+/// Resolve the Rusty config directory with the same precedence as
 /// `client::resolve_config_dir`: the `--config-dir` flag (passed to `init` and
-/// cached in `CONFIG_DIR`) first, then `ZEROCLAW_CONFIG_DIR`, then `~/.zeroclaw`.
+/// cached in `CONFIG_DIR`) first, then `RUSTY_CONFIG_DIR`, then `~/.rusty`.
 /// This keeps the FTL read path aligned with the flag the rest of zerocode uses.
 fn config_dir() -> PathBuf {
     if let Some(dir) = CONFIG_DIR.get() {
         return dir.clone();
     }
-    if let Ok(custom) = std::env::var("ZEROCLAW_CONFIG_DIR") {
+    if let Ok(custom) = std::env::var("RUSTY_CONFIG_DIR") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
         }
     }
     directories::BaseDirs::new()
-        .map(|b| b.home_dir().join(".zeroclaw"))
-        .unwrap_or_else(|| PathBuf::from(".zeroclaw"))
+        .map(|b| b.home_dir().join(".rusty"))
+        .unwrap_or_else(|| PathBuf::from(".rusty"))
 }
 
 /// Read the persisted locale from the same file the Locale pane writes:
 /// `<config_dir>/zerocode-config.toml` (config_dir honoring `--config-dir`,
-/// then `ZEROCLAW_CONFIG_DIR`, then `~/.zeroclaw`). Reading and writing the
+/// then `RUSTY_CONFIG_DIR`, then `~/.rusty`). Reading and writing the
 /// exact same path keeps the startup locale in sync with what the pane saved;
 /// the previous candidate list checked `~/.config/zerocode/...` first, which
 /// the writer never touches, so a saved locale was silently ignored.

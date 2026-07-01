@@ -10,7 +10,7 @@
 //! - The fallback request succeeds
 //!
 //! Requires:
-//! - Live Gemini OAuth profile in `~/.zeroclaw/auth-profiles.json` with refresh_token
+//! - Live Gemini OAuth profile in `~/.rusty/auth-profiles.json` with refresh_token
 //! - GEMINI_OAUTH_CLIENT_ID and GEMINI_OAUTH_CLIENT_SECRET env vars
 //!
 //! Run manually: `cargo test gemini_fallback_oauth_refresh -- --ignored --nocapture`
@@ -38,17 +38,17 @@ use std::path::PathBuf;
 #[tokio::test]
 #[ignore = "requires live Gemini OAuth credentials with refresh_token"]
 async fn gemini_warmup_refreshes_expired_oauth_token() -> Result<()> {
-    // Find ~/.zeroclaw/auth-profiles.json
+    // Find ~/.rusty/auth-profiles.json
     let home = env::var("HOME").expect("HOME env var not set");
-    let zeroclaw_dir = PathBuf::from(home).join(".zeroclaw");
-    let auth_profiles_path = zeroclaw_dir.join("auth-profiles.json");
+    let rusty_dir = PathBuf::from(home).join(".rusty");
+    let auth_profiles_path = rusty_dir.join("auth-profiles.json");
 
     if !auth_profiles_path.exists() {
         eprintln!(
             "⚠️  No auth-profiles.json found at {:?}",
             auth_profiles_path
         );
-        eprintln!("Run: zeroclaw auth login --model-provider gemini");
+        eprintln!("Run: rusty auth login --model-provider gemini");
         return Ok(());
     }
 
@@ -69,7 +69,7 @@ async fn gemini_warmup_refreshes_expired_oauth_token() -> Result<()> {
         .find(|k| k.starts_with("gemini:"))
         .ok_or_else(|| {
             anyhow::Error::msg(
-                "No Gemini OAuth profile found. Run: zeroclaw auth login --model-provider gemini",
+                "No Gemini OAuth profile found. Run: rusty auth login --model-provider gemini",
             )
         })?
         .clone();
@@ -128,8 +128,8 @@ async fn gemini_warmup_refreshes_expired_oauth_token() -> Result<()> {
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
     // Create GeminiModelProvider using the default factory
-    // This will load auth from ~/.zeroclaw/auth-profiles.json (with expired token)
-    let model_provider = zeroclaw::providers::create_model_provider("gemini", None)?;
+    // This will load auth from ~/.rusty/auth-profiles.json (with expired token)
+    let model_provider = rusty::providers::create_model_provider("gemini", None)?;
 
     println!("Created Gemini model_provider with expired token");
 
@@ -227,7 +227,7 @@ async fn gemini_warmup_refreshes_expired_oauth_token() -> Result<()> {
 #[ignore = "requires live Gemini OAuth credentials"]
 async fn gemini_warmup_with_valid_credentials() -> Result<()> {
     // Create model_provider from default config
-    let model_provider = zeroclaw::providers::create_model_provider("gemini", None)?;
+    let model_provider = rusty::providers::create_model_provider("gemini", None)?;
 
     println!("Created Gemini model_provider");
     println!("Calling warmup()...");

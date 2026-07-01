@@ -1,1 +1,1 @@
-pub use zeroclaw_channels::notion::*;
+pub use rusty_channels::notion::*;

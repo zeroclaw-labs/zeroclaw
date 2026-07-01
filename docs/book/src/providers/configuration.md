@@ -4,7 +4,7 @@ Every model provider lives at `[providers.models.<type>.<alias>]`. `<type>` is a
 
 ## Minimal working example
 
-The smallest config that loads clean has four section headers: a provider entry, an agent that references it, and a risk profile the agent gates against. Configure them through the gateway, zerocode, or `zeroclaw config set`; the [config reference](../reference/config.md#providers) has the full field index.
+The smallest config that loads clean has four section headers: a provider entry, an agent that references it, and a risk profile the agent gates against. Configure them through the gateway, zerocode, or `rusty config set`; the [config reference](../reference/config.md#providers) has the full field index.
 
 ## Field reference: provider entry
 
@@ -41,13 +41,13 @@ Every slot, its default endpoint, and whether it runs locally is in the [Catalog
 Supported credential input and storage forms:
 
 1. **Inline `api_key = "..."`** in the alias entry (fine for dev, risky for checked-in configs).
-2. **1Password references**: set a secret field to `op://vault/item/field`. ZeroClaw keeps the reference in config and resolves it at runtime with `op read`, so the 1Password CLI must be installed and signed in.
-3. **Config-level secrets store**: encrypted at `~/.zeroclaw/secrets` via a local key file.
-4. **Generic env override**: `ZEROCLAW_providers__models__<type>__<alias>__api_key=...` sets `providers.models.<type>.<alias>.api_key` at startup. See [Environment variables](../reference/env-vars.md) for the full grammar.
+2. **1Password references**: set a secret field to `op://vault/item/field`. Rusty keeps the reference in config and resolves it at runtime with `op read`, so the 1Password CLI must be installed and signed in.
+3. **Config-level secrets store**: encrypted at `~/.rusty/secrets` via a local key file.
+4. **Generic env override**: `RUSTY_providers__models__<type>__<alias>__api_key=...` sets `providers.models.<type>.<alias>.api_key` at startup. See [Environment variables](../reference/env-vars.md) for the full grammar.
 
 Schema-mirror env overrides win at startup. They replace the in-memory credential for that process without rewriting the stored inline, encrypted, or `op://` value on disk.
 
-`zeroclaw quickstart` writes credentials to the secrets store by default. Configs you commit should not contain inline keys. For ecosystem-default names you already export in your shell (`$ANTHROPIC_API_KEY`, `$OPENROUTER_API_KEY`, …), the [env-vars reference](../reference/env-vars.md#bridging-ecosystem-default-env-vars) shows the one-line bash expansions that point a schema-mirror name at the existing value.
+`rusty quickstart` writes credentials to the secrets store by default. Configs you commit should not contain inline keys. For ecosystem-default names you already export in your shell (`$ANTHROPIC_API_KEY`, `$OPENROUTER_API_KEY`, …), the [env-vars reference](../reference/env-vars.md#bridging-ecosystem-default-env-vars) shows the one-line bash expansions that point a schema-mirror name at the existing value.
 
 ## OAuth and subscription auth
 
@@ -60,7 +60,7 @@ Several providers accept OAuth or subscription-style tokens instead of raw API k
 
 ## Container-friendly overrides
 
-When ZeroClaw runs inside a container and a provider is on the host (e.g. Ollama), set `uri` to a host-reachable address. The generic env-override mechanism (`ZEROCLAW_<dotted_path_with_double_underscores>=<value>`) can set the same field at runtime without editing config:
+When Rusty runs inside a container and a provider is on the host (e.g. Ollama), set `uri` to a host-reachable address. The generic env-override mechanism (`RUSTY_<dotted_path_with_double_underscores>=<value>`) can set the same field at runtime without editing config:
 
 {{#env-var container}}
 
@@ -77,7 +77,7 @@ Ollama defaults to the local endpoint, so a local alias only needs the model nam
 model = "llama3.1"
 ```
 
-Set `uri` when ZeroClaw is not running on the same host as Ollama:
+Set `uri` when Rusty is not running on the same host as Ollama:
 
 ```toml
 [providers.models.ollama.host]

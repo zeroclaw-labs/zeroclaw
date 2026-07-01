@@ -1,8 +1,8 @@
 #[allow(unused_imports)]
-pub use zeroclaw_runtime::sop::*;
+pub use rusty_runtime::sop::*;
 
 use anyhow::Result;
-use zeroclaw_runtime::i18n::{get_required_cli_string, get_required_cli_string_with_args};
+use rusty_runtime::i18n::{get_required_cli_string, get_required_cli_string_with_args};
 
 pub fn handle_command(command: crate::SopCommands, config: &crate::config::Config) -> Result<()> {
     let workspace_dir = &config.data_dir;
@@ -92,10 +92,10 @@ pub fn handle_command(command: crate::SopCommands, config: &crate::config::Confi
         }
         crate::SopCommands::Show { name } => {
             let sop = sops.iter().find(|s| s.name == name).ok_or_else(|| {
-                ::zeroclaw_log::record!(
+                ::rusty_log::record!(
                     WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Reject)
+                        .with_outcome(::rusty_log::EventOutcome::Failure)
                         .with_attrs(::serde_json::json!({"sop": name})),
                     "sop show: name not found in loaded SOPs"
                 );
@@ -449,14 +449,14 @@ type = "manual"
 
     #[test]
     fn resolve_sops_dir_default() {
-        let ws = Path::new("/home/user/.zeroclaw/workspace");
+        let ws = Path::new("/home/user/.rusty/workspace");
         let dir = resolve_sops_dir(ws, None);
         assert_eq!(dir, ws.join("sops"));
     }
 
     #[test]
     fn resolve_sops_dir_override() {
-        let ws = Path::new("/home/user/.zeroclaw/workspace");
+        let ws = Path::new("/home/user/.rusty/workspace");
         let dir = resolve_sops_dir(ws, Some("/custom/sops"));
         assert_eq!(dir, PathBuf::from("/custom/sops"));
     }

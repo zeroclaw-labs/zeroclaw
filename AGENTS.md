@@ -1,4 +1,4 @@
-# AGENTS.md — ZeroClaw
+# AGENTS.md — Rusty
 
 Cross-tool agent instructions for any AI coding assistant working on this repository.
 
@@ -91,19 +91,19 @@ This guarantees consistent command behavior across parent and child runs.
 
 ## Project Snapshot
 
-ZeroClaw is a Rust-first autonomous agent runtime optimized for performance, efficiency, stability, extensibility, sustainability, and security.
+Rusty is a Rust-first autonomous agent runtime optimized for performance, efficiency, stability, extensibility, sustainability, and security.
 
 Core architecture is trait-driven and modular. Extend by implementing traits and registering in factory modules.
 
 Key extension points:
 
-- `crates/zeroclaw-api/src/provider.rs` (`Provider`)
-- `crates/zeroclaw-api/src/channel.rs` (`Channel`)
-- `crates/zeroclaw-api/src/tool.rs` (`Tool`)
-- `crates/zeroclaw-api/src/memory_traits.rs` (`Memory`)
-- `crates/zeroclaw-api/src/observability_traits.rs` (`Observer`)
-- `crates/zeroclaw-api/src/runtime_traits.rs` (`RuntimeAdapter`)
-- `crates/zeroclaw-api/src/peripherals_traits.rs` (`Peripheral`) — hardware boards (STM32, RPi GPIO)
+- `crates/rusty-api/src/provider.rs` (`Provider`)
+- `crates/rusty-api/src/channel.rs` (`Channel`)
+- `crates/rusty-api/src/tool.rs` (`Tool`)
+- `crates/rusty-api/src/memory_traits.rs` (`Memory`)
+- `crates/rusty-api/src/observability_traits.rs` (`Observer`)
+- `crates/rusty-api/src/runtime_traits.rs` (`RuntimeAdapter`)
+- `crates/rusty-api/src/peripherals_traits.rs` (`Peripheral`) — hardware boards (STM32, RPi GPIO)
 
 ## Stability Tiers
 
@@ -111,23 +111,23 @@ Every workspace crate carries a stability tier per the Microkernel Architecture 
 
 | Crate | Tier | Notes |
 |-------|------|-------|
-| `zeroclaw-api` | Experimental | Stable at v1.0.0 (formal milestone) |
-| `zeroclaw-config` | Beta | Stable at v0.8.0 |
-| `zeroclaw-log` | Beta | Unified log emission + JSONL persistence + broadcast hook |
-| `zeroclaw-providers` | Beta | — |
-| `zeroclaw-memory` | Beta | — |
-| `zeroclaw-infra` | Beta | — |
-| `zeroclaw-tool-call-parser` | Beta | Stable at v0.8.0 |
-| `zeroclaw-channels` | Experimental | Plugin migration at v1.0.0 |
-| `zeroclaw-tools` | Experimental | Plugin migration at v1.0.0 |
-| `zeroclaw-runtime` | Experimental | Agent runtime (agent loop, security, cron, SOP, skills, observability) |
-| `zeroclaw-gateway` | Experimental | Separate binary at v0.9.0 |
+| `rusty-api` | Experimental | Stable at v1.0.0 (formal milestone) |
+| `rusty-config` | Beta | Stable at v0.8.0 |
+| `rusty-log` | Beta | Unified log emission + JSONL persistence + broadcast hook |
+| `rusty-providers` | Beta | — |
+| `rusty-memory` | Beta | — |
+| `rusty-infra` | Beta | — |
+| `rusty-tool-call-parser` | Beta | Stable at v0.8.0 |
+| `rusty-channels` | Experimental | Plugin migration at v1.0.0 |
+| `rusty-tools` | Experimental | Plugin migration at v1.0.0 |
+| `rusty-runtime` | Experimental | Agent runtime (agent loop, security, cron, SOP, skills, observability) |
+| `rusty-gateway` | Experimental | Separate binary at v0.9.0 |
 | `zerocode` | Experimental | TUI onboarding wizard |
-| `zeroclaw-plugins` | Experimental | WASM plugin system — foundation for v1.0.0 plugin ecosystem |
-| `zeroclaw-hardware` | Experimental | USB discovery, peripherals, serial |
-| `zeroclaw-macros` | Beta | Tightly coupled to config schema |
-| `zeroclaw-eval` | Experimental | Agent evaluation harness — Phase 0 deterministic replay of LLM trace fixtures |
-| `zeroclaw-spawn` | Beta | Attribution-propagating `tokio::spawn` wrapper layered on `zeroclaw-log` |
+| `rusty-plugins` | Experimental | WASM plugin system — foundation for v1.0.0 plugin ecosystem |
+| `rusty-hardware` | Experimental | USB discovery, peripherals, serial |
+| `rusty-macros` | Beta | Tightly coupled to config schema |
+| `rusty-eval` | Experimental | Agent evaluation harness — Phase 0 deterministic replay of LLM trace fixtures |
+| `rusty-spawn` | Beta | Attribution-propagating `tokio::spawn` wrapper layered on `rusty-log` |
 | `robot-kit` | Experimental | Robot control toolkit — drive, vision, speech, sensors, safety |
 | `aardvark-sys` | Experimental | Low-level FFI bindings for Total Phase Aardvark I2C/SPI/GPIO USB adapter; only crate where `unsafe` is permitted |
 
@@ -139,26 +139,26 @@ Tiers are promoted, never demoted, through deliberate team decision.
 
 - `src/main.rs` — CLI entrypoint and command routing
 - `src/lib.rs` — module re-exports and CLI command enum definitions
-- `crates/zeroclaw-api/` — public trait definitions (Provider, Channel, Tool, Memory, Observer, Peripheral)
-- `crates/zeroclaw-config/` — schema, config loading/merging
-- `crates/zeroclaw-log/` — unified log surface (record! macro, LogEvent schema, JSONL persistence, broadcast hook, Observer bridge)
-- `crates/zeroclaw-macros/` — Configurable derive macro
-- `crates/zeroclaw-providers/` — model providers and resilient wrapper
-- `crates/zeroclaw-channels/` — messaging platform integrations (30+ channels)
-- `crates/zeroclaw-channels/src/orchestrator/` — channel lifecycle, routing, media pipeline
-- `crates/zeroclaw-tools/` — tool execution surface (shell, file, memory, browser)
-- `crates/zeroclaw-runtime/` — agent loop, security, cron, SOP, skills, onboarding wizard, observability
-- `crates/zeroclaw-eval/` — agent evaluation harness (Phase 0 deterministic replay)
-- `crates/zeroclaw-memory/` — memory backends (markdown, sqlite, embeddings, vector merge)
-- `crates/zeroclaw-infra/` — shared infrastructure (debounce, session, stall watchdog)
-- `crates/zeroclaw-spawn/` — attribution-propagating `tokio::spawn` wrapper layered on `zeroclaw-log`
-- `crates/zeroclaw-gateway/` — webhook/gateway server (separate binary)
-- `crates/zeroclaw-hardware/` — USB discovery, peripherals, serial, GPIO
+- `crates/rusty-api/` — public trait definitions (Provider, Channel, Tool, Memory, Observer, Peripheral)
+- `crates/rusty-config/` — schema, config loading/merging
+- `crates/rusty-log/` — unified log surface (record! macro, LogEvent schema, JSONL persistence, broadcast hook, Observer bridge)
+- `crates/rusty-macros/` — Configurable derive macro
+- `crates/rusty-providers/` — model providers and resilient wrapper
+- `crates/rusty-channels/` — messaging platform integrations (30+ channels)
+- `crates/rusty-channels/src/orchestrator/` — channel lifecycle, routing, media pipeline
+- `crates/rusty-tools/` — tool execution surface (shell, file, memory, browser)
+- `crates/rusty-runtime/` — agent loop, security, cron, SOP, skills, onboarding wizard, observability
+- `crates/rusty-eval/` — agent evaluation harness (Phase 0 deterministic replay)
+- `crates/rusty-memory/` — memory backends (markdown, sqlite, embeddings, vector merge)
+- `crates/rusty-infra/` — shared infrastructure (debounce, session, stall watchdog)
+- `crates/rusty-spawn/` — attribution-propagating `tokio::spawn` wrapper layered on `rusty-log`
+- `crates/rusty-gateway/` — webhook/gateway server (separate binary)
+- `crates/rusty-hardware/` — USB discovery, peripherals, serial, GPIO
 - `crates/robot-kit/` — robot control toolkit (drive, vision, speech, sensors, safety)
 - `crates/aardvark-sys/` — Total Phase Aardvark I2C/SPI/GPIO FFI bindings
 - `apps/zerocode/` — TUI onboarding wizard
-- `crates/zeroclaw-plugins/` — WASM plugin system
-- `crates/zeroclaw-tool-call-parser/` — tool call parsing
+- `crates/rusty-plugins/` — WASM plugin system
+- `crates/rusty-tool-call-parser/` — tool call parsing
 - `docs/` — topic-based documentation (setup-guides, reference, ops, security, hardware, contributing, maintainers)
 - `.github/` — CI, templates, automation workflows
 
@@ -166,7 +166,7 @@ Tiers are promoted, never demoted, through deliberate team decision.
 
 - **Low risk**: docs/chore/tests-only changes
 - **Medium risk**: most `crates/*/src/**` behavior changes without boundary/security impact
-- **High risk**: `crates/zeroclaw-runtime/src/**` (especially `src/security/`), `crates/zeroclaw-gateway/src/**`, `crates/zeroclaw-tools/src/**`, `.github/workflows/**`, access-control boundaries
+- **High risk**: `crates/rusty-runtime/src/**` (especially `src/security/`), `crates/rusty-gateway/src/**`, `crates/rusty-tools/src/**`, `.github/workflows/**`, access-control boundaries
 
 When uncertain, classify as higher risk.
 
@@ -210,7 +210,7 @@ AI coding assistant skills live in `.claude/skills/`. Use the right one for the 
 - `.claude/skills/github-pr/SKILL.md` — Opens or updates GitHub PRs, handles validation evidence, and manages PR descriptions. Trigger: `open PR`, `update PR`, `submit for review`.
 - `.claude/skills/skill-creator/SKILL.md` — Framework for creating, testing, evaluating, and optimizing new AI skills. Trigger: `create skill`, `improve skill`, `run skill evals`.
 - `.claude/skills/squash-merge/SKILL.md` — Performs conventional squash-merges into master with preserved commit history. Trigger: `squash-merge #123`, `land #789`.
-- `.claude/skills/zeroclaw/SKILL.md` — Operational guide for interacting with a ZeroClaw agent instance via CLI or API. Trigger: `check agent status`, `manage memory`, `zeroclaw config`.
+- `.claude/skills/rusty/SKILL.md` — Operational guide for interacting with a Rusty agent instance via CLI or API. Trigger: `check agent status`, `manage memory`, `rusty config`.
 
 ## Localization
 

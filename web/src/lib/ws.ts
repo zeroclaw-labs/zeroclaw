@@ -24,7 +24,7 @@ export interface WebSocketClientOptions {
 const DEFAULT_RECONNECT_DELAY = 1000;
 const MAX_RECONNECT_DELAY = 30000;
 
-const SESSION_ID_KEY_PREFIX = 'zeroclaw_session_id';
+const SESSION_ID_KEY_PREFIX = 'rusty_session_id';
 
 /** Return a stable session ID for the given agent alias, persisted in
  * localStorage. Each agent gets its own session so parallel conversations
@@ -80,7 +80,7 @@ export class WebSocketClient {
     params.set('agent', this.agentAlias);
     const url = `${this.baseUrl}${basePath}/ws/chat?${params.toString()}`;
 
-    const protocols: string[] = ['zeroclaw.v1'];
+    const protocols: string[] = ['rusty.v1'];
     if (token) protocols.push(`bearer.${token}`);
     this.ws = new WebSocket(url, protocols);
 

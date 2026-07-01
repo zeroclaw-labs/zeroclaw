@@ -1,1 +1,1 @@
-pub use zeroclaw_infra::stall_watchdog::*;
+pub use rusty_infra::stall_watchdog::*;

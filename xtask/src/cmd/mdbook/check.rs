@@ -455,8 +455,8 @@ mod tests {
     #[test]
     fn flags_translated_command_literal_for_6407() {
         let issue = entry(
-            "[`zeroclaw daemon`↴](#zeroclaw-daemon)",
-            "[`zeroclaw 守护进程`↴](#zeroclaw-daemon)",
+            "[`rusty daemon`↴](#rusty-daemon)",
+            "[`rusty 守护进程`↴](#rusty-daemon)",
         );
         assert_eq!(generated_response_reason(&issue), None);
         assert_eq!(
@@ -512,7 +512,7 @@ mod tests {
 
     #[test]
     fn flags_translated_product_name_for_6407() {
-        let issue = entry("The ZeroClaw Maturity Framework", "零爪成熟度框架");
+        let issue = entry("The Rusty Maturity Framework", "零爪成熟度框架");
         assert_eq!(
             protected_literal_reason(&issue),
             Some("protected product/protocol name changed")
@@ -522,8 +522,8 @@ mod tests {
     #[test]
     fn allows_translated_prose_around_preserved_literals() {
         let clean = entry(
-            "Run `zeroclaw daemon` after setting `[observability]`.",
-            "设置 `[observability]` 后运行 `zeroclaw daemon`。",
+            "Run `rusty daemon` after setting `[observability]`.",
+            "设置 `[observability]` 后运行 `rusty daemon`。",
         );
         assert_eq!(protected_literal_reason(&clean), None);
     }
@@ -531,8 +531,8 @@ mod tests {
     #[test]
     fn allows_translated_cli_placeholders() {
         let clean = entry(
-            "**Usage:** `zeroclaw [OPTIONS] <COMMAND>`",
-            "**Uso:** `zeroclaw [OPCIONES] <COMANDO>`",
+            "**Usage:** `rusty [OPTIONS] <COMMAND>`",
+            "**Uso:** `rusty [OPCIONES] <COMANDO>`",
         );
         assert_eq!(protected_literal_reason(&clean), None);
     }

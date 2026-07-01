@@ -1,12 +1,12 @@
 #!/bin/sh
 set -eu
 
-# ── ZeroClaw installer ───────────────────────────────────────────
-# Builds and installs ZeroClaw from source.
+# ── Rusty installer ───────────────────────────────────────────
+# Builds and installs Rusty from source.
 # All feature lists and version info read from Cargo.toml — nothing hardcoded.
 # POSIX sh — no bash required. Works on Alpine, Debian, macOS, everywhere.
 
-REPO_URL="https://github.com/zeroclaw-labs/zeroclaw.git"
+REPO_URL="https://github.com/dimaneuron/rusty.git"
 
 # ── Output helpers (terminal-aware) ──────────────────────────────
 
@@ -151,7 +151,7 @@ validate_feature() {
 list_features() {
   parse_cargo_toml "$1"
   echo
-  printf "%s — available build features\n" "$(bold "ZeroClaw v${VERSION}")"
+  printf "%s — available build features\n" "$(bold "Rusty v${VERSION}")"
   echo
 
   printf "  %s\n" "$(bold "Default") (included unless --minimal):"
@@ -279,7 +279,7 @@ install_prebuilt() {
   fi
 
   # Resolve latest release version via GitHub API
-  version=$(curl -fsSL "https://api.github.com/repos/zeroclaw-labs/zeroclaw/releases/latest" |
+  version=$(curl -fsSL "https://api.github.com/repos/dimaneuron/rusty/releases/latest" |
     grep '"tag_name"' | head -1 | sed 's/.*"tag_name": *"\(.*\)".*/\1/')
 
   if [ -z "$version" ]; then
@@ -287,12 +287,12 @@ install_prebuilt() {
     return 1
   fi
 
-  asset_name="zeroclaw-${triple}.tar.gz"
-  asset_url="https://github.com/zeroclaw-labs/zeroclaw/releases/download/${version}/${asset_name}"
-  sha256_url="https://github.com/zeroclaw-labs/zeroclaw/releases/download/${version}/SHA256SUMS"
+  asset_name="rusty-${triple}.tar.gz"
+  asset_url="https://github.com/dimaneuron/rusty/releases/download/${version}/${asset_name}"
+  sha256_url="https://github.com/dimaneuron/rusty/releases/download/${version}/SHA256SUMS"
 
   echo
-  printf "%s\n" "$(bold "Installing ZeroClaw ${version} (pre-built)")"
+  printf "%s\n" "$(bold "Installing Rusty ${version} (pre-built)")"
   info "Platform: $triple"
   info "Source:   $asset_url"
   info "Channels: pre-built binaries ship the full distribution channel set (all channels, no heavyweight extras)."
@@ -304,7 +304,7 @@ install_prebuilt() {
 
   if [ "$DRY_RUN" = true ]; then
     info "[dry-run] Would download $asset_url"
-    info "[dry-run] Would install to $CARGO_HOME/bin/zeroclaw"
+    info "[dry-run] Would install to $CARGO_HOME/bin/rusty"
     info "[dry-run] Would install $TUI_BIN_NAME to $CARGO_HOME/bin/$TUI_BIN_NAME (if in tarball)"
     info "[dry-run] Would install web dashboard to $web_data_dir"
     return 0
@@ -355,7 +355,7 @@ install_prebuilt() {
 
   tar -xzf "$tmp_dir/$asset_name" -C "$tmp_dir"
   mkdir -p "$CARGO_HOME/bin"
-  install -m 755 "$tmp_dir/zeroclaw" "$CARGO_HOME/bin/zeroclaw"
+  install -m 755 "$tmp_dir/rusty" "$CARGO_HOME/bin/rusty"
   if [ -f "$tmp_dir/$TUI_BIN_NAME" ]; then
     install -m 755 "$tmp_dir/$TUI_BIN_NAME" "$CARGO_HOME/bin/$TUI_BIN_NAME"
   fi
@@ -376,7 +376,7 @@ install_prebuilt() {
 
 usage() {
   cat <<EOF
-$(bold "ZeroClaw installer")
+$(bold "Rusty installer")
 
 Usage: $0 [options]
 
@@ -396,10 +396,10 @@ Options:
   --prefix PATH        Install everything under PATH (default: \$HOME)
                        Sets CARGO_HOME, RUSTUP_HOME, source checkout, config
   --dry-run            Show what would happen without building or installing
-  --no-modify-path     Don't add ZeroClaw to PATH in your shell profile; just
+  --no-modify-path     Don't add Rusty to PATH in your shell profile; just
                        print the line to add manually
   --skip-quickstart       Skip the post-install quickstart prompt
-  --uninstall          Remove ZeroClaw binary and optionally config/data
+  --uninstall          Remove Rusty binary and optionally config/data
   -h, --help           Show this help
   -V, --version        Show version from Cargo.toml
 
@@ -413,11 +413,11 @@ Examples:
   $0 --skip-quickstart                            # install only, configure later
   $0 --prefix /tmp/zc-test --skip-quickstart      # isolated test install
   $0 --dry-run --prebuilt                      # preview without installing
-  $0 --uninstall                               # remove ZeroClaw
+  $0 --uninstall                               # remove Rusty
 
 Environment:
-  ZEROCLAW_INSTALL_DIR   Source checkout override (default: PREFIX/.zeroclaw/src)
-  ZEROCLAW_CARGO_FEATURES  Extra cargo features (legacy; prefer --features)
+  RUSTY_INSTALL_DIR   Source checkout override (default: PREFIX/.rusty/src)
+  RUSTY_CARGO_FEATURES  Extra cargo features (legacy; prefer --features)
 EOF
 }
 
@@ -425,10 +425,10 @@ EOF
 
 do_uninstall() {
   echo
-  printf "%s\n" "$(bold "Uninstalling ZeroClaw")"
+  printf "%s\n" "$(bold "Uninstalling Rusty")"
   echo
 
-  local bin="$CARGO_HOME/bin/zeroclaw"
+  local bin="$CARGO_HOME/bin/rusty"
 
   if [ -f "$bin" ]; then
     "$bin" service stop 2>/dev/null || true
@@ -445,7 +445,7 @@ do_uninstall() {
     info "Removed $tui_bin"
   fi
 
-  local config_dir="$PREFIX/.zeroclaw"
+  local config_dir="$PREFIX/.rusty"
   if [ -d "$config_dir" ]; then
     if [ -t 0 ]; then
       printf "  Remove config and data (%s)? [y/N] " "$config_dir"
@@ -465,44 +465,44 @@ do_uninstall() {
   # Strip the PATH marker block this installer may have added to the profile.
   local profile
   profile=$(detect_shell_profile)
-  if [ -f "$profile" ] && grep -q "# >>> zeroclaw >>>" "$profile" 2>/dev/null; then
+  if [ -f "$profile" ] && grep -q "# >>> rusty >>>" "$profile" 2>/dev/null; then
     local tmp_profile
     tmp_profile=$(mktemp)
-    if sed '/# >>> zeroclaw >>>/,/# <<< zeroclaw <<</d' "$profile" >"$tmp_profile" 2>/dev/null &&
+    if sed '/# >>> rusty >>>/,/# <<< rusty <<</d' "$profile" >"$tmp_profile" 2>/dev/null &&
       cat "$tmp_profile" >"$profile" 2>/dev/null; then
       info "Removed PATH entry from $profile"
     else
-      warn "Could not edit $profile — remove the zeroclaw PATH block manually"
+      warn "Could not edit $profile — remove the rusty PATH block manually"
     fi
     rm -f "$tmp_profile"
   fi
 
-  # Check if another zeroclaw still lurks in PATH
+  # Check if another rusty still lurks in PATH
   local other_bin
-  other_bin=$(PATH="$ORIGINAL_PATH" command -v zeroclaw 2>/dev/null || true)
+  other_bin=$(PATH="$ORIGINAL_PATH" command -v rusty 2>/dev/null || true)
   if [ -n "$other_bin" ]; then
     local other_version
     other_version=$("$other_bin" --version 2>/dev/null | awk '{print $NF}' || echo "unknown")
     echo
-    warn "Another zeroclaw found at $other_bin (v$other_version)"
+    warn "Another rusty found at $other_bin (v$other_version)"
     warn "Remove it manually if you want a full uninstall"
   fi
 
   echo
-  info "ZeroClaw uninstalled"
+  info "Rusty uninstalled"
   exit 0
 }
 
 # ── Quickstart-needed status check ───────────────────────────────
 #
-# Detect whether the operator already has a configured ZeroClaw so the
+# Detect whether the operator already has a configured Rusty so the
 # 3-way "how would you like to complete setup?" prompt can skip silently
 # on a re-install. We treat setup as complete when a config file exists
 # at the expected path AND it contains at least one `[providers.models.*]`
 # or `[providers.fallback]` line — i.e. some provider is configured.
 # Empty or default config files still trigger the prompt.
 quickstart_needed() {
-  cfg="$PREFIX/.zeroclaw/config.toml"
+  cfg="$PREFIX/.rusty/config.toml"
   [ -f "$cfg" ] || return 0 # no config → run quickstart
   # Already-configured signal: any of these patterns means a provider was set.
   if grep -qE '^\[providers\.models\.|^fallback *=|^default_provider *=' "$cfg" 2>/dev/null; then
@@ -630,13 +630,13 @@ interactive_feature_picker() {
 resolve_web_data_dir() {
   case "$(uname -s)" in
   Darwin)
-    printf '%s' "${HOME}/Library/Application Support/zeroclaw/web/dist"
+    printf '%s' "${HOME}/Library/Application Support/rusty/web/dist"
     ;;
   MINGW* | CYGWIN* | MSYS*)
-    printf '%s' "${LOCALAPPDATA}/zeroclaw/web/dist"
+    printf '%s' "${LOCALAPPDATA}/rusty/web/dist"
     ;;
   *)
-    printf '%s' "${XDG_DATA_HOME:-${PREFIX}/.local/share}/zeroclaw/web/dist"
+    printf '%s' "${XDG_DATA_HOME:-${PREFIX}/.local/share}/rusty/web/dist"
     ;;
   esac
 }
@@ -734,8 +734,8 @@ WITHOUT_TUI=""  # ""=unset (default: install TUI), "true"=skip TUI
 USER_APPS=""    # ""=unset (default apps), "none"=skip all, or comma list (e.g. "zerocode")
 
 # Support legacy env var
-if [ -n "${ZEROCLAW_CARGO_FEATURES:-}" ]; then
-  USER_FEATURES="${USER_FEATURES:+$USER_FEATURES,}$ZEROCLAW_CARGO_FEATURES"
+if [ -n "${RUSTY_CARGO_FEATURES:-}" ]; then
+  USER_FEATURES="${USER_FEATURES:+$USER_FEATURES,}$RUSTY_CARGO_FEATURES"
 fi
 
 while [ $# -gt 0 ]; do
@@ -793,7 +793,7 @@ while [ $# -gt 0 ]; do
   -V | --version)
     if [ -f "Cargo.toml" ]; then
       parse_cargo_toml "Cargo.toml"
-      echo "install.sh for ZeroClaw v$VERSION"
+      echo "install.sh for Rusty v$VERSION"
     else
       echo "install.sh (version unknown — not in repo)"
     fi
@@ -808,7 +808,7 @@ done
 
 CARGO_HOME="${CARGO_HOME:-$PREFIX/.cargo}"
 RUSTUP_HOME="${RUSTUP_HOME:-$PREFIX/.rustup}"
-INSTALL_DIR="${ZEROCLAW_INSTALL_DIR:-$PREFIX/.zeroclaw/src}"
+INSTALL_DIR="${RUSTY_INSTALL_DIR:-$PREFIX/.rusty/src}"
 ORIGINAL_PATH="$PATH"
 PATH="$CARGO_HOME/bin:$PATH"
 export CARGO_HOME RUSTUP_HOME PATH
@@ -844,7 +844,7 @@ if [ "$INSTALL_MODE" = "" ]; then
   if [ -n "$triple" ]; then
     if [ -t 0 ]; then
       echo
-      printf "  %s\n" "$(bold "How would you like to install ZeroClaw?")"
+      printf "  %s\n" "$(bold "How would you like to install Rusty?")"
       printf "  [P] Pre-built binary  — fast, no Rust required  %s\n" "$(bold "(default)")"
       printf "  [s] Build from source — custom features, latest code\n"
       printf "\n  Choice [P/s]: "
@@ -873,7 +873,7 @@ if [ "$INSTALL_MODE" = "prebuilt" ]; then
 fi
 
 [ "${PREBUILT_OK:-false}" = true ] && [ "$DRY_RUN" != true ] && {
-  BIN="$CARGO_HOME/bin/zeroclaw"
+  BIN="$CARGO_HOME/bin/rusty"
   if [ -f "$BIN" ]; then
     NEW_VERSION=$("$BIN" --version 2>/dev/null | awk '{print $NF}' || echo "?")
     SIZE=$(du -h "$BIN" | awk '{print $1}')
@@ -897,13 +897,13 @@ fi
 if [ "${SOURCE_SKIPPED:-false}" != true ]; then
 
   echo
-  printf "%s\n" "$(bold "ZeroClaw — source install")"
+  printf "%s\n" "$(bold "Rusty — source install")"
   if [ "$PREFIX" != "$HOME" ]; then
     printf "  prefix: %s\n" "$(bold "$PREFIX")"
   fi
   echo
 
-  if [ -f "Cargo.toml" ] && grep -q "zeroclaw" "Cargo.toml" 2>/dev/null; then
+  if [ -f "Cargo.toml" ] && grep -q "rusty" "Cargo.toml" 2>/dev/null; then
     INSTALL_DIR="$(pwd)"
     info "Building from $(pwd)"
   elif [ -d "$INSTALL_DIR/.git" ]; then
@@ -950,7 +950,7 @@ if [ "${SOURCE_SKIPPED:-false}" != true ]; then
   if [ "$DRY_RUN" != true ]; then
     RUST_VERSION=$(rustc --version | awk '{print $2}')
     if ! version_gte "$RUST_VERSION" "$MSRV"; then
-      die "Rust $RUST_VERSION is too old. ZeroClaw requires $MSRV+ (edition $EDITION). Run: rustup update stable"
+      die "Rust $RUST_VERSION is too old. Rusty requires $MSRV+ (edition $EDITION). Run: rustup update stable"
     fi
     info "Rust $RUST_VERSION (>= $MSRV)"
   fi
@@ -1058,12 +1058,12 @@ See all available features:
 
   # ── Detect existing installs ──────────────────────────────────────
 
-  PATH_BIN=$(PATH="$ORIGINAL_PATH" command -v zeroclaw 2>/dev/null || true)
+  PATH_BIN=$(PATH="$ORIGINAL_PATH" command -v rusty 2>/dev/null || true)
   if [ -n "$PATH_BIN" ]; then
     PATH_VERSION=$("$PATH_BIN" --version 2>/dev/null | awk '{print $NF}' || echo "unknown")
-    TARGET_BIN="$CARGO_HOME/bin/zeroclaw"
+    TARGET_BIN="$CARGO_HOME/bin/rusty"
     if [ "$PATH_BIN" != "$TARGET_BIN" ]; then
-      warn "zeroclaw found at $PATH_BIN (v$PATH_VERSION)"
+      warn "rusty found at $PATH_BIN (v$PATH_VERSION)"
       warn "This install targets $TARGET_BIN"
       warn "The old binary will shadow the new one unless removed or PATH is reordered"
     else
@@ -1093,7 +1093,7 @@ See all available features:
   # ── Build and install ─────────────────────────────────────────────
 
   echo
-  printf "%s\n" "$(bold "Building ZeroClaw v$VERSION")"
+  printf "%s\n" "$(bold "Building Rusty v$VERSION")"
   if [ -n "$CARGO_FLAGS" ]; then
     info "Feature flags: $CARGO_FLAGS"
   else
@@ -1134,7 +1134,7 @@ See all available features:
   fi
 
   # ── Apps (standalone binaries under apps/<dir>) ──────────────────
-  # Apps connect to zeroclaw-runtime's RPC server, so they need the
+  # Apps connect to rusty-runtime's RPC server, so they need the
   # agent-runtime feature. Without it there's no daemon — skip apps.
   discover_apps
 
@@ -1179,18 +1179,18 @@ See all available features:
   # ── Summary ───────────────────────────────────────────────────────
 
   if [ "$DRY_RUN" != true ]; then
-    BIN="$CARGO_HOME/bin/zeroclaw"
+    BIN="$CARGO_HOME/bin/rusty"
     if [ -f "$BIN" ]; then
       SIZE=$(du -h "$BIN" | awk '{print $1}')
       NEW_VERSION=$("$BIN" --version 2>/dev/null | awk '{print $NF}' || echo "$VERSION")
       echo
       info "Installed: $BIN (v$NEW_VERSION, $SIZE)"
 
-      ACTIVE_BIN=$(PATH="$ORIGINAL_PATH" command -v zeroclaw 2>/dev/null || true)
+      ACTIVE_BIN=$(PATH="$ORIGINAL_PATH" command -v rusty 2>/dev/null || true)
       if [ -n "$ACTIVE_BIN" ] && [ "$ACTIVE_BIN" != "$BIN" ]; then
         ACTIVE_VERSION=$("$ACTIVE_BIN" --version 2>/dev/null | awk '{print $NF}' || echo "unknown")
         echo
-        warn "$(bold "WARNING:") zeroclaw in your PATH is $ACTIVE_BIN (v$ACTIVE_VERSION)"
+        warn "$(bold "WARNING:") rusty in your PATH is $ACTIVE_BIN (v$ACTIVE_VERSION)"
         warn "It will shadow the v$NEW_VERSION binary you just installed at $BIN"
         warn "Fix: remove the old binary or put $CARGO_HOME/bin earlier in your PATH"
       fi
@@ -1206,7 +1206,7 @@ See all available features:
 
 fi # end source build block
 
-BIN="$CARGO_HOME/bin/zeroclaw"
+BIN="$CARGO_HOME/bin/rusty"
 
 # ── PATH setup ────────────────────────────────────────────────────
 
@@ -1240,9 +1240,9 @@ elif [ "$MODIFY_PATH" = true ] && [ "$PREFIX" = "$HOME" ]; then
   if [ "$DRY_RUN" = true ]; then
     info "[dry-run] Would add $CARGO_HOME/bin to PATH in $PROFILE"
   elif {
-    printf '\n# >>> zeroclaw >>>\n'
+    printf '\n# >>> rusty >>>\n'
     printf '%s\n' "$EXPORT_LINE"
-    printf '# <<< zeroclaw <<<\n'
+    printf '# <<< rusty <<<\n'
   } >>"$PROFILE" 2>/dev/null; then
     info "Added $CARGO_HOME/bin to PATH in $PROFILE"
     printf "    Reload your shell or run: source %s\n" "$PROFILE"
@@ -1259,43 +1259,43 @@ fi
 
 if [ "$SKIP_QUICKSTART" = false ] && [ "$DRY_RUN" != true ] && [ -f "$BIN" ]; then
   # Skip the prompt entirely when the operator already has a configured
-  # ZeroClaw — re-installs should not re-prompt.
+  # Rusty — re-installs should not re-prompt.
   if ! quickstart_needed; then
-    info "Existing ZeroClaw config detected at $PREFIX/.zeroclaw/config.toml — skipping setup prompt."
-    info "Run 'zeroclaw quickstart' to reconfigure."
+    info "Existing Rusty config detected at $PREFIX/.rusty/config.toml — skipping setup prompt."
+    info "Run 'rusty quickstart' to reconfigure."
   elif [ -t 0 ]; then
     # 3-way setup choice. Bare Enter accepts the [1] CLI quickstart default;
     # option [2] foregrounds the daemon so the operator can finish in the
     # browser and Ctrl+C to return; [3] skips and prints a follow-up hint.
     # Non-TTY runs fall through to the silent skip in the else branch.
     echo
-    printf "%s\n" "$(bold "ZeroClaw installed. How would you like to complete setup?")"
-    printf "  [1] CLI quickstart  (zeroclaw quickstart)\n"
-    printf "  [2] Open gateway in browser (zeroclaw daemon + dashboard)\n"
+    printf "%s\n" "$(bold "Rusty installed. How would you like to complete setup?")"
+    printf "  [1] CLI quickstart  (rusty quickstart)\n"
+    printf "  [2] Open gateway in browser (rusty daemon + dashboard)\n"
     printf "  [3] Skip for now\n"
     printf "  Choice [1-3, default 1]: "
     read -r quickstart_choice
     case "${quickstart_choice:-1}" in
     1 | "")
       echo
-      "$BIN" quickstart || warn "Quickstart exited with an error — run 'zeroclaw quickstart' manually"
+      "$BIN" quickstart || warn "Quickstart exited with an error — run 'rusty quickstart' manually"
       ;;
     2)
       echo
       info "Starting gateway daemon for browser-based setup..."
       info "Open the dashboard in your browser; pair with the code shown in logs."
-      info "Stop the daemon with Ctrl+C when done; then run 'zeroclaw service install' for always-on."
-      "$BIN" daemon || warn "Daemon exited with an error — run 'zeroclaw daemon' manually"
+      info "Stop the daemon with Ctrl+C when done; then run 'rusty service install' for always-on."
+      "$BIN" daemon || warn "Daemon exited with an error — run 'rusty daemon' manually"
       ;;
     3)
-      info "Skipped setup. Run 'zeroclaw quickstart' (CLI) or 'zeroclaw daemon' (browser) when ready."
+      info "Skipped setup. Run 'rusty quickstart' (CLI) or 'rusty daemon' (browser) when ready."
       ;;
     *)
-      warn "Unknown choice '$quickstart_choice' — skipping. Run 'zeroclaw quickstart' to configure."
+      warn "Unknown choice '$quickstart_choice' — skipping. Run 'rusty quickstart' to configure."
       ;;
     esac
   else
-    info "Non-interactive — skipping setup prompt. Run 'zeroclaw quickstart' to configure."
+    info "Non-interactive — skipping setup prompt. Run 'rusty quickstart' to configure."
   fi
 fi
 
@@ -1305,10 +1305,10 @@ echo
 # fall back to a one-off CLI agent run.
 if [ -f "$CARGO_HOME/bin/$TUI_BIN_NAME" ]; then
   info "Done. Run $(bold "$TUI_BIN_NAME") to launch the terminal UI and start working."
-elif [ -f "$CARGO_HOME/bin/zeroclaw" ] && "$CARGO_HOME/bin/zeroclaw" --help 2>/dev/null | grep -q '\bdaemon\b'; then
-  info "Done. Run $(bold "zeroclaw daemon") for the always-on daemon + web dashboard,"
-  info "or $(bold "zeroclaw agent") for a one-off CLI chat."
+elif [ -f "$CARGO_HOME/bin/rusty" ] && "$CARGO_HOME/bin/rusty" --help 2>/dev/null | grep -q '\bdaemon\b'; then
+  info "Done. Run $(bold "rusty daemon") for the always-on daemon + web dashboard,"
+  info "or $(bold "rusty agent") for a one-off CLI chat."
 else
-  info "Done. Run $(bold "zeroclaw agent") to start chatting."
+  info "Done. Run $(bold "rusty agent") to start chatting."
 fi
 echo

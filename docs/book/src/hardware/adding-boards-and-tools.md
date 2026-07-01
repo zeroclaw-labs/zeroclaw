@@ -1,6 +1,6 @@
-# Adding Boards and Tools: ZeroClaw Hardware Guide
+# Adding Boards and Tools: Rusty Hardware Guide
 
-This guide explains how to add new hardware boards and custom tools to ZeroClaw.
+This guide explains how to add new hardware boards and custom tools to Rusty.
 
 ## Quick Start: Add a Board via CLI
 
@@ -10,12 +10,12 @@ This guide explains how to add new hardware boards and custom tools to ZeroClaw.
 
 ```sh
 # Add a board
-zeroclaw peripheral add nucleo-f401re /dev/ttyACM0
-zeroclaw peripheral add arduino-uno /dev/cu.usbmodem12345
-zeroclaw peripheral add rpi-gpio native   # for Raspberry Pi GPIO (Linux)
+rusty peripheral add nucleo-f401re /dev/ttyACM0
+rusty peripheral add arduino-uno /dev/cu.usbmodem12345
+rusty peripheral add rpi-gpio native   # for Raspberry Pi GPIO (Linux)
 
 # Restart daemon to apply
-zeroclaw daemon --host 127.0.0.1 --port 42617
+rusty daemon --host 127.0.0.1 --port 42617
 ```
 
 </div>
@@ -36,7 +36,7 @@ Boards are configured under `peripherals` and `peripherals.boards`. See the [Con
 
 ## Adding a Datasheet (RAG)
 
-Place `.md` or `.txt` files in `docs/datasheets/` (or your `datasheet_dir`). Name files by board: `nucleo-f401re.md`, `arduino-uno.md`. PDF datasheets are also indexed when ZeroClaw is built with the `rag-pdf` feature (this enables general PDF text extraction, not a hardware-specific capability; see [Tools](../tools/overview.md)). Either way the files are extracted, chunked, and retrieved into the agent's context for board-specific questions.
+Place `.md` or `.txt` files in `docs/datasheets/` (or your `datasheet_dir`). Name files by board: `nucleo-f401re.md`, `arduino-uno.md`. PDF datasheets are also indexed when Rusty is built with the `rag-pdf` feature (this enables general PDF text extraction, not a hardware-specific capability; see [Tools](../tools/overview.md)). Either way the files are extracted, chunked, and retrieved into the agent's context for board-specific questions.
 
 ### Pin Aliases (Recommended)
 
@@ -65,20 +65,20 @@ builtin_led: 13
 ## Adding a New Board Type
 
 1. **Create a datasheet**: `docs/datasheets/my-board.md` with pin aliases and GPIO info.
-2. **Add to config**: `zeroclaw peripheral add my-board /dev/ttyUSB0`
-3. **Implement a peripheral** (optional): For custom protocols, implement the `Peripheral` trait in `crates/zeroclaw-hardware/src/peripherals/` and register in `create_peripheral_tools`.
+2. **Add to config**: `rusty peripheral add my-board /dev/ttyUSB0`
+3. **Implement a peripheral** (optional): For custom protocols, implement the `Peripheral` trait in `crates/rusty-hardware/src/peripherals/` and register in `create_peripheral_tools`.
 
 See [`docs/hardware/hardware-peripherals-design.md`](../hardware/hardware-peripherals-design.md) for the full design.
 
 ## Adding a Custom Tool
 
-1. Implement the `Tool` trait in `crates/zeroclaw-tools/src/`.
+1. Implement the `Tool` trait in `crates/rusty-tools/src/`.
 2. Register in `create_peripheral_tools` (for hardware tools) or the agent tool registry.
-3. Add a tool description to the agent's `tool_descs` in `crates/zeroclaw-runtime/src/agent/loop_.rs`.
+3. Add a tool description to the agent's `tool_descs` in `crates/rusty-runtime/src/agent/loop_.rs`.
 
 ## CLI Reference
 
-See the [generated CLI reference](../reference/cli.md) for `zeroclaw peripheral` and `zeroclaw hardware` subcommands.
+See the [generated CLI reference](../reference/cli.md) for `rusty peripheral` and `rusty hardware` subcommands.
 
 ## Troubleshooting
 

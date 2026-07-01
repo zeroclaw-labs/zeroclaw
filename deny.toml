@@ -13,8 +13,8 @@ ignore = [
     # development after a doxxing/harassment incident; advisory affects all
     # versions including 2.x. In our tree, bincode is pulled in only via
     # probe-rs 0.31's `builtin-targets` feature (precompiled chip definitions)
-    # behind the optional `probe` cargo feature on zeroclaw-tools and
-    # zeroclaw-hardware. probe-rs is the de facto Rust embedded debug toolchain
+    # behind the optional `probe` cargo feature on rusty-tools and
+    # rusty-hardware. probe-rs is the de facto Rust embedded debug toolchain
     # with no alternative; replacing builtin-targets requires runtime Registry
     # construction (separate work). Not in any default build path.
     { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained (informational, no CVE); transitive via probe-rs `builtin-targets`; behind optional `probe` feature; awaiting probe-rs upstream serialization migration" },
@@ -33,10 +33,10 @@ ignore = [
     { id = "RUSTSEC-2026-0099", reason = "rustls-webpki wildcard name constraints; 0.102.x copy via rumqttc v0.25.1; 0.103.x copy is patched; awaiting rumqttc upgrade" },
     { id = "RUSTSEC-2026-0104", reason = "rustls-webpki CRL parsing panic; 0.102.x copy via rumqttc v0.25.1 has no fix in 0.102.x series; 0.103.x copy patched at v0.103.13; awaiting rumqttc upgrade" },
     # audit.toml/deny.toml drift reconcile + wasmtime-wasi CVEs; tracking #8519.
-    # wasmtime-wasi CVEs via zeroclaw-plugins; real fix is a wasmtime 43 -> 45.x bump (deferred).
-    { id = "RUSTSEC-2026-0149", reason = "wasmtime-wasi WASI path_open(TRUNCATE) bypasses FilePerms::WRITE; via zeroclaw-plugins; needs wasmtime >= 44.0.2; bump deferred; tracking #8519" },
-    { id = "RUSTSEC-2026-0182", reason = "wasmtime-wasi WASIp1 fd_renumber leak; via zeroclaw-plugins; needs wasmtime >= 44.0.3; bump deferred; tracking #8519" },
-    { id = "RUSTSEC-2026-0188", reason = "wasmtime-wasi hard link/rename FilePerms bypass; via zeroclaw-plugins; needs wasmtime >= 45.0.3; bump deferred; tracking #8519" },
+    # wasmtime-wasi CVEs via rusty-plugins; real fix is a wasmtime 43 -> 45.x bump (deferred).
+    { id = "RUSTSEC-2026-0149", reason = "wasmtime-wasi WASI path_open(TRUNCATE) bypasses FilePerms::WRITE; via rusty-plugins; needs wasmtime >= 44.0.2; bump deferred; tracking #8519" },
+    { id = "RUSTSEC-2026-0182", reason = "wasmtime-wasi WASIp1 fd_renumber leak; via rusty-plugins; needs wasmtime >= 44.0.3; bump deferred; tracking #8519" },
+    { id = "RUSTSEC-2026-0188", reason = "wasmtime-wasi hard link/rename FilePerms bypass; via rusty-plugins; needs wasmtime >= 45.0.3; bump deferred; tracking #8519" },
     # unic-* unmaintained unicode tables (transitive); tracking #8519.
     { id = "RUSTSEC-2025-0075", reason = "unic-char-range unmaintained; tracking #8519" },
     { id = "RUSTSEC-2025-0080", reason = "unic-common unmaintained; tracking #8519" },

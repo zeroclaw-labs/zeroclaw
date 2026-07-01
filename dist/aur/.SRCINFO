@@ -1,8 +1,8 @@
-pkgbase = zeroclawlabs
+pkgbase = rustylabs
 	pkgdesc = Zero overhead. Zero compromise. 100% Rust. The fastest, smallest AI assistant.
 	pkgver = 0.6.9
 	pkgrel = 1
-	url = https://github.com/zeroclaw-labs/zeroclaw
+	url = https://github.com/dimaneuron/rusty
 	arch = x86_64
 	arch = aarch64
 	license = MIT
@@ -13,11 +13,11 @@ pkgbase = zeroclawlabs
 	makedepends = npm
 	depends = gcc-libs
 	depends = openssl
-	provides = zeroclaw
+	provides = rusty
 	provides = zerocode
-	conflicts = zeroclaw
+	conflicts = rusty
 	conflicts = zerocode
-	source = zeroclawlabs-0.6.9.tar.gz::https://github.com/zeroclaw-labs/zeroclaw/archive/refs/tags/v0.6.9.tar.gz
+	source = rustylabs-0.6.9.tar.gz::https://github.com/dimaneuron/rusty/archive/refs/tags/v0.6.9.tar.gz
 	sha256sums = SKIP
 
-pkgname = zeroclawlabs
+pkgname = rustylabs

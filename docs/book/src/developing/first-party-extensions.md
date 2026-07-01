@@ -1,6 +1,6 @@
 # First-Party Extension Architecture
 
-Use this page when adding or changing a built-in ZeroClaw provider, channel, tool, memory backend, or hardware/peripheral integration.
+Use this page when adding or changing a built-in Rusty provider, channel, tool, memory backend, or hardware/peripheral integration.
 
 This page is not for out-of-process plugins. If the extension can live outside the core binary, start with [Plugin protocol](./plugin-protocol.md) or [MCP](../tools/mcp.md) before adding a first-party implementation.
 
@@ -9,16 +9,16 @@ This page is not for out-of-process plugins. If the extension can live outside t
 Keep the core binary lean by choosing the narrowest durable home for each
 capability before adding or removing code. An external integration is not, by
 itself, a reason to delete a first-party tool; the boundary depends on the
-contract ZeroClaw must preserve for operators, agents, and existing configs.
+contract Rusty must preserve for operators, agents, and existing configs.
 
 | Surface | Use when | Avoid when |
 |---|---|---|
 | Baseline built-in capability | The capability is part of the agent's baseline operating contract, needs tight autonomy/receipt integration, or must work before plugins, skills, or MCP servers are configured. | The behavior is just a wrapper around one vendor API, product, SaaS, or optional local program. |
 | Feature-gated first-party implementation | The implementation is first-party, security-sensitive, or needs Rust trait integration, but the dependency, platform, or binary-size cost should not affect minimal builds. New crates still need the architecture map, RFC, and stability-tier checks. | The feature flag would become a hidden compatibility trap or a second source of truth for config/state. |
-| WASM plugin | The capability should be installed, upgraded, permissioned, or distributed independently while still using ZeroClaw's plugin ABI and manifest permissions. | The current plugin ABI cannot express the needed security, lifecycle, or data contract. |
+| WASM plugin | The capability should be installed, upgraded, permissioned, or distributed independently while still using Rusty's plugin ABI and manifest permissions. | The current plugin ABI cannot express the needed security, lifecycle, or data contract. |
 | [Skill package](../tools/skills.md) | The value is mostly instructions, prompts, repeatable workflows, scripts, or CLI recipes that can run through existing tools. | The capability needs a new trusted runtime primitive, long-lived service, or direct config/schema ownership. |
-| MCP server | A local or remote service already exposes an appropriate Model Context Protocol surface, or the integration should remain outside the ZeroClaw process. | The project needs a stable first-party guarantee, offline default behavior, or a ZeroClaw-specific security model the server cannot provide. |
-| CLI-backed integration | A mature external CLI already owns authentication, API drift, and platform behavior, and ZeroClaw only needs to call it through existing shell/tool policy. | The CLI output is too unstable, requires broad ambient permissions, or would hide side effects from tool receipts and approval policy. |
+| MCP server | A local or remote service already exposes an appropriate Model Context Protocol surface, or the integration should remain outside the Rusty process. | The project needs a stable first-party guarantee, offline default behavior, or a Rusty-specific security model the server cannot provide. |
+| CLI-backed integration | A mature external CLI already owns authentication, API drift, and platform behavior, and Rusty only needs to call it through existing shell/tool policy. | The CLI output is too unstable, requires broad ambient permissions, or would hide side effects from tool receipts and approval policy. |
 
 Use this as a decision checklist: document the required contract first,
 then choose a small migration candidate if code proof is needed. Do not start by
@@ -34,12 +34,12 @@ Before writing code, decide which extension surface owns the behavior.
 
 | Work | First stop | Usually do not change |
 |---|---|---|
-| OpenAI-compatible model endpoint | [Custom providers](../providers/custom.md) | `zeroclaw-runtime` |
-| New model wire format or provider family | `crates/zeroclaw-api/src/model_provider.rs`, `crates/zeroclaw-providers/`, `crates/zeroclaw-config/` | Channels, tools |
-| New messaging platform | `crates/zeroclaw-api/src/channel.rs`, `crates/zeroclaw-channels/`, `crates/zeroclaw-config/` | Provider routing |
-| New agent-callable capability | `crates/zeroclaw-api/src/tool.rs`, `crates/zeroclaw-tools/`, risk policy docs | Channel adapters |
-| New memory backend | `crates/zeroclaw-api/src/memory_traits.rs`, `crates/zeroclaw-memory/` | Provider or channel code |
-| New hardware/peripheral surface | `crates/zeroclaw-api/src/peripherals_traits.rs`, `crates/zeroclaw-hardware/` | Runtime agent loop |
+| OpenAI-compatible model endpoint | [Custom providers](../providers/custom.md) | `rusty-runtime` |
+| New model wire format or provider family | `crates/rusty-api/src/model_provider.rs`, `crates/rusty-providers/`, `crates/rusty-config/` | Channels, tools |
+| New messaging platform | `crates/rusty-api/src/channel.rs`, `crates/rusty-channels/`, `crates/rusty-config/` | Provider routing |
+| New agent-callable capability | `crates/rusty-api/src/tool.rs`, `crates/rusty-tools/`, risk policy docs | Channel adapters |
+| New memory backend | `crates/rusty-api/src/memory_traits.rs`, `crates/rusty-memory/` | Provider or channel code |
+| New hardware/peripheral surface | `crates/rusty-api/src/peripherals_traits.rs`, `crates/rusty-hardware/` | Runtime agent loop |
 
 If the change needs new config, security policy, generated docs, or runtime routing, it is more than a local adapter. Check the [architecture map](../contributing/architecture-map.md) and [RFC process](../contributing/rfcs.md) before implementation.
 
@@ -49,14 +49,14 @@ Do not duplicate state across config, runtime handles, generated docs, and UI st
 
 | Data | Source of truth |
 |---|---|
-| Provider family slots, aliases, endpoint defaults, auth fields | `crates/zeroclaw-config/src/providers.rs` and the typed provider config structs |
-| Channel aliases, secrets, allowed peers, channel-local config | `crates/zeroclaw-config/src/schema.rs` and peer-group/IAM config |
-| Tool specs and model-visible descriptions | The `Tool` implementation's `spec()`, `description()`, and schema; Fluent catalogues such as `crates/zeroclaw-runtime/locales/en/tools.ftl` own localised tool text where the tool is wired through that path |
-| Gateway API schema consumed by the dashboard | `zeroclaw_gateway::openapi::build_spec()` |
+| Provider family slots, aliases, endpoint defaults, auth fields | `crates/rusty-config/src/providers.rs` and the typed provider config structs |
+| Channel aliases, secrets, allowed peers, channel-local config | `crates/rusty-config/src/schema.rs` and peer-group/IAM config |
+| Tool specs and model-visible descriptions | The `Tool` implementation's `spec()`, `description()`, and schema; Fluent catalogues such as `crates/rusty-runtime/locales/en/tools.ftl` own localised tool text where the tool is wired through that path |
+| Gateway API schema consumed by the dashboard | `rusty_gateway::openapi::build_spec()` |
 | Generated config docs | The config schema generator; do not edit generated output by hand |
-| Provider, channel, tool, memory, and peripheral trait contracts | `crates/zeroclaw-api/src/model_provider.rs`, `channel.rs`, `tool.rs`, `memory_traits.rs`, and `peripherals_traits.rs` |
-| Attribution and logging contracts | `crates/zeroclaw-api/src/attribution.rs` and [Logging architecture](../architecture/logging.md) |
-| Runtime turn execution | `crates/zeroclaw-runtime/src/agent/turn/` |
+| Provider, channel, tool, memory, and peripheral trait contracts | `crates/rusty-api/src/model_provider.rs`, `channel.rs`, `tool.rs`, `memory_traits.rs`, and `peripherals_traits.rs` |
+| Attribution and logging contracts | `crates/rusty-api/src/attribution.rs` and [Logging architecture](../architecture/logging.md) |
+| Runtime turn execution | `crates/rusty-runtime/src/agent/turn/` |
 
 Valid patterns resolve from the source when needed: pass `&Config`, resolve through a factory, use a closure over the live config handle, or build a per-call materialized view. Avoid storing long-lived snapshots such as `allowed_users: Vec<String>` inside a channel handle when the canonical data lives in config.
 
@@ -65,7 +65,7 @@ Valid patterns resolve from the source when needed: pass `&Config`, resolve thro
 Use this checklist when adding a new first-party extension or materially expanding an existing one.
 
 1. **Read a similar implementation first.** Match the closest existing provider, channel, tool, memory backend, or hardware module before inventing a new pattern.
-2. **Implement the public trait.** Keep the extension behind the relevant `zeroclaw-api` trait. Do not patch the runtime loop just to special-case one integration.
+2. **Implement the public trait.** Keep the extension behind the relevant `rusty-api` trait. Do not patch the runtime loop just to special-case one integration.
 3. **Register through the factory.** Wire the implementation at the existing factory boundary when the change adds a new implementation. Add feature flags only when the dependency or platform surface justifies them.
 4. **Add config at the schema boundary.** When a config key changes, define defaults, compatibility behavior, env-var expectations, and migration impact at the schema/source layer.
 5. **Keep security at the right edge.** Channels enforce channel-specific authentication, peer-group/allowlist, and pairing policy before messages reach the runtime. Tools go through autonomy/risk policy and receipts. Providers must not smuggle tool or credential policy into model I/O code.
@@ -83,8 +83,8 @@ Prefer the `custom` slot or an existing OpenAI-compatible family when the endpoi
 
 A provider PR usually touches:
 
-- `crates/zeroclaw-config/src/providers.rs` and typed config structs;
-- `crates/zeroclaw-providers/src/`;
+- `crates/rusty-config/src/providers.rs` and typed config structs;
+- `crates/rusty-providers/src/`;
 - provider catalog/config docs;
 - tests for factory routing, aliases, endpoint defaults, capability flags, and error handling.
 
@@ -94,8 +94,8 @@ Channels are user-visible trust boundaries. Keep platform decoding, deduplicatio
 
 A channel PR usually touches:
 
-- `crates/zeroclaw-api/src/channel.rs` only when the shared channel contract really changes;
-- `crates/zeroclaw-channels/src/`;
+- `crates/rusty-api/src/channel.rs` only when the shared channel contract really changes;
+- `crates/rusty-channels/src/`;
 - channel config schema and feature flags;
 - channel docs, including setup and security notes;
 - tests for inbound filtering, outbound formatting, retry/error behavior, and factory wiring.
@@ -106,8 +106,8 @@ Tools are agent actions, so they must fit the autonomy model. A tool PR should d
 
 A tool PR usually touches:
 
-- `crates/zeroclaw-tools/src/`;
-- `crates/zeroclaw-runtime/locales/en/tools.ftl`;
+- `crates/rusty-tools/src/`;
+- `crates/rusty-runtime/locales/en/tools.ftl`;
 - security/autonomy docs when risk behavior changes;
 - tests for schema, allow/deny behavior, success, failure, and receipt-facing output.
 
@@ -117,7 +117,7 @@ Memory backends must preserve agent/session scoping. Do not bypass the agent-sco
 
 A memory PR usually touches:
 
-- `crates/zeroclaw-memory/`;
+- `crates/rusty-memory/`;
 - config schema and setup docs;
 - tests for store, recall, list, forget, health, agent scoping, and backend-specific failure modes.
 

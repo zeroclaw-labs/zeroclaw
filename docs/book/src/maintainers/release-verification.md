@@ -1,6 +1,6 @@
 # Release Artifact Verification
 
-ZeroClaw signs all release artifacts using [Sigstore](https://sigstore.dev) keyless signing.
+Rusty signs all release artifacts using [Sigstore](https://sigstore.dev) keyless signing.
 Signatures are recorded in the [Rekor](https://rekor.sigstore.dev) public transparency log, so no
 private key material is stored anywhere.
 
@@ -17,7 +17,7 @@ brew install cosign
 
 ## Binary Release Assets
 
-Every `.tar.gz`, `.zip`, and `.dmg` in a ZeroClaw GitHub Release is accompanied by a
+Every `.tar.gz`, `.zip`, and `.dmg` in a Rusty GitHub Release is accompanied by a
 `.bundle` file containing the certificate chain and signature.
 
 ### Verify a binary release asset
@@ -29,10 +29,10 @@ Every `.tar.gz`, `.zip`, and `.dmg` in a ZeroClaw GitHub Release is accompanied 
 
 VERSION=v1.5.0
 TARGET=x86_64-unknown-linux-gnu
-ASSET="zeroclaw-${TARGET}.tar.gz"
+ASSET="rusty-${TARGET}.tar.gz"
 
 # Download the asset and its bundle
-gh release download "$VERSION" --repo zeroclaw-labs/zeroclaw \
+gh release download "$VERSION" --repo dimaneuron/rusty \
   --pattern "${ASSET}" \
   --pattern "${ASSET}.bundle"
 
@@ -53,7 +53,7 @@ Verified OK
 The signing certificate is issued via GitHub Actions OIDC:
 
 - **OIDC issuer:** `https://token.actions.githubusercontent.com`
-- **Subject:** matches `https://github.com/zeroclaw-labs/zeroclaw/.github/workflows/release-stable-manual.yml@refs/tags/vX.Y.Z`
+- **Subject:** matches `https://github.com/dimaneuron/rusty/.github/workflows/release-stable-manual.yml@refs/tags/vX.Y.Z`
 
 To verify explicitly:
 
@@ -61,7 +61,7 @@ To verify explicitly:
 cosign verify-blob \
   --bundle "${ASSET}.bundle" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  --certificate-identity-regexp "^https://github.com/zeroclaw-labs/zeroclaw/" \
+  --certificate-identity-regexp "^https://github.com/dimaneuron/rusty/" \
   "${ASSET}"
 ```
 
@@ -69,17 +69,17 @@ cosign verify-blob \
 
 ## Container Images
 
-ZeroClaw container images on GHCR are signed by digest using the same keyless model.
+Rusty container images on GHCR are signed by digest using the same keyless model.
 
 ### Verify a container image
 
 ```bash
-IMAGE="ghcr.io/zeroclaw-labs/zeroclaw"
+IMAGE="ghcr.io/dimaneuron/rusty"
 TAG="v1.5.0"
 
 cosign verify \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  --certificate-identity-regexp "^https://github.com/zeroclaw-labs/zeroclaw/" \
+  --certificate-identity-regexp "^https://github.com/dimaneuron/rusty/" \
   "${IMAGE}:${TAG}"
 ```
 
@@ -92,7 +92,7 @@ DIGEST=$(docker buildx imagetools inspect "${IMAGE}:${TAG}" \
 
 cosign verify \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  --certificate-identity-regexp "^https://github.com/zeroclaw-labs/zeroclaw/" \
+  --certificate-identity-regexp "^https://github.com/dimaneuron/rusty/" \
   "${IMAGE}@${DIGEST}"
 ```
 
@@ -104,23 +104,23 @@ Two SBOM files are published alongside each release:
 
 | File | Format |
 |------|--------|
-| `zeroclaw-vX.Y.Z-sbom.spdx.json` | SPDX 2.3 (JSON) |
-| `zeroclaw-vX.Y.Z-sbom.cdx.json` | CycloneDX 1.5 (JSON) |
+| `rusty-vX.Y.Z-sbom.spdx.json` | SPDX 2.3 (JSON) |
+| `rusty-vX.Y.Z-sbom.cdx.json` | CycloneDX 1.5 (JSON) |
 
 ### Download and inspect
 
 ```bash
 VERSION=v1.5.0
 
-gh release download "$VERSION" --repo zeroclaw-labs/zeroclaw \
+gh release download "$VERSION" --repo dimaneuron/rusty \
   --pattern "*-sbom.spdx.json" \
   --pattern "*-sbom.cdx.json"
 
 # Inspect with syft (https://github.com/anchore/syft)
-syft convert "zeroclaw-${VERSION}-sbom.spdx.json" -o table
+syft convert "rusty-${VERSION}-sbom.spdx.json" -o table
 
 # Or with grype for vulnerability scanning
-grype "zeroclaw-${VERSION}-sbom.spdx.json"
+grype "rusty-${VERSION}-sbom.spdx.json"
 ```
 
 ---
@@ -135,15 +135,15 @@ to succeed).
 ```bash
 VERSION=v1.5.0
 
-gh release download "$VERSION" --repo zeroclaw-labs/zeroclaw \
+gh release download "$VERSION" --repo dimaneuron/rusty \
   --pattern "*.intoto.jsonl"
 
 # Verify with slsa-verifier (https://github.com/slsa-framework/slsa-verifier)
 slsa-verifier verify-artifact \
   --provenance-path "multiple.intoto.jsonl" \
-  --source-uri "github.com/zeroclaw-labs/zeroclaw" \
+  --source-uri "github.com/dimaneuron/rusty" \
   --source-tag "$VERSION" \
-  zeroclaw-x86_64-unknown-linux-gnu.tar.gz
+  rusty-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 ---
@@ -154,7 +154,7 @@ All signatures are permanently recorded in Rekor. To look up a signature:
 
 ```bash
 # By artifact hash
-HASH=$(sha256sum zeroclaw-x86_64-unknown-linux-gnu.tar.gz | awk '{print $1}')
+HASH=$(sha256sum rusty-x86_64-unknown-linux-gnu.tar.gz | awk '{print $1}')
 rekor-cli search --sha "sha256:${HASH}" --rekor_server https://rekor.sigstore.dev
 ```
 

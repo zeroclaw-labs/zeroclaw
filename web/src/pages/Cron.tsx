@@ -291,7 +291,7 @@ export default function Cron() {
 
   const fetchSettings = () => {
     getCronSettings().then(setSettings).catch((err) => {
-      console.warn('[ZeroClaw] Failed to load cron settings:', describeCronSettingsError(err));
+      console.warn('[Rusty] Failed to load cron settings:', describeCronSettingsError(err));
     });
   };
 
@@ -304,7 +304,7 @@ export default function Cron() {
       });
       setSettings(updated);
     } catch (err: unknown) {
-      console.warn('[ZeroClaw] Failed to update cron settings:', describeCronSettingsError(err));
+      console.warn('[Rusty] Failed to update cron settings:', describeCronSettingsError(err));
     } finally {
       setTogglingCatchUp(false);
     }

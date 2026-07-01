@@ -2,17 +2,17 @@
 
 An agent's policy - which tools it may call, when it must ask for approval, its
 runtime budgets, its memory scope, and its skills - must be enforced identically
-no matter which code path assembles and runs the turn. ZeroClaw builds a turn
+no matter which code path assembles and runs the turn. Rusty builds a turn
 through several distinct construction paths, and historically each applied the
 policy itself. When the same policy is re-derived in several places, a setting
 honored on one path can be silently skipped on another.
 
-[#8120](https://github.com/zeroclaw-labs/zeroclaw/pull/8120) (MCP tools from one
+[#8120](https://github.com/dimaneuron/rusty/pull/8120) (MCP tools from one
 agent appearing in another agent's session) was one such divergence: the
 per-agent tool scoping that the channel path applied was missing on another
 construction path. The agent-policy parity harness exists to make that class of
 bug visible before it ships, and the trunk it builds on
-([#8156](https://github.com/zeroclaw-labs/zeroclaw/pull/8156)) exists to make it
+([#8156](https://github.com/dimaneuron/rusty/pull/8156)) exists to make it
 impossible by construction.
 
 ## The construction paths
@@ -71,7 +71,7 @@ the work later surface PRs do.
 
 The parity harness does not exist on `master` yet: today the runtime has
 `agent/safety_net.rs` and `agent/turn/execution.rs`, not `agent/parity.rs`. The
-harness will live in `crates/zeroclaw-runtime/src/agent/parity.rs`, a `#[cfg(test)]`
+harness will live in `crates/rusty-runtime/src/agent/parity.rs`, a `#[cfg(test)]`
 sibling of the `#7415` `safety_net.rs` turn-engine oracle - that is the intended
 location if it remains the chosen shape. A future surface PR creates it; thereafter
 it grows one surface at a time and asserts only what no other test covers:

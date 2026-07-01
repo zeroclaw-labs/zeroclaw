@@ -1,6 +1,6 @@
-package zeroclaw:plugin@0.1.0;
+package rusty:plugin@0.1.0;
 
-/// Self-identification interface exported by all ZeroClaw plugin types.
+/// Self-identification interface exported by all Rusty plugin types.
 ///
 /// The host calls these functions once at load time. The reported name and
 /// version are cross-validated against the manifest fields; a mismatch

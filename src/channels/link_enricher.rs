@@ -1,1 +1,1 @@
-pub use zeroclaw_channels::link_enricher::*;
+pub use rusty_channels::link_enricher::*;

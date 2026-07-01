@@ -28,11 +28,11 @@ cargo web install       # npm install in web/
 | `target/openapi.json`           | `cargo web gen-api`      | gitignored |
 | `web/dist/`                     | `cargo web build`        | gitignored |
 
-`cargo web gen-api` renders the OpenAPI spec in-process from `zeroclaw_gateway::openapi::build_spec()`, writes it to `target/openapi.json`, and feeds that file to `openapi-typescript`. The same `build_spec()` serves `/api/openapi.json` at runtime, so `build_spec()` is the single contract source and the generated files are rebuilt on demand.
+`cargo web gen-api` renders the OpenAPI spec in-process from `rusty_gateway::openapi::build_spec()`, writes it to `target/openapi.json`, and feeds that file to `openapi-typescript`. The same `build_spec()` serves `/api/openapi.json` at runtime, so `build_spec()` is the single contract source and the generated files are rebuilt on demand.
 
 ## Editing flow
 
-1. Change a gateway handler or schema in `crates/zeroclaw-gateway/`.
+1. Change a gateway handler or schema in `crates/rusty-gateway/`.
 2. Run `cargo web check`: `gen-api` regenerates `api-generated.ts` from the new spec, then `tsc -b` typechecks the dashboard against it. Any consumer that relies on a now-removed field fails to compile.
 3. Update consumers in `web/src/` to match.
 4. `cargo web build` for the final bundle.

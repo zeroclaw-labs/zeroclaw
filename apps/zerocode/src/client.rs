@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0 client over a local IPC stream (Unix socket / Windows
 //! named pipe, NDJSON) or WebSocket (WSS).
 //!
-//! Wraps [`RpcOutbound`] from `zeroclaw-api` — the same request/response
+//! Wraps [`RpcOutbound`] from `rusty-api` — the same request/response
 //! plumbing the daemon uses for bidirectional calls.
 
 use std::fmt;
@@ -114,10 +114,10 @@ pub mod method {
 // ── Socket path resolution ───────────────────────────────────────
 
 /// Resolve the daemon's local IPC endpoint path.
-/// CLI flag > `$ZEROCLAW_SOCKET` > `<config_dir>/data/daemon.sock` on Unix
-/// or a `\\.\pipe\zeroclaw-<hash>` derived name on Windows.
+/// CLI flag > `$RUSTY_SOCKET` > `<config_dir>/data/daemon.sock` on Unix
+/// or a `\\.\pipe\rusty-<hash>` derived name on Windows.
 pub fn resolve_socket_path(config_dir: &Path) -> Result<PathBuf> {
-    if let Ok(p) = std::env::var("ZEROCLAW_SOCKET") {
+    if let Ok(p) = std::env::var("RUSTY_SOCKET") {
         let p = p.trim();
         if !p.is_empty() {
             return Ok(PathBuf::from(p));
@@ -135,18 +135,18 @@ pub fn resolve_socket_path(config_dir: &Path) -> Result<PathBuf> {
         let mut hasher = DefaultHasher::new();
         data_dir.hash(&mut hasher);
         Ok(PathBuf::from(format!(
-            r"\\.\pipe\zeroclaw-{:x}",
+            r"\\.\pipe\rusty-{:x}",
             hasher.finish()
         )))
     }
 }
 
-/// Resolve config dir: CLI flag > `$ZEROCLAW_CONFIG_DIR` > home directory.
+/// Resolve config dir: CLI flag > `$RUSTY_CONFIG_DIR` > home directory.
 pub fn resolve_config_dir(cli_override: Option<&Path>) -> Result<PathBuf> {
     if let Some(dir) = cli_override {
         return Ok(dir.to_path_buf());
     }
-    if let Ok(d) = std::env::var("ZEROCLAW_CONFIG_DIR") {
+    if let Ok(d) = std::env::var("RUSTY_CONFIG_DIR") {
         let d = d.trim();
         if !d.is_empty() {
             return Ok(PathBuf::from(d));
@@ -155,12 +155,12 @@ pub fn resolve_config_dir(cli_override: Option<&Path>) -> Result<PathBuf> {
     #[cfg(unix)]
     {
         let home = std::env::var("HOME").context("HOME not set")?;
-        Ok(PathBuf::from(home).join(".zeroclaw"))
+        Ok(PathBuf::from(home).join(".rusty"))
     }
     #[cfg(windows)]
     {
         let profile = std::env::var("USERPROFILE").context("USERPROFILE not set")?;
-        Ok(PathBuf::from(profile).join(".zeroclaw"))
+        Ok(PathBuf::from(profile).join(".rusty"))
     }
 }
 
@@ -1123,8 +1123,8 @@ impl RpcClient {
     //
     // Thin RPC mirror of the gateway's `/api/quickstart/*` HTTP routes.
     // Same shapes both ways; the daemon-side handlers live in
-    // `zeroclaw_runtime::rpc::dispatch` and call into
-    // `zeroclaw_runtime::quickstart::{validate_only,apply}_with_surface`.
+    // `rusty_runtime::rpc::dispatch` and call into
+    // `rusty_runtime::quickstart::{validate_only,apply}_with_surface`.
 
     pub async fn quickstart_state(&self) -> Result<QuickstartStateResult> {
         self.call(method::QUICKSTART_STATE, serde_json::json!({}))
@@ -1578,7 +1578,7 @@ pub struct ConfigSectionEntry {
     pub help: String,
     pub completed: bool,
     /// Display group label (`"Foundation"`, `"Tools"`, …) from
-    /// `zeroclaw_config::sections::SectionGroup::label()`. Empty when
+    /// `rusty_config::sections::SectionGroup::label()`. Empty when
     /// the daemon predates group plumbing — the sections pane falls
     /// back to the flat ungrouped list.
     #[serde(default)]
@@ -1609,7 +1609,7 @@ pub struct CatalogModelsResult {
 }
 
 /// Per-token USD pricing strings as emitted by the catalog RPC. Field names
-/// match `zeroclaw_api::model_provider::ModelPricing`; only the rates the
+/// match `rusty_api::model_provider::ModelPricing`; only the rates the
 /// cost-rate sheet consumes are kept.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1705,15 +1705,15 @@ pub struct SkillsDeleteResult {}
 // ── Quickstart types ─────────────────────────────────────────────
 //
 // **Mirror** of the wire shapes defined in
-// `zeroclaw_runtime::rpc::types` (the daemon-side single source of
+// `rusty_runtime::rpc::types` (the daemon-side single source of
 // truth, which itself mirrors the gateway's HTTP route shapes). The
-// types live in `zeroclaw-runtime`, but that crate is not on the
+// types live in `rusty-runtime`, but that crate is not on the
 // `apps/zerocode` dependency tree — pulling it in would compile the
 // entire runtime into the TUI binary. Instead we duplicate the wire
 // shape here; the integration drift test enforces equality across
 // surfaces, so divergence is a CI failure rather than a silent bug.
 
-/// Mirror of `zeroclaw_runtime::quickstart::Surface` (`snake_case` on the wire).
+/// Mirror of `rusty_runtime::quickstart::Surface` (`snake_case` on the wire).
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum QuickstartSurface {
@@ -1723,7 +1723,7 @@ pub enum QuickstartSurface {
     Test,
 }
 
-/// Mirror of `zeroclaw_runtime::quickstart::QuickstartStep`.
+/// Mirror of `rusty_runtime::quickstart::QuickstartStep`.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum QuickstartStep {
@@ -1736,7 +1736,7 @@ pub enum QuickstartStep {
     Agent,
 }
 
-/// Mirror of `zeroclaw_runtime::quickstart::QuickstartError`.
+/// Mirror of `rusty_runtime::quickstart::QuickstartError`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub struct QuickstartError {
@@ -1745,7 +1745,7 @@ pub struct QuickstartError {
     pub message: String,
 }
 
-/// Mirror of `zeroclaw_runtime::quickstart::AppliedAgent`.
+/// Mirror of `rusty_runtime::quickstart::AppliedAgent`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub struct AppliedAgent {
@@ -1757,7 +1757,7 @@ pub struct AppliedAgent {
     pub memory_backend: String,
 }
 
-/// Mirror of `zeroclaw_runtime::quickstart::FieldSection`.
+/// Mirror of `rusty_runtime::quickstart::FieldSection`.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum QuickstartFieldSection {
@@ -1765,7 +1765,7 @@ pub enum QuickstartFieldSection {
     Channel,
 }
 
-/// Mirror of `zeroclaw_config::traits::PropKind` (wire form).
+/// Mirror of `rusty_config::traits::PropKind` (wire form).
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum QuickstartFieldKind {
@@ -1779,7 +1779,7 @@ pub enum QuickstartFieldKind {
     Object,
 }
 
-/// Mirror of `zeroclaw_runtime::quickstart::FieldDescriptor`.
+/// Mirror of `rusty_runtime::quickstart::FieldDescriptor`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct QuickstartFieldDescriptor {
@@ -1799,7 +1799,7 @@ pub struct QuickstartFieldsResult {
     pub fields: Vec<QuickstartFieldDescriptor>,
 }
 
-/// Mirror of `zeroclaw_runtime::quickstart::QuickstartState`.
+/// Mirror of `rusty_runtime::quickstart::QuickstartState`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct QuickstartStateResult {
@@ -1832,7 +1832,7 @@ pub struct QuickstartStateResult {
     pub personality_files: Vec<String>,
 }
 
-/// Mirror of `zeroclaw_config::presets::RiskPreset` / `RuntimePreset`.
+/// Mirror of `rusty_config::presets::RiskPreset` / `RuntimePreset`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct QuickstartPresetMirror {
     pub preset_name: String,
@@ -1840,7 +1840,7 @@ pub struct QuickstartPresetMirror {
     pub help: String,
 }
 
-/// Mirror of `zeroclaw_runtime::rpc::types::QuickstartTypeOption`.
+/// Mirror of `rusty_runtime::rpc::types::QuickstartTypeOption`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct QuickstartTypeOption {
@@ -1929,7 +1929,7 @@ pub struct LogsQueryResult {
     pub at_end: bool,
 }
 
-/// Mirror of `zeroclaw_runtime::rpc::types::LogsGetResult`. Full log
+/// Mirror of `rusty_runtime::rpc::types::LogsGetResult`. Full log
 /// event payload returned by the lazy-load `logs/get` RPC.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1952,7 +1952,7 @@ pub struct SessionNewResult {
 pub struct SessionCancelResult {}
 
 /// Session-scoped overrides mirror of
-/// `zeroclaw_runtime::rpc::session::SessionOverrides`. Sent on
+/// `rusty_runtime::rpc::session::SessionOverrides`. Sent on
 /// `session/configure`; every field is optional and omitted when `None`.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2163,7 +2163,7 @@ pub struct MemorySearchResult {
     pub entries: Vec<MemoryEntryResult>,
 }
 
-/// Mirror of `zeroclaw_runtime::rpc::types::MemoryGetResult`. Full
+/// Mirror of `rusty_runtime::rpc::types::MemoryGetResult`. Full
 /// memory entry payload returned by the lazy-load `memory/get` RPC.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

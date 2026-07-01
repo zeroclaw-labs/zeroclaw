@@ -1,6 +1,6 @@
 # Custom Providers
 
-Three ways to add a provider ZeroClaw doesn't ship with:
+Three ways to add a provider Rusty doesn't ship with:
 
 1. **Use the `custom` slot.** For any OpenAI-compatible endpoint not covered by an existing canonical slot.
 2. **Use the first-class local-server slots** (`lmstudio`, `llamacpp`, `sglang`, `vllm`, `osaurus`, `litellm`). Thin wrappers with sensible defaults.
@@ -14,7 +14,7 @@ This is the same `OpenAiCompatibleModelProvider` runtime impl used by `groq`, `m
 
 ## First-class local-inference servers
 
-ZeroClaw ships canonical slots for popular local-inference stacks. They're all OpenAI-compatible under the hood but with default `uri` values pre-applied so you can usually omit `uri` entirely.
+Rusty ships canonical slots for popular local-inference stacks. They're all OpenAI-compatible under the hood but with default `uri` values pre-applied so you can usually omit `uri` entirely.
 
 ### llama.cpp: slot `llamacpp`
 
@@ -90,9 +90,9 @@ Regardless of approach:
 #### sh
 
 ```sh
-zeroclaw config list                          # loads config; any validation failures print to stderr
-zeroclaw models refresh --provider <type>.<alias>   # list models the endpoint advertises
-zeroclaw agent -a <alias> -m "hello"          # smoke-test against the agent at `[agents.<alias>]`
+rusty config list                          # loads config; any validation failures print to stderr
+rusty models refresh --provider <type>.<alias>   # list models the endpoint advertises
+rusty agent -a <alias> -m "hello"          # smoke-test against the agent at `[agents.<alias>]`
 ```
 
 </div>
@@ -101,7 +101,7 @@ zeroclaw agent -a <alias> -m "hello"          # smoke-test against the agent at 
 
 If the endpoint isn't OpenAI-compatible and isn't one of the local-server slots, you need code.
 
-The trait lives in `crates/zeroclaw-api/src/model_provider.rs`:
+The trait lives in `crates/rusty-api/src/model_provider.rs`:
 
 ```rust
 #[async_trait]
@@ -121,7 +121,7 @@ pub trait ModelProvider: Send + Sync {
 
 Implementation pattern:
 
-1. Define the typed config in `crates/zeroclaw-config/src/schema.rs`:
+1. Define the typed config in `crates/rusty-config/src/schema.rs`:
    ```rust
    pub struct MyProviderModelProviderConfig {
        #[serde(flatten)]
@@ -137,9 +137,9 @@ Implementation pattern:
        }
    }
    ```
-2. Add the slot to `for_each_model_provider_slot!` in `crates/zeroclaw-config/src/providers.rs`. Every helper picks up the new slot automatically.
-3. Add the runtime impl in `crates/zeroclaw-providers/src/myprovider.rs`. Translate `Vec<Message>` to the wire format, stream the response, emit `StreamEvent` values.
-4. Wire the factory branch in `crates/zeroclaw-providers/src/lib.rs::create_provider_with_url_and_options`.
+2. Add the slot to `for_each_model_provider_slot!` in `crates/rusty-config/src/providers.rs`. Every helper picks up the new slot automatically.
+3. Add the runtime impl in `crates/rusty-providers/src/myprovider.rs`. Translate `Vec<Message>` to the wire format, stream the response, emit `StreamEvent` values.
+4. Wire the factory branch in `crates/rusty-providers/src/lib.rs::create_provider_with_url_and_options`.
 5. Add a feature flag in `Cargo.toml` if the provider pulls heavy deps.
 
 See `anthropic.rs` as a reference for a provider with a fully custom wire format. See `compatible.rs` for the SSE-streaming OpenAI-compat pattern.
@@ -150,7 +150,7 @@ See `anthropic.rs` as a reference for a provider with a fully custom wire format
 
 - Verify the API key matches the endpoint (many vendors use key prefixes: `sk-`, `gsk_`, `sk-ant-`).
 - Check that `uri` includes the scheme (`http://` / `https://`) and the `/v1` path if the endpoint expects it.
-- Endpoints behind a VPN or proxy? Confirm routing from the ZeroClaw host.
+- Endpoints behind a VPN or proxy? Confirm routing from the Rusty host.
 
 ### Model not found
 
@@ -176,7 +176,7 @@ See `anthropic.rs` as a reference for a provider with a fully custom wire format
 ### Gateway rejects `temperature`
 
 Some gateways (e.g. a LiteLLM proxy fronting `claude-opus-4-7`) return an error
-when a `temperature` field is present at all. ZeroClaw honors the `Option`
+when a `temperature` field is present at all. Rusty honors the `Option`
 contract: if you leave `temperature` unset in config, the field is **omitted**
 from the request body entirely and the backend picks its own default. Only set
 `temperature` explicitly when the endpoint accepts it.

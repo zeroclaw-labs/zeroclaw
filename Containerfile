@@ -10,7 +10,7 @@ FROM docker.io/stagex/pallet-rust@sha256:2d90b9552412ee2c4fa2a13b489c2f28c044be7
 # so operators get a working config on first run without migration overhead.
 RUN <<-EOF
     set -e
-    mkdir -p /rootfs/zeroclaw-data/.zeroclaw /rootfs/zeroclaw-data/data
+    mkdir -p /rootfs/rusty-data/.rusty /rootfs/rusty-data/data
     # allow_public_bind: bind to [::] (all interfaces). Inside a container this
     # is safe — the runtime sandboxes network access. The port is only reachable
     # when the operator explicitly publishes it via -p/--publish.
@@ -24,7 +24,7 @@ RUN <<-EOF
         'port = 42617' \
         'host = "[::]"' \
         'allow_public_bind = true' \
-        'web_dist_dir = "/usr/share/zeroclawlabs/web/dist"' \
+        'web_dist_dir = "/usr/share/rustylabs/web/dist"' \
         '' \
         '[providers.models.custom.opencode]' \
         'uri = "https://api.opencode.ai/v1"' \
@@ -34,7 +34,7 @@ RUN <<-EOF
         '[risk_profiles.default]' \
         'level = "supervised"' \
         'auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory_store", "web_search_tool", "web_fetch", "calculator", "glob_search", "content_search", "image_info", "weather", "git_operations"]' \
-        > /rootfs/zeroclaw-data/.zeroclaw/config.toml
+        > /rootfs/rusty-data/.rusty/config.toml
 EOF
 
 # ── Stage: nodejs (reference for Node.js toolchain) ──────────
@@ -134,7 +134,7 @@ EOF
 # --exclude xtask: its doc-gen gates read docs/ and .github/ paths that
 #   .dockerignore keeps out of the build context; those gates run in the
 #   standard CI Test job against the full tree.
-# --exclude zeroclaw-tools: content_search/git_operations tests shell out to
+# --exclude rusty-tools: content_search/git_operations tests shell out to
 #   GNU rg/grep/git, which the minimal StageX image does not ship (busybox grep
 #   lacks the GNU flags); they run in the standard CI Test job.
 # --lib --bins --tests selects unit and integration tests only: doctests are
@@ -146,10 +146,10 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     <<-EOF
     set -e
     export RUSTFLAGS="-C target-feature=-crt-static"
-    cargo test --workspace --lib --bins --tests --exclude zerocode --exclude xtask --exclude zeroclaw-tools --offline --locked
+    cargo test --workspace --lib --bins --tests --exclude zerocode --exclude xtask --exclude rusty-tools --offline --locked
 EOF
 
-# ── Stage: build (zeroclaw + zerocode, default channels) ────
+# ── Stage: build (rusty + zerocode, default channels) ────
 FROM docker.io/stagex/pallet-rust@sha256:2d90b9552412ee2c4fa2a13b489c2f28c044be7fb5d6a942bfd5a480a5c288fd AS build
 
 WORKDIR /src
@@ -180,9 +180,9 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     # Build combined libstdc++.a from libc++.a + libc++abi.a (stagex ships LLVM libc++, not GCC libstdc++)
     (mkdir -p /tmp/libwrap/cxx /tmp/libwrap/cxxabi && cd /tmp/libwrap/cxx && ar x /usr/lib/libc++.a && cd /tmp/libwrap/cxxabi && ar x /usr/lib/libc++abi.a && ar rcs /usr/lib/libstdc++.a /tmp/libwrap/cxx/*.o /tmp/libwrap/cxxabi/*.o && rm -rf /tmp/libwrap)
 
-    # Release build — zeroclawlabs (daemon)
+    # Release build — rustylabs (daemon)
     # >>> generated:container-standard by `cargo generate installers` - do not edit <<<
-    ZEROCLAW_FEATURES="acp-bridge,agent-runtime,channel-acp-server,channel-amqp,channel-bluesky,channel-clawdtalk,channel-dingtalk,channel-discord,channel-email,channel-filesystem,channel-imessage,channel-irc,channel-lark,channel-linq,channel-mattermost,channel-mochat,channel-mqtt,channel-nextcloud,channel-notion,channel-qq,channel-reddit,channel-signal,channel-slack,channel-telegram,channel-twitch,channel-twitter,channel-voice-call,channel-wati,channel-webhook,channel-wecom,channel-wecom-ws,channel-whatsapp-cloud,gateway,observability-prometheus,schema-export"
+    RUSTY_FEATURES="acp-bridge,agent-runtime,channel-acp-server,channel-amqp,channel-bluesky,channel-clawdtalk,channel-dingtalk,channel-discord,channel-email,channel-filesystem,channel-imessage,channel-irc,channel-lark,channel-linq,channel-mattermost,channel-mochat,channel-mqtt,channel-nextcloud,channel-notion,channel-qq,channel-reddit,channel-signal,channel-slack,channel-telegram,channel-twitch,channel-twitter,channel-voice-call,channel-wati,channel-webhook,channel-wecom,channel-wecom-ws,channel-whatsapp-cloud,gateway,observability-prometheus,schema-export"
 # >>> end generated:container-standard <<<
     CARGO_TARGET_DIR=/target \
     cargo build \
@@ -190,8 +190,8 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
         --release \
         --target "$TARGET" \
         --no-default-features \
-        --features "${ZEROCLAW_FEATURES}" \
-        -p zeroclawlabs
+        --features "${RUSTY_FEATURES}" \
+        -p rustylabs
 
     # Release build — zerocode (TUI config manager)
     CARGO_TARGET_DIR=/target \
@@ -201,8 +201,8 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
         --target "$TARGET" \
         -p zerocode
 
-    mkdir -p /rootfs/usr/bin /rootfs/usr/share/zeroclawlabs/web/dist
-    cp /target/${TARGET}/release/zeroclaw /rootfs/usr/bin/zeroclaw
+    mkdir -p /rootfs/usr/bin /rootfs/usr/share/rustylabs/web/dist
+    cp /target/${TARGET}/release/rusty /rootfs/usr/bin/rusty
     cp /target/${TARGET}/release/zerocode /rootfs/usr/bin/zerocode
 EOF
 
@@ -210,31 +210,31 @@ EOF
 COPY --from=config-gen /rootfs/ /rootfs/
 
 # Copy web dashboard dist
-COPY --from=web-build /src/web/dist /rootfs/usr/share/zeroclawlabs/web/dist
+COPY --from=web-build /src/web/dist /rootfs/usr/share/rustylabs/web/dist
 
 # ── Stage: package (minimal runtime) ─────────────────────────
 FROM docker.io/stagex/core-filesystem@sha256:cd3a66471ce1f630fa77d5c9bd9829f9f9fab6302a1aaa64d67b74f1f069b750 AS package
 
 # Copy binaries, web dist, and default config; set data dir ownership to nobody(65534)
 COPY --from=build /rootfs/ /
-COPY --from=build --chown=65534:65534 /rootfs/zeroclaw-data /zeroclaw-data
+COPY --from=build --chown=65534:65534 /rootfs/rusty-data /rusty-data
 COPY --from=docker.io/stagex/core-ca-certificates@sha256:7773dae6630aa3bdcc82cfec6c9265c0c501aaf0af67cc73631b09e1cff1b094 / /
 
-ENV ZEROCLAW_DATA_DIR=/zeroclaw-data/data
-ENV HOME=/zeroclaw-data
-ENV ZEROCLAW_gateway__port=42617
+ENV RUSTY_DATA_DIR=/rusty-data/data
+ENV HOME=/rusty-data
+ENV RUSTY_gateway__port=42617
 
-WORKDIR /zeroclaw-data
+WORKDIR /rusty-data
 USER 65534:65534
 EXPOSE 42617
 
 HEALTHCHECK --interval=60s --timeout=10s --retries=3 --start-period=10s \
-    CMD ["zeroclaw", "status", "--format=exit-code"]
+    CMD ["rusty", "status", "--format=exit-code"]
 
-ENTRYPOINT ["/usr/bin/zeroclaw"]
+ENTRYPOINT ["/usr/bin/rusty"]
 CMD ["daemon"]
 
-# ── Stage: build-fat (zeroclaw + zerocode, all channels) ────
+# ── Stage: build-fat (rusty + zerocode, all channels) ────
 FROM docker.io/stagex/pallet-rust@sha256:2d90b9552412ee2c4fa2a13b489c2f28c044be7fb5d6a942bfd5a480a5c288fd AS build-fat
 
 WORKDIR /src
@@ -266,9 +266,9 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     # Build combined libstdc++.a from libc++.a + libc++abi.a (stagex ships LLVM libc++, not GCC libstdc++)
     (mkdir -p /tmp/libwrap/cxx /tmp/libwrap/cxxabi && cd /tmp/libwrap/cxx && ar x /usr/lib/libc++.a && cd /tmp/libwrap/cxxabi && ar x /usr/lib/libc++abi.a && ar rcs /usr/lib/libstdc++.a /tmp/libwrap/cxx/*.o /tmp/libwrap/cxxabi/*.o && rm -rf /tmp/libwrap)
 
-    # Release build — zeroclawlabs (all channels)
+    # Release build — rustylabs (all channels)
     # >>> generated:container-fat by `cargo generate installers` - do not edit <<<
-    ZEROCLAW_FEATURES="acp-bridge,agent-runtime,browser-native,channel-acp-server,channel-amqp,channel-bluesky,channel-clawdtalk,channel-dingtalk,channel-discord,channel-email,channel-feishu,channel-filesystem,channel-imessage,channel-irc,channel-lark,channel-line,channel-linq,channel-matrix,channel-mattermost,channel-mochat,channel-mqtt,channel-nextcloud,channel-nostr,channel-notion,channel-qq,channel-reddit,channel-signal,channel-slack,channel-telegram,channel-twitch,channel-twitter,channel-voice-call,channel-wati,channel-webhook,channel-wechat,channel-wecom,channel-wecom-ws,channel-whatsapp-cloud,dev-sim,gateway,hardware,memory-postgres,observability-otel,observability-prometheus,peripheral-rpi,plugins-wasm,plugins-wasm-cranelift,plugins-wasm-pulley,plugins-wasm-runtime-only,probe,rag-pdf,sandbox-bubblewrap,sandbox-landlock,schema-export,webauthn,whatsapp-web"
+    RUSTY_FEATURES="acp-bridge,agent-runtime,browser-native,channel-acp-server,channel-amqp,channel-bluesky,channel-clawdtalk,channel-dingtalk,channel-discord,channel-email,channel-feishu,channel-filesystem,channel-imessage,channel-irc,channel-lark,channel-line,channel-linq,channel-matrix,channel-mattermost,channel-mochat,channel-mqtt,channel-nextcloud,channel-nostr,channel-notion,channel-qq,channel-reddit,channel-signal,channel-slack,channel-telegram,channel-twitch,channel-twitter,channel-voice-call,channel-wati,channel-webhook,channel-wechat,channel-wecom,channel-wecom-ws,channel-whatsapp-cloud,dev-sim,gateway,hardware,memory-postgres,observability-otel,observability-prometheus,peripheral-rpi,plugins-wasm,plugins-wasm-cranelift,plugins-wasm-pulley,plugins-wasm-runtime-only,probe,rag-pdf,sandbox-bubblewrap,sandbox-landlock,schema-export,webauthn,whatsapp-web"
 # >>> end generated:container-fat <<<
     CARGO_TARGET_DIR=/target \
     cargo build \
@@ -276,8 +276,8 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
         --release \
         --target "$TARGET" \
         --no-default-features \
-        --features "${ZEROCLAW_FEATURES}" \
-        -p zeroclawlabs
+        --features "${RUSTY_FEATURES}" \
+        -p rustylabs
 
     # Release build — zerocode (TUI config manager)
     CARGO_TARGET_DIR=/target \
@@ -287,8 +287,8 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
         --target "$TARGET" \
         -p zerocode
 
-    mkdir -p /rootfs/usr/bin /rootfs/usr/share/zeroclawlabs/web/dist
-    cp /target/${TARGET}/release/zeroclaw /rootfs/usr/bin/zeroclaw
+    mkdir -p /rootfs/usr/bin /rootfs/usr/share/rustylabs/web/dist
+    cp /target/${TARGET}/release/rusty /rootfs/usr/bin/rusty
     cp /target/${TARGET}/release/zerocode /rootfs/usr/bin/zerocode
 EOF
 
@@ -296,26 +296,26 @@ EOF
 COPY --from=config-gen /rootfs/ /rootfs/
 
 # Copy web dashboard dist
-COPY --from=web-build /src/web/dist /rootfs/usr/share/zeroclawlabs/web/dist
+COPY --from=web-build /src/web/dist /rootfs/usr/share/rustylabs/web/dist
 
 # ── Stage: package-fat (full-channel runtime) ────────────────
 FROM docker.io/stagex/core-filesystem@sha256:cd3a66471ce1f630fa77d5c9bd9829f9f9fab6302a1aaa64d67b74f1f069b750 AS package-fat
 
 # Copy binaries, web dist, and default config; set data dir ownership to nobody(65534)
 COPY --from=build-fat /rootfs/ /
-COPY --from=build-fat --chown=65534:65534 /rootfs/zeroclaw-data /zeroclaw-data
+COPY --from=build-fat --chown=65534:65534 /rootfs/rusty-data /rusty-data
 COPY --from=docker.io/stagex/core-ca-certificates@sha256:7773dae6630aa3bdcc82cfec6c9265c0c501aaf0af67cc73631b09e1cff1b094 / /
 
-ENV ZEROCLAW_DATA_DIR=/zeroclaw-data/data
-ENV HOME=/zeroclaw-data
-ENV ZEROCLAW_gateway__port=42617
+ENV RUSTY_DATA_DIR=/rusty-data/data
+ENV HOME=/rusty-data
+ENV RUSTY_gateway__port=42617
 
-WORKDIR /zeroclaw-data
+WORKDIR /rusty-data
 USER 65534:65534
 EXPOSE 42617
 
 HEALTHCHECK --interval=60s --timeout=10s --retries=3 --start-period=10s \
-    CMD ["zeroclaw", "status", "--format=exit-code"]
+    CMD ["rusty", "status", "--format=exit-code"]
 
-ENTRYPOINT ["/usr/bin/zeroclaw"]
+ENTRYPOINT ["/usr/bin/rusty"]
 CMD ["daemon"]

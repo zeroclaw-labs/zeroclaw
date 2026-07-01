@@ -1,1 +1,1 @@
-pub use zeroclaw_runtime::verifiable_intent::*;
+pub use rusty_runtime::verifiable_intent::*;

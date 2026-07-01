@@ -26,7 +26,7 @@ pub enum Value {
     CargoFlags,
     /// Platform web/dist data dir (matches gateway auto-detect).
     WebDataDir,
-    /// Install bin dir (cargo bin on Unix, %USERPROFILE%\.zeroclaw\bin on Win).
+    /// Install bin dir (cargo bin on Unix, %USERPROFILE%\.rusty\bin on Win).
     BinDir,
     /// Literal text that is platform-invariant and not drift-prone.
     Lit(String),
@@ -184,7 +184,7 @@ pub struct Resolved {
 
 /// Meta/aggregate features that are not user-selectable rows. This bit is not
 /// derivable from the feature graph, so it lives in the canonical registry at
-/// `[package.metadata.zeroclaw] non_row_features` in Cargo.toml. Read from
+/// `[package.metadata.rusty] non_row_features` in Cargo.toml. Read from
 /// there via `cargo_metadata`; never shadowed by a literal list here or in any
 /// surface.
 pub fn non_row_features(
@@ -196,7 +196,7 @@ pub fn non_row_features(
 }
 
 /// Heavyweight non-channel features excluded from `Selection::Dist`. Read from
-/// `[package.metadata.zeroclaw] heavyweight_features`; the non-derivable "too
+/// `[package.metadata.rusty] heavyweight_features`; the non-derivable "too
 /// big for the default download" bit, in the registry, never shadowed.
 pub fn heavyweight_features(pkg: &cargo_metadata::Package) -> Vec<String> {
     read_registry_list(pkg, "heavyweight_features")
@@ -204,14 +204,14 @@ pub fn heavyweight_features(pkg: &cargo_metadata::Package) -> Vec<String> {
 
 /// Features whose build needs system libraries/tooling absent from the minimal
 /// static container image, excluded from `Selection::All`. Read from
-/// `[package.metadata.zeroclaw] container_excluded_features`; never shadowed.
+/// `[package.metadata.rusty] container_excluded_features`; never shadowed.
 pub fn container_excluded_features(pkg: &cargo_metadata::Package) -> Vec<String> {
     read_registry_list(pkg, "container_excluded_features")
 }
 
 fn read_registry_list(pkg: &cargo_metadata::Package, key: &str) -> Vec<String> {
     pkg.metadata
-        .get("zeroclaw")
+        .get("rusty")
         .and_then(|z| z.get(key))
         .and_then(|v| v.as_array())
         .map(|a| {
@@ -618,8 +618,8 @@ pub fn web_data_dir_expr(platform: Platform) -> &'static str {
     match platform {
         // Unix renderer's else-arm (Linux). The macOS arm is emitted by the
         // sh renderer's own case; both forms live in the renderer, not baked.
-        Platform::Unix => "${XDG_DATA_HOME:-${PREFIX}/.local/share}/zeroclaw/web/dist",
-        Platform::Windows => "%LOCALAPPDATA%\\zeroclaw\\web\\dist",
+        Platform::Unix => "${XDG_DATA_HOME:-${PREFIX}/.local/share}/rusty/web/dist",
+        Platform::Windows => "%LOCALAPPDATA%\\rusty\\web\\dist",
     }
 }
 
@@ -781,8 +781,8 @@ mod tests {
     #[test]
     fn web_data_dir_expr_matches_data_local_dir_semantics() {
         let win = web_data_dir_expr(Platform::Windows);
-        assert!(win.contains("LOCALAPPDATA") && win.ends_with("zeroclaw\\web\\dist"));
+        assert!(win.contains("LOCALAPPDATA") && win.ends_with("rusty\\web\\dist"));
         let unix = web_data_dir_expr(Platform::Unix);
-        assert!(unix.contains("XDG_DATA_HOME") && unix.ends_with("zeroclaw/web/dist"));
+        assert!(unix.contains("XDG_DATA_HOME") && unix.ends_with("rusty/web/dist"));
     }
 }

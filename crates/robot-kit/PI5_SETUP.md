@@ -1,6 +1,6 @@
 # Raspberry Pi 5 Robot Setup Guide
 
-Complete guide to setting up a ZeroClaw-powered robot on Raspberry Pi 5.
+Complete guide to setting up a Rusty-powered robot on Raspberry Pi 5.
 
 ## Hardware Requirements
 
@@ -130,8 +130,8 @@ bash ./models/download-ggml-model.sh base
 
 # Install
 sudo cp main /usr/local/bin/whisper-cpp
-mkdir -p ~/.zeroclaw/models
-cp models/ggml-base.bin ~/.zeroclaw/models/
+mkdir -p ~/.rusty/models
+cp models/ggml-base.bin ~/.rusty/models/
 ```
 
 ### 5. Install Piper TTS (Text-to-Speech)
@@ -143,13 +143,13 @@ tar -xzf piper_arm64.tar.gz
 sudo cp piper/piper /usr/local/bin/
 
 # Download voice model
-mkdir -p ~/.zeroclaw/models/piper
-cd ~/.zeroclaw/models/piper
+mkdir -p ~/.rusty/models/piper
+cd ~/.rusty/models/piper
 wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx
 wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json
 
 # Test
-echo "Hello, I am your robot!" | piper --model ~/.zeroclaw/models/piper/en_US-lessac-medium.onnx --output_file test.wav
+echo "Hello, I am your robot!" | piper --model ~/.rusty/models/piper/en_US-lessac-medium.onnx --output_file test.wav
 aplay test.wav
 ```
 
@@ -167,17 +167,17 @@ sudo usermod -aG dialout $USER
 # Logout and login for group change to take effect
 ```
 
-### 7. Build ZeroClaw Robot Kit
+### 7. Build Rusty Robot Kit
 
 ```bash
 # Clone repo (or copy from USB)
-git clone https://github.com/zeroclaw-labs/zeroclaw
-cd zeroclaw
+git clone https://github.com/dimaneuron/rusty
+cd rusty
 
 # Build robot kit
-cargo build --release -p zeroclaw-robot-kit
+cargo build --release -p rusty-robot-kit
 
-# Build main zeroclaw (optional, if using as agent)
+# Build main rusty (optional, if using as agent)
 cargo build --release
 ```
 
@@ -186,12 +186,12 @@ cargo build --release
 ### Create robot.toml
 
 ```bash
-mkdir -p ~/.zeroclaw
-nano ~/.zeroclaw/robot.toml
+mkdir -p ~/.rusty
+nano ~/.rusty/robot.toml
 ```
 
 ```toml
-# ~/.zeroclaw/robot.toml - Real Hardware Configuration
+# ~/.rusty/robot.toml - Real Hardware Configuration
 
 # =============================================================================
 # DRIVE SYSTEM
@@ -292,7 +292,7 @@ arecord -D plughw:1,0 -f S16_LE -r 16000 -c 1 -d 3 test.wav
 aplay test.wav
 
 # Test speaker
-echo "Testing speaker" | piper --model ~/.zeroclaw/models/piper/en_US-lessac-medium.onnx --output_file - | aplay -D plughw:0,0
+echo "Testing speaker" | piper --model ~/.rusty/models/piper/en_US-lessac-medium.onnx --output_file - | aplay -D plughw:0,0
 
 # Test Ollama
 curl http://localhost:11434/api/generate -d '{"model":"llama3.2:3b","prompt":"Say hello"}'
@@ -315,7 +315,7 @@ import json
 import time
 from rplidar import RPLidar
 
-FIFO_PATH = "/tmp/zeroclaw_sensors.fifo"
+FIFO_PATH = "/tmp/rusty_sensors.fifo"
 
 def main():
     if not os.path.exists(FIFO_PATH):
@@ -354,13 +354,13 @@ chmod +x ~/sensor_loop.py
 nohup python3 ~/sensor_loop.py &
 ```
 
-### Start ZeroClaw Agent
+### Start Rusty Agent
 
 ```bash
-# Configure ZeroClaw to use robot tools. The four-section V3 shape
+# Configure Rusty to use robot tools. The four-section V3 shape
 # (provider entry, agent, risk profile, optional memory) is documented at
-# https://github.com/zeroclaw-labs/zeroclaw/blob/master/docs/book/src/providers/configuration.md#minimal-working-example
-cat > ~/.zeroclaw/config.toml << 'EOF'
+# https://github.com/dimaneuron/rusty/blob/master/docs/book/src/providers/configuration.md#minimal-working-example
+cat > ~/.rusty/config.toml << 'EOF'
 schema_version = 3
 
 [providers.models.ollama.local]    # type = ollama; alias = local (you choose)
@@ -381,10 +381,10 @@ embedding_provider = "none"         # keyword-only retrieval; no cloud embedding
 EOF
 
 # Copy robot personality
-cp ~/zeroclaw/crates/robot-kit/SOUL.md ~/.zeroclaw/workspace/
+cp ~/rusty/crates/robot-kit/SOUL.md ~/.rusty/workspace/
 
 # Start agent
-./target/release/zeroclaw agent -a assistant
+./target/release/rusty agent -a assistant
 ```
 
 ### Full Robot Startup Script
@@ -404,15 +404,15 @@ if ! pgrep -x "ollama" > /dev/null; then
 fi
 
 # Start sensor loop
-if [ ! -p /tmp/zeroclaw_sensors.fifo ]; then
-    mkfifo /tmp/zeroclaw_sensors.fifo
+if [ ! -p /tmp/rusty_sensors.fifo ]; then
+    mkfifo /tmp/rusty_sensors.fifo
 fi
 python3 ~/sensor_loop.py &
 SENSOR_PID=$!
 
-# Start zeroclaw
-cd ~/zeroclaw
-./target/release/zeroclaw daemon &
+# Start rusty
+cd ~/rusty
+./target/release/rusty daemon &
 AGENT_PID=$!
 
 echo "Robot started!"
@@ -427,16 +427,16 @@ wait
 ## Systemd Services (Auto-Start on Boot)
 
 ```bash
-# /etc/systemd/system/zeroclaw-robot.service
-sudo tee /etc/systemd/system/zeroclaw-robot.service << 'EOF'
+# /etc/systemd/system/rusty-robot.service
+sudo tee /etc/systemd/system/rusty-robot.service << 'EOF'
 [Unit]
-Description=ZeroClaw Robot
+Description=Rusty Robot
 After=network.target ollama.service
 
 [Service]
 Type=simple
 User=pi
-WorkingDirectory=/home/pi/zeroclaw
+WorkingDirectory=/home/pi/rusty
 ExecStart=/home/pi/start_robot.sh
 Restart=on-failure
 RestartSec=10
@@ -446,12 +446,12 @@ WantedBy=multi-user.target
 EOF
 
 sudo systemctl daemon-reload
-sudo systemctl enable zeroclaw-robot
-sudo systemctl start zeroclaw-robot
+sudo systemctl enable rusty-robot
+sudo systemctl start rusty-robot
 
 # Check status
-sudo systemctl status zeroclaw-robot
-journalctl -u zeroclaw-robot -f  # View logs
+sudo systemctl status rusty-robot
+journalctl -u rusty-robot -f  # View logs
 ```
 
 ## Troubleshooting

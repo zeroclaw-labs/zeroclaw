@@ -5,20 +5,20 @@ last-reviewed: 2026-06-29
 relates-to:
   - FND-001
   - ADR-003
-  - crates/zeroclaw-plugins
+  - crates/rusty-plugins
 ---
 
 # Plugin Protocol
 
-This document defines the protocol between ZeroClaw's plugin host and WASM
+This document defines the protocol between Rusty's plugin host and WASM
 plugin components.
 
 ## What a plugin is
 
-A plugin is a self-contained WebAssembly component that ZeroClaw loads at
+A plugin is a self-contained WebAssembly component that Rusty loads at
 runtime to add a capability the core binary does not ship. It lives in its own
-directory under `~/.zeroclaw/plugins/`, alongside a manifest that names it and
-declares what it provides. ZeroClaw discovers it on startup, verifies it, and
+directory under `~/.rusty/plugins/`, alongside a manifest that names it and
+declares what it provides. Rusty discovers it on startup, verifies it, and
 wires its exported functions into the running agent so they behave like
 built-in capabilities: a tool plugin shows up to the model as just another
 callable tool (`WasmTool` implements the same `Tool` trait a native tool does),
@@ -26,7 +26,7 @@ a channel plugin behaves as a messaging channel, a memory plugin as a storage
 backend.
 
 A plugin can provide one or more of the capabilities defined in
-`PluginCapability` (`crates/zeroclaw-plugins/src/lib.rs`): a callable tool, a
+`PluginCapability` (`crates/rusty-plugins/src/lib.rs`): a callable tool, a
 messaging channel, a memory backend, an observability backend, or a bundle of
 markdown skills. The skill case is special: it ships no WASM at all, just a
 `skills/` directory of markdown, which is why it is the one capability that
@@ -35,7 +35,7 @@ omits the compiled component.
 ### Why build one
 
 - **Extend without forking.** Add a tool or channel without modifying the
-  ZeroClaw source tree or waiting on a release; the plugin is yours and loads
+  Rusty source tree or waiting on a release; the plugin is yours and loads
   from your install directory.
 - **Native behavior.** A loaded plugin is not a second-class add-on. The bridge
   implements the same runtime traits the built-ins use, so a plugin tool is
@@ -79,13 +79,13 @@ before you design around a capability that is not there.
 
 ## Architecture
 
-ZeroClaw plugins are WebAssembly components defined by WIT interfaces under
-`wit/v0/` and hosted through direct `wasmtime` (`crates/zeroclaw-plugins`). A
+Rusty plugins are WebAssembly components defined by WIT interfaces under
+`wit/v0/` and hosted through direct `wasmtime` (`crates/rusty-plugins`). A
 plugin is compiled to a WASI Preview 2 component (`wasm32-wasip2`) that exports
 one of the plugin worlds (`tool-plugin`, `channel-plugin`, `memory-plugin`) and
 imports the host `logging` interface.
 
-The host lives in `crates/zeroclaw-plugins/src/component.rs`. It holds one
+The host lives in `crates/rusty-plugins/src/component.rs`. It holds one
 async-enabled `wasmtime::Engine`, generates the world bindings with
 `wasmtime::component::bindgen!` from `wit/v0`, and wires a sandboxed WASI p2
 surface into each world's linker. Per-call host state (`PluginState`) carries a
@@ -98,7 +98,7 @@ The three world bridges map each WIT world onto the runtime's native traits:
 
 | World | Bridge module | Runtime surface |
 |-------|---------------|-----------------|
-| `tool-plugin` | `runtime.rs`, `wasm_tool.rs` | `zeroclaw_api::tool::Tool` |
+| `tool-plugin` | `runtime.rs`, `wasm_tool.rs` | `rusty_api::tool::Tool` |
 | `channel-plugin` | `wasm_channel.rs` | channel trait |
 | `memory-plugin` | `wasm_memory.rs` | memory backend trait |
 
@@ -115,7 +115,7 @@ my-plugin/
   plugin.wasm      # Compiled WASM module (optional for skill-only plugins)
 ```
 
-Plugins are discovered from `~/.zeroclaw/plugins/` (configurable via
+Plugins are discovered from `~/.rusty/plugins/` (configurable via
 `plugins.plugins_dir` in config).
 
 ## Registry search and install
@@ -125,39 +125,39 @@ plugins. A registry is only a JSON index used at command time to discover and
 download a plugin archive:
 
 ```bash
-zeroclaw plugin search calendar
-zeroclaw plugin install team-calendar
-zeroclaw plugin install team-calendar@0.2.0
-zeroclaw plugin search calendar --registry https://example.invalid/registry.json
-zeroclaw plugin install team-calendar --registry https://example.invalid/registry.json
+rusty plugin search calendar
+rusty plugin install team-calendar
+rusty plugin install team-calendar@0.2.0
+rusty plugin search calendar --registry https://example.invalid/registry.json
+rusty plugin install team-calendar --registry https://example.invalid/registry.json
 ```
 
-`zeroclaw plugin search` fetches registry metadata and matches the query against
+`rusty plugin search` fetches registry metadata and matches the query against
 plugin names and descriptions. It does not install, enable, or execute plugin
 code.
 
-`zeroclaw plugin install <name>` resolves the name from the registry, downloads
+`rusty plugin install <name>` resolves the name from the registry, downloads
 the selected zip archive, verifies the optional SHA-256 digest, safely extracts
 the archive, and then hands the extracted plugin directory to the existing
 `PluginHost::install` path. Local path installs are unchanged:
 
-When no version is pinned, ZeroClaw chooses the last matching entry in the
+When no version is pinned, Rusty chooses the last matching entry in the
 registry index, so registry publishers should order repeated names
 intentionally.
 
 ```bash
-zeroclaw plugin install ./my-plugin
-zeroclaw plugin install ./my-plugin/manifest.toml
+rusty plugin install ./my-plugin
+rusty plugin install ./my-plugin/manifest.toml
 ```
 
 The default registry URL is:
 
 ```text
-https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw-plugins/main/registry.json
+https://raw.githubusercontent.com/dimaneuron/rusty-plugins/main/registry.json
 ```
 
 For private or staged registries, use `--registry <url>` per command or set
-`ZEROCLAW_PLUGIN_REGISTRY_URL`.
+`RUSTY_PLUGIN_REGISTRY_URL`.
 
 Registry entries use this shape:
 
@@ -181,7 +181,7 @@ The archive must contain either a root-level `manifest.toml` or one nested
 plugin directory containing `manifest.toml`. Archives with traversal paths,
 absolute paths, Windows drive-prefixed paths, or more than one manifest are
 rejected before install. Downloads are capped while streaming, so a server
-without `Content-Length` cannot force ZeroClaw to buffer an oversized archive.
+without `Content-Length` cannot force Rusty to buffer an oversized archive.
 Extraction is also capped, so a compressed archive cannot expand without bound
 in the temporary install area.
 
@@ -223,7 +223,7 @@ skills and between bundles.
 ### Capabilities
 
 `capabilities` is a non-empty list of `PluginCapability` values, defined in
-`crates/zeroclaw-plugins/src/lib.rs` (serialized `snake_case`). Each value
+`crates/rusty-plugins/src/lib.rs` (serialized `snake_case`). Each value
 selects the WIT world the plugin exports (`tool`, `channel`, `memory`), names an
 observability backend (`observer`), or marks a markdown-only skill bundle
 (`skill`). Read the enum for the canonical set; it is the source of truth and
@@ -237,7 +237,7 @@ bundle (`validate_manifest_shape` in `host.rs`).
 ### Permissions
 
 `permissions` is a list of `PluginPermission` values, also defined in
-`crates/zeroclaw-plugins/src/lib.rs`. Read the enum for the canonical set.
+`crates/rusty-plugins/src/lib.rs`. Read the enum for the canonical set.
 
 Be aware of the gap between declared and enforced: in the component host today
 the only permission with a behavioral effect is `config_read`. `runtime.rs`
@@ -251,7 +251,7 @@ that will gate them (see Host imports below).
 ## WIT interfaces
 
 The plugin contract is the set of WIT files in `wit/v0/`, package
-`zeroclaw:plugin@0.1.0`. Every item is gated behind
+`rusty:plugin@0.1.0`. Every item is gated behind
 `@unstable(feature = plugins-wit-v0)` until the package stabilizes; see
 `wit/VERSIONING.md` for the compatibility rules. The interfaces below are
 summarized for orientation; the `.wit` files are authoritative for the exact
@@ -330,10 +330,10 @@ log-record: func(level: log-level, event: plugin-event);
 The call is fire-and-forget: it returns nothing and the host
 (`component_logging.rs`) absorbs all errors, so a failed log write can never
 crash plugin execution. `plugin-action` and `plugin-outcome` mirror the closed
-`Action` / `EventOutcome` taxonomies in `zeroclaw-log`; there is no escape-hatch
+`Action` / `EventOutcome` taxonomies in `rusty-log`; there is no escape-hatch
 variant on purpose. Do not call `wasi:logging` directly, plugin events would be
 formatted inconsistently and would not reach all of the destinations
-`zeroclaw_log` writes to.
+`rusty_log` writes to.
 
 ### Per-plugin config (`__config`)
 
@@ -361,7 +361,7 @@ plugin only ever sees its own section.
 
 ## WASI Component Host
 
-The host (`crates/zeroclaw-plugins/src/component.rs`) compiles and instantiates
+The host (`crates/rusty-plugins/src/component.rs`) compiles and instantiates
 components against a single async `wasmtime::Engine`. How a `.wasm` file is
 loaded depends on the build's execution backend:
 
@@ -408,7 +408,7 @@ stating plainly:
   to a future revision. Within that 32-bit space the host applies an explicit
   per-store memory ceiling from `plugins.limits.max_memory_mb` (default 256),
   so a guest is bounded by the smaller of the wasm32 address space and that
-  ZeroClaw-configured cap.
+  Rusty-configured cap.
 - **The component ABI lowers offsets as 32-bit regardless of host word size.**
   Even on a 64-bit host, list and string offsets in the canonical ABI are
   `i32`. `memory64` widens a guest's linear-memory addressing, not the
@@ -428,7 +428,7 @@ plugin boundary as 32-bit by construction.
 ## Signatures
 
 Plugin manifests may carry an Ed25519 signature
-(`crates/zeroclaw-plugins/src/signature.rs`). The signature is base64url-encoded
+(`crates/rusty-plugins/src/signature.rs`). The signature is base64url-encoded
 over the canonical manifest bytes (the TOML with the `signature` and
 `publisher_key` lines stripped); the publisher's public key is hex-encoded. The
 host enforces one of three modes from `plugins.security.signature_mode`:
@@ -470,7 +470,7 @@ backend, precompile the component to a `.cwasm` with a matching wasmtime and shi
 that instead, since such a host deserializes rather than compiles on load.
 
 The reference fixture is not committed to the tree (it is a build artifact, not
-source). When `crates/zeroclaw-plugins/tests/fixtures/reference-plugin.wasm` is
+source). When `crates/rusty-plugins/tests/fixtures/reference-plugin.wasm` is
 provisioned by a clean `cargo build --target wasm32-wasip2` of the published
 reference plugin, `reference_plugin.rs` and `reference_plugin_e2e.rs` load it
 through the same `PluginHost` and config-resolution paths the daemon runs. When
@@ -484,24 +484,24 @@ the artifact is absent, those tests skip.
 
 ```sh
 # Copy to plugin directory
-zeroclaw plugin install /path/to/my-plugin/
+rusty plugin install /path/to/my-plugin/
 
 # Or manually
-cp -r my-plugin/ ~/.zeroclaw/plugins/my-plugin/
+cp -r my-plugin/ ~/.rusty/plugins/my-plugin/
 ```
 
 </div>
 
 ## Configuration
 
-You never hand-edit TOML to configure a plugin. ZeroClaw exposes the plugin
+You never hand-edit TOML to configure a plugin. Rusty exposes the plugin
 config schema through every surface, and each surface writes the same underlying
 state through the schema mirror. Pick whichever fits the moment:
 
 - **zerocode** the interactive config editor. Walk to the plugins section and
   set fields with validation and inline help.
-- **The CLI** for plugin lifecycle. `zeroclaw plugin` provides `list`, `search`,
-  `install`, `remove`, `info`, and `migrate`. `zeroclaw config set` adjusts
+- **The CLI** for plugin lifecycle. `rusty plugin` provides `list`, `search`,
+  `install`, `remove`, `info`, and `migrate`. `rusty config set` adjusts
   individual plugin config fields.
 - **The web gateway** for a dashboard view. `GET /api/plugins` reports the
   loaded plugins and whether the system is enabled.
@@ -511,7 +511,7 @@ state through the schema mirror. Pick whichever fits the moment:
   config), so what an operator fills in is whatever your schema declares.
 
 The schema mirror is what makes this work: the plugin config types in
-`crates/zeroclaw-config/src/schema.rs` carry `#[prefix = "plugins"]`,
+`crates/rusty-config/src/schema.rs` carry `#[prefix = "plugins"]`,
 `#[prefix = "plugins.entries"]`, and `#[prefix = "plugins.security"]`, and the
 `Configurable` derive turns each prefixed field into a path every surface reads
 and writes. Secret fields (a plugin entry's `config` map is marked `#[secret]`)
@@ -535,7 +535,7 @@ execution backend ships:
 - `plugins-wasm-pulley` is the most portable, supporting compilation on targets
   Cranelift does not cover.
 
-These delegate to the `zeroclaw-plugins` crate features
+These delegate to the `rusty-plugins` crate features
 (`plugins-wasmtime`, `plugins-wasm-cranelift`, `plugins-wasm-pulley`) that wire
 up `wasmtime`. The load path keys off whether the Cranelift compiler is in the
 build, as described under WASI Component Host. Read the feature comments in the

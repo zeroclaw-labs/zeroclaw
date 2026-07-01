@@ -1,6 +1,6 @@
 # Extending & Plugins
 
-Use these pages when extending ZeroClaw or working on project tooling.
+Use these pages when extending Rusty or working on project tooling.
 
 - [First-party extensions](./first-party-extensions.md)
 - [Built-in tool inventory](./tool-inventory.md)

@@ -3,15 +3,15 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
-use zeroclaw::agent::agent::Agent;
-use zeroclaw::agent::dispatcher::{NativeToolDispatcher, XmlToolDispatcher};
-use zeroclaw::config::MemoryConfig;
-use zeroclaw::memory;
-use zeroclaw::memory::Memory;
-use zeroclaw::observability::{NoopObserver, Observer};
-use zeroclaw::providers::{ChatResponse, ModelProvider, ToolCall};
-use zeroclaw::tools::Tool;
-use zeroclaw_api::memory_traits::MemoryStrategy;
+use rusty::agent::agent::Agent;
+use rusty::agent::dispatcher::{NativeToolDispatcher, XmlToolDispatcher};
+use rusty::config::MemoryConfig;
+use rusty::memory;
+use rusty::memory::Memory;
+use rusty::observability::{NoopObserver, Observer};
+use rusty::providers::{ChatResponse, ModelProvider, ToolCall};
+use rusty::tools::Tool;
+use rusty_api::memory_traits::MemoryStrategy;
 
 /// Create an in-memory "none" backend for tests.
 pub fn make_memory() -> Arc<dyn Memory> {

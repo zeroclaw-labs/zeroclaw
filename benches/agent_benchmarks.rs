@@ -1,4 +1,4 @@
-//! Performance benchmarks for ZeroClaw hot paths.
+//! Performance benchmarks for Rusty hot paths.
 //!
 //! Benchmarks cover:
 //!   - Tool dispatch (XML parsing, native parsing)
@@ -7,20 +7,20 @@
 //!
 //! Run: `cargo bench`
 //!
-//! Ref: <https://github.com/zeroclaw-labs/zeroclaw/issues/618> (item 7)
+//! Ref: <https://github.com/dimaneuron/rusty/issues/618> (item 7)
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 use std::sync::{Arc, Mutex};
 
-use zeroclaw::agent::agent::Agent;
-use zeroclaw::agent::dispatcher::{NativeToolDispatcher, ToolDispatcher, XmlToolDispatcher};
-use zeroclaw::config::MemoryConfig;
-use zeroclaw::memory;
-use zeroclaw::memory::{Memory, MemoryCategory};
-use zeroclaw::observability::{NoopObserver, Observer};
-use zeroclaw::providers::{ChatRequest, ChatResponse, ModelProvider, ToolCall};
-use zeroclaw::tools::{Tool, ToolResult};
+use rusty::agent::agent::Agent;
+use rusty::agent::dispatcher::{NativeToolDispatcher, ToolDispatcher, XmlToolDispatcher};
+use rusty::config::MemoryConfig;
+use rusty::memory;
+use rusty::memory::{Memory, MemoryCategory};
+use rusty::observability::{NoopObserver, Observer};
+use rusty::providers::{ChatRequest, ChatResponse, ModelProvider, ToolCall};
+use rusty::tools::{Tool, ToolResult};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -70,11 +70,11 @@ impl BenchModelProvider {
     }
 }
 
-impl ::zeroclaw_api::attribution::Attributable for BenchModelProvider {
-    fn role(&self) -> ::zeroclaw_api::attribution::Role {
-        ::zeroclaw_api::attribution::Role::Provider(
-            ::zeroclaw_api::attribution::ProviderKind::Model(
-                ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+impl ::rusty_api::attribution::Attributable for BenchModelProvider {
+    fn role(&self) -> ::rusty_api::attribution::Role {
+        ::rusty_api::attribution::Role::Provider(
+            ::rusty_api::attribution::ProviderKind::Model(
+                ::rusty_api::attribution::ModelProviderKind::Custom,
             ),
         )
     }
@@ -116,7 +116,7 @@ impl ModelProvider for BenchModelProvider {
 
 struct NoopTool;
 
-zeroclaw_api::mock_tool_attribution!(NoopTool);
+rusty_api::mock_tool_attribution!(NoopTool);
 
 #[async_trait]
 impl Tool for NoopTool {
@@ -169,7 +169,7 @@ fn bench_xml_parsing(c: &mut Criterion) {
         text: Some(
             r#"Here is my analysis.
 <tool_call>
-{"name": "search", "arguments": {"query": "zeroclaw architecture"}}
+{"name": "search", "arguments": {"query": "rusty architecture"}}
 </tool_call>
 Let me know if you need more."#
                 .into(),
@@ -219,7 +219,7 @@ fn bench_native_parsing(c: &mut Criterion) {
             ToolCall {
                 id: "tc1".into(),
                 name: "search".into(),
-                arguments: r#"{"query": "zeroclaw"}"#.into(),
+                arguments: r#"{"query": "rusty"}"#.into(),
                 extra_content: None,
             },
             ToolCall {
@@ -252,7 +252,7 @@ fn bench_memory_operations(c: &mut Criterion) {
         for i in 0..100 {
             mem.store(
                 &format!("key_{i}"),
-                &format!("Content entry number {i} about zeroclaw agent runtime"),
+                &format!("Content entry number {i} about rusty agent runtime"),
                 MemoryCategory::Core,
                 None,
             )
@@ -281,7 +281,7 @@ fn bench_memory_operations(c: &mut Criterion) {
     c.bench_function("memory_recall_top10", |b| {
         b.iter(|| {
             rt.block_on(async {
-                mem.recall(black_box("zeroclaw agent"), 10, None, None, None)
+                mem.recall(black_box("rusty agent"), 10, None, None, None)
                     .await
                     .unwrap()
             })

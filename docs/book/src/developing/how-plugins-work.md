@@ -35,7 +35,7 @@ one.
 1. **Gate.** If `[plugins] enabled` is false, the loader does nothing. This is
    the first and cheapest check.
 2. **Discover.** The loader scans the resolved plugins directory
-   (`[plugins] plugins_dir`, default `~/.zeroclaw/plugins/`) for subdirectories
+   (`[plugins] plugins_dir`, default `~/.rusty/plugins/`) for subdirectories
    containing a `manifest.toml`.
 3. **Validate shape.** Each manifest must declare at least one capability, and a
    non-skill plugin must name a `wasm_path` that exists. A malformed manifest is
@@ -100,8 +100,8 @@ page covers the signature-policy boundary.
 [plugins]
 # Master switch. Nothing loads while this is false.
 enabled = true
-# Where plugins are discovered (default: ~/.zeroclaw/plugins/).
-plugins_dir = "~/.zeroclaw/plugins"
+# Where plugins are discovered (default: ~/.rusty/plugins/).
+plugins_dir = "~/.rusty/plugins"
 # Cap on how many plugins may load.
 max_plugins = 32
 

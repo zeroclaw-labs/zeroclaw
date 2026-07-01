@@ -15,9 +15,9 @@ fn end(zone: &str) -> String {
     format!("# >>> end generated:{zone} <<<")
 }
 
-/// Render the feature-arg body for a zone: a `ZEROCLAW_FEATURES="X,Y"`
+/// Render the feature-arg body for a zone: a `RUSTY_FEATURES="X,Y"`
 /// assignment the surrounding `cargo build` references as
-/// `--features "${ZEROCLAW_FEATURES}"`. Using a variable (rather than injecting
+/// `--features "${RUSTY_FEATURES}"`. Using a variable (rather than injecting
 /// a `--features` line mid backslash-continuation) keeps the generated zone a
 /// standalone statement, so sentinel comments never sit inside a continued
 /// command - which would break the shell parse and the StageX `--frozen` build.
@@ -27,17 +27,17 @@ pub fn render_features(
     indent: &str,
 ) -> anyhow::Result<String> {
     let list = spec::resolve_feature_list(manifest_dir, selection)?;
-    Ok(format!("{indent}ZEROCLAW_FEATURES=\"{}\"", list.join(",")))
+    Ok(format!("{indent}RUSTY_FEATURES=\"{}\"", list.join(",")))
 }
 
-/// Render an `ARG ZEROCLAW_CARGO_FLAGS="..."` default line from a selection.
+/// Render an `ARG RUSTY_CARGO_FLAGS="..."` default line from a selection.
 /// The flag string (`--no-default-features [--features ...]` or empty for the
 /// Cargo default) is the only form that distinguishes `minimal` from the
 /// default-features build. Build-time overridable; only its default is
 /// canonical. Resolved, never typed.
 pub fn render_features_arg(manifest_dir: &Path, selection: &Selection) -> anyhow::Result<String> {
     let flags = spec::resolve_flags(manifest_dir, selection)?;
-    Ok(format!("ARG ZEROCLAW_CARGO_FLAGS=\"{flags}\""))
+    Ok(format!("ARG RUSTY_CARGO_FLAGS=\"{flags}\""))
 }
 
 /// Splice a named zone's body into `current`, preserving everything else.
@@ -95,9 +95,9 @@ mod tests {
     #[test]
     fn full_renders_explicit_default_leaves() {
         let b = render_features(&root(), &Selection::Full, "    ").unwrap();
-        // Full emits the explicit resolved default leaves as a ZEROCLAW_FEATURES
+        // Full emits the explicit resolved default leaves as a RUSTY_FEATURES
         // assignment (drift-checkable), not a bare comment.
-        assert!(b.contains("ZEROCLAW_FEATURES="));
+        assert!(b.contains("RUSTY_FEATURES="));
         assert!(b.contains("gateway"), "default includes gateway");
     }
 

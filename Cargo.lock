@@ -2839,8 +2839,8 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "xtask",
- "zeroclaw-api",
- "zeroclaw-providers",
+ "rusty-api",
+ "rusty-providers",
 ]
 
 [[package]]
@@ -10807,11 +10807,11 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "tower-http",
- "zeroclaw-api",
- "zeroclaw-config",
- "zeroclaw-gateway",
- "zeroclaw-hardware",
- "zeroclaw-providers",
+ "rusty-api",
+ "rusty-config",
+ "rusty-gateway",
+ "rusty-hardware",
+ "rusty-providers",
  "zerocode",
 ]
 
@@ -10878,7 +10878,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "zeroclaw-api"
+name = "rusty-api"
 version = "0.8.2"
 dependencies = [
  "anyhow",
@@ -10896,7 +10896,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "zeroclaw-channels"
+name = "rusty-channels"
 version = "0.8.2"
 dependencies = [
  "aes 0.8.4",
@@ -10965,20 +10965,20 @@ dependencies = [
  "whatsapp-rust-tokio-transport",
  "whatsapp-rust-ureq-http-client",
  "wiremock",
- "zeroclaw-api",
- "zeroclaw-config",
- "zeroclaw-infra",
- "zeroclaw-log",
- "zeroclaw-memory",
- "zeroclaw-providers",
- "zeroclaw-runtime",
- "zeroclaw-spawn",
- "zeroclaw-tool-call-parser",
- "zeroclaw-tools",
+ "rusty-api",
+ "rusty-config",
+ "rusty-infra",
+ "rusty-log",
+ "rusty-memory",
+ "rusty-providers",
+ "rusty-runtime",
+ "rusty-spawn",
+ "rusty-tool-call-parser",
+ "rusty-tools",
 ]
 
 [[package]]
-name = "zeroclaw-config"
+name = "rusty-config"
 version = "0.8.2"
 dependencies = [
  "anyhow",
@@ -11014,13 +11014,13 @@ dependencies = [
  "url",
  "uuid",
  "webpki-roots 1.0.7",
- "zeroclaw-api",
- "zeroclaw-log",
- "zeroclaw-macros",
+ "rusty-api",
+ "rusty-log",
+ "rusty-macros",
 ]
 
 [[package]]
-name = "zeroclaw-eval"
+name = "rusty-eval"
 version = "0.8.2"
 dependencies = [
  "anyhow",
@@ -11030,14 +11030,14 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "zeroclaw-api",
- "zeroclaw-config",
- "zeroclaw-memory",
- "zeroclaw-runtime",
+ "rusty-api",
+ "rusty-config",
+ "rusty-memory",
+ "rusty-runtime",
 ]
 
 [[package]]
-name = "zeroclaw-gateway"
+name = "rusty-gateway"
 version = "0.8.2"
 dependencies = [
  "anyhow",
@@ -11074,22 +11074,22 @@ dependencies = [
  "tower",
  "tower-http",
  "uuid",
- "zeroclaw-api",
- "zeroclaw-channels",
- "zeroclaw-config",
- "zeroclaw-hardware",
- "zeroclaw-infra",
- "zeroclaw-log",
- "zeroclaw-memory",
- "zeroclaw-plugins",
- "zeroclaw-providers",
- "zeroclaw-runtime",
- "zeroclaw-spawn",
- "zeroclaw-tools",
+ "rusty-api",
+ "rusty-channels",
+ "rusty-config",
+ "rusty-hardware",
+ "rusty-infra",
+ "rusty-log",
+ "rusty-memory",
+ "rusty-plugins",
+ "rusty-providers",
+ "rusty-runtime",
+ "rusty-spawn",
+ "rusty-tools",
 ]
 
 [[package]]
-name = "zeroclaw-hardware"
+name = "rusty-hardware"
 version = "0.8.2"
 dependencies = [
  "aardvark-sys",
@@ -11114,15 +11114,15 @@ dependencies = [
  "toml 1.1.2+spec-1.1.0",
  "tracing-subscriber",
  "uuid",
- "zeroclaw-api",
- "zeroclaw-config",
- "zeroclaw-log",
- "zeroclaw-spawn",
- "zeroclaw-tools",
+ "rusty-api",
+ "rusty-config",
+ "rusty-log",
+ "rusty-spawn",
+ "rusty-tools",
 ]
 
 [[package]]
-name = "zeroclaw-infra"
+name = "rusty-infra"
 version = "0.8.2"
 dependencies = [
  "anyhow",
@@ -11134,13 +11134,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "zeroclaw-api",
- "zeroclaw-log",
- "zeroclaw-spawn",
+ "rusty-api",
+ "rusty-log",
+ "rusty-spawn",
 ]
 
 [[package]]
-name = "zeroclaw-log"
+name = "rusty-log"
 version = "0.8.2"
 dependencies = [
  "anyhow",
@@ -11156,11 +11156,11 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
- "zeroclaw-api",
+ "rusty-api",
 ]
 
 [[package]]
-name = "zeroclaw-macros"
+name = "rusty-macros"
 version = "0.8.2"
 dependencies = [
  "proc-macro2",
@@ -11169,7 +11169,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "zeroclaw-memory"
+name = "rusty-memory"
 version = "0.8.2"
 dependencies = [
  "anyhow",
@@ -11187,15 +11187,15 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
- "zeroclaw-api",
- "zeroclaw-config",
- "zeroclaw-log",
- "zeroclaw-providers",
- "zeroclaw-spawn",
+ "rusty-api",
+ "rusty-config",
+ "rusty-log",
+ "rusty-providers",
+ "rusty-spawn",
 ]
 
 [[package]]
-name = "zeroclaw-plugins"
+name = "rusty-plugins"
 version = "0.8.2"
 dependencies = [
  "anyhow",
@@ -11210,15 +11210,15 @@ dependencies = [
  "toml 1.1.2+spec-1.1.0",
  "wasmtime",
  "wasmtime-wasi",
- "zeroclaw-api",
- "zeroclaw-config",
- "zeroclaw-infra",
- "zeroclaw-log",
- "zeroclaw-spawn",
+ "rusty-api",
+ "rusty-config",
+ "rusty-infra",
+ "rusty-log",
+ "rusty-spawn",
 ]
 
 [[package]]
-name = "zeroclaw-providers"
+name = "rusty-providers"
 version = "0.8.2"
 dependencies = [
  "anyhow",
@@ -11248,14 +11248,14 @@ dependencies = [
  "tokio-util",
  "tracing-subscriber",
  "uuid",
- "zeroclaw-api",
- "zeroclaw-config",
- "zeroclaw-log",
- "zeroclaw-spawn",
+ "rusty-api",
+ "rusty-config",
+ "rusty-log",
+ "rusty-spawn",
 ]
 
 [[package]]
-name = "zeroclaw-robot-kit"
+name = "rusty-robot-kit"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -11273,11 +11273,11 @@ dependencies = [
  "tokio",
  "tokio-test",
  "toml 1.1.2+spec-1.1.0",
- "zeroclaw-log",
+ "rusty-log",
 ]
 
 [[package]]
-name = "zeroclaw-runtime"
+name = "rusty-runtime"
 version = "0.8.2"
 dependencies = [
  "anyhow",
@@ -11347,43 +11347,43 @@ dependencies = [
  "which",
  "windows 0.61.3",
  "wiremock",
- "zeroclaw-api",
- "zeroclaw-config",
- "zeroclaw-infra",
- "zeroclaw-log",
- "zeroclaw-macros",
- "zeroclaw-memory",
- "zeroclaw-plugins",
- "zeroclaw-providers",
- "zeroclaw-spawn",
- "zeroclaw-tool-call-parser",
- "zeroclaw-tools",
+ "rusty-api",
+ "rusty-config",
+ "rusty-infra",
+ "rusty-log",
+ "rusty-macros",
+ "rusty-memory",
+ "rusty-plugins",
+ "rusty-providers",
+ "rusty-spawn",
+ "rusty-tool-call-parser",
+ "rusty-tools",
  "zip",
 ]
 
 [[package]]
-name = "zeroclaw-spawn"
+name = "rusty-spawn"
 version = "0.8.2"
 dependencies = [
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "zeroclaw-log",
+ "rusty-log",
 ]
 
 [[package]]
-name = "zeroclaw-tool-call-parser"
+name = "rusty-tool-call-parser"
 version = "0.8.2"
 dependencies = [
  "regex",
  "serde",
  "serde_json",
- "zeroclaw-log",
+ "rusty-log",
 ]
 
 [[package]]
-name = "zeroclaw-tools"
+name = "rusty-tools"
 version = "0.8.2"
 dependencies = [
  "anyhow",
@@ -11426,17 +11426,17 @@ dependencies = [
  "webpki-roots 1.0.7",
  "which",
  "wiremock",
- "zeroclaw-api",
- "zeroclaw-config",
- "zeroclaw-infra",
- "zeroclaw-log",
- "zeroclaw-memory",
- "zeroclaw-providers",
- "zeroclaw-spawn",
+ "rusty-api",
+ "rusty-config",
+ "rusty-infra",
+ "rusty-log",
+ "rusty-memory",
+ "rusty-providers",
+ "rusty-spawn",
 ]
 
 [[package]]
-name = "zeroclawlabs"
+name = "rustylabs"
 version = "0.8.2"
 dependencies = [
  "anyhow",
@@ -11510,22 +11510,22 @@ dependencies = [
  "webpki-roots 1.0.7",
  "which",
  "wiremock",
- "zeroclaw-api",
- "zeroclaw-channels",
- "zeroclaw-config",
- "zeroclaw-eval",
- "zeroclaw-gateway",
- "zeroclaw-hardware",
- "zeroclaw-infra",
- "zeroclaw-log",
- "zeroclaw-macros",
- "zeroclaw-memory",
- "zeroclaw-plugins",
- "zeroclaw-providers",
- "zeroclaw-runtime",
- "zeroclaw-spawn",
- "zeroclaw-tool-call-parser",
- "zeroclaw-tools",
+ "rusty-api",
+ "rusty-channels",
+ "rusty-config",
+ "rusty-eval",
+ "rusty-gateway",
+ "rusty-hardware",
+ "rusty-infra",
+ "rusty-log",
+ "rusty-macros",
+ "rusty-memory",
+ "rusty-plugins",
+ "rusty-providers",
+ "rusty-runtime",
+ "rusty-spawn",
+ "rusty-tool-call-parser",
+ "rusty-tools",
  "zip",
 ]
 

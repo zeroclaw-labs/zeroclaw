@@ -5,7 +5,7 @@
 //! behavior through the public API surface: configuration defaults, autonomy
 //! config validation, and credential scrubbing patterns.
 
-use zeroclaw::config::{Config, RiskProfileConfig};
+use rusty::config::{Config, RiskProfileConfig};
 
 // ═════════════════════════════════════════════════════════════════════════════
 // Autonomy configuration defaults and validation

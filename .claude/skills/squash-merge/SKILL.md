@@ -1,6 +1,6 @@
 # Skill: squash-merge
 
-Squash-merge a PR into `zeroclaw-labs/zeroclaw` `master` with fully preserved commit history in the squash message body. Use this skill when the user explicitly mentions squash-merging, merging a specific PR number, landing a PR, or 合入 — e.g. "squash-merge #123", "merge PR 456", "land #789", "合入 #123", "/squash-merge 123". Do **not** trigger on vague phrases like "ship it" or "merge it" without a PR number or clear upstream-merge context.
+Squash-merge a PR into `dimaneuron/rusty` `master` with fully preserved commit history in the squash message body. Use this skill when the user explicitly mentions squash-merging, merging a specific PR number, landing a PR, or 合入 — e.g. "squash-merge #123", "merge PR 456", "land #789", "合入 #123", "/squash-merge 123". Do **not** trigger on vague phrases like "ship it" or "merge it" without a PR number or clear upstream-merge context.
 
 ## Related Skills
 
@@ -49,13 +49,13 @@ Accept a PR number or URL from the user. If none is given, attempt auto-detectio
 Capture the PR number into `$NUMBER` for all subsequent steps:
 
 ```bash
-NUMBER=$(gh pr view <PR_NUMBER_OR_URL> --repo zeroclaw-labs/zeroclaw --json number --jq '.number')
+NUMBER=$(gh pr view <PR_NUMBER_OR_URL> --repo dimaneuron/rusty --json number --jq '.number')
 ```
 
 Then fetch PR metadata:
 
 ```bash
-gh pr view "$NUMBER" --repo zeroclaw-labs/zeroclaw \
+gh pr view "$NUMBER" --repo dimaneuron/rusty \
   --json number,title,headRefName,baseRefName,state,author,mergeable,reviewDecision
 ```
 
@@ -70,7 +70,7 @@ Run pre-flight checks. **Stop at the first failure** and explain clearly:
 Then fetch the review decision:
 
 ```bash
-REVIEW_DECISION=$(gh pr view "$NUMBER" --repo zeroclaw-labs/zeroclaw \
+REVIEW_DECISION=$(gh pr view "$NUMBER" --repo dimaneuron/rusty \
   --json reviewDecision --jq '.reviewDecision // ""')
 ```
 
@@ -83,13 +83,13 @@ REVIEW_DECISION=$(gh pr view "$NUMBER" --repo zeroclaw-labs/zeroclaw \
 Before asking the user to confirm the merge, verify CI status:
 
 ```bash
-gh pr checks "$NUMBER" --repo zeroclaw-labs/zeroclaw
+gh pr checks "$NUMBER" --repo dimaneuron/rusty
 ```
 
 Also fetch rollup for a machine-readable summary:
 
 ```bash
-gh pr view "$NUMBER" --repo zeroclaw-labs/zeroclaw \
+gh pr view "$NUMBER" --repo dimaneuron/rusty \
   --json statusCheckRollup \
   --jq '[.statusCheckRollup[]? | {name: .name, state: .state, conclusion: .conclusion}]'
 ```
@@ -106,7 +106,7 @@ Do not merge on red CI unless the user explicitly overrides after seeing the fai
 ### Step 2: Get Commit History
 
 ```bash
-COMMITS=$(gh pr view "$NUMBER" --repo zeroclaw-labs/zeroclaw \
+COMMITS=$(gh pr view "$NUMBER" --repo dimaneuron/rusty \
   --json commits \
   --jq '[.commits[] | "- \(.oid[:7]) \(.messageHeadline)"] | join("\n")')
 ```
@@ -114,8 +114,8 @@ COMMITS=$(gh pr view "$NUMBER" --repo zeroclaw-labs/zeroclaw \
 If `gh` returns no commit data or hashes are missing, fall back to local git. This requires the contributor's branch to be locally available — fetch first:
 
 ```bash
-BASE_REF=$(gh pr view "$NUMBER" --repo zeroclaw-labs/zeroclaw --json baseRefName --jq '.baseRefName')
-HEAD_REF=$(gh pr view "$NUMBER" --repo zeroclaw-labs/zeroclaw --json headRefName --jq '.headRefName')
+BASE_REF=$(gh pr view "$NUMBER" --repo dimaneuron/rusty --json baseRefName --jq '.baseRefName')
+HEAD_REF=$(gh pr view "$NUMBER" --repo dimaneuron/rusty --json headRefName --jq '.headRefName')
 
 git fetch upstream
 git fetch origin
@@ -128,7 +128,7 @@ If `origin/${HEAD_REF}` doesn't exist (contributor's branch is on their own fork
 **Single-commit PRs:** If `$COMMITS` is exactly one line, use the full commit body instead of the bullet list. Get it with:
 
 ```bash
-SHA=$(gh pr view "$NUMBER" --repo zeroclaw-labs/zeroclaw --json commits --jq '.commits[-1].oid')
+SHA=$(gh pr view "$NUMBER" --repo dimaneuron/rusty --json commits --jq '.commits[-1].oid')
 COMMITS=$(git log -1 --format="%b" "$SHA")
 ```
 
@@ -152,7 +152,7 @@ If this prints anything, stop and strip the remaining bot attribution or
 generated footer before continuing.
 
 ```bash
-PR_TITLE=$(gh pr view "$NUMBER" --repo zeroclaw-labs/zeroclaw --json title --jq '.title')
+PR_TITLE=$(gh pr view "$NUMBER" --repo dimaneuron/rusty --json title --jq '.title')
 SUBJECT="${PR_TITLE} (#${NUMBER})"
 ```
 
@@ -168,7 +168,7 @@ Present the following to the user with `$NUMBER`, `$SUBJECT`, and `$COMMITS` sub
 
 **About to run:**
 ```
-gh pr merge $NUMBER --repo zeroclaw-labs/zeroclaw --squash \
+gh pr merge $NUMBER --repo dimaneuron/rusty --squash \
   --subject "$SUBJECT" \
   --body "$COMMITS"
 ```
@@ -194,7 +194,7 @@ Do not infer consent from silence, prior approval of the commit message, or any 
 Only after explicit confirmation in Step 4:
 
 ```bash
-gh pr merge "$NUMBER" --repo zeroclaw-labs/zeroclaw --squash \
+gh pr merge "$NUMBER" --repo dimaneuron/rusty --squash \
   --subject "$SUBJECT" \
   --body "$COMMITS"
 ```
@@ -204,7 +204,7 @@ If the command exits non-zero, stop and report the full error output verbatim. D
 ### Step 6: Verify
 
 ```bash
-gh pr view "$NUMBER" --repo zeroclaw-labs/zeroclaw \
+gh pr view "$NUMBER" --repo dimaneuron/rusty \
   --json state,mergedAt,mergeCommit \
   --jq '"State: \(.state) | Merged at: \(.mergedAt) | Commit: \(if .mergeCommit then .mergeCommit.oid[:7] else "N/A" end)"'
 ```

@@ -1,1 +1,1 @@
-pub use zeroclaw_channels::mochat::*;
+pub use rusty_channels::mochat::*;

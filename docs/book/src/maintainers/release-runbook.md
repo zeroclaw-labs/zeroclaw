@@ -60,10 +60,10 @@ Bump `workspace.package.version` in the workspace `Cargo.toml`, then run the two
 This updates README badges and workflow description
 examples, then regenerates every spec-driven install surface via
 `cargo generate installers`: setup.bat, `dist/aur/PKGBUILD`,
-`dist/scoop/zeroclaw.json`, `flake.nix`, the Dockerfile/Containerfile feature
+`dist/scoop/rusty.json`, `flake.nix`, the Dockerfile/Containerfile feature
 sets, and `dev/ci/docker-tags.toml`. Those surfaces derive their version and
 feature lists from the canonical install spec (`Cargo.toml` plus
-`[package.metadata.zeroclaw]`), so the bump keeps them in step automatically;
+`[package.metadata.rusty]`), so the bump keeps them in step automatically;
 never hand-edit a generated region. This script also refreshes the Nix git
 dependency hashes (`nix/hashes.json`) via `scripts/dev/refresh-nix-hashes.sh`.
 
@@ -81,7 +81,7 @@ Then refresh the docs translation catalogues and pin them to the matching tag:
 
 `refresh-translations.sh` reads the version from `Cargo.toml` (nothing typed by
 hand), runs the translation pass, commits and pushes the catalogues to the
-[`zeroclaw-labs/zeroclaw-docs-translations`](https://github.com/zeroclaw-labs/zeroclaw-docs-translations)
+[`dimaneuron/rusty-docs-translations`](https://github.com/dimaneuron/rusty-docs-translations)
 submodule, cuts the `v{version}` tag there, and stages the main-repo gitlink
 pinned to that tag. It initialises the submodule if it is not already checked
 out. Run it after `bump-version.sh` so the `Cargo.toml` version it reads is the
@@ -292,7 +292,7 @@ standard PR off master.
 Go to:
 
 ```
-https://github.com/zeroclaw-labs/zeroclaw/actions/workflows/release-stable-manual.yml
+https://github.com/dimaneuron/rusty/actions/workflows/release-stable-manual.yml
 ```
 
 Click **Run workflow**. Fill in:
@@ -352,7 +352,7 @@ published artifacts can follow
 
 ## Step 7: Versioned documentation deployment
 
-ZeroClaw docs use a versioned structure on the `gh-pages` branch. When a tag is pushed, the `Deploy mdBook docs to Pages` workflow automatically builds and deploys the documentation for that version. This runs automatically after the tag from step 4 lands; the bootstrap and version-floor details below are reference material for when you need to recreate `gh-pages` or change the supported-version window.
+Rusty docs use a versioned structure on the `gh-pages` branch. When a tag is pushed, the `Deploy mdBook docs to Pages` workflow automatically builds and deploys the documentation for that version. This runs automatically after the tag from step 4 lands; the bootstrap and version-floor details below are reference material for when you need to recreate `gh-pages` or change the supported-version window.
 
 ### What happens automatically
 

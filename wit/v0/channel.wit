@@ -1,4 +1,4 @@
-package zeroclaw:plugin@0.1.0;
+package rusty:plugin@0.1.0;
 
 /// Plugin interface for a messaging platform channel.
 @unstable(feature = plugins-wit-v0)
@@ -32,7 +32,7 @@ interface channel {
         content: string,
         /// Platform type identifier (e.g. `"telegram"`, `"discord"`).
         channel: string,
-        /// ZeroClaw channel alias, when the platform supports multiple bot
+        /// Rusty channel alias, when the platform supports multiple bot
         /// instances. Used to compute distinct session IDs per bot.
         channel-alias: option<string>,
         /// Unix timestamp in milliseconds.

@@ -93,7 +93,7 @@ pub(crate) struct Chat {
     /// its schema won't parse — without blocking the daemon's tool call
     /// indefinitely.
     ///
-    /// See `crates/zeroclaw-runtime/src/rpc/approval_channel.rs` for the
+    /// See `crates/rusty-runtime/src/rpc/approval_channel.rs` for the
     /// emitter side and the ACP elicitation RFD
     /// (https://agentclientprotocol.com/rfds/elicitation).
     /// for the wire protocol.

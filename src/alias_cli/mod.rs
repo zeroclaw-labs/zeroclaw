@@ -1,8 +1,8 @@
-//! CLI for alias CRUD — `zeroclaw {agents,providers,channels} {create,list,
+//! CLI for alias CRUD — `rusty {agents,providers,channels} {create,list,
 //! rename,delete}` (#7468 / #7175).
 //!
 //! Thin surface over the config-layer cascade in
-//! [`zeroclaw_config::alias_refs`]: `rename_with_cascade` / `delete_with_cascade`
+//! [`rusty_config::alias_refs`]: `rename_with_cascade` / `delete_with_cascade`
 //! rewrite/scrub every reference and report the entry paths that changed; this
 //! module marks each dirty and persists via `Config::save_dirty` (which writes
 //! only marked paths). Plural groups (`agents`/`providers`/`channels`) are
@@ -14,11 +14,11 @@
 //! delete/rename warn that owned state was not cascaded.
 
 use anyhow::{Context, Result, bail};
-use zeroclaw::{AgentsCommands, ChannelsCommands, ProvidersCommands};
-use zeroclaw_config::alias_refs::{
+use rusty::{AgentsCommands, ChannelsCommands, ProvidersCommands};
+use rusty_config::alias_refs::{
     self, AliasKind, CascadeError, CascadePolicy, ProviderCategory, RenameError,
 };
-use zeroclaw_config::schema::Config;
+use rusty_config::schema::Config;
 
 /// Resolve a `cli-*` Fluent key for alias-CRUD CLI output. Under `agent-runtime`
 /// (default + what CI/release build) this routes through Fluent; without it the
@@ -27,7 +27,7 @@ use zeroclaw_config::schema::Config;
 fn mt(key: &str, fallback: &str) -> String {
     #[cfg(feature = "agent-runtime")]
     {
-        zeroclaw_runtime::i18n::get_required_cli_string(key)
+        rusty_runtime::i18n::get_required_cli_string(key)
     }
     #[cfg(not(feature = "agent-runtime"))]
     {
@@ -40,7 +40,7 @@ fn mt(key: &str, fallback: &str) -> String {
 fn mta(key: &str, args: &[(&str, &str)], fallback: &str) -> String {
     #[cfg(feature = "agent-runtime")]
     {
-        zeroclaw_runtime::i18n::get_required_cli_string_with_args(key, args)
+        rusty_runtime::i18n::get_required_cli_string_with_args(key, args)
     }
     #[cfg(not(feature = "agent-runtime"))]
     {
@@ -439,18 +439,18 @@ pub async fn handle_agents(cmd: AgentsCommands, config: &mut Config) -> Result<(
 /// owned-state cascade.
 #[cfg(all(feature = "gateway", feature = "agent-runtime"))]
 type OwnedStateHandles = (
-    std::sync::Arc<dyn zeroclaw_memory::Memory>,
-    Option<std::sync::Arc<dyn zeroclaw_infra::session_backend::SessionBackend>>,
+    std::sync::Arc<dyn rusty_memory::Memory>,
+    Option<std::sync::Arc<dyn rusty_infra::session_backend::SessionBackend>>,
 );
 
 #[cfg(all(feature = "gateway", feature = "agent-runtime"))]
 fn build_owned_state_handles(config: &Config) -> Result<OwnedStateHandles> {
     use std::sync::Arc;
-    let mem: Arc<dyn zeroclaw_memory::Memory> = if config.agents.is_empty() {
-        Arc::new(zeroclaw_memory::NoneMemory::new("none"))
+    let mem: Arc<dyn rusty_memory::Memory> = if config.agents.is_empty() {
+        Arc::new(rusty_memory::NoneMemory::new("none"))
     } else {
         Arc::from(
-            zeroclaw_memory::create_memory_with_storage_and_routes(
+            rusty_memory::create_memory_with_storage_and_routes(
                 &config.memory,
                 &config.embedding_routes,
                 config.resolve_active_storage(),
@@ -463,7 +463,7 @@ fn build_owned_state_handles(config: &Config) -> Result<OwnedStateHandles> {
     };
     let session_backend = if config.gateway.session_persistence {
         Some(
-            zeroclaw_infra::make_session_backend(
+            rusty_infra::make_session_backend(
                 &config.data_dir,
                 &config.channels.session_backend,
             )
@@ -761,7 +761,7 @@ pub async fn handle_channels(cmd: ChannelsCommands, config: &mut Config) -> Resu
             // no filter we walk the canonical channel-type list.
             let types: Vec<String> = match channel_type {
                 Some(t) => vec![t],
-                None => zeroclaw_config::schema::v2::V3_CHANNEL_TYPES
+                None => rusty_config::schema::v2::V3_CHANNEL_TYPES
                     .iter()
                     .map(|s| (*s).to_string())
                     .collect(),

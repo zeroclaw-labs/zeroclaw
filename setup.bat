@@ -2,15 +2,15 @@
 setlocal enabledelayedexpansion
 
 :: ============================================================================
-:: ZeroClaw Windows Setup Script
-:: Simplifies building and installing ZeroClaw on Windows.
+:: Rusty Windows Setup Script
+:: Simplifies building and installing Rusty on Windows.
 :: Usage: setup.bat [--prebuilt | --minimal | --dist | --default | --all | --dry-run | --help]
 :: ============================================================================
 
 set "VERSION=0.8.2"
 set "RUST_MIN_VERSION=1.87"
 set "TARGET=x86_64-pc-windows-msvc"
-set "REPO=https://github.com/zeroclaw-labs/zeroclaw"
+set "REPO=https://github.com/dimaneuron/rusty"
 
 :: Colors via ANSI (Windows 10+ Terminal)
 set "GREEN=[32m"
@@ -39,7 +39,7 @@ goto :show_help
 :start
 echo.
 echo %BOLD%%BLUE%=========================================%RESET%
-echo %BOLD%%BLUE%  ZeroClaw Windows Setup  v%VERSION%%RESET%
+echo %BOLD%%BLUE%  Rusty Windows Setup  v%VERSION%%RESET%
 echo %BOLD%%BLUE%=========================================%RESET%
 echo.
 
@@ -161,8 +161,8 @@ echo %BOLD%[3/5] Downloading prebuilt binary...%RESET%
 
 if "%DRY_RUN%"=="true" (
     echo   [dry-run] Would download the prebuilt Windows release archive
-    echo   [dry-run] Would install to %USERPROFILE%\.zeroclaw\bin
-    echo   [dry-run] Would add %USERPROFILE%\.zeroclaw\bin to PATH
+    echo   [dry-run] Would install to %USERPROFILE%\.rusty\bin
+    echo   [dry-run] Would add %USERPROFILE%\.rusty\bin to PATH
     goto :dry_run_done
 )
 
@@ -176,11 +176,11 @@ if %ERRORLEVEL% EQU 0 (
 
 if not defined DOWNLOAD_URL (
     :: Fallback: construct URL from known release pattern
-    set "DOWNLOAD_URL=https://github.com/zeroclaw-labs/zeroclaw/releases/latest/download/zeroclaw-%TARGET%.zip"
+    set "DOWNLOAD_URL=https://github.com/dimaneuron/rusty/releases/latest/download/rusty-%TARGET%.zip"
 )
 
 echo   Downloading from release...
-curl -sSfL -o "%TEMP%\zeroclaw-windows.zip" "!DOWNLOAD_URL!"
+curl -sSfL -o "%TEMP%\rusty-windows.zip" "!DOWNLOAD_URL!"
 if %ERRORLEVEL% NEQ 0 (
     echo   %YELLOW%Prebuilt binary not available. Falling back to source build - dist%RESET%
     goto :build_dist
@@ -188,23 +188,23 @@ if %ERRORLEVEL% NEQ 0 (
 
 :: Extract
 echo   Extracting...
-mkdir "%USERPROFILE%\.zeroclaw\bin" 2>nul
-tar -xf "%TEMP%\zeroclaw-windows.zip" -C "%USERPROFILE%\.zeroclaw\bin"
+mkdir "%USERPROFILE%\.rusty\bin" 2>nul
+tar -xf "%TEMP%\rusty-windows.zip" -C "%USERPROFILE%\.rusty\bin"
 if %ERRORLEVEL% NEQ 0 (
-    powershell -Command "Expand-Archive -Force '%TEMP%\zeroclaw-windows.zip' '%USERPROFILE%\.zeroclaw\bin'"
+    powershell -Command "Expand-Archive -Force '%TEMP%\rusty-windows.zip' '%USERPROFILE%\.rusty\bin'"
 )
 
 :: Add to PATH if not already there
-echo %PATH% | findstr /I /C:".zeroclaw\bin" >nul 2>&1
+echo %PATH% | findstr /I /C:".rusty\bin" >nul 2>&1
 if %ERRORLEVEL% NEQ 0 (
-    setx PATH "%PATH%;%USERPROFILE%\.zeroclaw\bin" >nul 2>&1
-    set "PATH=%PATH%;%USERPROFILE%\.zeroclaw\bin"
+    setx PATH "%PATH%;%USERPROFILE%\.rusty\bin" >nul 2>&1
+    set "PATH=%PATH%;%USERPROFILE%\.rusty\bin"
     echo   %GREEN%OK%RESET% Added to PATH
 )
 
-echo   %GREEN%OK%RESET% Binary installed to %USERPROFILE%\.zeroclaw\bin\zeroclaw.exe
-if exist "%USERPROFILE%\.zeroclaw\bin\zerocode.exe" (
-    echo   %GREEN%OK%RESET% TUI installed to %USERPROFILE%\.zeroclaw\bin\zerocode.exe
+echo   %GREEN%OK%RESET% Binary installed to %USERPROFILE%\.rusty\bin\rusty.exe
+if exist "%USERPROFILE%\.rusty\bin\zerocode.exe" (
+    echo   %GREEN%OK%RESET% TUI installed to %USERPROFILE%\.rusty\bin\zerocode.exe
 )
 goto verify
 
@@ -234,24 +234,24 @@ goto :do_build
 :: ---- Build from source ----
 :do_build
 echo.
-echo %BOLD%[3/5] Building ZeroClaw (%BUILD_DESC%)...%RESET%
+echo %BOLD%[3/5] Building Rusty (%BUILD_DESC%)...%RESET%
 echo   Target: %TARGET%
 
 if "%DRY_RUN%"=="true" (
     echo   [dry-run] Would run: cargo build --release --locked %FEATURES% --target %TARGET%
     echo   [dry-run] Would run: cargo build --release --locked -p zerocode --target %TARGET%
-    echo   [dry-run] Would install to %USERPROFILE%\.zeroclaw\bin
-    echo   [dry-run] Would build web dashboard ^(cargo web build^) and install to %LOCALAPPDATA%\zeroclaw\web\dist
-    echo   [dry-run] Would add %USERPROFILE%\.zeroclaw\bin to PATH
+    echo   [dry-run] Would install to %USERPROFILE%\.rusty\bin
+    echo   [dry-run] Would build web dashboard ^(cargo web build^) and install to %LOCALAPPDATA%\rusty\web\dist
+    echo   [dry-run] Would add %USERPROFILE%\.rusty\bin to PATH
     goto :dry_run_done
 )
 
 :: Ensure we're in the repo root (check for Cargo.toml)
 if not exist "Cargo.toml" (
-    echo   %RED%ERROR: Cargo.toml not found. Run this script from the zeroclaw repository root.%RESET%
+    echo   %RED%ERROR: Cargo.toml not found. Run this script from the rusty repository root.%RESET%
     echo   Example:
     echo     git clone %REPO%
-    echo     cd zeroclaw
+    echo     cd rusty
     echo     setup.bat
     goto :error_exit
 )
@@ -289,33 +289,33 @@ if %ERRORLEVEL% NEQ 0 (
 :: Copy binary to a convenient location
 echo.
 echo %BOLD%[4/5] Installing binary...%RESET%
-mkdir "%USERPROFILE%\.zeroclaw\bin" 2>nul
-copy /Y "target\%TARGET%\release\zeroclaw.exe" "%USERPROFILE%\.zeroclaw\bin\zeroclaw.exe" >nul
+mkdir "%USERPROFILE%\.rusty\bin" 2>nul
+copy /Y "target\%TARGET%\release\rusty.exe" "%USERPROFILE%\.rusty\bin\rusty.exe" >nul
 if exist "target\%TARGET%\release\zerocode.exe" (
-    copy /Y "target\%TARGET%\release\zerocode.exe" "%USERPROFILE%\.zeroclaw\bin\zerocode.exe" >nul
-    echo   %GREEN%OK%RESET% TUI installed to %USERPROFILE%\.zeroclaw\bin\zerocode.exe
+    copy /Y "target\%TARGET%\release\zerocode.exe" "%USERPROFILE%\.rusty\bin\zerocode.exe" >nul
+    echo   %GREEN%OK%RESET% TUI installed to %USERPROFILE%\.rusty\bin\zerocode.exe
 )
-set "BIN_PATH=%USERPROFILE%\.zeroclaw\bin\zeroclaw.exe"
+set "BIN_PATH=%USERPROFILE%\.rusty\bin\rusty.exe"
 for /f %%S in ('powershell -NoProfile -Command "[math]::Round(((Get-Item -LiteralPath ''%BIN_PATH%'').Length / 1MB), 2)"') do (
     set "BINARY_MB=%%S"
 )
 if defined BINARY_MB (
-    echo   %GREEN%OK%RESET% Installed to %USERPROFILE%\.zeroclaw\bin\zeroclaw.exe ^(%BINARY_MB% MB^)
+    echo   %GREEN%OK%RESET% Installed to %USERPROFILE%\.rusty\bin\rusty.exe ^(%BINARY_MB% MB^)
 ) else (
-    echo   %GREEN%OK%RESET% Installed to %USERPROFILE%\.zeroclaw\bin\zeroclaw.exe ^(size unavailable^)
+    echo   %GREEN%OK%RESET% Installed to %USERPROFILE%\.rusty\bin\rusty.exe ^(size unavailable^)
 )
 
 :: Add to PATH if not already there
-echo %PATH% | findstr /I /C:".zeroclaw\bin" >nul 2>&1
+echo %PATH% | findstr /I /C:".rusty\bin" >nul 2>&1
 if %ERRORLEVEL% NEQ 0 (
-    setx PATH "%PATH%;%USERPROFILE%\.zeroclaw\bin" >nul 2>&1
-    set "PATH=%PATH%;%USERPROFILE%\.zeroclaw\bin"
+    setx PATH "%PATH%;%USERPROFILE%\.rusty\bin" >nul 2>&1
+    set "PATH=%PATH%;%USERPROFILE%\.rusty\bin"
     echo   %GREEN%OK%RESET% Added to PATH
 )
 
 :: Build and install the web dashboard so the gateway serves it. Mirrors
 :: install.sh: assets must land where the gateway auto-detects them
-:: (%LOCALAPPDATA%\zeroclaw\web\dist) so a service-launched daemon finds
+:: (%LOCALAPPDATA%\rusty\web\dist) so a service-launched daemon finds
 :: them regardless of working directory.
 where npm >nul 2>&1
 if %ERRORLEVEL% EQU 0 (
@@ -323,9 +323,9 @@ if %ERRORLEVEL% EQU 0 (
     cargo web build
     if %ERRORLEVEL% EQU 0 (
         if exist "web\dist\index.html" (
-            mkdir "%LOCALAPPDATA%\zeroclaw\web\dist" 2>nul
-            xcopy /E /I /Y "web\dist" "%LOCALAPPDATA%\zeroclaw\web\dist" >nul
-            echo   %GREEN%OK%RESET% Web dashboard installed to %LOCALAPPDATA%\zeroclaw\web\dist
+            mkdir "%LOCALAPPDATA%\rusty\web\dist" 2>nul
+            xcopy /E /I /Y "web\dist" "%LOCALAPPDATA%\rusty\web\dist" >nul
+            echo   %GREEN%OK%RESET% Web dashboard installed to %LOCALAPPDATA%\rusty\web\dist
         )
     ) else (
         echo   %YELLOW%WARNING: dashboard build failed; gateway runs in API-only mode.%RESET%
@@ -344,15 +344,15 @@ goto verify
 echo.
 echo %BOLD%[5/5] Verifying installation...%RESET%
 
-"%USERPROFILE%\.zeroclaw\bin\zeroclaw.exe" --version >nul 2>&1
+"%USERPROFILE%\.rusty\bin\rusty.exe" --version >nul 2>&1
 if %ERRORLEVEL% EQU 0 (
-    for /f "tokens=*" %%v in ('"%USERPROFILE%\.zeroclaw\bin\zeroclaw.exe" --version 2^>nul') do (
+    for /f "tokens=*" %%v in ('"%USERPROFILE%\.rusty\bin\rusty.exe" --version 2^>nul') do (
         echo   %GREEN%OK%RESET% %%v
     )
 ) else (
-    zeroclaw --version >nul 2>&1
+    rusty --version >nul 2>&1
     if %ERRORLEVEL% EQU 0 (
-        for /f "tokens=*" %%v in ('zeroclaw --version 2^>nul') do (
+        for /f "tokens=*" %%v in ('rusty --version 2^>nul') do (
             echo   %GREEN%OK%RESET% %%v
         )
     ) else (
@@ -362,33 +362,33 @@ if %ERRORLEVEL% EQU 0 (
 
 echo.
 echo %BOLD%%GREEN%=========================================%RESET%
-echo %BOLD%%GREEN%  ZeroClaw setup complete!%RESET%
+echo %BOLD%%GREEN%  Rusty setup complete!%RESET%
 echo %BOLD%%GREEN%=========================================%RESET%
 echo.
 echo   Next steps:
 echo     1. Restart your terminal (for PATH changes)
 if /I "%MODE%"=="minimal" (
-echo     2. Minimal build excludes quickstart ^(zeroclaw quickstart is unavailable^)
-echo     3. Configure model providers manually in %%USERPROFILE%%\.zeroclaw\config.toml
-echo     4. Use reduced CLI path: zeroclaw agent --message "Hello"
+echo     2. Minimal build excludes quickstart ^(rusty quickstart is unavailable^)
+echo     3. Configure model providers manually in %%USERPROFILE%%\.rusty\config.toml
+echo     4. Use reduced CLI path: rusty agent --message "Hello"
 ) else (
-echo     2. Run: zeroclaw quickstart
-echo     3. Configure your API key in %%USERPROFILE%%\.zeroclaw\config.toml
+echo     2. Run: rusty quickstart
+echo     3. Configure your API key in %%USERPROFILE%%\.rusty\config.toml
 echo     4. Launch the TUI: zerocode
 )
 echo.
 echo   Alternative install via Scoop:
-echo     scoop bucket add zeroclaw https://github.com/zeroclaw-labs/scoop-zeroclaw
-echo     scoop install zeroclaw
+echo     scoop bucket add rusty https://github.com/dimaneuron/scoop-rusty
+echo     scoop install rusty
 echo.
-echo   Documentation: https://github.com/zeroclaw-labs/zeroclaw
+echo   Documentation: https://github.com/dimaneuron/rusty
 echo.
 goto :end
 
 :: ---- Help ----
 :show_help
 echo.
-echo ZeroClaw Windows Setup Script
+echo Rusty Windows Setup Script
 echo.
 echo Usage: setup.bat [OPTIONS]
 echo.

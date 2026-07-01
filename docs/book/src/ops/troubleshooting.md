@@ -9,7 +9,7 @@ First stop for any issue:
 #### sh
 
 ```sh
-zeroclaw doctor
+rusty doctor
 ```
 
 </div>
@@ -64,7 +64,7 @@ Full per-distro list: [Setup → Linux](../setup/linux.md).
 
 ### Build OOMs on low-RAM hosts
 
-Building ZeroClaw from source is memory-hungry, mostly during the final link. `install.sh` already adapts to this automatically when it builds from source:
+Building Rusty from source is memory-hungry, mostly during the final link. `install.sh` already adapts to this automatically when it builds from source:
 
 {{#include ../_snippets/hardware-lowmem-lto.md}}
 
@@ -105,7 +105,7 @@ cargo check --timings
 
 </div>
 
-### `zeroclaw: command not found` after install
+### `rusty: command not found` after install
 
 `cargo install` puts binaries in `~/.cargo/bin/`. Add to PATH:
 
@@ -127,32 +127,32 @@ Persist in your shell profile.
 
 ### Quickstart won't overwrite an existing config
 
-`zeroclaw quickstart` does not have a `--force` flag, it intentionally leaves an existing install alone. To run a fresh quickstart on a stale install, delete the directory and start over:
+`rusty quickstart` does not have a `--force` flag, it intentionally leaves an existing install alone. To run a fresh quickstart on a stale install, delete the directory and start over:
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-rm -rf ~/.zeroclaw
-zeroclaw quickstart
+rm -rf ~/.rusty
+rusty quickstart
 ```
 
 </div>
 
-Or, to edit a single stale field instead of wiping everything, use `zeroclaw config set <key>=<value>` directly.
+Or, to edit a single stale field instead of wiping everything, use `rusty config set <key>=<value>` directly.
 
 ### Homebrew install: config path mismatch
 
-Homebrew installs prefer `$HOMEBREW_PREFIX/var/zeroclaw/` (so `brew services` works) while the default config dir is `~/.zeroclaw/`. Set `ZEROCLAW_WORKSPACE` to the Homebrew path before running quickstart so the two paths line up:
+Homebrew installs prefer `$HOMEBREW_PREFIX/var/rusty/` (so `brew services` works) while the default config dir is `~/.rusty/`. Set `RUSTY_WORKSPACE` to the Homebrew path before running quickstart so the two paths line up:
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-export ZEROCLAW_WORKSPACE="$HOMEBREW_PREFIX/var/zeroclaw"
-zeroclaw quickstart
+export RUSTY_WORKSPACE="$HOMEBREW_PREFIX/var/rusty"
+rusty quickstart
 ```
 
 </div>
@@ -164,7 +164,7 @@ Or manually symlink once:
 #### sh
 
 ```sh
-ln -s "$HOMEBREW_PREFIX/var/zeroclaw" ~/.zeroclaw
+ln -s "$HOMEBREW_PREFIX/var/rusty" ~/.rusty
 ```
 
 </div>
@@ -190,7 +190,7 @@ For an OpenAI Codex subscription, set `requires_openai_auth = true` on the provi
 #### sh
 
 ```sh
-zeroclaw agent -a <alias> -m "hello"
+rusty agent -a <alias> -m "hello"
 ```
 
 </div>
@@ -199,19 +199,19 @@ Notes:
 
 - `requires_openai_auth = true` on the alias (with `api_key` unset) selects the subscription path; surround it with the canonical agent + risk profile from the [Minimal working example](../providers/configuration.md#minimal-working-example).
 - `api_key` / `uri` on the alias entry are only needed for custom OpenAI-compatible gateways or other explicit endpoint overrides.
-- The streaming-disabled warning by itself is not an auth failure; ZeroClaw retries the request in non-streaming mode.
+- The streaming-disabled warning by itself is not an auth failure; Rusty retries the request in non-streaming mode.
 
 ### Daemon starts, then immediately exits
 
 Check journald / the platform log (see [Logs & observability](./observability.md)) for the actual error. Common causes:
 
-- **Invalid config**: `zeroclaw config list` to print resolved values, `zeroclaw config schema` to see the expected shape
+- **Invalid config**: `rusty config list` to print resolved values, `rusty config schema` to see the expected shape
 - **Port conflict**: another process on `42617`; change `[gateway] port` or free the port
 - **Missing secrets**: encrypted secrets store can't decrypt because the key file is gone; restore from backup or re-run onboarding
 
 ### Daemon keeps restarting
 
-`systemctl --user status zeroclaw` shows the last exit. If it's a config error, it stopped restarting (exit 2) and you need to fix the config. If it's a panic, the unit retries every 10 s.
+`systemctl --user status rusty` shows the last exit. If it's a config error, it stopped restarting (exit 2) and you need to fix the config. If it's a panic, the unit retries every 10 s.
 
 Enable debug logging and catch the next failure:
 
@@ -220,8 +220,8 @@ Enable debug logging and catch the next failure:
 #### sh
 
 ```sh
-zeroclaw service stop
-RUST_LOG=debug zeroclaw daemon
+rusty service stop
+RUST_LOG=debug rusty daemon
 ```
 
 </div>
@@ -250,7 +250,7 @@ If 403 / 401: pairing not completed or token expired. Run the pairing flow again
 
 Two processes are polling the same bot token. Telegram only allows one poller at a time.
 
-Fix: stop all but one `zeroclaw daemon` / `zeroclaw channel start` using that token.
+Fix: stop all but one `rusty daemon` / `rusty channel start` using that token.
 
 ### Discord / Slack auth failures
 
@@ -263,8 +263,8 @@ For either:
 #### sh
 
 ```sh
-zeroclaw channel doctor discord
-zeroclaw channel doctor slack
+rusty channel doctor discord
+rusty channel doctor slack
 ```
 
 </div>
@@ -278,7 +278,7 @@ If you re-onboarded without keeping device keys, the homeserver sees a new devic
 #### sh
 
 ```sh
-rm -rf ~/.zeroclaw/workspace/matrix-crypto
+rm -rf ~/.rusty/workspace/matrix-crypto
 # re-run pairing flow on next channel start
 ```
 
@@ -293,7 +293,7 @@ Most often an auth failure, provider rotated the password or the app-password ex
 #### sh
 
 ```sh
-journalctl --user -u zeroclaw -n 200 | grep -i imap
+journalctl --user -u rusty -n 200 | grep -i imap
 ```
 
 </div>
@@ -331,7 +331,7 @@ See [Security → Autonomy levels](../security/autonomy.md).
 ### Tool invocations fail inside Docker sandbox
 
 - Container image isn't pulled, run `docker pull <image>` for whatever you have configured under `[security.sandbox].image` (default: `alpine:latest`)
-- Docker daemon not reachable from the ZeroClaw user, check `docker info`
+- Docker daemon not reachable from the Rusty user, check `docker info`
 - Tool needs a device that's not passed through, extend `allow_devices`
 
 ### Browser tool hangs on first use
@@ -349,17 +349,17 @@ Playwright downloads Chromium (~150 MB) on first launch. Let it finish. If it ke
 #### sh
 
 ```sh
-zeroclaw service start
-zeroclaw service status
+rusty service start
+rusty service status
 ```
 
 </div>
 
-Use `zeroclaw service logs` to tail the installed service logs. Add `--follow` to stream new entries or `--lines <count>` to change how much history is shown. If the wrapper is unavailable or you need to inspect the platform directly, use:
+Use `rusty service logs` to tail the installed service logs. Add `--follow` to stream new entries or `--lines <count>` to change how much history is shown. If the wrapper is unavailable or you need to inspect the platform directly, use:
 
-- Linux: `journalctl --user -u zeroclaw.service -f`
-- macOS: `log stream --predicate 'process == "zeroclaw"'`
-- If you are running `zeroclaw daemon` directly in a terminal, use that foreground output instead of service log commands.
+- Linux: `journalctl --user -u rusty.service -f`
+- macOS: `log stream --predicate 'process == "rusty"'`
+- If you are running `rusty daemon` directly in a terminal, use that foreground output instead of service log commands.
 
 If that succeeds interactively but the service dies in the background, it's almost always config or permissions, read the journal:
 
@@ -368,7 +368,7 @@ If that succeeds interactively but the service dies in the background, it's almo
 #### sh
 
 ```sh
-journalctl --user -u zeroclaw --since "5 minutes ago"
+journalctl --user -u rusty --since "5 minutes ago"
 ```
 
 </div>
@@ -382,14 +382,14 @@ The service and CLI may resolve config differently if they run as different user
 #### sh
 
 ```sh
-zeroclaw config list
+rusty config list
 ```
 
 </div>
 
-If the paths differ between `zeroclaw config list` (as you) and the service (as its user), either:
+If the paths differ between `rusty config list` (as you) and the service (as its user), either:
 
-- Set `ZEROCLAW_CONFIG_DIR` in the service unit's `Environment=`
+- Set `RUSTY_CONFIG_DIR` in the service unit's `Environment=`
 - Run the service as you (lingering-enabled user service)
 - Copy/symlink the config to the path the service expects
 
@@ -404,15 +404,15 @@ Gather diagnostics and file an issue:
 #### sh
 
 ```sh
-zeroclaw --version
-zeroclaw doctor
-zeroclaw channel doctor
-journalctl --user -u zeroclaw --since "1 hour ago" > zeroclaw-log.txt
+rusty --version
+rusty doctor
+rusty channel doctor
+journalctl --user -u rusty --since "1 hour ago" > rusty-log.txt
 ```
 
 </div>
 
-Sanitise `zeroclaw-log.txt` (redact channel tokens if any slipped through, they shouldn't) and attach it to the issue. See [Contributing → Communication](../contributing/communication.md) for where.
+Sanitise `rusty-log.txt` (redact channel tokens if any slipped through, they shouldn't) and attach it to the issue. See [Contributing → Communication](../contributing/communication.md) for where.
 
 ## See also
 

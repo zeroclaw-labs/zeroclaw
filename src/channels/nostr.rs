@@ -1,1 +1,1 @@
-pub use zeroclaw_channels::nostr::*;
+pub use rusty_channels::nostr::*;

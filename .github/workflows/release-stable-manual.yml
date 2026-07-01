@@ -174,7 +174,7 @@ jobs:
             ALL_CONTRIBUTORS=$(printf "%s\n%s" "$GIT_AUTHORS" "$CO_AUTHORS" \
               | sort -uf \
               | grep -v '^$' \
-              | grep -viE '\[bot\]$|^dependabot|^github-actions|^copilot|^ZeroClaw Bot|^ZeroClaw Runner|^ZeroClaw Agent|^blacksmith' \
+              | grep -viE '\[bot\]$|^dependabot|^github-actions|^copilot|^Rusty Bot|^Rusty Runner|^Rusty Agent|^blacksmith' \
               | while IFS= read -r name; do echo "- ${name}"; done || true)
 
             BODY=$(cat <<NOTES_EOF
@@ -211,28 +211,28 @@ jobs:
           # ensuring compatibility with Ubuntu 22.04+ (#3573).
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            artifact: zeroclaw
+            artifact: rusty
             ext: tar.gz
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-musl
-            artifact: zeroclaw
+            artifact: rusty
             ext: tar.gz
             use_cross: true
           - os: ubuntu-22.04
             target: aarch64-unknown-linux-gnu
-            artifact: zeroclaw
+            artifact: rusty
             ext: tar.gz
             cross_compiler: gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
             linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER
             linker: aarch64-linux-gnu-gcc
           - os: ubuntu-22.04
             target: aarch64-unknown-linux-musl
-            artifact: zeroclaw
+            artifact: rusty
             ext: tar.gz
             use_cross: true
           - os: ubuntu-22.04
             target: armv7-unknown-linux-gnueabihf
-            artifact: zeroclaw
+            artifact: rusty
             ext: tar.gz
             cross_compiler: gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
             linker_env: CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER
@@ -240,7 +240,7 @@ jobs:
             skip_prometheus: true
           - os: ubuntu-22.04
             target: arm-unknown-linux-gnueabihf
-            artifact: zeroclaw
+            artifact: rusty
             ext: tar.gz
             cross_compiler: gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
             linker_env: CARGO_TARGET_ARM_UNKNOWN_LINUX_GNUEABIHF_LINKER
@@ -248,21 +248,21 @@ jobs:
             skip_prometheus: true
           - os: macos-14
             target: aarch64-apple-darwin
-            artifact: zeroclaw
+            artifact: rusty
             ext: tar.gz
           - os: macos-15-intel
             target: x86_64-apple-darwin
-            artifact: zeroclaw
+            artifact: rusty
             ext: tar.gz
           - os: ubuntu-latest
             target: aarch64-linux-android
-            artifact: zeroclaw
+            artifact: rusty
             ext: tar.gz
             ndk: true
             experimental: true
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            artifact: zeroclaw.exe
+            artifact: rusty.exe
             ext: zip
     continue-on-error: ${{ matrix.experimental || false }}
     steps:
@@ -354,7 +354,7 @@ jobs:
           fi
           cp -r web/dist staging/web/dist
           cd staging
-          tar czf ../zeroclaw-${{ matrix.target }}.${{ matrix.ext }} ${{ matrix.artifact }} $extra web/dist
+          tar czf ../rusty-${{ matrix.target }}.${{ matrix.ext }} ${{ matrix.artifact }} $extra web/dist
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -369,12 +369,12 @@ jobs:
           fi
           cp -r web/dist staging/web/dist
           cd staging
-          7z a ../zeroclaw-${{ matrix.target }}.${{ matrix.ext }} ${{ matrix.artifact }} $extra web/dist
+          7z a ../rusty-${{ matrix.target }}.${{ matrix.ext }} ${{ matrix.artifact }} $extra web/dist
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: zeroclaw-${{ matrix.target }}
-          path: zeroclaw-${{ matrix.target }}.${{ matrix.ext }}
+          name: rusty-${{ matrix.target }}
+          path: rusty-${{ matrix.target }}.${{ matrix.ext }}
           retention-days: 14
 
   publish:
@@ -395,23 +395,23 @@ jobs:
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: zeroclaw-*
+          pattern: rusty-*
           path: artifacts
 
       - name: Verify required release assets
         shell: bash
         run: |
           required_assets=(
-            "zeroclaw-x86_64-unknown-linux-gnu.tar.gz"
-            "zeroclaw-x86_64-unknown-linux-musl.tar.gz"
-            "zeroclaw-aarch64-unknown-linux-gnu.tar.gz"
-            "zeroclaw-aarch64-unknown-linux-musl.tar.gz"
-            "zeroclaw-armv7-unknown-linux-gnueabihf.tar.gz"
-            "zeroclaw-arm-unknown-linux-gnueabihf.tar.gz"
-            "zeroclaw-aarch64-apple-darwin.tar.gz"
-            "zeroclaw-x86_64-apple-darwin.tar.gz"
-            "zeroclaw-aarch64-linux-android.tar.gz"
-            "zeroclaw-x86_64-pc-windows-msvc.zip"
+            "rusty-x86_64-unknown-linux-gnu.tar.gz"
+            "rusty-x86_64-unknown-linux-musl.tar.gz"
+            "rusty-aarch64-unknown-linux-gnu.tar.gz"
+            "rusty-aarch64-unknown-linux-musl.tar.gz"
+            "rusty-armv7-unknown-linux-gnueabihf.tar.gz"
+            "rusty-arm-unknown-linux-gnueabihf.tar.gz"
+            "rusty-aarch64-apple-darwin.tar.gz"
+            "rusty-x86_64-apple-darwin.tar.gz"
+            "rusty-aarch64-linux-android.tar.gz"
+            "rusty-x86_64-pc-windows-msvc.zip"
           )
           missing=0
           for asset in "${required_assets[@]}"; do
@@ -522,8 +522,8 @@ jobs:
           **Online**
           ```bash
           gh attestation verify <artifact> \
-            --repo zeroclaw-labs/zeroclaw \
-            --signer-workflow zeroclaw-labs/zeroclaw/.github/workflows/release-stable-manual.yml \
+            --repo dimaneuron/rusty \
+            --signer-workflow dimaneuron/rusty/.github/workflows/release-stable-manual.yml \
             --source-digest ${SOURCE_DIGEST}
           ```
           VERIFY_EOF
@@ -535,8 +535,8 @@ jobs:
           Download `<artifact>`, `<artifact>.attestation.jsonl`, and `trusted_root.jsonl` from the release assets, then run:
           ```bash
           gh attestation verify <artifact> \
-            --repo zeroclaw-labs/zeroclaw \
-            --signer-workflow zeroclaw-labs/zeroclaw/.github/workflows/release-stable-manual.yml \
+            --repo dimaneuron/rusty \
+            --signer-workflow dimaneuron/rusty/.github/workflows/release-stable-manual.yml \
             --source-digest ${SOURCE_DIGEST} \
             --bundle <artifact>.attestation.jsonl \
             --custom-trusted-root trusted_root.jsonl
@@ -604,8 +604,8 @@ jobs:
           curl -fsSL -X POST \
             -H "Authorization: token $PAT" \
             -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/zeroclaw-labs/zeroclaw-website/dispatches \
-            -d '{"event_type":"new-release","client_payload":{"install_script_url":"https://raw.githubusercontent.com/zeroclaw-labs/zeroclaw/master/install.sh"}}'
+            https://api.github.com/repos/dimaneuron/rusty-website/dispatches \
+            -d '{"event_type":"new-release","client_payload":{"install_script_url":"https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh"}}'
 
   docker:
     name: Push Docker Image
@@ -618,18 +618,18 @@ jobs:
       id-token: write   # required for keyless cosign OIDC signing of container images
     environment:
       name: docker
-      url: https://github.com/${{ github.repository }}/pkgs/container/zeroclaw
+      url: https://github.com/${{ github.repository }}/pkgs/container/rusty
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: zeroclaw-x86_64-unknown-linux-gnu
+          name: rusty-x86_64-unknown-linux-gnu
           path: artifacts/
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: zeroclaw-aarch64-unknown-linux-gnu
+          name: rusty-aarch64-unknown-linux-gnu
           path: artifacts/
 
       - name: Prepare Docker context with pre-built binaries
@@ -661,8 +661,8 @@ jobs:
         # Signs by digest so the signature is immutable regardless of tag mutations.
         # Consumers verify with:
         #   cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-        #     --certificate-identity-regexp "^https://github.com/zeroclaw-labs/zeroclaw/" \
-        #     ghcr.io/zeroclaw-labs/zeroclaw@<digest>
+        #     --certificate-identity-regexp "^https://github.com/dimaneuron/rusty/" \
+        #     ghcr.io/dimaneuron/rusty@<digest>
         env:
           DIGEST: ${{ steps.build-push.outputs.digest }}
         run: |
@@ -700,7 +700,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: zeroclaw-*
+          pattern: rusty-*
           path: artifacts/bins
 
       - name: Compute SHA256 hashes (base64, SLSA input format)
@@ -780,7 +780,7 @@ jobs:
         with:
           path: .
           format: spdx-json
-          output-file: zeroclaw-${{ needs.validate.outputs.tag }}-sbom.spdx.json
+          output-file: rusty-${{ needs.validate.outputs.tag }}-sbom.spdx.json
           upload-artifact: false
 
       - name: Generate SBOM — CycloneDX
@@ -788,7 +788,7 @@ jobs:
         with:
           path: .
           format: cyclonedx-json
-          output-file: zeroclaw-${{ needs.validate.outputs.tag }}-sbom.cdx.json
+          output-file: rusty-${{ needs.validate.outputs.tag }}-sbom.cdx.json
           upload-artifact: false
 
       - name: Upload signatures and SBOMs to release
@@ -801,8 +801,8 @@ jobs:
           for bundle in release-assets/*.bundle; do
             [ -f "$bundle" ] && assets+=("$bundle")
           done
-          assets+=("zeroclaw-${TAG}-sbom.spdx.json")
-          assets+=("zeroclaw-${TAG}-sbom.cdx.json")
+          assets+=("rusty-${TAG}-sbom.spdx.json")
+          assets+=("rusty-${TAG}-sbom.cdx.json")
           gh release upload "$TAG" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" --clobber
           echo "Uploaded ${#assets[@]} artifacts to release $TAG"
@@ -847,7 +847,7 @@ jobs:
     uses: ./.github/workflows/tweet-release.yml
     with:
       release_tag: ${{ needs.validate.outputs.tag }}
-      release_url: https://github.com/zeroclaw-labs/zeroclaw/releases/tag/${{ needs.validate.outputs.tag }}
+      release_url: https://github.com/dimaneuron/rusty/releases/tag/${{ needs.validate.outputs.tag }}
     secrets: inherit
 
   discord:
@@ -857,5 +857,5 @@ jobs:
     uses: ./.github/workflows/discord-release.yml
     with:
       release_tag: ${{ needs.validate.outputs.tag }}
-      release_url: https://github.com/zeroclaw-labs/zeroclaw/releases/tag/${{ needs.validate.outputs.tag }}
+      release_url: https://github.com/dimaneuron/rusty/releases/tag/${{ needs.validate.outputs.tag }}
     secrets: inherit

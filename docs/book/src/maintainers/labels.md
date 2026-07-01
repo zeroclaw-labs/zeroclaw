@@ -86,27 +86,27 @@ Applied automatically by `pr-path-labeler.yml`. Globs live in `.github/labeler.y
 | `dependencies` | `Cargo.toml`, `Cargo.lock`, `deny.toml`, `.github/dependabot.yml` |
 | `ci` | `.github/codeql/**`, `.github/workflows/**`, `.github/*.yaml`, `.github/*.yml`, `.github/*.json`, `.githooks/**` |
 | `core` | `src/*.rs` |
-| `agent` | `src/agent/**`, `crates/zeroclaw-runtime/src/agent/**` |
-| `channel` | `src/channels/**`, `crates/zeroclaw-channels/src/**` |
-| `gateway` | `src/gateway/**`, `crates/zeroclaw-gateway/src/**` |
-| `config` | `src/config/**`, `crates/zeroclaw-config/src/**` |
-| `cron` | `src/cron/**`, `crates/zeroclaw-runtime/src/cron/**` |
-| `daemon` | `src/daemon/**`, `crates/zeroclaw-runtime/src/daemon/**` |
-| `doctor` | `src/doctor/**`, `crates/zeroclaw-runtime/src/doctor/**` |
-| `health` | `src/health/**`, `crates/zeroclaw-runtime/src/health/**` |
-| `heartbeat` | `src/heartbeat/**`, `crates/zeroclaw-runtime/src/heartbeat/**` |
-| `integration` | `src/integrations/**`, `crates/zeroclaw-runtime/src/integrations/**` |
-| `memory` | `src/memory/**`, `crates/zeroclaw-memory/src/**` |
-| `security` | `src/security/**`, `crates/zeroclaw-runtime/src/security/**` |
-| `runtime` | `src/runtime/**`, `crates/zeroclaw-runtime/src/**` |
-| `quickstart` | `crates/zeroclaw-runtime/src/quickstart/**`, `crates/zeroclaw-gateway/src/api_quickstart.rs`, `apps/zerocode/src/quickstart_pane.rs`, `web/src/pages/quickstart/**` |
-| `provider` | `src/providers/**`, `crates/zeroclaw-providers/src/**` |
-| `service` | `src/service/**`, `crates/zeroclaw-runtime/src/service/**` |
-| `skillforge` | `src/skillforge/**`, `crates/zeroclaw-runtime/src/skillforge/**` |
-| `skills` | `src/skills/**`, `crates/zeroclaw-runtime/src/skills/**` |
-| `tool` | `src/tools/**`, `crates/zeroclaw-tools/src/**` |
-| `tunnel` | `src/tunnel/**`, `crates/zeroclaw-runtime/src/tunnel/**` |
-| `observability` | `src/observability/**`, `crates/zeroclaw-runtime/src/observability/**` |
+| `agent` | `src/agent/**`, `crates/rusty-runtime/src/agent/**` |
+| `channel` | `src/channels/**`, `crates/rusty-channels/src/**` |
+| `gateway` | `src/gateway/**`, `crates/rusty-gateway/src/**` |
+| `config` | `src/config/**`, `crates/rusty-config/src/**` |
+| `cron` | `src/cron/**`, `crates/rusty-runtime/src/cron/**` |
+| `daemon` | `src/daemon/**`, `crates/rusty-runtime/src/daemon/**` |
+| `doctor` | `src/doctor/**`, `crates/rusty-runtime/src/doctor/**` |
+| `health` | `src/health/**`, `crates/rusty-runtime/src/health/**` |
+| `heartbeat` | `src/heartbeat/**`, `crates/rusty-runtime/src/heartbeat/**` |
+| `integration` | `src/integrations/**`, `crates/rusty-runtime/src/integrations/**` |
+| `memory` | `src/memory/**`, `crates/rusty-memory/src/**` |
+| `security` | `src/security/**`, `crates/rusty-runtime/src/security/**` |
+| `runtime` | `src/runtime/**`, `crates/rusty-runtime/src/**` |
+| `quickstart` | `crates/rusty-runtime/src/quickstart/**`, `crates/rusty-gateway/src/api_quickstart.rs`, `apps/zerocode/src/quickstart_pane.rs`, `web/src/pages/quickstart/**` |
+| `provider` | `src/providers/**`, `crates/rusty-providers/src/**` |
+| `service` | `src/service/**`, `crates/rusty-runtime/src/service/**` |
+| `skillforge` | `src/skillforge/**`, `crates/rusty-runtime/src/skillforge/**` |
+| `skills` | `src/skills/**`, `crates/rusty-runtime/src/skills/**` |
+| `tool` | `src/tools/**`, `crates/rusty-tools/src/**` |
+| `tunnel` | `src/tunnel/**`, `crates/rusty-runtime/src/tunnel/**` |
+| `observability` | `src/observability/**`, `crates/rusty-runtime/src/observability/**` |
 | `tests` | `tests/**` |
 | `scripts` | `scripts/**` |
 | `dev` | `dev/**` |
@@ -121,7 +121,7 @@ Scoped path labels do not guarantee a same-prefix base label. Because `pr-path-l
 
 | Label | Matches |
 |---|---|
-| `observability:log` | `crates/zeroclaw-log/src/**`, `crates/zeroclaw-runtime/src/observability/log.rs` |
+| `observability:log` | `crates/rusty-log/src/**`, `crates/rusty-runtime/src/observability/log.rs` |
 | `observability:otel` | `otel.rs`, OTel dependency feature regression coverage |
 | `observability:prometheus` | `prometheus.rs` |
 | `runtime:wasm` | runtime WASM platform and first-party WASM plugin host files |
@@ -141,7 +141,7 @@ Each channel gets a `channel:<name>` label in addition to the base `channel` lab
 
 | Label | Matches |
 |---|---|
-| `channel:acp` | `acp_channel.rs`, `acp_server.rs`, `zeroclaw-acp-bridge.rs`, `acp_session_store.rs`, `channels/acp.md`, selected ACP gateway/app/web entrypoints |
+| `channel:acp` | `acp_channel.rs`, `acp_server.rs`, `rusty-acp-bridge.rs`, `acp_session_store.rs`, `channels/acp.md`, selected ACP gateway/app/web entrypoints |
 | `channel:bluesky` | `bluesky.rs` |
 | `channel:clawdtalk` | `clawdtalk.rs` |
 | `channel:cli` | `cli.rs` |
@@ -205,17 +205,17 @@ Tools are grouped by logical function rather than one label per file.
 | `tool:browser` | `browser.rs`, `browser_delegate.rs`, `browser_open.rs`, `text_browser.rs`, `screenshot.rs` |
 | `tool:cloud` | `cloud_ops.rs`, `cloud_patterns.rs` |
 | `tool:composio` | `composio.rs` |
-| `tool:cron` | `src/tools/cron_add.rs`, `src/tools/cron_list.rs`, `src/tools/cron_remove.rs`, `src/tools/cron_run.rs`, `src/tools/cron_runs.rs`, `src/tools/cron_update.rs`, `crates/zeroclaw-runtime/src/tools/cron_add.rs`, `crates/zeroclaw-runtime/src/tools/cron_common.rs`, `crates/zeroclaw-runtime/src/tools/cron_list.rs`, `crates/zeroclaw-runtime/src/tools/cron_remove.rs`, `crates/zeroclaw-runtime/src/tools/cron_run.rs`, `crates/zeroclaw-runtime/src/tools/cron_runs.rs`, `crates/zeroclaw-runtime/src/tools/cron_update.rs` |
-| `tool:delegate` | `crates/zeroclaw-runtime/src/tools/delegate.rs` |
-| `tool:file` | `src/tools/file_edit.rs`, `src/tools/file_read.rs`, `src/tools/file_write.rs`, `src/tools/glob_search.rs`, `src/tools/content_search.rs`, `crates/zeroclaw-tools/src/file_edit.rs`, `crates/zeroclaw-runtime/src/tools/file_read.rs`, `crates/zeroclaw-tools/src/file_write.rs`, `crates/zeroclaw-tools/src/glob_search.rs`, `crates/zeroclaw-tools/src/content_search.rs` |
+| `tool:cron` | `src/tools/cron_add.rs`, `src/tools/cron_list.rs`, `src/tools/cron_remove.rs`, `src/tools/cron_run.rs`, `src/tools/cron_runs.rs`, `src/tools/cron_update.rs`, `crates/rusty-runtime/src/tools/cron_add.rs`, `crates/rusty-runtime/src/tools/cron_common.rs`, `crates/rusty-runtime/src/tools/cron_list.rs`, `crates/rusty-runtime/src/tools/cron_remove.rs`, `crates/rusty-runtime/src/tools/cron_run.rs`, `crates/rusty-runtime/src/tools/cron_runs.rs`, `crates/rusty-runtime/src/tools/cron_update.rs` |
+| `tool:delegate` | `crates/rusty-runtime/src/tools/delegate.rs` |
+| `tool:file` | `src/tools/file_edit.rs`, `src/tools/file_read.rs`, `src/tools/file_write.rs`, `src/tools/glob_search.rs`, `src/tools/content_search.rs`, `crates/rusty-tools/src/file_edit.rs`, `crates/rusty-runtime/src/tools/file_read.rs`, `crates/rusty-tools/src/file_write.rs`, `crates/rusty-tools/src/glob_search.rs`, `crates/rusty-tools/src/content_search.rs` |
 | `tool:google-workspace` | `google_workspace.rs` |
 | `tool:mcp` | `mcp_client.rs`, `mcp_deferred.rs`, `mcp_protocol.rs`, `mcp_tool.rs`, `mcp_transport.rs` |
 | `tool:memory` | `memory_forget.rs`, `memory_recall.rs`, `memory_store.rs` |
 | `tool:microsoft365` | `microsoft365/**` |
 | `tool:pushover` | `pushover.rs` |
-| `tool:security` | `src/tools/security_ops.rs`, `src/tools/verifiable_intent.rs`, `crates/zeroclaw-runtime/src/tools/security_ops.rs`, `crates/zeroclaw-runtime/src/tools/verifiable_intent.rs` |
-| `tool:shell` | `src/tools/shell.rs`, `src/tools/node_tool.rs`, `src/tools/cli_discovery.rs`, `crates/zeroclaw-runtime/src/tools/shell.rs`, `crates/zeroclaw-gateway/src/node_tool.rs`, `crates/zeroclaw-tools/src/cli_discovery.rs` |
-| `tool:sop` | `src/tools/sop_advance.rs`, `src/tools/sop_approve.rs`, `src/tools/sop_execute.rs`, `src/tools/sop_list.rs`, `src/tools/sop_status.rs`, `crates/zeroclaw-runtime/src/tools/sop_advance.rs`, `crates/zeroclaw-runtime/src/tools/sop_approve.rs`, `crates/zeroclaw-runtime/src/tools/sop_execute.rs`, `crates/zeroclaw-runtime/src/tools/sop_list.rs`, `crates/zeroclaw-runtime/src/tools/sop_status.rs` |
+| `tool:security` | `src/tools/security_ops.rs`, `src/tools/verifiable_intent.rs`, `crates/rusty-runtime/src/tools/security_ops.rs`, `crates/rusty-runtime/src/tools/verifiable_intent.rs` |
+| `tool:shell` | `src/tools/shell.rs`, `src/tools/node_tool.rs`, `src/tools/cli_discovery.rs`, `crates/rusty-runtime/src/tools/shell.rs`, `crates/rusty-gateway/src/node_tool.rs`, `crates/rusty-tools/src/cli_discovery.rs` |
+| `tool:sop` | `src/tools/sop_advance.rs`, `src/tools/sop_approve.rs`, `src/tools/sop_execute.rs`, `src/tools/sop_list.rs`, `src/tools/sop_status.rs`, `crates/rusty-runtime/src/tools/sop_advance.rs`, `crates/rusty-runtime/src/tools/sop_approve.rs`, `crates/rusty-runtime/src/tools/sop_execute.rs`, `crates/rusty-runtime/src/tools/sop_list.rs`, `crates/rusty-runtime/src/tools/sop_status.rs` |
 | `tool:web` | `web_fetch.rs`, `web_search_tool.rs`, `web_search_provider_routing.rs`, `http_request.rs` |
 
 `tool:schema` is a manual-only label for tool-schema serialization and cleaning issues. Do not add broad schema files to `.github/labeler.yml`; many schema files are shared config, provider, or API surfaces and would over-label unrelated changes.
@@ -247,7 +247,7 @@ New or manual applications should use the canonical no-space labels below. Exist
 | `risk:high` | Touches a high-risk path, or large security-adjacent change |
 | `risk:manual` | Maintainer override that freezes automated risk recalculation |
 
-High-risk paths (canonical set; other maintainer pages reference this list): `crates/zeroclaw-runtime/src/**`, `crates/zeroclaw-gateway/src/**`, `crates/zeroclaw-tools/src/**`, `crates/zeroclaw-runtime/src/security/**`, `.github/workflows/**`.
+High-risk paths (canonical set; other maintainer pages reference this list): `crates/rusty-runtime/src/**`, `crates/rusty-gateway/src/**`, `crates/rusty-tools/src/**`, `crates/rusty-runtime/src/security/**`, `.github/workflows/**`.
 
 When uncertain, treat as higher risk.
 

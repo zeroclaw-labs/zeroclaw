@@ -54,11 +54,11 @@ Read the step log. Match the error:
 If attestation succeeded but bundle download failed, users can still download bundles themselves:
 
 ```bash
-gh attestation download <artifact> --repo zeroclaw-labs/zeroclaw
+gh attestation download <artifact> --repo dimaneuron/rusty
 gh attestation trusted-root > trusted_root.jsonl
 gh attestation verify <artifact> \
-  --repo zeroclaw-labs/zeroclaw \
-  --signer-workflow zeroclaw-labs/zeroclaw/.github/workflows/release-stable-manual.yml \
+  --repo dimaneuron/rusty \
+  --signer-workflow dimaneuron/rusty/.github/workflows/release-stable-manual.yml \
   --source-digest <commit-sha> \
   --bundle sha256:<digest>.jsonl \
   --custom-trusted-root trusted_root.jsonl

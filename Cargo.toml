@@ -1,44 +1,44 @@
 [workspace]
-members = [".", "crates/zeroclaw-api", "crates/zeroclaw-infra", "crates/zeroclaw-config", "crates/zeroclaw-log", "crates/zeroclaw-spawn", "crates/zeroclaw-providers", "crates/zeroclaw-memory", "crates/zeroclaw-channels", "crates/zeroclaw-tools", "crates/zeroclaw-runtime", "crates/zeroclaw-eval", "apps/zerocode", "crates/zeroclaw-plugins", "crates/zeroclaw-gateway", "crates/zeroclaw-hardware", "crates/zeroclaw-tool-call-parser", "crates/robot-kit", "crates/aardvark-sys", "crates/zeroclaw-macros", "tools/fill-translations", "xtask"]
+members = [".", "crates/rusty-api", "crates/rusty-infra", "crates/rusty-config", "crates/rusty-log", "crates/rusty-spawn", "crates/rusty-providers", "crates/rusty-memory", "crates/rusty-channels", "crates/rusty-tools", "crates/rusty-runtime", "crates/rusty-eval", "apps/zerocode", "crates/rusty-plugins", "crates/rusty-gateway", "crates/rusty-hardware", "crates/rusty-tool-call-parser", "crates/robot-kit", "crates/aardvark-sys", "crates/rusty-macros", "tools/fill-translations", "xtask"]
 resolver = "2"
 
 [workspace.package]
 version = "0.8.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/zeroclaw-labs/zeroclaw"
+repository = "https://github.com/dimaneuron/rusty"
 rust-version = "1.87"
 
 [workspace.dependencies]
-zeroclaw-api = { path = "crates/zeroclaw-api", version = "0.8.2" }
-zeroclaw-infra = { path = "crates/zeroclaw-infra", version = "0.8.2" }
-zeroclaw-config = { path = "crates/zeroclaw-config", version = "0.8.2", default-features = false }
-zeroclaw-log = { path = "crates/zeroclaw-log", version = "0.8.2" }
-zeroclaw-spawn = { path = "crates/zeroclaw-spawn", version = "0.8.2" }
-zeroclaw-providers = { path = "crates/zeroclaw-providers", version = "0.8.2" }
-zeroclaw-memory = { path = "crates/zeroclaw-memory", version = "0.8.2" }
-zeroclaw-channels = { path = "crates/zeroclaw-channels", version = "0.8.2", default-features = false }
-zeroclaw-tools = { path = "crates/zeroclaw-tools", version = "0.8.2" }
-zeroclaw-runtime = { path = "crates/zeroclaw-runtime", version = "0.8.2", default-features = false }
-zeroclaw-eval = { path = "crates/zeroclaw-eval", version = "0.8.2" }
-zeroclaw-plugins = { path = "crates/zeroclaw-plugins", version = "0.8.2" }
-zeroclaw-gateway = { path = "crates/zeroclaw-gateway", version = "0.8.2" }
-zeroclaw-hardware = { path = "crates/zeroclaw-hardware", version = "0.8.2" }
-zeroclaw-tool-call-parser = { path = "crates/zeroclaw-tool-call-parser", version = "0.8.2" }
-zeroclaw-macros = { path = "crates/zeroclaw-macros", version = "0.8.2" }
+rusty-api = { path = "crates/rusty-api", version = "0.8.2" }
+rusty-infra = { path = "crates/rusty-infra", version = "0.8.2" }
+rusty-config = { path = "crates/rusty-config", version = "0.8.2", default-features = false }
+rusty-log = { path = "crates/rusty-log", version = "0.8.2" }
+rusty-spawn = { path = "crates/rusty-spawn", version = "0.8.2" }
+rusty-providers = { path = "crates/rusty-providers", version = "0.8.2" }
+rusty-memory = { path = "crates/rusty-memory", version = "0.8.2" }
+rusty-channels = { path = "crates/rusty-channels", version = "0.8.2", default-features = false }
+rusty-tools = { path = "crates/rusty-tools", version = "0.8.2" }
+rusty-runtime = { path = "crates/rusty-runtime", version = "0.8.2", default-features = false }
+rusty-eval = { path = "crates/rusty-eval", version = "0.8.2" }
+rusty-plugins = { path = "crates/rusty-plugins", version = "0.8.2" }
+rusty-gateway = { path = "crates/rusty-gateway", version = "0.8.2" }
+rusty-hardware = { path = "crates/rusty-hardware", version = "0.8.2" }
+rusty-tool-call-parser = { path = "crates/rusty-tool-call-parser", version = "0.8.2" }
+rusty-macros = { path = "crates/rusty-macros", version = "0.8.2" }
 zerocode = { path = "apps/zerocode", version = "0.8.2" }
 aardvark-sys = { path = "crates/aardvark-sys", version = "0.1.0" }
 directories = "6.0"
 sys-locale = "0.3"
 
 [package]
-name = "zeroclawlabs"
+name = "rustylabs"
 # Publishing blocked during microkernel workspace transition — see #5811.
 # All 14 workspace sub-crates are publish = false and therefore unresolvable
 # on crates.io. Flip or remove this once the multi-crate publish topology is
 # designed per RFC #5579.
 publish = false
-default-run = "zeroclaw"
+default-run = "rusty"
 version.workspace = true
 edition.workspace = true
 authors = ["theonlyhennygod"]
@@ -61,36 +61,36 @@ include = [
 ]
 
 [[bin]]
-name = "zeroclaw"
+name = "rusty"
 path = "src/main.rs"
 
 [[bin]]
-name = "zeroclaw-acp-bridge"
-path = "src/bin/zeroclaw-acp-bridge.rs"
+name = "rusty-acp-bridge"
+path = "src/bin/rusty-acp-bridge.rs"
 required-features = ["acp-bridge"]
 
 [lib]
-name = "zeroclaw"
+name = "rusty"
 path = "src/lib.rs"
 
 [dependencies]
 # Internal workspace crates — versions and paths declared once in [workspace.dependencies]
-zeroclaw-api.workspace = true
-zeroclaw-spawn.workspace = true
-zeroclaw-infra.workspace = true
-zeroclaw-config = { workspace = true, features = ["clap"] }
-zeroclaw-log.workspace = true
-zeroclaw-providers.workspace = true
-zeroclaw-memory.workspace = true
-zeroclaw-channels = { workspace = true, optional = true }
-zeroclaw-tools = { workspace = true, optional = true }
-zeroclaw-runtime = { workspace = true, optional = true }
-zeroclaw-eval = { workspace = true, optional = true }
-zeroclaw-plugins = { workspace = true, optional = true }
-zeroclaw-gateway = { workspace = true, optional = true }
-zeroclaw-hardware = { workspace = true, optional = true }
-zeroclaw-tool-call-parser.workspace = true
-zeroclaw-macros.workspace = true
+rusty-api.workspace = true
+rusty-spawn.workspace = true
+rusty-infra.workspace = true
+rusty-config = { workspace = true, features = ["clap"] }
+rusty-log.workspace = true
+rusty-providers.workspace = true
+rusty-memory.workspace = true
+rusty-channels = { workspace = true, optional = true }
+rusty-tools = { workspace = true, optional = true }
+rusty-runtime = { workspace = true, optional = true }
+rusty-eval = { workspace = true, optional = true }
+rusty-plugins = { workspace = true, optional = true }
+rusty-gateway = { workspace = true, optional = true }
+rusty-hardware = { workspace = true, optional = true }
+rusty-tool-call-parser.workspace = true
+rusty-macros.workspace = true
 # CLI - minimal and fast
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.5"
@@ -243,7 +243,7 @@ libc = "0.2"
 # identical single cross-crate refs but one is meta and one is a real row), so
 # it lives here in the canonical registry. install.sh and `cargo cmd convert`
 # both read this; neither shadows it with its own list.
-[package.metadata.zeroclaw]
+[package.metadata.rusty]
 non_row_features = [
     "default",
     "default-channels",
@@ -291,7 +291,7 @@ default = [
 # Channels are opt-in via the lean `default-channels` bundle, `channels-full`,
 # or individual `channel-*` features.
 agent-runtime = [
-    "dep:zeroclaw-runtime", "dep:zeroclaw-eval", "dep:zeroclaw-channels", "dep:zeroclaw-tools",
+    "dep:rusty-runtime", "dep:rusty-eval", "dep:rusty-channels", "dep:rusty-tools",
     "dep:rusqlite",
     "dep:ring", "dep:lru", "dep:chrono-tz", "dep:cron", "dep:glob", "dep:which",
     "dep:ratatui", "dep:crossterm",
@@ -310,7 +310,7 @@ default-channels = [
 # Historical broad channel bundle. Use this for builds that should preserve the
 # pre-#6895 default channel surface.
 channels-full = [
-    "default-channels", "zeroclaw-channels/channels-full", "channel-lark",
+    "default-channels", "rusty-channels/channels-full", "channel-lark",
     "channel-slack", "channel-signal",
     "channel-mattermost", "channel-irc", "channel-imessage",
     "channel-dingtalk", "channel-qq", "channel-bluesky",
@@ -322,75 +322,75 @@ channels-full = [
 
 # Major subsystems — each forwards to exactly ONE crate
 gateway = [
-    "dep:zeroclaw-gateway",
+    "dep:rusty-gateway",
     "dep:axum", "dep:hyper", "dep:hyper-util", "dep:tower", "dep:tower-http", "dep:http-body-util",
     "dep:mime_guess",
 ]
-schema-export = ["zeroclaw-config/schema-export"]
+schema-export = ["rusty-config/schema-export"]
 acp-bridge = ["dep:tokio-tungstenite"]
 
-# Channels — each forwards to zeroclaw-channels.
-channel-email = ["zeroclaw-channels/channel-email", "zeroclaw-gateway?/channel-email", "dep:lettre", "dep:mail-parser", "dep:async-imap"]
-channel-telegram = ["zeroclaw-channels/channel-telegram"]
-channel-lark = ["zeroclaw-channels/channel-lark"]
-channel-nostr = ["zeroclaw-channels/channel-nostr", "dep:nostr-sdk"]
-channel-matrix = ["zeroclaw-channels/channel-matrix"]
-channel-discord = ["zeroclaw-channels/channel-discord"]
-channel-slack = ["zeroclaw-channels/channel-slack"]
-channel-signal = ["zeroclaw-channels/channel-signal"]
-channel-mattermost = ["zeroclaw-channels/channel-mattermost"]
-channel-irc = ["zeroclaw-channels/channel-irc"]
-channel-twitch = ["zeroclaw-channels/channel-twitch"]
-channel-imessage = ["zeroclaw-channels/channel-imessage"]
-channel-dingtalk = ["zeroclaw-channels/channel-dingtalk"]
-channel-qq = ["zeroclaw-channels/channel-qq"]
-channel-bluesky = ["zeroclaw-channels/channel-bluesky"]
-channel-twitter = ["zeroclaw-channels/channel-twitter"]
-channel-reddit = ["zeroclaw-channels/channel-reddit"]
-channel-notion = ["zeroclaw-channels/channel-notion"]
-channel-mqtt = ["zeroclaw-channels/channel-mqtt"]
-channel-filesystem = ["zeroclaw-channels/channel-filesystem"]
-channel-amqp = ["zeroclaw-channels/channel-amqp"]
-channel-linq = ["zeroclaw-channels/channel-linq", "zeroclaw-gateway?/channel-linq"]
-channel-wati = ["zeroclaw-channels/channel-wati", "zeroclaw-gateway?/channel-wati"]
-channel-nextcloud = ["zeroclaw-channels/channel-nextcloud", "zeroclaw-gateway?/channel-nextcloud"]
-channel-mochat = ["zeroclaw-channels/channel-mochat"]
-channel-wechat = ["zeroclaw-channels/channel-wechat"]
-channel-wecom = ["zeroclaw-channels/channel-wecom"]
-channel-wecom-ws = ["zeroclaw-channels/channel-wecom-ws"]
-channel-clawdtalk = ["zeroclaw-channels/channel-clawdtalk"]
-channel-webhook = ["zeroclaw-channels/channel-webhook"]
-channel-acp-server = ["zeroclaw-channels/channel-acp-server", "zeroclaw-gateway?/channel-acp-server"]
-channel-whatsapp-cloud = ["zeroclaw-channels/channel-whatsapp-cloud", "zeroclaw-gateway?/channel-whatsapp-cloud"]
-channel-voice-call = ["zeroclaw-channels/channel-voice-call"]
-channel-line = ["zeroclaw-channels/channel-line"]
+# Channels — each forwards to rusty-channels.
+channel-email = ["rusty-channels/channel-email", "rusty-gateway?/channel-email", "dep:lettre", "dep:mail-parser", "dep:async-imap"]
+channel-telegram = ["rusty-channels/channel-telegram"]
+channel-lark = ["rusty-channels/channel-lark"]
+channel-nostr = ["rusty-channels/channel-nostr", "dep:nostr-sdk"]
+channel-matrix = ["rusty-channels/channel-matrix"]
+channel-discord = ["rusty-channels/channel-discord"]
+channel-slack = ["rusty-channels/channel-slack"]
+channel-signal = ["rusty-channels/channel-signal"]
+channel-mattermost = ["rusty-channels/channel-mattermost"]
+channel-irc = ["rusty-channels/channel-irc"]
+channel-twitch = ["rusty-channels/channel-twitch"]
+channel-imessage = ["rusty-channels/channel-imessage"]
+channel-dingtalk = ["rusty-channels/channel-dingtalk"]
+channel-qq = ["rusty-channels/channel-qq"]
+channel-bluesky = ["rusty-channels/channel-bluesky"]
+channel-twitter = ["rusty-channels/channel-twitter"]
+channel-reddit = ["rusty-channels/channel-reddit"]
+channel-notion = ["rusty-channels/channel-notion"]
+channel-mqtt = ["rusty-channels/channel-mqtt"]
+channel-filesystem = ["rusty-channels/channel-filesystem"]
+channel-amqp = ["rusty-channels/channel-amqp"]
+channel-linq = ["rusty-channels/channel-linq", "rusty-gateway?/channel-linq"]
+channel-wati = ["rusty-channels/channel-wati", "rusty-gateway?/channel-wati"]
+channel-nextcloud = ["rusty-channels/channel-nextcloud", "rusty-gateway?/channel-nextcloud"]
+channel-mochat = ["rusty-channels/channel-mochat"]
+channel-wechat = ["rusty-channels/channel-wechat"]
+channel-wecom = ["rusty-channels/channel-wecom"]
+channel-wecom-ws = ["rusty-channels/channel-wecom-ws"]
+channel-clawdtalk = ["rusty-channels/channel-clawdtalk"]
+channel-webhook = ["rusty-channels/channel-webhook"]
+channel-acp-server = ["rusty-channels/channel-acp-server", "rusty-gateway?/channel-acp-server"]
+channel-whatsapp-cloud = ["rusty-channels/channel-whatsapp-cloud", "rusty-gateway?/channel-whatsapp-cloud"]
+channel-voice-call = ["rusty-channels/channel-voice-call"]
+channel-line = ["rusty-channels/channel-line"]
 # Feishu uses the same channel implementation as Lark; `use_feishu = true`
 # selects Feishu endpoints at runtime.
 channel-feishu = ["channel-lark"]
-whatsapp-web = ["zeroclaw-channels/whatsapp-web"]
-voice-wake = ["zeroclaw-channels/voice-wake"]
-memory-postgres = ["zeroclaw-memory/memory-postgres"]
+whatsapp-web = ["rusty-channels/whatsapp-web"]
+voice-wake = ["rusty-channels/voice-wake"]
+memory-postgres = ["rusty-memory/memory-postgres"]
 
 # Backends and platform flags — each forwards to ONE crate
 observability-prometheus = [
-    "zeroclaw-runtime/observability-prometheus",
-    "zeroclaw-gateway/observability-prometheus",
+    "rusty-runtime/observability-prometheus",
+    "rusty-gateway/observability-prometheus",
 ]
-observability-otel = ["zeroclaw-runtime/observability-otel"]
-hardware = ["dep:zeroclaw-hardware", "zeroclaw-hardware/hardware"]
-peripheral-rpi = ["dep:zeroclaw-hardware", "zeroclaw-hardware/peripheral-rpi"]
-# Forwards `zeroclaw-hardware/dev-sim`: extends the serial allow-list with
+observability-otel = ["rusty-runtime/observability-otel"]
+hardware = ["dep:rusty-hardware", "rusty-hardware/hardware"]
+peripheral-rpi = ["dep:rusty-hardware", "rusty-hardware/peripheral-rpi"]
+# Forwards `rusty-hardware/dev-sim`: extends the serial allow-list with
 # `/tmp/zc-sim-*` for hardware-free simulation. Off by default; opt-in for the
 # simulator and demo.
-dev-sim = ["dep:zeroclaw-hardware", "zeroclaw-hardware/dev-sim"]
-sandbox-landlock = ["zeroclaw-runtime/sandbox-landlock"]
-sandbox-bubblewrap = ["zeroclaw-runtime/sandbox-bubblewrap"]
-browser-native = ["zeroclaw-tools/browser-native"]
-plugins-wasm = ["dep:zeroclaw-plugins", "zeroclaw-runtime/plugins-wasm"]
-probe = ["dep:zeroclaw-hardware", "zeroclaw-hardware/probe"]
-rag-pdf = ["zeroclaw-tools/rag-pdf", "zeroclaw-runtime/rag-pdf"]
-webauthn = ["zeroclaw-runtime/webauthn", "zeroclaw-gateway?/webauthn"]
-embedded-web = ["zeroclaw-gateway/embedded-web"]
+dev-sim = ["dep:rusty-hardware", "rusty-hardware/dev-sim"]
+sandbox-landlock = ["rusty-runtime/sandbox-landlock"]
+sandbox-bubblewrap = ["rusty-runtime/sandbox-bubblewrap"]
+browser-native = ["rusty-tools/browser-native"]
+plugins-wasm = ["dep:rusty-plugins", "rusty-runtime/plugins-wasm"]
+probe = ["dep:rusty-hardware", "rusty-hardware/probe"]
+rag-pdf = ["rusty-tools/rag-pdf", "rusty-runtime/rag-pdf"]
+webauthn = ["rusty-runtime/webauthn", "rusty-gateway?/webauthn"]
+embedded-web = ["rusty-gateway/embedded-web"]
 
 # Backward-compatible aliases
 fantoccini = ["browser-native"]
@@ -417,9 +417,9 @@ metrics = ["observability-prometheus"]
 # - `plugins-wasm-pulley`: Most flexible, supports JIT compilation on targets
 #   where Cranelift isn't available (e.g., ARM32), but has the slowest runtime
 #   performance.
-plugins-wasm-runtime-only = ["dep:zeroclaw-plugins", "zeroclaw-plugins/plugins-wasmtime"]
-plugins-wasm-cranelift    = ["dep:zeroclaw-plugins", "zeroclaw-plugins/plugins-wasm-cranelift"]
-plugins-wasm-pulley       = ["dep:zeroclaw-plugins", "zeroclaw-plugins/plugins-wasm-pulley"]
+plugins-wasm-runtime-only = ["dep:rusty-plugins", "rusty-plugins/plugins-wasmtime"]
+plugins-wasm-cranelift    = ["dep:rusty-plugins", "rusty-plugins/plugins-wasm-cranelift"]
+plugins-wasm-pulley       = ["dep:rusty-plugins", "rusty-plugins/plugins-wasm-pulley"]
 
 # CI meta-feature
 ci-all = [
