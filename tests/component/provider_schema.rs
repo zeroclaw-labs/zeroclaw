@@ -7,8 +7,8 @@
 //! for each model_provider's API specification. Validates ChatMessage, ChatResponse,
 //! ToolCall, and AuthStyle serialization contracts.
 
-use rusty::providers::compatible::AuthStyle;
-use rusty::providers::traits::{ChatMessage, ChatResponse, ToolCall};
+use neuro::providers::compatible::AuthStyle;
+use neuro::providers::traits::{ChatMessage, ChatResponse, ToolCall};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ChatMessage serialization
@@ -255,7 +255,7 @@ fn auth_style_custom_header() {
 
 #[test]
 fn provider_construction_with_different_names() {
-    use rusty::providers::compatible::OpenAiCompatibleModelProvider;
+    use neuro::providers::compatible::OpenAiCompatibleModelProvider;
 
     // Construction with various names should succeed
     let _p1 = OpenAiCompatibleModelProvider::new(
@@ -276,7 +276,7 @@ fn provider_construction_with_different_names() {
 
 #[test]
 fn provider_construction_with_different_auth_styles() {
-    use rusty::providers::compatible::OpenAiCompatibleModelProvider;
+    use neuro::providers::compatible::OpenAiCompatibleModelProvider;
 
     let _bearer = OpenAiCompatibleModelProvider::new(
         "test",

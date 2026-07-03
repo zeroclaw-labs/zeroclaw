@@ -26,15 +26,15 @@ fi
 mkdir -p \
   "$context_dir/bin/amd64" \
   "$context_dir/bin/arm64" \
-  "$context_dir/rusty-data/.rusty" \
-  "$context_dir/rusty-data/data"
+  "$context_dir/neuro-data/.neuro" \
+  "$context_dir/neuro-data/data"
 
 case "$mode" in
   from-artifacts)
-    tar xzf "$artifact_dir/rusty-x86_64-unknown-linux-gnu.tar.gz" -C "$context_dir/bin/amd64"
-    tar xzf "$artifact_dir/rusty-aarch64-unknown-linux-gnu.tar.gz" -C "$context_dir/bin/arm64"
+    tar xzf "$artifact_dir/neuro-x86_64-unknown-linux-gnu.tar.gz" -C "$context_dir/bin/amd64"
+    tar xzf "$artifact_dir/neuro-aarch64-unknown-linux-gnu.tar.gz" -C "$context_dir/bin/arm64"
     for arch in amd64 arm64; do
-      for bin in rusty zerocode; do
+      for bin in neuro zerocode; do
         [[ -x "$context_dir/bin/$arch/$bin" ]] || {
           echo "missing executable: $context_dir/bin/$arch/$bin" >&2
           exit 1
@@ -49,14 +49,14 @@ case "$mode" in
   smoke)
     for arch in amd64 arm64; do
       mkdir -p "$context_dir/bin/$arch/web/dist"
-      for bin in rusty zerocode; do
+      for bin in neuro zerocode; do
         cat > "$context_dir/bin/$arch/$bin" <<EOF
 #!/usr/bin/env sh
 echo "$bin smoke binary"
 EOF
         chmod +x "$context_dir/bin/$arch/$bin"
       done
-      printf '<!doctype html><title>Rusty smoke dashboard</title>\n' \
+      printf '<!doctype html><title>Neuro smoke dashboard</title>\n' \
         > "$context_dir/bin/$arch/web/dist/index.html"
     done
     ;;
@@ -72,8 +72,8 @@ printf '%s\n' \
   'port = 42617' \
   'host = "[::]"' \
   'allow_public_bind = true' \
-  'web_dist_dir = "/usr/share/rustylabs/web/dist"' \
-  > "$context_dir/rusty-data/.rusty/config.toml"
+  'web_dist_dir = "/usr/share/neurolabs/web/dist"' \
+  > "$context_dir/neuro-data/.neuro/config.toml"
 
 rm -f "$context_dir/Dockerfile.debian"
 cp Dockerfile.ci "$context_dir/Dockerfile"

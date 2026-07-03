@@ -1,2 +1,2 @@
 #[allow(unused_imports)]
-pub use rusty_runtime::doctor::*;
+pub use neuro_runtime::doctor::*;

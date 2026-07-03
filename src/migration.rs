@@ -1,4 +1,4 @@
-pub use rusty_runtime::migration::*;
+pub use neuro_runtime::migration::*;
 
 use crate::config::Config;
 use crate::memory::{self, Memory, MemoryCategory};

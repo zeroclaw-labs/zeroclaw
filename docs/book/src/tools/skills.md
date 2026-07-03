@@ -1,14 +1,14 @@
 # Skills
 
-Skills are reusable instructions and optional tool definitions that Rusty can load into an agent session. Use them for repeatable workflows such as code review checklists, deployment runbooks, support playbooks, or domain-specific tool wrappers.
+Skills are reusable instructions and optional tool definitions that Neuro can load into an agent session. Use them for repeatable workflows such as code review checklists, deployment runbooks, support playbooks, or domain-specific tool wrappers.
 
 Skills live in the workspace under `skills/<name>/`. With the default workspace this is:
 
 ```text
-~/.rusty/workspace/skills/<name>/
+~/.neuro/workspace/skills/<name>/
 ```
 
-For hand-authored local skills, use `SKILL.md` or `SKILL.toml`. Use `SKILL.md` for instructions plus simple metadata. Use `SKILL.toml` when the skill needs structured prompts or tool definitions. Rusty also understands `manifest.toml` for registry-style skill packages, but `SKILL.md` and `SKILL.toml` are the recommended local authoring formats.
+For hand-authored local skills, use `SKILL.md` or `SKILL.toml`. Use `SKILL.md` for instructions plus simple metadata. Use `SKILL.toml` when the skill needs structured prompts or tool definitions. Neuro also understands `manifest.toml` for registry-style skill packages, but `SKILL.md` and `SKILL.toml` are the recommended local authoring formats.
 
 ## Create a Markdown skill
 
@@ -19,8 +19,8 @@ A minimal instruction-only skill can be just a Markdown file:
 #### sh
 
 ```sh
-mkdir -p ~/.rusty/workspace/skills/release-check
-$EDITOR ~/.rusty/workspace/skills/release-check/SKILL.md
+mkdir -p ~/.neuro/workspace/skills/release-check
+$EDITOR ~/.neuro/workspace/skills/release-check/SKILL.md
 ```
 
 </div>
@@ -31,7 +31,7 @@ $EDITOR ~/.rusty/workspace/skills/release-check/SKILL.md
 Review the release notes, changelog, version tags, and migration notes before confirming that a release is ready.
 ```
 
-The directory name becomes the skill name. Rusty uses the first non-heading paragraph as the description when no frontmatter description is present.
+The directory name becomes the skill name. Neuro uses the first non-heading paragraph as the description when no frontmatter description is present.
 
 `SKILL.md` also supports simple frontmatter for metadata:
 
@@ -40,7 +40,7 @@ The directory name becomes the skill name. Rusty uses the first non-heading para
 name: release-check
 description: Check release readiness before tagging
 version: 0.1.0
-author: rusty_user
+author: neuro_user
 tags: [release, docs]
 ---
 
@@ -85,7 +85,7 @@ List installed skills:
 #### sh
 
 ```sh
-rusty skills list
+neuro skills list
 ```
 
 </div>
@@ -97,8 +97,8 @@ Audit an installed skill or a local skill directory:
 #### sh
 
 ```sh
-rusty skills audit release-check
-rusty skills audit ./release-check
+neuro skills audit release-check
+neuro skills audit ./release-check
 ```
 
 </div>
@@ -110,10 +110,10 @@ Install a skill from a local directory, Git URL, registry name, or ClawHub sourc
 #### sh
 
 ```sh
-rusty skills install ./release-check
-rusty skills install https://example.com/rusty-release-check.git
-rusty skills install release-check
-rusty skills install clawhub:release-check
+neuro skills install ./release-check
+neuro skills install https://example.com/neuro-release-check.git
+neuro skills install release-check
+neuro skills install clawhub:release-check
 ```
 
 </div>
@@ -125,7 +125,7 @@ Remove an installed skill:
 #### sh
 
 ```sh
-rusty skills remove release-check
+neuro skills remove release-check
 ```
 
 </div>
@@ -137,23 +137,23 @@ Run `TEST.sh` validation for one skill, or omit the name to test all installed s
 #### sh
 
 ```sh
-rusty skills test release-check
-rusty skills test --verbose
+neuro skills test release-check
+neuro skills test --verbose
 ```
 
 </div>
 
-`rusty skills test` runs the skill's `TEST.sh` file when one exists. Inspect `TEST.sh` before running tests from a skill source you do not already trust.
+`neuro skills test` runs the skill's `TEST.sh` file when one exists. Inspect `TEST.sh` before running tests from a skill source you do not already trust.
 
 ## Prompt-triggered capability suggestions
 
-Rusty can optionally suggest an installable skill capability when a submitted prompt clearly names something that exists in cached registry metadata but is not installed. The server-side path runs after submission and before the normal LLM turn. It only returns a suggestion; it does not install the skill, enable it, write memory, or treat the skill body as global instructions.
+Neuro can optionally suggest an installable skill capability when a submitted prompt clearly names something that exists in cached registry metadata but is not installed. The server-side path runs after submission and before the normal LLM turn. It only returns a suggestion; it does not install the skill, enable it, write memory, or treat the skill body as global instructions.
 
-Enable it via the `skills` config (gateway, zerocode, or `rusty config set`). The suggestion matcher uses installed skill names and cached registry metadata such as names, aliases, and frontmatter. It intentionally avoids matching unapproved skill bodies. Plugin/package-level discovery remains follow-up scope until the plugin registry search/install surface is available. Exact composer-time suggestions while the user is still typing require ACP, gateway, or client UI support and are outside this server-only path.
+Enable it via the `skills` config (gateway, zerocode, or `neuro config set`). The suggestion matcher uses installed skill names and cached registry metadata such as names, aliases, and frontmatter. It intentionally avoids matching unapproved skill bodies. Plugin/package-level discovery remains follow-up scope until the plugin registry search/install surface is available. Exact composer-time suggestions while the user is still typing require ACP, gateway, or client UI support and are outside this server-only path.
 
 ## Script safety
 
-Rusty audits skills before loading or installing them. Script-like files such as `.sh`, `.bash`, `.ps1`, and files with shell shebangs are blocked by default.
+Neuro audits skills before loading or installing them. Script-like files such as `.sh`, `.bash`, `.ps1`, and files with shell shebangs are blocked by default.
 
 If you intentionally use script-bearing skills, enable `skills.allow_scripts`. Keep this disabled unless you trust the skill source and have reviewed what the scripts do.
 
@@ -161,7 +161,7 @@ For Python-specific execution patterns, interpreter policy, and native versus Do
 
 ## Loading community skills
 
-Community open-skills loading is opt-in via the `skills` config. When enabled, Rusty loads skills from the configured `open_skills_dir`, or from `$HOME/open-skills` when no directory is set. If that directory does not exist, Rusty may clone the community open-skills repository; if it does exist and is a git checkout, Rusty may pull updates. Enable this only for community sources you trust, or point `open_skills_dir` at a reviewed local copy.
+Community open-skills loading is opt-in via the `skills` config. When enabled, Neuro loads skills from the configured `open_skills_dir`, or from `$HOME/open-skills` when no directory is set. If that directory does not exist, Neuro may clone the community open-skills repository; if it does exist and is a git checkout, Neuro may pull updates. Enable this only for community sources you trust, or point `open_skills_dir` at a reviewed local copy.
 
 ## Advanced config
 

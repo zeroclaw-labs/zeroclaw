@@ -176,11 +176,11 @@ async fn dockerignore_excludes_target_directory() {
 
     assert!(is_excluded(&patterns, "target"), "target must be excluded");
     assert!(
-        is_excluded(&patterns, "target/debug/rusty"),
+        is_excluded(&patterns, "target/debug/neuro"),
         "target/debug must be excluded"
     );
     assert!(
-        is_excluded(&patterns, "target/release/rusty"),
+        is_excluded(&patterns, "target/release/neuro"),
         "target/release must be excluded"
     );
 }
@@ -238,7 +238,7 @@ async fn dockerignore_excludes_image_files() {
     let patterns = parse_dockerignore(&content);
 
     assert!(
-        is_excluded(&patterns, "rusty.png"),
+        is_excluded(&patterns, "neuro.png"),
         "*.png files must be excluded"
     );
     assert!(

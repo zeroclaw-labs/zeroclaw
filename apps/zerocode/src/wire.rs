@@ -1,8 +1,8 @@
 //! Hand-maintained mirrors for every type that crosses the JSON-RPC
-//! wire between `zerocode` and the Rusty daemon.
+//! wire between `zerocode` and the Neuro daemon.
 //!
 //! These mirrors exist so `apps/zerocode/Cargo.toml` carries zero
-//! `rusty-*` crate dependencies. The TUI talks JSON-RPC
+//! `neuro-*` crate dependencies. The TUI talks JSON-RPC
 //! to whatever daemon is at the configured address; the wire shape is
 //! the contract, not a shared Rust type.
 //!
@@ -176,7 +176,7 @@ pub struct QuickstartState {
     pub personality_files: Vec<String>,
 }
 
-/// Wire view of `rusty_config::presets::RiskPreset` / `RuntimePreset`.
+/// Wire view of `neuro_config::presets::RiskPreset` / `RuntimePreset`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QuickstartPresetMirror {
     pub preset_name: String,
@@ -255,7 +255,7 @@ pub struct FieldDescriptor {
 
 // ── Config explorer wire shapes ────────────────────────────────
 
-/// Schema field-kind tag mirroring `rusty_config::traits::PropKind`.
+/// Schema field-kind tag mirroring `neuro_config::traits::PropKind`.
 /// Carries the canonical eight variants — adding one in the schema
 /// must mirror here too; `wire_drift::prop_kind_variants_round_trip`
 /// fails when they diverge.
@@ -275,7 +275,7 @@ pub enum PropKind {
 
 impl PropKind {
     /// Wire name string, matching the canonical
-    /// `rusty_config::traits::PropKind::wire_name`. Used by the
+    /// `neuro_config::traits::PropKind::wire_name`. Used by the
     /// config explorer to render type hints.
     pub fn wire_name(self) -> &'static str {
         match self {
@@ -293,8 +293,8 @@ impl PropKind {
 }
 
 /// Alias namespace for `PropKind::AliasRef` fields. Wire mirror of
-/// `rusty_config::traits::AliasSource`; zerocode does not depend on
-/// `rusty-config`.
+/// `neuro_config::traits::AliasSource`; zerocode does not depend on
+/// `neuro-config`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AliasSource {
@@ -311,7 +311,7 @@ pub enum AliasSource {
 }
 
 /// Schema-defined config tab grouping. Mirrors
-/// `rusty_config::traits::ConfigTab`. `Default` is `None` — the
+/// `neuro_config::traits::ConfigTab`. `Default` is `None` — the
 /// "flat list, no tab bar" state.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 pub enum ConfigTab {
@@ -378,7 +378,7 @@ impl std::fmt::Display for ConfigTab {
 }
 
 /// Single config-property descriptor returned by `config/list` and
-/// `config/sections`. Mirrors `rusty_config::traits::ConfigFieldEntry`.
+/// `config/sections`. Mirrors `neuro_config::traits::ConfigFieldEntry`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigFieldEntry {
     pub path: String,
@@ -403,7 +403,7 @@ pub struct ConfigFieldEntry {
 }
 
 /// Section-page shape returned by `config/sections`. Mirrors
-/// `rusty_config::sections::SectionShape`.
+/// `neuro_config::sections::SectionShape`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SectionShape {
@@ -467,11 +467,11 @@ pub type RawValue = Value;
 
 // ── Elicitation wire shapes (ACP `elicitation/create` RFD) ─────
 //
-// Mirrors of `rusty_api::elicitation::*`. Carried locally so
-// `apps/zerocode/Cargo.toml` stays free of `rusty-*` crate deps.
+// Mirrors of `neuro_api::elicitation::*`. Carried locally so
+// `apps/zerocode/Cargo.toml` stays free of `neuro-*` crate deps.
 // Wire keys are camelCase to match the daemon (and the upstream ACP
 // RFD); the channel that emits these requests is `RpcApprovalChannel`
-// in the daemon, which uses the shared `rusty_api` types.
+// in the daemon, which uses the shared `neuro_api` types.
 
 /// Mode discriminator for an outbound `elicitation/create` request.
 /// Phase 1 of the rollout only emits `Form`; `Url` is on the wire
@@ -498,7 +498,7 @@ pub struct ElicitationRequestParams {
 
 /// Action discriminant the TUI returns. The daemon decodes
 /// `Accept { content }` into the original choice text via
-/// `rusty_api::elicitation::decode_*` helpers.
+/// `neuro_api::elicitation::decode_*` helpers.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 pub enum ElicitationResponseAction {
@@ -541,7 +541,7 @@ pub enum ElicitationShape {
 impl ElicitationShape {
     /// Best-effort decoder. The daemon always emits the
     /// `single_select_schema` / `multi_select_schema` shape from
-    /// `rusty-api`, so a return of `None` means a future schema
+    /// `neuro-api`, so a return of `None` means a future schema
     /// shape we don't yet render — the TUI auto-cancels in that case.
     pub fn from_schema(schema: &Value) -> Option<Self> {
         let properties = schema.get("properties")?.as_object()?;

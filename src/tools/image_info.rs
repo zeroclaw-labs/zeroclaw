@@ -1,1 +1,1 @@
-pub use rusty_tools::image_info::*;
+pub use neuro_tools::image_info::*;

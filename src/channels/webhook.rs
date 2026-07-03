@@ -1,1 +1,1 @@
-pub use rusty_channels::webhook::*;
+pub use neuro_channels::webhook::*;

@@ -1,1 +1,1 @@
-pub use rusty_infra::session_sqlite::*;
+pub use neuro_infra::session_sqlite::*;

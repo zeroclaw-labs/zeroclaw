@@ -1,52 +1,52 @@
-# Rusty Docker Compose Example
+# Neuro Docker Compose Example
 # 
 # Quick start:
 #   1. Copy this file and set your API key
 #   2. Run: docker compose up -d
 #   3. Access gateway at http://localhost:42617
 #
-# For more info: https://github.com/dimaneuron/rusty
+# For more info: https://github.com/dimaneuron/neuro
 
 services:
-  rusty:
-    image: ghcr.io/dimaneuron/rusty:latest
+  neuro:
+    image: ghcr.io/dimaneuron/neuro:latest
     # For ARM64 environments where the distroless image exits immediately,
     # switch to the Debian compatibility image instead:
-    # image: ghcr.io/dimaneuron/rusty:debian
+    # image: ghcr.io/dimaneuron/neuro:debian
     # Or build locally (distroless, no shell):
     # build: .
     # Or build the Debian variant (includes bash, git, curl):
     # build:
     #   context: .
     #   dockerfile: Dockerfile.debian
-    container_name: rusty
+    container_name: neuro
     restart: unless-stopped
     
     environment:
       # V0.8.0: single env-var override surface — the schema-mirror grammar
-      # `RUSTY_<dotted_path_with_double_underscores>=<value>`. Each `__`
+      # `NEURO_<dotted_path_with_double_underscores>=<value>`. Each `__`
       # is a path separator. Legacy `API_KEY`, `ANTHROPIC_API_KEY`,
-      # `OPENAI_API_KEY`, `PROVIDER`, `RUSTY_MODEL` (etc.) fallbacks were
+      # `OPENAI_API_KEY`, `PROVIDER`, `NEURO_MODEL` (etc.) fallbacks were
       # eradicated.
       #
       # Pick a typed-family alias and set its api_key + model:
-      - RUSTY_providers__models__openrouter__default__api_key=${OPENROUTER_API_KEY:-}
-      # - RUSTY_providers__models__openrouter__default__model=anthropic/claude-sonnet-4-20250514
-      # - RUSTY_providers__models__anthropic__default__api_key=${ANTHROPIC_API_KEY:-}
-      # - RUSTY_providers__models__openai__default__api_key=${OPENAI_API_KEY:-}
+      - NEURO_providers__models__openrouter__default__api_key=${OPENROUTER_API_KEY:-}
+      # - NEURO_providers__models__openrouter__default__model=anthropic/claude-sonnet-4-20250514
+      # - NEURO_providers__models__anthropic__default__api_key=${ANTHROPIC_API_KEY:-}
+      # - NEURO_providers__models__openai__default__api_key=${OPENAI_API_KEY:-}
 
       # Allow public bind inside Docker (required for container networking)
-      - RUSTY_gateway__allow_public_bind=true
+      - NEURO_gateway__allow_public_bind=true
       # Default gateway port inside container
-      - RUSTY_gateway__port=${RUSTY_GATEWAY_PORT:-42617}
+      - NEURO_gateway__port=${NEURO_GATEWAY_PORT:-42617}
       
     volumes:
       # Persist workspace and config (must match WORKDIR/HOME in Dockerfile)
-      - rusty-data:/rusty-data
+      - neuro-data:/neuro-data
       
     ports:
       # Gateway API port (override HOST_PORT if 42617 is taken)
-      - "${HOST_PORT:-42617}:${RUSTY_GATEWAY_PORT:-42617}"
+      - "${HOST_PORT:-42617}:${NEURO_GATEWAY_PORT:-42617}"
     
     # Resource limits
     deploy:
@@ -61,11 +61,11 @@ services:
     # Health check — uses lightweight status instead of full diagnostics.
     # For images with curl, prefer: curl -f http://localhost:42617/health
     healthcheck:
-      test: ["CMD", "rusty", "status", "--format=exit-code"]
+      test: ["CMD", "neuro", "status", "--format=exit-code"]
       interval: 60s
       timeout: 10s
       retries: 3
       start_period: 10s
 
 volumes:
-  rusty-data:
+  neuro-data:

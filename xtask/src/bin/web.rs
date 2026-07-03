@@ -20,7 +20,7 @@ use std::process::Command;
 use xtask::util::{repo_root, require_tool, run_cmd};
 
 #[derive(Parser, Debug)]
-#[command(name = "web", about = "Build the Rusty web dashboard")]
+#[command(name = "web", about = "Build the Neuro web dashboard")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -125,7 +125,7 @@ fn gen_api(web_dir: &Path, spec_path: &Path) -> Result<()> {
             .with_context(|| format!("create parent directory {}", parent.display()))?;
     }
 
-    let spec = serde_json::to_string(&rusty_gateway::openapi::build_spec())
+    let spec = serde_json::to_string(&neuro_gateway::openapi::build_spec())
         .context("serialize openapi spec to JSON")?;
     std::fs::write(spec_path, &spec)
         .with_context(|| format!("write openapi spec to {}", spec_path.display()))?;

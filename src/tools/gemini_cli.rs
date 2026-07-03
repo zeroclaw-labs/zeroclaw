@@ -1,1 +1,1 @@
-pub use rusty_tools::gemini_cli::*;
+pub use neuro_tools::gemini_cli::*;

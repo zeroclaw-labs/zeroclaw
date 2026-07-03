@@ -1,1 +1,1 @@
-pub use rusty_runtime::hooks::*;
+pub use neuro_runtime::hooks::*;

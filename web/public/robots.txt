@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://www.dimaneuron.github.io/rusty/sitemap.xml
+Sitemap: https://www.dimaneuron.github.io/neuro/sitemap.xml

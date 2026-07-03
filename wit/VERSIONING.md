@@ -3,7 +3,7 @@
 ```
 wit/
   VERSIONING.md       ← this file
-  v0/                 ← rusty:plugin@0.x (experimental → stable)
+  v0/                 ← neuro:plugin@0.x (experimental → stable)
     .frozen           ← created when v0 stabilizes; absent = experimental
     channel.wit
     logging.wit
@@ -12,7 +12,7 @@ wit/
     README.md
     tool.wit
     types.wit
-  v1/                 ← (future) breaking changes → rusty:plugin@1.0.0
+  v1/                 ← (future) breaking changes → neuro:plugin@1.0.0
 ```
 
 Each `vN/` directory maps to one WIT package major version. Minor bumps (0.2,
@@ -81,7 +81,7 @@ needed for items added via `@since`.
 
 **Targeting a new major version (e.g. V0 → V1):**
 
-1. Update the `package` declaration to `rusty:plugin@1.0.0`.
+1. Update the `package` declaration to `neuro:plugin@1.0.0`.
 2. Update import paths to reference the new interfaces.
 3. Adapt to any renamed/removed items per the V1 CHANGELOG entry.
 4. Recompile targeting `wasm32-wasip2`.

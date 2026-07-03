@@ -4,9 +4,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
-use rusty::tools::{Tool, ToolResult};
+use neuro::tools::{Tool, ToolResult};
 
-rusty_api::mock_tool_attribution!(EchoTool, CountingTool, FailingTool, RecordingTool);
+neuro_api::mock_tool_attribution!(EchoTool, CountingTool, FailingTool, RecordingTool);
 
 /// Simple tool that echoes its input argument.
 pub struct EchoTool;

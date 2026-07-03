@@ -450,7 +450,7 @@ interface TagsFieldProps {
 /**
  * Tags editor + the slash-command opt-in. The `slash` tag is surfaced as a
  * boolean toggle (it makes the skill a Discord slash command — see
- * dimaneuron/rusty#7490); `open-skills` is loader-managed and shown
+ * dimaneuron/neuro#7490); `open-skills` is loader-managed and shown
  * read-only. Everything else is an editable badge. The full tag list (including
  * `slash`/`open-skills`) is preserved on save.
  */

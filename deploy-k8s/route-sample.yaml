@@ -1,15 +1,15 @@
 apiVersion: route.openshift.io/v1
 kind: Route
 metadata:
-  name: rusty
-  namespace: rusty
+  name: neuro
+  namespace: neuro
   labels:
-    app.kubernetes.io/name: rusty
-    app.kubernetes.io/part-of: rusty
+    app.kubernetes.io/name: neuro
+    app.kubernetes.io/part-of: neuro
 spec:
   to:
     kind: Service
-    name: rusty
+    name: neuro
     weight: 100
   port:
     targetPort: gateway

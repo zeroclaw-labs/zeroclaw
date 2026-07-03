@@ -61,7 +61,7 @@ venv/
 *.pem
 credentials.json
 .worktrees/
-.rusty/*
+.neuro/*
 
 # Claude Code project settings (machine-specific directory config)
 .claude/settings.json

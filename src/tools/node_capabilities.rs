@@ -1,1 +1,1 @@
-pub use rusty_tools::node_capabilities::*;
+pub use neuro_tools::node_capabilities::*;

@@ -8,7 +8,7 @@
 //! Verifies sender/reply_target field contracts to prevent field swaps.
 
 use async_trait::async_trait;
-use rusty::channels::{Channel, ChannelMessage, SendMessage};
+use neuro::channels::{Channel, ChannelMessage, SendMessage};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ChannelMessage construction and field semantics
@@ -190,10 +190,10 @@ impl CapturingChannel {
     }
 }
 
-impl ::rusty_api::attribution::Attributable for CapturingChannel {
-    fn role(&self) -> ::rusty_api::attribution::Role {
-        ::rusty_api::attribution::Role::Channel(
-            ::rusty_api::attribution::ChannelKind::Webhook,
+impl ::neuro_api::attribution::Attributable for CapturingChannel {
+    fn role(&self) -> ::neuro_api::attribution::Role {
+        ::neuro_api::attribution::Role::Channel(
+            ::neuro_api::attribution::ChannelKind::Webhook,
         )
     }
     fn alias(&self) -> &str {

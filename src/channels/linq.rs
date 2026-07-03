@@ -1,1 +1,1 @@
-pub use rusty_channels::linq::*;
+pub use neuro_channels::linq::*;

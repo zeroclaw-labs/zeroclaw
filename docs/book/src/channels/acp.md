@@ -1,8 +1,8 @@
 # ACP: Agent Client Protocol
 
-**ACP** is a JSON-RPC 2.0 protocol over stdio that lets editors and IDEs drive a running Rusty agent as a session host. Newline-delimited JSON, lightweight, streamable, easy to wire to a subprocess.
+**ACP** is a JSON-RPC 2.0 protocol over stdio that lets editors and IDEs drive a running Neuro agent as a session host. Newline-delimited JSON, lightweight, streamable, easy to wire to a subprocess.
 
-Think of it as "LSP for agents": the editor launches `rusty acp`, sends prompts over stdin, and receives session updates on stdout.
+Think of it as "LSP for agents": the editor launches `neuro acp`, sends prompts over stdin, and receives session updates on stdout.
 
 ## What you'd use it for
 
@@ -13,7 +13,7 @@ Think of it as "LSP for agents": the editor launches `rusty acp`, sends prompts 
 
 ## Protocol shape: v1
 
-All messages are JSON-RPC 2.0 (newline-delimited). Rusty implements **protocol version 1**.
+All messages are JSON-RPC 2.0 (newline-delimited). Neuro implements **protocol version 1**.
 
 ### `initialize`
 
@@ -30,13 +30,13 @@ Handshake. Returns server capabilities.
       "sessionCapabilities": {"resume": {}, "close": {}}
     },
     "agentInfo": {
-      "name": "rusty-acp",
-      "title": "Rusty ACP",
+      "name": "neuro-acp",
+      "title": "Neuro ACP",
       "version": "0.7.x"
     },
     "authMethods": [],
     "_meta": {
-      "rusty": {
+      "neuro": {
         "defaultModel": "anthropic/claude-sonnet-4.6",
         "maxSessions": 10,
         "sessionTimeoutSecs": 3600
@@ -47,7 +47,7 @@ Handshake. Returns server capabilities.
 
 `loadSession: true` and `sessionCapabilities: {"resume": {}, "close": {}}` indicate that session persistence is active. If the SQLite store could not be opened at startup, all three are absent or false and `session/load`, `session/resume`, and `session/close` will return `SESSION_NOT_FOUND` errors.
 
-`_meta.rusty` carries Rusty-specific extension fields not in the base ACP spec. Clients that only implement the base spec can ignore this object.
+`_meta.neuro` carries Neuro-specific extension fields not in the base ACP spec. Clients that only implement the base spec can ignore this object.
 
 The server always responds `protocolVersion: 1`. If you send a client-side `protocolVersion: 0`, you still get `1` back, v0 clients will see parse errors on the new message shapes; see [version compatibility](#version-compatibility) below.
 
@@ -107,7 +107,7 @@ The `prompt` parameter accepts either a plain string or an array of content part
   }}
 ```
 
-`stopReason` is `"end_turn"` on normal completion and `"cancelled"` when the turn was interrupted by `session/cancel`. The ACP completion signal is `stopReason`; Rusty also includes the current final `content` string for existing clients.
+`stopReason` is `"end_turn"` on normal completion and `"cancelled"` when the turn was interrupted by `session/cancel`. The ACP completion signal is `stopReason`; Neuro also includes the current final `content` string for existing clients.
 
 Errors:
 
@@ -120,7 +120,7 @@ Errors:
 
 ### `session/update` notifications (agent → client)
 
-Rusty sends four kinds of `session/update` notification during a prompt turn. The discriminant is the `sessionUpdate` field inside `update`:
+Neuro sends four kinds of `session/update` notification during a prompt turn. The discriminant is the `sessionUpdate` field inside `update`:
 
 | `sessionUpdate` value | When emitted | Key fields |
 |---|---|---|
@@ -131,11 +131,11 @@ Rusty sends four kinds of `session/update` notification during a prompt turn. Th
 
 `toolCallId` on `tool_call` and `tool_call_update` are stable and correlated, the update completing a call carries the same `toolCallId` as the one that opened it.
 
-The `name` field on `tool_call_update` is a Rusty extension (not required by the base ACP spec). Clients can use it for display; it's safe to ignore.
+The `name` field on `tool_call_update` is a Neuro extension (not required by the base ACP spec). Clients can use it for display; it's safe to ignore.
 
 ### `session/request_permission` (agent → client, outbound request)
 
-When a tool requires user approval (via `always_ask` in the autonomy config, or the `ask_user`/`escalate_to_human` tools), Rusty issues a **JSON-RPC request** from agent to client. The client must reply with a result before the tool call proceeds.
+When a tool requires user approval (via `always_ask` in the autonomy config, or the `ask_user`/`escalate_to_human` tools), Neuro issues a **JSON-RPC request** from agent to client. The client must reply with a result before the tool call proceeds.
 
 ```json
 ← {"jsonrpc":"2.0","id":"zc-out-0","method":"session/request_permission","params":{
@@ -169,11 +169,11 @@ If the client never replies (crash, network drop, user closes IDE), the request 
 
 `ask_user` uses the same `session/request_permission` mechanism, mapping the question's `choices` to permission options. Free-form (no-choices) `ask_user` is not supported until the [ACP elicitation RFD](https://github.com/zed-industries/agent-client-protocol/blob/main/docs/rfds/elicitation.mdx) lands. Calling `ask_user` without `choices` on an ACP session fast-fails with a clear error.
 
-### `session/cancel` _(Rusty extension)_
+### `session/cancel` _(Neuro extension)_
 
-Abort an in-flight `session/prompt` turn. This method is a Rusty extension,
+Abort an in-flight `session/prompt` turn. This method is a Neuro extension,
 not part of the base ACP spec. If ACP later standardizes a conflicting
-`session/cancel`, Rusty will move its extension to `_meta/session/cancel`.
+`session/cancel`, Neuro will move its extension to `_meta/session/cancel`.
 
 **Cancel vs. stop:** `session/cancel` aborts an in-flight prompt turn and returns `stopReason: "cancelled"` with any streamed text accumulated up to the interrupt point. `session/stop` gracefully ends the session after the current turn completes, it waits for the turn to finish rather than interrupting it.
 
@@ -194,33 +194,33 @@ The canonical parameter is `sessionId`; `session_id` is accepted as a compatibil
 
 If no turn is active for the session, the cancel is a noop, it succeeds silently without error. This follows ACP notification semantics: notifications must not produce errors.
 
-### `session/stop` _(Rusty extension)_
+### `session/stop` _(Neuro extension)_
 
-Cleanly end a session. Not in the base ACP spec: Rusty-specific. If a future ACP spec revision adds `session/stop` with different semantics, this will be renamed `_meta/session/stop`.
+Cleanly end a session. Not in the base ACP spec: Neuro-specific. If a future ACP spec revision adds `session/stop` with different semantics, this will be renamed `_meta/session/stop`.
 
 ```json
 → {"jsonrpc":"2.0","id":4,"method":"session/stop","params":{"sessionId":"s-ab12cd"}}
 ← {"jsonrpc":"2.0","id":4,"result":{"sessionId": "s-ab12cd", "stopped":true}}
 ```
 
-### `session/update` (client → server) _(Rusty extension)_
+### `session/update` (client → server) _(Neuro extension)_
 
-Rusty also accepts inbound `session/update` (and the legacy `session/event` alias) notifications from the client for custom event injection. Not in the base ACP spec: Rusty-specific. If the ACP spec later defines an inbound `session/update` with different semantics, this will be renamed `_meta/session/update`.
+Neuro also accepts inbound `session/update` (and the legacy `session/event` alias) notifications from the client for custom event injection. Not in the base ACP spec: Neuro-specific. If the ACP spec later defines an inbound `session/update` with different semantics, this will be renamed `_meta/session/update`.
 
 ## Session persistence
 
-Rusty automatically persists ACP sessions to SQLite. No configuration is required, the store opens at `<workspace_dir>/sessions/acp-sessions.db` whenever `rusty acp` starts or a gateway WebSocket ACP connection is accepted. If the file cannot be created (read-only filesystem, bad permissions), the server falls back to in-memory-only sessions and `loadSession` reports `false` in the `initialize` response.
+Neuro automatically persists ACP sessions to SQLite. No configuration is required, the store opens at `<workspace_dir>/sessions/acp-sessions.db` whenever `neuro acp` starts or a gateway WebSocket ACP connection is accepted. If the file cannot be created (read-only filesystem, bad permissions), the server falls back to in-memory-only sessions and `loadSession` reports `false` in the `initialize` response.
 
 What is persisted:
 
 - Session metadata: `sessionId`, `workspaceDir`, `created_at`, `last_activity`
 - Full conversation history: every `ConversationMessage` written after each completed `session/prompt` turn, in one atomic transaction per turn
 
-Sessions survive process restarts. A session created in one `rusty acp` invocation can be loaded or resumed in a later one, as long as the same `workspace_dir` is in use (and therefore the same `acp-sessions.db` file).
+Sessions survive process restarts. A session created in one `neuro acp` invocation can be loaded or resumed in a later one, as long as the same `workspace_dir` is in use (and therefore the same `acp-sessions.db` file).
 
 Sessions are not automatically deleted. Use `session/close` to deactivate a session without deleting it, then `session/load` or `session/resume` to bring it back.
 
-### `session/load` _(Rusty extension)_
+### `session/load` _(Neuro extension)_
 
 Restore a previously persisted session with **full history replay**. The server seeds the agent with the stored conversation history, then streams that history back to the client as a sequence of `session/update` notifications before returning. The client receives the same update stream it would have seen had the session never ended.
 
@@ -247,7 +247,7 @@ Errors:
 | `-32602` `INVALID_PARAMS` | Session is already active, call `session/close` first |
 | `-32603` `INTERNAL_ERROR` | SQLite read failure |
 
-### `session/resume` _(Rusty extension)_
+### `session/resume` _(Neuro extension)_
 
 Restore a previously persisted session **without history replay**. The agent is seeded with the stored conversation history so it has full context for the next turn, but no `session/update` notifications are emitted. Use this when the client already has the history from a previous connection and only needs the agent state restored.
 
@@ -260,7 +260,7 @@ After `session/resume` returns, the session is active and ready to accept `sessi
 
 **Load vs. resume:** use `session/load` when reconnecting after an unexpected disconnect and the client needs to rebuild its UI from the stored history. Use `session/resume` when the client already has the history (e.g., it stored it locally) and only needs the server-side agent state restored.
 
-### `session/close` _(Rusty extension)_
+### `session/close` _(Neuro extension)_
 
 Deactivate an active session: cancels any in-flight turn, removes the session from the in-memory active set, and unregisters the ACP back-channel. The session record in the SQLite store is **not deleted**, the session can still be restored with `session/load` or `session/resume` later.
 
@@ -281,7 +281,7 @@ Returns `SESSION_NOT_FOUND` (`-32000`) if the session is not currently active (i
 
 `default_agent` is consulted when `session/new` omits `agentAlias` and more than one agent is configured; if it is absent and exactly one `[agents.<alias>]` entry exists, that agent is auto-selected.
 
-When running `rusty acp` as a subprocess, the command starts the server unconditionally. When running as a daemon, the gateway exposes ACP over WebSocket at `/acp` with no additional config required.
+When running `neuro acp` as a subprocess, the command starts the server unconditionally. When running as a daemon, the gateway exposes ACP over WebSocket at `/acp` with no additional config required.
 
 ## Running
 
@@ -292,7 +292,7 @@ When running `rusty acp` as a subprocess, the command starts the server uncondit
 #### sh
 
 ```sh
-rusty acp
+neuro acp
 ```
 
 </div>
@@ -301,33 +301,33 @@ The binary reads stdin, writes stdout, exits on EOF.
 
 **Via the daemon gateway (remote or same-host):**
 
-Start the daemon normally. The gateway always exposes ACP over WebSocket at `/acp`, no extra config flag is required. Clients connect directly, or through `rusty-acp-bridge`, which bridges the stdio ACP protocol to the gateway WebSocket:
+Start the daemon normally. The gateway always exposes ACP over WebSocket at `/acp`, no extra config flag is required. Clients connect directly, or through `neuro-acp-bridge`, which bridges the stdio ACP protocol to the gateway WebSocket:
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-rusty-acp-bridge
+neuro-acp-bridge
 ```
 
 </div>
 
-The bridge reads the gateway address and auth token from the same config as the daemon. When the daemon runs with a non-default config directory (e.g. `--config-dir /tmp/rusty`), point the bridge at the same directory:
+The bridge reads the gateway address and auth token from the same config as the daemon. When the daemon runs with a non-default config directory (e.g. `--config-dir /tmp/neuro`), point the bridge at the same directory:
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-rusty-acp-bridge --config-dir /tmp/rusty
+neuro-acp-bridge --config-dir /tmp/neuro
 # or equivalently:
-rusty-acp-bridge --config-dir=/tmp/rusty
+neuro-acp-bridge --config-dir=/tmp/neuro
 ```
 
 </div>
 
-You can also supply the bearer token directly via `RUSTY_ACP_BRIDGE_TOKEN` if you prefer not to rely on the cached token file.
+You can also supply the bearer token directly via `NEURO_ACP_BRIDGE_TOKEN` if you prefer not to rely on the cached token file.
 
 ## Version compatibility
 
@@ -362,12 +362,12 @@ This separation ensures that ephemeral coding-assist conversations do not pollut
 
 ## Code reference
 
-- ACP server: `crates/rusty-channels/src/orchestrator/acp_server.rs`
-- ACP back-channel: `crates/rusty-channels/src/acp_channel.rs`
-- Session store (SQLite): `crates/rusty-infra/src/acp_session_store.rs`
-- Gateway ACP-over-WebSocket endpoint: `crates/rusty-gateway/src/acp.rs`
-- Per-session path enforcement: `crates/rusty-config/src/policy.rs` (`SecurityPolicy::from_config`), `crates/rusty-runtime/src/agent/agent.rs` (`from_config_with_session_cwd_and_mcp`)
-- OS-level sandbox detection/backends: `crates/rusty-runtime/src/security/detect.rs`, `landlock.rs`, `bubblewrap.rs`, `seatbelt.rs`
+- ACP server: `crates/neuro-channels/src/orchestrator/acp_server.rs`
+- ACP back-channel: `crates/neuro-channels/src/acp_channel.rs`
+- Session store (SQLite): `crates/neuro-infra/src/acp_session_store.rs`
+- Gateway ACP-over-WebSocket endpoint: `crates/neuro-gateway/src/acp.rs`
+- Per-session path enforcement: `crates/neuro-config/src/policy.rs` (`SecurityPolicy::from_config`), `crates/neuro-runtime/src/agent/agent.rs` (`from_config_with_session_cwd_and_mcp`)
+- OS-level sandbox detection/backends: `crates/neuro-runtime/src/security/detect.rs`, `landlock.rs`, `bubblewrap.rs`, `seatbelt.rs`
 
 ## See also
 

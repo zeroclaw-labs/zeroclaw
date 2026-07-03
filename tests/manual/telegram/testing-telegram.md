@@ -1,6 +1,6 @@
 # Telegram Integration Testing Guide
 
-This guide covers testing the Telegram channel integration for Rusty.
+This guide covers testing the Telegram channel integration for Neuro.
 
 ## 🚀 Quick Start
 
@@ -65,7 +65,7 @@ After running automated tests, perform these manual checks:
 1. **Basic messaging**
 
     ```bash
-    rusty channel start
+    neuro channel start
     ```
 
     - Send "Hello bot!" in Telegram
@@ -86,7 +86,7 @@ After running automated tests, perform these manual checks:
 3. **Unauthorized user blocking**
 
     ```toml
-    # Edit ~/.rusty/config.toml
+    # Edit ~/.neuro/config.toml
     allowed_users = ["999999999"]
     ```
 
@@ -104,7 +104,7 @@ After running automated tests, perform these manual checks:
 5. **Mention-only mode (group chats)**
 
     ```toml
-    # Edit ~/.rusty/config.toml
+    # Edit ~/.neuro/config.toml
     [channels.telegram]
     mention_only = true
     ```
@@ -119,7 +119,7 @@ After running automated tests, perform these manual checks:
 6. **Error logging**
 
     ```bash
-    RUST_LOG=debug rusty channel start
+    RUST_LOG=debug neuro channel start
     ```
 
     - Check for unexpected errors
@@ -128,7 +128,7 @@ After running automated tests, perform these manual checks:
 6. **Health check timeout**
 
     ```bash
-    time rusty channel doctor
+    time neuro channel doctor
     ```
 
     - Verify: Completes in <5 seconds
@@ -159,7 +159,7 @@ Solution: Check user allowlist
   1. Send message to bot
   2. Check logs for user_id
   3. Update config: allowed_users = ["YOUR_ID"]
-  4. Run: rusty config set channels.telegram.default.allowed-users '["YOUR_ID"]'
+  4. Run: neuro config set channels.telegram.default.allowed-users '["YOUR_ID"]'
 ```
 
 **Issue: Message splitting not working**
@@ -179,14 +179,14 @@ Solution: Verify code changes
 ./tests/telegram/test_telegram_integration.sh
 
 # 2. Configure Telegram
-rusty config set channels.telegram.default.bot-token <token>      # from @BotFather
-rusty config set channels.telegram.default.allowed-users '["<your-id>"]'
+neuro config set channels.telegram.default.bot-token <token>      # from @BotFather
+neuro config set channels.telegram.default.allowed-users '["<your-id>"]'
 
 # 3. Verify health
-rusty channel doctor
+neuro channel doctor
 
 # 4. Start channel
-rusty channel start
+neuro channel start
 
 # 5. Send test message in Telegram
 ```
@@ -201,7 +201,7 @@ rusty channel start
 ./tests/telegram/test_telegram_integration.sh
 
 # 3. Manual smoke test
-rusty channel start
+neuro channel start
 # Send message in Telegram
 ```
 
@@ -221,10 +221,10 @@ for i in {1..100}; do
 done
 
 # 3. Monitor logs
-RUST_LOG=info rusty daemon
+RUST_LOG=info neuro daemon
 
 # 4. Check metrics
-rusty status
+neuro status
 ```
 
 ## 📊 Performance Benchmarks
@@ -233,11 +233,11 @@ Expected values after all fixes:
 
 | Metric                 | Expected   | How to Measure                   |
 | ---------------------- | ---------- | -------------------------------- |
-| Health check time      | <5s        | `time rusty channel doctor`   |
+| Health check time      | <5s        | `time neuro channel doctor`   |
 | First response time    | <3s        | Time from sending to receiving   |
 | Message split overhead | <50ms      | Check logs for timing            |
-| Memory usage           | <10MB      | `ps aux \| grep rusty`        |
-| Binary size            | ~3-4MB     | `ls -lh target/release/rusty` |
+| Memory usage           | <10MB      | `ps aux \| grep neuro`        |
+| Binary size            | ~3-4MB     | `ls -lh target/release/neuro` |
 | Unit test coverage     | 61/61 pass | `cargo test telegram --lib`      |
 
 ## 🐛 Debugging Failed Tests
@@ -259,14 +259,14 @@ cargo test telegram --lib -- --ignored
 
 ```bash
 # Maximum logging
-RUST_LOG=trace rusty channel start
+RUST_LOG=trace neuro channel start
 
 # Check Telegram API directly
 curl "https://api.telegram.org/bot<TOKEN>/getMe"
 curl "https://api.telegram.org/bot<TOKEN>/getUpdates"
 
 # Validate config
-cat ~/.rusty/config.toml | grep -A 3 "\[channels_config.telegram\]"
+cat ~/.neuro/config.toml | grep -A 3 "\[channels_config.telegram\]"
 ```
 
 ### Debug Build Issues
@@ -336,15 +336,15 @@ git revert <commit-hash>
 cargo build --release
 
 # 4. Restart service
-rusty service restart
+neuro service restart
 
 # 5. Verify
-rusty channel doctor
+neuro channel doctor
 ```
 
 ## 📚 Additional Resources
 
 - [Telegram Bot API Documentation](https://core.telegram.org/bots/api)
-- [Rusty Main README](../../../README.md)
+- [Neuro Main README](../../../README.md)
 - [Contributing Guide](../../../CONTRIBUTING.md)
-- [Issue Tracker](https://github.com/dimaneuron/rusty/issues)
+- [Issue Tracker](https://github.com/dimaneuron/neuro/issues)

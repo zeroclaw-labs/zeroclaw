@@ -1,13 +1,13 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: rusty-config
-  namespace: rusty
+  name: neuro-config
+  namespace: neuro
   labels:
-    app.kubernetes.io/name: rusty
-    app.kubernetes.io/part-of: rusty
+    app.kubernetes.io/name: neuro
+    app.kubernetes.io/part-of: neuro
 data:
-  # workspace / data location is set via RUSTY_DATA_DIR on the pod's
+  # workspace / data location is set via NEURO_DATA_DIR on the pod's
   # env, not inside config.toml — see deployment.yaml.
   config.toml: |
     schema_version = 3
@@ -37,4 +37,4 @@ data:
     host = "[::]"
     allow_public_bind = true
     require_pairing = true
-    web_dist_dir = "/usr/share/rustylabs/web/dist"
+    web_dist_dir = "/usr/share/neurolabs/web/dist"

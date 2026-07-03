@@ -1,6 +1,6 @@
 # Philosophy
 
-Rusty is built on four opinions, in priority order.
+Neuro is built on four opinions, in priority order.
 
 - [You own it](./you-own-it.md) is the foundational constraint.
 - [Security-first, with escape hatches](./security-first.md) follows from local-first.

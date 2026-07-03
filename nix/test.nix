@@ -1,4 +1,4 @@
-# NixOS test for `services.rusty.instances.<name>`.
+# NixOS test for `services.neuro.instances.<name>`.
 #
 # Run via the standard nixosTest entry point:
 #
@@ -12,9 +12,9 @@
 # builder.
 #
 # Asserts:
-#   1. Two instances declared in `services.rusty.instances` produce two
-#      `rusty-<name>.service` units that both reach `active` within 30 s.
-#   2. Each instance has its own state directory under `/var/lib/rusty-<name>`,
+#   1. Two instances declared in `services.neuro.instances` produce two
+#      `neuro-<name>.service` units that both reach `active` within 30 s.
+#   2. Each instance has its own state directory under `/var/lib/neuro-<name>`,
 #      owned by its own per-instance system user.
 #   3. The two per-instance UIDs are distinct (multi-instance isolation).
 #   4. `${dataDir}/config.toml` exists, mode 0600, owned by the per-instance
@@ -26,8 +26,8 @@
 #      `BOT_TOKEN=secret-from-env-file` produces a `config.toml` whose
 #      `bot_token` field is the literal `secret-from-env-file`, not the
 #      placeholder.
-#   7. A `dataDir` outside `/var/lib/<basename>` (e.g. `/srv/rusty-srv`
-#      or `/var/lib/rusty/nested`) is created at the configured path
+#   7. A `dataDir` outside `/var/lib/<basename>` (e.g. `/srv/neuro-srv`
+#      or `/var/lib/neuro/nested`) is created at the configured path
 #      with the correct ownership, and the unit starts cleanly. Regression
 #      guard for the previous `StateDirectory = baseNameOf dataDir` shape
 #      that silently created the wrong directory.
@@ -35,8 +35,8 @@
 #      `createUser = false`, matching the documented "bring your own user"
 #      contract.
 #
-# A no-op stub binary stands in for the real `rusty daemon` so the test
-# does not depend on a working Rusty build. The stub validates everything
+# A no-op stub binary stands in for the real `neuro daemon` so the test
+# does not depend on a working Neuro build. The stub validates everything
 # we need from the *module*: unit generation, file rendering, user creation,
 # hardening defaults.
 {
@@ -44,40 +44,40 @@
 }:
 
 let
-  # Stub `rusty` binary: ignore arguments, sleep forever so systemd's
+  # Stub `neuro` binary: ignore arguments, sleep forever so systemd's
   # Type=simple treats the unit as active.
-  rustyStub = pkgs.writeShellApplication {
-    name = "rusty";
+  neuroStub = pkgs.writeShellApplication {
+    name = "neuro";
     text = ''
       # Ignore the daemon argument; just stay alive.
       exec sleep infinity
     '';
   };
 
-  # Wrap the script so `${cfg.package}/bin/rusty` resolves to it, and so
+  # Wrap the script so `${cfg.package}/bin/neuro` resolves to it, and so
   # `lib.getExe` (which reads `meta.mainProgram`) finds a single binary.
   stubPackage =
-    pkgs.runCommand "rusty-stub"
+    pkgs.runCommand "neuro-stub"
       {
-        meta.mainProgram = "rusty";
+        meta.mainProgram = "neuro";
       }
       ''
         mkdir -p $out/bin
-        cp ${rustyStub}/bin/rusty $out/bin/rusty
+        cp ${neuroStub}/bin/neuro $out/bin/neuro
       '';
 
   moduleUnderTest = ./module.nix;
 
 in
 {
-  name = "rusty-module";
+  name = "neuro-module";
 
   nodes.machine =
     { pkgs, ... }:
     {
       imports = [ moduleUnderTest ];
 
-      services.rusty.instances.test = {
+      services.neuro.instances.test = {
         package = stubPackage;
         settings = {
           default_provider = "anthropic";
@@ -91,7 +91,7 @@ in
         };
       };
 
-      services.rusty.instances.other = {
+      services.neuro.instances.other = {
         package = stubPackage;
         settings = {
           default_provider = "anthropic";
@@ -102,14 +102,14 @@ in
       # Third instance exercises the `$VAR` secret path: `bot_token` is
       # the literal placeholder in `settings`; an `environmentFile`
       # provides `BOT_TOKEN=...`; the unit's ExecStartPre envsubst step
-      # is expected to expand it on disk under `/var/lib/rusty-secret/`.
-      environment.etc."rusty-secret-env".text = ''
+      # is expected to expand it on disk under `/var/lib/neuro-secret/`.
+      environment.etc."neuro-secret-env".text = ''
         BOT_TOKEN=secret-from-env-file
       '';
 
-      services.rusty.instances.secret = {
+      services.neuro.instances.secret = {
         package = stubPackage;
-        environmentFile = "/etc/rusty-secret-env";
+        environmentFile = "/etc/neuro-secret-env";
         settings = {
           default_provider = "anthropic";
           channels.telegram = {
@@ -123,10 +123,10 @@ in
       # Fourth instance exercises a non-`/var/lib/<basename>` `dataDir`.
       # Under the previous `StateDirectory = baseNameOf dataDir` shape
       # systemd would have created `/var/lib/srv-test` and the unit's
-      # WorkingDirectory= would have pointed at the absent `/srv/rusty-srv`.
-      services.rusty.instances.srv-test = {
+      # WorkingDirectory= would have pointed at the absent `/srv/neuro-srv`.
+      services.neuro.instances.srv-test = {
         package = stubPackage;
-        dataDir = "/srv/rusty-srv";
+        dataDir = "/srv/neuro-srv";
         settings = {
           default_provider = "anthropic";
         };
@@ -135,12 +135,12 @@ in
       # Fifth instance shares the `test` user/group but does not ask the
       # module to create them again. This is the documented shared-user
       # contract and should not trip the eval-time uniqueness assertion.
-      services.rusty.instances.shared-user = {
+      services.neuro.instances.shared-user = {
         package = stubPackage;
-        user = "rusty-test";
-        group = "rusty-test";
+        user = "neuro-test";
+        group = "neuro-test";
         createUser = false;
-        dataDir = "/var/lib/rusty-shared-user";
+        dataDir = "/var/lib/neuro-shared-user";
         settings = {
           default_provider = "anthropic";
         };
@@ -158,53 +158,53 @@ in
     machine.start()
 
     with subtest("both instances start within 30 s"):
-        machine.wait_for_unit("rusty-test.service", timeout=30)
-        machine.wait_for_unit("rusty-other.service", timeout=30)
+        machine.wait_for_unit("neuro-test.service", timeout=30)
+        machine.wait_for_unit("neuro-other.service", timeout=30)
 
     with subtest("each instance has its own dataDir owned by its own user"):
-        machine.succeed("test -d /var/lib/rusty-test")
-        machine.succeed("test -d /var/lib/rusty-other")
-        owner_test = machine.succeed("stat -c '%U' /var/lib/rusty-test").strip()
-        owner_other = machine.succeed("stat -c '%U' /var/lib/rusty-other").strip()
-        assert owner_test == "rusty-test", f"expected rusty-test, got {owner_test}"
-        assert owner_other == "rusty-other", f"expected rusty-other, got {owner_other}"
+        machine.succeed("test -d /var/lib/neuro-test")
+        machine.succeed("test -d /var/lib/neuro-other")
+        owner_test = machine.succeed("stat -c '%U' /var/lib/neuro-test").strip()
+        owner_other = machine.succeed("stat -c '%U' /var/lib/neuro-other").strip()
+        assert owner_test == "neuro-test", f"expected neuro-test, got {owner_test}"
+        assert owner_other == "neuro-other", f"expected neuro-other, got {owner_other}"
 
     with subtest("UIDs are distinct (multi-instance isolation)"):
-        uid_test = machine.succeed("id -u rusty-test").strip()
-        uid_other = machine.succeed("id -u rusty-other").strip()
+        uid_test = machine.succeed("id -u neuro-test").strip()
+        uid_other = machine.succeed("id -u neuro-other").strip()
         assert uid_test != uid_other, f"both instances share UID {uid_test}"
 
     with subtest("config.toml exists with mode 0600 and correct owner"):
-        machine.succeed("test -f /var/lib/rusty-test/config.toml")
-        mode = machine.succeed("stat -c '%a' /var/lib/rusty-test/config.toml").strip()
-        owner = machine.succeed("stat -c '%U:%G' /var/lib/rusty-test/config.toml").strip()
+        machine.succeed("test -f /var/lib/neuro-test/config.toml")
+        mode = machine.succeed("stat -c '%a' /var/lib/neuro-test/config.toml").strip()
+        owner = machine.succeed("stat -c '%U:%G' /var/lib/neuro-test/config.toml").strip()
         assert mode == "600", f"expected 600, got {mode}"
-        assert owner == "rusty-test:rusty-test", f"unexpected owner {owner}"
+        assert owner == "neuro-test:neuro-test", f"unexpected owner {owner}"
 
     with subtest("rendered TOML round-trips through a parser"):
         model = machine.succeed(
-            "yq -p toml -o json '.default_model' /var/lib/rusty-test/config.toml"
+            "yq -p toml -o json '.default_model' /var/lib/neuro-test/config.toml"
         ).strip().strip('"')
         assert model == "claude-sonnet-4-6", f"expected claude-sonnet-4-6, got {model}"
 
         other_model = machine.succeed(
-            "yq -p toml -o json '.default_model' /var/lib/rusty-other/config.toml"
+            "yq -p toml -o json '.default_model' /var/lib/neuro-other/config.toml"
         ).strip().strip('"')
         assert other_model == "claude-haiku-4-6", f"expected claude-haiku-4-6, got {other_model}"
 
     with subtest("hardening defaults applied (ProtectSystem=strict)"):
         out = machine.succeed(
-            "systemctl show -p ProtectSystem rusty-test.service"
+            "systemctl show -p ProtectSystem neuro-test.service"
         ).strip()
         assert out == "ProtectSystem=strict", (
             f"hardening defaults not applied: {out!r}"
         )
 
     with subtest("$VAR secret expansion: bot_token resolved from environmentFile"):
-        machine.wait_for_unit("rusty-secret.service", timeout=30)
+        machine.wait_for_unit("neuro-secret.service", timeout=30)
         rendered = machine.succeed(
             "yq -p toml -o json '.channels.telegram.bot_token' "
-            "/var/lib/rusty-secret/config.toml"
+            "/var/lib/neuro-secret/config.toml"
         ).strip().strip('"')
         assert rendered == "secret-from-env-file", (
             f"envsubst did not resolve $BOT_TOKEN — config.toml has {rendered!r}"
@@ -212,34 +212,34 @@ in
         # The build-time copy in /nix/store must still contain the literal
         # placeholder; otherwise the secret would be world-readable.
         nix_store_copy = machine.succeed(
-            "systemctl show -p ExecStartPre rusty-secret.service"
+            "systemctl show -p ExecStartPre neuro-secret.service"
         )
         assert "/nix/store/" in nix_store_copy, (
             "ExecStartPre is not pointing at a /nix/store source"
         )
 
     with subtest("non-/var/lib dataDir: directory created at the configured path"):
-        machine.wait_for_unit("rusty-srv-test.service", timeout=30)
-        machine.succeed("test -d /srv/rusty-srv")
-        owner_srv = machine.succeed("stat -c '%U:%G' /srv/rusty-srv").strip()
-        assert owner_srv == "rusty-srv-test:rusty-srv-test", (
+        machine.wait_for_unit("neuro-srv-test.service", timeout=30)
+        machine.succeed("test -d /srv/neuro-srv")
+        owner_srv = machine.succeed("stat -c '%U:%G' /srv/neuro-srv").strip()
+        assert owner_srv == "neuro-srv-test:neuro-srv-test", (
             f"unexpected owner {owner_srv}"
         )
         # Regression guard: the old StateDirectory=baseNameOf shape would
-        # have created /var/lib/rusty-srv (matching the basename) instead
-        # of the configured /srv/rusty-srv path.
-        machine.fail("test -d /var/lib/rusty-srv")
-        machine.succeed("test -f /srv/rusty-srv/config.toml")
+        # have created /var/lib/neuro-srv (matching the basename) instead
+        # of the configured /srv/neuro-srv path.
+        machine.fail("test -d /var/lib/neuro-srv")
+        machine.succeed("test -f /srv/neuro-srv/config.toml")
 
     with subtest("shared user is allowed when createUser=false"):
-        machine.wait_for_unit("rusty-shared-user.service", timeout=30)
-        machine.succeed("test -d /var/lib/rusty-shared-user")
+        machine.wait_for_unit("neuro-shared-user.service", timeout=30)
+        machine.succeed("test -d /var/lib/neuro-shared-user")
         owner_shared = machine.succeed(
-            "stat -c '%U:%G' /var/lib/rusty-shared-user"
+            "stat -c '%U:%G' /var/lib/neuro-shared-user"
         ).strip()
-        assert owner_shared == "rusty-test:rusty-test", (
+        assert owner_shared == "neuro-test:neuro-test", (
             f"unexpected owner {owner_shared}"
         )
-        machine.succeed("test -f /var/lib/rusty-shared-user/config.toml")
+        machine.succeed("test -f /var/lib/neuro-shared-user/config.toml")
   '';
 }

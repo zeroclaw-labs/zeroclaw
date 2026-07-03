@@ -9,9 +9,9 @@
 
 use std::sync::Arc;
 
-use rusty::memory::sqlite::SqliteMemory;
-use rusty::memory::traits::{Memory, MemoryCategory};
-use rusty::providers::ToolCall;
+use neuro::memory::sqlite::SqliteMemory;
+use neuro::memory::traits::{Memory, MemoryCategory};
+use neuro::providers::ToolCall;
 
 use crate::support::helpers::{build_agent_with_sqlite_memory, text_response, tool_response};
 use crate::support::{CountingTool, EchoTool, MockModelProvider};
@@ -246,14 +246,14 @@ async fn agent_handles_interleaved_tools_and_text() {
 /// Agent survives large tool output (truncation should kick in).
 #[tokio::test]
 async fn agent_survives_large_tool_output() {
-    use rusty::tools::{Tool, ToolResult};
+    use neuro::tools::{Tool, ToolResult};
 
     /// Tool that returns a very large output.
     struct LargeOutputTool;
 
-    impl ::rusty_api::attribution::Attributable for LargeOutputTool {
-        fn role(&self) -> ::rusty_api::attribution::Role {
-            ::rusty_api::attribution::Role::Tool(::rusty_api::attribution::ToolKind::Plugin)
+    impl ::neuro_api::attribution::Attributable for LargeOutputTool {
+        fn role(&self) -> ::neuro_api::attribution::Role {
+            ::neuro_api::attribution::Role::Tool(::neuro_api::attribution::ToolKind::Plugin)
         }
         fn alias(&self) -> &str {
             <Self as Tool>::name(self)
@@ -405,7 +405,7 @@ async fn consolidation_extracts_facts_to_memory() {
         r#"{"history_entry": "User shared project deadline info", "memory_update": "Project deadline is April 15th 2026"}"#,
     )]);
 
-    let result = rusty::memory::consolidation::consolidate_turn(
+    let result = neuro::memory::consolidation::consolidate_turn(
         &model_provider,
         "test-model",
         None,
@@ -437,7 +437,7 @@ async fn memory_survives_rapid_consolidation() {
             r#"{{"history_entry": "Turn {i} conversation", "memory_update": null}}"#,
         ))]);
 
-        let _ = rusty::memory::consolidation::consolidate_turn(
+        let _ = neuro::memory::consolidation::consolidate_turn(
             &model_provider,
             "test-model",
             None,
@@ -467,9 +467,9 @@ async fn memory_survives_rapid_consolidation() {
 /// SQLite session backend stores and loads messages correctly.
 #[tokio::test]
 async fn session_backend_persists_messages() {
-    use rusty::channels::session_backend::SessionBackend;
-    use rusty::channels::session_sqlite::SqliteSessionBackend;
-    use rusty::providers::traits::ChatMessage;
+    use neuro::channels::session_backend::SessionBackend;
+    use neuro::channels::session_sqlite::SqliteSessionBackend;
+    use neuro::providers::traits::ChatMessage;
 
     let tmp = tempfile::TempDir::new().unwrap();
     let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
@@ -489,8 +489,8 @@ async fn session_backend_persists_messages() {
 /// Session state transitions work correctly.
 #[tokio::test]
 async fn session_state_transitions() {
-    use rusty::channels::session_backend::SessionBackend;
-    use rusty::channels::session_sqlite::SqliteSessionBackend;
+    use neuro::channels::session_backend::SessionBackend;
+    use neuro::channels::session_sqlite::SqliteSessionBackend;
 
     let tmp = tempfile::TempDir::new().unwrap();
     let backend = SqliteSessionBackend::new(tmp.path()).unwrap();
@@ -500,7 +500,7 @@ async fn session_state_transitions() {
     assert!(state.is_none(), "Initial state should be absent");
 
     // Create the session row by appending a message (set_session_state only UPDATEs)
-    use rusty::providers::traits::ChatMessage;
+    use neuro::providers::traits::ChatMessage;
     let msg = ChatMessage::user("hello".to_string());
     backend.append("test_session", &msg).unwrap();
 

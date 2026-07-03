@@ -9,30 +9,30 @@ webhooks, the web dashboard, and remote REST consumers.
 
 Each data directory gets its own endpoint, so multiple daemon instances on the
 same machine do not collide. The data dir is derived from the config dir
-(`--config-dir` / `RUSTY_CONFIG_DIR`, or `RUSTY_DATA_DIR`).
+(`--config-dir` / `NEURO_CONFIG_DIR`, or `NEURO_DATA_DIR`).
 
 | OS | Default endpoint |
 |---|---|
 | Linux | `<data_dir>/daemon.sock` (Unix domain socket) |
 | macOS | `<data_dir>/daemon.sock` (Unix domain socket) |
-| Windows | `\\.\pipe\rusty-<hash>` where `<hash>` is derived from `data_dir` |
+| Windows | `\\.\pipe\neuro-<hash>` where `<hash>` is derived from `data_dir` |
 
-Override with the `RUSTY_SOCKET` environment variable on either platform:
+Override with the `NEURO_SOCKET` environment variable on either platform:
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-export RUSTY_SOCKET=/tmp/my-rusty.sock
-rusty daemon
+export NEURO_SOCKET=/tmp/my-neuro.sock
+neuro daemon
 ```
 
 #### PowerShell
 
 ```powershell
-$env:RUSTY_SOCKET = '\\.\pipe\my-rusty'
-rusty daemon
+$env:NEURO_SOCKET = '\\.\pipe\my-neuro'
+neuro daemon
 ```
 
 </div>
@@ -100,7 +100,7 @@ Event types: `agent_message_chunk`, `agent_thought_chunk`, `tool_call`,
 
 ## Ephemeral mode
 
-`rusty daemon --ephemeral` tracks connected clients and self-terminates
+`neuro daemon --ephemeral` tracks connected clients and self-terminates
 when the last one disconnects (after a 1-second grace period). A reconnect
 during the grace period cancels the shutdown. The daemon will not exit until
 at least one client has connected.
@@ -125,7 +125,7 @@ Start the daemon in one terminal:
 #### sh
 
 ```sh
-rusty daemon
+neuro daemon
 ```
 
 </div>
@@ -137,7 +137,7 @@ In a second terminal on Unix, connect with `socat`:
 #### sh
 
 ```sh
-socat READLINE UNIX-CONNECT:~/.rusty/data/daemon.sock
+socat READLINE UNIX-CONNECT:~/.neuro/data/daemon.sock
 ```
 
 </div>
@@ -154,7 +154,7 @@ On Windows, use any named-pipe client (PowerShell `[System.IO.Pipes.NamedPipeCli
 
 ## Internals
 
-The dispatch layer lives in `crates/rusty-runtime/src/rpc/`:
+The dispatch layer lives in `crates/neuro-runtime/src/rpc/`:
 
 | File | Role |
 |---|---|

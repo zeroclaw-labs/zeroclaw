@@ -1,5 +1,5 @@
 #[allow(unused_imports)]
-pub use rusty_runtime::rag::*;
+pub use neuro_runtime::rag::*;
 
 #[cfg(test)]
 mod tests {

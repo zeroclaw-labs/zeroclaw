@@ -1,6 +1,6 @@
 # Privacy and PII Discipline
 
-Rusty artifacts are public, git history, releases, fixtures, snapshots, the docs book, every rendered locale. Anything you commit ships with the project forever. Treat privacy as a merge gate, not best-effort.
+Neuro artifacts are public, git history, releases, fixtures, snapshots, the docs book, every rendered locale. Anything you commit ships with the project forever. Treat privacy as a merge gate, not best-effort.
 
 ## Never commit any of these
 
@@ -21,17 +21,17 @@ Test fixtures, examples, error messages, and snapshots use generic project-scope
 
 | Use case | Examples |
 |---|---|
-| Actor labels | `rusty_user`, `rusty_operator`, `rusty_maintainer`, `test_user`, `user_a`, `project_bot` |
-| Service / runtime labels | `rusty_bot`, `rusty_service`, `rusty_runtime`, `rusty_node` |
-| Environment labels | `rusty_project`, `rusty_workspace`, `rusty_channel` |
+| Actor labels | `neuro_user`, `neuro_operator`, `neuro_maintainer`, `test_user`, `user_a`, `project_bot` |
+| Service / runtime labels | `neuro_bot`, `neuro_service`, `neuro_runtime`, `neuro_node` |
+| Environment labels | `neuro_project`, `neuro_workspace`, `neuro_channel` |
 | Hostnames | `example.com`, `host.invalid`, `192.0.2.x` (RFC 5737 documentation range) |
-| Email addresses | `user@example.com`, `bot@rusty.invalid` |
+| Email addresses | `user@example.com`, `bot@neuro.invalid` |
 
 Test names, assertion messages, and fixture content stay impersonal and system-focused: avoid first-person language and identity-specific framing.
 
 ## When you have to reference identity
 
-If a test or doc genuinely needs a role-shaped identity, use Rusty-scoped roles only: `RustyAgent`, `RustyOperator`, `RustyMaintainer`. Don't borrow real names, even pseudonyms: pseudonyms drift back into being real over time.
+If a test or doc genuinely needs a role-shaped identity, use Neuro-scoped roles only: `NeuroAgent`, `NeuroOperator`, `NeuroMaintainer`. Don't borrow real names, even pseudonyms: pseudonyms drift back into being real over time.
 
 GitHub `@`-mentions in PR/issue comments are different: addressing a contributor by their handle is how you talk to people on GitHub, and `@WareWolf-MoonWall` is not a privacy violation. The rule is about **content stored in the repo** (code, tests, fixtures, docs), not about conversation in PR/issue threads.
 

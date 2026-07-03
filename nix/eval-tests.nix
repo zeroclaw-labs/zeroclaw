@@ -8,17 +8,17 @@ let
   lib = pkgs.lib;
 
   stubPackage =
-    pkgs.runCommand "rusty-eval-stub"
+    pkgs.runCommand "neuro-eval-stub"
       {
-        meta.mainProgram = "rusty";
+        meta.mainProgram = "neuro";
       }
       ''
         mkdir -p $out/bin
-        cat > $out/bin/rusty <<'EOF'
+        cat > $out/bin/neuro <<'EOF'
         #!${pkgs.runtimeShell}
         exit 0
         EOF
-        chmod +x $out/bin/rusty
+        chmod +x $out/bin/neuro
       '';
 
   mkInstance =
@@ -44,7 +44,7 @@ let
           system.stateVersion = "26.05";
         }
         {
-          services.rusty.instances = instances;
+          services.neuro.instances = instances;
         }
       ];
     }).config;
@@ -81,29 +81,29 @@ in
 {
   duplicateCreatedUsersFail = assertFailsWith "duplicate created users" "same `user` while also setting `createUser = true`" {
     first = mkInstance {
-      user = "rusty-shared";
+      user = "neuro-shared";
     };
     second = mkInstance {
-      user = "rusty-shared";
+      user = "neuro-shared";
     };
   };
 
   sharedUserWithSingleCreatorPasses = assertPasses "shared user with one creator" {
     owner = mkInstance { };
     shared = mkInstance {
-      user = "rusty-owner";
-      group = "rusty-owner";
+      user = "neuro-owner";
+      group = "neuro-owner";
       createUser = false;
-      dataDir = "/var/lib/rusty-shared";
+      dataDir = "/var/lib/neuro-shared";
     };
   };
 
   distinctCreatedUsersMayShareGroup = assertPasses "distinct created users sharing group" {
     first = mkInstance {
-      group = "rusty-shared-group";
+      group = "neuro-shared-group";
     };
     second = mkInstance {
-      group = "rusty-shared-group";
+      group = "neuro-shared-group";
     };
   };
 }

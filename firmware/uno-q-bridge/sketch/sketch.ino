@@ -1,4 +1,4 @@
-// Rusty Bridge — expose digitalWrite/digitalRead for agent GPIO control
+// Neuro Bridge — expose digitalWrite/digitalRead for agent GPIO control
 // SPDX-License-Identifier: MPL-2.0
 
 #include "Arduino_RouterBridge.h"

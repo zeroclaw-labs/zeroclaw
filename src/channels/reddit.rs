@@ -1,1 +1,1 @@
-pub use rusty_channels::reddit::*;
+pub use neuro_channels::reddit::*;

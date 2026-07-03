@@ -1,1 +1,1 @@
-pub use rusty_channels::whatsapp_web::*;
+pub use neuro_channels::whatsapp_web::*;

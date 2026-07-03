@@ -1,6 +1,6 @@
-# Rusty OpenShift deployment
+# Neuro OpenShift deployment
 
-Deploy a minimal Rusty agent on OpenShift with an external LLM
+Deploy a minimal Neuro agent on OpenShift with an external LLM
 provider (Anthropic, OpenAI, or any OpenAI-compatible API).
 
 ## Prerequisites
@@ -20,7 +20,7 @@ provider (Anthropic, OpenAI, or any OpenAI-compatible API).
 1. Edit `secret.yaml` and replace `REPLACE_WITH_YOUR_API_KEY` with
    your actual API key
 1. Update the `image` field in `deployment.yaml` to point to your
-   registry (e.g., `ghcr.io/youruser/rusty:latest`)
+   registry (e.g., `ghcr.io/youruser/neuro:latest`)
 1. Update the `namespace` in all files if you want a different name
 1. Optionally edit `configmap.yaml` to change the provider or model
 1. Apply all manifests:
@@ -37,14 +37,14 @@ customizations stay local.
 Check that the pod is running and the route is accessible:
 
 ```bash
-oc -n rusty get pods
-oc -n rusty get route rusty
+oc -n neuro get pods
+oc -n neuro get route neuro
 ```
 
 Test the health endpoint:
 
 ```bash
-ROUTE=$(oc -n rusty get route rusty -o jsonpath='{.spec.host}')
+ROUTE=$(oc -n neuro get route neuro -o jsonpath='{.spec.host}')
 curl -sf "https://${ROUTE}/health"
 ```
 
@@ -80,7 +80,7 @@ After editing, re-apply and restart the pod:
 
 ```bash
 oc apply -f deploy-k8s/configmap.yaml
-oc -n rusty rollout restart deployment rusty
+oc -n neuro rollout restart deployment neuro
 ```
 
 ## Notes
@@ -96,5 +96,5 @@ oc -n rusty rollout restart deployment rusty
 ## Cleanup
 
 ```bash
-oc delete namespace rusty
+oc delete namespace neuro
 ```

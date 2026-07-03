@@ -1,1 +1,1 @@
-pub use rusty_tools::mcp_tool::*;
+pub use neuro_tools::mcp_tool::*;

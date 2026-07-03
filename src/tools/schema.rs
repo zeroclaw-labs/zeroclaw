@@ -1,1 +1,1 @@
-pub use rusty_api::schema::*;
+pub use neuro_api::schema::*;

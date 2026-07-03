@@ -1,1 +1,1 @@
-pub use rusty_channels::mattermost::*;
+pub use neuro_channels::mattermost::*;

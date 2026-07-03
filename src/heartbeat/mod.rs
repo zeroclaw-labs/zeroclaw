@@ -1,5 +1,5 @@
 #[allow(unused_imports)]
-pub use rusty_runtime::heartbeat::*;
+pub use neuro_runtime::heartbeat::*;
 
 #[cfg(test)]
 mod tests {

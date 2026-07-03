@@ -1,1 +1,1 @@
-pub use rusty_channels::lark::*;
+pub use neuro_channels::lark::*;

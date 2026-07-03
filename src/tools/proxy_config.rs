@@ -1,1 +1,1 @@
-pub use rusty_tools::proxy_config::*;
+pub use neuro_tools::proxy_config::*;

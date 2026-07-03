@@ -1,1 +1,1 @@
-pub use rusty_tools::linkedin::*;
+pub use neuro_tools::linkedin::*;

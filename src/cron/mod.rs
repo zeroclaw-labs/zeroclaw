@@ -1,16 +1,16 @@
-pub use rusty_runtime::cron::*;
+pub use neuro_runtime::cron::*;
 
 use crate::config::Config;
 use anyhow::{Result, bail};
-use rusty_runtime::i18n::{get_required_cli_string, get_required_cli_string_with_args};
+use neuro_runtime::i18n::{get_required_cli_string, get_required_cli_string_with_args};
 
 /// Bail with a clear error if the named agent isn't configured.
 fn require_configured_agent(config: &Config, agent_alias: &str) -> Result<()> {
     if config.agent(agent_alias).is_none() {
-        ::rusty_log::record!(
+        ::neuro_log::record!(
             WARN,
-            ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Reject)
-                .with_outcome(::rusty_log::EventOutcome::Failure)
+            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                .with_outcome(::neuro_log::EventOutcome::Failure)
                 .with_attrs(::serde_json::json!({"agent_alias": agent_alias})),
             "cron CLI rejected: unknown agent alias"
         );
@@ -19,14 +19,52 @@ fn require_configured_agent(config: &Config, agent_alias: &str) -> Result<()> {
     Ok(())
 }
 
+fn delivery_config_from_cli(
+    channel: Option<String>,
+    to: Option<String>,
+) -> Result<Option<DeliveryConfig>> {
+    match (channel, to) {
+        (None, None) => Ok(None),
+        (Some(channel), Some(to)) => {
+            let delivery = DeliveryConfig {
+                mode: "announce".to_string(),
+                channel: Some(channel),
+                to: Some(to),
+                thread_id: None,
+                best_effort: true,
+            };
+            validate_delivery_config(Some(&delivery))?;
+            Ok(Some(delivery))
+        }
+        _ => bail!("--delivery-channel and --delivery-to must be specified together"),
+    }
+}
+
+fn agent_allowed_tools_arg(
+    no_tools: bool,
+    allowed_tools: Vec<String>,
+) -> Result<Option<Vec<String>>> {
+    if no_tools {
+        if !allowed_tools.is_empty() {
+            bail!("--no-tools cannot be combined with --allowed-tool");
+        }
+        return Ok(Some(Vec::new()));
+    }
+    Ok(if allowed_tools.is_empty() {
+        None
+    } else {
+        Some(allowed_tools)
+    })
+}
+
 fn parse_explicit_rfc3339_utc(raw: &str) -> Result<chrono::DateTime<chrono::Utc>> {
     chrono::DateTime::parse_from_rfc3339(raw)
         .map(|timestamp| timestamp.with_timezone(&chrono::Utc))
         .map_err(|err| {
-            ::rusty_log::record!(
+            ::neuro_log::record!(
                 WARN,
-                ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Reject)
-                    .with_outcome(::rusty_log::EventOutcome::Failure)
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                    .with_outcome(::neuro_log::EventOutcome::Failure)
                     .with_attrs(::serde_json::json!({
                         "raw": raw,
                         "error": format!("{}", err),
@@ -46,7 +84,7 @@ pub fn handle_command(command: crate::CronCommands, config: &Config) -> Result<(
             if jobs.is_empty() {
                 println!("{}", get_required_cli_string("cli-cron-none"));
                 println!("\n{}", get_required_cli_string("cli-cron-usage"));
-                println!("  rusty cron add '0 9 * * *' 'agent -m \"Good morning!\"'"); // i18n-exempt: literal command example
+                println!("  neuro cron add '0 9 * * *' 'agent -m \"Good morning!\"'"); // i18n-exempt: literal command example
                 return Ok(());
             }
 
@@ -328,11 +366,101 @@ pub fn handle_command(command: crate::CronCommands, config: &Config) -> Result<(
             }
             Ok(())
         }
+        crate::CronCommands::AfterRestart {
+            delay,
+            agent_alias,
+            prompt,
+            allowed_tools,
+            no_tools,
+            name,
+            delivery_channel,
+            delivery_to,
+            command,
+        } => {
+            require_configured_agent(config, &agent_alias)?;
+            let duration = parse_delay(&delay)?;
+            let after_seconds = u64::try_from(duration.num_seconds()).map_err(|_| {
+                ::neuro_log::record!(
+                    ERROR,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                        .with_outcome(::neuro_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"delay": delay})),
+                    "cron after-restart delay is too large"
+                );
+                anyhow::Error::msg("delay duration is too large")
+            })?;
+            if after_seconds == 0 {
+                bail!("delay must be greater than zero");
+            }
+            let schedule = Schedule::AfterRestart { after_seconds };
+            let delivery = delivery_config_from_cli(delivery_channel, delivery_to)?;
+            if !prompt && !allowed_tools.is_empty() {
+                bail!("--allowed-tool is only supported with --prompt cron jobs");
+            }
+            let allowed_tools = agent_allowed_tools_arg(no_tools, allowed_tools)?;
+            if prompt {
+                let job = add_agent_job(
+                    config,
+                    &agent_alias,
+                    name,
+                    schedule,
+                    &command,
+                    SessionTarget::Isolated,
+                    None,
+                    delivery,
+                    true,
+                    allowed_tools,
+                )?;
+                println!(
+                    "{}",
+                    get_required_cli_string_with_args(
+                        "cli-cron-added-oneshot-agent",
+                        &[("id", &job.id)]
+                    )
+                );
+                println!(
+                    "{}",
+                    get_required_cli_string_with_args(
+                        "cli-cron-at",
+                        &[("v", &job.next_run.to_rfc3339())]
+                    )
+                );
+                println!(
+                    "{}",
+                    get_required_cli_string_with_args(
+                        "cli-cron-prompt",
+                        &[("v", job.prompt.as_deref().unwrap_or_default())]
+                    )
+                );
+            } else {
+                let job = add_shell_job(config, &agent_alias, name, schedule, &command)?;
+                println!(
+                    "{}",
+                    get_required_cli_string_with_args("cli-cron-added-oneshot", &[("id", &job.id)])
+                );
+                println!(
+                    "{}",
+                    get_required_cli_string_with_args(
+                        "cli-cron-at2",
+                        &[("v", &job.next_run.to_rfc3339())]
+                    )
+                );
+                println!(
+                    "{}",
+                    get_required_cli_string_with_args("cli-cron-cmd", &[("v", &job.command)])
+                );
+            }
+            Ok(())
+        }
         crate::CronCommands::Once {
             delay,
             agent_alias,
             prompt,
             allowed_tools,
+            no_tools,
+            name,
+            delivery_channel,
+            delivery_to,
             command,
         } => {
             require_configured_agent(config, &agent_alias)?;
@@ -340,21 +468,19 @@ pub fn handle_command(command: crate::CronCommands, config: &Config) -> Result<(
                 let duration = parse_delay(&delay)?;
                 let at = chrono::Utc::now() + duration;
                 let schedule = Schedule::At { at };
+                let delivery = delivery_config_from_cli(delivery_channel, delivery_to)?;
+                let allowed_tools = agent_allowed_tools_arg(no_tools, allowed_tools)?;
                 let job = add_agent_job(
                     config,
                     &agent_alias,
-                    None,
+                    name,
                     schedule,
                     &command,
                     SessionTarget::Isolated,
                     None,
-                    None,
+                    delivery,
                     true,
-                    if allowed_tools.is_empty() {
-                        None
-                    } else {
-                        Some(allowed_tools)
-                    },
+                    allowed_tools,
                 )?;
                 println!(
                     "{}",
@@ -545,7 +671,7 @@ mod tests {
             .ensure("openrouter", "test-agent")
             .expect("known family");
         config.agents.entry("test-agent".to_string()).or_insert(
-            rusty_config::schema::AliasedAgentConfig {
+            neuro_config::schema::AliasedAgentConfig {
                 model_provider: "openrouter.test-agent".into(),
                 risk_profile: "test-agent".into(),
                 runtime_profile: "test-agent".into(),

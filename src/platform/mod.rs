@@ -1,1 +1,1 @@
-pub use rusty_runtime::platform::*;
+pub use neuro_runtime::platform::*;

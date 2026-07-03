@@ -1,1 +1,1 @@
-pub use rusty_channels::telegram::*;
+pub use neuro_channels::telegram::*;

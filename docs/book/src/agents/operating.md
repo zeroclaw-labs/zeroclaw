@@ -12,7 +12,7 @@ On the CLI, the agent alias is required, there is no default agent:
 #### sh
 
 ```sh
-rusty agent -a <alias> -m "hello"
+neuro agent -a <alias> -m "hello"
 ```
 
 </div>
@@ -62,7 +62,7 @@ files by hand.
 
 ## Operating multiple agents at once
 
-`rusty daemon` brings up every enabled agent together, each answering on its
+`neuro daemon` brings up every enabled agent together, each answering on its
 own channels. Adding an agent is additive: define a new `[agents.<alias>]`
 block, wire its references, and it joins the running set, the existing agents
 are untouched.

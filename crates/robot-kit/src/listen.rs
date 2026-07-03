@@ -18,8 +18,8 @@ pub struct ListenTool {
 impl ListenTool {
     pub fn new(config: RobotConfig) -> Self {
         let recordings_dir = directories::UserDirs::new()
-            .map(|d| d.home_dir().join(".rusty/recordings"))
-            .unwrap_or_else(|| PathBuf::from("/tmp/rusty_recordings"));
+            .map(|d| d.home_dir().join(".neuro/recordings"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/neuro_recordings"));
 
         let _ = std::fs::create_dir_all(&recordings_dir);
 
@@ -71,11 +71,11 @@ impl ListenTool {
         let whisper_path = &self.config.audio.whisper_path;
         let model = &self.config.audio.whisper_model;
 
-        // whisper.cpp model path (typically in ~/.rusty/models/)
+        // whisper.cpp model path (typically in ~/.neuro/models/)
         let model_path = directories::UserDirs::new()
             .map(|d| {
                 d.home_dir()
-                    .join(format!(".rusty/models/ggml-{}.bin", model))
+                    .join(format!(".neuro/models/ggml-{}.bin", model))
             })
             .unwrap_or_else(|| {
                 PathBuf::from(format!("/usr/local/share/whisper/ggml-{}.bin", model))
@@ -147,9 +147,9 @@ impl Tool for ListenTool {
         let duration = args["duration"].as_u64().unwrap_or(5).clamp(1, 30);
 
         // Record audio
-        ::rusty_log::record!(
+        ::neuro_log::record!(
             INFO,
-            ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note),
+            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
             &format!("Recording audio for {} seconds...", duration)
         );
         let audio_path = match self.record_audio(duration).await {
@@ -164,9 +164,9 @@ impl Tool for ListenTool {
         };
 
         // Transcribe
-        ::rusty_log::record!(
+        ::neuro_log::record!(
             INFO,
-            ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note),
+            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
             "Transcribing audio..."
         );
         match self.transcribe(&audio_path).await {

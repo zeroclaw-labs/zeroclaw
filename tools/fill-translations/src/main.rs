@@ -22,7 +22,7 @@ struct Args {
     #[arg(long)]
     model_provider: String,
     /// Config directory holding config.toml and .secret-key (default:
-    /// ~/.rusty). Mirrors `rusty --config-dir`.
+    /// ~/.neuro). Mirrors `neuro --config-dir`.
     #[arg(long)]
     config_dir: Option<String>,
     /// Path for appending full input/output on every failure (default: {po}.failures.log)
@@ -386,7 +386,7 @@ fn fail(err: anyhow::Error, raw_response: impl Into<String>) -> BatchFailure {
 /// builds no HTTP. One request per source string keeps the per-entry mapping
 /// unambiguous (the .po model is one msgid -> one msgstr).
 async fn translate_batch(
-    provider: &dyn rusty_api::model_provider::ModelProvider,
+    provider: &dyn neuro_api::model_provider::ModelProvider,
     model: &str,
     locale: &str,
     batch: &[&str],
@@ -415,7 +415,7 @@ async fn translate_batch(
         } else {
             system.as_str()
         };
-        let content = rusty_providers::ProviderDispatch::from_ref(provider)
+        let content = neuro_providers::ProviderDispatch::from_ref(provider)
             .chat_with_system(Some(system_ref), source, model, None)
             .await
             .map_err(|e| fail(e, String::new()))?;

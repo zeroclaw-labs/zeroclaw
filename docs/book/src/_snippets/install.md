@@ -6,7 +6,7 @@
 **One-liner (`install.sh` via curl):**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/dimaneuron/neuro/master/install.sh | sh
 ```
 
 **From a clone:**
@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh 
 **Homebrew (Linuxbrew):**
 
 ```sh
-brew install rusty
+brew install neuro
 ```
 <!-- ANCHOR_END: linux -->
 
@@ -28,7 +28,7 @@ brew install rusty
 **One-liner (`install.sh` via curl):**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/dimaneuron/neuro/master/install.sh | sh
 ```
 
 **From a clone:**
@@ -40,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh 
 **Homebrew:**
 
 ```sh
-brew install rusty
+brew install neuro
 ```
 <!-- ANCHOR_END: macos -->
 
@@ -56,7 +56,7 @@ setup.bat
 **Scoop:**
 
 ```cmd
-scoop install rusty
+scoop install neuro
 ```
 
 **From source:**

@@ -1,6 +1,6 @@
 # Operations: Overview
 
-How to run Rusty in production. The surface is intentionally small: one
+How to run Neuro in production. The surface is intentionally small: one
 binary, one config file, and one install root with a handful of runtime stores.
 Most "operations" is "systemd and journald".
 
@@ -14,12 +14,12 @@ This section covers:
 
 ## The shape of a deployment
 
-A typical always-on Rusty install is:
+A typical always-on Neuro install is:
 
 {{#include ../_snippets/deployment-shape.md}}
 
 Everything except the binary can move. The data dir defaults to
-`~/.rusty/data/` (the legacy `~/.rusty/workspace/` name is still
+`~/.neuro/data/` (the legacy `~/.neuro/workspace/` name is still
 accepted); config paths resolve per environment (Homebrew vs. bootstrap vs.
 XDG), and log destinations are platform-native by default. For the full store
 map, see [Runtime state and persistence](../architecture/runtime-state-and-persistence.md).
@@ -37,19 +37,19 @@ Is the process running?
 #### Linux
 
 ```sh
-systemctl --user is-active rusty
+systemctl --user is-active neuro
 ```
 
 #### macOS
 
 ```sh
-launchctl list | grep -c com.rusty.daemon
+launchctl list | grep -c com.neuro.daemon
 ```
 
 #### Windows
 
 ```cmd
-schtasks /Query /TN "Rusty Daemon" /FO LIST | findstr Status
+schtasks /Query /TN "Neuro Daemon" /FO LIST | findstr Status
 ```
 
 </div>
@@ -91,7 +91,7 @@ Each component carries `status` (`starting` / `ok` / `error`), `last_ok`, `last_
 
 ### 3. Provider reliability
 
-Providers surface as components in the same `/health` snapshot. For request-level signal (latency, success rate, token counts), scrape `/metrics` (see below) and read `rusty_llm_requests_total` and `rusty_request_latency_seconds`.
+Providers surface as components in the same `/health` snapshot. For request-level signal (latency, success rate, token counts), scrape `/metrics` (see below) and read `neuro_llm_requests_total` and `neuro_request_latency_seconds`.
 
 ### 4. Tool-call volume and metrics
 
@@ -108,16 +108,16 @@ curl -s http://localhost:42617/metrics
 </div>
 
 ```
-rusty_tool_calls_total{success="true",tool="shell"} 342
-rusty_tool_calls_total{success="false",tool="shell"} 6
-rusty_tool_calls_total{success="true",tool="file_write"} 89
+neuro_tool_calls_total{success="true",tool="shell"} 342
+neuro_tool_calls_total{success="false",tool="shell"} 6
+neuro_tool_calls_total{success="true",tool="file_write"} 89
 ```
 
-The `rusty_tool_calls_total` counter is labelled by `tool` and `success` (`"true"`/`"false"`). A rising `success="false"` count for one tool is worth looking at: either a policy block, a misbehaving agent, or a flaky tool. Other useful series include `rusty_llm_requests_total`, `rusty_errors_total`, `rusty_active_sessions`, and `rusty_tokens_input_total` / `rusty_tokens_output_total`.
+The `neuro_tool_calls_total` counter is labelled by `tool` and `success` (`"true"`/`"false"`). A rising `success="false"` count for one tool is worth looking at: either a policy block, a misbehaving agent, or a flaky tool. Other useful series include `neuro_llm_requests_total`, `neuro_errors_total`, `neuro_active_sessions`, and `neuro_tokens_input_total` / `neuro_tokens_output_total`.
 
 ## Capacity
 
-A single Rusty instance can handle:
+A single Neuro instance can handle:
 
 - Multiple concurrent conversations across all channels
 - Tool calls at whatever rate the provider and sandbox allow
@@ -131,25 +131,25 @@ For multi-tenant hosting, see the proposal in #2765 (closed, historical, the arc
 
 What to back up:
 
-- `~/.rusty/data/memory/*.db`: SQLite conversation memory (`brain.db`, plus `audit.db`)
-- `~/.rusty/data/sessions/`: persisted session state
-- `~/.rusty/.secret_key`: master key for the encrypted secrets store (if used). **Without it, the config's encrypted secrets are unrecoverable.**
+- `~/.neuro/data/memory/*.db`: SQLite conversation memory (`brain.db`, plus `audit.db`)
+- `~/.neuro/data/sessions/`: persisted session state
+- `~/.neuro/.secret_key`: master key for the encrypted secrets store (if used). **Without it, the config's encrypted secrets are unrecoverable.**
 
-A plain `tar czf rusty-$(date +%F).tar.gz ~/.rusty` covers everything. Restic, borg, or Duplicacy work fine for incremental backups.
+A plain `tar czf neuro-$(date +%F).tar.gz ~/.neuro` covers everything. Restic, borg, or Duplicacy work fine for incremental backups.
 
-`~/.rusty/data/memory/response_cache.db` is a regenerable LLM response cache; it's safe to include in a full-directory backup or to exclude to save space. Tool receipts are in-band HMAC tokens in the conversation history (see [Tool receipts](../security/tool-receipts.md)), not an on-disk log, so there is nothing separate to back up for them.
+`~/.neuro/data/memory/response_cache.db` is a regenerable LLM response cache; it's safe to include in a full-directory backup or to exclude to save space. Tool receipts are in-band HMAC tokens in the conversation history (see [Tool receipts](../security/tool-receipts.md)), not an on-disk log, so there is nothing separate to back up for them.
 
 ## Updates
 
 The service does not auto-update. Subscribe to the release feed (GitHub releases or the Discord `#releases` channel: see [Contributing → Communication](../contributing/communication.md)). Typical update cadence:
 
 1. Read the release notes
-2. Back up `~/.rusty/`
+2. Back up `~/.neuro/`
 3. Update the binary (`brew upgrade`, bootstrap re-run, or `cargo install --force`)
-4. `rusty service restart`
+4. `neuro service restart`
 5. Verify the `/health` endpoint reports `status: "ok"` with no component in `error`
 
-If the new version requires config migrations, the startup log emits a warning and the binary usually auto-migrates. Check `rusty config list` to spot-check values after upgrade, and `rusty config migrate` to apply any pending schema migrations manually.
+If the new version requires config migrations, the startup log emits a warning and the binary usually auto-migrates. Check `neuro config list` to spot-check values after upgrade, and `neuro config migrate` to apply any pending schema migrations manually.
 
 ## See also
 

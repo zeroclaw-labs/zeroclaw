@@ -120,29 +120,29 @@ enum FilterEditAction {
 
 // ── Config section sub-tabs ──────────────────────────────────────
 
-/// Which pane of the rusty split holds keyboard focus. The section list
+/// Which pane of the neuro split holds keyboard focus. The section list
 /// (left) eagerly loads the highlighted section into the right pane for a live
 /// preview; focus moves to the detail (right) on the inward chord.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RustyPane {
+enum NeuroPane {
     Sections,
     Detail,
 }
 
-/// Top-level Config sub-tab: the daemon RPC editor (`rusty`) first,
+/// Top-level Config sub-tab: the daemon RPC editor (`neuro`) first,
 /// the local client config (`zerocode`) second.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConfigSection {
-    Rusty,
+    Neuro,
     Zerocode,
 }
 
-const CONFIG_SECTIONS: [ConfigSection; 2] = [ConfigSection::Rusty, ConfigSection::Zerocode];
+const CONFIG_SECTIONS: [ConfigSection; 2] = [ConfigSection::Neuro, ConfigSection::Zerocode];
 
 impl ConfigSection {
     fn label(self) -> &'static str {
         match self {
-            Self::Rusty => "rusty",
+            Self::Neuro => "neuro",
             Self::Zerocode => "zerocode",
         }
     }
@@ -230,8 +230,8 @@ fn switch_tabs_keys() -> Vec<String> {
 }
 
 /// Display form of a config directory. Replaces the user's home prefix with
-/// "~" so a long path like "/home/alice/.rusty" reads as
-/// "~/.rusty" in the Config header. Falls back to the original path
+/// "~" so a long path like "/home/alice/.neuro" reads as
+/// "~/.neuro" in the Config header. Falls back to the original path
 /// representation when the path is not under the current home directory or
 /// when the home directory cannot be resolved.
 fn shorten_home(path: &Path) -> String {
@@ -269,7 +269,7 @@ pub(crate) struct App {
     zerocode: crate::zerocode_pane::ZerocodePane,
     section_tab_area: Option<Rect>,
     screen: Screen,
-    rusty_pane: RustyPane,
+    neuro_pane: NeuroPane,
     /// Section index currently loaded into the right pane, so re-previewing the
     /// same section preserves its cursor instead of resetting to the top.
     loaded_section: Option<usize>,
@@ -346,11 +346,11 @@ impl App {
         Self {
             rpc,
             config_dir_display: shorten_home(config_dir),
-            section: ConfigSection::Rusty,
+            section: ConfigSection::Neuro,
             zerocode: crate::zerocode_pane::ZerocodePane::new(config_dir),
             section_tab_area: None,
             screen: Screen::SectionList,
-            rusty_pane: RustyPane::Sections,
+            neuro_pane: NeuroPane::Sections,
             loaded_section: None,
             section_top_cursor: std::collections::HashMap::new(),
             sections: Vec::new(),
@@ -420,8 +420,8 @@ impl App {
     }
 
     pub(crate) async fn open_agent_config(&mut self, alias: &str) -> Result<()> {
-        self.section = ConfigSection::Rusty;
-        self.rusty_pane = RustyPane::Detail;
+        self.section = ConfigSection::Neuro;
+        self.neuro_pane = NeuroPane::Detail;
         self.deactivate_filter();
 
         let Some(section_idx) = self.sections.iter().position(|s| s.key == "agents") else {
@@ -456,7 +456,7 @@ impl App {
     }
 
     /// Draw the current screen into the given area, beneath the Config
-    /// section sub-tab bar (`rusty` / `zerocode`).
+    /// section sub-tab bar (`neuro` / `zerocode`).
     pub(crate) fn draw_into(&mut self, frame: &mut Frame, area: Rect) {
         use ratatui::layout::{Constraint, Direction, Layout};
         let chunks = Layout::default()
@@ -493,7 +493,7 @@ impl App {
         let left = panes[0];
         let right = panes[1];
 
-        let on_sections = self.rusty_pane == RustyPane::Sections;
+        let on_sections = self.neuro_pane == NeuroPane::Sections;
         self.draw_sections_pane(frame, left, on_sections);
         self.last_section_pane_area = left;
 
@@ -546,7 +546,7 @@ impl App {
         let default = || format!(" ?={}", crate::i18n::t("zc-config-footer-action-help"));
 
         match &self.screen {
-            Screen::FieldList { .. } if self.rusty_pane == RustyPane::Detail => {
+            Screen::FieldList { .. } if self.neuro_pane == NeuroPane::Detail => {
                 if self.filter.is_some() {
                     let help = crate::i18n::t("zc-config-footer-action-help");
                     format!(
@@ -653,8 +653,8 @@ impl App {
     /// are here" marker when focus has stepped back to the section list.
     fn detail_highlight(&self) -> (ratatui::style::Style, &'static str) {
         let focused = matches!(
-            (&self.screen, self.rusty_pane),
-            (Screen::FieldEdit { .. }, _) | (_, RustyPane::Detail)
+            (&self.screen, self.neuro_pane),
+            (Screen::FieldEdit { .. }, _) | (_, NeuroPane::Detail)
         );
         let symbol = if focused { "\u{203a} " } else { "  " };
         (theme::selection_highlight(focused, false), symbol)
@@ -682,7 +682,7 @@ impl App {
         }
         // Surface the active config directory so the user can tell which
         // on-disk state the displayed values came from when running with
-        // --config-dir, $RUSTY_CONFIG_DIR, or a daemon backed by a
+        // --config-dir, $NEURO_CONFIG_DIR, or a daemon backed by a
         // different config source.
         spans.push(Span::styled("   ", theme::dim_style()));
         spans.push(Span::styled(
@@ -697,7 +697,7 @@ impl App {
     pub(crate) async fn handle_key(&mut self, key: KeyEvent, term: &mut Term) -> Result<bool> {
         self.status_msg = None;
 
-        // Tab / Shift+Tab cycle the outer Config section (rusty ↔
+        // Tab / Shift+Tab cycle the outer Config section (neuro ↔
         // zerocode) from anywhere — neither is bound inside the daemon
         // editor or the zerocode pane, so there is no shadowing.
         if let Some(action) = crate::keymap::ConfigTabAction::from_chord(&key) {
@@ -717,7 +717,7 @@ impl App {
         if self.section == ConfigSection::Zerocode {
             if !self.zerocode.handle_key(key) {
                 // Left/Back at the zerocode section level was not consumed:
-                // cross back to the outer left (rusty) pane.
+                // cross back to the outer left (neuro) pane.
                 self.cycle_section(-1);
             }
             self.sync_zerocode_locales().await;
@@ -727,7 +727,7 @@ impl App {
         // Focus on the section list: keys drive the list (which eagerly loads
         // the highlighted section into the right pane for preview). Focus on the
         // detail: keys drive whatever drill screen is loaded.
-        if self.rusty_pane == RustyPane::Sections {
+        if self.neuro_pane == NeuroPane::Sections {
             return self.handle_section_list(key).await;
         }
 
@@ -741,7 +741,7 @@ impl App {
                 Some(ConfigTabAction::Back | ConfigTabAction::TabLeft)
             ) && self.at_section_top_level()
             {
-                self.rusty_pane = RustyPane::Sections;
+                self.neuro_pane = NeuroPane::Sections;
                 return Ok(false);
             }
         }
@@ -760,7 +760,7 @@ impl App {
         // translate that into "focus returns to the left pane" and reload the
         // highlighted section so the right pane keeps previewing it.
         if matches!(self.screen, Screen::SectionList) {
-            self.rusty_pane = RustyPane::Sections;
+            self.neuro_pane = NeuroPane::Sections;
             self.load_section_content(self.section_cursor).await?;
         }
         Ok(false)
@@ -894,7 +894,7 @@ impl App {
                     {
                         self.section_cursor = orig;
                     }
-                    self.rusty_pane = RustyPane::Sections;
+                    self.neuro_pane = NeuroPane::Sections;
                     self.preview_section(self.section_cursor).await?;
                     self.status_msg = None;
                     return Ok(());
@@ -1713,7 +1713,7 @@ impl App {
             self.load_section_content(idx).await?;
         }
         if !matches!(self.screen, Screen::SectionList) {
-            self.rusty_pane = RustyPane::Detail;
+            self.neuro_pane = NeuroPane::Detail;
         }
         Ok(false)
     }
@@ -1770,7 +1770,7 @@ impl App {
     async fn enter_section(&mut self, idx: usize) -> Result<bool> {
         self.load_section_content(idx).await?;
         if !matches!(self.screen, Screen::SectionList) {
-            self.rusty_pane = RustyPane::Detail;
+            self.neuro_pane = NeuroPane::Detail;
         }
         Ok(false)
     }
@@ -3342,7 +3342,7 @@ impl App {
     /// SectionList screen holds focus (bright highlight); once a section is
     /// entered the list dims to a "you are here" marker.
     /// Display rank of a section-group label. Mirror of
-    /// `rusty_config::sections::SECTION_GROUPS` — zerocode talks to
+    /// `neuro_config::sections::SECTION_GROUPS` — zerocode talks to
     /// remote daemons over the wire, so like the dashboard's
     /// `GROUP_ORDER` (web/src/pages/Config.tsx) it carries its own copy
     /// of the order instead of linking the config crate. Unknown and
@@ -3377,7 +3377,7 @@ impl App {
         } else {
             frame.render_widget(
                 Paragraph::new(Span::styled(
-                    format!("Rusty v{}", self.rpc.server_version),
+                    format!("Neuro v{}", self.rpc.server_version),
                     theme::dim_style(),
                 )),
                 rows[0],
@@ -4332,14 +4332,14 @@ impl crate::widgets::HelpContext for App {
             node.entries.insert(0, section_nav);
             return node;
         }
-        let mut node = self.rusty_help_context();
+        let mut node = self.neuro_help_context();
         node.entries.insert(0, section_nav);
         node
     }
 }
 
 impl App {
-    fn rusty_help_context(&self) -> crate::widgets::HelpNode {
+    fn neuro_help_context(&self) -> crate::widgets::HelpNode {
         use crate::keymap::ConfigTabAction as A;
         use crate::widgets::{HelpEntry as E, HelpNode};
 

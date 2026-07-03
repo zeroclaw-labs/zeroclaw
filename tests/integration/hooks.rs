@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use rusty::hooks::{HookHandler, HookResult, HookRunner};
-use rusty::tools::ToolResult;
+use neuro::hooks::{HookHandler, HookResult, HookRunner};
+use neuro::tools::ToolResult;
 
 struct CounterHook {
     gateway_starts: Arc<AtomicUsize>,

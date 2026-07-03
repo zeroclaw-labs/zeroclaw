@@ -7,8 +7,8 @@
 //! message ordering, and recall behavior after re-initialization.
 
 use std::sync::Arc;
-use rusty::memory::sqlite::SqliteMemory;
-use rusty::memory::traits::{Memory, MemoryCategory};
+use neuro::memory::sqlite::SqliteMemory;
+use neuro::memory::traits::{Memory, MemoryCategory};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Deduplication: same key overwrites instead of duplicating (#430)
@@ -318,7 +318,7 @@ async fn sqlite_memory_concurrent_stores_no_data_loss() {
     let mut handles = Vec::new();
     for i in 0..5 {
         let mem_clone = mem.clone();
-        handles.push(rusty_spawn::spawn!(async move {
+        handles.push(neuro_spawn::spawn!(async move {
             mem_clone
                 .store(
                     &format!("concurrent_{i}"),

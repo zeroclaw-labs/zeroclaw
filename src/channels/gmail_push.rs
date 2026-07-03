@@ -1,1 +1,1 @@
-pub use rusty_channels::gmail_push::*;
+pub use neuro_channels::gmail_push::*;

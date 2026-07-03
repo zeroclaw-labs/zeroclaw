@@ -1,2 +1,2 @@
 #[allow(unused_imports)]
-pub use rusty_providers::multimodal::*;
+pub use neuro_providers::multimodal::*;

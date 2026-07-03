@@ -1,11 +1,11 @@
-# Rusty Bridge — socket server for GPIO control from Rusty agent
+# Neuro Bridge — socket server for GPIO control from Neuro agent
 # SPDX-License-Identifier: MPL-2.0
 
 import socket
 import threading
 from arduino.app_utils import App, Bridge
 
-RUSTY_PORT = 9999
+NEURO_PORT = 9999
 
 def handle_client(conn):
     try:
@@ -54,7 +54,7 @@ def loop():
 def main():
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(("127.0.0.1", RUSTY_PORT))
+    server.bind(("127.0.0.1", NEURO_PORT))
     server.listen(5)
     server.settimeout(1.0)
     t = threading.Thread(target=accept_loop, args=(server,))

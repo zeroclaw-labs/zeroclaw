@@ -1,1 +1,1 @@
-pub use rusty_channels::dingtalk::*;
+pub use neuro_channels::dingtalk::*;

@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use tempfile::TempDir;
-use rusty::config::Config;
-use rusty::config::schema::{AliasedAgentConfig, CronJobDecl, CronScheduleDecl};
-use rusty::cron::{JobType, Schedule, get_job, list_jobs, sync_declarative_jobs};
+use neuro::config::Config;
+use neuro::config::schema::{AliasedAgentConfig, CronJobDecl, CronScheduleDecl};
+use neuro::cron::{JobType, Schedule, get_job, list_jobs, sync_declarative_jobs};
 
 /// Test fixture: configures a cron-scheduled backup and an agent that
 /// claims the synthetic `__builtin_backup` id through its `cron_jobs`

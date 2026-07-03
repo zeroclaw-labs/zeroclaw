@@ -1,1 +1,1 @@
-pub use rusty_channels::wecom::*;
+pub use neuro_channels::wecom::*;

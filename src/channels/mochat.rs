@@ -1,1 +1,1 @@
-pub use rusty_channels::mochat::*;
+pub use neuro_channels::mochat::*;

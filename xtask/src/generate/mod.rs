@@ -64,7 +64,7 @@ fn registry() -> Vec<Surface> {
         },
         Surface {
             name: "scoop",
-            file: "dist/scoop/rusty.json",
+            file: "dist/scoop/neuro.json",
             render: |root, cur| packaging::render_scoop(root, cur),
         },
         Surface {

@@ -1,5 +1,5 @@
 #[allow(unused_imports)]
-pub use rusty_runtime::integrations::*;
+pub use neuro_runtime::integrations::*;
 
 use crate::config::Config;
 use anyhow::Result;

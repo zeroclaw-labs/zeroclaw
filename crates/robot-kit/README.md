@@ -1,6 +1,6 @@
-# Rusty Robot Kit
+# Neuro Robot Kit
 
-A complete toolkit for building AI-powered robots with Rusty. Designed for Raspberry Pi deployment with offline Ollama inference.
+A complete toolkit for building AI-powered robots with Neuro. Designed for Raspberry Pi deployment with offline Ollama inference.
 
 ## Features
 
@@ -17,7 +17,7 @@ A complete toolkit for building AI-powered robots with Rusty. Designed for Raspb
 
 ```
 ┌─────────────────────────────────────────────────────────┐
-│                 Rusty + Ollama                       │
+│                 Neuro + Ollama                       │
 │              (High-Level AI Brain)                      │
 └─────────────────────┬───────────────────────────────────┘
                       │
@@ -84,25 +84,25 @@ pip install piper-tts
 
 ## Quick Start
 
-### 1. Build Rusty with robot tools
+### 1. Build Neuro with robot tools
 
 ```bash
 # Clone and build
-git clone https://github.com/dimaneuron/rusty
-cd rusty
-cargo build -p rusty-robot-kit --release
+git clone https://github.com/dimaneuron/neuro
+cd neuro
+cargo build -p neuro-robot-kit --release
 ```
 
 ### 2. Configure
 
 ```bash
 # Copy config
-mkdir -p ~/.rusty
-cp crates/robot-kit/robot.toml ~/.rusty/
-cp crates/robot-kit/SOUL.md ~/.rusty/workspace/
+mkdir -p ~/.neuro
+cp crates/robot-kit/robot.toml ~/.neuro/
+cp crates/robot-kit/SOUL.md ~/.neuro/workspace/
 
 # Edit for your hardware
-nano ~/.rusty/robot.toml
+nano ~/.neuro/robot.toml
 ```
 
 ### 3. Test
@@ -112,11 +112,11 @@ nano ~/.rusty/robot.toml
 ollama serve &
 
 # Test in mock mode
-./target/release/rusty agent -a assistant -m "Say hello and show a happy face"
+./target/release/neuro agent -a assistant -m "Say hello and show a happy face"
 
 # Test with real hardware
 # (after configuring robot.toml)
-./target/release/rusty agent -a assistant -m "Move forward 1 meter"
+./target/release/neuro agent -a assistant -m "Move forward 1 meter"
 ```
 
 ## Integration
@@ -127,7 +127,7 @@ It is not auto-registered in the core runtime by default.
 Use it directly from Rust:
 
 ```rust
-use rusty_robot_kit::{create_tools, RobotConfig};
+use neuro_robot_kit::{create_tools, RobotConfig};
 
 fn build_robot_tools() {
     let config = RobotConfig::default();
@@ -136,7 +136,7 @@ fn build_robot_tools() {
 }
 ```
 
-If you want runtime registration in `rusty`, add a thin adapter that maps this
+If you want runtime registration in `neuro`, add a thin adapter that maps this
 crate's tools to the project's `src/tools::Tool` and register it in the factory.
 
 ## Usage Examples
@@ -183,21 +183,21 @@ Robot:
 
 ```bash
 # Package everything needed
-mkdir rusty-robot-kit
-cp -r target/release/rusty rusty-robot-kit/
-cp -r examples/robot_kit rusty-robot-kit/
-cp -r ~/.rusty rusty-robot-kit/dot-rusty
+mkdir neuro-robot-kit
+cp -r target/release/neuro neuro-robot-kit/
+cp -r examples/robot_kit neuro-robot-kit/
+cp -r ~/.neuro neuro-robot-kit/dot-neuro
 
 # Include models
-mkdir -p rusty-robot-kit/models
-cp ~/.rusty/models/ggml-base.bin rusty-robot-kit/models/
+mkdir -p neuro-robot-kit/models
+cp ~/.neuro/models/ggml-base.bin neuro-robot-kit/models/
 # Note: Ollama models are large, may want to download on target
 
 # Create tarball
-tar -czvf rusty-robot-kit.tar.gz rusty-robot-kit/
+tar -czvf neuro-robot-kit.tar.gz neuro-robot-kit/
 
 # Copy to USB
-cp rusty-robot-kit.tar.gz /media/usb/TarBalls/
+cp neuro-robot-kit.tar.gz /media/usb/TarBalls/
 ```
 
 ## Safety Notes
@@ -210,4 +210,4 @@ cp rusty-robot-kit.tar.gz /media/usb/TarBalls/
 
 ## License
 
-MIT - Same as Rusty
+MIT - Same as Neuro

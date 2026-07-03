@@ -7,7 +7,7 @@ use crate::config::Config;
 use anyhow::{Result, bail};
 use console::style;
 #[cfg(feature = "agent-runtime")]
-use rusty_runtime::i18n;
+use neuro_runtime::i18n;
 
 /// Resolve a `cli-*` Fluent key for memory CLI output. Under `agent-runtime`
 /// (default, and what CI/release build) this routes through Fluent; without it
@@ -37,7 +37,7 @@ fn mt_args(key: &str, args: &[(&str, &str)], fallback: &str) -> String {
     }
 }
 
-/// Handle `rusty memory <subcommand>` CLI commands.
+/// Handle `neuro memory <subcommand>` CLI commands.
 pub async fn handle_command(command: crate::MemoryCommands, config: &Config) -> Result<()> {
     match command {
         crate::MemoryCommands::List {
@@ -63,7 +63,7 @@ pub async fn handle_command(command: crate::MemoryCommands, config: &Config) -> 
 /// memory construction so the same model provider / route resolution
 /// applies. Removed `model_providers.fallback`; the embedder API key falls
 /// back to the first configured model provider, matching how the gateway
-/// resolves it (`crates/rusty-gateway/src/lib.rs` `fallback`).
+/// resolves it (`crates/neuro-gateway/src/lib.rs` `fallback`).
 fn create_memory_with_embedder(config: &Config) -> Result<Box<dyn Memory>> {
     let backend = backend_kind_from_dotted(&config.memory.backend);
     if matches!(classify_memory_backend(&backend), MemoryBackendKind::None) {

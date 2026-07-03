@@ -1,5 +1,5 @@
-# Rusty Robot Kit Configuration
-# Copy to ~/.rusty/robot.toml
+# Neuro Robot Kit Configuration
+# Copy to ~/.neuro/robot.toml
 
 # =============================================================================
 # DRIVE SYSTEM

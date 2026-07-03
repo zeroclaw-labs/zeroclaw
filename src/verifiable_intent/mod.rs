@@ -1,1 +1,1 @@
-pub use rusty_runtime::verifiable_intent::*;
+pub use neuro_runtime::verifiable_intent::*;

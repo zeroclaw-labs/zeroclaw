@@ -1,5 +1,5 @@
 #[allow(unused_imports)]
-pub use rusty_runtime::tunnel::*;
+pub use neuro_runtime::tunnel::*;
 
 #[cfg(test)]
 mod tests {

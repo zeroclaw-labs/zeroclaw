@@ -1,6 +1,6 @@
 # Raspberry Pi 5 Robot Setup Guide
 
-Complete guide to setting up a Rusty-powered robot on Raspberry Pi 5.
+Complete guide to setting up a Neuro-powered robot on Raspberry Pi 5.
 
 ## Hardware Requirements
 
@@ -130,8 +130,8 @@ bash ./models/download-ggml-model.sh base
 
 # Install
 sudo cp main /usr/local/bin/whisper-cpp
-mkdir -p ~/.rusty/models
-cp models/ggml-base.bin ~/.rusty/models/
+mkdir -p ~/.neuro/models
+cp models/ggml-base.bin ~/.neuro/models/
 ```
 
 ### 5. Install Piper TTS (Text-to-Speech)
@@ -143,13 +143,13 @@ tar -xzf piper_arm64.tar.gz
 sudo cp piper/piper /usr/local/bin/
 
 # Download voice model
-mkdir -p ~/.rusty/models/piper
-cd ~/.rusty/models/piper
+mkdir -p ~/.neuro/models/piper
+cd ~/.neuro/models/piper
 wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx
 wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json
 
 # Test
-echo "Hello, I am your robot!" | piper --model ~/.rusty/models/piper/en_US-lessac-medium.onnx --output_file test.wav
+echo "Hello, I am your robot!" | piper --model ~/.neuro/models/piper/en_US-lessac-medium.onnx --output_file test.wav
 aplay test.wav
 ```
 
@@ -167,17 +167,17 @@ sudo usermod -aG dialout $USER
 # Logout and login for group change to take effect
 ```
 
-### 7. Build Rusty Robot Kit
+### 7. Build Neuro Robot Kit
 
 ```bash
 # Clone repo (or copy from USB)
-git clone https://github.com/dimaneuron/rusty
-cd rusty
+git clone https://github.com/dimaneuron/neuro
+cd neuro
 
 # Build robot kit
-cargo build --release -p rusty-robot-kit
+cargo build --release -p neuro-robot-kit
 
-# Build main rusty (optional, if using as agent)
+# Build main neuro (optional, if using as agent)
 cargo build --release
 ```
 
@@ -186,12 +186,12 @@ cargo build --release
 ### Create robot.toml
 
 ```bash
-mkdir -p ~/.rusty
-nano ~/.rusty/robot.toml
+mkdir -p ~/.neuro
+nano ~/.neuro/robot.toml
 ```
 
 ```toml
-# ~/.rusty/robot.toml - Real Hardware Configuration
+# ~/.neuro/robot.toml - Real Hardware Configuration
 
 # =============================================================================
 # DRIVE SYSTEM
@@ -292,7 +292,7 @@ arecord -D plughw:1,0 -f S16_LE -r 16000 -c 1 -d 3 test.wav
 aplay test.wav
 
 # Test speaker
-echo "Testing speaker" | piper --model ~/.rusty/models/piper/en_US-lessac-medium.onnx --output_file - | aplay -D plughw:0,0
+echo "Testing speaker" | piper --model ~/.neuro/models/piper/en_US-lessac-medium.onnx --output_file - | aplay -D plughw:0,0
 
 # Test Ollama
 curl http://localhost:11434/api/generate -d '{"model":"llama3.2:3b","prompt":"Say hello"}'
@@ -315,7 +315,7 @@ import json
 import time
 from rplidar import RPLidar
 
-FIFO_PATH = "/tmp/rusty_sensors.fifo"
+FIFO_PATH = "/tmp/neuro_sensors.fifo"
 
 def main():
     if not os.path.exists(FIFO_PATH):
@@ -354,13 +354,13 @@ chmod +x ~/sensor_loop.py
 nohup python3 ~/sensor_loop.py &
 ```
 
-### Start Rusty Agent
+### Start Neuro Agent
 
 ```bash
-# Configure Rusty to use robot tools. The four-section V3 shape
+# Configure Neuro to use robot tools. The four-section V3 shape
 # (provider entry, agent, risk profile, optional memory) is documented at
-# https://github.com/dimaneuron/rusty/blob/master/docs/book/src/providers/configuration.md#minimal-working-example
-cat > ~/.rusty/config.toml << 'EOF'
+# https://github.com/dimaneuron/neuro/blob/master/docs/book/src/providers/configuration.md#minimal-working-example
+cat > ~/.neuro/config.toml << 'EOF'
 schema_version = 3
 
 [providers.models.ollama.local]    # type = ollama; alias = local (you choose)
@@ -381,10 +381,10 @@ embedding_provider = "none"         # keyword-only retrieval; no cloud embedding
 EOF
 
 # Copy robot personality
-cp ~/rusty/crates/robot-kit/SOUL.md ~/.rusty/workspace/
+cp ~/neuro/crates/robot-kit/SOUL.md ~/.neuro/workspace/
 
 # Start agent
-./target/release/rusty agent -a assistant
+./target/release/neuro agent -a assistant
 ```
 
 ### Full Robot Startup Script
@@ -404,15 +404,15 @@ if ! pgrep -x "ollama" > /dev/null; then
 fi
 
 # Start sensor loop
-if [ ! -p /tmp/rusty_sensors.fifo ]; then
-    mkfifo /tmp/rusty_sensors.fifo
+if [ ! -p /tmp/neuro_sensors.fifo ]; then
+    mkfifo /tmp/neuro_sensors.fifo
 fi
 python3 ~/sensor_loop.py &
 SENSOR_PID=$!
 
-# Start rusty
-cd ~/rusty
-./target/release/rusty daemon &
+# Start neuro
+cd ~/neuro
+./target/release/neuro daemon &
 AGENT_PID=$!
 
 echo "Robot started!"
@@ -427,16 +427,16 @@ wait
 ## Systemd Services (Auto-Start on Boot)
 
 ```bash
-# /etc/systemd/system/rusty-robot.service
-sudo tee /etc/systemd/system/rusty-robot.service << 'EOF'
+# /etc/systemd/system/neuro-robot.service
+sudo tee /etc/systemd/system/neuro-robot.service << 'EOF'
 [Unit]
-Description=Rusty Robot
+Description=Neuro Robot
 After=network.target ollama.service
 
 [Service]
 Type=simple
 User=pi
-WorkingDirectory=/home/pi/rusty
+WorkingDirectory=/home/pi/neuro
 ExecStart=/home/pi/start_robot.sh
 Restart=on-failure
 RestartSec=10
@@ -446,12 +446,12 @@ WantedBy=multi-user.target
 EOF
 
 sudo systemctl daemon-reload
-sudo systemctl enable rusty-robot
-sudo systemctl start rusty-robot
+sudo systemctl enable neuro-robot
+sudo systemctl start neuro-robot
 
 # Check status
-sudo systemctl status rusty-robot
-journalctl -u rusty-robot -f  # View logs
+sudo systemctl status neuro-robot
+journalctl -u neuro-robot -f  # View logs
 ```
 
 ## Troubleshooting

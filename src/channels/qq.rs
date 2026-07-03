@@ -1,1 +1,1 @@
-pub use rusty_channels::qq::*;
+pub use neuro_channels::qq::*;

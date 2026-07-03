@@ -1,11 +1,11 @@
-name: rusty-local-ci
+name: neuro-local-ci
 
 services:
     local-ci:
         build:
             context: ..
             dockerfile: dev/ci/Dockerfile
-        container_name: rusty-local-ci
+        container_name: neuro-local-ci
         working_dir: /workspace
         environment:
             - CARGO_TERM_COLOR=always

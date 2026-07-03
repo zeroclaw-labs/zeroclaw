@@ -15,12 +15,12 @@ That is the whole install. Run it from a clone, or pipe it from `curl`:
 #### sh
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/dimaneuron/neuro/master/install.sh | bash
 ```
 
 </div>
 
-The installer picks a prebuilt binary or builds from source (interactive by default), installs to `~/.cargo/bin/rusty`, and offers to run [`rusty quickstart`](../getting-started/quickstart.md) for first-time setup. Pass `--help` for the full flag reference, or `--skip-quickstart` to install only.
+The installer picks a prebuilt binary or builds from source (interactive by default), installs to `~/.cargo/bin/neuro`, and offers to run [`neuro quickstart`](../getting-started/quickstart.md) for first-time setup. Pass `--help` for the full flag reference, or `--skip-quickstart` to install only.
 
 ### Homebrew
 
@@ -29,21 +29,21 @@ The installer picks a prebuilt binary or builds from source (interactive by defa
 #### sh
 
 ```sh
-brew install rusty
+brew install neuro
 ```
 
 </div>
 
-Gets you `brew services` integration. Binary lives at `$HOMEBREW_PREFIX/bin/rusty`.
+Gets you `brew services` integration. Binary lives at `$HOMEBREW_PREFIX/bin/neuro`.
 
-**Workspace location gotcha:** with Homebrew, the service user and the CLI user may be different, so the workspace lives at `$HOMEBREW_PREFIX/var/rusty/` rather than `~/.rusty/`. Point CLI invocations at the same workspace:
+**Workspace location gotcha:** with Homebrew, the service user and the CLI user may be different, so the workspace lives at `$HOMEBREW_PREFIX/var/neuro/` rather than `~/.neuro/`. Point CLI invocations at the same workspace:
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-export RUSTY_WORKSPACE="$HOMEBREW_PREFIX/var/rusty"
+export NEURO_WORKSPACE="$HOMEBREW_PREFIX/var/neuro"
 ```
 
 </div>
@@ -68,21 +68,21 @@ Most features work with a stock macOS install. Optional extras:
 #### sh
 
 ```sh
-rusty service install   # writes ~/Library/LaunchAgents/com.rusty.daemon.plist
-rusty service start
-rusty service status
+neuro service install   # writes ~/Library/LaunchAgents/com.neuro.daemon.plist
+neuro service start
+neuro service status
 ```
 
 </div>
 
-Logs go to `~/.rusty/logs/` (Homebrew installs: `$HOMEBREW_PREFIX/var/rusty/logs/`):
+Logs go to `~/.neuro/logs/` (Homebrew installs: `$HOMEBREW_PREFIX/var/neuro/logs/`):
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-tail -f ~/.rusty/logs/daemon.stdout.log
+tail -f ~/.neuro/logs/daemon.stdout.log
 ```
 
 </div>
@@ -94,8 +94,8 @@ For Homebrew installs, prefer:
 #### sh
 
 ```sh
-brew services start rusty
-brew services info rusty
+brew services start neuro
+brew services info neuro
 ```
 
 </div>
@@ -113,8 +113,8 @@ Re-run the installer, it detects the existing install and upgrades in place:
 #### sh
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh | bash -s -- --skip-quickstart
-rusty service restart
+curl -fsSL https://raw.githubusercontent.com/dimaneuron/neuro/master/install.sh | bash -s -- --skip-quickstart
+neuro service restart
 ```
 
 </div>
@@ -126,10 +126,10 @@ Or from a clone:
 #### sh
 
 ```sh
-cd /path/to/rusty
+cd /path/to/neuro
 git pull
 ./install.sh --skip-quickstart
-rusty service restart
+neuro service restart
 ```
 
 </div>
@@ -141,8 +141,8 @@ If installed via Homebrew instead:
 #### sh
 
 ```sh
-brew update && brew upgrade rusty
-brew services restart rusty
+brew update && brew upgrade neuro
+brew services restart neuro
 ```
 
 </div>
@@ -155,14 +155,14 @@ brew services restart rusty
 
 ```sh
 # stop and unregister the service
-rusty service stop
-rusty service uninstall
+neuro service stop
+neuro service uninstall
 
 # Homebrew
-brew uninstall rusty
+brew uninstall neuro
 
 # bootstrap / cargo
-rm ~/.cargo/bin/rusty
+rm ~/.cargo/bin/neuro
 ```
 
 </div>
@@ -175,17 +175,17 @@ Remove config and workspace (optional: this deletes conversation history):
 
 ```sh
 # Homebrew workspace
-rm -rf "$HOMEBREW_PREFIX/var/rusty"
+rm -rf "$HOMEBREW_PREFIX/var/neuro"
 
-# Default workspace (includes logs at ~/.rusty/logs)
-rm -rf ~/.rusty ~/.config/rusty
+# Default workspace (includes logs at ~/.neuro/logs)
+rm -rf ~/.neuro ~/.config/neuro
 ```
 
 </div>
 
 ## Gotchas
 
-- **Homebrew config path mismatch.** The `brew services` daemon reads config from `$HOMEBREW_PREFIX/var/rusty/`, not `~/.rusty/`. If your service is reading stale config, check which one the daemon sees and set `RUSTY_WORKSPACE` accordingly.
+- **Homebrew config path mismatch.** The `brew services` daemon reads config from `$HOMEBREW_PREFIX/var/neuro/`, not `~/.neuro/`. If your service is reading stale config, check which one the daemon sees and set `NEURO_WORKSPACE` accordingly.
 - **First launch of the browser tool** downloads Chromium (~150 MB) via Playwright.
 - **Apple Silicon** and **Intel** builds are both released. The bootstrap script auto-detects. Homebrew auto-selects.
 

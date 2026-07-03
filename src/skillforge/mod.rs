@@ -1,4 +1,4 @@
-pub use rusty_runtime::skillforge::*;
+pub use neuro_runtime::skillforge::*;
 
 #[cfg(test)]
 mod tests {

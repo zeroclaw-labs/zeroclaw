@@ -28,7 +28,7 @@ MQTT is delivered by `run_mqtt_sop_listener`, which subscribes to the broker, bu
 
 ### 2.1 Configuration
 
-Configure broker access with `rusty config set channels.mqtt.<field> <value>`: the keys land under `[channels.mqtt]` in the stored config. See the [Config reference](../reference/config.md) for all fields. The `use_tls` flag must match the scheme of `broker_url` (`mqtts://` ⇒ `true`, `mqtt://` ⇒ `false`).
+Configure broker access with `neuro config set channels.mqtt.<field> <value>`: the keys land under `[channels.mqtt]` in the stored config. See the [Config reference](../reference/config.md) for all fields. The `use_tls` flag must match the scheme of `broker_url` (`mqtts://` ⇒ `true`, `mqtt://` ⇒ `false`).
 
 ### 2.2 Trigger Definition
 
@@ -40,7 +40,7 @@ Filesystem events are delivered by the `FilesystemChannel`, which watches one or
 
 ### 3.1 Configuration
 
-Configure watched paths with `rusty config set channels.filesystem.<field> <value>`: the keys land under `[channels.filesystem]` in the stored config; the full field index is generated into the config reference. The broad system roots `/`, `/home`, `/etc`, `/var`, `/proc`, `/sys`, `/dev`, and `/tmp` are rejected at config validation unless `allow_broad_roots = true`; include/exclude globs scope which paths emit events.
+Configure watched paths with `neuro config set channels.filesystem.<field> <value>`: the keys land under `[channels.filesystem]` in the stored config; the full field index is generated into the config reference. The broad system roots `/`, `/home`, `/etc`, `/var`, `/proc`, `/sys`, `/dev`, and `/tmp` are rejected at config validation unless `allow_broad_roots = true`; include/exclude globs scope which paths emit events.
 
 ### 3.2 Trigger Definition
 

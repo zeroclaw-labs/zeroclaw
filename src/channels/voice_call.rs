@@ -1,1 +1,1 @@
-pub use rusty_channels::voice_call::*;
+pub use neuro_channels::voice_call::*;

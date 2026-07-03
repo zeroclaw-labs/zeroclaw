@@ -5,13 +5,13 @@ use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use rusty::plugins::PluginManifest;
+use neuro::plugins::PluginManifest;
 
 pub(crate) const DEFAULT_REGISTRY_URL: &str =
-    "https://raw.githubusercontent.com/dimaneuron/rusty-plugins/main/registry.json";
+    "https://raw.githubusercontent.com/dimaneuron/neuro-plugins/main/registry.json";
 pub(crate) const MAX_PLUGIN_ZIP_BYTES: usize = 50 * 1024 * 1024;
 pub(crate) const MAX_PLUGIN_EXTRACTED_BYTES: u64 = 50 * 1024 * 1024;
-const REGISTRY_URL_ENV: &str = "RUSTY_PLUGIN_REGISTRY_URL";
+const REGISTRY_URL_ENV: &str = "NEURO_PLUGIN_REGISTRY_URL";
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct PluginRegistryEntry {
@@ -571,7 +571,7 @@ capabilities = ["tool"]
             description: None,
             author: None,
             wasm_path: None,
-            capabilities: vec![rusty::plugins::PluginCapability::Tool],
+            capabilities: vec![neuro::plugins::PluginCapability::Tool],
             permissions: Vec::new(),
             signature: None,
             publisher_key: None,

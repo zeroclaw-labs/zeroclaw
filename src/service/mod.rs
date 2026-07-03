@@ -1,4 +1,4 @@
-pub use rusty_runtime::service::*;
+pub use neuro_runtime::service::*;
 
 use crate::config::Config;
 use anyhow::Result;

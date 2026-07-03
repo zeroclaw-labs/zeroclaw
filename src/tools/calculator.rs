@@ -1,1 +1,1 @@
-pub use rusty_tools::calculator::*;
+pub use neuro_tools::calculator::*;

@@ -1,2 +1,2 @@
 #[allow(unused_imports)]
-pub use rusty_runtime::trust::*;
+pub use neuro_runtime::trust::*;

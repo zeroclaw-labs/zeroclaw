@@ -1,30 +1,30 @@
 # Contributor License Agreement
 
-> Version 1.0, February 2026 · Rusty Labs
+> Version 1.0, February 2026 · Neuro Labs
 
-By submitting a contribution (pull request, patch, issue with code, or any other form of code submission) to the Rusty repository, you agree to the terms below. No separate signature is required for individual contributors.
+By submitting a contribution (pull request, patch, issue with code, or any other form of code submission) to the Neuro repository, you agree to the terms below. No separate signature is required for individual contributors.
 
 ## Definitions
 
-- **Contribution**: any original work of authorship, including modifications or additions to existing work, submitted to Rusty Labs for inclusion in the Rusty project.
+- **Contribution**: any original work of authorship, including modifications or additions to existing work, submitted to Neuro Labs for inclusion in the Neuro project.
 - **You**: the individual or legal entity submitting a Contribution.
-- **Rusty Labs**: the maintainers and organization responsible for the Rusty project at <https://github.com/dimaneuron/rusty>.
+- **Neuro Labs**: the maintainers and organization responsible for the Neuro project at <https://github.com/dimaneuron/neuro>.
 
 ## Grant of copyright license
 
-You grant Rusty Labs and recipients of software distributed by Rusty Labs a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable copyright license to reproduce, prepare derivative works of, publicly display, publicly perform, sublicense, and distribute your Contributions and derivative works under **both the MIT License and the Apache License 2.0**.
+You grant Neuro Labs and recipients of software distributed by Neuro Labs a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable copyright license to reproduce, prepare derivative works of, publicly display, publicly perform, sublicense, and distribute your Contributions and derivative works under **both the MIT License and the Apache License 2.0**.
 
 ## Grant of patent license
 
-You grant Rusty Labs and recipients of software distributed by Rusty Labs a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable patent license to make, have made, use, offer to sell, sell, import, and otherwise transfer your Contributions.
+You grant Neuro Labs and recipients of software distributed by Neuro Labs a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable patent license to make, have made, use, offer to sell, sell, import, and otherwise transfer your Contributions.
 
-This patent license applies only to patent claims licensable by you that are necessarily infringed by your Contribution alone or in combination with the Rusty project.
+This patent license applies only to patent claims licensable by you that are necessarily infringed by your Contribution alone or in combination with the Neuro project.
 
-**This protects you:** if a third party files a patent claim against Rusty that covers your Contribution, your patent license to the project is not revoked.
+**This protects you:** if a third party files a patent claim against Neuro that covers your Contribution, your patent license to the project is not revoked.
 
 ## You retain your rights
 
-This CLA does **not** transfer ownership of your Contribution to Rusty Labs. You retain full copyright ownership of your Contribution. You are free to use your Contribution in any other project under any license.
+This CLA does **not** transfer ownership of your Contribution to Neuro Labs. You retain full copyright ownership of your Contribution. You are free to use your Contribution in any other project under any license.
 
 ## Original work
 
@@ -32,19 +32,19 @@ You represent that:
 
 1. Each Contribution is your original creation, or you have sufficient rights to submit it under this CLA.
 2. Your Contribution does not knowingly infringe any third-party patent, copyright, trademark, or other intellectual property right.
-3. If your employer has rights to intellectual property you create, you have received permission to submit the Contribution, or your employer has signed a corporate CLA with Rusty Labs.
+3. If your employer has rights to intellectual property you create, you have received permission to submit the Contribution, or your employer has signed a corporate CLA with Neuro Labs.
 
 ## No trademark rights
 
-This CLA does not grant you any rights to use the Rusty name, trademarks, service marks, or logos. The "Rusty" name and logo are trademarks of Rusty Labs.
+This CLA does not grant you any rights to use the Neuro name, trademarks, service marks, or logos. The "Neuro" name and logo are trademarks of Neuro Labs.
 
 ## Attribution
 
-Rusty Labs maintains attribution to contributors in the repository commit history and `NOTICE` file. Your contributions are permanently and publicly recorded.
+Neuro Labs maintains attribution to contributors in the repository commit history and `NOTICE` file. Your contributions are permanently and publicly recorded.
 
 ## Dual-license commitment
 
-All Contributions accepted into the Rusty project are licensed under both:
+All Contributions accepted into the Neuro project are licensed under both:
 
 - **MIT License**: permissive open-source use
 - **Apache License 2.0**: patent protection and stronger IP guarantees
@@ -57,8 +57,8 @@ For contributions on behalf of a company or organization, open an issue titled "
 
 ## Questions
 
-Open an issue at <https://github.com/dimaneuron/rusty/issues>.
+Open an issue at <https://github.com/dimaneuron/neuro/issues>.
 
 ---
 
-*Based on the Apache Individual Contributor License Agreement v2.0, adapted for the Rusty dual-license model.*
+*Based on the Apache Individual Contributor License Agreement v2.0, adapted for the Neuro dual-license model.*

@@ -1,5 +1,5 @@
 #[allow(unused_imports)]
-pub use rusty_runtime::approval::*;
+pub use neuro_runtime::approval::*;
 
 #[cfg(test)]
 mod tests {

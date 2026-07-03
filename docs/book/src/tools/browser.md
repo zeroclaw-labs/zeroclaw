@@ -1,10 +1,10 @@
 # Browser Automation
 
-This guide covers setting up browser automation capabilities in Rusty, including both headless automation and GUI access via VNC.
+This guide covers setting up browser automation capabilities in Neuro, including both headless automation and GUI access via VNC.
 
 ## Overview
 
-Rusty supports multiple browser access methods:
+Neuro supports multiple browser access methods:
 
 | Method | Use Case | Requirements |
 |--------|----------|--------------|
@@ -40,17 +40,17 @@ agent-browser install
 
 </div>
 
-### 2. Verify Rusty Config
+### 2. Verify Neuro Config
 
-The browser tool is enabled by default with `allowed_domains = ["*"]`. Restrict domains or disable it via `rusty config set`:
+The browser tool is enabled by default with `allowed_domains = ["*"]`. Restrict domains or disable it via `neuro config set`:
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-rusty config set browser.allowed_domains '["example.com", "docs.example.com"]'
-rusty config set browser.enabled false
+neuro config set browser.allowed_domains '["example.com", "docs.example.com"]'
+neuro config set browser.enabled false
 ```
 
 </div>
@@ -68,7 +68,7 @@ rusty config set browser.enabled false
 > that host to redirect/reject plaintext HTTP itself (HSTS, server-side 308), or a future
 > scheme-aware browser policy.
 
-For the `agent_browser` backend, set `browser.headed = true` to launch the browser in headed mode for debugging or first-time login setup, or `browser.headed = false` to force headless mode. When `browser.headed` is unset, Rusty preserves the inherited `AGENT_BROWSER_HEADED` environment behavior. The rust-native backend continues to use `browser.native_headless`.
+For the `agent_browser` backend, set `browser.headed = true` to launch the browser in headed mode for debugging or first-time login setup, or `browser.headed = false` to force headless mode. When `browser.headed` is unset, Neuro preserves the inherited `AGENT_BROWSER_HEADED` environment behavior. The rust-native backend continues to use `browser.native_headless`.
 
 See the [Config reference](../reference/config.md) for all browser fields and defaults.
 
@@ -79,7 +79,7 @@ See the [Config reference](../reference/config.md) for all browser fields and de
 #### sh
 
 ```sh
-echo "Open https://example.com and tell me what it says" | rusty agent -a assistant
+echo "Open https://example.com and tell me what it says" | neuro agent -a assistant
 ```
 
 </div>
@@ -215,7 +215,7 @@ agent-browser close
 
 </div>
 
-### Rusty Integration Tests
+### Neuro Integration Tests
 
 <div class="os-tabs-src">
 
@@ -223,13 +223,13 @@ agent-browser close
 
 ```sh
 # Content extraction
-echo "Open https://example.com and summarize it" | rusty agent -a assistant
+echo "Open https://example.com and summarize it" | neuro agent -a assistant
 
 # Navigation
-echo "Go to https://github.com/trending and list the top 3 repos" | rusty agent -a assistant
+echo "Go to https://github.com/trending and list the top 3 repos" | neuro agent -a assistant
 
 # Form interaction
-echo "Go to Wikipedia, search for 'Rust programming language', and summarize" | rusty agent -a assistant
+echo "Go to Wikipedia, search for 'Rust programming language', and summarize" | neuro agent -a assistant
 ```
 
 </div>

@@ -1,8 +1,8 @@
 #[allow(unused_imports)]
-pub use rusty_runtime::sop::*;
+pub use neuro_runtime::sop::*;
 
 use anyhow::Result;
-use rusty_runtime::i18n::{get_required_cli_string, get_required_cli_string_with_args};
+use neuro_runtime::i18n::{get_required_cli_string, get_required_cli_string_with_args};
 
 pub fn handle_command(command: crate::SopCommands, config: &crate::config::Config) -> Result<()> {
     let workspace_dir = &config.data_dir;
@@ -92,10 +92,10 @@ pub fn handle_command(command: crate::SopCommands, config: &crate::config::Confi
         }
         crate::SopCommands::Show { name } => {
             let sop = sops.iter().find(|s| s.name == name).ok_or_else(|| {
-                ::rusty_log::record!(
+                ::neuro_log::record!(
                     WARN,
-                    ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Reject)
-                        .with_outcome(::rusty_log::EventOutcome::Failure)
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                        .with_outcome(::neuro_log::EventOutcome::Failure)
                         .with_attrs(::serde_json::json!({"sop": name})),
                     "sop show: name not found in loaded SOPs"
                 );
@@ -449,14 +449,14 @@ type = "manual"
 
     #[test]
     fn resolve_sops_dir_default() {
-        let ws = Path::new("/home/user/.rusty/workspace");
+        let ws = Path::new("/home/user/.neuro/workspace");
         let dir = resolve_sops_dir(ws, None);
         assert_eq!(dir, ws.join("sops"));
     }
 
     #[test]
     fn resolve_sops_dir_override() {
-        let ws = Path::new("/home/user/.rusty/workspace");
+        let ws = Path::new("/home/user/.neuro/workspace");
         let dir = resolve_sops_dir(ws, Some("/custom/sops"));
         assert_eq!(dir, PathBuf::from("/custom/sops"));
     }

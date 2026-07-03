@@ -1,44 +1,44 @@
 [workspace]
-members = [".", "crates/rusty-api", "crates/rusty-infra", "crates/rusty-config", "crates/rusty-log", "crates/rusty-spawn", "crates/rusty-providers", "crates/rusty-memory", "crates/rusty-channels", "crates/rusty-tools", "crates/rusty-runtime", "crates/rusty-eval", "apps/zerocode", "crates/rusty-plugins", "crates/rusty-gateway", "crates/rusty-hardware", "crates/rusty-tool-call-parser", "crates/robot-kit", "crates/aardvark-sys", "crates/rusty-macros", "tools/fill-translations", "xtask"]
+members = [".", "crates/neuro-api", "crates/neuro-infra", "crates/neuro-config", "crates/neuro-log", "crates/neuro-spawn", "crates/neuro-providers", "crates/neuro-memory", "crates/neuro-channels", "crates/neuro-tools", "crates/neuro-runtime", "crates/neuro-eval", "apps/zerocode", "crates/neuro-plugins", "crates/neuro-gateway", "crates/neuro-hardware", "crates/neuro-tool-call-parser", "crates/robot-kit", "crates/aardvark-sys", "crates/neuro-macros", "tools/fill-translations", "xtask"]
 resolver = "2"
 
 [workspace.package]
 version = "0.8.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/dimaneuron/rusty"
+repository = "https://github.com/dimaneuron/neuro"
 rust-version = "1.87"
 
 [workspace.dependencies]
-rusty-api = { path = "crates/rusty-api", version = "0.8.2" }
-rusty-infra = { path = "crates/rusty-infra", version = "0.8.2" }
-rusty-config = { path = "crates/rusty-config", version = "0.8.2", default-features = false }
-rusty-log = { path = "crates/rusty-log", version = "0.8.2" }
-rusty-spawn = { path = "crates/rusty-spawn", version = "0.8.2" }
-rusty-providers = { path = "crates/rusty-providers", version = "0.8.2" }
-rusty-memory = { path = "crates/rusty-memory", version = "0.8.2" }
-rusty-channels = { path = "crates/rusty-channels", version = "0.8.2", default-features = false }
-rusty-tools = { path = "crates/rusty-tools", version = "0.8.2" }
-rusty-runtime = { path = "crates/rusty-runtime", version = "0.8.2", default-features = false }
-rusty-eval = { path = "crates/rusty-eval", version = "0.8.2" }
-rusty-plugins = { path = "crates/rusty-plugins", version = "0.8.2" }
-rusty-gateway = { path = "crates/rusty-gateway", version = "0.8.2" }
-rusty-hardware = { path = "crates/rusty-hardware", version = "0.8.2" }
-rusty-tool-call-parser = { path = "crates/rusty-tool-call-parser", version = "0.8.2" }
-rusty-macros = { path = "crates/rusty-macros", version = "0.8.2" }
+neuro-api = { path = "crates/neuro-api", version = "0.8.2" }
+neuro-infra = { path = "crates/neuro-infra", version = "0.8.2" }
+neuro-config = { path = "crates/neuro-config", version = "0.8.2", default-features = false }
+neuro-log = { path = "crates/neuro-log", version = "0.8.2" }
+neuro-spawn = { path = "crates/neuro-spawn", version = "0.8.2" }
+neuro-providers = { path = "crates/neuro-providers", version = "0.8.2" }
+neuro-memory = { path = "crates/neuro-memory", version = "0.8.2" }
+neuro-channels = { path = "crates/neuro-channels", version = "0.8.2", default-features = false }
+neuro-tools = { path = "crates/neuro-tools", version = "0.8.2" }
+neuro-runtime = { path = "crates/neuro-runtime", version = "0.8.2", default-features = false }
+neuro-eval = { path = "crates/neuro-eval", version = "0.8.2" }
+neuro-plugins = { path = "crates/neuro-plugins", version = "0.8.2" }
+neuro-gateway = { path = "crates/neuro-gateway", version = "0.8.2" }
+neuro-hardware = { path = "crates/neuro-hardware", version = "0.8.2" }
+neuro-tool-call-parser = { path = "crates/neuro-tool-call-parser", version = "0.8.2" }
+neuro-macros = { path = "crates/neuro-macros", version = "0.8.2" }
 zerocode = { path = "apps/zerocode", version = "0.8.2" }
 aardvark-sys = { path = "crates/aardvark-sys", version = "0.1.0" }
 directories = "6.0"
 sys-locale = "0.3"
 
 [package]
-name = "rustylabs"
+name = "neurolabs"
 # Publishing blocked during microkernel workspace transition — see #5811.
 # All 14 workspace sub-crates are publish = false and therefore unresolvable
 # on crates.io. Flip or remove this once the multi-crate publish topology is
 # designed per RFC #5579.
 publish = false
-default-run = "rusty"
+default-run = "neuro"
 version.workspace = true
 edition.workspace = true
 authors = ["theonlyhennygod"]
@@ -61,36 +61,36 @@ include = [
 ]
 
 [[bin]]
-name = "rusty"
+name = "neuro"
 path = "src/main.rs"
 
 [[bin]]
-name = "rusty-acp-bridge"
-path = "src/bin/rusty-acp-bridge.rs"
+name = "neuro-acp-bridge"
+path = "src/bin/neuro-acp-bridge.rs"
 required-features = ["acp-bridge"]
 
 [lib]
-name = "rusty"
+name = "neuro"
 path = "src/lib.rs"
 
 [dependencies]
 # Internal workspace crates — versions and paths declared once in [workspace.dependencies]
-rusty-api.workspace = true
-rusty-spawn.workspace = true
-rusty-infra.workspace = true
-rusty-config = { workspace = true, features = ["clap"] }
-rusty-log.workspace = true
-rusty-providers.workspace = true
-rusty-memory.workspace = true
-rusty-channels = { workspace = true, optional = true }
-rusty-tools = { workspace = true, optional = true }
-rusty-runtime = { workspace = true, optional = true }
-rusty-eval = { workspace = true, optional = true }
-rusty-plugins = { workspace = true, optional = true }
-rusty-gateway = { workspace = true, optional = true }
-rusty-hardware = { workspace = true, optional = true }
-rusty-tool-call-parser.workspace = true
-rusty-macros.workspace = true
+neuro-api.workspace = true
+neuro-spawn.workspace = true
+neuro-infra.workspace = true
+neuro-config = { workspace = true, features = ["clap"] }
+neuro-log.workspace = true
+neuro-providers.workspace = true
+neuro-memory.workspace = true
+neuro-channels = { workspace = true, optional = true }
+neuro-tools = { workspace = true, optional = true }
+neuro-runtime = { workspace = true, optional = true }
+neuro-eval = { workspace = true, optional = true }
+neuro-plugins = { workspace = true, optional = true }
+neuro-gateway = { workspace = true, optional = true }
+neuro-hardware = { workspace = true, optional = true }
+neuro-tool-call-parser.workspace = true
+neuro-macros.workspace = true
 # CLI - minimal and fast
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.5"
@@ -243,7 +243,7 @@ libc = "0.2"
 # identical single cross-crate refs but one is meta and one is a real row), so
 # it lives here in the canonical registry. install.sh and `cargo cmd convert`
 # both read this; neither shadows it with its own list.
-[package.metadata.rusty]
+[package.metadata.neuro]
 non_row_features = [
     "default",
     "default-channels",
@@ -291,7 +291,7 @@ default = [
 # Channels are opt-in via the lean `default-channels` bundle, `channels-full`,
 # or individual `channel-*` features.
 agent-runtime = [
-    "dep:rusty-runtime", "dep:rusty-eval", "dep:rusty-channels", "dep:rusty-tools",
+    "dep:neuro-runtime", "dep:neuro-eval", "dep:neuro-channels", "dep:neuro-tools",
     "dep:rusqlite",
     "dep:ring", "dep:lru", "dep:chrono-tz", "dep:cron", "dep:glob", "dep:which",
     "dep:ratatui", "dep:crossterm",
@@ -310,7 +310,7 @@ default-channels = [
 # Historical broad channel bundle. Use this for builds that should preserve the
 # pre-#6895 default channel surface.
 channels-full = [
-    "default-channels", "rusty-channels/channels-full", "channel-lark",
+    "default-channels", "neuro-channels/channels-full", "channel-lark",
     "channel-slack", "channel-signal",
     "channel-mattermost", "channel-irc", "channel-imessage",
     "channel-dingtalk", "channel-qq", "channel-bluesky",
@@ -322,75 +322,75 @@ channels-full = [
 
 # Major subsystems — each forwards to exactly ONE crate
 gateway = [
-    "dep:rusty-gateway",
+    "dep:neuro-gateway",
     "dep:axum", "dep:hyper", "dep:hyper-util", "dep:tower", "dep:tower-http", "dep:http-body-util",
     "dep:mime_guess",
 ]
-schema-export = ["rusty-config/schema-export"]
+schema-export = ["neuro-config/schema-export"]
 acp-bridge = ["dep:tokio-tungstenite"]
 
-# Channels — each forwards to rusty-channels.
-channel-email = ["rusty-channels/channel-email", "rusty-gateway?/channel-email", "dep:lettre", "dep:mail-parser", "dep:async-imap"]
-channel-telegram = ["rusty-channels/channel-telegram"]
-channel-lark = ["rusty-channels/channel-lark"]
-channel-nostr = ["rusty-channels/channel-nostr", "dep:nostr-sdk"]
-channel-matrix = ["rusty-channels/channel-matrix"]
-channel-discord = ["rusty-channels/channel-discord"]
-channel-slack = ["rusty-channels/channel-slack"]
-channel-signal = ["rusty-channels/channel-signal"]
-channel-mattermost = ["rusty-channels/channel-mattermost"]
-channel-irc = ["rusty-channels/channel-irc"]
-channel-twitch = ["rusty-channels/channel-twitch"]
-channel-imessage = ["rusty-channels/channel-imessage"]
-channel-dingtalk = ["rusty-channels/channel-dingtalk"]
-channel-qq = ["rusty-channels/channel-qq"]
-channel-bluesky = ["rusty-channels/channel-bluesky"]
-channel-twitter = ["rusty-channels/channel-twitter"]
-channel-reddit = ["rusty-channels/channel-reddit"]
-channel-notion = ["rusty-channels/channel-notion"]
-channel-mqtt = ["rusty-channels/channel-mqtt"]
-channel-filesystem = ["rusty-channels/channel-filesystem"]
-channel-amqp = ["rusty-channels/channel-amqp"]
-channel-linq = ["rusty-channels/channel-linq", "rusty-gateway?/channel-linq"]
-channel-wati = ["rusty-channels/channel-wati", "rusty-gateway?/channel-wati"]
-channel-nextcloud = ["rusty-channels/channel-nextcloud", "rusty-gateway?/channel-nextcloud"]
-channel-mochat = ["rusty-channels/channel-mochat"]
-channel-wechat = ["rusty-channels/channel-wechat"]
-channel-wecom = ["rusty-channels/channel-wecom"]
-channel-wecom-ws = ["rusty-channels/channel-wecom-ws"]
-channel-clawdtalk = ["rusty-channels/channel-clawdtalk"]
-channel-webhook = ["rusty-channels/channel-webhook"]
-channel-acp-server = ["rusty-channels/channel-acp-server", "rusty-gateway?/channel-acp-server"]
-channel-whatsapp-cloud = ["rusty-channels/channel-whatsapp-cloud", "rusty-gateway?/channel-whatsapp-cloud"]
-channel-voice-call = ["rusty-channels/channel-voice-call"]
-channel-line = ["rusty-channels/channel-line"]
+# Channels — each forwards to neuro-channels.
+channel-email = ["neuro-channels/channel-email", "neuro-gateway?/channel-email", "dep:lettre", "dep:mail-parser", "dep:async-imap"]
+channel-telegram = ["neuro-channels/channel-telegram"]
+channel-lark = ["neuro-channels/channel-lark"]
+channel-nostr = ["neuro-channels/channel-nostr", "dep:nostr-sdk"]
+channel-matrix = ["neuro-channels/channel-matrix"]
+channel-discord = ["neuro-channels/channel-discord"]
+channel-slack = ["neuro-channels/channel-slack"]
+channel-signal = ["neuro-channels/channel-signal"]
+channel-mattermost = ["neuro-channels/channel-mattermost"]
+channel-irc = ["neuro-channels/channel-irc"]
+channel-twitch = ["neuro-channels/channel-twitch"]
+channel-imessage = ["neuro-channels/channel-imessage"]
+channel-dingtalk = ["neuro-channels/channel-dingtalk"]
+channel-qq = ["neuro-channels/channel-qq"]
+channel-bluesky = ["neuro-channels/channel-bluesky"]
+channel-twitter = ["neuro-channels/channel-twitter"]
+channel-reddit = ["neuro-channels/channel-reddit"]
+channel-notion = ["neuro-channels/channel-notion"]
+channel-mqtt = ["neuro-channels/channel-mqtt"]
+channel-filesystem = ["neuro-channels/channel-filesystem"]
+channel-amqp = ["neuro-channels/channel-amqp"]
+channel-linq = ["neuro-channels/channel-linq", "neuro-gateway?/channel-linq"]
+channel-wati = ["neuro-channels/channel-wati", "neuro-gateway?/channel-wati"]
+channel-nextcloud = ["neuro-channels/channel-nextcloud", "neuro-gateway?/channel-nextcloud"]
+channel-mochat = ["neuro-channels/channel-mochat"]
+channel-wechat = ["neuro-channels/channel-wechat"]
+channel-wecom = ["neuro-channels/channel-wecom"]
+channel-wecom-ws = ["neuro-channels/channel-wecom-ws"]
+channel-clawdtalk = ["neuro-channels/channel-clawdtalk"]
+channel-webhook = ["neuro-channels/channel-webhook"]
+channel-acp-server = ["neuro-channels/channel-acp-server", "neuro-gateway?/channel-acp-server"]
+channel-whatsapp-cloud = ["neuro-channels/channel-whatsapp-cloud", "neuro-gateway?/channel-whatsapp-cloud"]
+channel-voice-call = ["neuro-channels/channel-voice-call"]
+channel-line = ["neuro-channels/channel-line"]
 # Feishu uses the same channel implementation as Lark; `use_feishu = true`
 # selects Feishu endpoints at runtime.
 channel-feishu = ["channel-lark"]
-whatsapp-web = ["rusty-channels/whatsapp-web"]
-voice-wake = ["rusty-channels/voice-wake"]
-memory-postgres = ["rusty-memory/memory-postgres"]
+whatsapp-web = ["neuro-channels/whatsapp-web"]
+voice-wake = ["neuro-channels/voice-wake"]
+memory-postgres = ["neuro-memory/memory-postgres"]
 
 # Backends and platform flags — each forwards to ONE crate
 observability-prometheus = [
-    "rusty-runtime/observability-prometheus",
-    "rusty-gateway/observability-prometheus",
+    "neuro-runtime/observability-prometheus",
+    "neuro-gateway/observability-prometheus",
 ]
-observability-otel = ["rusty-runtime/observability-otel"]
-hardware = ["dep:rusty-hardware", "rusty-hardware/hardware"]
-peripheral-rpi = ["dep:rusty-hardware", "rusty-hardware/peripheral-rpi"]
-# Forwards `rusty-hardware/dev-sim`: extends the serial allow-list with
+observability-otel = ["neuro-runtime/observability-otel"]
+hardware = ["dep:neuro-hardware", "neuro-hardware/hardware"]
+peripheral-rpi = ["dep:neuro-hardware", "neuro-hardware/peripheral-rpi"]
+# Forwards `neuro-hardware/dev-sim`: extends the serial allow-list with
 # `/tmp/zc-sim-*` for hardware-free simulation. Off by default; opt-in for the
 # simulator and demo.
-dev-sim = ["dep:rusty-hardware", "rusty-hardware/dev-sim"]
-sandbox-landlock = ["rusty-runtime/sandbox-landlock"]
-sandbox-bubblewrap = ["rusty-runtime/sandbox-bubblewrap"]
-browser-native = ["rusty-tools/browser-native"]
-plugins-wasm = ["dep:rusty-plugins", "rusty-runtime/plugins-wasm"]
-probe = ["dep:rusty-hardware", "rusty-hardware/probe"]
-rag-pdf = ["rusty-tools/rag-pdf", "rusty-runtime/rag-pdf"]
-webauthn = ["rusty-runtime/webauthn", "rusty-gateway?/webauthn"]
-embedded-web = ["rusty-gateway/embedded-web"]
+dev-sim = ["dep:neuro-hardware", "neuro-hardware/dev-sim"]
+sandbox-landlock = ["neuro-runtime/sandbox-landlock"]
+sandbox-bubblewrap = ["neuro-runtime/sandbox-bubblewrap"]
+browser-native = ["neuro-tools/browser-native"]
+plugins-wasm = ["dep:neuro-plugins", "neuro-runtime/plugins-wasm"]
+probe = ["dep:neuro-hardware", "neuro-hardware/probe"]
+rag-pdf = ["neuro-tools/rag-pdf", "neuro-runtime/rag-pdf"]
+webauthn = ["neuro-runtime/webauthn", "neuro-gateway?/webauthn"]
+embedded-web = ["neuro-gateway/embedded-web"]
 
 # Backward-compatible aliases
 fantoccini = ["browser-native"]
@@ -417,9 +417,9 @@ metrics = ["observability-prometheus"]
 # - `plugins-wasm-pulley`: Most flexible, supports JIT compilation on targets
 #   where Cranelift isn't available (e.g., ARM32), but has the slowest runtime
 #   performance.
-plugins-wasm-runtime-only = ["dep:rusty-plugins", "rusty-plugins/plugins-wasmtime"]
-plugins-wasm-cranelift    = ["dep:rusty-plugins", "rusty-plugins/plugins-wasm-cranelift"]
-plugins-wasm-pulley       = ["dep:rusty-plugins", "rusty-plugins/plugins-wasm-pulley"]
+plugins-wasm-runtime-only = ["dep:neuro-plugins", "neuro-plugins/plugins-wasmtime"]
+plugins-wasm-cranelift    = ["dep:neuro-plugins", "neuro-plugins/plugins-wasm-cranelift"]
+plugins-wasm-pulley       = ["dep:neuro-plugins", "neuro-plugins/plugins-wasm-pulley"]
 
 # CI meta-feature
 ci-all = [

@@ -1,6 +1,6 @@
 # Skill: github-pr
 
-Open or update a GitHub Pull Request for Rusty. Handles creating new PRs with a fully filled-out template body, and updating existing PRs (title, body sections, labels, comments). Use this skill whenever the user wants to open a PR, create a pull request, update a PR, edit PR description, add labels to a PR, or sync a PR after new commits — even if they don't say "PR" explicitly (e.g., "submit this for review", "push and open for merge").
+Open or update a GitHub Pull Request for Neuro. Handles creating new PRs with a fully filled-out template body, and updating existing PRs (title, body sections, labels, comments). Use this skill whenever the user wants to open a PR, create a pull request, update a PR, edit PR description, add labels to a PR, or sync a PR after new commits — even if they don't say "PR" explicitly (e.g., "submit this for review", "push and open for merge").
 
 ## Instructions
 
@@ -23,7 +23,7 @@ This parsed structure drives how you fill, present, and edit the PR body.
 
 ## Shared: Authorship Hygiene
 
-Rusty PR bodies and landed commit-message tails should not include bot or AI
+Neuro PR bodies and landed commit-message tails should not include bot or AI
 attribution such as `Co-authored-by: Claude <...>`, `Co-authored-by: Codex
 <...>`, or generated footers like `Created with Claude Code` / `Generated with
 Claude Code`.
@@ -248,7 +248,7 @@ Return the PR URL.
 - **Always read `.github/pull_request_template.md`** before filling or editing a PR body. Never assume section names, fields, or structure — derive everything from the template. It's the source of truth and may change.
 - **For updates, only modify requested sections.** Preserve everything else exactly as-is.
 - **Always show diffs before applying body edits.** Present current vs proposed for each changed section.
-- **Never include personal/sensitive data** in PR content per Rusty's privacy contract.
+- **Never include personal/sensitive data** in PR content per Neuro's privacy contract.
 - **Never include bot/AI attribution footers** in PR body text. Follow
   **Shared: Authorship Hygiene** before showing or submitting PR text.
 - **For label changes**, only use labels that exist in the repository. Check with `gh label list` if unsure.

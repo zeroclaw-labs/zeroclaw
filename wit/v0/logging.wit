@@ -1,6 +1,6 @@
-package rusty:plugin@0.1.0;
+package neuro:plugin@0.1.0;
 
-/// Centralized logging interface used by all Rusty plugin types.
+/// Centralized logging interface used by all Neuro plugin types.
 ///
 /// Plugins call `log-record` to emit structured log events back to the host.
 /// The call is fire-and-forget: `log-record` returns nothing and the host
@@ -9,13 +9,13 @@ package rusty:plugin@0.1.0;
 ///
 /// NOTE: Do NOT use wasi:logging or the plugin log messages will be formatted
 /// differently than all others and will not appear in all of the three locations
-/// to which rusty_log writes. Use `log-record` to ensure consistent logging.
+/// to which neuro_log writes. Use `log-record` to ensure consistent logging.
 @unstable(feature = plugins-wit-v0)
 interface logging {
     @unstable(feature = plugins-wit-v0)
     use types.{json-string};
 
-    /// Severity level for a log record. Mirrors `Severity` in rusty-log.
+    /// Severity level for a log record. Mirrors `Severity` in neuro-log.
     @unstable(feature = plugins-wit-v0)
     enum log-level {
         trace,
@@ -26,7 +26,7 @@ interface logging {
     }
 
     /// Closed taxonomy of actions a plugin may report. Mirrors the `Action`
-    /// enum in rusty-log; no escape hatch variant is provided on purpose.
+    /// enum in neuro-log; no escape hatch variant is provided on purpose.
     @unstable(feature = plugins-wit-v0)
     enum plugin-action {
         start,

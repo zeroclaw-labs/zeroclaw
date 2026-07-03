@@ -1,1 +1,1 @@
-pub use rusty_tools::notion_tool::*;
+pub use neuro_tools::notion_tool::*;

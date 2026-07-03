@@ -3,12 +3,12 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "path";
 
-const gatewayPort = process.env.RUSTY_GATEWAY_PORT ?? "42617";
+const gatewayPort = process.env.NEURO_GATEWAY_PORT ?? "42617";
 const gatewayTarget = `http://127.0.0.1:${gatewayPort}`;
 
 // Extra Host header values the dev server will accept, comma-separated, e.g.
-// RUSTY_WEB_ALLOWED_HOSTS=my-box.internal,dev.example.com. Unset → Vite default.
-const allowedHosts = process.env.RUSTY_WEB_ALLOWED_HOSTS
+// NEURO_WEB_ALLOWED_HOSTS=my-box.internal,dev.example.com. Unset → Vite default.
+const allowedHosts = process.env.NEURO_WEB_ALLOWED_HOSTS
   ?.split(",")
   .map((h) => h.trim())
   .filter(Boolean);

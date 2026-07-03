@@ -5,7 +5,7 @@
 //! external service dependencies. They complement the unit tests in
 //! `src/agent/tests.rs` by running at the integration test boundary.
 //!
-//! Ref: <https://github.com/dimaneuron/rusty/issues/618> (item 6)
+//! Ref: <https://github.com/dimaneuron/neuro/issues/618> (item 6)
 
 use crate::support::helpers::{
     StaticMemoryStrategy, build_agent, build_agent_xml, build_recording_agent, text_response,
@@ -13,8 +13,8 @@ use crate::support::helpers::{
 };
 use crate::support::{CountingTool, EchoTool, MockModelProvider, RecordingModelProvider};
 use std::sync::Arc;
-use rusty::providers::traits::ChatMessage;
-use rusty::providers::{ChatResponse, ConversationMessage, ToolCall};
+use neuro::providers::traits::ChatMessage;
+use neuro::providers::{ChatResponse, ConversationMessage, ToolCall};
 
 // ═════════════════════════════════════════════════════════════════════════════
 // E2E smoke tests — full agent turn cycle
@@ -314,7 +314,7 @@ async fn e2e_multi_turn_with_memory_enrichment() {
     let (model_provider, recorded) =
         RecordingModelProvider::new(vec![text_response("answer 1"), text_response("answer 2")]);
 
-    let memory_context = "[Memory context]\n- project: rusty\n[/Memory context]\n\n";
+    let memory_context = "[Memory context]\n- project: neuro\n[/Memory context]\n\n";
     let strategy = Arc::new(StaticMemoryStrategy::new(memory_context));
 
     let mut agent = build_recording_agent(Box::new(model_provider), vec![], Some(strategy));
@@ -331,7 +331,7 @@ async fn e2e_multi_turn_with_memory_enrichment() {
     // Turn 1: user message is enriched
     let req1_user = requests[0].iter().find(|m| m.role == "user").unwrap();
     assert!(req1_user.content.contains("[Memory context]"));
-    assert!(req1_user.content.contains("project: rusty"));
+    assert!(req1_user.content.contains("project: neuro"));
     assert!(req1_user.content.ends_with("first question"));
 
     // Turn 2: both user messages enriched, assistant from turn 1 present

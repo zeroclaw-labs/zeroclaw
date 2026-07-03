@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a reproducible defect in Rusty
+description: Report a reproducible defect in Neuro
 title: "[Bug]: "
 labels:
   - bug
@@ -70,8 +70,8 @@ body:
       label: Steps to reproduce
       description: Please provide exact commands/config.
       placeholder: |
-        1. rusty quickstart
-        2. rusty daemon
+        1. neuro quickstart
+        2. neuro daemon
         3. Observe crash in logs
       render: bash
     validations:
@@ -101,7 +101,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: Rusty version
+      label: Neuro version
       placeholder: v0.1.0 / commit SHA
     validations:
       required: true

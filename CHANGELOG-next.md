@@ -1,12 +1,12 @@
-# Rusty v0.8.2
+# Neuro v0.8.2
 
-Rusty v0.8.2 opens up two new front doors: **A2A agent discovery** for agent-to-agent interop and a richer **skills** story (user-configured extra registries, typed slash-command options). Underneath, the release sharpens Rusty's security posture across plugins, channels, and the SOP runtime, lands a durable run/task control plane, and broadens channel surfaces (Discord interaction components, Slack attachments, WhatsApp group allowlists). It spans 152 commits from 31 contributors. Much of this is invisible at the surface and shows up as fewer leaks, fewer duplicate launches, and turns that behave the same on every transport.
+Neuro v0.8.2 opens up two new front doors: **A2A agent discovery** for agent-to-agent interop and a richer **skills** story (user-configured extra registries, typed slash-command options). Underneath, the release sharpens Neuro's security posture across plugins, channels, and the SOP runtime, lands a durable run/task control plane, and broadens channel surfaces (Discord interaction components, Slack attachments, WhatsApp group allowlists). It spans 152 commits from 31 contributors. Much of this is invisible at the surface and shows up as fewer leaks, fewer duplicate launches, and turns that behave the same on every transport.
 
 ## Highlights
 
 - **A2A agent discovery** (#7763): agents can describe and discover one another over the gateway, opening up agent-to-agent interop.
 - **Richer skills story**: user-configured extra skill registries via `registry:<name>/<skill>` (#7827) and typed slash-command options in SKILL.md frontmatter (#8021).
-- Installation now adds `rusty` to PATH automatically with a `--no-modify-path` opt-out (#8038).
+- Installation now adds `neuro` to PATH automatically with a `--no-modify-path` opt-out (#8038).
 - Untrusted inbound content is now framed and sanitized before a model ever sees it, both through the new universal ingress policy layer and SOP trigger-payload framing.
 - A new durable run/task control plane backs SOP run-state, live run metrics, and delegate/subagent supervision in SQLite.
 - Plugins gained an SSRF guard on `zc_http_request`, per-alias config scoping, and removal of raw environment access.
@@ -15,7 +15,7 @@ Rusty v0.8.2 opens up two new front doors: **A2A agent discovery** for agent-to-
 
 ## Security
 
-Rusty treats every inbound payload as untrusted and tightens the seams an attacker would reach for.
+Neuro treats every inbound payload as untrusted and tightens the seams an attacker would reach for.
 
 - **Universal ingress policy layer** (#7997): every inbound turn passes one SOP-backed policy layer before a model sees it, on every transport including mid-turn steering injections. Always on, default disposition is Loop, behavior identical until a Gate is configured.
 - **SOP trigger-payload framing** (#8215): MQTT and webhook trigger topics and payloads are capped, sanitized, and framed in untrusted-content markers behind a security notice, so an injected event cannot forge instructions into the step context.
@@ -48,13 +48,13 @@ Rusty treats every inbound payload as untrusted and tightens the seams an attack
 
 - User-configured extra skill registries via `registry:<name>/<skill>` (#7827).
 - Typed slash-command options in SKILL.md frontmatter (#8021).
-- `RUSTY_SESSION_ID` exposed to skill shell tools (#8035).
+- `NEURO_SESSION_ID` exposed to skill shell tools (#8035).
 - Plugin-bundled and bundled skills load via `read_skill` (#7245).
 - `truncate_output` guards against UTF-8 char boundaries (#7962).
 
 ## Install and Update
 
-- `rusty` is added to PATH automatically, with a `--no-modify-path` opt-out (#8038).
+- `neuro` is added to PATH automatically, with a `--no-modify-path` opt-out (#8038).
 - Windows self-update repaired and the update pipeline hardened (#7853).
 - Intel versus Apple Silicon detection for the prebuilt target triple (#8096).
 
@@ -231,4 +231,4 @@ Rusty treats every inbound payload as untrusted and tightens the seams an attack
 @yuxuan-7814
 @ZOOWH
 
-**Full diff:** https://github.com/dimaneuron/rusty/compare/v0.8.1...v0.8.2
+**Full diff:** https://github.com/dimaneuron/neuro/compare/v0.8.1...v0.8.2

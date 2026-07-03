@@ -1,1 +1,1 @@
-pub use rusty_tools::cli_discovery::*;
+pub use neuro_tools::cli_discovery::*;

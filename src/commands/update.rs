@@ -1,11 +1,11 @@
-//! `rusty update` — self-update pipeline with rollback.
+//! `neuro update` — self-update pipeline with rollback.
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
 #[cfg(feature = "agent-runtime")]
-use rusty_runtime::i18n::{get_required_cli_string, get_required_cli_string_with_args};
+use neuro_runtime::i18n::{get_required_cli_string, get_required_cli_string_with_args};
 
 fn update_already_current_message(version: &str) -> String {
     #[cfg(feature = "agent-runtime")]
@@ -85,16 +85,16 @@ fn install_dir_not_writable_message(dir: &str, error: &str) -> String {
     #[cfg(not(feature = "agent-runtime"))]
     {
         format!(
-            "install directory {dir} is not writable ({error}); re-run `rusty update` with \
+            "install directory {dir} is not writable ({error}); re-run `neuro update` with \
              elevated privileges (sudo on macOS/Linux, an Administrator console on Windows)"
         )
     }
 }
 
 const GITHUB_RELEASES_LATEST_URL: &str =
-    "https://api.github.com/repos/dimaneuron/rusty/releases/latest";
+    "https://api.github.com/repos/dimaneuron/neuro/releases/latest";
 const GITHUB_RELEASES_TAG_URL: &str =
-    "https://api.github.com/repos/dimaneuron/rusty/releases/tags";
+    "https://api.github.com/repos/dimaneuron/neuro/releases/tags";
 
 #[derive(Debug)]
 pub struct UpdateInfo {
@@ -112,7 +112,7 @@ pub async fn check(target_version: Option<&str>) -> Result<UpdateInfo> {
     let current = env!("CARGO_PKG_VERSION").to_string();
 
     let client = reqwest::Client::builder()
-        .user_agent(format!("rusty/{current}"))
+        .user_agent(format!("neuro/{current}"))
         .timeout(std::time::Duration::from_secs(15))
         .build()?;
 
@@ -165,9 +165,9 @@ pub async fn check(target_version: Option<&str>) -> Result<UpdateInfo> {
 /// current version (reinstall, or downgrade/pin to a specific `--version`).
 pub async fn run(target_version: Option<&str>, force: bool) -> Result<()> {
     // Phase 1: Preflight
-    ::rusty_log::record!(
+    ::neuro_log::record!(
         INFO,
-        ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note),
+        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
         "Phase 1/6: Preflight checks..."
     );
     let update_info = check(target_version).await?;
@@ -208,13 +208,13 @@ pub async fn run(target_version: Option<&str>, force: bool) -> Result<()> {
     ensure_install_dir_writable(&current_exe).await?;
 
     // Phase 2: Download
-    ::rusty_log::record!(
+    ::neuro_log::record!(
         INFO,
-        ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note),
+        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
         "Phase 2/6: Downloading..."
     );
     let temp_dir = tempfile::tempdir().context("failed to create temp dir")?;
-    let download_path = temp_dir.path().join("rusty_new");
+    let download_path = temp_dir.path().join("neuro_new");
     download_binary(
         &download_url,
         update_info.sha256sums_url.as_deref(),
@@ -223,9 +223,9 @@ pub async fn run(target_version: Option<&str>, force: bool) -> Result<()> {
     .await?;
 
     // Phase 3: Backup
-    ::rusty_log::record!(
+    ::neuro_log::record!(
         INFO,
-        ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note),
+        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
         "Phase 3/6: Creating backup..."
     );
     let backup_path = current_exe.with_extension("bak");
@@ -234,25 +234,25 @@ pub async fn run(target_version: Option<&str>, force: bool) -> Result<()> {
         .context("failed to backup current binary")?;
 
     // Phase 4: Validate
-    ::rusty_log::record!(
+    ::neuro_log::record!(
         INFO,
-        ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note),
+        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
         "Phase 4/6: Validating download..."
     );
     validate_binary(&download_path).await?;
 
     // Phase 5: Swap
-    ::rusty_log::record!(
+    ::neuro_log::record!(
         INFO,
-        ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note),
+        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
         "Phase 5/6: Swapping binary..."
     );
     if let Err(e) = swap_binary(&download_path, &current_exe).await {
         // Rollback
-        ::rusty_log::record!(
+        ::neuro_log::record!(
             WARN,
-            ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note)
-                .with_outcome(::rusty_log::EventOutcome::Unknown)
+            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                .with_outcome(::neuro_log::EventOutcome::Unknown)
                 .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
             "Swap failed, rolling back"
         );
@@ -268,9 +268,9 @@ pub async fn run(target_version: Option<&str>, force: bool) -> Result<()> {
     }
 
     // Phase 6: Smoke test
-    ::rusty_log::record!(
+    ::neuro_log::record!(
         INFO,
-        ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note),
+        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
         "Phase 6/6: Smoke test..."
     );
     match smoke_test(&current_exe).await {
@@ -282,10 +282,10 @@ pub async fn run(target_version: Option<&str>, force: bool) -> Result<()> {
             Ok(())
         }
         Err(e) => {
-            ::rusty_log::record!(
+            ::neuro_log::record!(
                 WARN,
-                ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note)
-                    .with_outcome(::rusty_log::EventOutcome::Unknown)
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                    .with_outcome(::neuro_log::EventOutcome::Unknown)
                     .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                 "Smoke test failed, rolling back"
             );
@@ -348,11 +348,11 @@ fn is_sha256sums_asset(name: &str) -> bool {
 
 fn is_installable_release_asset(name: &str, target: &str) -> bool {
     // .tar.gz and .tgz are universal across all platforms
-    if name == format!("rusty-{target}.tar.gz") || name == format!("rusty-{target}.tgz") {
+    if name == format!("neuro-{target}.tar.gz") || name == format!("neuro-{target}.tgz") {
         return true;
     }
     // On Windows the release artifacts are published as .zip
-    if target.contains("windows") && name == format!("rusty-{target}.zip") {
+    if target.contains("windows") && name == format!("neuro-{target}.zip") {
         return true;
     }
     false
@@ -401,7 +401,7 @@ fn should_install(is_newer: bool, force: bool) -> bool {
 
 async fn download_binary(url: &str, sha256sums_url: Option<&str>, dest: &Path) -> Result<()> {
     let client = reqwest::Client::builder()
-        .user_agent(format!("rusty/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("neuro/{}", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(300))
         .build()?;
 
@@ -419,16 +419,16 @@ async fn download_binary(url: &str, sha256sums_url: Option<&str>, dest: &Path) -
     if let Some(sums_url) = sha256sums_url {
         verify_download_checksum(&bytes, url, sums_url, &client).await?;
     } else {
-        ::rusty_log::record!(
+        ::neuro_log::record!(
             WARN,
-            ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note)
-                .with_outcome(::rusty_log::EventOutcome::Unknown),
+            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                .with_outcome(::neuro_log::EventOutcome::Unknown),
             "No SHA256SUMS asset found; skipping update download checksum verification"
         );
     }
 
     // Release assets are .tar.gz archives (universal) or .zip archives
-    // (Windows) containing the `rusty` (or `rusty.exe`) binary.
+    // (Windows) containing the `neuro` (or `neuro.exe`) binary.
     // Extract the binary from the archive instead of writing raw bytes.
     if url.ends_with(".tar.gz") || url.ends_with(".tgz") {
         extract_tar_gz(&bytes, dest).context("failed to extract binary from tar.gz archive")?;
@@ -475,10 +475,10 @@ async fn verify_download_checksum(
         .context("failed to read SHA256SUMS body")?;
     verify_checksum_bytes(bytes, &asset_name, &sums_text)?;
 
-    ::rusty_log::record!(
+    ::neuro_log::record!(
         INFO,
-        ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note)
-            .with_outcome(::rusty_log::EventOutcome::Success)
+        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+            .with_outcome(::neuro_log::EventOutcome::Success)
             .with_attrs(::serde_json::json!({"asset": asset_name})),
         "Update download checksum verified"
     );
@@ -536,7 +536,7 @@ fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Extract the `rusty` binary from a `.tar.gz` archive.
+/// Extract the `neuro` binary from a `.tar.gz` archive.
 fn extract_tar_gz(archive_bytes: &[u8], dest: &Path) -> Result<()> {
     use flate2::read::GzDecoder;
     use std::io::Read;
@@ -549,10 +549,10 @@ fn extract_tar_gz(archive_bytes: &[u8], dest: &Path) -> Result<()> {
         let mut entry = entry.context("failed to read tar entry")?;
         let path = entry.path().context("failed to read entry path")?;
 
-        // The archive contains a single binary named "rusty" (or "rusty.exe" on Windows).
+        // The archive contains a single binary named "neuro" (or "neuro.exe" on Windows).
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
-        if file_name == "rusty" || file_name == "rusty.exe" {
+        if file_name == "neuro" || file_name == "neuro.exe" {
             let mut buf = Vec::new();
             entry
                 .read_to_end(&mut buf)
@@ -562,10 +562,10 @@ fn extract_tar_gz(archive_bytes: &[u8], dest: &Path) -> Result<()> {
         }
     }
 
-    bail!("archive does not contain a 'rusty' binary")
+    bail!("archive does not contain a 'neuro' binary")
 }
 
-/// Extract the `rusty.exe` binary from a `.zip` archive (Windows).
+/// Extract the `neuro.exe` binary from a `.zip` archive (Windows).
 fn extract_zip(archive_bytes: &[u8], dest: &Path) -> Result<()> {
     use std::io::Read;
 
@@ -575,7 +575,7 @@ fn extract_zip(archive_bytes: &[u8], dest: &Path) -> Result<()> {
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).context("failed to read zip entry")?;
         let file_name = entry.name().rsplit(&['/', '\\']).next().unwrap_or("");
-        if file_name == "rusty.exe" {
+        if file_name == "neuro.exe" {
             let mut buf = Vec::new();
             entry
                 .read_to_end(&mut buf)
@@ -585,7 +585,7 @@ fn extract_zip(archive_bytes: &[u8], dest: &Path) -> Result<()> {
         }
     }
 
-    bail!("zip archive does not contain a 'rusty.exe' binary")
+    bail!("zip archive does not contain a 'neuro.exe' binary")
 }
 
 async fn validate_binary(path: &Path) -> Result<()> {
@@ -613,8 +613,8 @@ async fn validate_binary(path: &Path) -> Result<()> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if !stdout.contains("rusty") {
-        bail!("downloaded binary does not appear to be rusty");
+    if !stdout.contains("neuro") {
+        bail!("downloaded binary does not appear to be neuro");
     }
 
     Ok(())
@@ -740,7 +740,7 @@ async fn ensure_install_dir_writable(exe: &Path) -> Result<()> {
     let dir = exe
         .parent()
         .context("cannot determine install directory for the current executable")?;
-    let probe = dir.join(format!(".rusty-update-probe-{}", std::process::id()));
+    let probe = dir.join(format!(".neuro-update-probe-{}", std::process::id()));
     match tokio::fs::File::create(&probe).await {
         Ok(_) => {
             let _ = tokio::fs::remove_file(&probe).await;
@@ -828,7 +828,7 @@ async fn rollback_binary(backup: &Path, target: &Path) -> Result<()> {
 }
 
 /// Build a process-unique sidecar path next to `target`, e.g.
-/// `rusty.exe` -> `rusty.exe.<pid>.old`.
+/// `neuro.exe` -> `neuro.exe.<pid>.old`.
 #[cfg(windows)]
 fn sidecar_path(target: &Path, suffix: &str) -> std::path::PathBuf {
     let mut name = target.file_name().unwrap_or_default().to_os_string();
@@ -939,13 +939,13 @@ mod tests {
     #[test]
     fn find_asset_url_picks_correct_gnu_over_android() {
         let release = make_release(&[
-            "rusty-aarch64-linux-android.tar.gz",
-            "rusty-aarch64-unknown-linux-gnu.tar.gz",
-            "rusty-x86_64-unknown-linux-gnu.tar.gz",
-            "rusty-x86_64-apple-darwin.tar.gz",
-            "rusty-aarch64-apple-darwin.tar.gz",
-            "rusty-x86_64-pc-windows-msvc.tar.gz",
-            "rusty-aarch64-pc-windows-msvc.tar.gz",
+            "neuro-aarch64-linux-android.tar.gz",
+            "neuro-aarch64-unknown-linux-gnu.tar.gz",
+            "neuro-x86_64-unknown-linux-gnu.tar.gz",
+            "neuro-x86_64-apple-darwin.tar.gz",
+            "neuro-aarch64-apple-darwin.tar.gz",
+            "neuro-x86_64-pc-windows-msvc.tar.gz",
+            "neuro-aarch64-pc-windows-msvc.tar.gz",
         ]);
 
         let url = find_asset_url(&release);
@@ -962,10 +962,10 @@ mod tests {
     fn find_asset_url_ignores_non_installable_assets() {
         let target = current_target_triple().expect("supported test platform");
         let release = make_release(&[
-            &format!("rusty-{target}.tar.gz.sha256"),
-            &format!("rusty-{target}.zip.sha256"),
-            &format!("rusty-{target}.zip"),
-            &format!("rusty-{target}.tar.gz"),
+            &format!("neuro-{target}.tar.gz.sha256"),
+            &format!("neuro-{target}.zip.sha256"),
+            &format!("neuro-{target}.zip"),
+            &format!("neuro-{target}.tar.gz"),
         ]);
 
         let url = find_asset_url(&release).expect("should select archive asset");
@@ -983,43 +983,43 @@ mod tests {
         let release = serde_json::json!({
             "assets": [
                 {
-                    "name": format!("rusty-{target}.tar.gz"),
+                    "name": format!("neuro-{target}.tar.gz"),
                     "browser_download_url": ""
                 },
                 {
-                    "name": format!("rusty-{target}.tgz"),
+                    "name": format!("neuro-{target}.tgz"),
                     "browser_download_url": null
                 },
                 {
-                    "name": format!("rusty-{target}.tar.gz"),
-                    "browser_download_url": format!("https://example.com/rusty-{target}.tar.gz")
+                    "name": format!("neuro-{target}.tar.gz"),
+                    "browser_download_url": format!("https://example.com/neuro-{target}.tar.gz")
                 }
             ]
         });
 
         let url = find_asset_url(&release).expect("should skip unusable URLs");
-        assert_eq!(url, format!("https://example.com/rusty-{target}.tar.gz"));
+        assert_eq!(url, format!("https://example.com/neuro-{target}.tar.gz"));
     }
 
     #[test]
-    fn find_asset_url_ignores_non_rusty_assets() {
+    fn find_asset_url_ignores_non_neuro_assets() {
         let target = current_target_triple().expect("supported test platform");
         let release = make_release(&[
             &format!("helper-{target}.tar.gz"),
-            &format!("rusty-{target}.tar.gz"),
+            &format!("neuro-{target}.tar.gz"),
         ]);
 
-        let url = find_asset_url(&release).expect("should select rusty asset");
+        let url = find_asset_url(&release).expect("should select neuro asset");
         assert!(
-            url.contains(&format!("rusty-{target}.tar.gz")),
-            "should select rusty archive, got: {url}"
+            url.contains(&format!("neuro-{target}.tar.gz")),
+            "should select neuro archive, got: {url}"
         );
     }
 
     #[test]
     fn installable_release_asset_rejects_unknown_target() {
         assert!(!is_installable_release_asset(
-            "rusty-x86_64-unknown-linux-gnu.tar.gz",
+            "neuro-x86_64-unknown-linux-gnu.tar.gz",
             "unknown"
         ));
     }
@@ -1061,7 +1061,7 @@ mod tests {
         let release = serde_json::json!({
             "assets": [
                 {
-                    "name": "rusty-x86_64-unknown-linux-gnu.tar.gz",
+                    "name": "neuro-x86_64-unknown-linux-gnu.tar.gz",
                     "browser_download_url": "https://example.com/asset"
                 },
                 {
@@ -1110,16 +1110,16 @@ mod tests {
     fn expected_sha256_for_asset_matches_text_and_binary_mode_entries() {
         let digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
         let sums = format!(
-            "{digest}  rusty-aarch64-apple-darwin.tar.gz\n\
-             {digest} *rusty-x86_64-unknown-linux-gnu.tar.gz\n"
+            "{digest}  neuro-aarch64-apple-darwin.tar.gz\n\
+             {digest} *neuro-x86_64-unknown-linux-gnu.tar.gz\n"
         );
 
         assert_eq!(
-            expected_sha256_for_asset(&sums, "rusty-aarch64-apple-darwin.tar.gz").unwrap(),
+            expected_sha256_for_asset(&sums, "neuro-aarch64-apple-darwin.tar.gz").unwrap(),
             digest
         );
         assert_eq!(
-            expected_sha256_for_asset(&sums, "rusty-x86_64-unknown-linux-gnu.tar.gz").unwrap(),
+            expected_sha256_for_asset(&sums, "neuro-x86_64-unknown-linux-gnu.tar.gz").unwrap(),
             digest
         );
     }
@@ -1127,8 +1127,8 @@ mod tests {
     #[test]
     fn expected_sha256_for_asset_rejects_missing_or_malformed_entry() {
         let err = expected_sha256_for_asset(
-            "not-a-hex-digest  rusty-x86_64-unknown-linux-gnu.tar.gz\n",
-            "rusty-x86_64-unknown-linux-gnu.tar.gz",
+            "not-a-hex-digest  neuro-x86_64-unknown-linux-gnu.tar.gz\n",
+            "neuro-x86_64-unknown-linux-gnu.tar.gz",
         )
         .unwrap_err()
         .to_string();
@@ -1136,15 +1136,15 @@ mod tests {
 
         let err = expected_sha256_for_asset(
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  other.tar.gz\n",
-            "rusty-x86_64-unknown-linux-gnu.tar.gz",
+            "neuro-x86_64-unknown-linux-gnu.tar.gz",
         )
         .unwrap_err()
         .to_string();
         assert!(err.contains("not found"));
 
         let err = expected_sha256_for_asset(
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  rusty-x86_64-unknown-linux-gnu.tar.gz extra\n",
-            "rusty-x86_64-unknown-linux-gnu.tar.gz",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  neuro-x86_64-unknown-linux-gnu.tar.gz extra\n",
+            "neuro-x86_64-unknown-linux-gnu.tar.gz",
         )
         .unwrap_err()
         .to_string();
@@ -1153,7 +1153,7 @@ mod tests {
 
     #[test]
     fn verify_checksum_bytes_accepts_matching_digest_and_rejects_mismatch() {
-        let asset_name = "rusty-x86_64-unknown-linux-gnu.tar.gz";
+        let asset_name = "neuro-x86_64-unknown-linux-gnu.tar.gz";
         let digest = hex::encode(Sha256::digest(b"downloaded bytes"));
         let sums = format!("{digest}  {asset_name}\n");
 
@@ -1169,15 +1169,15 @@ mod tests {
     fn asset_name_from_url_uses_last_path_component() {
         assert_eq!(
             asset_name_from_url(
-                "https://github.com/dimaneuron/rusty/releases/download/v0.8.0/rusty-aarch64-apple-darwin.tar.gz"
+                "https://github.com/dimaneuron/neuro/releases/download/v0.8.0/neuro-aarch64-apple-darwin.tar.gz"
             ),
-            Some("rusty-aarch64-apple-darwin.tar.gz".to_string())
+            Some("neuro-aarch64-apple-darwin.tar.gz".to_string())
         );
         assert_eq!(
             asset_name_from_url(
-                "https://github.com/dimaneuron/rusty/releases/download/v0.8.0/rusty-aarch64-apple-darwin.tar.gz?download=1#asset"
+                "https://github.com/dimaneuron/neuro/releases/download/v0.8.0/neuro-aarch64-apple-darwin.tar.gz?download=1#asset"
             ),
-            Some("rusty-aarch64-apple-darwin.tar.gz".to_string())
+            Some("neuro-aarch64-apple-darwin.tar.gz".to_string())
         );
         assert_eq!(asset_name_from_url("https://example.com/releases/"), None);
     }
@@ -1190,10 +1190,10 @@ mod tests {
         let server = MockServer::start().await;
         let asset = b"downloaded bytes";
         let digest = hex::encode(Sha256::digest(asset));
-        let sums = format!("{digest}  rusty-test.bin\n");
+        let sums = format!("{digest}  neuro-test.bin\n");
 
         Mock::given(method("GET"))
-            .and(path("/rusty-test.bin"))
+            .and(path("/neuro-test.bin"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(asset))
             .mount(&server)
             .await;
@@ -1204,9 +1204,9 @@ mod tests {
             .await;
 
         let tmp = tempfile::tempdir().unwrap();
-        let dest = tmp.path().join("rusty_new");
+        let dest = tmp.path().join("neuro_new");
         download_binary(
-            &format!("{}/rusty-test.bin", server.uri()),
+            &format!("{}/neuro-test.bin", server.uri()),
             Some(&format!("{}/SHA256SUMS", server.uri())),
             &dest,
         )
@@ -1224,10 +1224,10 @@ mod tests {
         let server = MockServer::start().await;
         let asset = b"downloaded bytes";
         let digest = hex::encode(Sha256::digest(b"different bytes"));
-        let sums = format!("{digest}  rusty-test.bin\n");
+        let sums = format!("{digest}  neuro-test.bin\n");
 
         Mock::given(method("GET"))
-            .and(path("/rusty-test.bin"))
+            .and(path("/neuro-test.bin"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(asset))
             .mount(&server)
             .await;
@@ -1238,9 +1238,9 @@ mod tests {
             .await;
 
         let tmp = tempfile::tempdir().unwrap();
-        let dest = tmp.path().join("rusty_new");
+        let dest = tmp.path().join("neuro_new");
         let err = download_binary(
-            &format!("{}/rusty-test.bin", server.uri()),
+            &format!("{}/neuro-test.bin", server.uri()),
             Some(&format!("{}/SHA256SUMS", server.uri())),
             &dest,
         )
@@ -1261,14 +1261,14 @@ mod tests {
         let asset = b"downloaded bytes";
 
         Mock::given(method("GET"))
-            .and(path("/rusty-test.bin"))
+            .and(path("/neuro-test.bin"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(asset))
             .mount(&server)
             .await;
 
         let tmp = tempfile::tempdir().unwrap();
-        let dest = tmp.path().join("rusty_new");
-        download_binary(&format!("{}/rusty-test.bin", server.uri()), None, &dest)
+        let dest = tmp.path().join("neuro_new");
+        download_binary(&format!("{}/neuro-test.bin", server.uri()), None, &dest)
             .await
             .unwrap();
 
@@ -1381,8 +1381,8 @@ mod tests {
         use flate2::write::GzEncoder;
         use std::io::Write;
 
-        // Build a tar.gz in memory containing a fake "rusty" binary.
-        let fake_binary = b"#!/bin/sh\necho rusty";
+        // Build a tar.gz in memory containing a fake "neuro" binary.
+        let fake_binary = b"#!/bin/sh\necho neuro";
         let mut tar_buf = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_buf);
@@ -1391,7 +1391,7 @@ mod tests {
             header.set_mode(0o755);
             header.set_cksum();
             builder
-                .append_data(&mut header, "rusty", &fake_binary[..])
+                .append_data(&mut header, "neuro", &fake_binary[..])
                 .unwrap();
             builder.finish().unwrap();
         }
@@ -1404,7 +1404,7 @@ mod tests {
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let dest = tmp.path().join("rusty_extracted");
+        let dest = tmp.path().join("neuro_extracted");
         extract_tar_gz(&gz_buf, &dest).unwrap();
 
         let content = std::fs::read(&dest).unwrap();
@@ -1417,7 +1417,7 @@ mod tests {
         use flate2::write::GzEncoder;
         use std::io::Write;
 
-        // Build a tar.gz with a file that is NOT named "rusty".
+        // Build a tar.gz with a file that is NOT named "neuro".
         let mut tar_buf = Vec::new();
         {
             let mut builder = tar::Builder::new(&mut tar_buf);
@@ -1439,7 +1439,7 @@ mod tests {
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let dest = tmp.path().join("rusty_extracted");
+        let dest = tmp.path().join("neuro_extracted");
         let result = extract_tar_gz(&gz_buf, &dest);
         assert!(result.is_err());
         assert!(
@@ -1448,26 +1448,26 @@ mod tests {
         );
     }
 
-    /// Regression: #7509 — verify extract_zip writes the rusty.exe
+    /// Regression: #7509 — verify extract_zip writes the neuro.exe
     /// binary bytes from a minimal Windows ZIP release asset.
     #[test]
-    fn extract_zip_writes_rusty_exe() {
+    fn extract_zip_writes_neuro_exe() {
         use std::io::Write;
 
-        let fake_exe = b"fake rusty windows binary content";
+        let fake_exe = b"fake neuro windows binary content";
         let mut zip_buf = Vec::new();
         {
             let cursor = std::io::Cursor::new(&mut zip_buf);
             let mut writer = zip::ZipWriter::new(cursor);
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
-            writer.start_file("rusty.exe", options).unwrap();
+            writer.start_file("neuro.exe", options).unwrap();
             writer.write_all(fake_exe).unwrap();
             writer.finish().unwrap();
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let dest = tmp.path().join("rusty_new");
+        let dest = tmp.path().join("neuro_new");
         extract_zip(&zip_buf, &dest).unwrap();
 
         let content = std::fs::read(&dest).unwrap();
@@ -1475,13 +1475,13 @@ mod tests {
     }
 
     #[test]
-    fn extract_zip_finds_rusty_exe_in_subdirectory() {
+    fn extract_zip_finds_neuro_exe_in_subdirectory() {
         use std::io::Write;
 
         // Windows archive tools sometimes produce paths like
-        // `rusty-v0.9/rusty.exe`.  extract_zip matches by
+        // `neuro-v0.9/neuro.exe`.  extract_zip matches by
         // basename, so subdirectory entries must be found.
-        let fake_exe = b"rusty-exe-in-subdir";
+        let fake_exe = b"neuro-exe-in-subdir";
         let mut zip_buf = Vec::new();
         {
             let cursor = std::io::Cursor::new(&mut zip_buf);
@@ -1489,14 +1489,14 @@ mod tests {
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
             writer
-                .start_file("rusty-v0.9/rusty.exe", options)
+                .start_file("neuro-v0.9/neuro.exe", options)
                 .unwrap();
             writer.write_all(fake_exe).unwrap();
             writer.finish().unwrap();
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let dest = tmp.path().join("rusty_new");
+        let dest = tmp.path().join("neuro_new");
         extract_zip(&zip_buf, &dest).unwrap();
 
         assert_eq!(std::fs::read(&dest).unwrap(), fake_exe);
@@ -1505,13 +1505,13 @@ mod tests {
     #[tokio::test]
     async fn ensure_install_dir_writable_accepts_writable_dir() {
         let tmp = tempfile::tempdir().unwrap();
-        let exe = tmp.path().join("rusty");
+        let exe = tmp.path().join("neuro");
         ensure_install_dir_writable(&exe).await.unwrap();
     }
 
     #[tokio::test]
     async fn ensure_install_dir_writable_rejects_missing_dir() {
-        let exe = Path::new("/no-such-rusty-install-dir-9f1c/rusty");
+        let exe = Path::new("/no-such-neuro-install-dir-9f1c/neuro");
         let err = ensure_install_dir_writable(exe)
             .await
             .unwrap_err()
@@ -1519,7 +1519,7 @@ mod tests {
         // Assert on the install-directory path, which the message interpolates in
         // every locale, rather than the (now localized) "not writable" wording.
         assert!(
-            err.contains("no-such-rusty-install-dir-9f1c"),
+            err.contains("no-such-neuro-install-dir-9f1c"),
             "got: {err}"
         );
     }
@@ -1527,8 +1527,8 @@ mod tests {
     #[tokio::test]
     async fn swap_binary_replaces_target_contents() {
         let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("rusty");
-        let new = tmp.path().join("rusty_new");
+        let target = tmp.path().join("neuro");
+        let new = tmp.path().join("neuro_new");
         std::fs::write(&target, b"old binary").unwrap();
         std::fs::write(&new, b"new binary").unwrap();
 
@@ -1540,8 +1540,8 @@ mod tests {
     #[tokio::test]
     async fn rollback_binary_restores_backup_contents() {
         let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("rusty");
-        let backup = tmp.path().join("rusty.bak");
+        let target = tmp.path().join("neuro");
+        let backup = tmp.path().join("neuro.bak");
         std::fs::write(&target, b"broken binary").unwrap();
         std::fs::write(&backup, b"good binary").unwrap();
 
@@ -1566,12 +1566,12 @@ mod tests {
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let dest = tmp.path().join("rusty_new");
+        let dest = tmp.path().join("neuro_new");
         let result = extract_zip(&zip_buf, &dest);
         assert!(result.is_err());
         assert!(
             result.unwrap_err().to_string().contains("does not contain"),
-            "should report missing rusty.exe"
+            "should report missing neuro.exe"
         );
     }
 }

@@ -1,1 +1,1 @@
-pub use rusty_runtime::i18n::*;
+pub use neuro_runtime::i18n::*;

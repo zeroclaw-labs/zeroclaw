@@ -1,15 +1,15 @@
 [book]
-title = "Rusty Docs"
-description = "Documentation for the Rusty personal AI assistant."
-authors = ["Rusty Labs"]
+title = "Neuro Docs"
+description = "Documentation for the Neuro personal AI assistant."
+authors = ["Neuro Labs"]
 language = "en"
 src = "src"
 
 [output.html]
 default-theme = "default-dark"
 preferred-dark-theme = "default-dark"
-git-repository-url = "https://github.com/dimaneuron/rusty"
-edit-url-template = "https://github.com/dimaneuron/rusty/edit/master/docs/book/{path}"
+git-repository-url = "https://github.com/dimaneuron/neuro"
+edit-url-template = "https://github.com/dimaneuron/neuro/edit/master/docs/book/{path}"
 site-url = "/"
 additional-js = [
   "theme/version-selector.js",

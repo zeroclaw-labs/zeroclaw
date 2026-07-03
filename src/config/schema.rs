@@ -1,3 +1,3 @@
-//! Configuration schema — re-exported from `rusty-config`.
+//! Configuration schema — re-exported from `neuro-config`.
 
-pub use rusty_config::schema::*;
+pub use neuro_config::schema::*;

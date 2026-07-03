@@ -16,9 +16,9 @@ use anyhow::Result;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use rusty_hardware::catalog::{AARDVARK_TOOLS, BASE_TOOLS};
-use rusty_hardware::registry::known_boards;
-use rusty_hardware::transport::TransportKind;
+use neuro_hardware::catalog::{AARDVARK_TOOLS, BASE_TOOLS};
+use neuro_hardware::registry::known_boards;
+use neuro_hardware::transport::TransportKind;
 
 const SNIPPET_DIR: &str = "docs/book/src/_snippets";
 

@@ -1,9 +1,9 @@
-# Rusty — Raspberry Pi production configuration
+# Neuro — Raspberry Pi production configuration
 #
-# Copy this to ~/.rusty/config.toml on the Pi.
+# Copy this to ~/.neuro/config.toml on the Pi.
 # deploy-rpi.sh does this automatically.
 #
-# API key is loaded from ~/.rusty/.env (EnvironmentFile in systemd).
+# API key is loaded from ~/.neuro/.env (EnvironmentFile in systemd).
 # Set it there as: ANTHROPIC_API_KEY=your-key-here
 # Or set api_key directly below (not recommended for version control).
 
@@ -150,7 +150,7 @@ challenge_max_attempts = 3
 
 [security.estop]
 enabled = false
-state_file = "~/.rusty/estop-state.json"
+state_file = "~/.neuro/estop-state.json"
 require_otp_to_resume = true
 
 [security.syscall_anomaly]
@@ -408,7 +408,7 @@ auto_hydrate = true
 sqlite_journal_mode = "wal"
 
 [memory.qdrant]
-collection = "rusty_memories"
+collection = "neuro_memories"
 
 [storage.provider.config]
 provider = ""
@@ -468,7 +468,7 @@ enabled = false
 allowed_domains = []
 max_response_size = 1000000
 timeout_secs = 30
-user_agent = "Rusty/1.0"
+user_agent = "Neuro/1.0"
 
 [http_request.credential_profiles]
 
@@ -484,7 +484,7 @@ allowed_domains = ["*"]
 blocked_domains = []
 max_response_size = 500000
 timeout_secs = 30
-user_agent = "Rusty/1.0"
+user_agent = "Neuro/1.0"
 
 [web_search]
 enabled = false
@@ -495,7 +495,7 @@ timeout_secs = 15
 [proxy]
 enabled = false
 no_proxy = []
-scope = "rusty"
+scope = "neuro"
 services = []
 
 [identity]
@@ -603,7 +603,7 @@ max_duration_secs = 120
 
 [agents_ipc]
 enabled = false
-db_path = "~/.rusty/agents.db"
+db_path = "~/.neuro/agents.db"
 staleness_secs = 300
 
 [mcp]

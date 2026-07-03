@@ -102,7 +102,7 @@ Before requesting review, the PR has all of these:
 - Validation evidence attached, actual command output, not "CI will check."
 - Security & privacy, compatibility, and (for risky paths) rollback fields completed.
 - Privacy and data-hygiene rules satisfied, neutral, project-scoped test wording. See [Privacy](../contributing/privacy.md).
-- Identity-like wording, where unavoidable, uses Rusty / project-native labels.
+- Identity-like wording, where unavoidable, uses Neuro / project-native labels.
 
 ## Definition of Done (DoD)
 
@@ -171,9 +171,9 @@ These paths require stricter review and stronger test evidence. The canonical
 high-risk path set is defined in [Labels → Risk labels](./labels.md#risk-labels).
 In review terms that set covers:
 
-- `crates/rusty-runtime/` (including `src/security/`)
-- `crates/rusty-gateway/` (ingress, authentication, pairing)
-- `crates/rusty-tools/` (anything with execution capability)
+- `crates/neuro-runtime/` (including `src/security/`)
+- `crates/neuro-gateway/` (ingress, authentication, pairing)
+- `crates/neuro-tools/` (anything with execution capability)
 - `.github/workflows/` and the release pipeline
 
 Filesystem access boundaries and network/authentication behavior inside those

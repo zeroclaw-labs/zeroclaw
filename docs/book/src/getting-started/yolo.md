@@ -1,6 +1,6 @@
 # YOLO Mode
 
-**YOLO mode** disables every safety gate Rusty ships with. No approval prompts, no workspace boundary, no shell policy, no command allow/denylist, no OTP, no sandbox. The agent can run any shell command, touch any file, hit any URL: immediately, without asking.
+**YOLO mode** disables every safety gate Neuro ships with. No approval prompts, no workspace boundary, no shell policy, no command allow/denylist, no OTP, no sandbox. The agent can run any shell command, touch any file, hit any URL: immediately, without asking.
 
 > **This is for dev boxes, home labs, and throwaway VMs.** Do not run YOLO mode on shared infrastructure. Do not run YOLO mode on a machine with production credentials in its environment. Do not run YOLO mode if you do not understand what an autonomous agent with `rm -rf` access can do.
 
@@ -27,12 +27,12 @@ Name the YOLO posture explicitly on a dedicated risk profile (`yolo` is a good i
 | Guard | Normal behaviour | YOLO behaviour |
 |---|---|---|
 | Autonomy | Medium-risk ops need operator approval | Agent runs everything unattended |
-| Workspace boundary | Agent can only touch `~/.rusty/workspace/` | Agent can touch any path its user can |
+| Workspace boundary | Agent can only touch `~/.neuro/workspace/` | Agent can touch any path its user can |
 | Shell policy | Unknown commands blocked | Any command executes |
 | Forbidden paths | `/etc`, `/sys`, `/boot`, `~/.ssh` etc. blocked | No path is off-limits |
-| Sandbox | Docker / Firejail / Landlock / Seatbelt isolates tool execution | Tools run as the Rusty process user |
+| Sandbox | Docker / Firejail / Landlock / Seatbelt isolates tool execution | Tools run as the Neuro process user |
 | OTP gating | Gated actions require a code | No gate |
-| Emergency stop | `rusty estop` halts running ops | No halt semantics beyond `SIGTERM` |
+| Emergency stop | `neuro estop` halts running ops | No halt semantics beyond `SIGTERM` |
 | Gateway pairing | Clients must pair first | Anyone who reaches the port owns the agent |
 
 ## What you keep

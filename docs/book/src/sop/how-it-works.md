@@ -3,7 +3,7 @@
 ## Runtime contract
 
 - SOP definitions are loaded from `<workspace>/sops/<sop_name>/SOP.toml` plus optional `SOP.md`.
-- CLI `rusty sop` currently manages definitions only: `list`, `validate`, `show`.
+- CLI `neuro sop` currently manages definitions only: `list`, `validate`, `show`.
 - SOP runs are started by MQTT event fan-in or by the in-agent tool `sop_execute`. The webhook, cron, and peripheral trigger types are defined and matched but not yet wired to a live event source (see [Connectivity](./connectivity.md)).
 - Run progression uses tools: `sop_status`, `sop_approve`, `sop_advance`.
 - SOP audit records are persisted in the configured Memory backend under category `sop`.
@@ -28,13 +28,13 @@ graph LR
 
 ## Getting started
 
-1. Set the SOP directory through the gateway, zerocode, or `rusty config set` (required for runtime SOP loading):
+1. Set the SOP directory through the gateway, zerocode, or `neuro config set` (required for runtime SOP loading):
 
 2. Create a SOP directory, for example:
 
    ```text
-   ~/.rusty/workspace/sops/deploy-prod/SOP.toml
-   ~/.rusty/workspace/sops/deploy-prod/SOP.md
+   ~/.neuro/workspace/sops/deploy-prod/SOP.toml
+   ~/.neuro/workspace/sops/deploy-prod/SOP.md
    ```
 
 3. Validate and inspect definitions:
@@ -44,9 +44,9 @@ graph LR
    #### sh
 
    ```sh
-   rusty sop list
-   rusty sop validate
-   rusty sop show deploy-prod
+   neuro sop list
+   neuro sop validate
+   neuro sop show deploy-prod
    ```
 
    </div>

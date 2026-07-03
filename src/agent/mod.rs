@@ -1,1 +1,1 @@
-pub use rusty_runtime::agent::*;
+pub use neuro_runtime::agent::*;

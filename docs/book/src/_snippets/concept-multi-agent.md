@@ -1,5 +1,5 @@
 <!-- Canonical one-paragraph definition. Edit here; reuse via {{#include}}. -->
-**Multi-agent.** Rusty runs many agents from one install. Each agent has its
+**Multi-agent.** Neuro runs many agents from one install. Each agent has its
 own set of references (risk profile, model provider, channels), its own
 workspace directory, and its own memory backend. An agent can spawn an
 ephemeral **SubAgent** that inherits its parent's identity and security policy,

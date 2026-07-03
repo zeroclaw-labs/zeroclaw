@@ -1,7 +1,7 @@
 # Gateway HTTP API
 
 The gateway exposes a REST surface alongside the local CLI. Anything that can
-be set with `rusty config get/set/list/init/migrate` is also reachable via
+be set with `neuro config get/set/list/init/migrate` is also reachable via
 HTTP, so the dashboard, third-party tooling, and the CLI all drive the same
 underlying `Config` mutation core.
 
@@ -57,8 +57,8 @@ returned.
 | `DELETE` | `/api/config/prop?path=...` | Reset one field to its default. Secrets respond with `{path, populated: false}`. |
 | `OPTIONS` | `/api/config/prop?path=...` | Per-field schema fragment. |
 | `GET` | `/api/config/list?prefix=...` | Enumerate every reachable path with type and category. Secret entries carry `{path, populated, is_secret: true}` and no value. |
-| `POST` | `/api/config/init?section=...` | Instantiate `None` nested sections with defaults. Mirrors `rusty config init`. |
-| `POST` | `/api/config/migrate` | Apply on-disk schema migration in place. Mirrors `rusty config migrate`. |
+| `POST` | `/api/config/init?section=...` | Instantiate `None` nested sections with defaults. Mirrors `neuro config init`. |
+| `POST` | `/api/config/migrate` | Apply on-disk schema migration in place. Mirrors `neuro config migrate`. |
 
 ## Atomic batch writes: JSON Patch
 
@@ -78,7 +78,7 @@ Path syntax: JSON Pointer (`/agents/researcher/model_provider`) or the
 dotted form (`agents.researcher.model_provider`). Both are accepted; the
 server normalises.
 
-The CLI counterpart is `rusty config patch <file-or-stdin>`, which applies
+The CLI counterpart is `neuro config patch <file-or-stdin>`, which applies
 the same op set against the local Config and returns the same structured
 response shape (`--json` for scripts).
 
@@ -120,7 +120,7 @@ cannot lie about the runtime surface.
 
 The explorer's authentication panel binds to the `bearerAuth` scheme declared
 in the spec, paste your pairing-derived bearer token there before issuing
-live calls. The CLI shortcut for the URL is `rusty config docs`.
+live calls. The CLI shortcut for the URL is `neuro config docs`.
 
 If the Scalar bundle can't load from the CDN (offline / air-gapped install),
 the page degrades gracefully and points you at the raw spec at

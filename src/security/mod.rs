@@ -1,5 +1,5 @@
 #[allow(unused_imports)]
-pub use rusty_runtime::security::*;
+pub use neuro_runtime::security::*;
 
 #[cfg(test)]
 mod tests {

@@ -1,4 +1,4 @@
-pub use rusty_api::memory_traits::*;
+pub use neuro_api::memory_traits::*;
 
 pub use async_trait::async_trait;
 

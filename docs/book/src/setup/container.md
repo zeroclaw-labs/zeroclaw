@@ -1,14 +1,14 @@
 # Docker & Containers
 
-Run Rusty in Docker, Podman, Kubernetes, or any OCI runtime.
+Run Neuro in Docker, Podman, Kubernetes, or any OCI runtime.
 
 ## Official images
 
 Pushed to GitHub Container Registry (`ghcr.io`) on every stable release:
 
-- `ghcr.io/dimaneuron/rusty:latest`: latest stable
-- `ghcr.io/dimaneuron/rusty:v0.7.5`: pinned
-- `ghcr.io/dimaneuron/rusty:debian`: Debian-based image (larger, broader glibc support)
+- `ghcr.io/dimaneuron/neuro:latest`: latest stable
+- `ghcr.io/dimaneuron/neuro:v0.7.5`: pinned
+- `ghcr.io/dimaneuron/neuro:debian`: Debian-based image (larger, broader glibc support)
 
 Multi-arch: `linux/amd64`, `linux/arm64`.
 
@@ -22,54 +22,54 @@ Multi-arch: `linux/amd64`, `linux/arm64`.
 
 ```sh
 docker run -d \
-  --name rusty \
-  -v rusty-data:/rusty-data \
+  --name neuro \
+  -v neuro-data:/neuro-data \
   -p 42617:42617 \
-  ghcr.io/dimaneuron/rusty:latest
+  ghcr.io/dimaneuron/neuro:latest
 ```
 
 </div>
 
 The official image already binds `[::]` with `allow_public_bind = true` and `require_pairing = false` baked into its default config, so the published port is reachable out of the box. The {{#env-var-name gateway.allow_public_bind}} override below only matters if you bind-mount your own config (which replaces the baked one) that defaults to localhost.
 
-The image expects persistent state at `/rusty-data`. On first run, it bootstraps a default config: you still need to run quickstart before it's useful:
+The image expects persistent state at `/neuro-data`. On first run, it bootstraps a default config: you still need to run quickstart before it's useful:
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-docker exec -it rusty rusty quickstart
+docker exec -it neuro neuro quickstart
 ```
 
 </div>
 
 ## Running zerocode (the TUI)
 
-The image ships the [zerocode](../zerocode/overview.md) terminal interface alongside the `rusty` binary. The default entrypoint is `rusty`, so launch zerocode by overriding it with `--entrypoint zerocode` and an interactive TTY (`-it`). Both image variants carry it:
+The image ships the [zerocode](../zerocode/overview.md) terminal interface alongside the `neuro` binary. The default entrypoint is `neuro`, so launch zerocode by overriding it with `--entrypoint zerocode` and an interactive TTY (`-it`). Both image variants carry it:
 
 <div class="os-tabs-src">
 
 #### distroless (`:latest`)
 
 ```sh
-docker run -it --entrypoint zerocode ghcr.io/dimaneuron/rusty:latest
+docker run -it --entrypoint zerocode ghcr.io/dimaneuron/neuro:latest
 ```
 
 #### debian
 
 ```sh
-docker run -it --entrypoint zerocode ghcr.io/dimaneuron/rusty:debian
+docker run -it --entrypoint zerocode ghcr.io/dimaneuron/neuro:debian
 ```
 
 </div>
 
-zerocode connects to a running Rusty daemon, so point it at one:
+zerocode connects to a running Neuro daemon, so point it at one:
 
-- **Same container's daemon:** run it against the container that already runs the daemon (`docker exec -it rusty zerocode`), which reaches the daemon over the local IPC socket.
+- **Same container's daemon:** run it against the container that already runs the daemon (`docker exec -it neuro zerocode`), which reaches the daemon over the local IPC socket.
 - **A remote daemon:** connect over WebSocket Secure with `zerocode --connect wss://<host>:<port>`; see [Remote setup (WSS)](../zerocode/remote.md). This is the portable way to drive a containerized or remote daemon from your own terminal.
 
-Persist `/rusty-data` (as in [Minimum run](#minimum-run)) so the config and identity zerocode reads are the same ones the daemon uses.
+Persist `/neuro-data` (as in [Minimum run](#minimum-run)) so the config and identity zerocode reads are the same ones the daemon uses.
 
 ## Compose
 
@@ -77,13 +77,13 @@ A minimal `docker-compose.yml`:
 
 ```yaml
 services:
-  rusty:
-    image: ghcr.io/dimaneuron/rusty:latest
+  neuro:
+    image: ghcr.io/dimaneuron/neuro:latest
     restart: unless-stopped
     ports:
       - "42617:42617"      # gateway
     volumes:
-      - ./data:/rusty-data
+      - ./data:/neuro-data
     # The official image already enables public bind; only add an `environment:`
     # block with the override above if you bind-mount a localhost-default config.
 ```
@@ -95,7 +95,7 @@ After the container starts, run quickstart:
 #### sh
 
 ```sh
-docker compose exec rusty rusty quickstart
+docker compose exec neuro neuro quickstart
 ```
 
 </div>
@@ -109,16 +109,16 @@ the container, use the current Debian image and bind a host data directory:
 
 ```yaml
 services:
-  rusty:
-    image: ghcr.io/dimaneuron/rusty:debian
-    container_name: rusty
+  neuro:
+    image: ghcr.io/dimaneuron/neuro:debian
+    container_name: neuro
     restart: unless-stopped
     ports:
       - "42617:42617"
     volumes:
-      - ./data:/rusty-data
+      - ./data:/neuro-data
     healthcheck:
-      test: ["CMD", "rusty", "status", "--format=exit-code"]
+      test: ["CMD", "neuro", "status", "--format=exit-code"]
       interval: 60s
       timeout: 10s
       retries: 3
@@ -126,7 +126,7 @@ services:
 ```
 
 The current Debian image carries the packaged dashboard outside
-`/rusty-data`, so the bind mount does not hide it and no
+`/neuro-data`, so the bind mount does not hide it and no
 `gateway.web_dist_dir` override is needed. The official image also carries the
 container-friendly gateway bind defaults. Only add an `environment:` block if
 you bind-mount your own localhost-default config; use the schema-mirror env-var
@@ -173,20 +173,20 @@ A quadlet is a `*.container` file (siblings: `.pod`, `.volume`, `.network`, `.ku
 
 Rootful units live in `/etc/containers/systemd/`; rootless in `~/.config/containers/systemd/`.
 
-`/etc/containers/systemd/rusty.container`:
+`/etc/containers/systemd/neuro.container`:
 
 ```ini
 [Unit]
-Description=Rusty agent runtime
+Description=Neuro agent runtime
 After=network-online.target
 Wants=network-online.target
 
 [Container]
 # Pin a release in production; :latest is distroless (no shell — use :debian to exec a shell).
-Image=ghcr.io/dimaneuron/rusty:latest
-ContainerName=rusty
+Image=ghcr.io/dimaneuron/neuro:latest
+ContainerName=neuro
 PublishPort=42617:42617
-Volume=rusty-data:/rusty-data
+Volume=neuro-data:/neuro-data
 # The official image already binds publicly; add an `Environment=` line with the
 # allow-public-bind override only if you mount a localhost-default config.
 # Optional rolling-upgrade path — re-pull a newer image on (re)start and opt into `podman auto-update`:
@@ -207,9 +207,9 @@ Deploy (idempotent, safe to re-run; re-applying converges the running container,
 #### sh
 
 ```sh
-sudo cp rusty.container /etc/containers/systemd/
-sudo systemctl daemon-reload      # generator turns .container into rusty.service
-sudo systemctl restart rusty
+sudo cp neuro.container /etc/containers/systemd/
+sudo systemctl daemon-reload      # generator turns .container into neuro.service
+sudo systemctl restart neuro
 ```
 
 </div>
@@ -221,33 +221,33 @@ Then onboard once, and manage it like any service:
 #### sh
 
 ```sh
-sudo podman exec -it rusty rusty quickstart
-systemctl status rusty
-journalctl -u rusty -f
+sudo podman exec -it neuro neuro quickstart
+systemctl status neuro
+journalctl -u neuro -f
 ```
 
 </div>
 
 There is no `systemctl enable` step for generated units: the `[Install] WantedBy=` line is what brings it up on boot.
 
-- **Version pinning vs `:latest`.** Pin a tag or digest (`Image=ghcr.io/dimaneuron/rusty:v0.7.5` or `...@sha256:...`) for reproducible, auditable deploys; upgrading is then a reviewable tag bump in the committed `.container` file. `Pull=newer` + `AutoUpdate=registry` instead give rolling upgrades, driven by `podman-auto-update.timer` (`sudo systemctl enable --now podman-auto-update.timer`). Pick reproducibility or currency; the deploy loop is the same either way.
-- **Rootless variant.** Drop the file in `~/.config/containers/systemd/`, use `systemctl --user daemon-reload && systemctl --user restart rusty`, and run `loginctl enable-linger $USER` so it survives logout (same lingering note as [Service & daemon](../ops/service.md)).
+- **Version pinning vs `:latest`.** Pin a tag or digest (`Image=ghcr.io/dimaneuron/neuro:v0.7.5` or `...@sha256:...`) for reproducible, auditable deploys; upgrading is then a reviewable tag bump in the committed `.container` file. `Pull=newer` + `AutoUpdate=registry` instead give rolling upgrades, driven by `podman-auto-update.timer` (`sudo systemctl enable --now podman-auto-update.timer`). Pick reproducibility or currency; the deploy loop is the same either way.
+- **Rootless variant.** Drop the file in `~/.config/containers/systemd/`, use `systemctl --user daemon-reload && systemctl --user restart neuro`, and run `loginctl enable-linger $USER` so it survives logout (same lingering note as [Service & daemon](../ops/service.md)).
 - **WSL2.** Modern WSL2 runs systemd (`[boot] systemd=true` in `/etc/wsl.conf`, then `wsl --shutdown`), so this exact quadlet pattern works inside a WSL distro: no Windows-specific dialect.
 
 ## Config inside containers
 
-The image expects config under `/rusty-data/.rusty/`. Mount your local config in:
+The image expects config under `/neuro-data/.neuro/`. Mount your local config in:
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-docker run -d --name rusty \
-  -v $(pwd)/my-config.toml:/rusty-data/.rusty/config.toml:ro \
-  -v rusty-state:/rusty-data/workspace \
+docker run -d --name neuro \
+  -v $(pwd)/my-config.toml:/neuro-data/.neuro/config.toml:ro \
+  -v neuro-state:/neuro-data/workspace \
   -p 42617:42617 \
-  ghcr.io/dimaneuron/rusty:latest
+  ghcr.io/dimaneuron/neuro:latest
 ```
 
 </div>
@@ -273,36 +273,36 @@ Configure a tunnel by setting the top-level `[tunnel]` `tunnel_provider` (overri
 
 ## Kubernetes
 
-Helm chart templates are published to the [rusty-templates](https://github.com/dimaneuron/rusty-templates) repo. Typical manifest fragment:
+Helm chart templates are published to the [neuro-templates](https://github.com/dimaneuron/neuro-templates) repo. Typical manifest fragment:
 
 ```yaml
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: rusty
+  name: neuro
 spec:
   replicas: 1
   strategy:
-    type: Recreate         # Rusty is single-instance per workspace
+    type: Recreate         # Neuro is single-instance per workspace
   template:
     spec:
       containers:
-        - name: rusty
-          image: ghcr.io/dimaneuron/rusty:v0.7.5
+        - name: neuro
+          image: ghcr.io/dimaneuron/neuro:v0.7.5
           ports:
             - containerPort: 42617
           volumeMounts:
             - name: data
-              mountPath: /rusty-data
+              mountPath: /neuro-data
           # The official image already binds publicly; add an `env:` entry for the
           # allow-public-bind override only if you mount a localhost-default config.
       volumes:
         - name: data
           persistentVolumeClaim:
-            claimName: rusty-data
+            claimName: neuro-data
 ```
 
-**Scaling:** Rusty is single-writer per workspace. Don't scale horizontally; run one instance per agent.
+**Scaling:** Neuro is single-writer per workspace. Don't scale horizontally; run one instance per agent.
 
 ## Re-authenticating after logout
 
@@ -313,7 +313,7 @@ If you log out of the web UI while running in a container, the existing paircode
 #### sh
 
 ```sh
-docker exec -it rusty rusty gateway get-paircode --new
+docker exec -it neuro neuro gateway get-paircode --new
 ```
 
 </div>
@@ -325,7 +325,7 @@ For Compose deployments, use `docker compose exec` instead:
 #### sh
 
 ```sh
-docker compose exec rusty rusty gateway get-paircode --new
+docker compose exec neuro neuro gateway get-paircode --new
 ```
 
 </div>
@@ -334,8 +334,8 @@ docker compose exec rusty rusty gateway get-paircode --new
 
 - **macOS hostname quirks (Docker Desktop, colima, Rancher Desktop).** `host.docker.internal` works out of the box on **Docker Desktop** for macOS. On **colima**, it is only reachable if you installed with `colima start --network-address` (otherwise the container can't see the host at all; connect via the VM's gateway IP, usually `192.168.5.2`, or tunnel through a shared network). **Rancher Desktop** behaves like Docker Desktop for recent versions but has had `host.docker.internal` resolve-failures on older releases. If provider calls fail with `connection refused` to `host.docker.internal`, verify with `docker run --rm alpine getent hosts host.docker.internal`: empty output means the hostname isn't resolvable and you need an explicit IP.
 - **Host-side services.** If a provider is Ollama on the host, `uri = "http://host.docker.internal:11434"` (under `[providers.models.ollama.<alias>]`) works on Docker Desktop. On Linux Docker you may need `--add-host=host.docker.internal:host-gateway`.
-- **Memory persistence.** Agent memory (the SQLite `brain.db`) lives under the config directory at `/rusty-data/.rusty/agents/<alias>/workspace/memory/`, with shared instance databases under `/rusty-data/data/`. Mounting `/rusty-data` persists all of it; skip the volume and every restart loses conversation history.
-- **Bind-mounting `/rusty-data`.** A host bind mount on `/rusty-data` replaces the entire image directory, including the default config and (previously) the dashboard bundle. The dashboard is now installed at `/usr/share/rustylabs/web/dist`, outside the mount, so a bind mount no longer hides it. On first run, mount an empty host directory and the container bootstraps a fresh config; the gateway auto-detects the dashboard from its image path.
+- **Memory persistence.** Agent memory (the SQLite `brain.db`) lives under the config directory at `/neuro-data/.neuro/agents/<alias>/workspace/memory/`, with shared instance databases under `/neuro-data/data/`. Mounting `/neuro-data` persists all of it; skip the volume and every restart loses conversation history.
+- **Bind-mounting `/neuro-data`.** A host bind mount on `/neuro-data` replaces the entire image directory, including the default config and (previously) the dashboard bundle. The dashboard is now installed at `/usr/share/neurolabs/web/dist`, outside the mount, so a bind mount no longer hides it. On first run, mount an empty host directory and the container bootstraps a fresh config; the gateway auto-detects the dashboard from its image path.
 - **No hardware passthrough by default.** GPIO / USB need explicit `--device` flags (`--device /dev/ttyUSB0`), and the container user needs matching GID for `dialout`/`gpio` groups.
 
 ## Next

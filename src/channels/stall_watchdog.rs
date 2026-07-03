@@ -1,1 +1,1 @@
-pub use rusty_infra::stall_watchdog::*;
+pub use neuro_infra::stall_watchdog::*;

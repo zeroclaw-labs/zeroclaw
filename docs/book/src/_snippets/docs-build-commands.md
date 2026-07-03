@@ -3,14 +3,14 @@
      maintainers/docs-and-translations. -->
 ## Translation catalogues (git submodule)
 
-The translated `.po` catalogues live in the `dimaneuron/rusty-docs-translations` submodule mounted at `docs/book/po`. The Rust dev loop (`cargo build`, `cargo test`, `cargo clippy`) does not need it, but **building or syncing the docs does**. Initialise it once:
+The translated `.po` catalogues live in the `dimaneuron/neuro-docs-translations` submodule mounted at `docs/book/po`. The Rust dev loop (`cargo build`, `cargo test`, `cargo clippy`) does not need it, but **building or syncing the docs does**. Initialise it once:
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-git clone --recurse-submodules https://github.com/dimaneuron/rusty   # fresh clone
+git clone --recurse-submodules https://github.com/dimaneuron/neuro   # fresh clone
 git submodule update --init docs/book/po                                   # existing clone
 ```
 

@@ -36,12 +36,12 @@ function load_env {
 }
 
 function ensure_config {
-    CONFIG_DIR="$HOST_TARGET_DIR/.rusty"
+    CONFIG_DIR="$HOST_TARGET_DIR/.neuro"
     CONFIG_FILE="$CONFIG_DIR/config.toml"
     WORKSPACE_DIR="$CONFIG_DIR/workspace"
 
     if [ ! -f "$CONFIG_FILE" ]; then
-        echo -e "${YELLOW}⚙️  Config file missing in target/.rusty. Creating default dev config from template...${NC}"
+        echo -e "${YELLOW}⚙️  Config file missing in target/.neuro. Creating default dev config from template...${NC}"
         mkdir -p "$WORKSPACE_DIR"
 
         # Copy template
@@ -50,14 +50,14 @@ function ensure_config {
 }
 
 function print_help {
-    echo -e "${YELLOW}Rusty Development Environment Manager${NC}"
+    echo -e "${YELLOW}Neuro Development Environment Manager${NC}"
     echo "Usage: ./dev/cli.sh [command]"
     echo ""
     echo "Commands:"
     echo -e "  ${GREEN}up${NC}      Start dev environment (Agent + Sandbox)"
     echo -e "  ${GREEN}down${NC}    Stop containers"
     echo -e "  ${GREEN}shell${NC}   Enter Sandbox (Ubuntu)"
-    echo -e "  ${GREEN}agent${NC}   Enter Agent (Rusty CLI)"
+    echo -e "  ${GREEN}agent${NC}   Enter Agent (Neuro CLI)"
     echo -e "  ${GREEN}logs${NC}    View logs"
     echo -e "  ${GREEN}build${NC}   Rebuild images"
     echo -e "  ${GREEN}ci${NC}      Run local CI checks in Docker (see ./dev/ci.sh)"
@@ -80,7 +80,7 @@ case "$1" in
         echo -e "${GREEN}✅ Environment is running!${NC}"
         echo -e "   - Agent: http://127.0.0.1:42617"
         echo -e "   - Sandbox: running (background)"
-        echo -e "   - Config: target/.rusty/config.toml (Edit locally to apply changes)"
+        echo -e "   - Config: target/.neuro/config.toml (Edit locally to apply changes)"
         ;;
 
     down)
@@ -91,12 +91,12 @@ case "$1" in
 
     shell)
         echo -e "${GREEN}💻 Entering Sandbox (Ubuntu)... (Type 'exit' to leave)${NC}"
-        docker exec -it rusty-sandbox /bin/bash
+        docker exec -it neuro-sandbox /bin/bash
         ;;
 
     agent)
-        echo -e "${GREEN}🤖 Entering Agent Container (Rusty)... (Type 'exit' to leave)${NC}"
-        docker exec -it rusty-dev /bin/bash
+        echo -e "${GREEN}🤖 Entering Agent Container (Neuro)... (Type 'exit' to leave)${NC}"
+        docker exec -it neuro-dev /bin/bash
         ;;
 
     logs)
@@ -121,12 +121,12 @@ case "$1" in
         ;;
 
     clean)
-        echo -e "${RED}⚠️  WARNING: This will delete 'target/.rusty' data and Docker volumes.${NC}"
+        echo -e "${RED}⚠️  WARNING: This will delete 'target/.neuro' data and Docker volumes.${NC}"
         read -p "Are you sure? (y/N) " -n 1 -r
         echo
         if [[ $REPLY =~ ^[Yy]$ ]]; then
             docker compose -f "$COMPOSE_FILE" down -v
-            rm -rf "$HOST_TARGET_DIR/.rusty"
+            rm -rf "$HOST_TARGET_DIR/.neuro"
             echo -e "${GREEN}🧹 Cleaned up (playground/ workspace data remains intact).${NC}"
         else
             echo "Cancelled."

@@ -1,4 +1,4 @@
-//! `rusty eval` — run the agent evaluation harness.
+//! `neuro eval` — run the agent evaluation harness.
 //!
 //! Phase 0 supports deterministic replay: each `*.json` trace fixture in the suite
 //! directory is replayed through the real agent loop and graded against its
@@ -7,11 +7,11 @@
 
 use anyhow::Result;
 use std::path::PathBuf;
-use rusty_eval::{Mode, SuiteReport};
+use neuro_eval::{Mode, SuiteReport};
 
 /// Run a suite of eval cases and return the aggregated report.
 pub async fn run(suite: PathBuf, mode: Mode) -> Result<SuiteReport> {
-    rusty_eval::run_suite(&suite, mode).await
+    neuro_eval::run_suite(&suite, mode).await
 }
 
 /// Output format for the eval report.

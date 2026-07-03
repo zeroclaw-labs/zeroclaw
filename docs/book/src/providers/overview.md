@@ -1,6 +1,6 @@
 # Model Providers: Overview
 
-Model providers are Rusty's abstraction over any LLM endpoint the agent can call. Every chat-completion request goes through a `ModelProvider` trait implementation (`rusty-api::ModelProvider`), whether the target is a remote API, a self-hosted inference server, or a local Ollama model.
+Model providers are Neuro's abstraction over any LLM endpoint the agent can call. Every chat-completion request goes through a `ModelProvider` trait implementation (`neuro-api::ModelProvider`), whether the target is a remote API, a self-hosted inference server, or a local Ollama model.
 
 An agent reaches a provider by referencing it; see [Agents](../agents/overview.md) for how that wiring fits together.
 

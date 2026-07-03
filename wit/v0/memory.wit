@@ -1,4 +1,4 @@
-package rusty:plugin@0.1.0;
+package neuro:plugin@0.1.0;
 
 /// Plugin interface for a memory persistence backend.
 @unstable(feature = plugins-wit-v0)

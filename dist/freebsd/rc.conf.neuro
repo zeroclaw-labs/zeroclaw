@@ -1,0 +1,12 @@
+# Per-service rc.conf(5) drop-in for the Neuro rc.d script.
+#
+# Install as /etc/rc.conf.d/neuro (the basename must match the rc.d script
+# name, which both neuro.rc and neuro-hardened.rc install as "neuro"):
+#
+#     doas install -m 644 rc.conf.neuro /etc/rc.conf.d/neuro
+#
+# Equivalent to the sysrc lines in README.md, but version-controllable as a
+# file. Replace youruser with the account that owns ~/.neuro.
+
+neuro_enable="YES"
+neuro_runas="youruser"

@@ -1,4 +1,4 @@
-/* Rusty docs enhancement layer (Tier B PoC).
+/* Neuro docs enhancement layer (Tier B PoC).
    - Right-hand page TOC built from content headings, with scroll-spy.
    - Hero banner injected on the landing page (introduction).
    - Reading-progress bar under the menu bar.
@@ -133,7 +133,7 @@
     if (!firstH1) return;
     // Only treat as the true landing page when the first heading is the intro.
     const t = firstH1.textContent.toLowerCase();
-    if (!/introduction|rusty|welcome|overview/.test(t)) return;
+    if (!/introduction|neuro|welcome|overview/.test(t)) return;
 
     const intro = firstH1.nextElementSibling?.matches('p')
       ? firstH1.nextElementSibling
@@ -154,12 +154,12 @@
     hero.innerHTML =
       '<div class="pc-hero-glow"></div>' +
       '<div class="pc-hero-inner">' +
-      '<div class="pc-hero-badge">Rusty</div>' +
+      '<div class="pc-hero-badge">Neuro</div>' +
       '<h1 class="pc-hero-title"></h1>' +
       '<p class="pc-hero-sub"></p>' +
       '<div class="pc-hero-actions">' +
       '<a class="pc-btn pc-btn-primary"></a>' +
-      '<a class="pc-btn pc-btn-secondary" href="https://github.com/dimaneuron/rusty">GitHub</a>' +
+      '<a class="pc-btn pc-btn-secondary" href="https://github.com/dimaneuron/neuro">GitHub</a>' +
       '</div></div>';
     // Insert the page-derived heading as text, never as HTML, so a crafted
     // heading or translation cannot inject markup.

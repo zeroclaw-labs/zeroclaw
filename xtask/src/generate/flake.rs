@@ -1,6 +1,6 @@
 //! Nix flake renderer. The flake is the one packaged surface that rebuilds from
 //! source per-user, so it must expose feature selection (overridable), not a
-//! fixed set. We generate a sentinel-delimited zone defining the rusty +
+//! fixed set. We generate a sentinel-delimited zone defining the neuro +
 //! zerocode packages with the canonical Dist feature list as the default
 //! `buildFeatures`, overridable via `.override { features = [...]; }`. The
 //! feature list and version come from the spec; nothing is typed.
@@ -23,7 +23,7 @@ const ZONE: &str = "flake-packages";
 
 /// Render the generated package-definition zone body: a Rust package builder
 /// with the Dist feature list as default buildFeatures (overridable), exposing
-/// rusty, zerocode, and default. Indented to sit inside the per-system `in {`
+/// neuro, zerocode, and default. Indented to sit inside the per-system `in {`
 /// block of the flake.
 pub fn render_zone(root: &Path) -> anyhow::Result<String> {
     let version = spec::resolve_version(root)?;
@@ -39,9 +39,9 @@ pub fn render_zone(root: &Path) -> anyhow::Result<String> {
     // override with `.override { features = [ ... ]; }`.
     let lines = [
         "        # Default feature set: canonical Dist (all channels, no heavyweight).".to_string(),
-        "        # Override with `packages.rusty.override { features = [ ... ]; }`.".to_string(),
-        format!("        rustyDefaultFeatures = [ {feature_list} ];"),
-        "        buildRusty = { pname, cargoPkg, features ? rustyDefaultFeatures }:"
+        "        # Override with `packages.neuro.override { features = [ ... ]; }`.".to_string(),
+        format!("        neuroDefaultFeatures = [ {feature_list} ];"),
+        "        buildNeuro = { pname, cargoPkg, features ? neuroDefaultFeatures }:"
             .to_string(),
         "          (pkgs.makeRustPlatform {".to_string(),
         "            cargo = rustToolchain;".to_string(),
@@ -107,7 +107,7 @@ mod tests {
     fn zone_exposes_overridable_features() {
         let z = render_zone(&root()).unwrap();
         assert!(
-            z.contains("rustyDefaultFeatures"),
+            z.contains("neuroDefaultFeatures"),
             "default feature list present"
         );
         assert!(

@@ -1,6 +1,6 @@
 use mail_parser::{MessageParser, MimeHeaders};
-use rusty::channels::SendMessage;
-use rusty::channels::media_pipeline::MediaAttachment;
+use neuro::channels::SendMessage;
+use neuro::channels::media_pipeline::MediaAttachment;
 
 /// Test that extract_attachments correctly parses binary attachments from multipart MIME
 #[test]

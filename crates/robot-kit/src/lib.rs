@@ -1,6 +1,6 @@
-//! # Rusty Robot Kit
+//! # Neuro Robot Kit
 //!
-//! A standalone robotics toolkit that integrates with Rusty for AI-powered robots.
+//! A standalone robotics toolkit that integrates with Neuro for AI-powered robots.
 //!
 //! ## Features
 //!
@@ -16,13 +16,13 @@
 //!
 //! ```text
 //! ┌─────────────────────────────────────────────────────────┐
-//! │  Rusty AI Brain (or any controller)                  │
+//! │  Neuro AI Brain (or any controller)                  │
 //! │  "Move forward, find the ball, tell me what you see"    │
 //! └─────────────────────┬───────────────────────────────────┘
 //!                       │ Tool calls
 //!                       ▼
 //! ┌─────────────────────────────────────────────────────────┐
-//! │  rusty-robot-kit                                     │
+//! │  neuro-robot-kit                                     │
 //! │  ┌─────────┐ ┌──────┐ ┌────────┐ ┌───────┐ ┌───────┐   │
 //! │  │ drive   │ │ look │ │ listen │ │ speak │ │ sense │   │
 //! │  └────┬────┘ └──┬───┘ └───┬────┘ └───┬───┘ └───┬───┘   │
@@ -46,7 +46,7 @@
 //! ## Quick Start
 //!
 //! ```rust,ignore
-//! use rusty_robot_kit::{RobotConfig, DriveTool, SafetyMonitor, SafeDrive};
+//! use neuro_robot_kit::{RobotConfig, DriveTool, SafetyMonitor, SafeDrive};
 //! use std::sync::Arc;
 //!
 //! #[tokio::main]
@@ -72,8 +72,8 @@
 //!
 //! ## Standalone Usage
 //!
-//! This crate can be used independently of Rusty. It defines its own
-//! `Tool` trait that is compatible with Rusty's but doesn't require it.
+//! This crate can be used independently of Neuro. It defines its own
+//! `Tool` trait that is compatible with Neuro's but doesn't require it.
 //!
 //! ## Safety
 //!

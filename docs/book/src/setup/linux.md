@@ -15,12 +15,12 @@ That is the whole install. Run it from a clone, or pipe it from `curl`:
 #### sh
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/dimaneuron/neuro/master/install.sh | bash
 ```
 
 </div>
 
-The installer detects your distribution and architecture, picks a prebuilt binary or builds from source (interactive by default; non-interactive shells take the prebuilt when available), installs to `~/.cargo/bin/rusty`, and offers to run [`rusty quickstart`](../getting-started/quickstart.md) for first-time setup. Pass `--help` for the full flag reference, or `--skip-quickstart` to install only.
+The installer detects your distribution and architecture, picks a prebuilt binary or builds from source (interactive by default; non-interactive shells take the prebuilt when available), installs to `~/.cargo/bin/neuro`, and offers to run [`neuro quickstart`](../getting-started/quickstart.md) for first-time setup. Pass `--help` for the full flag reference, or `--skip-quickstart` to install only.
 
 ### Homebrew (Linuxbrew)
 
@@ -29,12 +29,12 @@ The installer detects your distribution and architecture, picks a prebuilt binar
 #### sh
 
 ```sh
-brew install rusty
+brew install neuro
 ```
 
 </div>
 
-Homebrew-on-Linux installs follow Homebrew's service path convention, your workspace lives under `$HOMEBREW_PREFIX/var/rusty/` instead of `~/.rusty/`. See [Service management](./service.md) for why this matters.
+Homebrew-on-Linux installs follow Homebrew's service path convention, your workspace lives under `$HOMEBREW_PREFIX/var/neuro/` instead of `~/.neuro/`. See [Service management](./service.md) for why this matters.
 
 ### NixOS
 
@@ -42,11 +42,11 @@ A multi-instance NixOS module is shipped in-tree. See [NixOS](./nixos.md).
 
 ### A note on `cargo binstall` and `nix run`
 
-Neither works yet. `cargo binstall rusty` resolves crate metadata from
-crates.io, but Rusty is not published there (`publish = false`), so there is
-nothing for it to fetch; `nix run github:dimaneuron/rusty` does not launch
+Neither works yet. `cargo binstall neuro` resolves crate metadata from
+crates.io, but Neuro is not published there (`publish = false`), so there is
+nothing for it to fetch; `nix run github:dimaneuron/neuro` does not launch
 the agent because the flake exposes only a dev toolchain, not a runnable package
-([#5987](https://github.com/dimaneuron/rusty/issues/5987)). `install.sh`
+([#5987](https://github.com/dimaneuron/neuro/issues/5987)). `install.sh`
 already does what `binstall` would (download a prebuilt release binary), so it
 remains the supported one-liner.
 
@@ -73,9 +73,9 @@ Systemd is the default. OpenRC is detected and supported as a fallback.
 #### sh
 
 ```sh
-rusty service install
-rusty service start
-rusty service status
+neuro service install
+neuro service start
+neuro service status
 ```
 
 </div>
@@ -87,7 +87,7 @@ Logs go to the systemd journal by default:
 #### sh
 
 ```sh
-journalctl --user -u rusty -f
+journalctl --user -u neuro -f
 ```
 
 </div>
@@ -108,7 +108,7 @@ On a Raspberry Pi or similar SBC, build with the hardware feature:
 
 </div>
 
-For hardware access without running as root, the service user needs the `gpio`, `spi`, and `i2c` groups. The user-level unit that `rusty service install` writes does not set these; use the system-level Pi unit template at [`scripts/rusty.service`](https://github.com/dimaneuron/rusty/blob/master/scripts/rusty.service), which includes `SupplementaryGroups=gpio spi i2c`. Either way, verify your user is in those groups:
+For hardware access without running as root, the service user needs the `gpio`, `spi`, and `i2c` groups. The user-level unit that `neuro service install` writes does not set these; use the system-level Pi unit template at [`scripts/neuro.service`](https://github.com/dimaneuron/neuro/blob/master/scripts/neuro.service), which includes `SupplementaryGroups=gpio spi i2c`. Either way, verify your user is in those groups:
 
 <div class="os-tabs-src">
 
@@ -131,7 +131,7 @@ Re-run the installer, it detects the existing install and upgrades in place:
 #### sh
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh | bash -s -- --skip-quickstart
+curl -fsSL https://raw.githubusercontent.com/dimaneuron/neuro/master/install.sh | bash -s -- --skip-quickstart
 ```
 
 </div>
@@ -143,7 +143,7 @@ Or from a clone:
 #### sh
 
 ```sh
-cd /path/to/rusty
+cd /path/to/neuro
 git pull
 ./install.sh --skip-quickstart
 ```
@@ -157,7 +157,7 @@ If installed via Homebrew instead:
 #### sh
 
 ```sh
-brew update && brew upgrade rusty
+brew update && brew upgrade neuro
 ```
 
 </div>
@@ -169,7 +169,7 @@ After updating, restart the service:
 #### sh
 
 ```sh
-rusty service restart
+neuro service restart
 ```
 
 </div>
@@ -195,8 +195,8 @@ Stop and remove the service:
 #### sh
 
 ```sh
-rusty service stop
-rusty service uninstall
+neuro service stop
+neuro service uninstall
 ```
 
 </div>
@@ -209,10 +209,10 @@ Remove the binary:
 
 ```sh
 # cargo install / bootstrap
-rm ~/.cargo/bin/rusty
+rm ~/.cargo/bin/neuro
 
 # Homebrew
-brew uninstall rusty
+brew uninstall neuro
 ```
 
 </div>
@@ -224,7 +224,7 @@ Remove config and workspace (optional: this deletes conversation history):
 #### sh
 
 ```sh
-rm -rf ~/.rusty ~/.config/rusty
+rm -rf ~/.neuro ~/.config/neuro
 ```
 
 </div>

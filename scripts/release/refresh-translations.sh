@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Refresh, commit, push, tag, and pin the docs translation catalogues in the
-# rusty-docs-translations submodule (docs/book/po). Cuts the v{version} tag
+# neuro-docs-translations submodule (docs/book/po). Cuts the v{version} tag
 # in the submodule and pins the main-repo gitlink to it. One command, no
 # hand-typed version: the version is read from Cargo.toml (the single source of
 # truth), the same way bump-version.sh derives it. Run bump-version.sh
@@ -11,7 +11,7 @@
 #   ./scripts/release/refresh-translations.sh 0.8.2           # explicit override
 #   ./scripts/release/refresh-translations.sh --no-translate  # skip the sync pass
 #
-# Requires push access to dimaneuron/rusty-docs-translations. The submodule
+# Requires push access to dimaneuron/neuro-docs-translations. The submodule
 # is initialised automatically if it is not yet checked out.
 set -euo pipefail
 

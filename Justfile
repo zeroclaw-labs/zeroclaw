@@ -1,4 +1,4 @@
-# Justfile - Convenient command runner for Rusty development
+# Justfile - Convenient command runner for Neuro development
 # https://github.com/casey/just
 
 # Default recipe to display help
@@ -41,7 +41,7 @@ build-debug:
 clean:
     cargo clean
 
-# Run rusty with example config (for development)
+# Run neuro with example config (for development)
 dev *ARGS:
     cargo run -- {{ARGS}}
 

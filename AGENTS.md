@@ -1,4 +1,4 @@
-# AGENTS.md — Rusty
+# AGENTS.md — Neuro
 
 Cross-tool agent instructions for any AI coding assistant working on this repository.
 
@@ -91,19 +91,19 @@ This guarantees consistent command behavior across parent and child runs.
 
 ## Project Snapshot
 
-Rusty is a Rust-first autonomous agent runtime optimized for performance, efficiency, stability, extensibility, sustainability, and security.
+Neuro is a Rust-first autonomous agent runtime optimized for performance, efficiency, stability, extensibility, sustainability, and security.
 
 Core architecture is trait-driven and modular. Extend by implementing traits and registering in factory modules.
 
 Key extension points:
 
-- `crates/rusty-api/src/provider.rs` (`Provider`)
-- `crates/rusty-api/src/channel.rs` (`Channel`)
-- `crates/rusty-api/src/tool.rs` (`Tool`)
-- `crates/rusty-api/src/memory_traits.rs` (`Memory`)
-- `crates/rusty-api/src/observability_traits.rs` (`Observer`)
-- `crates/rusty-api/src/runtime_traits.rs` (`RuntimeAdapter`)
-- `crates/rusty-api/src/peripherals_traits.rs` (`Peripheral`) — hardware boards (STM32, RPi GPIO)
+- `crates/neuro-api/src/provider.rs` (`Provider`)
+- `crates/neuro-api/src/channel.rs` (`Channel`)
+- `crates/neuro-api/src/tool.rs` (`Tool`)
+- `crates/neuro-api/src/memory_traits.rs` (`Memory`)
+- `crates/neuro-api/src/observability_traits.rs` (`Observer`)
+- `crates/neuro-api/src/runtime_traits.rs` (`RuntimeAdapter`)
+- `crates/neuro-api/src/peripherals_traits.rs` (`Peripheral`) — hardware boards (STM32, RPi GPIO)
 
 ## Stability Tiers
 
@@ -111,23 +111,23 @@ Every workspace crate carries a stability tier per the Microkernel Architecture 
 
 | Crate | Tier | Notes |
 |-------|------|-------|
-| `rusty-api` | Experimental | Stable at v1.0.0 (formal milestone) |
-| `rusty-config` | Beta | Stable at v0.8.0 |
-| `rusty-log` | Beta | Unified log emission + JSONL persistence + broadcast hook |
-| `rusty-providers` | Beta | — |
-| `rusty-memory` | Beta | — |
-| `rusty-infra` | Beta | — |
-| `rusty-tool-call-parser` | Beta | Stable at v0.8.0 |
-| `rusty-channels` | Experimental | Plugin migration at v1.0.0 |
-| `rusty-tools` | Experimental | Plugin migration at v1.0.0 |
-| `rusty-runtime` | Experimental | Agent runtime (agent loop, security, cron, SOP, skills, observability) |
-| `rusty-gateway` | Experimental | Separate binary at v0.9.0 |
+| `neuro-api` | Experimental | Stable at v1.0.0 (formal milestone) |
+| `neuro-config` | Beta | Stable at v0.8.0 |
+| `neuro-log` | Beta | Unified log emission + JSONL persistence + broadcast hook |
+| `neuro-providers` | Beta | — |
+| `neuro-memory` | Beta | — |
+| `neuro-infra` | Beta | — |
+| `neuro-tool-call-parser` | Beta | Stable at v0.8.0 |
+| `neuro-channels` | Experimental | Plugin migration at v1.0.0 |
+| `neuro-tools` | Experimental | Plugin migration at v1.0.0 |
+| `neuro-runtime` | Experimental | Agent runtime (agent loop, security, cron, SOP, skills, observability) |
+| `neuro-gateway` | Experimental | Separate binary at v0.9.0 |
 | `zerocode` | Experimental | TUI onboarding wizard |
-| `rusty-plugins` | Experimental | WASM plugin system — foundation for v1.0.0 plugin ecosystem |
-| `rusty-hardware` | Experimental | USB discovery, peripherals, serial |
-| `rusty-macros` | Beta | Tightly coupled to config schema |
-| `rusty-eval` | Experimental | Agent evaluation harness — Phase 0 deterministic replay of LLM trace fixtures |
-| `rusty-spawn` | Beta | Attribution-propagating `tokio::spawn` wrapper layered on `rusty-log` |
+| `neuro-plugins` | Experimental | WASM plugin system — foundation for v1.0.0 plugin ecosystem |
+| `neuro-hardware` | Experimental | USB discovery, peripherals, serial |
+| `neuro-macros` | Beta | Tightly coupled to config schema |
+| `neuro-eval` | Experimental | Agent evaluation harness — Phase 0 deterministic replay of LLM trace fixtures |
+| `neuro-spawn` | Beta | Attribution-propagating `tokio::spawn` wrapper layered on `neuro-log` |
 | `robot-kit` | Experimental | Robot control toolkit — drive, vision, speech, sensors, safety |
 | `aardvark-sys` | Experimental | Low-level FFI bindings for Total Phase Aardvark I2C/SPI/GPIO USB adapter; only crate where `unsafe` is permitted |
 
@@ -139,26 +139,26 @@ Tiers are promoted, never demoted, through deliberate team decision.
 
 - `src/main.rs` — CLI entrypoint and command routing
 - `src/lib.rs` — module re-exports and CLI command enum definitions
-- `crates/rusty-api/` — public trait definitions (Provider, Channel, Tool, Memory, Observer, Peripheral)
-- `crates/rusty-config/` — schema, config loading/merging
-- `crates/rusty-log/` — unified log surface (record! macro, LogEvent schema, JSONL persistence, broadcast hook, Observer bridge)
-- `crates/rusty-macros/` — Configurable derive macro
-- `crates/rusty-providers/` — model providers and resilient wrapper
-- `crates/rusty-channels/` — messaging platform integrations (30+ channels)
-- `crates/rusty-channels/src/orchestrator/` — channel lifecycle, routing, media pipeline
-- `crates/rusty-tools/` — tool execution surface (shell, file, memory, browser)
-- `crates/rusty-runtime/` — agent loop, security, cron, SOP, skills, onboarding wizard, observability
-- `crates/rusty-eval/` — agent evaluation harness (Phase 0 deterministic replay)
-- `crates/rusty-memory/` — memory backends (markdown, sqlite, embeddings, vector merge)
-- `crates/rusty-infra/` — shared infrastructure (debounce, session, stall watchdog)
-- `crates/rusty-spawn/` — attribution-propagating `tokio::spawn` wrapper layered on `rusty-log`
-- `crates/rusty-gateway/` — webhook/gateway server (separate binary)
-- `crates/rusty-hardware/` — USB discovery, peripherals, serial, GPIO
+- `crates/neuro-api/` — public trait definitions (Provider, Channel, Tool, Memory, Observer, Peripheral)
+- `crates/neuro-config/` — schema, config loading/merging
+- `crates/neuro-log/` — unified log surface (record! macro, LogEvent schema, JSONL persistence, broadcast hook, Observer bridge)
+- `crates/neuro-macros/` — Configurable derive macro
+- `crates/neuro-providers/` — model providers and resilient wrapper
+- `crates/neuro-channels/` — messaging platform integrations (30+ channels)
+- `crates/neuro-channels/src/orchestrator/` — channel lifecycle, routing, media pipeline
+- `crates/neuro-tools/` — tool execution surface (shell, file, memory, browser)
+- `crates/neuro-runtime/` — agent loop, security, cron, SOP, skills, onboarding wizard, observability
+- `crates/neuro-eval/` — agent evaluation harness (Phase 0 deterministic replay)
+- `crates/neuro-memory/` — memory backends (markdown, sqlite, embeddings, vector merge)
+- `crates/neuro-infra/` — shared infrastructure (debounce, session, stall watchdog)
+- `crates/neuro-spawn/` — attribution-propagating `tokio::spawn` wrapper layered on `neuro-log`
+- `crates/neuro-gateway/` — webhook/gateway server (separate binary)
+- `crates/neuro-hardware/` — USB discovery, peripherals, serial, GPIO
 - `crates/robot-kit/` — robot control toolkit (drive, vision, speech, sensors, safety)
 - `crates/aardvark-sys/` — Total Phase Aardvark I2C/SPI/GPIO FFI bindings
 - `apps/zerocode/` — TUI onboarding wizard
-- `crates/rusty-plugins/` — WASM plugin system
-- `crates/rusty-tool-call-parser/` — tool call parsing
+- `crates/neuro-plugins/` — WASM plugin system
+- `crates/neuro-tool-call-parser/` — tool call parsing
 - `docs/` — topic-based documentation (setup-guides, reference, ops, security, hardware, contributing, maintainers)
 - `.github/` — CI, templates, automation workflows
 
@@ -166,7 +166,7 @@ Tiers are promoted, never demoted, through deliberate team decision.
 
 - **Low risk**: docs/chore/tests-only changes
 - **Medium risk**: most `crates/*/src/**` behavior changes without boundary/security impact
-- **High risk**: `crates/rusty-runtime/src/**` (especially `src/security/`), `crates/rusty-gateway/src/**`, `crates/rusty-tools/src/**`, `.github/workflows/**`, access-control boundaries
+- **High risk**: `crates/neuro-runtime/src/**` (especially `src/security/`), `crates/neuro-gateway/src/**`, `crates/neuro-tools/src/**`, `.github/workflows/**`, access-control boundaries
 
 When uncertain, classify as higher risk.
 
@@ -210,7 +210,7 @@ AI coding assistant skills live in `.claude/skills/`. Use the right one for the 
 - `.claude/skills/github-pr/SKILL.md` — Opens or updates GitHub PRs, handles validation evidence, and manages PR descriptions. Trigger: `open PR`, `update PR`, `submit for review`.
 - `.claude/skills/skill-creator/SKILL.md` — Framework for creating, testing, evaluating, and optimizing new AI skills. Trigger: `create skill`, `improve skill`, `run skill evals`.
 - `.claude/skills/squash-merge/SKILL.md` — Performs conventional squash-merges into master with preserved commit history. Trigger: `squash-merge #123`, `land #789`.
-- `.claude/skills/rusty/SKILL.md` — Operational guide for interacting with a Rusty agent instance via CLI or API. Trigger: `check agent status`, `manage memory`, `rusty config`.
+- `.claude/skills/neuro/SKILL.md` — Operational guide for interacting with a Neuro agent instance via CLI or API. Trigger: `check agent status`, `manage memory`, `neuro config`.
 
 ## Localization
 

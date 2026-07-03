@@ -1,6 +1,6 @@
-# NixOS module for Rusty
+# NixOS module for Neuro
 
-`nix/module.nix` is a multi-instance NixOS module that runs Rusty under
+`nix/module.nix` is a multi-instance NixOS module that runs Neuro under
 systemd with sandboxing defaults appropriate for an internet-facing agent
 process. It is designed to be importable from any NixOS configuration —
 nothing in the module assumes a specific deployment topology.
@@ -10,9 +10,9 @@ already in nixpkgs), and the hardening profile mirrors `services.atticd`
 (another Rust server in nixpkgs).
 
 This module pairs with the package work in #5987 — the package gives you
-`pkgs.rusty`, the module gives you `services.rusty.instances.<name>`.
+`pkgs.neuro`, the module gives you `services.neuro.instances.<name>`.
 Either can land first; once both are merged a single-host user can write
-`services.rusty.instances.me = { settings = { ... }; };` and have a
+`services.neuro.instances.me = { settings = { ... }; };` and have a
 running daemon.
 
 ## Quick start (single instance)
@@ -22,19 +22,19 @@ instance:
 
 ```nix
 { config, pkgs, ... }: {
-  imports = [ ./path/to/rusty/nix/module.nix ];
+  imports = [ ./path/to/neuro/nix/module.nix ];
 
-  # If pkgs.rusty isn't yet in nixpkgs, set the package explicitly:
-  # services.rusty.instances.me.package = pkgs.callPackage ./rusty.nix { };
+  # If pkgs.neuro isn't yet in nixpkgs, set the package explicitly:
+  # services.neuro.instances.me.package = pkgs.callPackage ./neuro.nix { };
 
-  age.secrets.rusty-bot-token.file = ./secrets/rusty-bot-token.age;
+  age.secrets.neuro-bot-token.file = ./secrets/neuro-bot-token.age;
 
-  services.rusty.instances.me = {
-    environmentFile = config.age.secrets.rusty-bot-token.path;
-    # `settings` mirrors `~/.rusty/config.toml` as a Nix attrset. The
+  services.neuro.instances.me = {
+    environmentFile = config.age.secrets.neuro-bot-token.path;
+    # `settings` mirrors `~/.neuro/config.toml` as a Nix attrset. The
     # config schema (section headers, type/alias convention, required
     # fields) is documented at
-    # https://github.com/dimaneuron/rusty/blob/master/docs/book/src/providers/configuration.md
+    # https://github.com/dimaneuron/neuro/blob/master/docs/book/src/providers/configuration.md
     settings = {
       providers.models.anthropic.home = {           # type = anthropic; alias = home (you choose)
         model = "claude-sonnet-4-6";
@@ -54,7 +54,7 @@ instance:
         # The unit's ExecStartPre runs `envsubst` over the rendered
         # TOML. `$BOT_TOKEN` is read from the EnvironmentFile= and
         # written into ${dataDir}/config.toml (mode 0600, owner =
-        # rusty-me). The world-readable copy in /nix/store keeps
+        # neuro-me). The world-readable copy in /nix/store keeps
         # only the literal "$BOT_TOKEN" placeholder.
         bot_token = "$BOT_TOKEN";
         allowed_users = [ "12345" ];
@@ -66,10 +66,10 @@ instance:
 
 After a `nixos-rebuild switch`:
 
-- The unit `rusty-me.service` is started and enabled.
-- `/var/lib/rusty-me/` exists, owned by the per-instance user `rusty-me`.
-- `/var/lib/rusty-me/config.toml` contains the rendered TOML, mode `0600`.
-- Rusty is invoked as `${pkgs.rusty}/bin/rusty daemon`.
+- The unit `neuro-me.service` is started and enabled.
+- `/var/lib/neuro-me/` exists, owned by the per-instance user `neuro-me`.
+- `/var/lib/neuro-me/config.toml` contains the rendered TOML, mode `0600`.
+- Neuro is invoked as `${pkgs.neuro}/bin/neuro daemon`.
 
 ## Multi-instance usage
 
@@ -77,7 +77,7 @@ The module is `attrsOf submodule`-shaped, so multiple instances on one host
 look identical to one instance:
 
 ```nix
-services.rusty.instances = {
+services.neuro.instances = {
   alice = { environmentFile = "/run/secrets/alice/identity.env"; settings = { ... }; };
   bob   = { environmentFile = "/run/secrets/bob/identity.env";   settings = { ... }; };
 };
@@ -94,11 +94,11 @@ instance creates it and the others set `createUser = false`.
 
 | Option | Type | Default | Purpose |
 |---|---|---|---|
-| `package` | `package` | `pkgs.rusty` (via `mkPackageOption`) | Override for out-of-tree builds. |
-| `user` | `str` | `"rusty-<name>"` | System user. |
-| `group` | `str` | `"rusty-<name>"` | System group. |
+| `package` | `package` | `pkgs.neuro` (via `mkPackageOption`) | Override for out-of-tree builds. |
+| `user` | `str` | `"neuro-<name>"` | System user. |
+| `group` | `str` | `"neuro-<name>"` | System group. |
 | `createUser` | `bool` | `true` | Set `false` to bring your own user. |
-| `dataDir` | `path` | `"/var/lib/rusty-<name>"` | State directory. Created via `systemd-tmpfiles` so any absolute path works (`/var/lib/...`, `/srv/...`, etc.). |
+| `dataDir` | `path` | `"/var/lib/neuro-<name>"` | State directory. Created via `systemd-tmpfiles` so any absolute path works (`/var/lib/...`, `/srv/...`, etc.). |
 | `settings` | `submodule { freeformType = (pkgs.formats.toml { }).type; }` | `{}` | Rendered to `${dataDir}/config.toml`. |
 | `environmentFile` | `nullOr path` | `null` | systemd `EnvironmentFile=`. Substituted into `settings` strings at start. |
 | `extraConfig` | `lines` | `""` | Raw TOML appended after rendered `settings` (escape hatch). |
@@ -108,7 +108,7 @@ If you need to override a `serviceConfig` field (e.g. add `MemoryMax`),
 use the standard NixOS pattern rather than a module-level escape hatch:
 
 ```nix
-systemd.services."rusty-me".serviceConfig.MemoryMax = lib.mkForce "1G";
+systemd.services."neuro-me".serviceConfig.MemoryMax = lib.mkForce "1G";
 ```
 
 See `module.nix`'s inline option `description` blocks for the full
@@ -120,7 +120,7 @@ Two paths, both supported, neither leaks secrets to the world-readable
 Nix store:
 
 1. **`environmentFile` + `$VAR` substitution in `settings` strings**
-   (recommended for channel tokens, webhook secrets, anything Rusty
+   (recommended for channel tokens, webhook secrets, anything Neuro
    doesn't already resolve from the environment natively). Systemd loads
    the file via `EnvironmentFile=` at unit start. The unit's
    `ExecStartPre` then runs `envsubst` over the rendered TOML, expanding
@@ -129,15 +129,15 @@ Nix store:
    per-instance user. The build-time copy in `/nix/store` only ever
    contains the literal placeholders.
 
-   The substitution is performed by *this module*, not by Rusty —
-   Rusty reads `config.toml` verbatim. So this path turns
+   The substitution is performed by *this module*, not by Neuro —
+   Neuro reads `config.toml` verbatim. So this path turns
    `bot_token = "$BOT_TOKEN"` into a working configuration regardless
-   of whether Rusty has a native env-var fallback for that field.
+   of whether Neuro has a native env-var fallback for that field.
 
-2. **`environmentFile` + Rusty-native env-var lookups** for any config
-   keys Rusty natively resolves from the environment (e.g.
-   `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `RUSTY_PROVIDER`,
-   `RUSTY_MODEL` — see `crates/rusty-config/src/schema.rs`
+2. **`environmentFile` + Neuro-native env-var lookups** for any config
+   keys Neuro natively resolves from the environment (e.g.
+   `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `NEURO_PROVIDER`,
+   `NEURO_MODEL` — see `crates/neuro-config/src/schema.rs`
    upstream for the full list). Same end result — no secret in the
    rendered TOML — and you can omit the field from `settings` entirely.
 
@@ -186,7 +186,7 @@ UMask=0077
 ReadWritePaths=${dataDir}
 ```
 
-`MemoryDenyWriteExecute=yes` is safe because Rusty 0.7.x is a plain
+`MemoryDenyWriteExecute=yes` is safe because Neuro 0.7.x is a plain
 Rust binary with no JIT; if a future version adopts a JIT (e.g. through a
 WASM plugin host), this single setting will need to flip and that should
 be flagged in the changelog.
@@ -197,7 +197,7 @@ depending on workload, and per-host tuning belongs in the caller's config.
 To add them, override the generated unit directly:
 
 ```nix
-systemd.services."rusty-me".serviceConfig = {
+systemd.services."neuro-me".serviceConfig = {
   MemoryMax = "1G";
   CPUQuota = "200%";
 };

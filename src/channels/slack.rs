@@ -1,1 +1,1 @@
-pub use rusty_channels::slack::*;
+pub use neuro_channels::slack::*;

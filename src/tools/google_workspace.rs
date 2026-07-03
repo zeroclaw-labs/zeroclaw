@@ -1,1 +1,1 @@
-pub use rusty_tools::google_workspace::*;
+pub use neuro_tools::google_workspace::*;

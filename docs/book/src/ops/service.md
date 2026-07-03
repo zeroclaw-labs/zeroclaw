@@ -25,18 +25,18 @@ Without lingering, a user-scope systemd service stops when the last session clos
 
 ## Restart behaviour
 
-The installed systemd user unit (`~/.config/systemd/user/rusty.service`) uses:
+The installed systemd user unit (`~/.config/systemd/user/neuro.service`) uses:
 
 ```ini
 Restart=always
 RestartSec=3
 ```
 
-systemd restarts the daemon on any exit with a 3-second backoff. There is no exit-code allowlist, so a daemon that fails fast on a bad config will flap; fix the config and `systemctl --user restart rusty` rather than relying on the service to give up.
+systemd restarts the daemon on any exit with a 3-second backoff. There is no exit-code allowlist, so a daemon that fails fast on a bad config will flap; fix the config and `systemctl --user restart neuro` rather than relying on the service to give up.
 
-On macOS, the LaunchAgent (`~/Library/LaunchAgents/com.rusty.daemon.plist`) sets `RunAtLoad` and `KeepAlive` to `true`, so launchd keeps the daemon running and relaunches it whenever it exits.
+On macOS, the LaunchAgent (`~/Library/LaunchAgents/com.neuro.daemon.plist`) sets `RunAtLoad` and `KeepAlive` to `true`, so launchd keeps the daemon running and relaunches it whenever it exits.
 
-On Windows, `rusty service install` registers a Task Scheduler task triggered `ONLOGON` at the `LIMITED` run level. It starts the daemon at logon; it does not add an automatic restart-on-failure policy.
+On Windows, `neuro service install` registers a Task Scheduler task triggered `ONLOGON` at the `LIMITED` run level. It starts the daemon at logon; it does not add an automatic restart-on-failure policy.
 
 ## Graceful shutdown
 
@@ -55,13 +55,13 @@ Skip the service and run the daemon directly:
 #### sh
 
 ```sh
-rusty service stop     # free the gateway port if the service is running
-rusty daemon
+neuro service stop     # free the gateway port if the service is running
+neuro daemon
 ```
 
 </div>
 
-`rusty daemon` runs in the foreground, logs to stderr, and is the same process the service runs, just without the service harness. Useful when:
+`neuro daemon` runs in the foreground, logs to stderr, and is the same process the service runs, just without the service harness. Useful when:
 
 - Diagnosing startup failures that the service swallows
 - Running under `gdb` / `lldb`
@@ -80,7 +80,7 @@ Add to a drop-in:
 #### sh
 
 ```sh
-systemctl --user edit rusty.service
+systemctl --user edit neuro.service
 ```
 
 </div>
@@ -100,14 +100,14 @@ Reload and restart:
 
 ```sh
 systemctl --user daemon-reload
-systemctl --user restart rusty
+systemctl --user restart neuro
 ```
 
 </div>
 
 ### macOS: launchd
 
-Edit `~/Library/LaunchAgents/com.rusty.daemon.plist`:
+Edit `~/Library/LaunchAgents/com.neuro.daemon.plist`:
 
 ```xml
 <key>SoftResourceLimits</key>
@@ -124,8 +124,8 @@ Unload + load the plist to apply:
 #### sh
 
 ```sh
-launchctl unload ~/Library/LaunchAgents/com.rusty.daemon.plist
-launchctl load ~/Library/LaunchAgents/com.rusty.daemon.plist
+launchctl unload ~/Library/LaunchAgents/com.neuro.daemon.plist
+launchctl load ~/Library/LaunchAgents/com.neuro.daemon.plist
 ```
 
 </div>
@@ -136,8 +136,8 @@ Compose:
 
 ```yaml
 services:
-  rusty:
-    image: ghcr.io/dimaneuron/rusty:latest
+  neuro:
+    image: ghcr.io/dimaneuron/neuro:latest
     mem_limit: 2g
     cpus: 2.0
     ulimits:
@@ -146,22 +146,22 @@ services:
 
 ## Running multiple workspaces
 
-Each Rusty daemon owns one config directory (which contains its `data/` dir). To run two side by side, give each its own config directory via `--config-dir` (or the `RUSTY_CONFIG_DIR` env var):
+Each Neuro daemon owns one config directory (which contains its `data/` dir). To run two side by side, give each its own config directory via `--config-dir` (or the `NEURO_CONFIG_DIR` env var):
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-rusty --config-dir ~/.rusty-home daemon
-rusty --config-dir ~/.rusty-work daemon
+neuro --config-dir ~/.neuro-home daemon
+neuro --config-dir ~/.neuro-work daemon
 ```
 
 </div>
 
 Each instance reads its own config, its own `data/` (memory, sessions), its own gateway port (set per config), and its own channel bindings. Memory stays separate; a Telegram bot in one config dir doesn't know about the other.
 
-`rusty service install` always installs a single unit pointed at the default config directory; it has no flag to name or parameterize instances. To run more than one as a persistent service, hand-author a second unit file (copy `~/.config/systemd/user/rusty.service` to a new name) whose `ExecStart` passes `--config-dir <dir>`, then enable it separately.
+`neuro service install` always installs a single unit pointed at the default config directory; it has no flag to name or parameterize instances. To run more than one as a persistent service, hand-author a second unit file (copy `~/.config/systemd/user/neuro.service` to a new name) whose `ExecStart` passes `--config-dir <dir>`, then enable it separately.
 
 Don't point two daemons at the same config directory. SQLite is single-writer; the second will fail on startup.
 
@@ -173,10 +173,10 @@ Don't point two daemons at the same config directory. SQLite is single-writer; t
 
 ```sh
 # Linux
-journalctl --user -u rusty --since "1 day ago" | grep -E 'Started|Stopped|failed'
+journalctl --user -u neuro --since "1 day ago" | grep -E 'Started|Stopped|failed'
 
 # macOS
-log show --predicate 'process == "rusty"' --last 1d | grep -E 'start|stop|error'
+log show --predicate 'process == "neuro"' --last 1d | grep -E 'start|stop|error'
 ```
 
 </div>

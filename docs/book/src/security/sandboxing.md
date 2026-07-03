@@ -111,7 +111,7 @@ sudo apt install firejail
 
 </div>
 
-Firejail's default profile is fairly permissive; Rusty applies a custom profile. Pass extra args with `firejail_args` on the risk profile.
+Firejail's default profile is fairly permissive; Neuro applies a custom profile. Pass extra args with `firejail_args` on the risk profile.
 
 ### Docker
 
@@ -122,7 +122,7 @@ Works anywhere Docker does. The Docker runtime kind (`[runtime] kind = "docker"`
 #### sh
 
 ```sh
-docker build -t rusty-sandbox:local dev/sandbox/   # build the bundled toolkit image
+docker build -t neuro-sandbox:local dev/sandbox/   # build the bundled toolkit image
 ```
 
 </div>
@@ -131,22 +131,22 @@ Pros: strong isolation, works on any OS. Cons: per-invocation container startup 
 
 ### Seatbelt (macOS)
 
-Native macOS sandbox (`sandbox-exec`). Profiles are SBPL: Rusty bundles one for tool runs. Works on macOS 10.11+.
+Native macOS sandbox (`sandbox-exec`). Profiles are SBPL: Neuro bundles one for tool runs. Works on macOS 10.11+.
 
 Limitation: some CLI tools (older `git`, some Homebrew-linked binaries) don't cooperate with Seatbelt's file-access rules. If you see "Operation not permitted" errors from the agent's shell calls on macOS, the tool needs broader filesystem access: consider switching to Docker.
 
 ### `none`
 
-No sandboxing. Tools run with the full privileges of the Rusty service user. This is what YOLO mode enables. Loud, obvious, intentional.
+No sandboxing. Tools run with the full privileges of the Neuro service user. This is what YOLO mode enables. Loud, obvious, intentional.
 
 ## Troubleshooting
 
-- **"Sandbox backend unavailable"** on startup: check `rusty service status` and the journal; the auto-detect logs which backends it tried.
+- **"Sandbox backend unavailable"** on startup: check `neuro service status` and the journal; the auto-detect logs which backends it tried.
 - **Tools working on dev, failing in service**: the service user often differs from the CLI user. Verify both have whatever sandbox-adjacent permissions are needed (Landlock: nothing; Bubblewrap: userns enabled; Docker: service user in `docker` group).
 - **Slow tool invocations** on the Docker runtime: first invocation pulls the image, subsequent are fast. Pre-pull with `docker pull <image>`.
 
 ## Code reference
 
-- Detection: `crates/rusty-runtime/src/security/detect.rs`
-- Backends: `crates/rusty-runtime/src/security/sandbox/` (one file per backend)
-- Schema: `RiskProfileConfig` and `DockerRuntimeConfig` in `crates/rusty-config/src/schema.rs`
+- Detection: `crates/neuro-runtime/src/security/detect.rs`
+- Backends: `crates/neuro-runtime/src/security/sandbox/` (one file per backend)
+- Schema: `RiskProfileConfig` and `DockerRuntimeConfig` in `crates/neuro-config/src/schema.rs`

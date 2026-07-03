@@ -1,2 +1,2 @@
 #[allow(unused_imports)]
-pub use rusty_runtime::observability::*;
+pub use neuro_runtime::observability::*;

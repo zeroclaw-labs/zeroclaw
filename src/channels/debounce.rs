@@ -1,1 +1,1 @@
-pub use rusty_infra::debounce::*;
+pub use neuro_infra::debounce::*;

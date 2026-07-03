@@ -1,6 +1,6 @@
 # RFC Process
 
-Substantial changes to Rusty's architecture, user-facing surface, or core policies go through an RFC before implementation. The process exists to surface design trade-offs, give maintainers and contributors a chance to push back early, and leave a searchable record of *why* a decision was made.
+Substantial changes to Neuro's architecture, user-facing surface, or core policies go through an RFC before implementation. The process exists to surface design trade-offs, give maintainers and contributors a chance to push back early, and leave a searchable record of *why* a decision was made.
 
 Governance, RFC ratification rules, and voting thresholds are defined in RFC #5577.
 
@@ -63,14 +63,14 @@ Large RFCs often ship across multiple PRs over several releases. The RFC's track
 
 ## Current open RFCs
 
-Open RFCs are the best primary source for "what's coming next" in Rusty. Browse:
+Open RFCs are the best primary source for "what's coming next" in Neuro. Browse:
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-gh issue list --repo dimaneuron/rusty --label type:rfc --state open
+gh issue list --repo dimaneuron/neuro --label type:rfc --state open
 ```
 
 </div>

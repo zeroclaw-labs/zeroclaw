@@ -174,8 +174,8 @@ Export the current effective policy:
 #### sh
 
 ```sh
-gh api repos/dimaneuron/rusty/actions/permissions
-gh api repos/dimaneuron/rusty/actions/permissions/selected-actions
+gh api repos/dimaneuron/neuro/actions/permissions
+gh api repos/dimaneuron/neuro/actions/permissions/selected-actions
 ```
 
 </div>

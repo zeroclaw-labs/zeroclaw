@@ -500,7 +500,7 @@ export function AgentProvider({ agentAlias, children }: AgentProviderProps) {
         // `resolved_model_provider_for_agent` logic the gateway uses to build
         // the Agent, so the fallback `status.model` is correct for THIS agent
         // rather than the install-wide default. (Ported from
-        // dimaneuron/rusty#7191.)
+        // dimaneuron/neuro#7191.)
         const status = await getStatus(agentAlias);
         if (cancelled) return;
 
@@ -595,7 +595,7 @@ export function AgentProvider({ agentAlias, children }: AgentProviderProps) {
     // that actually succeeded). Splitting the budget keeps the spinner bounded
     // against a hung request *and* a reconnect that never opens, without the
     // false positive. The `=== model` identity check stops a fired watchdog
-    // from clobbering a newer switch. (Ported from dimaneuron/rusty#7191.)
+    // from clobbering a newer switch. (Ported from dimaneuron/neuro#7191.)
     const armWatchdog = () => {
       if (switchTimeoutRef.current) clearTimeout(switchTimeoutRef.current);
       switchTimeoutRef.current = setTimeout(() => {

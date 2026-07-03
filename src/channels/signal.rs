@@ -1,1 +1,1 @@
-pub use rusty_channels::signal::*;
+pub use neuro_channels::signal::*;

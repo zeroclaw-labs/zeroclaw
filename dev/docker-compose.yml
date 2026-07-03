@@ -1,4 +1,4 @@
-# Development Environment for Rusty Agentic Testing
+# Development Environment for Neuro Agentic Testing
 #
 # Use this for:
 # - Running the agent in a sandboxed environment
@@ -8,37 +8,37 @@
 # Usage:
 #   cd dev && ./cli.sh up
 #   or from root: ./dev/cli.sh up
-name: rusty-dev
+name: neuro-dev
 services:
   # ── The Agent (Development Image) ──
   # Builds from source using the 'dev' stage of the root Dockerfile
-  rusty-dev:
+  neuro-dev:
     build:
       context: ..
       dockerfile: Dockerfile
       target: dev
-    container_name: rusty-dev
+    container_name: neuro-dev
     restart: unless-stopped
     environment:
-      - RUSTY_GATEWAY_PORT=42617
-      - SANDBOX_HOST=rusty-sandbox
+      - NEURO_GATEWAY_PORT=42617
+      - SANDBOX_HOST=neuro-sandbox
     secrets:
-      - source: rusty_env
-        target: rusty_env
+      - source: neuro_env
+        target: neuro_env
     entrypoint: ["/bin/bash", "-lc"]
     command:
       - |
-        if [ -f /run/secrets/rusty_env ]; then
+        if [ -f /run/secrets/neuro_env ]; then
           set -a
-          . /run/secrets/rusty_env
+          . /run/secrets/neuro_env
           set +a
         fi
-        exec rusty gateway start --port "${RUSTY_GATEWAY_PORT:-42617}" --host "[::]"
+        exec neuro gateway start --port "${NEURO_GATEWAY_PORT:-42617}" --host "[::]"
     volumes:
-      # Mount single config file (avoids shadowing other files in .rusty)
-      - ../target/.rusty/config.toml:/rusty-data/.rusty/config.toml
+      # Mount single config file (avoids shadowing other files in .neuro)
+      - ../target/.neuro/config.toml:/neuro-data/.neuro/config.toml
       # Mount shared workspace
-      - ../playground:/rusty-data/workspace
+      - ../playground:/neuro-data/workspace
     ports:
       - "127.0.0.1:42617:42617"
     networks:
@@ -50,7 +50,7 @@ services:
     build:
       context: sandbox # Context relative to dev/
       dockerfile: Dockerfile
-    container_name: rusty-sandbox
+    container_name: neuro-sandbox
     hostname: dev-box
     command: ["tail", "-f", "/dev/null"]
     working_dir: /home/developer/workspace
@@ -68,5 +68,5 @@ networks:
     driver: bridge
 
 secrets:
-  rusty_env:
+  neuro_env:
     file: ../.env

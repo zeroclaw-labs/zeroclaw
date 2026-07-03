@@ -1,6 +1,6 @@
 # Hardware subsystem
 
-Rusty's hardware subsystem lets the agent control microcontrollers, SBCs, and peripherals directly. Enable with `--features hardware`.
+Neuro's hardware subsystem lets the agent control microcontrollers, SBCs, and peripherals directly. Enable with `--features hardware`.
 
 ## What's supported
 
@@ -59,13 +59,13 @@ The most common hardware target. A minimal setup:
 
 ```sh
 # install
-curl -fsSL https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/dimaneuron/neuro/master/install.sh | bash
 
 # add yourself to hardware groups (re-login after)
 sudo usermod -aG gpio,spi,i2c $USER
 
 # install as user service (ensures hardware group membership is inherited)
-rusty service install
+neuro service install
 ```
 
 </div>

@@ -1,8 +1,8 @@
 /*
- * Rusty Arduino Uno Firmware
+ * Neuro Arduino Uno Firmware
  *
  * Listens for JSON commands on Serial (115200 baud), executes gpio_read/gpio_write,
- * responds with JSON. Compatible with Rusty SerialPeripheral protocol.
+ * responds with JSON. Compatible with Neuro SerialPeripheral protocol.
  *
  * Protocol (newline-delimited JSON):
  *   Request:  {"id":"1","cmd":"gpio_write","args":{"pin":13,"value":1}}

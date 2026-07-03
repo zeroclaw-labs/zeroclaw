@@ -1,11 +1,11 @@
 [package]
-name = "rusty-robot-kit"
+name = "neuro-robot-kit"
 version = "0.1.0"
 edition = "2024"
 authors = ["theonlyhennygod"]
 license = "MIT OR Apache-2.0"
-description = "Robot control toolkit for Rusty - drive, vision, speech, sensors, safety"
-repository = "https://github.com/dimaneuron/rusty"
+description = "Robot control toolkit for Neuro - drive, vision, speech, sensors, safety"
+repository = "https://github.com/dimaneuron/neuro"
 readme = "README.md"
 keywords = ["robotics", "raspberry-pi", "ai", "agent", "ros2"]
 categories = ["science::robotics", "embedded", "hardware-support"]
@@ -21,9 +21,9 @@ lidar = []            # LIDAR support
 vision = []           # Camera + vision model
 
 [dependencies]
-rusty-log.workspace = true
-# Re-use rusty's tool trait (optional - can also be standalone)
-# rusty = { path = "../..", optional = true }
+neuro-log.workspace = true
+# Re-use neuro's tool trait (optional - can also be standalone)
+# neuro = { path = "../..", optional = true }
 
 # Async runtime
 tokio = { version = "1.50", features = ["rt-multi-thread", "macros", "time", "sync", "process", "fs", "io-util"] }

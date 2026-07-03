@@ -1,1 +1,1 @@
-pub use rusty_runtime::cli_input::*;
+pub use neuro_runtime::cli_input::*;

@@ -1,1 +1,1 @@
-pub use rusty_channels::discord::*;
+pub use neuro_channels::discord::*;

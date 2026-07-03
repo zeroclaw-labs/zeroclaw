@@ -14,7 +14,7 @@ export function useDevices() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const token = localStorage.getItem('rusty_token') || '';
+  const token = localStorage.getItem('neuro_token') || '';
 
   const fetchDevices = useCallback(async () => {
     try {

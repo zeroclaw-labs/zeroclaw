@@ -1,1 +1,1 @@
-pub use rusty_tools::hardware_board_info::*;
+pub use neuro_tools::hardware_board_info::*;

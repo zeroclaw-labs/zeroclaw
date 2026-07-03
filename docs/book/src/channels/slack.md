@@ -1,6 +1,6 @@
 # Slack
 
-Run your Rusty agent as a Slack bot. This guide walks you through it step by
+Run your Neuro agent as a Slack bot. This guide walks you through it step by
 step. By the end you'll have a bot in your workspace that answers when people
 message it or @-mention it.
 
@@ -44,7 +44,7 @@ the same app page.
 2. Back on **OAuth & Permissions**, copy the **Bot User OAuth Token** that
    starts with `xoxb-`. This is your `bot_token`.
 
-### 5. Tell Rusty about both tokens
+### 5. Tell Neuro about both tokens
 
 Both tokens are secrets, so set them through a surface that encrypts them:
 
@@ -56,8 +56,8 @@ Set `app_token` the same way (it's the `xapp-` token from step 3).
 
 **Environment-variable alternative.** Both tokens can be supplied from the
 daemon's environment instead of the config file: `bot_token` is resolved from
-`RUSTY_SLACK_BOT_TOKEN`, then `SLACK_BOT_TOKEN`; `app_token` from
-`RUSTY_SLACK_APP_TOKEN`, then `SLACK_APP_TOKEN`. A value in the config file
+`NEURO_SLACK_BOT_TOKEN`, then `SLACK_BOT_TOKEN`; `app_token` from
+`NEURO_SLACK_APP_TOKEN`, then `SLACK_APP_TOKEN`. A value in the config file
 takes precedence over the environment. This lets you omit `bot_token` from
 `config.toml` entirely (e.g. for secret managers that inject env vars) without
 the config failing to load.
@@ -65,8 +65,8 @@ the config failing to load.
 ### 6. Invite the bot and test
 
 In Slack, go to a channel and type `/invite @YourBotName`. Then send a message
-or @-mention the bot. Start Rusty (`rusty service restart` or
-`rusty daemon`) and it should reply. If not, see
+or @-mention the bot. Start Neuro (`neuro service restart` or
+`neuro daemon`) and it should reply. If not, see
 [Troubleshooting](#troubleshooting).
 
 ## Configuration

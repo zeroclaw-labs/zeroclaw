@@ -1,4 +1,4 @@
-const TOKEN_KEY = 'rusty_token';
+const TOKEN_KEY = 'neuro_token';
 
 /**
  * Retrieve the stored authentication token.

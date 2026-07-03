@@ -3,15 +3,15 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
-use rusty::agent::agent::Agent;
-use rusty::agent::dispatcher::{NativeToolDispatcher, XmlToolDispatcher};
-use rusty::config::MemoryConfig;
-use rusty::memory;
-use rusty::memory::Memory;
-use rusty::observability::{NoopObserver, Observer};
-use rusty::providers::{ChatResponse, ModelProvider, ToolCall};
-use rusty::tools::Tool;
-use rusty_api::memory_traits::MemoryStrategy;
+use neuro::agent::agent::Agent;
+use neuro::agent::dispatcher::{NativeToolDispatcher, XmlToolDispatcher};
+use neuro::config::MemoryConfig;
+use neuro::memory;
+use neuro::memory::Memory;
+use neuro::observability::{NoopObserver, Observer};
+use neuro::providers::{ChatResponse, ModelProvider, ToolCall};
+use neuro::tools::Tool;
+use neuro_api::memory_traits::MemoryStrategy;
 
 /// Create an in-memory "none" backend for tests.
 pub fn make_memory() -> Arc<dyn Memory> {

@@ -1,1 +1,1 @@
-pub use rusty_channels::transcription::*;
+pub use neuro_channels::transcription::*;

@@ -1,1 +1,1 @@
-pub use rusty_tools::report_templates::*;
+pub use neuro_tools::report_templates::*;

@@ -7,8 +7,8 @@
 //! to model_provider construction, verifying factory resolution, URL construction,
 //! credential wiring, and auth header format.
 
-use rusty::providers::compatible::{AuthStyle, OpenAiCompatibleModelProvider};
-use rusty::providers::{
+use neuro::providers::compatible::{AuthStyle, OpenAiCompatibleModelProvider};
+use neuro::providers::{
     create_model_provider, create_model_provider_with_options, create_model_provider_with_url,
 };
 
@@ -284,7 +284,7 @@ fn factory_resolves_synthetic_provider() {
 
 #[test]
 fn factory_resolves_openai_codex_provider() {
-    let options = rusty::providers::ModelProviderRuntimeOptions::default();
+    let options = neuro::providers::ModelProviderRuntimeOptions::default();
     let result = create_model_provider_with_options("openai-codex", None, &options);
     assert!(
         result.is_ok(),

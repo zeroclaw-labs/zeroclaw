@@ -1,1 +1,1 @@
-pub use rusty_channels::wati::*;
+pub use neuro_channels::wati::*;

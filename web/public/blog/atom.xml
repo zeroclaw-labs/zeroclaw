@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom">
-  <title>Rusty Blog</title>
-  <subtitle>Updates from Rusty Labs</subtitle>
-  <id>https://www.dimaneuron.github.io/rusty/blog</id>
-  <link href="https://www.dimaneuron.github.io/rusty/blog" />
-  <link href="https://www.dimaneuron.github.io/rusty/blog/atom.xml" rel="self" />
-  <link href="https://www.dimaneuron.github.io/rusty/blog/rss.xml" rel="alternate" type="application/rss+xml" />
+  <title>Neuro Blog</title>
+  <subtitle>Updates from Neuro Labs</subtitle>
+  <id>https://www.dimaneuron.github.io/neuro/blog</id>
+  <link href="https://www.dimaneuron.github.io/neuro/blog" />
+  <link href="https://www.dimaneuron.github.io/neuro/blog/atom.xml" rel="self" />
+  <link href="https://www.dimaneuron.github.io/neuro/blog/rss.xml" rel="alternate" type="application/rss+xml" />
   <author>
-    <name>Rusty Labs</name>
+    <name>Neuro Labs</name>
   </author>
   <updated>2026-05-19T13:55:46Z</updated>
 </feed>

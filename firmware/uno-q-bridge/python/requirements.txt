@@ -1,1 +1,1 @@
-# Rusty Bridge — no extra deps (arduino.app_utils is preinstalled on Uno Q)
+# Neuro Bridge — no extra deps (arduino.app_utils is preinstalled on Uno Q)

@@ -118,10 +118,10 @@ and WebSocket connections. Bind address defaults to the values in \
 your config file (gateway.host / gateway.port).
 
 Examples:
-  rusty gateway start              # use config defaults
-  rusty gateway start -p 8080      # listen on port 8080
-  rusty gateway start --host 0.0.0.0   # requires [gateway].allow_public_bind=true or a tunnel
-  rusty gateway start -p 0         # random available port")]
+  neuro gateway start              # use config defaults
+  neuro gateway start -p 8080      # listen on port 8080
+  neuro gateway start --host 0.0.0.0   # requires [gateway].allow_public_bind=true or a tunnel
+  neuro gateway start -p 0         # random available port")]
     Start {
         /// Port to listen on (use 0 for random available port); defaults to config gateway.port
         #[arg(short, long)]
@@ -146,8 +146,8 @@ Stops the running gateway if present, then starts a new instance \
 with the current configuration.
 
 Examples:
-  rusty gateway restart            # restart with config defaults
-  rusty gateway restart -p 8080    # restart on port 8080")]
+  neuro gateway restart            # restart with config defaults
+  neuro gateway restart -p 8080    # restart on port 8080")]
     Restart {
         /// Port to listen on (use 0 for random available port); defaults to config gateway.port
         #[arg(short, long)]
@@ -184,11 +184,11 @@ With --rotate-device ID, revokes just that device's bearer token \
 and issues a fresh code for re-pairing that one device.
 
 Examples:
-  rusty gateway get-paircode               # show current pairing code
-  rusty gateway get-paircode --new         # add another client (no revocation)
-  rusty gateway get-paircode --rotate      # revoke ALL tokens, then issue a code
-  rusty gateway get-paircode --rotate-device dash-1  # revoke one device's token
-  rusty gateway get-paircode --new --port 3001 # target alternate-port gateway")]
+  neuro gateway get-paircode               # show current pairing code
+  neuro gateway get-paircode --new         # add another client (no revocation)
+  neuro gateway get-paircode --rotate      # revoke ALL tokens, then issue a code
+  neuro gateway get-paircode --rotate-device dash-1  # revoke one device's token
+  neuro gateway get-paircode --new --port 3001 # target alternate-port gateway")]
     GetPaircode {
         /// Generate a new pairing code for adding a client (does not revoke existing tokens)
         #[arg(long)]
@@ -258,8 +258,8 @@ configuration keys for that channel type.
 Supported types: telegram, discord, slack, whatsapp, matrix, imessage, email.
 
 Examples:
-  rusty channel add telegram '{\"bot_token\":\"...\",\"name\":\"my-bot\"}'
-  rusty channel add discord '{\"bot_token\":\"...\",\"name\":\"my-discord\"}'")]
+  neuro channel add telegram '{\"bot_token\":\"...\",\"name\":\"my-bot\"}'
+  neuro channel add discord '{\"bot_token\":\"...\",\"name\":\"my-discord\"}'")]
     Add {
         /// Channel type (telegram, discord, slack, whatsapp, matrix, imessage, email)
         channel_type: String,
@@ -281,8 +281,8 @@ ID to the channel allowlist so the agent will respond to messages \
 from that identity.
 
 Examples:
-  rusty channel bind-telegram rusty_user
-  rusty channel bind-telegram 123456789")]
+  neuro channel bind-telegram neuro_user
+  neuro channel bind-telegram 123456789")]
     BindTelegram {
         /// Telegram identity to allow (username without '@' or numeric user ID)
         identity: String,
@@ -301,8 +301,8 @@ The --channel-id selects the channel by its config section name \
 platform-specific destination (e.g. a Telegram chat ID).
 
 Examples:
-  rusty channel send 'Someone is near your device.' --channel-id telegram --recipient 123456789
-  rusty channel send 'Build succeeded!' --channel-id discord --recipient 987654321")]
+  neuro channel send 'Someone is near your device.' --channel-id telegram --recipient 123456789
+  neuro channel send 'Build succeeded!' --channel-id discord --recipient 987654321")]
     Send {
         /// Message text to send
         message: String,
@@ -431,8 +431,8 @@ plus the canonical optional subdirs (scripts/, references/, assets/). \
 Name must be lowercase + hyphens; description is required (prompted on TTY if omitted).
 
 Examples:
-  rusty skills add code-review --bundle official --description \"Review PRs.\"
-  rusty skills add ops-runbook --description \"Triage prod incidents.\" --edit")]
+  neuro skills add code-review --bundle official --description \"Review PRs.\"
+  neuro skills add ops-runbook --description \"Triage prod incidents.\" --edit")]
     Add {
         /// Skill name (lowercase + hyphens only)
         name: String,
@@ -507,7 +507,7 @@ Examples:
     },
 }
 
-/// Skill bundle subcommands (`rusty skills bundle <op>`)
+/// Skill bundle subcommands (`neuro skills bundle <op>`)
 #[derive(Subcommand, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum SkillBundleCommands {
     /// List configured skill bundles and their resolved directories
@@ -547,7 +547,7 @@ pub enum SkillBundleCommands {
 /// Migration subcommands
 #[derive(Subcommand, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum MigrateCommands {
-    /// Import memory from an `OpenClaw` workspace into this `Rusty` workspace
+    /// Import memory from an `OpenClaw` workspace into this `Neuro` workspace
     Openclaw {
         /// Optional path to `OpenClaw` workspace (defaults to ~/.openclaw/workspace)
         #[arg(long)]
@@ -574,9 +574,9 @@ When --tz is omitted, cron schedules use the runtime local timezone. \
 For user-facing schedules, pass --tz with an explicit IANA timezone.
 
 Examples:
-  rusty cron add '0 9 * * 1-5' 'Good morning' --tz America/New_York --agent
-  rusty cron add '*/30 * * * *' 'Check system health' --agent
-  rusty cron add '*/5 * * * *' 'echo ok'")]
+  neuro cron add '0 9 * * 1-5' 'Good morning' --tz America/New_York --agent
+  neuro cron add '*/30 * * * *' 'Check system health' --agent
+  neuro cron add '*/5 * * * *' 'echo ok'")]
     Add {
         /// Cron expression
         expression: String,
@@ -605,8 +605,8 @@ The timestamp must include an explicit Z or numeric offset \
 (e.g. 2025-01-15T14:00:00Z or 2025-01-15T09:00:00-05:00).
 
 Examples:
-  rusty cron add-at --agent morning-shift 2025-01-15T14:00:00Z 'Send reminder'
-  rusty cron add-at --agent morning-shift --prompt 2025-12-31T23:59:00Z 'Happy New Year!'")]
+  neuro cron add-at --agent morning-shift 2025-01-15T14:00:00Z 'Send reminder'
+  neuro cron add-at --agent morning-shift --prompt 2025-12-31T23:59:00Z 'Happy New Year!'")]
     AddAt {
         /// One-shot RFC3339 timestamp with explicit Z or offset
         at: String,
@@ -630,8 +630,8 @@ Add a task that repeats at a fixed interval.
 Interval is specified in milliseconds. For example, 60000 = 1 minute.
 
 Examples:
-  rusty cron add-every --agent triage 60000 'Ping heartbeat'
-  rusty cron add-every --agent triage 3600000 'Hourly report'")]
+  neuro cron add-every --agent triage 60000 'Ping heartbeat'
+  neuro cron add-every --agent triage 3600000 'Hourly report'")]
     AddEvery {
         /// Interval in milliseconds
         every_ms: u64,
@@ -656,8 +656,8 @@ Accepts human-readable durations: s (seconds), m (minutes), \
 h (hours), d (days).
 
 Examples:
-  rusty cron once --agent ops-bot 30m 'Run backup in 30 minutes'
-  rusty cron once --agent researcher --prompt 2h 'Follow up on deployment'")]
+  neuro cron once --agent ops-bot 30m 'Run backup in 30 minutes'
+  neuro cron once --agent researcher --prompt 2h 'Follow up on deployment'")]
     Once {
         /// Delay duration
         delay: String,
@@ -670,6 +670,56 @@ Examples:
         /// Restrict agent cron jobs to the specified tool names (repeatable, prompt-only).
         #[arg(long = "allowed-tool")]
         allowed_tools: Vec<String>,
+        /// Run agent jobs with an empty tool allowlist (text-only reply).
+        #[arg(long)]
+        no_tools: bool,
+        /// Optional human-readable job name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Delivery channel for announce mode (e.g. telegram). Requires --delivery-to.
+        #[arg(long = "delivery-channel")]
+        delivery_channel: Option<String>,
+        /// Delivery destination (e.g. Telegram chat id). Requires --delivery-channel.
+        #[arg(long = "delivery-to")]
+        delivery_to: Option<String>,
+        /// Command (shell) or prompt (when --prompt) to run
+        command: String,
+    },
+    /// Add a one-shot task delayed from the last cold daemon restart
+    // i18n-exempt: clap derive help — framework requires a compile-time literal
+    #[command(name = "after-restart", long_about = "\
+Add a one-shot task that fires a delay after the last cold daemon restart.
+
+Accepts human-readable durations: s, m, h, d. The anchor is recorded when \
+the daemon process starts (not on in-process config reload).
+
+Examples:
+  neuro cron after-restart --agent neuro --prompt 1h 'Hourly post-restart check'
+  neuro cron after-restart --agent neuro 1d 'Daily restart follow-up'")]
+    AfterRestart {
+        /// Delay duration from daemon restart
+        delay: String,
+        /// Configured agent alias the cron job runs as.
+        #[arg(short = 'a', long = "agent")]
+        agent_alias: String,
+        /// Treat the argument as an agent prompt instead of a shell command.
+        #[arg(long)]
+        prompt: bool,
+        /// Restrict agent cron jobs to the specified tool names (repeatable, prompt-only).
+        #[arg(long = "allowed-tool")]
+        allowed_tools: Vec<String>,
+        /// Run agent jobs with an empty tool allowlist (text-only reply).
+        #[arg(long)]
+        no_tools: bool,
+        /// Optional human-readable job name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Delivery channel for announce mode (e.g. telegram). Requires --delivery-to.
+        #[arg(long = "delivery-channel")]
+        delivery_channel: Option<String>,
+        /// Delivery destination (e.g. Telegram chat id). Requires --delivery-channel.
+        #[arg(long = "delivery-to")]
+        delivery_to: Option<String>,
         /// Command (shell) or prompt (when --prompt) to run
         command: String,
     },
@@ -686,9 +736,9 @@ Update one or more fields of an existing scheduled task.
 Only the fields you specify are changed; others remain unchanged.
 
 Examples:
-  rusty cron update TASK_ID --expression '0 8 * * *'
-  rusty cron update TASK_ID --tz Europe/London --name 'Morning check'
-  rusty cron update TASK_ID --command 'Updated message'")]
+  neuro cron update TASK_ID --expression '0 8 * * *'
+  neuro cron update TASK_ID --tz Europe/London --name 'Morning check'
+  neuro cron update TASK_ID --command 'Updated message'")]
     Update {
         /// Task ID
         id: String,
@@ -763,7 +813,7 @@ pub enum MemoryCommands {
     },
     /// Rebuild backend indexes: FTS tables + any missing embedding vectors.
     ///
-    /// Run after `rusty migrate openclaw` or other bulk writes that
+    /// Run after `neuro migrate openclaw` or other bulk writes that
     /// land rows with `embedding = NULL`. Safe to re-run; only touches
     /// entries whose vector is missing. No-op for backends without a
     /// vector index.
@@ -792,7 +842,7 @@ Scans connected USB devices by VID/PID and matches them against \
 known development boards (STM32 Nucleo, Arduino, ESP32).
 
 Examples:
-  rusty hardware discover")]
+  neuro hardware discover")]
     Discover,
     /// Introspect a device by path (e.g. /dev/ttyACM0)
     // i18n-exempt: clap derive help — framework requires a compile-time literal
@@ -803,8 +853,8 @@ Opens the specified device path and queries for board information, \
 firmware version, and supported capabilities.
 
 Examples:
-  rusty hardware introspect /dev/ttyACM0
-  rusty hardware introspect COM3")]
+  neuro hardware introspect /dev/ttyACM0
+  neuro hardware introspect COM3")]
     Introspect {
         /// Serial or device path
         path: String,
@@ -818,8 +868,8 @@ Queries the target MCU directly through the debug probe without \
 requiring any firmware on the target board.
 
 Examples:
-  rusty hardware info
-  rusty hardware info --chip STM32F401RETx")]
+  neuro hardware info
+  neuro hardware info --chip STM32F401RETx")]
     Info {
         /// Chip name (e.g. STM32F401RETx). Default: STM32F401RETx for Nucleo-F401RE
         #[arg(long, default_value = "STM32F401RETx")]
@@ -844,27 +894,27 @@ single-board computers like Raspberry Pi.
 Supported boards: nucleo-f401re, rpi-gpio, esp32, arduino-uno.
 
 Examples:
-  rusty peripheral add nucleo-f401re /dev/ttyACM0
-  rusty peripheral add rpi-gpio native
-  rusty peripheral add esp32 /dev/ttyUSB0")]
+  neuro peripheral add nucleo-f401re /dev/ttyACM0
+  neuro peripheral add rpi-gpio native
+  neuro peripheral add esp32 /dev/ttyUSB0")]
     Add {
         /// Board type (nucleo-f401re, rpi-gpio, esp32)
         board: String,
         /// Path for serial transport (/dev/ttyACM0) or "native" for local GPIO
         path: String,
     },
-    /// Flash Rusty firmware to Arduino (creates .ino, installs arduino-cli if needed, uploads)
+    /// Flash Neuro firmware to Arduino (creates .ino, installs arduino-cli if needed, uploads)
     // i18n-exempt: clap derive help — framework requires a compile-time literal
     #[command(long_about = "\
-Flash Rusty firmware to an Arduino board.
+Flash Neuro firmware to an Arduino board.
 
 Generates the .ino sketch, installs arduino-cli if it is not \
 already available, compiles, and uploads the firmware.
 
 Examples:
-  rusty peripheral flash
-  rusty peripheral flash --port /dev/cu.usbmodem12345
-  rusty peripheral flash -p COM3")]
+  neuro peripheral flash
+  neuro peripheral flash --port /dev/cu.usbmodem12345
+  neuro peripheral flash -p COM3")]
     Flash {
         /// Serial port (e.g. /dev/cu.usbmodem12345). If omitted, uses first arduino-uno from config.
         #[arg(short, long)]
@@ -876,7 +926,7 @@ Examples:
         #[arg(long)]
         host: Option<String>,
     },
-    /// Flash Rusty firmware to Nucleo-F401RE (builds + probe-rs run)
+    /// Flash Neuro firmware to Nucleo-F401RE (builds + probe-rs run)
     FlashNucleo,
 }
 

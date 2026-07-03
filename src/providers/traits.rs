@@ -1,4 +1,4 @@
-pub use rusty_api::model_provider::*;
+pub use neuro_api::model_provider::*;
 
 #[cfg(test)]
 mod tests {
@@ -40,11 +40,11 @@ mod tests {
             Ok("ok".into())
         }
     }
-    impl ::rusty_api::attribution::Attributable for CapabilityMockModelProvider {
-        fn role(&self) -> ::rusty_api::attribution::Role {
-            ::rusty_api::attribution::Role::Provider(
-                ::rusty_api::attribution::ProviderKind::Model(
-                    ::rusty_api::attribution::ModelProviderKind::Custom,
+    impl ::neuro_api::attribution::Attributable for CapabilityMockModelProvider {
+        fn role(&self) -> ::neuro_api::attribution::Role {
+            ::neuro_api::attribution::Role::Provider(
+                ::neuro_api::attribution::ProviderKind::Model(
+                    ::neuro_api::attribution::ModelProviderKind::Custom,
                 ),
             )
         }
@@ -278,11 +278,11 @@ mod tests {
             Ok("response".to_string())
         }
     }
-    impl ::rusty_api::attribution::Attributable for MockModelProvider {
-        fn role(&self) -> ::rusty_api::attribution::Role {
-            ::rusty_api::attribution::Role::Provider(
-                ::rusty_api::attribution::ProviderKind::Model(
-                    ::rusty_api::attribution::ModelProviderKind::Custom,
+    impl ::neuro_api::attribution::Attributable for MockModelProvider {
+        fn role(&self) -> ::neuro_api::attribution::Role {
+            ::neuro_api::attribution::Role::Provider(
+                ::neuro_api::attribution::ProviderKind::Model(
+                    ::neuro_api::attribution::ModelProviderKind::Custom,
                 ),
             )
         }
@@ -376,11 +376,11 @@ mod tests {
             Ok(system.unwrap_or_default().to_string())
         }
     }
-    impl ::rusty_api::attribution::Attributable for EchoSystemModelProvider {
-        fn role(&self) -> ::rusty_api::attribution::Role {
-            ::rusty_api::attribution::Role::Provider(
-                ::rusty_api::attribution::ProviderKind::Model(
-                    ::rusty_api::attribution::ModelProviderKind::Custom,
+    impl ::neuro_api::attribution::Attributable for EchoSystemModelProvider {
+        fn role(&self) -> ::neuro_api::attribution::Role {
+            ::neuro_api::attribution::Role::Provider(
+                ::neuro_api::attribution::ProviderKind::Model(
+                    ::neuro_api::attribution::ModelProviderKind::Custom,
                 ),
             )
         }
@@ -413,11 +413,11 @@ mod tests {
             Ok(system.unwrap_or_default().to_string())
         }
     }
-    impl ::rusty_api::attribution::Attributable for CustomConvertModelProvider {
-        fn role(&self) -> ::rusty_api::attribution::Role {
-            ::rusty_api::attribution::Role::Provider(
-                ::rusty_api::attribution::ProviderKind::Model(
-                    ::rusty_api::attribution::ModelProviderKind::Custom,
+    impl ::neuro_api::attribution::Attributable for CustomConvertModelProvider {
+        fn role(&self) -> ::neuro_api::attribution::Role {
+            ::neuro_api::attribution::Role::Provider(
+                ::neuro_api::attribution::ProviderKind::Model(
+                    ::neuro_api::attribution::ModelProviderKind::Custom,
                 ),
             )
         }
@@ -450,11 +450,11 @@ mod tests {
             Ok("should_not_reach".to_string())
         }
     }
-    impl ::rusty_api::attribution::Attributable for InvalidConvertModelProvider {
-        fn role(&self) -> ::rusty_api::attribution::Role {
-            ::rusty_api::attribution::Role::Provider(
-                ::rusty_api::attribution::ProviderKind::Model(
-                    ::rusty_api::attribution::ModelProviderKind::Custom,
+    impl ::neuro_api::attribution::Attributable for InvalidConvertModelProvider {
+        fn role(&self) -> ::neuro_api::attribution::Role {
+            ::neuro_api::attribution::Role::Provider(
+                ::neuro_api::attribution::ProviderKind::Model(
+                    ::neuro_api::attribution::ModelProviderKind::Custom,
                 ),
             )
         }
@@ -577,11 +577,11 @@ mod tests {
             .boxed()
         }
     }
-    impl ::rusty_api::attribution::Attributable for StreamingChunkOnlyModelProvider {
-        fn role(&self) -> ::rusty_api::attribution::Role {
-            ::rusty_api::attribution::Role::Provider(
-                ::rusty_api::attribution::ProviderKind::Model(
-                    ::rusty_api::attribution::ModelProviderKind::Custom,
+    impl ::neuro_api::attribution::Attributable for StreamingChunkOnlyModelProvider {
+        fn role(&self) -> ::neuro_api::attribution::Role {
+            ::neuro_api::attribution::Role::Provider(
+                ::neuro_api::attribution::ProviderKind::Model(
+                    ::neuro_api::attribution::ModelProviderKind::Custom,
                 ),
             )
         }

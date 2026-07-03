@@ -1,4 +1,4 @@
 .env
 data/
 *.log
-rusty.toml
+neuro.toml

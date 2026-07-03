@@ -23,8 +23,8 @@ Options:
   -h, --help              Show this help
 
 Examples:
-  ./$SCRIPT_NAME --repo dimaneuron/rusty --limit 50
-  ./$SCRIPT_NAME --repo dimaneuron/rusty --kind prs --state open --apply
+  ./$SCRIPT_NAME --repo dimaneuron/neuro --limit 50
+  ./$SCRIPT_NAME --repo dimaneuron/neuro --kind prs --state open --apply
 USAGE
 }
 

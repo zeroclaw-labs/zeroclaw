@@ -47,7 +47,7 @@ jobs:
 
   publish:
     name: Build & push ${{ matrix.stem }}
-    if: github.repository == 'dimaneuron/rusty'
+    if: github.repository == 'dimaneuron/neuro'
     needs: [matrix]
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -87,7 +87,7 @@ jobs:
           # native amd64 builder), Containerfile tags stay amd64-only.
           platforms: ${{ matrix.platforms }}
           build-args: |
-            RUSTY_CARGO_FLAGS=${{ matrix.flags }}
+            NEURO_CARGO_FLAGS=${{ matrix.flags }}
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ matrix.pinned_tag }}
             ${{ env.REGISTRY }}/${{ env.IMAGE }}:${{ matrix.floating_tag }}
@@ -96,7 +96,7 @@ jobs:
         # Signs by digest so the signature is immutable regardless of tag mutations.
         # Consumers verify with:
         #   cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-        #     --certificate-identity-regexp "^https://github.com/dimaneuron/rusty/" \
+        #     --certificate-identity-regexp "^https://github.com/dimaneuron/neuro/" \
         #     ${{ env.REGISTRY }}/${{ env.IMAGE }}@${{ steps.build-push.outputs.digest }}
         env:
           DIGEST: ${{ steps.build-push.outputs.digest }}
@@ -106,7 +106,7 @@ jobs:
 
   scan:
     name: Scan ${{ matrix.stem }}
-    if: github.repository == 'dimaneuron/rusty'
+    if: github.repository == 'dimaneuron/neuro'
     needs: [matrix, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -146,7 +146,7 @@ jobs:
 
   upload-sarif:
     name: Upload SARIF ${{ matrix.stem }}
-    if: github.repository == 'dimaneuron/rusty'
+    if: github.repository == 'dimaneuron/neuro'
     needs: [matrix, scan]
     runs-on: ubuntu-latest
     timeout-minutes: 10

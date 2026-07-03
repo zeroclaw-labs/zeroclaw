@@ -54,11 +54,11 @@ Read the step log. Match the error:
 If attestation succeeded but bundle download failed, users can still download bundles themselves:
 
 ```bash
-gh attestation download <artifact> --repo dimaneuron/rusty
+gh attestation download <artifact> --repo dimaneuron/neuro
 gh attestation trusted-root > trusted_root.jsonl
 gh attestation verify <artifact> \
-  --repo dimaneuron/rusty \
-  --signer-workflow dimaneuron/rusty/.github/workflows/release-stable-manual.yml \
+  --repo dimaneuron/neuro \
+  --signer-workflow dimaneuron/neuro/.github/workflows/release-stable-manual.yml \
   --source-digest <commit-sha> \
   --bundle sha256:<digest>.jsonl \
   --custom-trusted-root trusted_root.jsonl

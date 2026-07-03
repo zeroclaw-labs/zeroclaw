@@ -285,7 +285,7 @@ function RailLogo() {
           style={{ background: 'linear-gradient(135deg, rgba(var(--pc-accent-rgb), 0.15), rgba(var(--pc-accent-rgb), 0.05))' }}
         />
         <img
-          src={`${basePath}/_app/rusty-trans.png`}
+          src={`${basePath}/_app/neuro-trans.png`}
           alt={t('sidebar.logo_alt')}
           className="relative h-8 w-8 rounded-xl object-cover"
           onError={(e) => {
@@ -310,7 +310,7 @@ function DrawerLogo() {
           style={{ background: 'linear-gradient(135deg, rgba(var(--pc-accent-rgb), 0.15), rgba(var(--pc-accent-rgb), 0.05))' }}
         />
         <img
-          src={`${basePath}/_app/rusty-trans.png`}
+          src={`${basePath}/_app/neuro-trans.png`}
           alt={t('sidebar.logo_alt')}
           className="relative h-9 w-9 rounded-xl object-cover"
           onError={(e) => {
@@ -341,7 +341,7 @@ function useVersion() {
 }
 
 // Rail footer — version tag only, centered, with a native tooltip carrying the
-// full "Rusty Gateway vX" string since the rail has no room for the label.
+// full "Neuro Gateway vX" string since the rail has no room for the label.
 function RailFooter() {
   const version = useVersion();
   return (

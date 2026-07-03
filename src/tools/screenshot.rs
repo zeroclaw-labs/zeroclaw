@@ -1,1 +1,1 @@
-pub use rusty_tools::screenshot::*;
+pub use neuro_tools::screenshot::*;

@@ -4,12 +4,12 @@
 //! contract, covering: identity semantics, threading, default methods,
 //! capability declarations, cross-channel parity, and edge cases.
 //!
-//! This matrix ensures Rusty channels are fully tested to maintain
+//! This matrix ensures Neuro channels are fully tested to maintain
 //! competitive feature parity across all supported platforms.
 
 use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
-use rusty::channels::{Channel, ChannelMessage, SendMessage};
+use neuro::channels::{Channel, ChannelMessage, SendMessage};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Matrix test channel — records all trait method calls for assertion
@@ -106,10 +106,10 @@ impl MatrixTestChannel {
     }
 }
 
-impl ::rusty_api::attribution::Attributable for MatrixTestChannel {
-    fn role(&self) -> ::rusty_api::attribution::Role {
-        ::rusty_api::attribution::Role::Channel(
-            ::rusty_api::attribution::ChannelKind::Webhook,
+impl ::neuro_api::attribution::Attributable for MatrixTestChannel {
+    fn role(&self) -> ::neuro_api::attribution::Role {
+        ::neuro_api::attribution::Role::Channel(
+            ::neuro_api::attribution::ChannelKind::Webhook,
         )
     }
     fn alias(&self) -> &str {
@@ -772,7 +772,7 @@ fn make_platform_message(platform: &str) -> ChannelMessage {
         "irc" => ChannelMessage {
             id: "irc_1".into(),
             sender: "coolnick".into(),
-            reply_target: "#rusty".into(),
+            reply_target: "#neuro".into(),
             content: "hi".into(),
             channel: "irc".into(),
             channel_alias: None,
@@ -1103,7 +1103,7 @@ async fn concurrent_sends_all_recorded() {
 
     for i in 0..20 {
         let ch = Arc::clone(&ch);
-        handles.push(rusty_spawn::spawn!(async move {
+        handles.push(neuro_spawn::spawn!(async move {
             ch.send(&SendMessage::new(format!("msg_{i}"), format!("user_{i}")))
                 .await
                 .unwrap();
@@ -1124,7 +1124,7 @@ async fn concurrent_typing_events_all_recorded() {
 
     for i in 0..10 {
         let ch = Arc::clone(&ch);
-        handles.push(rusty_spawn::spawn!(async move {
+        handles.push(neuro_spawn::spawn!(async move {
             ch.start_typing(&format!("user_{i}")).await.unwrap();
             ch.stop_typing(&format!("user_{i}")).await.unwrap();
         }));
@@ -1152,7 +1152,7 @@ async fn concurrent_reactions_all_recorded() {
     for (i, emoji) in emojis.iter().enumerate() {
         let ch = Arc::clone(&ch);
         let emoji = emoji.to_string();
-        handles.push(rusty_spawn::spawn!(async move {
+        handles.push(neuro_spawn::spawn!(async move {
             ch.add_reaction("chan_1", &format!("msg_{i}"), &emoji)
                 .await
                 .unwrap();
@@ -1389,10 +1389,10 @@ async fn capability_matrix_spec() {
 /// Minimal channel with ONLY required methods — validates all defaults work.
 struct MinimalChannel;
 
-impl ::rusty_api::attribution::Attributable for MinimalChannel {
-    fn role(&self) -> ::rusty_api::attribution::Role {
-        ::rusty_api::attribution::Role::Channel(
-            ::rusty_api::attribution::ChannelKind::Webhook,
+impl ::neuro_api::attribution::Attributable for MinimalChannel {
+    fn role(&self) -> ::neuro_api::attribution::Role {
+        ::neuro_api::attribution::Role::Channel(
+            ::neuro_api::attribution::ChannelKind::Webhook,
         )
     }
     fn alias(&self) -> &str {

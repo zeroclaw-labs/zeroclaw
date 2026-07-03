@@ -68,7 +68,7 @@ cli-agent-long-about =
     Start the AI agent loop.
 
     Examples:
-      rusty agent
+      neuro agent
 
 cli-about = The fastest, smallest AI assistant.
 "#;

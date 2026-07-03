@@ -11,8 +11,8 @@
 use std::sync::Arc;
 use wiremock::matchers::{method, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
-use rusty::channels::telegram::TelegramChannel;
-use rusty::channels::{Channel, SendMessage};
+use neuro::channels::telegram::TelegramChannel;
+use neuro::channels::{Channel, SendMessage};
 
 /// Helper: create a TelegramChannel pointing at a mock server.
 fn test_channel(mock_url: &str) -> TelegramChannel {

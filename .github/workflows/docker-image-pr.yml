@@ -40,7 +40,7 @@ jobs:
             trivy-db-${{ runner.os }}-
 
       - name: Build default image
-        run: docker build -f docker-ctx/Dockerfile -t rusty-pr-default:smoke docker-ctx
+        run: docker build -f docker-ctx/Dockerfile -t neuro-pr-default:smoke docker-ctx
 
       # Scans the CI smoke image, not the production source Dockerfile. Trivy is
       # report-only during baseline rollout, so findings are logged but do not
@@ -49,19 +49,19 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           skip-dirs: /usr/share/zoneinfo
-          image-ref: rusty-pr-default:smoke
+          image-ref: neuro-pr-default:smoke
           format: table
           exit-code: 0
           severity: HIGH,CRITICAL
 
       - name: Build Debian compatibility image
-        run: docker build -f docker-ctx/Dockerfile --build-arg VARIANT=debian -t rusty-pr-debian:smoke docker-ctx
+        run: docker build -f docker-ctx/Dockerfile --build-arg VARIANT=debian -t neuro-pr-debian:smoke docker-ctx
 
       - name: Scan Debian image with Trivy
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           skip-dirs: /usr/share/zoneinfo
-          image-ref: rusty-pr-debian:smoke
+          image-ref: neuro-pr-debian:smoke
           format: table
           exit-code: 0
           severity: HIGH,CRITICAL
@@ -83,15 +83,15 @@ jobs:
         include:
           - dockerfile: Dockerfile
             platform: linux/amd64
-            tag: rusty-pr-source-default:build
+            tag: neuro-pr-source-default:build
             cache-scope: docker-source-default-amd64
           - dockerfile: Dockerfile
             platform: linux/arm64
-            tag: rusty-pr-source-default:build
+            tag: neuro-pr-source-default:build
             cache-scope: docker-source-default-arm64
           - dockerfile: Dockerfile.debian
             platform: linux/amd64
-            tag: rusty-pr-source-debian:build
+            tag: neuro-pr-source-debian:build
             cache-scope: docker-source-debian
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2

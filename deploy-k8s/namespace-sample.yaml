@@ -1,7 +1,7 @@
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: rusty
+  name: neuro
   labels:
-    app.kubernetes.io/name: rusty
-    app.kubernetes.io/part-of: rusty
+    app.kubernetes.io/name: neuro
+    app.kubernetes.io/part-of: neuro

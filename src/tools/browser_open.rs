@@ -1,1 +1,1 @@
-pub use rusty_tools::browser_open::*;
+pub use neuro_tools::browser_open::*;

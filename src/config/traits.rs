@@ -1,1 +1,1 @@
-pub use rusty_config::traits::*;
+pub use neuro_config::traits::*;

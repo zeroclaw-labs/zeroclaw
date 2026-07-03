@@ -1,8 +1,8 @@
-pkgbase = rustylabs
+pkgbase = neurolabs
 	pkgdesc = Zero overhead. Zero compromise. 100% Rust. The fastest, smallest AI assistant.
 	pkgver = 0.6.9
 	pkgrel = 1
-	url = https://github.com/dimaneuron/rusty
+	url = https://github.com/dimaneuron/neuro
 	arch = x86_64
 	arch = aarch64
 	license = MIT
@@ -13,11 +13,11 @@ pkgbase = rustylabs
 	makedepends = npm
 	depends = gcc-libs
 	depends = openssl
-	provides = rusty
+	provides = neuro
 	provides = zerocode
-	conflicts = rusty
+	conflicts = neuro
 	conflicts = zerocode
-	source = rustylabs-0.6.9.tar.gz::https://github.com/dimaneuron/rusty/archive/refs/tags/v0.6.9.tar.gz
+	source = neurolabs-0.6.9.tar.gz::https://github.com/dimaneuron/neuro/archive/refs/tags/v0.6.9.tar.gz
 	sha256sums = SKIP
 
-pkgname = rustylabs
+pkgname = neurolabs

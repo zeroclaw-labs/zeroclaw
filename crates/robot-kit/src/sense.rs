@@ -132,10 +132,10 @@ impl SenseTool {
             }
             _ => {
                 // Fallback to mock if hardware unavailable
-                ::rusty_log::record!(
+                ::neuro_log::record!(
                     WARN,
-                    ::rusty_log::Event::new(module_path!(), ::rusty_log::Action::Note)
-                        .with_outcome(::rusty_log::EventOutcome::Unknown),
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                        .with_outcome(::neuro_log::EventOutcome::Unknown),
                     "RPLidar unavailable, using mock data"
                 );
                 self.scan_mock().await

@@ -1,1 +1,1 @@
-pub use rusty_plugins::*;
+pub use neuro_plugins::*;

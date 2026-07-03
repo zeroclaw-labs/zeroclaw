@@ -1,1 +1,1 @@
-pub use rusty_channels::imessage::*;
+pub use neuro_channels::imessage::*;

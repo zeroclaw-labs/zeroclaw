@@ -3,17 +3,17 @@
 When merging upstream/master into integration/zerocode, after resolving conflicts,
 destroy ALL traces of `first_model_provider` and its family.
 
-## Definitions to delete (crates/rusty-config/src/schema.rs)
+## Definitions to delete (crates/neuro-config/src/schema.rs)
 - `fn first_model_provider()`
 - `fn first_model_provider_mut()`
 - `fn first_model_provider_type()`
 - `fn first_model_provider_alias()`
 
 ## Call sites to fix
-- `crates/rusty-gateway/src/lib.rs` — 4 usages (lines ~489, ~490, ~647, ~2136)
-- `crates/rusty-providers/src/lib.rs` — fallback logic, multiple usages (~660, ~715, ~724, ~753)
-- `crates/rusty-runtime/src/agent/loop_.rs` — temperature lookup (~4598)
-- `crates/rusty-channels/src/orchestrator/mod.rs`
+- `crates/neuro-gateway/src/lib.rs` — 4 usages (lines ~489, ~490, ~647, ~2136)
+- `crates/neuro-providers/src/lib.rs` — fallback logic, multiple usages (~660, ~715, ~724, ~753)
+- `crates/neuro-runtime/src/agent/loop_.rs` — temperature lookup (~4598)
+- `crates/neuro-channels/src/orchestrator/mod.rs`
 
 ## What replaces it?
 See commit `a1665774b` — "fix: delete first_model_provider*, enforce explicit provider alias resolution"
@@ -36,14 +36,14 @@ Replacements (per a1665774b):
 5. Commit with message: "nuke: remove first_model_provider family entirely"
 
 ## Files touched in a1665774b (27 files)
-- crates/rusty-config/src/schema.rs
-- crates/rusty-config/src/providers.rs
-- crates/rusty-providers/src/lib.rs
-- crates/rusty-gateway/src/lib.rs, api.rs, api_onboard.rs, ws.rs
-- crates/rusty-channels/src/orchestrator/mod.rs, acp_server.rs
-- crates/rusty-runtime/src/agent/agent.rs, loop_.rs
-- crates/rusty-runtime/src/daemon/mod.rs, doctor/mod.rs, onboard/mod.rs, rpc/dispatch.rs, tools/mod.rs
-- crates/rusty-tools/src/model_routing_config.rs
+- crates/neuro-config/src/schema.rs
+- crates/neuro-config/src/providers.rs
+- crates/neuro-providers/src/lib.rs
+- crates/neuro-gateway/src/lib.rs, api.rs, api_onboard.rs, ws.rs
+- crates/neuro-channels/src/orchestrator/mod.rs, acp_server.rs
+- crates/neuro-runtime/src/agent/agent.rs, loop_.rs
+- crates/neuro-runtime/src/daemon/mod.rs, doctor/mod.rs, onboard/mod.rs, rpc/dispatch.rs, tools/mod.rs
+- crates/neuro-tools/src/model_routing_config.rs
 - apps/tui/src/app.rs, chat.rs, client.rs
 - src/commands/self_test.rs, main.rs, memory/cli.rs
 - tests/component/config_persistence.rs, config_schema.rs

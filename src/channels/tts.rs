@@ -1,1 +1,1 @@
-pub use rusty_channels::tts::*;
+pub use neuro_channels::tts::*;

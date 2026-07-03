@@ -3,8 +3,8 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
-use rusty::providers::traits::{ChatMessage, TokenUsage};
-use rusty::providers::{ChatRequest, ChatResponse, ModelProvider, ToolCall};
+use neuro::providers::traits::{ChatMessage, TokenUsage};
+use neuro::providers::{ChatRequest, ChatResponse, ModelProvider, ToolCall};
 
 use super::trace::{LlmTrace, TraceResponse};
 
@@ -56,11 +56,11 @@ impl ModelProvider for MockModelProvider {
         Ok(guard.remove(0))
     }
 }
-impl ::rusty_api::attribution::Attributable for MockModelProvider {
-    fn role(&self) -> ::rusty_api::attribution::Role {
-        ::rusty_api::attribution::Role::Provider(
-            ::rusty_api::attribution::ProviderKind::Model(
-                ::rusty_api::attribution::ModelProviderKind::Custom,
+impl ::neuro_api::attribution::Attributable for MockModelProvider {
+    fn role(&self) -> ::neuro_api::attribution::Role {
+        ::neuro_api::attribution::Role::Provider(
+            ::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
             ),
         )
     }
@@ -121,11 +121,11 @@ impl ModelProvider for RecordingModelProvider {
         Ok(guard.remove(0))
     }
 }
-impl ::rusty_api::attribution::Attributable for RecordingModelProvider {
-    fn role(&self) -> ::rusty_api::attribution::Role {
-        ::rusty_api::attribution::Role::Provider(
-            ::rusty_api::attribution::ProviderKind::Model(
-                ::rusty_api::attribution::ModelProviderKind::Custom,
+impl ::neuro_api::attribution::Attributable for RecordingModelProvider {
+    fn role(&self) -> ::neuro_api::attribution::Role {
+        ::neuro_api::attribution::Role::Provider(
+            ::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
             ),
         )
     }
@@ -227,11 +227,11 @@ impl ModelProvider for TraceLlmModelProvider {
         }
     }
 }
-impl ::rusty_api::attribution::Attributable for TraceLlmModelProvider {
-    fn role(&self) -> ::rusty_api::attribution::Role {
-        ::rusty_api::attribution::Role::Provider(
-            ::rusty_api::attribution::ProviderKind::Model(
-                ::rusty_api::attribution::ModelProviderKind::Custom,
+impl ::neuro_api::attribution::Attributable for TraceLlmModelProvider {
+    fn role(&self) -> ::neuro_api::attribution::Role {
+        ::neuro_api::attribution::Role::Provider(
+            ::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
             ),
         )
     }

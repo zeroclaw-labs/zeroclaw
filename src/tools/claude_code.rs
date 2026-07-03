@@ -1,1 +1,1 @@
-pub use rusty_tools::claude_code::*;
+pub use neuro_tools::claude_code::*;

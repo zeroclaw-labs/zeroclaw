@@ -117,15 +117,15 @@ jobs:
           body = os.environ['MSG_BODY']
 
           embed = {
-              'title': f'Rusty {tag} Released',
+              'title': f'Neuro {tag} Released',
               'description': body + '\n\nZero overhead. Zero compromise. 100% Rust.',
               'url': url,
               'color': 0xF97316,
-              'footer': {'text': 'Rusty Release Bot'},
+              'footer': {'text': 'Neuro Release Bot'},
           }
 
           payload = {
-              'username': 'Rusty Releases',
+              'username': 'Neuro Releases',
               'embeds': [embed],
           }
           print(json.dumps(payload))

@@ -1,6 +1,6 @@
 # Release Artifact Verification
 
-Rusty signs all release artifacts using [Sigstore](https://sigstore.dev) keyless signing.
+Neuro signs all release artifacts using [Sigstore](https://sigstore.dev) keyless signing.
 Signatures are recorded in the [Rekor](https://rekor.sigstore.dev) public transparency log, so no
 private key material is stored anywhere.
 
@@ -17,7 +17,7 @@ brew install cosign
 
 ## Binary Release Assets
 
-Every `.tar.gz`, `.zip`, and `.dmg` in a Rusty GitHub Release is accompanied by a
+Every `.tar.gz`, `.zip`, and `.dmg` in a Neuro GitHub Release is accompanied by a
 `.bundle` file containing the certificate chain and signature.
 
 ### Verify a binary release asset
@@ -29,10 +29,10 @@ Every `.tar.gz`, `.zip`, and `.dmg` in a Rusty GitHub Release is accompanied by 
 
 VERSION=v1.5.0
 TARGET=x86_64-unknown-linux-gnu
-ASSET="rusty-${TARGET}.tar.gz"
+ASSET="neuro-${TARGET}.tar.gz"
 
 # Download the asset and its bundle
-gh release download "$VERSION" --repo dimaneuron/rusty \
+gh release download "$VERSION" --repo dimaneuron/neuro \
   --pattern "${ASSET}" \
   --pattern "${ASSET}.bundle"
 
@@ -53,7 +53,7 @@ Verified OK
 The signing certificate is issued via GitHub Actions OIDC:
 
 - **OIDC issuer:** `https://token.actions.githubusercontent.com`
-- **Subject:** matches `https://github.com/dimaneuron/rusty/.github/workflows/release-stable-manual.yml@refs/tags/vX.Y.Z`
+- **Subject:** matches `https://github.com/dimaneuron/neuro/.github/workflows/release-stable-manual.yml@refs/tags/vX.Y.Z`
 
 To verify explicitly:
 
@@ -61,7 +61,7 @@ To verify explicitly:
 cosign verify-blob \
   --bundle "${ASSET}.bundle" \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  --certificate-identity-regexp "^https://github.com/dimaneuron/rusty/" \
+  --certificate-identity-regexp "^https://github.com/dimaneuron/neuro/" \
   "${ASSET}"
 ```
 
@@ -69,17 +69,17 @@ cosign verify-blob \
 
 ## Container Images
 
-Rusty container images on GHCR are signed by digest using the same keyless model.
+Neuro container images on GHCR are signed by digest using the same keyless model.
 
 ### Verify a container image
 
 ```bash
-IMAGE="ghcr.io/dimaneuron/rusty"
+IMAGE="ghcr.io/dimaneuron/neuro"
 TAG="v1.5.0"
 
 cosign verify \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  --certificate-identity-regexp "^https://github.com/dimaneuron/rusty/" \
+  --certificate-identity-regexp "^https://github.com/dimaneuron/neuro/" \
   "${IMAGE}:${TAG}"
 ```
 
@@ -92,7 +92,7 @@ DIGEST=$(docker buildx imagetools inspect "${IMAGE}:${TAG}" \
 
 cosign verify \
   --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-  --certificate-identity-regexp "^https://github.com/dimaneuron/rusty/" \
+  --certificate-identity-regexp "^https://github.com/dimaneuron/neuro/" \
   "${IMAGE}@${DIGEST}"
 ```
 
@@ -104,23 +104,23 @@ Two SBOM files are published alongside each release:
 
 | File | Format |
 |------|--------|
-| `rusty-vX.Y.Z-sbom.spdx.json` | SPDX 2.3 (JSON) |
-| `rusty-vX.Y.Z-sbom.cdx.json` | CycloneDX 1.5 (JSON) |
+| `neuro-vX.Y.Z-sbom.spdx.json` | SPDX 2.3 (JSON) |
+| `neuro-vX.Y.Z-sbom.cdx.json` | CycloneDX 1.5 (JSON) |
 
 ### Download and inspect
 
 ```bash
 VERSION=v1.5.0
 
-gh release download "$VERSION" --repo dimaneuron/rusty \
+gh release download "$VERSION" --repo dimaneuron/neuro \
   --pattern "*-sbom.spdx.json" \
   --pattern "*-sbom.cdx.json"
 
 # Inspect with syft (https://github.com/anchore/syft)
-syft convert "rusty-${VERSION}-sbom.spdx.json" -o table
+syft convert "neuro-${VERSION}-sbom.spdx.json" -o table
 
 # Or with grype for vulnerability scanning
-grype "rusty-${VERSION}-sbom.spdx.json"
+grype "neuro-${VERSION}-sbom.spdx.json"
 ```
 
 ---
@@ -135,15 +135,15 @@ to succeed).
 ```bash
 VERSION=v1.5.0
 
-gh release download "$VERSION" --repo dimaneuron/rusty \
+gh release download "$VERSION" --repo dimaneuron/neuro \
   --pattern "*.intoto.jsonl"
 
 # Verify with slsa-verifier (https://github.com/slsa-framework/slsa-verifier)
 slsa-verifier verify-artifact \
   --provenance-path "multiple.intoto.jsonl" \
-  --source-uri "github.com/dimaneuron/rusty" \
+  --source-uri "github.com/dimaneuron/neuro" \
   --source-tag "$VERSION" \
-  rusty-x86_64-unknown-linux-gnu.tar.gz
+  neuro-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 ---
@@ -154,7 +154,7 @@ All signatures are permanently recorded in Rekor. To look up a signature:
 
 ```bash
 # By artifact hash
-HASH=$(sha256sum rusty-x86_64-unknown-linux-gnu.tar.gz | awk '{print $1}')
+HASH=$(sha256sum neuro-x86_64-unknown-linux-gnu.tar.gz | awk '{print $1}')
 rekor-cli search --sha "sha256:${HASH}" --rekor_server https://rekor.sigstore.dev
 ```
 

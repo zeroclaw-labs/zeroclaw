@@ -1,1 +1,1 @@
-pub use rusty_channels::clawdtalk::*;
+pub use neuro_channels::clawdtalk::*;

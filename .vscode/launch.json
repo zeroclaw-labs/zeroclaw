@@ -14,7 +14,7 @@
       "type": "lldb",
       "request": "launch",
       "name": "Debug: Agent",
-      "program": "${workspaceFolder}/target/debug/rusty",
+      "program": "${workspaceFolder}/target/debug/neuro",
       "args": ["agent"],
       "cwd": "${workspaceFolder}",
       "preLaunchTask": "Build: Debug"
@@ -23,17 +23,17 @@
       "type": "lldb",
       "request": "launch",
       "name": "Debug: Gateway",
-      "program": "${workspaceFolder}/target/debug/rusty",
+      "program": "${workspaceFolder}/target/debug/neuro",
       "args": ["gateway"],
       "cwd": "${workspaceFolder}",
-      "env": { "RUSTY_REQUIRE_PAIRING": "false" },
+      "env": { "NEURO_REQUIRE_PAIRING": "false" },
       "preLaunchTask": "Build: Debug"
     },
     {
       "type": "lldb",
       "request": "launch",
       "name": "Debug: Daemon",
-      "program": "${workspaceFolder}/target/debug/rusty",
+      "program": "${workspaceFolder}/target/debug/neuro",
       "args": ["daemon"],
       "cwd": "${workspaceFolder}",
       "preLaunchTask": "Build: Debug"
@@ -42,7 +42,7 @@
       "type": "lldb",
       "request": "launch",
       "name": "Debug: Status",
-      "program": "${workspaceFolder}/target/debug/rusty",
+      "program": "${workspaceFolder}/target/debug/neuro",
       "args": ["status"],
       "cwd": "${workspaceFolder}",
       "preLaunchTask": "Build: Debug"
@@ -51,7 +51,7 @@
       "type": "lldb",
       "request": "launch",
       "name": "Debug: Quickstart",
-      "program": "${workspaceFolder}/target/debug/rusty",
+      "program": "${workspaceFolder}/target/debug/neuro",
       "args": ["quickstart"],
       "cwd": "${workspaceFolder}",
       "preLaunchTask": "Build: Debug"

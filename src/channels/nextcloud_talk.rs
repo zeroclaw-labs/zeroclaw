@@ -1,1 +1,1 @@
-pub use rusty_channels::nextcloud_talk::*;
+pub use neuro_channels::nextcloud_talk::*;

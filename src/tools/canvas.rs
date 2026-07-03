@@ -1,1 +1,1 @@
-pub use rusty_tools::canvas::*;
+pub use neuro_tools::canvas::*;

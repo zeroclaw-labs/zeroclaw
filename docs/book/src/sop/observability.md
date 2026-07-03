@@ -22,9 +22,9 @@ Common key patterns:
 #### sh
 
 ```sh
-rusty sop list
-rusty sop validate [name]
-rusty sop show <name>
+neuro sop list
+neuro sop validate [name]
+neuro sop show <name>
 ```
 
 </div>
@@ -41,5 +41,5 @@ SOP run state is queried from in-agent tools:
 ## 3. Metrics
 
 - `/metrics` exposes observer metrics when `[observability] backend = "prometheus"`.
-- Current exported names are `rusty_*` families (general runtime metrics).
+- Current exported names are `neuro_*` families (general runtime metrics).
 - SOP-specific aggregates are available through `sop_status` with `include_metrics: true`.

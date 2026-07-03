@@ -1,6 +1,6 @@
 # LINE
 
-Rusty supports LINE via the Messaging API, receiving messages through an embedded webhook server and replying via the Reply API (with Push API fallback when the reply token has expired).
+Neuro supports LINE via the Messaging API, receiving messages through an embedded webhook server and replying via the Reply API (with Push API fallback when the reply token has expired).
 
 ## Who can talk to the agent
 
@@ -12,7 +12,7 @@ LINE layers `dm_policy` and `group_policy` on top of the peer set, see [Access P
 
 1. A [LINE Developers Console](https://developers.line.biz) account.
 2. A public HTTPS endpoint reachable from LINE's servers (or ngrok for local development).
-3. Rusty built with LINE channel support enabled (the `channel-line` feature on the `rusty-channels` crate).
+3. Neuro built with LINE channel support enabled (the `channel-line` feature on the `neuro-channels` crate).
 
 ---
 
@@ -27,7 +27,7 @@ LINE layers `dm_policy` and `group_policy` on top of the peer set, see [Access P
 
 ---
 
-## 2. Configure Rusty
+## 2. Configure Neuro
 
 {{#config-fields channels.line}}
 
@@ -79,18 +79,18 @@ Copy the `https://` URL ngrok provides (e.g. `https://abc123.ngrok.io`).
 1. Go to your channel → **Messaging API** tab → **Webhook settings**.
 2. Set **Webhook URL** to `https://your-domain.com/line/webhook`.
 3. Toggle **Use webhook** to on.
-4. Click **Verify**, LINE will send a test request. Rusty must be running for verification to succeed.
+4. Click **Verify**, LINE will send a test request. Neuro must be running for verification to succeed.
 
 ---
 
-## 5. Start Rusty
+## 5. Start Neuro
 
 <div class="os-tabs-src">
 
 #### sh
 
 ```sh
-rusty daemon
+neuro daemon
 ```
 
 </div>
@@ -109,15 +109,15 @@ LINE: webhook server listening on http://0.0.0.0:8443/line/webhook
 
 | Value | Behaviour |
 |---|---|
-| `pairing` (default) | The bot ignores all DMs until the user sends `/bind <code>`. A pairing code is displayed in the Rusty log at startup. |
+| `pairing` (default) | The bot ignores all DMs until the user sends `/bind <code>`. A pairing code is displayed in the Neuro log at startup. |
 | `open` | The bot responds to every DM immediately. |
 | `allowlist` | The bot responds only to LINE user IDs in the agent's peer set (see [Who can talk to the agent](#who-can-talk-to-the-agent)). |
 
 **Pairing workflow:**
 
-1. Rusty prints a pairing code in the log at startup.
+1. Neuro prints a pairing code in the log at startup.
 2. The user opens a LINE DM with the bot and sends `/bind <code>`.
-3. Rusty confirms the pairing; subsequent DMs are accepted.
+3. Neuro confirms the pairing; subsequent DMs are accepted.
 
 ### Group / multi-person chat: `group_policy`
 
@@ -141,7 +141,7 @@ The maximum accepted audio size is 25 MB. Larger files are silently skipped with
 
 | Symptom | Likely cause | Action |
 |---|---|---|
-| LINE Verify fails | Rusty not running, or port not reachable | Confirm the process is up and the port is accessible from the internet |
+| LINE Verify fails | Neuro not running, or port not reachable | Confirm the process is up and the port is accessible from the internet |
 | Bot does not reply to DMs | `dm_policy = pairing` and user has not run `/bind` | User must send `/bind <code>` first, or switch to `dm_policy = open` |
 | Bot does not reply in groups | `group_policy = mention` and message has no @mention | @mention the bot, or switch to `group_policy = open` |
 | Reply arrives as a push message | Reply token expired (~30 s window) | Expected fallback behaviour, no action required |

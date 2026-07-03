@@ -12,32 +12,32 @@ echo "==> pre-push: running rust quality gate..."
     exit 1
 }
 
-if [ "${RUSTY_STRICT_LINT:-0}" = "1" ]; then
-    echo "==> pre-push: running strict clippy warnings gate (RUSTY_STRICT_LINT=1)..."
+if [ "${NEURO_STRICT_LINT:-0}" = "1" ]; then
+    echo "==> pre-push: running strict clippy warnings gate (NEURO_STRICT_LINT=1)..."
     ./scripts/ci/rust_quality_gate.sh --strict || {
         echo "FAIL: strict clippy warnings gate reported issues."
         exit 1
     }
 fi
 
-if [ "${RUSTY_STRICT_DELTA_LINT:-0}" = "1" ]; then
-    echo "==> pre-push: running strict delta lint gate (RUSTY_STRICT_DELTA_LINT=1)..."
+if [ "${NEURO_STRICT_DELTA_LINT:-0}" = "1" ]; then
+    echo "==> pre-push: running strict delta lint gate (NEURO_STRICT_DELTA_LINT=1)..."
     ./scripts/ci/rust_strict_delta_gate.sh || {
         echo "FAIL: strict delta lint gate reported issues."
         exit 1
     }
 fi
 
-if [ "${RUSTY_DOCS_LINT:-0}" = "1" ]; then
-    echo "==> pre-push: running docs quality gate (RUSTY_DOCS_LINT=1)..."
+if [ "${NEURO_DOCS_LINT:-0}" = "1" ]; then
+    echo "==> pre-push: running docs quality gate (NEURO_DOCS_LINT=1)..."
     ./scripts/ci/docs_quality_gate.sh || {
         echo "FAIL: docs quality gate reported issues."
         exit 1
     }
 fi
 
-if [ "${RUSTY_DOCS_LINKS:-0}" = "1" ]; then
-    echo "==> pre-push: running docs links gate (RUSTY_DOCS_LINKS=1)..."
+if [ "${NEURO_DOCS_LINKS:-0}" = "1" ]; then
+    echo "==> pre-push: running docs links gate (NEURO_DOCS_LINKS=1)..."
     ./scripts/ci/docs_links_gate.sh || {
         echo "FAIL: docs links gate reported issues."
         exit 1

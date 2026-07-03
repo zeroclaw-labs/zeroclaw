@@ -1,1 +1,1 @@
-pub use rusty_channels::link_enricher::*;
+pub use neuro_channels::link_enricher::*;

@@ -1,1 +1,1 @@
-pub use rusty_channels::bluesky::*;
+pub use neuro_channels::bluesky::*;

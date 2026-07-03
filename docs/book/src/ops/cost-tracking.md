@@ -1,14 +1,14 @@
 # Cost tracking
 
-Rusty records every priced API call to an append-only ledger,
+Neuro records every priced API call to an append-only ledger,
 attributes spend to the originating agent, enforces daily / monthly
 budgets, and surfaces the rollup on the dashboard `Cost` tab. The
 pricing rules live in config so operators can edit them without a
 rebuild.
 
 This page describes the schema, the lookup pipeline, and the operator
-surfaces. The code lives in `crates/rusty-config/src/cost/` and
-`crates/rusty-runtime/src/agent/cost.rs`.
+surfaces. The code lives in `crates/neuro-config/src/cost/` and
+`crates/neuro-runtime/src/agent/cost.rs`.
 
 ## Config schema
 
@@ -27,7 +27,7 @@ entry is keyed by the **upstream model id** as it appears in usage telemetry
 the provider's namespace and almost always contain hyphens.
 
 The schema marks every rate-sheet HashMap with `#[resource_key]` (in
-`crates/rusty-macros/src/lib.rs`). That attribute opts the field out of
+`crates/neuro-macros/src/lib.rs`). That attribute opts the field out of
 `validate_alias_key` in `create_map_key` / `rename_map_key`, so the
 gateway's `POST /api/config/map-key` accepts hyphenated ids. Without it,
 `create_map_key` rejects every realistic model id and the rate-sheet UI
@@ -42,7 +42,7 @@ The per-provider-type slots under `[cost.rates.providers.models.<type>]`,
 expand from the same macros that drive the `[providers.*]` slot wrappers:
 
 ```rust
-// crates/rusty-config/src/providers.rs
+// crates/neuro-config/src/providers.rs
 for_each_model_provider_slot!(emit_model_cost_rates_struct);
 for_each_tts_provider_slot!(emit_tts_cost_rates_struct, super::schema::TtsCostRates);
 for_each_transcription_provider_slot!(emit_transcription_cost_rates_struct, super::schema::TranscriptionCostRates);
@@ -66,12 +66,12 @@ The pipeline from `[cost.rates.*]` to a recorded `cost_usd` value is:
    `[providers.models.<type>.<alias>].pricing` table is merged in too;
    `[cost.rates.*]` wins on conflict because it's the forward-looking
    surface.
-   (See `crates/rusty-channels/src/orchestrator/mod.rs`,
+   (See `crates/neuro-channels/src/orchestrator/mod.rs`,
    the closure under `cost_tracking: CostTracker::get_or_init_global(...).map(|tracker| ...)`.)
 
 2. **Recording inside the agent loop.** Every successful LLM response
    reaches `record_tool_loop_cost_usage(provider_name, model, usage)`
-   in `crates/rusty-runtime/src/agent/cost.rs`. The function pulls
+   in `crates/neuro-runtime/src/agent/cost.rs`. The function pulls
    the pricing map slot for `provider_name`, calls `resolve_rates(map,
    model)`, multiplies by token counts, and stores a `CostRecord` via
    the global `CostTracker`.
@@ -83,7 +83,7 @@ The pipeline from `[cost.rates.*]` to a recorded `cost_usd` value is:
    `missing_pricing` warn so silent zero-cost records show up in logs.
 
 4. **CostTracker is a process-global singleton** (`OnceLock` in
-   `crates/rusty-config/src/cost/tracker.rs`). Reload applies the
+   `crates/neuro-config/src/cost/tracker.rs`). Reload applies the
    latest `CostConfig` to the existing tracker, and if cost tracking
    was disabled at boot, a later reload with `cost.enabled = true`
    constructs the tracker on demand. The orchestrator's pricing map is
@@ -121,7 +121,7 @@ limit:
   the request is dispatched.
 
 `allow_override = true` lets a request bypass `block` by passing an
-override token on the CLI (`rusty --override`). Defaults to
+override token on the CLI (`neuro --override`). Defaults to
 `false`. `warn_at_percent` controls when the gateway surfaces a
 warning banner ahead of the hard limit; defaults to 80%.
 
@@ -187,7 +187,7 @@ after the daemon reload and check **Cost overview > Session** plus
 v0.8.0 daemon mangled hyphenated HashMap keys in the dirty-save path,
 silently dropping every write to the rate sheet. If you see this on
 v0.8.0+ it's a real bug: the dirty-path resolution lives in
-`crates/rusty-config/src/schema.rs::apply_dirty_path`; file an
+`crates/neuro-config/src/schema.rs::apply_dirty_path`; file an
 issue with the daemon version and the path that drifted.
 
 **`missing_pricing` warns spam the log.** Emitted once per

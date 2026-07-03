@@ -5,7 +5,7 @@
 //! authorization caches on channel handles, snapshot copies of Config
 //! fields, and other "I'll just store a copy here" mistakes.
 //!
-//! The test scans Rust source under `crates/rusty-channels/src/` for
+//! The test scans Rust source under `crates/neuro-channels/src/` for
 //! field declarations whose name + type combination indicates a cached
 //! copy of state that already lives in `Config`. New violations fail the
 //! workspace test suite (CI gate) — no human review needed.
@@ -47,7 +47,7 @@ const FORBIDDEN_TYPE_SUBSTRINGS: &[&str] = &[
 
 /// Roots to scan. Channels are the hottest drift surface; we lint there
 /// first. Extending the scan is one entry away.
-const SCAN_ROOTS: &[&str] = &["crates/rusty-channels/src"];
+const SCAN_ROOTS: &[&str] = &["crates/neuro-channels/src"];
 
 /// Files / paths that hold the canonical sources of truth and are
 /// therefore allowed to declare these fields. Anything outside these
@@ -87,7 +87,7 @@ fn no_channel_handle_caches_peer_authorization_state() {
 
 fn workspace_root() -> std::path::PathBuf {
     // `CARGO_MANIFEST_DIR` for the workspace's top-level crate (the
-    // `rustylabs` binary) — that's where `cargo test` invokes from.
+    // `neurolabs` binary) — that's where `cargo test` invokes from.
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     here.to_path_buf()
 }

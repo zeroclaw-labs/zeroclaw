@@ -1,15 +1,15 @@
 # NixOS
 
-Rusty ships a multi-instance NixOS module at
-[`nix/module.nix`](https://github.com/dimaneuron/rusty/blob/master/nix/module.nix).
+Neuro ships a multi-instance NixOS module at
+[`nix/module.nix`](https://github.com/dimaneuron/neuro/blob/master/nix/module.nix).
 It runs one or more agents under systemd with hardening defaults appropriate
 for an internet-facing process, modelled on `services.restic.backups`.
 
 ## The package
 
-The module invokes `${pkgs.rusty}/bin/rusty daemon`. `pkgs.rusty` is
+The module invokes `${pkgs.neuro}/bin/neuro daemon`. `pkgs.neuro` is
 not yet in nixpkgs; it is tracked in
-[#5987](https://github.com/dimaneuron/rusty/issues/5987). Until it lands,
+[#5987](https://github.com/dimaneuron/neuro/issues/5987). Until it lands,
 build the binary yourself and point the module at it with the `package` option:
 
 <div class="os-tabs-src">
@@ -17,22 +17,22 @@ build the binary yourself and point the module at it with the `package` option:
 #### nix
 
 ```nix
-services.rusty.instances.me.package =
-  pkgs.callPackage ./rusty.nix { };
+services.neuro.instances.me.package =
+  pkgs.callPackage ./neuro.nix { };
 ```
 
 </div>
 
-For the same reason, `nix run github:dimaneuron/rusty` does not launch the
+For the same reason, `nix run github:dimaneuron/neuro` does not launch the
 agent. `nix run` resolves `apps.<system>.default` then `packages.<system>.default`;
 this flake defines no `apps`, and its `packages.default` is the Rust toolchain
 (for the dev shell), so the command would run the toolchain derivation, not
-Rusty. On any other platform, [`install.sh`](./linux.md) is the supported
+Neuro. On any other platform, [`install.sh`](./linux.md) is the supported
 path.
 
 ## Single instance
 
-Membership in `services.rusty.instances.<name>` is the activation signal;
+Membership in `services.neuro.instances.<name>` is the activation signal;
 there is no top-level `enable`. Each instance gets its own systemd unit, state
 directory, and system user.
 
@@ -42,12 +42,12 @@ directory, and system user.
 
 ```nix
 { config, pkgs, ... }: {
-  imports = [ ./path/to/rusty/nix/module.nix ];
+  imports = [ ./path/to/neuro/nix/module.nix ];
 
-  age.secrets.rusty-bot-token.file = ./secrets/rusty-bot-token.age;
+  age.secrets.neuro-bot-token.file = ./secrets/neuro-bot-token.age;
 
-  services.rusty.instances.me = {
-    environmentFile = config.age.secrets.rusty-bot-token.path;
+  services.neuro.instances.me = {
+    environmentFile = config.age.secrets.neuro-bot-token.path;
     settings = {
       providers.models.anthropic.home.model = "claude-sonnet-4-6";
       agents.assistant = {
@@ -68,7 +68,7 @@ directory, and system user.
 
 </div>
 
-`settings` mirrors `~/.rusty/config.toml` as a Nix attrset, rendered to
+`settings` mirrors `~/.neuro/config.toml` as a Nix attrset, rendered to
 `${dataDir}/config.toml` (mode `0600`). Secrets travel through
 `environmentFile`, never `settings`: the unit's `ExecStartPre` runs `envsubst`
 so `$VAR` references resolve at start, keeping the `/nix/store` copy free of
@@ -86,7 +86,7 @@ as one. Instances may share a user when exactly one creates it and the rest set
 #### nix
 
 ```nix
-services.rusty.instances = {
+services.neuro.instances = {
   alice = { environmentFile = "/run/secrets/alice/identity.env"; settings = { /* … */ }; };
   bob   = { environmentFile = "/run/secrets/bob/identity.env";   settings = { /* … */ }; };
 };
@@ -99,7 +99,7 @@ services.rusty.instances = {
 The full option surface (`package`, `user`, `group`, `createUser`, `dataDir`,
 `settings`, `environmentFile`, `extraConfig`, `bindReadOnlyPaths`) and the
 secrets pattern are documented in
-[`nix/README.md`](https://github.com/dimaneuron/rusty/blob/master/nix/README.md).
+[`nix/README.md`](https://github.com/dimaneuron/neuro/blob/master/nix/README.md).
 To override a `serviceConfig` field, use the standard NixOS escape hatch rather
 than a module option:
 
@@ -108,12 +108,12 @@ than a module option:
 #### nix
 
 ```nix
-systemd.services."rusty-me".serviceConfig.MemoryMax = "512M";
+systemd.services."neuro-me".serviceConfig.MemoryMax = "512M";
 ```
 
 </div>
 
 ## Next
 
-- [Service management](./service.md): the systemd unit Rusty generates on non-Nix hosts
+- [Service management](./service.md): the systemd unit Neuro generates on non-Nix hosts
 - [Providers → Configuration](../providers/configuration.md): the config schema `settings` mirrors

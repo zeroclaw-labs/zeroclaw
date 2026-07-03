@@ -3,12 +3,12 @@
 
 declare global {
   interface Window {
-    __RUSTY_BASE__?: string;
+    __NEURO_BASE__?: string;
   }
 }
 
-/** Gateway path prefix (e.g. "/rusty"), or empty string when served at root. */
-export const basePath: string = (window.__RUSTY_BASE__ ?? '').replace(/\/+$/, '');
+/** Gateway path prefix (e.g. "/neuro"), or empty string when served at root. */
+export const basePath: string = (window.__NEURO_BASE__ ?? '').replace(/\/+$/, '');
 
 /** Full origin for API requests. Empty when served by the gateway (same-origin). */
 export const apiOrigin: string = '';

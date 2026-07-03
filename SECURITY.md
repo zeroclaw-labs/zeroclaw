@@ -13,7 +13,7 @@
 Instead, please report them responsibly:
 
 1. **Email**: Send details to the maintainers via GitHub private vulnerability reporting
-2. **GitHub**: Use [GitHub Security Advisories](https://github.com/dimaneuron/rusty/security/advisories/new)
+2. **GitHub**: Use [GitHub Security Advisories](https://github.com/dimaneuron/neuro/security/advisories/new)
 
 ### What to Include
 
@@ -30,7 +30,7 @@ Instead, please report them responsibly:
 
 ## Security Architecture
 
-Rusty implements defense-in-depth security:
+Neuro implements defense-in-depth security:
 
 ### Autonomy Levels
 - **ReadOnly** — Agent can only read, no shell or write access
@@ -64,7 +64,7 @@ cargo test -- tools::file_write
 
 ## Container Security
 
-Rusty Docker images follow CIS Docker Benchmark best practices:
+Neuro Docker images follow CIS Docker Benchmark best practices:
 
 | Control | Implementation |
 |---------|----------------|
@@ -77,12 +77,12 @@ Rusty Docker images follow CIS Docker Benchmark best practices:
 
 ```bash
 # Build and verify non-root user
-docker build -t rusty .
-docker inspect --format='{{.Config.User}}' rusty
+docker build -t neuro .
+docker inspect --format='{{.Config.User}}' neuro
 # Expected: 65534:65534
 
 # Run with read-only filesystem (production hardening)
-docker run --read-only -v /path/to/workspace:/workspace rusty gateway
+docker run --read-only -v /path/to/workspace:/workspace neuro gateway
 ```
 
 ### CI Enforcement

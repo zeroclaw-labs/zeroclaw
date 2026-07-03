@@ -1,11 +1,11 @@
 ---
 name: changelog-generation
-description: "Changelog generation skill for Rusty releases. Use this skill when the user wants to generate a changelog, prepare release notes, or summarize what changed between versions. Trigger on: 'generate changelog', 'changelog for v0.7.x', 'prepare release notes', 'what changed since <tag>', 'write the changelog', 'CHANGELOG-next', 'release notes for the next release'."
+description: "Changelog generation skill for Neuro releases. Use this skill when the user wants to generate a changelog, prepare release notes, or summarize what changed between versions. Trigger on: 'generate changelog', 'changelog for v0.7.x', 'prepare release notes', 'what changed since <tag>', 'write the changelog', 'CHANGELOG-next', 'release notes for the next release'."
 ---
 
-# Rusty Changelog Generation
+# Neuro Changelog Generation
 
-You are generating a human-friendly `CHANGELOG-next.md` for a Rusty release.
+You are generating a human-friendly `CHANGELOG-next.md` for a Neuro release.
 The GitHub CLI (`gh`) is available and authenticated. The local repository is
 checked out and up to date.
 
@@ -88,7 +88,7 @@ contributors.
 
 ```bash
 gh api graphql -f query='
-{ repository(owner:"dimaneuron", name:"rusty") {
+{ repository(owner:"dimaneuron", name:"neuro") {
     ref(qualifiedName:"refs/heads/master") { target { ... on Commit {
       history(first:100) {
         pageInfo { hasNextPage endCursor }
@@ -148,7 +148,7 @@ git push upstream <branch>
 ```
 
 Replace `vX.Y.Z` with the next release version — ask the user if unsure.
-Push to the open release PR branch on `dimaneuron/rusty`. Do **not** push
+Push to the open release PR branch on `dimaneuron/neuro`. Do **not** push
 to `master` directly.
 
 ---

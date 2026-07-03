@@ -18,8 +18,8 @@ pub struct LookTool {
 impl LookTool {
     pub fn new(config: RobotConfig) -> Self {
         let capture_dir = directories::UserDirs::new()
-            .map(|d| d.home_dir().join(".rusty/captures"))
-            .unwrap_or_else(|| PathBuf::from("/tmp/rusty_captures"));
+            .map(|d| d.home_dir().join(".neuro/captures"))
+            .unwrap_or_else(|| PathBuf::from("/tmp/neuro_captures"));
 
         // Ensure capture directory exists
         let _ = std::fs::create_dir_all(&capture_dir);

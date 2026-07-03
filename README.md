@@ -1,58 +1,58 @@
 <p align="center">
-  <img src="docs/assets/rusty-banner.png" alt="Rusty" width="600" />
+  <img src="docs/assets/neuro-banner.png" alt="Neuro" width="600" />
 </p>
 
-<h1 align="center">🦀 Rusty — Personal AI Assistant</h1>
+<h1 align="center">🦀 Neuro — Personal AI Assistant</h1>
 
 <p align="center">
   <strong>You own the agent. You own the data. You own the machine it runs on.</strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/dimaneuron/rusty/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/dimaneuron/rusty/ci.yml?branch=master&label=build" alt="Build Status" /></a>
-  <a href="https://github.com/dimaneuron/rusty/releases/latest"><img src="https://img.shields.io/github/v/release/dimaneuron/rusty?label=release" alt="Latest release" /></a>
+  <a href="https://github.com/dimaneuron/neuro/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/dimaneuron/neuro/ci.yml?branch=master&label=build" alt="Build Status" /></a>
+  <a href="https://github.com/dimaneuron/neuro/releases/latest"><img src="https://img.shields.io/github/v/release/dimaneuron/neuro?label=release" alt="Latest release" /></a>
   <a href="LICENSE-APACHE"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache%202.0-blue.svg" alt="License" /></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-edition%202024-orange?logo=rust" alt="Rust Edition 2024" /></a>
-  <a href="https://github.com/dimaneuron/rusty/graphs/contributors"><img src="https://img.shields.io/github/contributors/dimaneuron/rusty?color=green" alt="Contributors" /></a>
-  <a href="https://discord.gg/rusty"><img src="https://img.shields.io/badge/Discord-join-5865F2?style=flat&logo=discord&logoColor=white" alt="Discord" /></a>
+  <a href="https://github.com/dimaneuron/neuro/graphs/contributors"><img src="https://img.shields.io/github/contributors/dimaneuron/neuro?color=green" alt="Contributors" /></a>
+  <a href="https://discord.gg/neuro"><img src="https://img.shields.io/badge/Discord-join-5865F2?style=flat&logo=discord&logoColor=white" alt="Discord" /></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/dimaneuron/rusty/master/en/introduction.html">Docs</a> ·
+  <a href="https://github.com/dimaneuron/neuro/master/en/introduction.html">Docs</a> ·
   <a href="docs/book/src/philosophy/index.md">Philosophy</a> ·
   <a href="docs/book/src/getting-started/quickstart.md">Quick start</a> ·
   <a href="docs/book/src/architecture/overview.md">Architecture</a> ·
-  <a href="https://discord.gg/rusty">Discord</a>
+  <a href="https://discord.gg/neuro">Discord</a>
 </p>
 
 ---
 
-Rusty is an agent runtime — a single Rust binary you configure and run. It talks to LLM providers (Anthropic, OpenAI, Ollama, and ~20 others), reaches the world through 30+ channels (Discord, Telegram, Matrix, email, voice, webhooks, your own CLI), and acts through tools (shell, browser, HTTP, hardware, custom MCP servers). Everything runs on your machine, with your keys, in your workspace.
+Neuro is an agent runtime — a single Rust binary you configure and run. It talks to LLM providers (Anthropic, OpenAI, Ollama, and ~20 others), reaches the world through 30+ channels (Discord, Telegram, Matrix, email, voice, webhooks, your own CLI), and acts through tools (shell, browser, HTTP, hardware, custom MCP servers). Everything runs on your machine, with your keys, in your workspace.
 
 Read the [Philosophy](docs/book/src/philosophy/index.md) for the four opinions that shape it.
 
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/dimaneuron/rusty/master/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/dimaneuron/neuro/master/install.sh | bash
 ```
 
 Or clone and run:
 
 ```bash
-git clone https://github.com/dimaneuron/rusty.git
-cd rusty
+git clone https://github.com/dimaneuron/neuro.git
+cd neuro
 ./install.sh
 ```
 
-The installer asks whether you want a prebuilt binary (fast, ~seconds) or a source build (slower, customisable). Both end the same way: `rusty quickstart` kicks off automatically.
+The installer asks whether you want a prebuilt binary (fast, ~seconds) or a source build (slower, customisable). Both end the same way: `neuro quickstart` kicks off automatically.
 
 > **Working on the docs?** The translated documentation catalogues live in a
 > git submodule (`docs/book/po`). The Rust build does not need it, but building
 > or syncing the docs does. Clone with it, or add it to an existing clone:
 >
 > ```bash
-> git clone --recurse-submodules https://github.com/dimaneuron/rusty.git
+> git clone --recurse-submodules https://github.com/dimaneuron/neuro.git
 > git submodule update --init docs/book/po   # existing clone
 > ```
 
@@ -70,9 +70,9 @@ Flags:
 ./install.sh --without-gateway       # force gateway support off
 ./install.sh --prefix /tmp/zc-test   # install under a custom prefix
 ./install.sh --dry-run --prebuilt    # preview without installing
-./install.sh --skip-quickstart       # install only, run `rusty quickstart` later
+./install.sh --skip-quickstart       # install only, run `neuro quickstart` later
 ./install.sh --list-features         # print available feature flags
-./install.sh --uninstall             # remove Rusty
+./install.sh --uninstall             # remove Neuro
 ```
 
 Platform-specific notes: [Linux](docs/book/src/setup/linux.md) · [macOS](docs/book/src/setup/macos.md) · [Windows](docs/book/src/setup/windows.md) · [FreeBSD](docs/book/src/setup/freebsd.md) · [NixOS](docs/book/src/setup/nixos.md) · [Docker](docs/book/src/setup/container.md)
@@ -80,15 +80,15 @@ Platform-specific notes: [Linux](docs/book/src/setup/linux.md) · [macOS](docs/b
 ## Quick start
 
 ```bash
-rusty quickstart               # one-shot setup: pick a provider, write a working config
-rusty agent -a <alias>         # interactive chat using the [agents.<alias>] entry
-rusty service install          # register as systemd/launchctl/Windows Service
-rusty service start            # run it always-on in the background
+neuro quickstart               # one-shot setup: pick a provider, write a working config
+neuro agent -a <alias>         # interactive chat using the [agents.<alias>] entry
+neuro service install          # register as systemd/launchctl/Windows Service
+neuro service start            # run it always-on in the background
 ```
 
 Full walkthrough: [Quick start](docs/book/src/getting-started/quickstart.md) — or skip the safety gates with [YOLO mode](docs/book/src/getting-started/yolo.md) for dev boxes.
 
-## What Rusty does
+## What Neuro does
 
 - **Multi-channel** — one agent answering you across [every channel you configure](docs/book/src/channels/overview.md). Inbound messages from Discord, Telegram, Matrix, email, webhooks, CLI — all delivered to the same agent loop.
 - **Provider-agnostic** — [model providers](docs/book/src/providers/overview.md) are pluggable. Configure Anthropic, OpenAI, local Ollama, or any OpenAI-compatible endpoint. [Fallback chains and routing](docs/book/src/providers/routing.md) keep the agent running when a provider flakes.
@@ -100,12 +100,12 @@ Full walkthrough: [Quick start](docs/book/src/getting-started/quickstart.md) —
 
 ## Configuration
 
-One TOML file at `~/.rusty/config.toml`. Pointers:
+One TOML file at `~/.neuro/config.toml`. Pointers:
 
 - [Provider configuration](docs/book/src/providers/configuration.md) — the universal `[providers.models.<type>.<alias>]` schema
 - [Channels overview](docs/book/src/channels/overview.md) — per-channel `[channels.<type>.<alias>]` blocks
 - [Security overview](docs/book/src/security/overview.md) — autonomy, sandboxing, tool receipts
-- [Full config reference](https://github.com/dimaneuron/rusty/master/en/reference/config.html) — generated from the live schema; every key documented
+- [Full config reference](https://github.com/dimaneuron/neuro/master/en/reference/config.html) — generated from the live schema; every key documented
 
 A V3 config has at minimum four section headers (`<type>.<alias>` shaped) — a provider entry, an agent that references it, and a risk profile the agent gates against. See [Provider Configuration → Minimal working example](docs/book/src/providers/configuration.md#minimal-working-example) for the canonical four-section form with inline type/alias commentary.
 
@@ -124,7 +124,7 @@ Notes:
 
 - Normal OpenAI Codex subscription auth uses stored auth profiles, not an `api_key` on the provider entry.
 - Only set `api_key` / `uri` on `[providers.models.openai.<alias>]` when intentionally targeting a custom OpenAI-compatible gateway or endpoint.
-- If you see `provider streaming failed, falling back to non-streaming chat`, Rusty retries the same request in non-streaming mode. Check `rusty auth status` before changing provider config.
+- If you see `provider streaming failed, falling back to non-streaming chat`, Neuro retries the same request in non-streaming mode. Check `neuro auth status` before changing provider config.
 
 ## Architecture
 
@@ -133,7 +133,7 @@ Notes:
 │            channels       gateway        ACP                 │
 │          (30+ adapters)   (REST/WS)    (JSON-RPC)            │
 │                        ↓                                     │
-│                   Rusty runtime                           │
+│                   Neuro runtime                           │
 │         ┌──────────┬──────────┬──────────┐                   │
 │         │  agent   │ security │   SOP    │                   │
 │         │   loop   │  policy  │  engine  │                   │
@@ -151,36 +151,36 @@ Full detail with Mermaid diagrams: [Architecture overview](docs/book/src/archite
 
 ## Contributing
 
-Start with [how to contribute](docs/book/src/contributing/how-to.md). Larger changes go through the [RFC process](docs/book/src/contributing/rfcs.md). Real-time chat lives on [Discord](https://discord.gg/rusty) (the best way to reach the team); durable work tracking is on [GitHub issues](https://github.com/dimaneuron/rusty/issues).
+Start with [how to contribute](docs/book/src/contributing/how-to.md). Larger changes go through the [RFC process](docs/book/src/contributing/rfcs.md). Real-time chat lives on [Discord](https://discord.gg/neuro) (the best way to reach the team); durable work tracking is on [GitHub issues](https://github.com/dimaneuron/neuro/issues).
 
 Good places to start:
 
-- New channel → `crates/rusty-channels/`
-- New provider → `crates/rusty-providers/`
-- New tool → `crates/rusty-tools/`
-- Hardware support → `crates/rusty-hardware/`
+- New channel → `crates/neuro-channels/`
+- New provider → `crates/neuro-providers/`
+- New tool → `crates/neuro-tools/`
+- Hardware support → `crates/neuro-hardware/`
 - Docs → `docs/book/src/`
 
-AI-assisted PRs are welcome; see [Contribution culture (RFC #5615)](https://github.com/dimaneuron/rusty/issues/5615) for the co-authorship norms.
+AI-assisted PRs are welcome; see [Contribution culture (RFC #5615)](https://github.com/dimaneuron/neuro/issues/5615) for the co-authorship norms.
 
 <!-- BEGIN:RECENT_CONTRIBUTORS -->
 <!-- END:RECENT_CONTRIBUTORS -->
 
 ## Security
 
-Do not file public issues for security vulnerabilities. Email `security@rusty.dev`. See [SECURITY.md](SECURITY.md) for the full policy.
+Do not file public issues for security vulnerabilities. Email `security@neuro.dev`. See [SECURITY.md](SECURITY.md) for the full policy.
 
 ## Official repository & impersonation notice
 
-This is the only official Rusty repository:
+This is the only official Neuro repository:
 
-> <https://github.com/dimaneuron/rusty>
+> <https://github.com/dimaneuron/neuro>
 
-Any other repository, organization, domain, or package claiming to be "Rusty" or implying affiliation with Rusty Labs is **unauthorized and not affiliated with this project**.
+Any other repository, organization, domain, or package claiming to be "Neuro" or implying affiliation with Neuro Labs is **unauthorized and not affiliated with this project**.
 
 ## License
 
-Dual-licensed: [MIT](LICENSE-MIT) OR [Apache 2.0](LICENSE-APACHE). You may choose either. Contributors automatically grant rights under both — see [CLA](docs/book/src/contributing/cla.md). The **Rusty** name and logo are trademarks of Rusty Labs.
+Dual-licensed: [MIT](LICENSE-MIT) OR [Apache 2.0](LICENSE-APACHE). You may choose either. Contributors automatically grant rights under both — see [CLA](docs/book/src/contributing/cla.md). The **Neuro** name and logo are trademarks of Neuro Labs.
 
 ## Credits
 
@@ -189,17 +189,17 @@ Built and maintained by the community — original creator [@theonlyhennygod](ht
 Thanks to the communities that incubated early work: **Harvard University**, **MIT**, **Sundai Club**, and every contributor pushing it forward.
 
 <p align="center">
-  <a href="https://www.star-history.com/#dimaneuron/rusty&type=date&legend=top-left">
+  <a href="https://www.star-history.com/#dimaneuron/neuro&type=date&legend=top-left">
     <picture>
-     <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=dimaneuron/rusty&type=date&theme=dark&legend=top-left" />
-     <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=dimaneuron/rusty&type=date&legend=top-left" />
-     <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=dimaneuron/rusty&type=date&legend=top-left" />
+     <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=dimaneuron/neuro&type=date&theme=dark&legend=top-left" />
+     <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=dimaneuron/neuro&type=date&legend=top-left" />
+     <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=dimaneuron/neuro&type=date&legend=top-left" />
     </picture>
   </a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/dimaneuron/rusty/graphs/contributors">
-    <img src="https://contrib.rocks/image?repo=dimaneuron/rusty" alt="Rusty contributors" />
+  <a href="https://github.com/dimaneuron/neuro/graphs/contributors">
+    <img src="https://contrib.rocks/image?repo=dimaneuron/neuro" alt="Neuro contributors" />
   </a>
 </p>

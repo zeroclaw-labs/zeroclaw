@@ -7,7 +7,7 @@
 //! and config file round-trips to verify workspace discovery and persistence.
 
 use std::fs;
-use rusty::config::{Config, MemoryConfig};
+use neuro::config::{Config, MemoryConfig};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Config default construction
@@ -88,7 +88,7 @@ fn memory_config_default_vector_keyword_weights_sum_to_one() {
 
 #[test]
 fn config_toml_roundtrip_preserves_provider() {
-    use rusty::config::{DeepseekModelProviderConfig, ModelProviderConfig};
+    use neuro::config::{DeepseekModelProviderConfig, ModelProviderConfig};
     let mut config = Config::default();
     config.providers.models.deepseek.insert(
         "default".to_string(),
@@ -102,7 +102,7 @@ fn config_toml_roundtrip_preserves_provider() {
     );
 
     let toml_str = toml::to_string(&config).expect("config should serialize to TOML");
-    let parsed = rusty::config::migration::migrate_to_current(&toml_str)
+    let parsed = neuro::config::migration::migrate_to_current(&toml_str)
         .expect("TOML should round-trip through migration");
 
     assert!(
@@ -177,7 +177,7 @@ fn config_toml_roundtrip_preserves_memory_config() {
 
 #[test]
 fn config_file_write_read_roundtrip() {
-    use rusty::config::{MistralModelProviderConfig, ModelProviderConfig};
+    use neuro::config::{MistralModelProviderConfig, ModelProviderConfig};
     let tmp = tempfile::TempDir::new().expect("tempdir creation should succeed");
     let config_path = tmp.path().join("config.toml");
 
@@ -201,7 +201,7 @@ fn config_file_write_read_roundtrip() {
     fs::write(&config_path, &toml_str).expect("config file write should succeed");
 
     let read_back = fs::read_to_string(&config_path).expect("config file read should succeed");
-    let parsed = rusty::config::migration::migrate_to_current(&read_back)
+    let parsed = neuro::config::migration::migrate_to_current(&read_back)
         .expect("TOML should round-trip through migration");
 
     assert!(

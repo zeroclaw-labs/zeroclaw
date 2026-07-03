@@ -1,10 +1,10 @@
 //! Binary-side config module. Pure re-export surface — the real types and
-//! helpers live in `rusty-config`. Everything the binary needs (schema,
+//! helpers live in `neuro-config`. Everything the binary needs (schema,
 //! traits, property helpers) is pulled through here so `crate::config::*`
 //! continues to resolve for callers that predate the crate split.
 
-pub use rusty_config::migration;
-pub use rusty_config::providers;
+pub use neuro_config::migration;
+pub use neuro_config::providers;
 pub mod schema;
 pub mod traits;
 
@@ -42,9 +42,10 @@ pub use schema::{
 pub use schema::ModelProviderConfig;
 // Per-family model model_provider configs (typed split — #6273). Re-exported here
 // so tests + downstream binary callers can construct typed family entries
-// without reaching into `rusty_config::schema` directly.
+// without reaching into `neuro_config::schema` directly.
 pub use schema::{
-    Ai21ModelProviderConfig, AihubmixModelProviderConfig, AnthropicModelProviderConfig,
+    Ai21ModelProviderConfig, AihubmixModelProviderConfig, AiworkersModelProviderConfig,
+    AnthropicModelProviderConfig,
     AnyscaleModelProviderConfig, AstraiModelProviderConfig, AvianModelProviderConfig,
     AzureModelProviderConfig, BaichuanModelProviderConfig, BasetenModelProviderConfig,
     BedrockModelProviderConfig, CerebrasModelProviderConfig, CloudflareModelProviderConfig,
@@ -71,10 +72,10 @@ pub use traits::PropFieldInfo;
 pub use traits::PropKind;
 pub use traits::SecretFieldInfo;
 
-// Property helpers — single source of truth in rusty-config.
+// Property helpers — single source of truth in neuro-config.
 #[cfg(feature = "schema-export")]
-pub use rusty_config::helpers::enum_variants;
-pub use rusty_config::helpers::{
+pub use neuro_config::helpers::enum_variants;
+pub use neuro_config::helpers::{
     make_prop_field, route_hashmap_path, serde_get_prop, serde_set_prop,
 };
 
@@ -94,7 +95,7 @@ mod tests {
         let telegram = TelegramConfig {
             enabled: true,
             bot_token: "token".into(),
-            api_base_url: rusty_config::schema::TELEGRAM_OFFICIAL_API_BASE_URL.to_string(),
+            api_base_url: neuro_config::schema::TELEGRAM_OFFICIAL_API_BASE_URL.to_string(),
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: 1000,
             interrupt_on_new_message: false,
@@ -124,7 +125,7 @@ mod tests {
             stall_timeout_secs: 0,
             slash_commands: false,
             intents_mask: None,
-            reaction_notifications: rusty_config::schema::DiscordReactionScope::Off,
+            reaction_notifications: neuro_config::schema::DiscordReactionScope::Off,
             approval_timeout_secs: 300,
             excluded_tools: vec![],
             reply_min_interval_secs: 0,

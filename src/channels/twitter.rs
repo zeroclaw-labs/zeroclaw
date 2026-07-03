@@ -1,1 +1,1 @@
-pub use rusty_channels::twitter::*;
+pub use neuro_channels::twitter::*;

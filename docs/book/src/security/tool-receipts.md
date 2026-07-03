@@ -64,7 +64,7 @@ The `zc-receipt-` prefix exists so the leak detector doesn't redact them (receip
 #### sh
 
 ```sh
-RUST_LOG=rusty_runtime::agent=debug rusty daemon
+RUST_LOG=neuro_runtime::agent=debug neuro daemon
 ```
 
 </div>

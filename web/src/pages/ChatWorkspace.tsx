@@ -4,7 +4,7 @@ import { AgentChatInner, type AgentChatStatus } from '@/pages/AgentChat';
 import { ChatTabBar, type TabIndicator, type WorkspaceLayout } from '@/components/ChatTabBar';
 import { basePath } from '@/lib/basePath';
 
-const STORAGE_KEY = 'rusty-chat-workspace';
+const STORAGE_KEY = 'neuro-chat-workspace';
 
 interface PersistedState {
   openChats: string[];
@@ -171,7 +171,7 @@ export default function ChatWorkspace({ initialAlias }: ChatWorkspaceProps) {
   // React Router navigate, which would remount AgentChat and kill connections.
   useEffect(() => {
     // Include the reverse-proxy prefix so `target` matches the real
-    // `window.location.pathname` under a gateway base path (e.g. "/rusty").
+    // `window.location.pathname` under a gateway base path (e.g. "/neuro").
     // Without it the comparison would never match, firing replaceState every
     // render and rewriting the bar to a prefix-less path that breaks
     // reload/deep-link (Router's basename no longer matches). basePath is

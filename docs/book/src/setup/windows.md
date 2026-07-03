@@ -4,33 +4,33 @@ Install, update, run as a Windows scheduled task, and uninstall on Windows 10 / 
 
 If you're running WSL2, you can follow the [Linux setup](./linux.md) instead; `install.sh` runs unchanged under WSL.
 
-> **Note on `setup.bat`.** The `#6118` hard-stop failures (the 32-bit `set /a` disk-space overflow and the unescaped-parens `if/else` parse error) were fixed in [#6137](https://github.com/dimaneuron/rusty/pull/6137) and ship in **v0.7.4 and later**. Current releases complete normally. One caveat remains: `setup.bat --prebuilt` still checks for `cargo` before reaching the prebuilt branch, so the **manual prebuilt** path (Option 1 below) is the true no-Rust install. Building from source (Option 3) also works.
+> **Note on `setup.bat`.** The `#6118` hard-stop failures (the 32-bit `set /a` disk-space overflow and the unescaped-parens `if/else` parse error) were fixed in [#6137](https://github.com/dimaneuron/neuro/pull/6137) and ship in **v0.7.4 and later**. Current releases complete normally. One caveat remains: `setup.bat --prebuilt` still checks for `cargo` before reaching the prebuilt branch, so the **manual prebuilt** path (Option 1 below) is the true no-Rust install. Building from source (Option 3) also works.
 
 ## Install
 
 ### Option 1: Prebuilt binary (recommended)
 
-Download the latest Windows release zip, extract `rusty.exe`, and put it on your `PATH`.
+Download the latest Windows release zip, extract `neuro.exe`, and put it on your `PATH`.
 
 From a PowerShell prompt:
 
 ```powershell
-# Idempotent: re-running this block is a no-op when rusty is already
+# Idempotent: re-running this block is a no-op when neuro is already
 # installed at the latest release and on the user PATH. After a release
 # bumps, the version check fails and the install side runs again.
-$ver = (Invoke-RestMethod 'https://api.github.com/repos/dimaneuron/rusty/releases/latest').tag_name.TrimStart('v')
-$dst = "$env:USERPROFILE\.rusty\bin"
-$exe = "$dst\rusty.exe"
+$ver = (Invoke-RestMethod 'https://api.github.com/repos/dimaneuron/neuro/releases/latest').tag_name.TrimStart('v')
+$dst = "$env:USERPROFILE\.neuro\bin"
+$exe = "$dst\neuro.exe"
 
 $current = if (Test-Path $exe) {
     ((& $exe --version 2>$null) | Select-String -Pattern '\d+\.\d+\.\d+').Matches.Value
 } else { '' }
 
 if ($current -ne $ver) {
-    $url = "https://github.com/dimaneuron/rusty/releases/download/v$ver/rusty-x86_64-pc-windows-msvc.zip"
+    $url = "https://github.com/dimaneuron/neuro/releases/download/v$ver/neuro-x86_64-pc-windows-msvc.zip"
     New-Item -ItemType Directory -Force -Path $dst | Out-Null
-    Invoke-WebRequest -Uri $url -OutFile "$env:TEMP\rusty.zip" -UseBasicParsing
-    Expand-Archive -Force -Path "$env:TEMP\rusty.zip" -DestinationPath $dst
+    Invoke-WebRequest -Uri $url -OutFile "$env:TEMP\neuro.zip" -UseBasicParsing
+    Expand-Archive -Force -Path "$env:TEMP\neuro.zip" -DestinationPath $dst
 }
 
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -49,7 +49,7 @@ The zip ships a self-contained binary, with no Rust toolchain, no Visual Studio 
 After install, verify:
 
 ```powershell
-rusty --version    # matches the latest release
+neuro --version    # matches the latest release
 ```
 
 ### Option 2: `setup.bat` (from a release)
@@ -69,44 +69,44 @@ Flags:
 
 > ⚠️ **Known issue (current).** `setup.bat --prebuilt` still checks for `cargo` before it reaches the prebuilt branch, so Option 2 does not honor a no-Rust promise. If you don't have a Rust toolchain, use **Option 1** above.
 >
-> _Historical (pre-`v0.7.4`)._ Earlier releases had two hard-stop failures and an onboarding-command mismatch reported in [#6118](https://github.com/dimaneuron/rusty/issues/6118): a 32-bit `set /a` disk-space overflow (`Invalid number. Numbers are limited to 32-bits of precision.`), an unescaped-parens `if/else` parse error (`.[0m was unexpected at this time.`), and a final `rusty init` prompt. All were fixed in [#6137](https://github.com/dimaneuron/rusty/pull/6137) (v0.7.4 / 0.7.5 / 0.8.0); current releases print `rusty quickstart` and complete normally.
+> _Historical (pre-`v0.7.4`)._ Earlier releases had two hard-stop failures and an onboarding-command mismatch reported in [#6118](https://github.com/dimaneuron/neuro/issues/6118): a 32-bit `set /a` disk-space overflow (`Invalid number. Numbers are limited to 32-bits of precision.`), an unescaped-parens `if/else` parse error (`.[0m was unexpected at this time.`), and a final `neuro init` prompt. All were fixed in [#6137](https://github.com/dimaneuron/neuro/pull/6137) (v0.7.4 / 0.7.5 / 0.8.0); current releases print `neuro quickstart` and complete normally.
 
 ### Option 3: From source
 
 Requires Rust (`rustup`) and Visual Studio Build Tools:
 
 ```cmd
-git clone https://github.com/dimaneuron/rusty
-cd rusty
+git clone https://github.com/dimaneuron/neuro
+cd neuro
 cargo install --locked --path .
-rusty quickstart
+neuro quickstart
 ```
 
 ### Option 4: Scoop (currently stale)
 
-> ⚠️ **The Scoop manifest in the repo is pinned to v0.5.9** (23 patch releases behind master). Until a release-time CI hook bumps it, prefer Option 1 or 3. If you do use Scoop and hit issues, please open a PR against `dist/scoop/rusty.json`.
+> ⚠️ **The Scoop manifest in the repo is pinned to v0.5.9** (23 patch releases behind master). Until a release-time CI hook bumps it, prefer Option 1 or 3. If you do use Scoop and hit issues, please open a PR against `dist/scoop/neuro.json`.
 
 ```
-scoop install rusty     # currently installs an older release; see warning above
-rusty quickstart
+scoop install neuro     # currently installs an older release; see warning above
+neuro quickstart
 ```
 
 ### Option 5: Docker
 
-Rusty publishes a Linux container image at **`ghcr.io/dimaneuron/rusty:latest`** (and `:vX.Y.Z` for tagged releases). On Windows, run it via Docker Desktop or via `sudo apt install docker.io` inside a WSL distro; both work, and the container behaviour is identical.
+Neuro publishes a Linux container image at **`ghcr.io/dimaneuron/neuro:latest`** (and `:vX.Y.Z` for tagged releases). On Windows, run it via Docker Desktop or via `sudo apt install docker.io` inside a WSL distro; both work, and the container behaviour is identical.
 
 Quick start:
 
 ```powershell
-# Persistent volume for config + workspace; Rusty's data dir inside the container is /rusty-data
-docker run -d --name rusty `
+# Persistent volume for config + workspace; Neuro's data dir inside the container is /neuro-data
+docker run -d --name neuro `
   --restart=unless-stopped `
   -p 42617:42617 `
-  -v rusty-data:/rusty-data `
-  ghcr.io/dimaneuron/rusty:latest
+  -v neuro-data:/neuro-data `
+  ghcr.io/dimaneuron/neuro:latest
 
 # Watch the first-run logs
-docker logs -f rusty
+docker logs -f neuro
 
 # Health check (no auth required)
 curl http://localhost:42617/health
@@ -115,51 +115,51 @@ curl http://localhost:42617/health
 # `require_pairing = false`, so by default no pairing code is emitted
 # and `/api/*` accepts requests without auth. To enable pairing,
 # override the config (set `require_pairing = true` in
-# /rusty-data/.rusty/config.toml inside the container) and restart;
+# /neuro-data/.neuro/config.toml inside the container) and restart;
 # a one-time code is then printed to stdout on first start, after which
 # clients POST it to `/pair`:
 curl -X POST http://localhost:42617/pair -H 'X-Pairing-Code: <code-from-logs>'
 ```
 
-**Image facts (verified against `ghcr.io/dimaneuron/rusty:latest`):**
+**Image facts (verified against `ghcr.io/dimaneuron/neuro:latest`):**
 
 - **Base:** `gcr.io/distroless/cc-debian13:nonroot` (release stage; the `dev` stage is `debian:trixie-slim`)
-- **`ENTRYPOINT ["rusty"]`**, `CMD ["daemon"]`: running with no args starts the daemon and gateway
+- **`ENTRYPOINT ["neuro"]`**, `CMD ["daemon"]`: running with no args starts the daemon and gateway
 - **`EXPOSE 42617`**: both the daemon and gateway listen on this port
-- **Data dir:** `/rusty-data` (config: `/rusty-data/.rusty/config.toml`, workspace: `/rusty-data/workspace`). Mount a named volume or bind here for persistence; note this is **not** `/root/.rusty`.
-- **Pairing:** the published image defaults to `require_pairing = false`, so `/api/*` accepts requests without authentication out-of-the-box. When pairing is enabled (set `require_pairing = true` in `/rusty-data/.rusty/config.toml` and restart), the daemon prints a one-time code to stdout on first start, and clients then POST it to `/pair` with the `X-Pairing-Code` header before any authenticated endpoint will respond.
-- **Web dashboard:** bundled and served by default in the published image. The image sets `gateway.web_dist_dir = "/usr/share/rustylabs/web/dist"` and includes the built frontend there, so the gateway serves the SPA fallback out-of-the-box. The assets live **outside** the `/rusty-data` mount point so a `-v …:/rusty-data` volume mount cannot shadow them (ref #6400).
+- **Data dir:** `/neuro-data` (config: `/neuro-data/.neuro/config.toml`, workspace: `/neuro-data/workspace`). Mount a named volume or bind here for persistence; note this is **not** `/root/.neuro`.
+- **Pairing:** the published image defaults to `require_pairing = false`, so `/api/*` accepts requests without authentication out-of-the-box. When pairing is enabled (set `require_pairing = true` in `/neuro-data/.neuro/config.toml` and restart), the daemon prints a one-time code to stdout on first start, and clients then POST it to `/pair` with the `X-Pairing-Code` header before any authenticated endpoint will respond.
+- **Web dashboard:** bundled and served by default in the published image. The image sets `gateway.web_dist_dir = "/usr/share/neurolabs/web/dist"` and includes the built frontend there, so the gateway serves the SPA fallback out-of-the-box. The assets live **outside** the `/neuro-data` mount point so a `-v …:/neuro-data` volume mount cannot shadow them (ref #6400).
 
 Build from source against the bundled Dockerfile:
 
 ```powershell
-git clone https://github.com/dimaneuron/rusty
-cd rusty
-docker build -t rusty:local -f Dockerfile.debian .
+git clone https://github.com/dimaneuron/neuro
+cd neuro
+docker build -t neuro:local -f Dockerfile.debian .
 ```
 
 **Verified on Windows + Docker:**
 
-- **Container behaviour matches Linux.** Pulled and ran `ghcr.io/dimaneuron/rusty:latest` in WSL Debian on Windows 11 build 26200.8313. Image starts cleanly, gateway listens on `:42617`, `/health` returns valid JSON. With `require_pairing = true` set in config and the container restarted, the pairing-code flow on `/pair` also works as documented.
+- **Container behaviour matches Linux.** Pulled and ran `ghcr.io/dimaneuron/neuro:latest` in WSL Debian on Windows 11 build 26200.8313. Image starts cleanly, gateway listens on `:42617`, `/health` returns valid JSON. With `require_pairing = true` set in config and the container restarted, the pairing-code flow on `/pair` also works as documented.
 - **Docker without Docker Desktop.** `wsl --install` to enable WSL2, then `sudo apt install docker.io` inside the WSL distro, gives you the daemon directly; verified to pull and runs the published image without modification.
 
-**Host-side best practices**: general Docker + WSL2 guidance, not rusty-specific runtime claims. Sourced from Microsoft Learn and Docker's own docs where applicable:
+**Host-side best practices**: general Docker + WSL2 guidance, not neuro-specific runtime claims. Sourced from Microsoft Learn and Docker's own docs where applicable:
 
-- **Volume mounts.** Bind-mounting Windows-side paths (`-v C:/Users/...:/rusty-data`) into a Linux container crosses the WSL2 ⇄ Windows filesystem boundary; Microsoft documents the layout and the cross-OS path implications in the [WSL file systems](https://learn.microsoft.com/en-us/windows/wsl/filesystems) reference. Prefer Docker named volumes (`-v rusty-data:/rusty-data`) or store the workspace inside the WSL filesystem (`\\wsl$\Debian\home\...`) for near-native performance.
+- **Volume mounts.** Bind-mounting Windows-side paths (`-v C:/Users/...:/neuro-data`) into a Linux container crosses the WSL2 ⇄ Windows filesystem boundary; Microsoft documents the layout and the cross-OS path implications in the [WSL file systems](https://learn.microsoft.com/en-us/windows/wsl/filesystems) reference. Prefer Docker named volumes (`-v neuro-data:/neuro-data`) or store the workspace inside the WSL filesystem (`\\wsl$\Debian\home\...`) for near-native performance.
 - **Networking.** Default WSL2 networking is NAT'd, so services in the container are reachable from Windows via `localhost:<port>` after `-p` forwarding (verified on Windows 11 + WSL2). If you need to reach the container from another box on the LAN, or run multi-container setups where intra-container DNS matters, switch to mirrored mode per Microsoft's [Mirrored mode networking](https://learn.microsoft.com/en-us/windows/wsl/networking#mirrored-mode-networking) reference, by adding to `%USERPROFILE%\.wslconfig`:
   ```
   [wsl2]
   networkingMode=mirrored
   ```
-- **Daemon under Docker, not Task Scheduler.** Inside the container there is no Windows Task Scheduler. Use Docker's [restart policy](https://docs.docker.com/engine/containers/start-containers-automatically/), `--restart=unless-stopped` as in the example above, for daemon-mode startup. The published image runs as PID 1 / nonroot user; the container *is* the service; don't run `rusty service install` inside it.
-- **Skill sandbox via host Docker socket.** Rusty's skill-execution sandbox can shell out to Docker. If you're running Rusty itself in a container and want skill sandboxing to also use Docker, mount the host Docker socket so child containers run on the host daemon rather than nesting Docker-in-Docker:
+- **Daemon under Docker, not Task Scheduler.** Inside the container there is no Windows Task Scheduler. Use Docker's [restart policy](https://docs.docker.com/engine/containers/start-containers-automatically/), `--restart=unless-stopped` as in the example above, for daemon-mode startup. The published image runs as PID 1 / nonroot user; the container *is* the service; don't run `neuro service install` inside it.
+- **Skill sandbox via host Docker socket.** Neuro's skill-execution sandbox can shell out to Docker. If you're running Neuro itself in a container and want skill sandboxing to also use Docker, mount the host Docker socket so child containers run on the host daemon rather than nesting Docker-in-Docker:
   ```
   # PowerShell / cmd.exe: use a single leading slash.
   # Git Bash / MINGW: use //var/run/docker.sock to bypass MSYS path rewriting.
   -v /var/run/docker.sock:/var/run/docker.sock
   ```
-  Be aware that mounting the Docker socket grants root-equivalent host access to anything inside the container; Docker's [Protect the Docker daemon socket](https://docs.docker.com/engine/security/protect-access/) page covers the trade-off. On Docker Desktop for Windows, the host socket is `\\.\pipe\docker_engine`; the bind-mount syntax above translates correctly. The pattern is general; it has not been benchmarked specifically against rusty's skill sandbox in this doc.
-- **Resource limits.** Docker Desktop on Windows allocates RAM/CPU via `%USERPROFILE%\.wslconfig`, which defaults to half host RAM. The full configuration surface is documented in Microsoft's [Advanced settings configuration in WSL](https://learn.microsoft.com/en-us/windows/wsl/wsl-config) reference. A reasonable starting envelope for a single-user Rusty deployment is:
+  Be aware that mounting the Docker socket grants root-equivalent host access to anything inside the container; Docker's [Protect the Docker daemon socket](https://docs.docker.com/engine/security/protect-access/) page covers the trade-off. On Docker Desktop for Windows, the host socket is `\\.\pipe\docker_engine`; the bind-mount syntax above translates correctly. The pattern is general; it has not been benchmarked specifically against neuro's skill sandbox in this doc.
+- **Resource limits.** Docker Desktop on Windows allocates RAM/CPU via `%USERPROFILE%\.wslconfig`, which defaults to half host RAM. The full configuration surface is documented in Microsoft's [Advanced settings configuration in WSL](https://learn.microsoft.com/en-us/windows/wsl/wsl-config) reference. A reasonable starting envelope for a single-user Neuro deployment is:
   ```
   [wsl2]
   memory=8GB
@@ -178,36 +178,36 @@ If you're using **Option 1**, you don't need the Rust toolchain; the binary is s
 
 ## Running as a service
 
-On Windows, Rusty installs as a **user-scoped scheduled task** named `Rusty Daemon`. There is no Windows Service / LocalSystem option in the current release; the underlying code path always installs a scheduled task, regardless of whether `rusty service install` is run from an elevated or non-elevated shell.
+On Windows, Neuro installs as a **user-scoped scheduled task** named `Neuro Daemon`. There is no Windows Service / LocalSystem option in the current release; the underlying code path always installs a scheduled task, regardless of whether `neuro service install` is run from an elevated or non-elevated shell.
 
 ```cmd
-rusty service install
-rusty service start
+neuro service install
+neuro service start
 ```
 
 This creates a task in Task Scheduler (`taskschd.msc`) under your user account that starts on login. Manage it via:
 
 ```cmd
-rusty service status
-rusty service restart
-rusty service stop
-rusty service logs
+neuro service status
+neuro service restart
+neuro service stop
+neuro service logs
 ```
 
 > **About `--service-init`.** The CLI exposes a `--service-init [auto|systemd|openrc]` flag for cross-platform consistency, but on Windows it is a no-op; the scheduled-task path is always used.
 
-Logs go to `%USERPROFILE%\.rusty\logs\` (specifically, `<config_dir>/logs/` where `<config_dir>` defaults to `%USERPROFILE%\.rusty\`). The scheduled-task wrapper itself, however, lives next to the config file at `%USERPROFILE%\.rusty\rusty-daemon.cmd`. Only the daemon output files (`daemon.stdout.log` / `daemon.stderr.log`) are written under `logs\`.
+Logs go to `%USERPROFILE%\.neuro\logs\` (specifically, `<config_dir>/logs/` where `<config_dir>` defaults to `%USERPROFILE%\.neuro\`). The scheduled-task wrapper itself, however, lives next to the config file at `%USERPROFILE%\.neuro\neuro-daemon.cmd`. Only the daemon output files (`daemon.stdout.log` / `daemon.stderr.log`) are written under `logs\`.
 
-> **Server / multi-user installs.** Native Windows Service / LocalSystem support is on the roadmap but not yet implemented. For now, on a server box, install Rusty under the account that the agent should run as; the scheduled-task path will start it on that user's login. If you need it to start before any user logs in, use **Task Scheduler → Rusty Daemon → Properties → General → "Run whether user is logged on or not."**
+> **Server / multi-user installs.** Native Windows Service / LocalSystem support is on the roadmap but not yet implemented. For now, on a server box, install Neuro under the account that the agent should run as; the scheduled-task path will start it on that user's login. If you need it to start before any user logs in, use **Task Scheduler → Neuro Daemon → Properties → General → "Run whether user is logged on or not."**
 
 ## Update
 
 ### Manual (Option 1 path)
 
-Re-run the PowerShell install block from **Option 1** with the new `$ver`. The new zip overwrites the existing `rusty.exe` in place. Then:
+Re-run the PowerShell install block from **Option 1** with the new `$ver`. The new zip overwrites the existing `neuro.exe` in place. Then:
 
 ```powershell
-rusty service restart
+neuro service restart
 ```
 
 ### `setup.bat`
@@ -215,23 +215,23 @@ rusty service restart
 Re-download the latest release and re-run `setup.bat --prebuilt` (or whichever flag you used originally). Then:
 
 ```cmd
-rusty service restart
+neuro service restart
 ```
 
 ### Scoop
 
 ```
-scoop update rusty       # subject to the staleness caveat above
-rusty service restart
+scoop update neuro       # subject to the staleness caveat above
+neuro service restart
 ```
 
 ### From source
 
 ```cmd
-cd C:\path\to\rusty
+cd C:\path\to\neuro
 git pull
 cargo install --locked --path . --force
-rusty service restart
+neuro service restart
 ```
 
 ## Uninstall
@@ -239,30 +239,30 @@ rusty service restart
 Stop and remove the scheduled task:
 
 ```cmd
-rusty service stop
-rusty service uninstall
+neuro service stop
+neuro service uninstall
 ```
 
 Remove the binary:
 
 ```cmd
 :: Option 1 (manual prebuilt) or setup.bat
-rmdir /s /q "%USERPROFILE%\.rusty\bin"
+rmdir /s /q "%USERPROFILE%\.neuro\bin"
 
 :: Option 3 (cargo install)
-del "%USERPROFILE%\.cargo\bin\rusty.exe"
+del "%USERPROFILE%\.cargo\bin\neuro.exe"
 
 :: Option 4 (Scoop)
-scoop uninstall rusty
+scoop uninstall neuro
 ```
 
 Remove config, workspace, and logs (optional; this deletes conversation history):
 
 ```cmd
-rmdir /s /q "%USERPROFILE%\.rusty"
+rmdir /s /q "%USERPROFILE%\.neuro"
 ```
 
-> The previous version of this doc referenced `%LOCALAPPDATA%\Rusty\`; that path is **not** used by the current release; only `%USERPROFILE%\.rusty\` is.
+> The previous version of this doc referenced `%LOCALAPPDATA%\Neuro\`; that path is **not** used by the current release; only `%USERPROFILE%\.neuro\` is.
 
 ## Gotchas
 
@@ -273,7 +273,7 @@ rmdir /s /q "%USERPROFILE%\.rusty"
 
 - **SmartScreen.** The unsigned binary may trip SmartScreen on first launch from Explorer (double-click). Right-click → Properties → "Unblock" is the standard workaround until we add a signed MSI. Launching from PowerShell or `cmd.exe` typically does not trigger SmartScreen.
 
-- **Task Scheduler stop-at-idle / battery.** By default Windows may terminate scheduled tasks on idle or battery. The installed `Rusty Daemon` task disables these conditions, but if you've installed via an older release you can verify under **Task Scheduler → Rusty Daemon → Properties → Conditions**:
+- **Task Scheduler stop-at-idle / battery.** By default Windows may terminate scheduled tasks on idle or battery. The installed `Neuro Daemon` task disables these conditions, but if you've installed via an older release you can verify under **Task Scheduler → Neuro Daemon → Properties → Conditions**:
   - "Start the task only if the computer is on AC power": unchecked
   - "Stop if the computer switches to battery power": unchecked
   - "Start the task only if the computer is idle for…": unchecked

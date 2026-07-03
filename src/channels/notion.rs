@@ -1,1 +1,1 @@
-pub use rusty_channels::notion::*;
+pub use neuro_channels::notion::*;
