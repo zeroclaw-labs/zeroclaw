@@ -103,6 +103,9 @@ h2 = "0.4"
 zeroclaw-config = { workspace = true, features = ["test-helpers"] }
 rcgen = "0.14"
 tempfile = "3.26"
+# Resolves the dashboard web manifest's relative URLs in tests the way a
+# browser does. Already in the graph through sibling crates.
+url = "2.5"
 # Enables deterministic clock and shared-authority helpers for gateway fixtures;
 # this feature is dev-only and is not part of the shipped gateway.
 zeroclaw-runtime = { workspace = true, features = ["test-util"] }
