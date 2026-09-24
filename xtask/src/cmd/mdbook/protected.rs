@@ -158,10 +158,7 @@ fn protected_terms() -> &'static [String] {
             }
         }
 
-        for channel in neuro_config::schema::Config::default()
-            .channels
-            .channels()
-        {
+        for channel in neuro_config::schema::Config::default().channels.channels() {
             if is_protected_registry_term(channel.name) {
                 terms.insert(channel.name.to_string());
             }
@@ -675,9 +672,7 @@ mod tests {
         let literals = texts(
             "Run `git clone https://github.com/dimaneuron/neuro && cd neuro && source ~/.cargo/env`.",
         );
-        assert!(
-            literals.contains(&"git clone https://github.com/dimaneuron/neuro".to_string())
-        );
+        assert!(literals.contains(&"git clone https://github.com/dimaneuron/neuro".to_string()));
         assert!(literals.contains(&"cd neuro".to_string()));
         assert!(literals.contains(&"source ~/.cargo/env".to_string()));
     }

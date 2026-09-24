@@ -1,14 +1,14 @@
 //! `cargo generate installers` - render install surfaces (setup.bat,
 //! Containerfile, Dockerfiles, packaging, ...) from the canonical spec.
-//! install.sh@HEAD is the behavioral reference. The spec is the single source
-//! of truth; surfaces are derived and drift-checked. Surfaces are registered in
-//! one table so adding one is data, not control flow.
+//! install.sh is hand-authored and downloads prebuilt release binaries from the
+//! mirror, so it has no generated zones and is not a surface here. The spec is
+//! the single source of truth; surfaces are derived and drift-checked. Surfaces
+//! are registered in one table so adding one is data, not control flow.
 
 pub mod container;
 pub mod container_base;
 pub mod docker_tags;
 pub mod flake;
-pub mod install_sh;
 pub mod packaging;
 pub mod setup_bat;
 pub mod spec;
@@ -32,11 +32,6 @@ struct Surface {
 /// The surface registry. Adding a generated surface = one row here.
 fn registry() -> Vec<Surface> {
     vec![
-        Surface {
-            name: "install-sh",
-            file: "install.sh",
-            render: |root, cur| install_sh::render_file(root, cur),
-        },
         Surface {
             name: "setup-bat",
             file: "setup.bat",

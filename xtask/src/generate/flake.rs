@@ -41,8 +41,7 @@ pub fn render_zone(root: &Path) -> anyhow::Result<String> {
         "        # Default feature set: canonical Dist (all channels, no heavyweight).".to_string(),
         "        # Override with `packages.neuro.override { features = [ ... ]; }`.".to_string(),
         format!("        neuroDefaultFeatures = [ {feature_list} ];"),
-        "        buildNeuro = { pname, cargoPkg, features ? neuroDefaultFeatures }:"
-            .to_string(),
+        "        buildNeuro = { pname, cargoPkg, features ? neuroDefaultFeatures }:".to_string(),
         "          (pkgs.makeRustPlatform {".to_string(),
         "            cargo = rustToolchain;".to_string(),
         "            rustc = rustToolchain;".to_string(),

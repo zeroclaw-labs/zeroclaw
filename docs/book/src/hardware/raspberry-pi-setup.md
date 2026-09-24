@@ -20,9 +20,7 @@ Fastest path. No compiler, no swap, no OOM risk.
 
 The script auto-detects your architecture (`aarch64`, `armv7`, or `armv6`) and installs the matching release binary into `$CARGO_HOME/bin/neuro` (defaulting to `~/.cargo/bin/neuro`). Make sure that directory is on your `PATH`.
 
-When the script builds from source instead of taking a prebuilt binary, it also adapts the build to the board's available memory:
-
-{{#include ../_snippets/hardware-lowmem-lto.md}}
+Because the installer downloads a prebuilt binary, there is no compiler, no swap, and no build-time memory pressure on the board.
 
 ### Manual download
 

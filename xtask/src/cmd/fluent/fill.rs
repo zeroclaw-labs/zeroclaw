@@ -1,7 +1,7 @@
 use crate::util::*;
-use std::path::{Path, PathBuf};
 use neuro_api::model_provider::ModelProvider;
 use neuro_providers::ProviderDispatch;
+use std::path::{Path, PathBuf};
 
 const DEFAULT_BATCH_SIZE: usize = 50;
 

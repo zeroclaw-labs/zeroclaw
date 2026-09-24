@@ -105,3 +105,12 @@ target/openapi.json
 /v[0-9]*.toml
 .worktrees/
 .zero-to-5/
+
+# Editor-local agent rules (Cursor)
+.cursor/
+
+# Local release staging
+.release-linux/
+
+# Editor backup copies
+Cargo.toml-E

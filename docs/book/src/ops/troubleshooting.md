@@ -64,19 +64,17 @@ Full per-distro list: [Setup → Linux](../setup/linux.md).
 
 ### Build OOMs on low-RAM hosts
 
-Building Neuro from source is memory-hungry, mostly during the final link. `install.sh` already adapts to this automatically when it builds from source:
+`install.sh` downloads a prebuilt release binary, so it never compiles on the target host and cannot OOM there. This section applies only when you build from source yourself (a custom feature set, a patched tree, or a platform with no published binary).
 
-{{#include ../_snippets/hardware-lowmem-lto.md}}
+Building Neuro from source is memory-hungry, mostly during the final link. If you run out of memory:
 
-If you still run out of memory, or you are not building through `install.sh`:
-
-1. **Use a prebuilt**: `./install.sh --prebuilt` skips the toolchain and downloads from GitHub Releases.
+1. **Use a prebuilt**: `./install.sh` downloads the matching release binary and skips the toolchain entirely.
 2. **Cross-compile on a bigger machine and copy the binary.**
 3. **Pick a lighter build profile**: `cargo build --profile release-fast` (more codegen parallelism, lighter link) or `--profile ci` (thin LTO, fastest/lowest-memory).
 4. **Serialise the build**: `CARGO_BUILD_JOBS=1 cargo build --release --locked`.
 5. **Add swap** (works for RAM, costs disk, check you have both).
 
-For the Raspberry Pi specifics, see [Raspberry Pi setup → build](../hardware/raspberry-pi-setup.md#step-3-build).
+For the Raspberry Pi specifics, see [Raspberry Pi setup](../hardware/raspberry-pi-setup.md).
 
 ### Build is very slow
 

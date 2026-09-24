@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# publish-knopka.sh — upload release artifacts via Tailscale, serve publicly on knopka.click.
+#
+# Upload (Tailscale only, no API key):
+#   ./scripts/publish-knopka.sh
+#   BUILD_LINUX=1 ./scripts/publish-knopka.sh
+#   BUILD_DARWIN=1 ./scripts/publish-knopka.sh   # native macOS host triple
+#
+# Public download (everyone):
+#   curl -fsSL https://api.knopka.click/files/install.sh | bash
+#
+# Override upload endpoint:
+#   KNOPKA_UPLOAD_BASE=http://100.96.221.39/upload ./scripts/publish-knopka.sh
+#
+# The uploaded install.sh bakes NEURO_RELEASE_BASE=https://api.knopka.click/files
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$REPO_ROOT"
+
+# Public URLs (what users and `neuro update` fetch).
+FILES_BASE="${KNOPKA_FILES_BASE:-https://api.knopka.click/files}"
+# Private upload endpoint (Tailscale).
+UPLOAD_BASE="${KNOPKA_UPLOAD_BASE:-http://100.96.221.39/upload}"
+KEY="${KNOPKA_UPLOAD_KEY:-}"
+
+read_workspace_version() {
+  sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1
+}
+
+upload_file() {
+  local local_path="$1"
+  local remote_name="$2"
+  echo "==> Uploading $remote_name"
+  if [[ -n "$KEY" ]]; then
+    curl -fsS -T "$local_path" \
+      -H "X-Upload-Key: $KEY" \
+      "${UPLOAD_BASE}/${remote_name}"
+  else
+    curl -fsS -T "$local_path" "${UPLOAD_BASE}/${remote_name}"
+  fi
+  echo
+  echo "    ${FILES_BASE}/${remote_name}"
+}
+
+init_sha256sums() {
+  if [[ -s "$STAGING/SHA256SUMS" ]]; then
+    return
+  fi
+  if curl -fsSL "${FILES_BASE}/SHA256SUMS" -o "$STAGING/SHA256SUMS" 2>/dev/null; then
+    echo "==> Merged existing SHA256SUMS from ${FILES_BASE}/SHA256SUMS"
+  else
+    : >"$STAGING/SHA256SUMS"
+  fi
+}
+
+add_checksum() {
+  local asset="$1"
+  init_sha256sums
+  grep -v " ${asset}$" "$STAGING/SHA256SUMS" >"$STAGING/SHA256SUMS.tmp" 2>/dev/null || true
+  (
+    cd "$STAGING"
+    sha256sum "$asset" | awk '{print $1"  "$2}' >>SHA256SUMS.tmp
+  )
+  mv "$STAGING/SHA256SUMS.tmp" "$STAGING/SHA256SUMS"
+}
+
+package_release_binary() {
+  local triple="$1"
+  local asset="neuro-${triple}.tar.gz"
+  tar -czf "$STAGING/$asset" -C "$REPO_ROOT/target/release" neuro
+  add_checksum "$asset"
+  upload_file "$STAGING/$asset" "$asset"
+}
+
+build_linux_triple() {
+  local docker_platform="$1"
+  local triple="$2"
+
+  echo "==> Cross-compiling neuro $TAG ($docker_platform → $triple)..."
+  docker run --platform "$docker_platform" --rm -v "$REPO_ROOT":/src -w /src rust:1.96-bookworm \
+    bash -c 'set -euo pipefail; cargo build --release --locked -p neurolabs'
+
+  package_release_binary "$triple"
+}
+
+host_darwin_triple() {
+  local arch
+  arch="$(uname -m)"
+  case "$arch" in
+  arm64 | aarch64) echo "aarch64-apple-darwin" ;;
+  x86_64) echo "x86_64-apple-darwin" ;;
+  *) return 1 ;;
+  esac
+}
+
+build_darwin_host() {
+  local triple
+  triple="$(host_darwin_triple)" || die "Unsupported macOS architecture: $(uname -m)"
+
+  echo "==> Building neuro $TAG ($triple, native)..."
+  cargo build --release --locked -p neurolabs
+  package_release_binary "$triple"
+}
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+VERSION="$(read_workspace_version)"
+TAG="v${VERSION}"
+STAGING="$(mktemp -d)"
+trap 'rm -rf "$STAGING"' EXIT
+
+# install.sh with knopka release base baked in (overridable at runtime).
+{
+  awk -v base="$FILES_BASE" '
+    /^NEURO_RELEASE_BASE=/ {
+      printf "NEURO_RELEASE_BASE=\"${NEURO_RELEASE_BASE:-%s}\"\n", base
+      next
+    }
+    { print }
+  ' "$REPO_ROOT/install.sh"
+} >"$STAGING/install.sh"
+chmod 755 "$STAGING/install.sh"
+
+printf '%s\n' "$TAG" >"$STAGING/latest.txt"
+
+upload_file "$STAGING/install.sh" "install.sh"
+upload_file "$STAGING/latest.txt" "latest.txt"
+
+if [[ "${BUILD_LINUX:-0}" == "1" ]]; then
+  export PATH="${HOME}/.orbstack/bin:${PATH}"
+  : >"$STAGING/SHA256SUMS"
+  build_linux_triple linux/amd64 x86_64-unknown-linux-gnu
+  build_linux_triple linux/arm64 aarch64-unknown-linux-gnu
+  upload_file "$STAGING/SHA256SUMS" "SHA256SUMS"
+fi
+
+if [[ "${BUILD_DARWIN:-0}" == "1" ]]; then
+  [[ "$(uname -s)" == "Darwin" ]] || die "BUILD_DARWIN=1 requires macOS"
+  build_darwin_host
+  upload_file "$STAGING/SHA256SUMS" "SHA256SUMS"
+fi
+
+cat <<EOF
+
+Done.
+  Upload via:  ${UPLOAD_BASE}/<filename>
+  Public URLs: ${FILES_BASE}/<filename>
+  install:     ${FILES_BASE}/install.sh
+  version:     ${FILES_BASE}/latest.txt  (${TAG})
+
+Install (public):
+  curl -fsSL ${FILES_BASE}/install.sh | bash
+
+Or non-interactive:
+  curl -fsSL ${FILES_BASE}/install.sh | bash -s -- --skip-quickstart
+EOF
+
+if [[ "${BUILD_LINUX:-0}" != "1" && "${BUILD_DARWIN:-0}" != "1" ]]; then
+  echo
+  echo "Tip: BUILD_LINUX=1 ./scripts/publish-knopka.sh uploads linux amd64 + arm64 tarballs."
+  echo "     BUILD_DARWIN=1 ./scripts/publish-knopka.sh uploads the native macOS tarball."
+fi

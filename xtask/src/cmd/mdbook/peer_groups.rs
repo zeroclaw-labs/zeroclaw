@@ -700,8 +700,8 @@ fn render_model_provider_catalog_table() -> String {
 /// Nothing here is hand-listed, so it can never drift from the registry or the
 /// config schema.
 fn render_model_provider_fields() -> String {
-    use std::fmt::Write as _;
     use neuro_providers::ModelProviderCategory as C;
+    use std::fmt::Write as _;
     let category_title = |c: C| match c {
         C::Primary => "Primary",
         C::OpenAiCompatible => "OpenAI-compatible",
@@ -1004,9 +1004,7 @@ mod generated_prose_gate {
         .expect("streaming context should render");
 
         assert!(thread.contains("`channels.matrix.&lt;alias&gt;.reply_in_thread`"));
-        assert!(
-            thread.contains("neuro config set channels.matrix.<alias>.reply_in_thread true")
-        );
+        assert!(thread.contains("neuro config set channels.matrix.<alias>.reply_in_thread true"));
         assert!(!thread.contains("`channels.matrix.<alias>.reply_in_thread`"));
         assert!(streaming.contains("`channels.slack.&lt;alias&gt;.stream_drafts`"));
         assert!(
