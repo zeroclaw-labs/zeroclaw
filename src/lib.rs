@@ -216,7 +216,16 @@ Examples:
 #[derive(Subcommand, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ServiceCommands {
     /// Install daemon service unit for auto-start and restart
-    Install,
+    Install {
+        /// Install a root-owned system-scope unit in /etc/systemd/system/
+        /// running as the dedicated `neuro` service account (Linux/systemd only).
+        ///
+        /// Use this on servers: it needs no `loginctl enable-linger` and no
+        /// session bus, so restart works without privilege escalation.
+        /// Requires root.
+        #[arg(long)]
+        system: bool,
+    },
     /// Start daemon service
     Start,
     /// Stop daemon service

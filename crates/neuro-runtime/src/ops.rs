@@ -1302,11 +1302,14 @@ pub async fn create_agent(
 
 /// Restart the Neuro daemon service.
 ///
-/// Queues `systemctl --user restart neuro.service` through `systemd-run` so the
-/// restart job lives **outside** this process's control group. A bare
-/// `systemctl restart` spawned from inside the unit gets SIGTERM mid-stop
-/// (`KillMode=control-group`) and the daemon never comes back — `/restart`
-/// then looks like a no-op.
+/// Queues the restart through `systemd-run` so the job lives **outside** this
+/// process's control group. A bare `systemctl restart` spawned from inside the
+/// unit gets SIGTERM mid-stop (`KillMode=control-group`) and the daemon never
+/// comes back — `/restart` then looks like a no-op.
+///
+/// The scope is probed from disk, not cached: a host running the system-scope
+/// install (`/etc/systemd/system/neuro.service`) is driven through the system
+/// manager, which needs no session bus and no `--user`.
 ///
 /// `--on-active=1s` gives the caller time to finish sending a reply.
 pub fn restart_neuro_async() -> Result<String> {
@@ -1314,26 +1317,43 @@ pub fn restart_neuro_async() -> Result<String> {
     Ok("Restarting Neuro daemon…".into())
 }
 
-/// `systemd-run` argv that schedules a user-scope restart outside the
-/// `neuro.service` cgroup. Kept as a table so tests can lock the contract.
-fn systemd_run_restart_args() -> &'static [&'static str] {
-    &[
-        "--user",
-        "--no-block",
-        "--collect",
-        "--quiet",
-        "--on-active=1s",
-        "--",
-        "systemctl",
-        "--user",
-        "restart",
-        "neuro.service",
-    ]
+/// `systemd-run` argv that schedules a restart outside the `neuro.service`
+/// cgroup. Kept as a table so tests can lock the contract.
+///
+/// `system_scope` selects between the user manager (needs the session bus) and
+/// the system manager (always running).
+fn systemd_run_restart_args(system_scope: bool) -> &'static [&'static str] {
+    if system_scope {
+        &[
+            "--no-block",
+            "--collect",
+            "--quiet",
+            "--on-active=1s",
+            "--",
+            "systemctl",
+            "restart",
+            "neuro.service",
+        ]
+    } else {
+        &[
+            "--user",
+            "--no-block",
+            "--collect",
+            "--quiet",
+            "--on-active=1s",
+            "--",
+            "systemctl",
+            "--user",
+            "restart",
+            "neuro.service",
+        ]
+    }
 }
 
 fn enqueue_neuro_restart() -> Result<()> {
+    let system_scope = crate::service::is_system_scope_install();
     match Command::new("systemd-run")
-        .args(systemd_run_restart_args())
+        .args(systemd_run_restart_args(system_scope))
         .output()
     {
         Ok(out) if out.status.success() => Ok(()),
@@ -1347,27 +1367,25 @@ fn enqueue_neuro_restart() -> Result<()> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // macOS / hosts without systemd-run: best-effort in-process spawn.
-            spawn_systemctl_restart_fallback();
+            spawn_systemctl_restart_fallback(system_scope);
             Ok(())
         }
         Err(e) => Err(e).context("failed to spawn systemd-run"),
     }
 }
 
-fn spawn_systemctl_restart_fallback() {
-    std::thread::spawn(|| {
+fn spawn_systemctl_restart_fallback(system_scope: bool) {
+    std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        if Command::new("systemctl")
-            .args(["--user", "restart", "neuro.service"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {
-            return;
-        }
-        let _ = Command::new("sudo")
-            .args(["-n", "systemctl", "restart", "neuro"])
-            .status();
+        // Never escalate privileges here: the unit is installed either as
+        // `systemctl --user` or as a root-owned system unit, and a mismatched
+        // scope would look for a unit that does not exist and silently fail.
+        let args: &[&str] = if system_scope {
+            &["restart", "neuro.service"]
+        } else {
+            &["--user", "restart", "neuro.service"]
+        };
+        let _ = Command::new("systemctl").args(args).status();
     });
 }
 
@@ -2835,7 +2853,7 @@ mod tests {
 
     #[test]
     fn systemd_run_restart_escapes_the_service_cgroup() {
-        let args = systemd_run_restart_args();
+        let args = systemd_run_restart_args(false);
         assert!(args.contains(&"--user"));
         assert!(args.contains(&"--no-block"));
         assert!(args.contains(&"--on-active=1s"));
@@ -2846,6 +2864,27 @@ mod tests {
         assert_eq!(
             &args[split + 1..],
             ["systemctl", "--user", "restart", "neuro.service"]
+        );
+    }
+
+    /// System-scope hosts must not pass `--user`: the unit lives in
+    /// `/etc/systemd/system/` and is driven by the system manager, which needs
+    /// no session bus. Passing `--user` there would target a unit that does not
+    /// exist and the restart would silently do nothing.
+    #[test]
+    fn systemd_run_restart_omits_user_flag_for_system_scope() {
+        let args = systemd_run_restart_args(true);
+        assert!(
+            !args.contains(&"--user"),
+            "system-scope restart must not target the user manager: {args:?}"
+        );
+        assert!(args.contains(&"--no-block"));
+        assert!(args.contains(&"--on-active=1s"));
+        let split = args.iter().position(|a| *a == "--").expect("payload sep");
+        assert_eq!(
+            &args[split + 1..],
+            ["systemctl", "restart", "neuro.service"],
+            "system-scope payload must call plain systemctl restart"
         );
     }
 

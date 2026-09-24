@@ -125,6 +125,122 @@ fn linux_systemd_unit(config: &Config) -> String {
     format!("{}.service", linux_service_base(config))
 }
 
+/// Path of the root-owned system-scope systemd unit.
+///
+/// This is the single source of truth for "is this host running the
+/// system-scope install?": the scope is resolved by probing this path on
+/// demand, never cached in a struct field or config key.
+const LINUX_SYSTEM_UNIT_PATH: &str = "/etc/systemd/system/neuro.service";
+
+/// System-scope runtime paths, shared by install and the writability probes.
+const LINUX_SYSTEM_CONFIG_DIR: &str = "/etc/neuro";
+const LINUX_SYSTEM_STATE_DIR: &str = "/var/lib/neuro";
+const LINUX_SYSTEM_LOG_DIR: &str = "/var/log/neuro";
+
+/// Which systemd scope the installed unit lives in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinuxSystemdScope {
+    /// `~/.config/systemd/user/neuro.service`, driven by `systemctl --user`.
+    User,
+    /// `/etc/systemd/system/neuro.service`, driven by plain `systemctl`.
+    System,
+}
+
+/// Resolve the active scope by probing the filesystem.
+///
+/// The system unit wins when present: a host that ran
+/// `sudo neuro service install --system` must be managed through the system
+/// manager, because the user-scope unit is not what is running.
+fn linux_systemd_scope() -> LinuxSystemdScope {
+    if Path::new(LINUX_SYSTEM_UNIT_PATH).exists() {
+        LinuxSystemdScope::System
+    } else {
+        LinuxSystemdScope::User
+    }
+}
+
+/// Whether this host is running the root-owned system-scope install.
+///
+/// Resolved by probing [`LINUX_SYSTEM_UNIT_PATH`] on every call — the unit file
+/// on disk is the single source of truth, so this is never cached in a field or
+/// config key. Callers that need the scope (the restart path in `ops`) ask here
+/// rather than carrying their own copy.
+pub fn is_system_scope_install() -> bool {
+    cfg!(target_os = "linux") && linux_systemd_scope() == LinuxSystemdScope::System
+}
+
+/// Hardware access groups granted to the service account, filtered to those
+/// that actually exist on this host.
+///
+/// `SupplementaryGroups=` naming a group that does not exist makes systemd fail
+/// the unit with `status=216/GROUP` before `ExecStart` ever runs, so a plain
+/// server without GPIO/I2C device groups would be unable to start the daemon.
+/// The group database is the source of truth here — we probe it at render time
+/// rather than assuming a fixed set.
+fn linux_system_supplementary_groups() -> Vec<&'static str> {
+    const CANDIDATES: [&str; 3] = ["gpio", "spi", "i2c"];
+    CANDIDATES
+        .into_iter()
+        .filter(|group| group_exists(group))
+        .collect()
+}
+
+/// Whether a group name resolves in the system group database.
+fn group_exists(name: &str) -> bool {
+    // `getent group <name>` exits 0 and prints a row when the group exists.
+    // Absence of `getent` (non-glibc hosts) yields Err, which we treat as
+    // "unknown" and therefore skip the group rather than risk a failed unit.
+    run_capture(Command::new("getent").args(["group", name]))
+        .map(|out| !out.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Generate the system-scope systemd unit (pure function for testability).
+///
+/// Unlike the user-scope unit this one needs no session bus and no linger:
+/// the system manager is always running, so `systemctl restart` works from
+/// inside the daemon without `systemd-run` and without privilege escalation.
+fn render_linux_systemd_system_unit(exe_path: &Path) -> String {
+    let groups = linux_system_supplementary_groups();
+    let supplementary = if groups.is_empty() {
+        String::new()
+    } else {
+        format!("SupplementaryGroups={}\n", groups.join(" "))
+    };
+    format!(
+        r#"[Unit]
+Description=Neuro daemon
+Documentation=https://github.com/dimaneuron/neuro
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=neuro
+Group=neuro
+{supplementary}WorkingDirectory={state_dir}
+ExecStart={exe} --config-dir {config_dir} daemon
+Restart=always
+RestartSec=3
+
+# Headless browsers need a writable HOME for profile and cache directories.
+Environment=HOME={state_dir}
+Environment=RUST_LOG=info
+
+# The daemon never needs to gain privileges; keep the service account contained.
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+"#,
+        supplementary = supplementary,
+        exe = exe_path.display(),
+        config_dir = LINUX_SYSTEM_CONFIG_DIR,
+        state_dir = LINUX_SYSTEM_STATE_DIR,
+    )
+}
+
 fn linux_openrc_service(config: &Config) -> String {
     linux_service_base(config)
 }
@@ -148,11 +264,32 @@ fn ensure_linux_default_install_scope(config: &Config, action: &str) -> Result<(
 }
 
 fn linux_systemd_action_args(config: &Config, action: &str) -> Vec<String> {
-    vec![
-        "--user".to_string(),
-        action.to_string(),
-        linux_systemd_unit(config),
-    ]
+    let mut args = Vec::new();
+    if linux_systemd_scope() == LinuxSystemdScope::User {
+        args.push("--user".to_string());
+    }
+    args.push(action.to_string());
+    args.push(linux_systemd_unit(config));
+    args
+}
+
+/// Arguments for `systemctl daemon-reload`, scoped to where the unit lives.
+///
+/// A system-scope unit is owned by the system manager, so the reload must not
+/// carry `--user`: under `sudo` the caller is root, which has no user manager
+/// (`/run/user/0` does not exist), and `systemctl --user daemon-reload` fails
+/// with "Failed to connect to user scope bus". That failure would abort
+/// `service restart` even though the unit itself restarts fine.
+fn linux_systemd_daemon_reload_args_for_scope(scope: LinuxSystemdScope) -> &'static [&'static str] {
+    if scope == LinuxSystemdScope::System {
+        &["daemon-reload"]
+    } else {
+        &["--user", "daemon-reload"]
+    }
+}
+
+fn linux_systemd_daemon_reload_args() -> &'static [&'static str] {
+    linux_systemd_daemon_reload_args_for_scope(linux_systemd_scope())
 }
 
 fn linux_openrc_action_args(config: &Config, action: &str) -> Vec<String> {
@@ -160,14 +297,17 @@ fn linux_openrc_action_args(config: &Config, action: &str) -> Vec<String> {
 }
 
 fn linux_journalctl_args(config: &Config, lines: usize, follow: bool) -> Vec<String> {
-    let mut args = vec![
-        "--user".to_string(),
+    let mut args = Vec::new();
+    if linux_systemd_scope() == LinuxSystemdScope::User {
+        args.push("--user".to_string());
+    }
+    args.extend([
         "-u".to_string(),
         linux_systemd_unit(config),
         "-n".to_string(),
         lines.to_string(),
         "--no-pager".to_string(),
-    ];
+    ]);
     if follow {
         args.push("-f".to_string());
     }
@@ -214,13 +354,22 @@ fn is_running_linux(config: &Config) -> bool {
         .unwrap_or(false)
 }
 
-pub fn install(config: &Config, init_system: InitSystem) -> Result<()> {
+pub fn install(config: &Config, init_system: InitSystem, system_scope: bool) -> Result<()> {
     if cfg!(target_os = "macos") {
+        if system_scope {
+            bail!(
+                "--system is only supported on Linux with systemd. \
+                 On macOS the launchd agent is installed per-user."
+            );
+        }
         install_macos(config)
     } else if cfg!(target_os = "linux") {
         let resolved = init_system.resolve()?;
-        install_linux(config, resolved)
+        install_linux(config, resolved, system_scope)
     } else if cfg!(target_os = "windows") {
+        if system_scope {
+            bail!("--system is only supported on Linux with systemd.");
+        }
         install_windows(config)
     } else {
         anyhow::bail!("Service management is supported on macOS and Linux only");
@@ -259,11 +408,25 @@ pub fn start(config: &Config, init_system: InitSystem) -> Result<()> {
 fn start_linux(config: &Config, init_system: InitSystem) -> Result<()> {
     match init_system {
         InitSystem::Systemd => {
-            run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
-            run_checked(
-                Command::new("systemctl").args(linux_systemd_action_args(config, "start")),
-            )?;
-            warn_if_systemd_user_linger_disabled();
+            match linux_systemd_scope() {
+                LinuxSystemdScope::User => {
+                    run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
+                    run_checked(
+                        Command::new("systemctl").args(linux_systemd_action_args(config, "start")),
+                    )?;
+                    // Linger keeps the user manager (and therefore the unit) alive
+                    // after logout. The system manager has no such requirement.
+                    if !ensure_systemd_user_linger() {
+                        warn_if_systemd_user_linger_disabled();
+                    }
+                }
+                LinuxSystemdScope::System => {
+                    run_checked(Command::new("systemctl").args(["daemon-reload"]))?;
+                    run_checked(
+                        Command::new("systemctl").args(linux_systemd_action_args(config, "start")),
+                    )?;
+                }
+            }
         }
         InitSystem::Openrc => {
             run_checked(
@@ -347,7 +510,12 @@ pub fn restart(config: &Config, init_system: InitSystem) -> Result<()> {
 fn restart_linux(config: &Config, init_system: InitSystem) -> Result<()> {
     match init_system {
         InitSystem::Systemd => {
-            run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]))?;
+            // daemon-reload must follow the resolved scope. A system-scope unit
+            // lives in the system manager; `--user daemon-reload` would target
+            // the caller's user manager, which does not exist for root under
+            // sudo (no /run/user/0), so the reload would fail and abort the
+            // restart even though the unit itself is perfectly restartable.
+            run_checked(Command::new("systemctl").args(linux_systemd_daemon_reload_args()))?;
             run_checked(
                 Command::new("systemctl").args(linux_systemd_action_args(config, "restart")),
             )?;
@@ -659,12 +827,19 @@ pub fn uninstall(config: &Config, init_system: InitSystem) -> Result<()> {
 fn uninstall_linux(config: &Config, init_system: InitSystem) -> Result<()> {
     match init_system {
         InitSystem::Systemd => {
-            let file = linux_service_file(config)?;
+            let file = match linux_systemd_scope() {
+                LinuxSystemdScope::User => linux_service_file(config)?,
+                LinuxSystemdScope::System => PathBuf::from(LINUX_SYSTEM_UNIT_PATH),
+            };
             if file.exists() {
                 fs::remove_file(&file)
                     .with_context(|| format!("Failed to remove {}", file.display().to_string()))?;
             }
-            let _ = run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]));
+            let reload_args: &[&str] = match linux_systemd_scope() {
+                LinuxSystemdScope::User => &["--user", "daemon-reload"],
+                LinuxSystemdScope::System => &["daemon-reload"],
+            };
+            let _ = run_checked(Command::new("systemctl").args(reload_args));
             println!("✅ Service uninstalled ({})", file.display().to_string());
         }
         InitSystem::Openrc => {
@@ -866,8 +1041,20 @@ fn render_macos_launch_agent_plist(
     )
 }
 
-fn install_linux(config: &Config, init_system: InitSystem) -> Result<()> {
+fn install_linux(config: &Config, init_system: InitSystem, system_scope: bool) -> Result<()> {
     ensure_linux_default_install_scope(config, "install")?;
+
+    if system_scope {
+        return match init_system {
+            InitSystem::Systemd => install_linux_systemd_system(config),
+            InitSystem::Openrc => bail!(
+                "--system is only supported on systemd hosts. \
+                 On OpenRC, `sudo neuro service install` already provisions a \
+                 system-scope service with the dedicated neuro account."
+            ),
+            InitSystem::Auto => unreachable!("Auto should be resolved before this point"),
+        };
+    }
 
     match init_system {
         InitSystem::Systemd => install_linux_systemd(config),
@@ -876,14 +1063,14 @@ fn install_linux(config: &Config, init_system: InitSystem) -> Result<()> {
     }
 }
 
-fn install_linux_systemd(config: &Config) -> Result<()> {
-    let file = linux_service_file(config)?;
-    if let Some(parent) = file.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let exe = std::env::current_exe().context("Failed to resolve current executable")?;
-    let unit = format!(
+/// Render the systemd user unit for the daemon.
+///
+/// `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` are set explicitly (not via
+/// `PassEnvironment=`) because the restart path queues a job with
+/// `systemd-run --user`, which needs the session bus to reach the user manager.
+/// `%U` is a systemd specifier that expands to the unit's UID.
+fn render_linux_systemd_unit(exe: &Path) -> String {
+    format!(
         "[Unit]\n\
          Description=Neuro daemon\n\
          After=network.target\n\
@@ -895,14 +1082,29 @@ fn install_linux_systemd(config: &Config) -> Result<()> {
          RestartSec=3\n\
          # Ensure HOME is set so headless browsers can create profile/cache dirs.\n\
          Environment=HOME=%h\n\
-         # Allow inheriting DISPLAY and XDG_RUNTIME_DIR from the user session\n\
-         # so graphical/headless browsers can function correctly.\n\
-         PassEnvironment=DISPLAY XDG_RUNTIME_DIR\n\
+         # `systemd-run --user` (used by /restart) needs the session bus to reach\n\
+         # the user manager. Without these the restart job cannot be queued from\n\
+         # inside the unit and the daemon never comes back.\n\
+         Environment=XDG_RUNTIME_DIR=/run/user/%U\n\
+         Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus\n\
+         # Allow inheriting DISPLAY from the user session so graphical/headless\n\
+         # browsers can function correctly.\n\
+         PassEnvironment=DISPLAY\n\
          \n\
          [Install]\n\
          WantedBy=default.target\n",
         exe = exe.display()
-    );
+    )
+}
+
+fn install_linux_systemd(config: &Config) -> Result<()> {
+    let file = linux_service_file(config)?;
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let exe = std::env::current_exe().context("Failed to resolve current executable")?;
+    let unit = render_linux_systemd_unit(&exe);
 
     fs::write(&file, unit)?;
     let _ = run_checked(Command::new("systemctl").args(["--user", "daemon-reload"]));
@@ -912,7 +1114,12 @@ fn install_linux_systemd(config: &Config) -> Result<()> {
         file.display().to_string()
     );
     println!("   Start with: neuro service start");
-    warn_if_systemd_user_linger_disabled();
+    // Make the install usable immediately on headless hosts: without lingering
+    // the user manager (and therefore `systemctl --user` and `/restart`) dies
+    // with the login session.
+    if !ensure_systemd_user_linger() {
+        warn_if_systemd_user_linger_disabled();
+    }
     Ok(())
 }
 
@@ -977,8 +1184,21 @@ fn check_neuro_user() -> Result<()> {
                 }
 
                 if home != "/var/lib/neuro" && home != "/nonexistent" {
-                    eprintln!(
-                        "⚠️  Warning: neuro user has home directory '{}' (expected /var/lib/neuro or /nonexistent)",
+                    // A home directory outside the service state dir is not
+                    // cosmetic: the unit sets HOME=/var/lib/neuro and
+                    // WorkingDirectory=/var/lib/neuro, so a mismatched passwd
+                    // home means anything resolving `~` (or a tool honouring
+                    // $HOME from passwd rather than the unit environment) writes
+                    // outside the directory the service account owns. Fail
+                    // loudly with the exact repair command instead of starting
+                    // a service that silently writes to the wrong place.
+                    bail!(
+                        "User 'neuro' exists but has home directory '{}' \
+                         (expected /var/lib/neuro or /nonexistent).\n\
+                         The system-scope unit runs with HOME=/var/lib/neuro, so a \
+                         mismatched passwd home makes the service write outside its \
+                         state directory.\n\
+                         Fix with: sudo usermod -d /var/lib/neuro neuro",
                         home
                     );
                 }
@@ -1274,18 +1494,52 @@ fn ensure_openrc_runtime_dirs_writable(
     Ok(())
 }
 
-/// Warn if the binary path is in a user home directory
-fn warn_if_binary_in_home(exe_path: &Path) {
+/// Reject a binary path that the service account cannot traverse.
+///
+/// A system-scope unit runs as `neuro`, which is not a member of the invoking
+/// user's group. A binary under `/home/<user>` is unreachable when that home is
+/// mode `0750` or `0700` — the default on most distributions — and systemd
+/// fails the unit with `status=203/EXEC` before `ExecStart` ever runs. This was
+/// a real trap caught on a server: the install succeeded, the unit looked
+/// correct, and the service could not start.
+///
+/// For `--system` this is an error, not a warning: the install cannot produce a
+/// working service, so failing now beats leaving a unit that never starts.
+/// The user-scope path keeps the warning, because there the unit runs as the
+/// invoking user, who can traverse their own home.
+fn check_binary_path_for_service_account(exe_path: &Path, system_scope: bool) -> Result<()> {
     let path_str = exe_path.to_string_lossy();
-    if path_str.contains("/home/") || path_str.contains(".cargo/bin") {
-        eprintln!(
-            "⚠️  Warning: Binary path '{}' appears to be in a user home directory.\n\
-             For system-wide OpenRC service, consider installing to /usr/local/bin:\n\
-             sudo cp '{}' /usr/local/bin/neuro",
-            exe_path.display().to_string(),
+    let in_home = path_str.contains("/home/") || path_str.contains(".cargo/bin");
+    if !in_home {
+        return Ok(());
+    }
+
+    if system_scope {
+        bail!(
+            "Binary path '{}' is inside a user home directory, which the 'neuro' \
+             service account cannot traverse.\n\
+             systemd would fail the unit with status=203/EXEC.\n\
+             Install it system-wide first:\n\
+             sudo install -m 0755 '{}' /usr/local/bin/neuro\n\
+             then re-run: sudo /usr/local/bin/neuro service install --system",
+            exe_path.display(),
             exe_path.display()
         );
     }
+
+    eprintln!(
+        "⚠️  Warning: Binary path '{}' appears to be in a user home directory.\n\
+         For system-wide OpenRC service, consider installing to /usr/local/bin:\n\
+         sudo cp '{}' /usr/local/bin/neuro",
+        exe_path.display().to_string(),
+        exe_path.display()
+    );
+    Ok(())
+}
+
+/// Warn if the binary path is in a user home directory
+fn warn_if_binary_in_home(exe_path: &Path) {
+    let _ = check_binary_path_for_service_account(exe_path, false);
 }
 
 /// Generate OpenRC init script content (pure function for testability)
@@ -1491,6 +1745,139 @@ fn install_linux_openrc(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Install a root-owned system-scope systemd unit at
+/// `/etc/systemd/system/neuro.service`, running as the dedicated `neuro`
+/// service account.
+///
+/// This is the server-oriented install path. It needs no `loginctl
+/// enable-linger` and no session bus: the system manager is always running, so
+/// `systemctl restart neuro.service` works from inside the daemon without
+/// `systemd-run` and without privilege escalation.
+fn install_linux_systemd_system(config: &Config) -> Result<()> {
+    if !is_root() {
+        bail!(
+            "System-scope service installation requires root privileges.\n\
+             Please run with sudo: sudo neuro service install --system"
+        );
+    }
+
+    ensure_neuro_user()?;
+
+    let exe = resolve_openrc_executable()?;
+    check_binary_path_for_service_account(&exe, true)?;
+
+    let config_dir = Path::new(LINUX_SYSTEM_CONFIG_DIR);
+    let state_dir = Path::new(LINUX_SYSTEM_STATE_DIR);
+    let log_dir = Path::new(LINUX_SYSTEM_LOG_DIR);
+    let workspace_dir = state_dir.join("workspace");
+
+    // Config directory: root-owned, world-readable, holds config.toml (0600).
+    if !config_dir.exists() {
+        fs::create_dir_all(config_dir)
+            .with_context(|| format!("Failed to create {}", config_dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(config_dir, fs::Permissions::from_mode(0o755)).with_context(
+                || format!("Failed to set permissions on {}", config_dir.display()),
+            )?;
+        }
+        println!("✅ Created directory: {}", config_dir.display());
+    }
+
+    migrate_openrc_runtime_state_if_needed(config_dir)?;
+
+    // State directory: the service account's HOME and working directory.
+    if !state_dir.exists() {
+        fs::create_dir_all(state_dir)
+            .with_context(|| format!("Failed to create {}", state_dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(state_dir, fs::Permissions::from_mode(0o750))
+                .with_context(|| format!("Failed to set permissions on {}", state_dir.display()))?;
+        }
+        println!("✅ Created directory: {}", state_dir.display());
+    }
+
+    if !workspace_dir.exists() {
+        fs::create_dir_all(&workspace_dir)
+            .with_context(|| format!("Failed to create {}", workspace_dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&workspace_dir, fs::Permissions::from_mode(0o750)).with_context(
+                || format!("Failed to set permissions on {}", workspace_dir.display()),
+            )?;
+        }
+        println!("✅ Created directory: {}", workspace_dir.display());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let config_path = config_dir.join("config.toml");
+        if config_path.exists() {
+            fs::set_permissions(&config_path, fs::Permissions::from_mode(0o600)).with_context(
+                || format!("Failed to set permissions on {}", config_path.display()),
+            )?;
+        }
+        let secret_key_path = config_dir.join(".secret_key");
+        if secret_key_path.exists() {
+            fs::set_permissions(&secret_key_path, fs::Permissions::from_mode(0o600)).with_context(
+                || format!("Failed to set permissions on {}", secret_key_path.display()),
+            )?;
+        }
+    }
+
+    chown_recursive_to_neuro(config_dir)?;
+    chown_recursive_to_neuro(state_dir)?;
+
+    let created_log_dir = !log_dir.exists();
+    if created_log_dir {
+        fs::create_dir_all(log_dir)
+            .with_context(|| format!("Failed to create {}", log_dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(log_dir, fs::Permissions::from_mode(0o750))
+                .with_context(|| format!("Failed to set permissions on {}", log_dir.display()))?;
+        }
+    }
+    chown_to_neuro(log_dir)?;
+
+    ensure_openrc_runtime_dirs_writable(config_dir, &workspace_dir, log_dir)?;
+
+    if created_log_dir {
+        println!(
+            "✅ Created directory: {} (owned by neuro:neuro)",
+            log_dir.display()
+        );
+    }
+
+    let unit = render_linux_systemd_system_unit(&exe);
+    let unit_path = Path::new(LINUX_SYSTEM_UNIT_PATH);
+    fs::write(unit_path, unit)
+        .with_context(|| format!("Failed to write {}", unit_path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(unit_path, fs::Permissions::from_mode(0o644))
+            .with_context(|| format!("Failed to set permissions on {}", unit_path.display()))?;
+    }
+
+    run_checked(Command::new("systemctl").args(["daemon-reload"]))?;
+    run_checked(Command::new("systemctl").args(["enable", "neuro.service"]))?;
+
+    println!("✅ Installed system service: {}", LINUX_SYSTEM_UNIT_PATH);
+    println!("   Config path: {}/config.toml", LINUX_SYSTEM_CONFIG_DIR);
+    println!("   Runs as: neuro (system account)");
+    println!("   Start with: sudo neuro service start");
+    let _ = config;
+    Ok(())
+}
+
 fn install_windows(config: &Config) -> Result<()> {
     let exe = std::env::current_exe().context("Failed to resolve current executable")?;
     let base_dir = config
@@ -1574,6 +1961,20 @@ fn linux_service_file(config: &Config) -> Result<PathBuf> {
 }
 
 fn linux_systemd_unit_file(config: &Config) -> Result<PathBuf> {
+    linux_systemd_unit_file_for_scope(config, linux_systemd_scope())
+}
+
+/// Resolve the unit file path for an explicitly supplied scope.
+///
+/// Split out from [`linux_systemd_unit_file`] so both branches are testable
+/// without depending on what happens to be installed on the test host. The
+/// unit file on disk decides the scope (see [`linux_systemd_scope`]), so a
+/// system-scope install must report the system path — reporting the user path
+/// would point operators at a unit that is not the one running.
+fn linux_systemd_unit_file_for_scope(config: &Config, scope: LinuxSystemdScope) -> Result<PathBuf> {
+    if scope == LinuxSystemdScope::System {
+        return Ok(PathBuf::from(LINUX_SYSTEM_UNIT_PATH));
+    }
     let home = directories::UserDirs::new()
         .map(|u| u.home_dir().to_path_buf())
         .context("Could not find home directory")?;
@@ -1687,6 +2088,38 @@ fn warn_if_systemd_user_linger_disabled() {
     }
 }
 
+/// Enable systemd user lingering so the user-scoped unit survives logout and
+/// starts on boot. Best-effort: needs `sudo` (or polkit) and is skipped when
+/// lingering is already on or the platform has no `loginctl`.
+///
+/// Returns `true` when lingering is enabled after the call.
+fn ensure_systemd_user_linger() -> bool {
+    let user = match systemd_user_linger_status() {
+        SystemdUserLinger::Enabled => return true,
+        SystemdUserLinger::Disabled { user } => user,
+        SystemdUserLinger::Unknown => return false,
+    };
+
+    // `loginctl enable-linger` is a privileged operation. Try passwordless
+    // sudo first so unattended installs work; fall back to plain loginctl in
+    // case the caller already has the required polkit privileges.
+    let enabled = Command::new("sudo")
+        .args(["-n", "loginctl", "enable-linger", user.as_str()])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+        || Command::new("loginctl")
+            .args(["enable-linger", user.as_str()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+    if enabled {
+        println!("✅ Enabled systemd user lingering for user {user}");
+    }
+    enabled
+}
+
 // Plain `#[cfg(test)]` is intentional: these pure renderer tests have no
 // integration dependencies and should run in every neuro-runtime test build.
 #[cfg(test)]
@@ -1768,6 +2201,306 @@ mod linux_service_tests {
             config_path: PathBuf::from(path),
             ..Config::default()
         }
+    }
+
+    /// Regression guard for the restart path: `systemd-run --user` (used by
+    /// `/restart`) needs the session bus, so the generated unit must export
+    /// `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`. Without them the
+    /// restart job cannot be queued from inside the unit and the daemon never
+    /// comes back — the failure that previously surfaced as a `sudo` prompt.
+    #[test]
+    fn systemd_unit_exports_session_bus_for_restart() {
+        let unit = render_linux_systemd_unit(Path::new("/usr/local/bin/neuro"));
+
+        assert!(
+            unit.contains("Environment=XDG_RUNTIME_DIR=/run/user/%U"),
+            "unit must export XDG_RUNTIME_DIR so systemd-run --user can reach the user manager"
+        );
+        assert!(
+            unit.contains("Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus"),
+            "unit must export DBUS_SESSION_BUS_ADDRESS so systemd-run --user can connect to the session bus"
+        );
+        assert!(
+            !unit.contains("PassEnvironment=DISPLAY XDG_RUNTIME_DIR"),
+            "XDG_RUNTIME_DIR must be set explicitly, not merely passed through"
+        );
+    }
+
+    #[test]
+    fn systemd_unit_contains_home_and_pass_environment() {
+        let unit = render_linux_systemd_unit(Path::new("/usr/local/bin/neuro"));
+
+        assert!(
+            unit.contains("Environment=HOME=%h"),
+            "systemd unit must set HOME for headless browser support"
+        );
+        assert!(
+            unit.contains("PassEnvironment=DISPLAY"),
+            "systemd unit must pass through display env vars"
+        );
+        assert!(
+            unit.contains("ExecStart=/usr/local/bin/neuro daemon"),
+            "systemd unit must exec the resolved binary in daemon mode"
+        );
+        assert!(
+            unit.contains("WantedBy=default.target"),
+            "systemd unit must be installable into the user default target"
+        );
+    }
+
+    /// The system-scope unit is the server install path: it must run as the
+    /// dedicated `neuro` account, carry the hardware groups, and target the
+    /// system manager's `multi-user.target`.
+    #[test]
+    fn system_unit_runs_as_neuro_service_account() {
+        let unit = render_linux_systemd_system_unit(Path::new("/usr/local/bin/neuro"));
+
+        assert!(
+            unit.contains("User=neuro"),
+            "system unit must run as the dedicated neuro account"
+        );
+        assert!(
+            unit.contains("Group=neuro"),
+            "system unit must set the primary group"
+        );
+        assert!(
+            unit.contains("WantedBy=multi-user.target"),
+            "system unit must be installable into the system multi-user target"
+        );
+    }
+
+    /// `SupplementaryGroups=` naming a group that does not exist makes systemd
+    /// fail the unit with `status=216/GROUP` before `ExecStart` runs. A plain
+    /// server has no `gpio`/`spi`/`i2c` groups, so the rendered unit must only
+    /// ever list groups that resolve in the group database.
+    #[test]
+    fn system_unit_only_lists_groups_that_exist() {
+        let unit = render_linux_systemd_system_unit(Path::new("/usr/local/bin/neuro"));
+
+        let Some(line) = unit
+            .lines()
+            .find(|line| line.starts_with("SupplementaryGroups="))
+        else {
+            // No hardware groups on this host — the directive is omitted
+            // entirely, which is the correct shape for a plain server.
+            return;
+        };
+
+        let listed = line
+            .trim_start_matches("SupplementaryGroups=")
+            .split_whitespace();
+        for group in listed {
+            assert!(
+                group_exists(group),
+                "unit lists group {group:?} which does not exist on this host; \
+                 systemd would fail the unit with status=216/GROUP"
+            );
+        }
+    }
+
+    /// The unit file path reported to operators must follow the resolved scope.
+    /// A system-scope install that reports the user-scope path sends operators
+    /// to a unit that is not the one running — this was a real bug: `service
+    /// status` on a system-scope host printed the user path.
+    #[test]
+    fn systemd_unit_file_follows_resolved_scope() {
+        let config = config_at("/etc/neuro/config.toml");
+
+        let system = linux_systemd_unit_file_for_scope(&config, LinuxSystemdScope::System)
+            .expect("system unit file path");
+        assert_eq!(
+            system,
+            PathBuf::from(LINUX_SYSTEM_UNIT_PATH),
+            "system scope must report the root-owned unit path"
+        );
+
+        let user = linux_systemd_unit_file_for_scope(&config, LinuxSystemdScope::User)
+            .expect("user unit file path");
+        assert!(
+            user.ends_with(".config/systemd/user/neuro.service"),
+            "user scope must report the per-user unit path, got {}",
+            user.display()
+        );
+        assert_ne!(
+            system, user,
+            "the two scopes must not resolve to the same unit file"
+        );
+    }
+
+    /// `daemon-reload` must target the manager that owns the unit.
+    ///
+    /// Regression guard: `restart_linux` hardcoded `--user daemon-reload`. On a
+    /// system-scope install run under sudo, root has no user manager
+    /// (`/run/user/0` does not exist), so the reload failed with "Failed to
+    /// connect to user scope bus" and aborted `service restart` — even though
+    /// the unit itself restarted fine. This was a real bug caught on a server.
+    ///
+    /// Both branches are asserted through the explicit-scope helper so the test
+    /// is deterministic on any host: probing the live scope would only ever
+    /// exercise the branch matching the machine running the tests.
+    #[test]
+    fn daemon_reload_args_follow_resolved_scope() {
+        let system = linux_systemd_daemon_reload_args_for_scope(LinuxSystemdScope::System);
+        assert_eq!(
+            system,
+            ["daemon-reload"],
+            "system scope must reload the system manager, not the user manager"
+        );
+        assert!(
+            !system.contains(&"--user"),
+            "system scope must never pass --user: root has no user manager"
+        );
+
+        let user = linux_systemd_daemon_reload_args_for_scope(LinuxSystemdScope::User);
+        assert_eq!(
+            user,
+            ["--user", "daemon-reload"],
+            "user scope must reload the per-user manager"
+        );
+    }
+
+    /// The reload args must agree with the scope the unit path resolves to.
+    /// A mismatch means `restart` reloads one manager and restarts a unit
+    /// owned by another.
+    #[test]
+    fn daemon_reload_scope_matches_unit_path_scope() {
+        let config = config_at("/etc/neuro/config.toml");
+
+        for scope in [LinuxSystemdScope::System, LinuxSystemdScope::User] {
+            let unit = linux_systemd_unit_file_for_scope(&config, scope).expect("unit path");
+            let args = linux_systemd_daemon_reload_args_for_scope(scope);
+
+            let reloads_system_manager = !args.contains(&"--user");
+            let unit_is_system = unit == PathBuf::from(LINUX_SYSTEM_UNIT_PATH);
+
+            assert_eq!(
+                reloads_system_manager,
+                unit_is_system,
+                "reload args {args:?} disagree with unit path {} for scope {scope:?}",
+                unit.display()
+            );
+        }
+    }
+
+    /// Regression guard for the whole point of the system-scope install: it
+    /// must not depend on the session bus or on linger, because the system
+    /// manager is always running. If either leaks back in, servers regress to
+    /// needing `loginctl enable-linger` and a session bus.
+    #[test]
+    fn system_unit_needs_no_session_bus_or_linger() {
+        let unit = render_linux_systemd_system_unit(Path::new("/usr/local/bin/neuro"));
+
+        assert!(
+            !unit.contains("DBUS_SESSION_BUS_ADDRESS"),
+            "system unit must not depend on the session bus"
+        );
+        assert!(
+            !unit.contains("XDG_RUNTIME_DIR"),
+            "system unit must not depend on the user runtime directory"
+        );
+        assert!(
+            !unit.contains("WantedBy=default.target"),
+            "system unit must not target the user default target"
+        );
+    }
+
+    #[test]
+    fn system_unit_uses_system_paths_and_state_home() {
+        let unit = render_linux_systemd_system_unit(Path::new("/usr/local/bin/neuro"));
+
+        assert!(
+            unit.contains("ExecStart=/usr/local/bin/neuro --config-dir /etc/neuro daemon"),
+            "system unit must point at the system config directory"
+        );
+        assert!(
+            unit.contains("WorkingDirectory=/var/lib/neuro"),
+            "system unit must run from the service state directory"
+        );
+        assert!(
+            unit.contains("Environment=HOME=/var/lib/neuro"),
+            "system unit must give the service account a writable HOME"
+        );
+        assert!(
+            unit.contains("NoNewPrivileges=yes"),
+            "system unit must not be able to gain privileges"
+        );
+    }
+
+    /// The scope is probed from the unit file on disk, so a host with no system
+    /// unit must resolve to the user scope. This is what keeps desktop installs
+    /// on `systemctl --user`.
+    #[test]
+    fn scope_defaults_to_user_when_system_unit_absent() {
+        // The test host has no /etc/systemd/system/neuro.service; assert the
+        // probe agrees rather than hard-coding the expectation.
+        let expected = if Path::new(LINUX_SYSTEM_UNIT_PATH).exists() {
+            LinuxSystemdScope::System
+        } else {
+            LinuxSystemdScope::User
+        };
+        assert_eq!(linux_systemd_scope(), expected);
+        assert_eq!(
+            is_system_scope_install(),
+            expected == LinuxSystemdScope::System
+        );
+    }
+
+    /// User-scope action args must still carry `--user`; system-scope must not.
+    ///
+    /// The scope is probed from disk, so on a host without the system unit this
+    /// asserts the user-scope shape explicitly rather than only checking
+    /// self-consistency (which would pass trivially when both branches agree).
+    #[test]
+    fn systemd_action_args_follow_resolved_scope() {
+        let config = config_at("/home/user/.neuro/config.toml");
+        let args = linux_systemd_action_args(&config, "restart");
+        let has_user_flag = args.contains(&"--user".to_string());
+
+        assert_eq!(
+            has_user_flag,
+            linux_systemd_scope() == LinuxSystemdScope::User,
+            "action args must match the resolved scope: {args:?}"
+        );
+        assert!(args.contains(&"restart".to_string()));
+        assert!(args.contains(&"neuro.service".to_string()));
+
+        // Pin the user-scope shape: `--user` must come first, before the verb.
+        if linux_systemd_scope() == LinuxSystemdScope::User {
+            assert_eq!(
+                args,
+                vec![
+                    "--user".to_string(),
+                    "restart".to_string(),
+                    "neuro.service".to_string()
+                ],
+                "user-scope args must lead with --user"
+            );
+        } else {
+            assert_eq!(
+                args,
+                vec!["restart".to_string(), "neuro.service".to_string()],
+                "system-scope args must not carry --user"
+            );
+        }
+    }
+
+    /// `journalctl` must follow the same scope rule as `systemctl`: `--user`
+    /// only for the user manager.
+    #[test]
+    fn journalctl_args_follow_resolved_scope() {
+        let config = config_at("/home/user/.neuro/config.toml");
+        let args = linux_journalctl_args(&config, 50, false);
+        let has_user_flag = args.contains(&"--user".to_string());
+
+        assert_eq!(
+            has_user_flag,
+            linux_systemd_scope() == LinuxSystemdScope::User,
+            "journalctl args must match the resolved scope: {args:?}"
+        );
+        assert!(args.contains(&"-u".to_string()));
+        assert!(args.contains(&"neuro.service".to_string()));
+        assert!(args.contains(&"50".to_string()));
+        assert!(!args.contains(&"-f".to_string()), "follow must be off");
     }
 
     #[test]
@@ -1923,6 +2656,59 @@ mod linux_service_tests {
             linux_service_file(&config_at("/home/user/.neuro-p100-104/config.toml")).unwrap();
         let path = file.to_string_lossy();
         assert!(path.ends_with(".config/systemd/user/neuro.service"));
+    }
+
+    /// A `--system` install must refuse a binary the service account cannot
+    /// reach. `/home/<user>` is typically `0750`, so `neuro` cannot traverse it
+    /// and systemd fails the unit with `status=203/EXEC` — a real trap caught on
+    /// a server, where the install succeeded and the service never started.
+    #[test]
+    fn system_install_rejects_binary_in_user_home() {
+        let err = check_binary_path_for_service_account(Path::new("/home/admin/neuro"), true)
+            .expect_err("a home-directory binary must be rejected for --system");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("203/EXEC"),
+            "the error must name the failure operators will see, got: {msg}"
+        );
+        assert!(
+            msg.contains("/usr/local/bin/neuro"),
+            "the error must give the repair command, got: {msg}"
+        );
+
+        let cargo =
+            check_binary_path_for_service_account(Path::new("/home/admin/.cargo/bin/neuro"), true);
+        assert!(
+            cargo.is_err(),
+            "a cargo-installed binary is also unreachable"
+        );
+    }
+
+    /// The system-wide path is exactly what `--system` requires, so it must pass.
+    #[test]
+    fn system_install_accepts_system_wide_binary() {
+        for path in [
+            "/usr/local/bin/neuro",
+            "/usr/bin/neuro",
+            "/opt/neuro/bin/neuro",
+        ] {
+            assert!(
+                check_binary_path_for_service_account(Path::new(path), true).is_ok(),
+                "{path} must be accepted for --system"
+            );
+        }
+    }
+
+    /// The user-scope path keeps the warning: there the unit runs as the
+    /// invoking user, who can traverse their own home. Turning this into an
+    /// error would break the existing `~/.cargo/bin` workflow.
+    #[test]
+    fn user_scope_still_allows_binary_in_home() {
+        assert!(
+            check_binary_path_for_service_account(Path::new("/home/admin/.cargo/bin/neuro"), false)
+                .is_ok(),
+            "user scope must keep working from a home directory"
+        );
     }
 }
 
@@ -2080,37 +2866,6 @@ mod tests {
         assert!(
             script.contains("checkpath --directory --owner neuro:neuro"),
             "start_pre must ensure /var/lib/neuro exists with correct ownership"
-        );
-    }
-
-    #[test]
-    fn systemd_unit_contains_home_and_pass_environment() {
-        let unit = "[Unit]\n\
-             Description=Neuro daemon\n\
-             After=network.target\n\
-             \n\
-             [Service]\n\
-             Type=simple\n\
-             ExecStart=/usr/local/bin/neuro daemon\n\
-             Restart=always\n\
-             RestartSec=3\n\
-             # Ensure HOME is set so headless browsers can create profile/cache dirs.\n\
-             Environment=HOME=%h\n\
-             # Allow inheriting DISPLAY and XDG_RUNTIME_DIR from the user session\n\
-             # so graphical/headless browsers can function correctly.\n\
-             PassEnvironment=DISPLAY XDG_RUNTIME_DIR\n\
-             \n\
-             [Install]\n\
-             WantedBy=default.target\n"
-            .to_string();
-
-        assert!(
-            unit.contains("Environment=HOME=%h"),
-            "systemd unit must set HOME for headless browser support"
-        );
-        assert!(
-            unit.contains("PassEnvironment=DISPLAY XDG_RUNTIME_DIR"),
-            "systemd unit must pass through display/runtime env vars"
         );
     }
 

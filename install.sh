@@ -421,6 +421,81 @@ if [ "$SKIP_QUICKSTART" = false ] && [ "$DRY_RUN" != true ] && [ -f "$BIN" ]; th
   fi
 fi
 
+# ── Linux: register the service ───────────────────────────────────
+#
+# Two install shapes, chosen by whether the script runs as root:
+#
+#   * root  → system scope (`--system`): root-owned unit in
+#     /etc/systemd/system/ running as the dedicated `neuro` account. No
+#     `loginctl enable-linger` and no session bus are needed, so `/restart`
+#     works without privilege escalation. This is the server shape.
+#   * user  → user scope: unit in ~/.config/systemd/user/, kept alive with
+#     `loginctl enable-linger`.
+#
+# Doing it here means a fresh install is immediately restartable without
+# manual `loginctl enable-linger` or sudo.
+
+register_linux_service() {
+  [ "$(uname -s)" = "Linux" ] || return 0
+  [ "$DRY_RUN" = true ] && {
+    info "[dry-run] Would register the systemd service"
+    return 0
+  }
+  [ -f "$BIN" ] || return 0
+
+  # Only systemd hosts have a manager to register with.
+  if [ ! -d /run/systemd/system ]; then
+    info "Non-systemd init detected — skipping service registration."
+    info "Start the daemon with: neuro daemon"
+    return 0
+  fi
+
+  if [ "$(id -u)" -eq 0 ]; then
+    register_linux_system_service
+  else
+    register_linux_user_service
+  fi
+}
+
+# Root-owned system unit: survives logout and reboot with no linger, and
+# `/restart` needs no session bus.
+register_linux_system_service() {
+  if "$BIN" service install --system >/dev/null 2>&1; then
+    info "Registered system service (neuro.service, runs as the 'neuro' account)"
+    info "Start it with: sudo neuro service start"
+  else
+    warn "Could not register the system service — run 'sudo neuro service install --system' manually"
+  fi
+}
+
+# Per-user unit: needs lingering so the user manager outlives the login session.
+register_linux_user_service() {
+  if "$BIN" service install >/dev/null 2>&1; then
+    info "Registered systemd user service (neuro.service)"
+  else
+    warn "Could not register the systemd user service — run 'neuro service install' manually"
+    return 0
+  fi
+
+  # `service install` already attempts this; repeat defensively so a failure
+  # there is surfaced with an actionable hint rather than silently swallowed.
+  if command -v loginctl >/dev/null 2>&1; then
+    linger=$(loginctl show-user "$(id -u)" --property=Linger 2>/dev/null | cut -d= -f2)
+    if [ "$linger" = "yes" ]; then
+      info "systemd user lingering already enabled"
+    elif sudo -n loginctl enable-linger "$(id -u)" >/dev/null 2>&1 ||
+      loginctl enable-linger "$(id -u)" >/dev/null 2>&1; then
+      info "Enabled systemd user lingering (service survives logout)"
+    else
+      warn "Could not enable lingering — the service may stop after logout."
+      warn "Run manually: sudo loginctl enable-linger $(id -u)"
+      warn "Or reinstall as root for a system service: sudo neuro service install --system"
+    fi
+  fi
+}
+
+register_linux_service
+
 echo
 if [ -f "$CARGO_HOME/bin/neuro" ] && "$CARGO_HOME/bin/neuro" --help 2>/dev/null | grep -q '\bdaemon\b'; then
   info "Done. Run $(bold "neuro daemon") for the always-on daemon + web dashboard,"

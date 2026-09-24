@@ -10,7 +10,7 @@ pub fn handle_command(
     init_system: InitSystem,
 ) -> Result<()> {
     match command {
-        crate::ServiceCommands::Install => install(config, init_system),
+        crate::ServiceCommands::Install { system } => install(config, init_system, *system),
         crate::ServiceCommands::Start => start(config, init_system),
         crate::ServiceCommands::Stop => stop(config, init_system),
         crate::ServiceCommands::Restart => restart(config, init_system),

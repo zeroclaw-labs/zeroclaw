@@ -108,7 +108,7 @@ On a Raspberry Pi or similar SBC, build with the hardware feature:
 
 </div>
 
-For hardware access without running as root, the service user needs the `gpio`, `spi`, and `i2c` groups. The user-level unit that `neuro service install` writes does not set these; use the system-level Pi unit template at [`scripts/neuro.service`](https://github.com/dimaneuron/neuro/blob/master/scripts/neuro.service), which includes `SupplementaryGroups=gpio spi i2c`. Either way, verify your user is in those groups:
+For hardware access without running as root, the service user needs the `gpio`, `spi`, and `i2c` groups. The user-level unit that `neuro service install` writes does not set these; use `sudo neuro service install --system`, which runs as the dedicated `neuro` account and adds whichever of those groups actually exist on the host to `SupplementaryGroups`. Groups that are absent are omitted rather than named blindly, so the unit does not fail to start on a machine without them. The older system-level Pi template at [`scripts/neuro.service`](https://github.com/dimaneuron/neuro/blob/master/scripts/neuro.service) sets the same groups and remains available for hand-adapted units. Either way, verify your user is in those groups:
 
 <div class="os-tabs-src">
 

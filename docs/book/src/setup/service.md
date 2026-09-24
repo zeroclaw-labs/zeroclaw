@@ -28,8 +28,12 @@ The unit:
 - `Type=simple` with the agent process staying in the foreground
 - `ExecStart={cargo-bin}/neuro daemon`
 - `Restart=always` with `RestartSec=3`
-- `Environment=HOME=%h` and `PassEnvironment=DISPLAY XDG_RUNTIME_DIR` so headless browser tools can create profile/cache dirs and reach the user session
+- `Environment=HOME=%h` so headless browser tools can create profile/cache dirs
+- `Environment=XDG_RUNTIME_DIR=/run/user/%U` and `Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus` so the in-agent `/restart` command can queue a restart job via `systemd-run --user`
+- `PassEnvironment=DISPLAY` so graphical browser tools can reach the user session
 - `WantedBy=default.target`
+
+`neuro service install` also enables lingering for the service user (see below), so a fresh install is restartable and survives logout without any manual step.
 
 ### Manual control (systemd)
 
@@ -61,7 +65,9 @@ journalctl --user -u neuro --since "1h ago"
 
 ### Starting before user login
 
-The CLI only ever writes a user-scoped unit (`systemctl --user`), which by default starts at login and stops at logout. To keep Neuro running on a headless box without an active session, enable lingering for the service user:
+The CLI only ever writes a user-scoped unit (`systemctl --user`), which by default starts at login and stops at logout. To keep Neuro running on a headless box without an active session, lingering must be enabled for the service user.
+
+`neuro service install` and `neuro service start` attempt this automatically (via passwordless `sudo -n loginctl enable-linger`, falling back to plain `loginctl`). If neither has the required privileges, the command prints a warning and you can run it yourself:
 
 <div class="os-tabs-src">
 
@@ -74,7 +80,103 @@ systemctl --user enable --now neuro
 
 </div>
 
-If you need a true system-scope unit (root-owned, `/etc/systemd/system/`, dedicated service account, or hardware groups via `SupplementaryGroups`), the CLI does not generate one; adapt the system-level template at [`scripts/neuro.service`](https://github.com/dimaneuron/neuro/blob/master/scripts/neuro.service) and install it yourself. On OpenRC hosts, `sudo neuro service install` does provision a dedicated `neuro` user and system paths (see below).
+Verify it took effect:
+
+<div class="os-tabs-src">
+
+#### sh
+
+```sh
+loginctl show-user "$USER" --property=Linger   # expect Linger=yes
+```
+
+</div>
+
+Lingering matters for more than boot: without it the user manager exits with your login session, so `systemctl --user` — and therefore the agent's `/restart` command — stops working.
+
+### Restarting the daemon
+
+The agent's `/restart` command does **not** require `sudo`. It queues a detached job with `systemd-run --user`, which restarts `neuro.service` from outside the unit's cgroup (a plain `systemctl --user restart` would be killed mid-flight by `KillMode=control-group`). This works because the generated unit exports `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`.
+
+If `/restart` fails, check:
+
+<div class="os-tabs-src">
+
+#### sh
+
+```sh
+systemctl --user status neuro            # is the user manager reachable?
+loginctl show-user "$USER" --property=Linger
+systemd-run --user --no-block --on-active=1s -- systemctl --user restart neuro.service
+```
+
+</div>
+
+A `Failed to connect to user scope bus` error means the unit predates the current template — re-run `neuro service install` to regenerate it.
+
+## Linux: system scope (servers)
+
+The user-scope install above is the right default for a workstation, but on a server it carries two costs: the user manager must be kept alive with `loginctl enable-linger`, and `/restart` needs a reachable session bus. Both disappear if the unit lives in the system manager instead.
+
+```sh
+sudo neuro service install --system
+sudo neuro service start
+```
+
+This writes a root-owned unit to `/etc/systemd/system/neuro.service` running as the dedicated `neuro` system account:
+
+```ini
+[Service]
+User=neuro
+Group=neuro
+SupplementaryGroups=gpio spi i2c
+WorkingDirectory=/var/lib/neuro
+ExecStart=/usr/local/bin/neuro --config-dir /etc/neuro daemon
+Environment=HOME=/var/lib/neuro
+NoNewPrivileges=yes
+PrivateTmp=yes
+```
+
+Runtime paths differ from the user-scope install:
+
+| | User scope | System scope |
+|---|---|---|
+| Unit | `~/.config/systemd/user/neuro.service` | `/etc/systemd/system/neuro.service` |
+| Config | `~/.neuro/config.toml` | `/etc/neuro/config.toml` |
+| State / `HOME` | user home | `/var/lib/neuro` |
+| Logs | `journalctl --user -u neuro` | `journalctl -u neuro` |
+| Runs as | invoking user | `neuro` system account |
+| Needs linger | yes | **no** |
+| Needs session bus | yes | **no** |
+
+Because the system manager is always running, `/restart` queues a plain `systemctl restart neuro.service` — no `systemd-run --user`, no session bus, no privilege escalation. The CLI detects which scope is active by probing for the system unit file, so `status`, `logs`, `stop`, `restart`, and `uninstall` all follow the installed scope automatically.
+
+`--system` requires root and is systemd-only. On OpenRC hosts, `sudo neuro service install` already provisions a system-scope service with the dedicated `neuro` account, so `--system` is rejected there.
+
+To migrate an existing user-scope install to system scope, run `sudo neuro service install --system`; the installer copies `config.toml` from the invoking user's config directory into `/etc/neuro` when that file does not already exist. Afterwards, remove the old user unit with `neuro service uninstall` (run as the original user, before the system unit exists) or delete `~/.config/systemd/user/neuro.service` and run `systemctl --user daemon-reload`.
+
+### Preconditions the installer enforces
+
+Two conditions are checked before the unit is written, because both produce a service that installs cleanly and then never starts. The installer fails with the repair command rather than leaving a broken unit behind.
+
+**The binary must be reachable by the `neuro` account.** `ExecStart` points at the binary that ran the install. If that binary lives under `/home/<user>` — including `~/.cargo/bin/neuro` — the service account usually cannot traverse the path, because home directories default to mode `0750` or `0700`. systemd then fails the unit with `status=203/EXEC` before `ExecStart` runs. Install system-wide first:
+
+```bash
+sudo install -m 0755 "$(command -v neuro)" /usr/local/bin/neuro
+sudo /usr/local/bin/neuro service install --system
+```
+
+The user-scope install only warns about this, because there the unit runs as the invoking user, who can traverse their own home.
+
+**The `neuro` account's home must be `/var/lib/neuro` or `/nonexistent`.** The unit sets `HOME=/var/lib/neuro` and `WorkingDirectory=/var/lib/neuro`, so a passwd home pointing elsewhere means anything resolving `~` writes outside the directory the service account owns. `useradd -r` on Debian and Ubuntu defaults to `/home/neuro`, which trips this check. Repair with:
+
+```bash
+sudo usermod -d /var/lib/neuro neuro
+```
+
+### Reading the config as an operator
+
+`/etc/neuro/config.toml` is mode `0600` owned by `neuro`, because it holds API keys. A non-root operator therefore cannot read it, and `neuro --config-dir /etc/neuro config list` fails with `Permission denied`. That is expected, not a broken install — prefix the command with `sudo`. Root reads the file through `CAP_DAC_OVERRIDE`, so `sudo neuro --config-dir /etc/neuro config list` works.
 
 ## Linux: OpenRC
 

@@ -16861,6 +16861,22 @@ fn config_dir_creation_error(path: &Path) -> String {
     )
 }
 
+/// Explain a config read failure in terms of the fix, not just the errno.
+///
+/// A system-scope install keeps `config.toml` at mode `0600` owned by the
+/// `neuro` service account, because it holds API keys. An operator who forgets
+/// `sudo` therefore gets a bare `Permission denied (os error 13)` with no hint
+/// that the file is deliberately unreadable to them — this was a real papercut
+/// on a server. Name the path and the likely fix instead.
+fn config_read_error(path: &Path) -> String {
+    format!(
+        "Failed to read config file: {}. If this is a system-scope install, the \
+         file is mode 0600 owned by the 'neuro' service account — re-run with \
+         sudo, or read it as that account.",
+        path.display()
+    )
+}
+
 /// Top-level keys that must always appear in the saved config even
 /// when their value equals the default. `schema_version` is the
 /// migration detector's anchor — dropping it from a freshly-saved
@@ -17411,7 +17427,7 @@ impl Config {
 
             let contents = fs::read_to_string(&config_path)
                 .await
-                .context("Failed to read config file")?;
+                .with_context(|| config_read_error(&config_path))?;
 
             // Deserialize the config with the standard TOML parser.
             //
@@ -21927,6 +21943,23 @@ enabled = true
         assert!(msg.contains("/etc/neuro"));
         assert!(msg.contains("OpenRC"));
         assert!(msg.contains("neuro"));
+    }
+
+    /// A bare `Permission denied` sends operators hunting for a filesystem bug.
+    /// The message must name the path and the actual cause: the file is 0600
+    /// owned by the service account, so `sudo` is the fix.
+    #[test]
+    async fn config_read_error_names_path_and_sudo_hint() {
+        let msg = config_read_error(Path::new("/etc/neuro/config.toml"));
+        assert!(
+            msg.contains("/etc/neuro/config.toml"),
+            "must name the unreadable path, got: {msg}"
+        );
+        assert!(msg.contains("sudo"), "must suggest the fix, got: {msg}");
+        assert!(
+            msg.contains("0600"),
+            "must explain why it is unreadable, got: {msg}"
+        );
     }
 
     #[test]
