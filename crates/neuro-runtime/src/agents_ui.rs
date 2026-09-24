@@ -1,0 +1,2242 @@
+//! Telegram `/agents` — list agents, open a per-agent card (activate the
+//! shared operator bot, bind a dedicated Managed Bot, manage that bot),
+//! onboard new agents through a short interactive wizard, and edit the bot
+//! profile (name / description / short description / avatar).
+//!
+//! Pure builder + parser layer (no HTTP, no config mutation): every function
+//! returns text + an inline keyboard, or parses a `callback_data` string. The
+//! Telegram channel layer (`neuro-channels`) drives the HTTP calls, config
+//! mutation, and wizard state, mirroring `knopka_ui` / `cron::task_ui`.
+
+use crate::ops::{AgentSummary, McpServerRow};
+use neuro_config::schema::BotUiLanguage;
+
+const CALLBACK_PREFIX: &str = "agents:";
+
+/// A rendered `/agents` card: HTML text plus an inline keyboard.
+#[derive(Debug, Clone)]
+pub struct AgentsPage {
+    pub text: String,
+    pub keyboard: serde_json::Value,
+}
+
+/// Decoded `agents:*` inline-keyboard action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentsAction {
+    /// Re-render the agent list.
+    List,
+    /// Open the per-agent card (bind / activate / manage).
+    Card(String),
+    /// Make the given agent active on the operator bot.
+    Activate(String),
+    /// Open the dedicated-bot manage submenu.
+    Manage(String),
+    /// Unbind the dedicated Telegram bot from this agent.
+    Unbind(String),
+    /// Restrict the dedicated bot to its owner (`setManagedBotAccessSettings`).
+    RestrictAccess(String),
+    /// Open the dedicated bot to everyone.
+    UnrestrictAccess(String),
+    /// Rotate the dedicated bot token via the manager Bot API.
+    RotateToken(String),
+    /// Attach an unmatched managed-bot creation to this agent.
+    Assign(String),
+    /// Open the bot-profile submenu for a specific agent (from its card).
+    ProfileFor(String),
+    /// Open the per-agent MCP grant / connect page.
+    Mcp(String),
+    /// Grant or revoke one MCP server for an agent (`alias:server:on|off`).
+    McpToggle {
+        alias: String,
+        server: String,
+        grant: bool,
+    },
+    /// Start OAuth for one MCP server (`alias:server`).
+    McpLogin { alias: String, server: String },
+    /// Grant every configured MCP server to this agent.
+    McpEnable(String),
+    /// Clear this agent's MCP bundles (no servers granted).
+    McpDisable(String),
+    /// Start the new-agent wizard.
+    New,
+    /// New-agent kind: own Telegram bot (bind, no activate).
+    KindDedicated,
+    /// New-agent kind: lives on the operator bot (switchable).
+    KindInteractive,
+    /// Persona choice: use the default personality template.
+    PersonaDefault,
+    /// Persona choice: use a role preset (assistant, seller, ...).
+    PersonaRole(String),
+    /// Persona choice: send a custom SOUL.md as the next message.
+    PersonaCustom,
+    /// Persona choice: quick-create with all defaults.
+    PersonaSkip,
+    /// Optional AGENTS.md: send it as the next message.
+    AgentsMdSet,
+    /// Optional AGENTS.md: skip.
+    AgentsMdSkip,
+    /// Model choice: dotted provider ref, or `keep` for the default.
+    Model(String),
+    /// Abort the wizard.
+    Cancel,
+    /// Open the bot-profile submenu.
+    Profile,
+    /// Profile edit: set the bot name (next message).
+    ProfileSetName,
+    /// Profile edit: set the long description (next message).
+    ProfileSetDescription,
+    /// Profile edit: set the short description (next message).
+    ProfileSetShort,
+    /// Open the avatar submenu (upload / generate / remove).
+    AvatarMenu,
+    /// Profile edit: set the avatar (next photo/animation upload).
+    ProfileSetAvatar,
+    /// Avatar: generate a self-portrait from the agent persona.
+    AvatarGenSelf,
+    /// Avatar: generate from a text prompt (asks for the prompt next).
+    AvatarGenPrompt,
+    /// Profile edit: remove the avatar.
+    ProfileRemoveAvatar,
+}
+
+/// One step of the new-agent wizard / profile editor. Steps prefixed `Await`
+/// expect the operator's next free-text (or photo) message; the rest are
+/// button-driven and must not swallow plain text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WizardStep {
+    SelectKind,
+    AwaitName,
+    SelectPersona,
+    AwaitCustomSoul,
+    SelectAgentsMd,
+    AwaitAgentsMd,
+    SelectModel,
+    AwaitProfileName,
+    AwaitProfileDescription,
+    AwaitProfileShort,
+    AwaitAvatar,
+    AwaitAvatarPrompt,
+}
+
+impl WizardStep {
+    /// Whether this step consumes the operator's next plain-text message.
+    #[must_use]
+    pub fn awaits_text(self) -> bool {
+        matches!(
+            self,
+            WizardStep::AwaitName
+                | WizardStep::AwaitCustomSoul
+                | WizardStep::AwaitAgentsMd
+                | WizardStep::AwaitProfileName
+                | WizardStep::AwaitProfileDescription
+                | WizardStep::AwaitProfileShort
+                | WizardStep::AwaitAvatarPrompt
+        )
+    }
+
+    /// Whether this step consumes the operator's next photo/animation.
+    #[must_use]
+    pub fn awaits_photo(self) -> bool {
+        matches!(self, WizardStep::AwaitAvatar)
+    }
+}
+
+/// Accumulated new-agent draft carried across wizard steps.
+#[derive(Debug, Clone, Default)]
+pub struct NewAgentDraft {
+    pub name: String,
+    /// Custom SOUL.md text; `None` = use the default template.
+    pub soul: Option<String>,
+    /// Custom AGENTS.md text; `None` = use the default template.
+    pub agents_md: Option<String>,
+    /// Dotted model-provider ref; `None` = keep the default.
+    pub model_provider: Option<String>,
+    /// `true` = dedicated Telegram bot; `false` = interactive on the operator bot.
+    /// Source of truth for the in-progress wizard only (not persisted).
+    pub dedicated: Option<bool>,
+    /// Agent alias that profile edits apply to. Empty = the operator-bot
+    /// active agent (list-footer profile flow).
+    pub target_alias: String,
+}
+
+/// Live wizard state stored per chat while onboarding an agent or editing the
+/// bot profile.
+#[derive(Debug, Clone)]
+pub struct AgentWizard {
+    pub step: WizardStep,
+    pub draft: NewAgentDraft,
+}
+
+impl AgentWizard {
+    /// Fresh new-agent wizard: first ask dedicated vs interactive.
+    #[must_use]
+    pub fn new_agent() -> Self {
+        Self {
+            step: WizardStep::SelectKind,
+            draft: NewAgentDraft::default(),
+        }
+    }
+
+    /// Profile-edit wizard awaiting a single value.
+    #[must_use]
+    pub fn profile_edit(step: WizardStep) -> Self {
+        Self::profile_edit_for(step, "")
+    }
+
+    /// Profile-edit wizard targeting a specific agent (card flow).
+    #[must_use]
+    pub fn profile_edit_for(step: WizardStep, target_alias: impl Into<String>) -> Self {
+        Self {
+            step,
+            draft: NewAgentDraft {
+                target_alias: target_alias.into(),
+                ..NewAgentDraft::default()
+            },
+        }
+    }
+}
+
+/// Parse an `agents:*` callback into an [`AgentsAction`].
+pub fn parse_agents_callback(data: &str) -> Option<AgentsAction> {
+    let rest = data.strip_prefix(CALLBACK_PREFIX)?;
+    match rest {
+        "list" | "refresh" => return Some(AgentsAction::List),
+        "new" => return Some(AgentsAction::New),
+        "cancel" => return Some(AgentsAction::Cancel),
+        "profile" => return Some(AgentsAction::Profile),
+        "avatar" => return Some(AgentsAction::AvatarMenu),
+        _ => {}
+    }
+    let (kind, arg) = rest.split_once(':')?;
+    match kind {
+        "card" if !arg.is_empty() => Some(AgentsAction::Card(arg.to_string())),
+        "activate" if !arg.is_empty() => Some(AgentsAction::Activate(arg.to_string())),
+        "manage" if !arg.is_empty() => Some(AgentsAction::Manage(arg.to_string())),
+        "unbind" if !arg.is_empty() => Some(AgentsAction::Unbind(arg.to_string())),
+        "restrict" if !arg.is_empty() => Some(AgentsAction::RestrictAccess(arg.to_string())),
+        "unrestrict" if !arg.is_empty() => Some(AgentsAction::UnrestrictAccess(arg.to_string())),
+        "rotate" if !arg.is_empty() => Some(AgentsAction::RotateToken(arg.to_string())),
+        "assign" if !arg.is_empty() => Some(AgentsAction::Assign(arg.to_string())),
+        "editprofile" if !arg.is_empty() => Some(AgentsAction::ProfileFor(arg.to_string())),
+        "mcp" if !arg.is_empty() => Some(AgentsAction::Mcp(arg.to_string())),
+        "mon" if !arg.is_empty() => Some(AgentsAction::McpEnable(arg.to_string())),
+        "moff" if !arg.is_empty() => Some(AgentsAction::McpDisable(arg.to_string())),
+        "mtg" => {
+            let mut parts = arg.splitn(3, ':');
+            let alias = parts.next().filter(|s| !s.is_empty())?;
+            let server = parts.next().filter(|s| !s.is_empty())?;
+            let grant = match parts.next() {
+                Some("on") => true,
+                Some("off") => false,
+                _ => return None,
+            };
+            Some(AgentsAction::McpToggle {
+                alias: alias.to_string(),
+                server: server.to_string(),
+                grant,
+            })
+        }
+        "mln" => {
+            let (alias, server) = arg.split_once(':')?;
+            if alias.is_empty() || server.is_empty() {
+                return None;
+            }
+            Some(AgentsAction::McpLogin {
+                alias: alias.to_string(),
+                server: server.to_string(),
+            })
+        }
+        "persona" => match arg {
+            "default" => Some(AgentsAction::PersonaDefault),
+            "custom" => Some(AgentsAction::PersonaCustom),
+            "skip" => Some(AgentsAction::PersonaSkip),
+            _ => arg
+                .strip_prefix("role:")
+                .filter(|r| !r.is_empty())
+                .map(|r| AgentsAction::PersonaRole(r.to_string())),
+        },
+        "agmd" => match arg {
+            "set" => Some(AgentsAction::AgentsMdSet),
+            "skip" => Some(AgentsAction::AgentsMdSkip),
+            _ => None,
+        },
+        "model" if !arg.is_empty() => Some(AgentsAction::Model(arg.to_string())),
+        "kind" => match arg {
+            "dedicated" => Some(AgentsAction::KindDedicated),
+            "interactive" => Some(AgentsAction::KindInteractive),
+            _ => None,
+        },
+        "avatar" => match arg {
+            "self" => Some(AgentsAction::AvatarGenSelf),
+            "prompt" => Some(AgentsAction::AvatarGenPrompt),
+            _ => None,
+        },
+        "profile" => match arg {
+            "name" => Some(AgentsAction::ProfileSetName),
+            "desc" => Some(AgentsAction::ProfileSetDescription),
+            "short" => Some(AgentsAction::ProfileSetShort),
+            "avatar" => Some(AgentsAction::ProfileSetAvatar),
+            "rmavatar" => Some(AgentsAction::ProfileRemoveAvatar),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn cb(suffix: &str) -> String {
+    format!("{CALLBACK_PREFIX}{suffix}")
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+// ── Agent list ─────────────────────────────────────────────────────────────
+
+/// Extra context for `/agents` list. Bind / default live on the agent card,
+/// not on this list.
+#[derive(Debug, Clone)]
+pub struct AgentsListOpts {
+    /// False on a dedicated (per-agent) bot — those actions live on the operator.
+    pub allow_activate: bool,
+}
+
+impl Default for AgentsListOpts {
+    fn default() -> Self {
+        Self {
+            allow_activate: true,
+        }
+    }
+}
+
+/// Build the `/agents` list card: one button per agent (opens the card),
+/// plus New / Edit-profile / Refresh controls.
+pub fn build_agents_list(agents: &[AgentSummary], lang: BotUiLanguage) -> AgentsPage {
+    build_agents_list_with(agents, lang, AgentsListOpts::default())
+}
+
+/// `/agents` list: names only; bind and «use as default» are on the card.
+pub fn build_agents_list_with(
+    agents: &[AgentSummary],
+    lang: BotUiLanguage,
+    opts: AgentsListOpts,
+) -> AgentsPage {
+    let l = labels(lang);
+    let allow_activate = opts.allow_activate;
+    let hint = if allow_activate {
+        l.list_hint
+    } else {
+        l.list_hint_dedicated
+    };
+
+    let mut text = format!("{}\n\n", l.list_title);
+    if agents.is_empty() {
+        text.push_str(l.list_empty);
+    } else {
+        for a in agents {
+            let marker = if a.active { "✅ " } else { "▫️ " };
+            let model = if a.model_provider.is_empty() {
+                "—".to_string()
+            } else {
+                html_escape(&a.model_provider)
+            };
+            let bound = if a.bound {
+                format!(" · {}", l.list_bound)
+            } else {
+                String::new()
+            };
+            text.push_str(&format!(
+                "{marker}<b>{}</b> — <code>{}</code>{bound}\n",
+                html_escape(&a.alias),
+                model,
+            ));
+        }
+        text.push_str(&format!("\n{}", hint));
+    }
+
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    for a in agents {
+        let label = if a.active {
+            format!("✅ {}", a.alias)
+        } else {
+            a.alias.clone()
+        };
+        rows.push(vec![serde_json::json!({
+            "text": label,
+            "callback_data": cb(&format!("card:{}", a.alias)),
+        })]);
+    }
+    rows.push(vec![serde_json::json!({
+        "text": l.btn_new,
+        "callback_data": cb("new"),
+    })]);
+    rows.push(vec![serde_json::json!({
+        "text": l.btn_profile,
+        "callback_data": cb("profile"),
+    })]);
+    rows.push(vec![serde_json::json!({
+        "text": l.btn_refresh,
+        "callback_data": cb("refresh"),
+    })]);
+
+    AgentsPage {
+        text,
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+/// Materialized view for one agent's card. Username / URLs are resolved
+/// on-demand by the Telegram layer (never stored in config).
+#[derive(Debug, Clone)]
+pub struct AgentCardView {
+    pub alias: String,
+    pub model_provider: String,
+    pub active_on_operator: bool,
+    /// @username of the dedicated bot, when bound and getMe succeeded.
+    pub bound_username: Option<String>,
+    pub can_manage_bots: bool,
+    /// False on a dedicated (per-agent) bot — activating would steal it.
+    pub allow_activate: bool,
+    /// `https://t.me/newbot/{manager}/{suggested}?name=…` when unbound and
+    /// this bot can manage others.
+    pub newbot_url: Option<String>,
+    /// `https://t.me/{username}` when bound.
+    pub open_url: Option<String>,
+    /// Telegram Mini App URL (`web_app` button) that writes a provider API
+    /// key into config. `None` when no public HTTPS origin, user id, bot
+    /// token, or the user is not allowlisted.
+    pub key_miniapp_url: Option<String>,
+    /// Whether the agent's current provider already has an API key set
+    /// (never the secret itself).
+    pub has_provider_key: bool,
+    /// True when this agent currently holds an MCP grant. The MCP button
+    /// is hidden until then; enable via `/mcp`.
+    pub mcp_granted: bool,
+}
+
+/// Per-agent card: activate / bind / open / manage / profile.
+pub fn build_agent_card(view: &AgentCardView, lang: BotUiLanguage) -> AgentsPage {
+    let l = labels(lang);
+    let alias = html_escape(&view.alias);
+    let model = if view.model_provider.is_empty() {
+        "—".to_string()
+    } else {
+        html_escape(&view.model_provider)
+    };
+    let active = if view.active_on_operator {
+        l.card_active
+    } else {
+        l.card_inactive
+    };
+    let bound = match view.bound_username.as_deref() {
+        Some(u) => format!("{} <code>@{}</code>", l.card_bound, html_escape(u)),
+        None => l.card_unbound.to_string(),
+    };
+
+    let mut text = format!(
+        "🤖 <b>{}</b>\n\n{} <code>{}</code>\n{}\n{}\n",
+        alias, l.card_model, model, active, bound
+    );
+    if !view.can_manage_bots
+        && view.bound_username.is_none()
+        && view.newbot_url.is_none()
+        && view.allow_activate
+    {
+        text.push('\n');
+        text.push_str(l.need_bot_management);
+        text.push('\n');
+    }
+    if view.newbot_url.is_some() {
+        text.push('\n');
+        text.push_str(l.bind_hint);
+        text.push('\n');
+    }
+    if view.allow_activate {
+        text.push('\n');
+        text.push_str(l.card_default_hint);
+        text.push('\n');
+    }
+    text.push('\n');
+    if view.has_provider_key {
+        text.push_str(l.card_key_set);
+    } else {
+        text.push_str(l.card_key_missing);
+    }
+    text.push('\n');
+    if view.key_miniapp_url.is_none() {
+        text.push_str(l.key_need_public_url);
+        text.push('\n');
+    }
+
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    if view.allow_activate {
+        rows.push(vec![serde_json::json!({
+            "text": l.btn_activate,
+            "callback_data": cb(&format!("activate:{}", view.alias)),
+        })]);
+    }
+    if let Some(url) = &view.newbot_url {
+        rows.push(vec![serde_json::json!({
+            "text": l.btn_bind,
+            "url": url,
+        })]);
+    }
+    if let Some(url) = &view.open_url {
+        rows.push(vec![serde_json::json!({
+            "text": l.btn_open_bot,
+            "url": url,
+        })]);
+        rows.push(vec![serde_json::json!({
+            "text": l.btn_manage,
+            "callback_data": cb(&format!("manage:{}", view.alias)),
+        })]);
+    }
+    if let Some(url) = &view.key_miniapp_url {
+        let label = if view.has_provider_key {
+            l.btn_key_change
+        } else {
+            l.btn_key_connect
+        };
+        rows.push(vec![serde_json::json!({
+            "text": label,
+            "web_app": { "url": url },
+        })]);
+    }
+    if view.mcp_granted {
+        rows.push(vec![serde_json::json!({
+            "text": l.btn_mcp,
+            "callback_data": cb(&format!("mcp:{}", view.alias)),
+        })]);
+    }
+    rows.push(vec![serde_json::json!({
+        "text": l.btn_profile,
+        "callback_data": cb(&format!("editprofile:{}", view.alias)),
+    })]);
+    rows.push(vec![serde_json::json!({
+        "text": l.btn_back_to_list,
+        "callback_data": cb("list"),
+    })]);
+
+    AgentsPage {
+        text,
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+/// Per-agent MCP grant / connect page.
+pub fn build_mcp_card(alias: &str, rows: &[McpServerRow], lang: BotUiLanguage) -> AgentsPage {
+    let l = labels(lang);
+    let granted = rows.iter().any(|r| r.granted);
+    let mut text = format!(
+        "{}\n\n{} <b>{}</b>\n{}\n",
+        l.mcp_title,
+        l.profile_active,
+        html_escape(alias),
+        if granted {
+            l.mcp_status_on
+        } else {
+            l.mcp_status_off
+        }
+    );
+    if rows.is_empty() {
+        text.push('\n');
+        text.push_str(l.mcp_empty);
+        text.push('\n');
+    } else {
+        text.push('\n');
+        for row in rows {
+            let mark = if row.granted { "✅" } else { "▫️" };
+            let auth = if row.oauth {
+                if row.signed_in {
+                    l.mcp_signed_in
+                } else {
+                    l.mcp_login_needed
+                }
+            } else if row.needs_secret {
+                if row.has_secret {
+                    l.mcp_secret_set
+                } else {
+                    l.mcp_secret_needed
+                }
+            } else {
+                l.mcp_stdio
+            };
+            text.push_str(&format!(
+                "{mark} <code>{}</code> · {} · {auth}\n",
+                html_escape(&row.name),
+                html_escape(&row.transport)
+            ));
+        }
+        text.push('\n');
+        text.push_str(l.mcp_hint);
+        if !l.mcp_restart_hint.is_empty() {
+            text.push('\n');
+            text.push_str(l.mcp_restart_hint);
+        }
+        text.push('\n');
+    }
+
+    let mut keyboard_rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    if granted {
+        keyboard_rows.push(vec![serde_json::json!({
+            "text": l.btn_mcp_disable,
+            "callback_data": cb(&format!("moff:{alias}")),
+        })]);
+    } else if !rows.is_empty() {
+        keyboard_rows.push(vec![serde_json::json!({
+            "text": l.btn_mcp_enable,
+            "callback_data": cb(&format!("mon:{alias}")),
+        })]);
+    }
+    for row in rows {
+        let toggle = if row.granted {
+            format!("{} {}", l.btn_mcp_revoke, row.name)
+        } else {
+            format!("{} {}", l.btn_mcp_grant, row.name)
+        };
+        let grant = if row.granted { "off" } else { "on" };
+        let mut line = vec![serde_json::json!({
+            "text": toggle.chars().take(48).collect::<String>(),
+            "callback_data": cb(&format!("mtg:{alias}:{}:{grant}", row.name)),
+        })];
+        if row.oauth {
+            line.push(serde_json::json!({
+                "text": l.btn_mcp_connect,
+                "callback_data": cb(&format!("mln:{alias}:{}", row.name)),
+            }));
+        }
+        if let Some(url) = &row.secret_miniapp_url {
+            let label = if row.has_secret {
+                l.btn_mcp_token_change
+            } else {
+                l.btn_mcp_token
+            };
+            line.push(serde_json::json!({
+                "text": label,
+                "web_app": { "url": url },
+            }));
+        } else if row.needs_secret
+            && let Some(hint) = &row.login_hint_url
+        {
+            line.push(serde_json::json!({
+                "text": l.btn_mcp_login_hint,
+                "url": hint,
+            }));
+        }
+        keyboard_rows.push(line);
+        if row.needs_secret
+            && row.secret_miniapp_url.is_some()
+            && let Some(hint) = &row.login_hint_url
+        {
+            keyboard_rows.push(vec![serde_json::json!({
+                "text": l.btn_mcp_login_hint,
+                "url": hint,
+            })]);
+        }
+    }
+    keyboard_rows.push(vec![serde_json::json!({
+        "text": l.btn_back_to_card,
+        "callback_data": cb(&format!("card:{alias}")),
+    })]);
+
+    AgentsPage {
+        text,
+        keyboard: serde_json::json!({ "inline_keyboard": keyboard_rows }),
+    }
+}
+
+/// `/mcp` / `/mcp <name>` HTML body (operator slash, not sent to the model).
+pub fn format_mcp_slash(rows: &[McpServerRow], focus: Option<&str>, lang: BotUiLanguage) -> String {
+    let l = labels(lang);
+    if rows.is_empty() {
+        return format!("{}\n\n{}", l.mcp_title, l.mcp_empty);
+    }
+    if let Some(name) = focus.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(row) = rows.iter().find(|r| r.name.eq_ignore_ascii_case(name)) {
+            let grant = if row.granted {
+                l.mcp_status_on
+            } else {
+                l.mcp_status_off
+            };
+            let auth = if row.oauth {
+                if row.signed_in {
+                    l.mcp_signed_in
+                } else {
+                    l.mcp_login_needed
+                }
+            } else if row.needs_secret {
+                if row.has_secret {
+                    l.mcp_secret_set
+                } else {
+                    l.mcp_secret_needed
+                }
+            } else {
+                l.mcp_stdio
+            };
+            let url = row
+                .url
+                .as_deref()
+                .filter(|u| !u.is_empty())
+                .map(|u| format!("\nURL: <code>{}</code>", html_escape(u)))
+                .unwrap_or_default();
+            let mut focused = format!(
+                "{}\n\n<b>{}</b>\n{} · {}{url}\n{}\n\n{}",
+                l.mcp_title,
+                html_escape(&row.name),
+                html_escape(&row.transport),
+                auth,
+                grant,
+                l.mcp_slash_hint
+            );
+            if !l.mcp_restart_hint.is_empty() {
+                focused.push('\n');
+                focused.push_str(l.mcp_restart_hint);
+            }
+            return focused;
+        }
+        let names = rows
+            .iter()
+            .map(|r| format!("<code>{}</code>", html_escape(&r.name)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!(
+            "{}\n\n⚠️ {}\n{}: {names}",
+            l.mcp_title,
+            html_escape(name),
+            l.mcp_known
+        );
+    }
+    let mut out = format!("{}\n\n", l.mcp_title);
+    for row in rows {
+        let mark = if row.granted { "✅" } else { "▫️" };
+        let auth = if row.oauth {
+            if row.signed_in {
+                l.mcp_signed_in
+            } else {
+                l.mcp_login_needed
+            }
+        } else if row.needs_secret {
+            if row.has_secret {
+                l.mcp_secret_set
+            } else {
+                l.mcp_secret_needed
+            }
+        } else {
+            l.mcp_stdio
+        };
+        out.push_str(&format!(
+            "{mark} <code>{}</code> · {} · {auth}\n",
+            html_escape(&row.name),
+            html_escape(&row.transport)
+        ));
+    }
+    out.push('\n');
+    out.push_str(l.mcp_slash_hint);
+    out
+}
+
+/// Dedicated-bot management submenu.
+pub fn build_manage_card(
+    alias: &str,
+    bound_username: Option<&str>,
+    access_restricted: bool,
+    lang: BotUiLanguage,
+) -> AgentsPage {
+    let l = labels(lang);
+    let bound = match bound_username {
+        Some(u) => format!("<code>@{}</code>", html_escape(u)),
+        None => l.card_bound.to_string(),
+    };
+    let access = if access_restricted {
+        l.manage_access_restricted
+    } else {
+        l.manage_access_open
+    };
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    if access_restricted {
+        rows.push(vec![serde_json::json!({
+            "text": l.btn_unrestrict,
+            "callback_data": cb(&format!("unrestrict:{alias}")),
+        })]);
+    } else {
+        rows.push(vec![serde_json::json!({
+            "text": l.btn_restrict,
+            "callback_data": cb(&format!("restrict:{alias}")),
+        })]);
+    }
+    rows.push(vec![serde_json::json!({
+        "text": l.btn_rotate,
+        "callback_data": cb(&format!("rotate:{alias}")),
+    })]);
+    rows.push(vec![serde_json::json!({
+        "text": l.btn_unbind,
+        "callback_data": cb(&format!("unbind:{alias}")),
+    })]);
+    rows.push(vec![serde_json::json!({
+        "text": l.btn_profile,
+        "callback_data": cb(&format!("editprofile:{alias}")),
+    })]);
+    rows.push(vec![serde_json::json!({
+        "text": l.btn_back_to_card,
+        "callback_data": cb(&format!("card:{alias}")),
+    })]);
+    AgentsPage {
+        text: format!(
+            "{}\n\n{} <b>{}</b>\n{}\n{}",
+            l.manage_title,
+            l.profile_active,
+            html_escape(alias),
+            bound,
+            access
+        ),
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+/// Picker shown when a managed bot is created without a pending card bind.
+pub fn build_assign_card(bot_username: &str, agents: &[String], lang: BotUiLanguage) -> AgentsPage {
+    let l = labels(lang);
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    for alias in agents {
+        rows.push(vec![serde_json::json!({
+            "text": alias,
+            "callback_data": cb(&format!("assign:{alias}")),
+        })]);
+    }
+    rows.push(vec![serde_json::json!({
+        "text": l.btn_cancel,
+        "callback_data": cb("cancel"),
+    })]);
+    AgentsPage {
+        text: format!(
+            "{}\n\n<code>@{}</code>",
+            l.assign_title,
+            html_escape(bot_username)
+        ),
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+fn cancel_row(lang: BotUiLanguage) -> Vec<serde_json::Value> {
+    vec![serde_json::json!({
+        "text": labels(lang).btn_cancel,
+        "callback_data": cb("cancel"),
+    })]
+}
+
+/// Cancel row for free-input prompts — labeled "Cancel input" to make clear it
+/// clears the pending wizard (also reachable via `/stop`).
+fn cancel_input_row(lang: BotUiLanguage) -> Vec<serde_json::Value> {
+    vec![serde_json::json!({
+        "text": labels(lang).btn_cancel_input,
+        "callback_data": cb("cancel"),
+    })]
+}
+
+/// Localized display label for a persona role key.
+#[must_use]
+pub fn role_label(role: &str, lang: BotUiLanguage) -> String {
+    let l = labels(lang);
+    match role {
+        "assistant" => l.role_assistant,
+        "seller" => l.role_seller,
+        "consultant" => l.role_consultant,
+        "marketer" => l.role_marketer,
+        "content_maker" => l.role_content_maker,
+        "support" => l.role_support,
+        other => return other.to_string(),
+    }
+    .to_string()
+}
+
+// ── New-agent wizard ─────────────────────────────────────────────────────────
+
+/// Step 0: dedicated bot vs interactive (switchable on this bot).
+pub fn kind_card(lang: BotUiLanguage) -> AgentsPage {
+    let l = labels(lang);
+    AgentsPage {
+        text: l.kind_prompt.to_string(),
+        keyboard: serde_json::json!({
+            "inline_keyboard": [
+                [{ "text": l.btn_kind_dedicated, "callback_data": cb("kind:dedicated") }],
+                [{ "text": l.btn_kind_interactive, "callback_data": cb("kind:interactive") }],
+                cancel_row(lang),
+            ]
+        }),
+    }
+}
+
+/// Step 1 prompt: ask for the new agent's name (free text).
+pub fn prompt_name(lang: BotUiLanguage) -> AgentsPage {
+    let l = labels(lang);
+    AgentsPage {
+        text: l.prompt_name.to_string(),
+        keyboard: serde_json::json!({ "inline_keyboard": [cancel_input_row(lang)] }),
+    }
+}
+
+/// Step 2 card: choose the persona (role preset / default template / custom /
+/// quick create).
+pub fn persona_card(name: &str, lang: BotUiLanguage) -> AgentsPage {
+    let l = labels(lang);
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    // Role presets, two per row.
+    for chunk in crate::role_personas::role_keys().chunks(2) {
+        rows.push(
+            chunk
+                .iter()
+                .map(|key| {
+                    serde_json::json!({
+                        "text": role_label(key, lang),
+                        "callback_data": cb(&format!("persona:role:{key}")),
+                    })
+                })
+                .collect(),
+        );
+    }
+    rows.push(vec![
+        serde_json::json!({ "text": l.btn_persona_default, "callback_data": cb("persona:default") }),
+    ]);
+    rows.push(vec![
+        serde_json::json!({ "text": l.btn_persona_custom, "callback_data": cb("persona:custom") }),
+    ]);
+    rows.push(vec![
+        serde_json::json!({ "text": l.btn_persona_skip, "callback_data": cb("persona:skip") }),
+    ]);
+    rows.push(cancel_row(lang));
+    AgentsPage {
+        text: format!(
+            "{} <b>{}</b>\n\n{}",
+            l.persona_for,
+            html_escape(name),
+            l.persona_prompt
+        ),
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+/// Prompt for a custom SOUL.md (free text).
+pub fn prompt_custom_soul(lang: BotUiLanguage) -> AgentsPage {
+    let l = labels(lang);
+    AgentsPage {
+        text: l.prompt_soul.to_string(),
+        keyboard: serde_json::json!({ "inline_keyboard": [cancel_input_row(lang)] }),
+    }
+}
+
+/// Step 3 card: optionally set AGENTS.md.
+pub fn agents_md_card(lang: BotUiLanguage) -> AgentsPage {
+    let l = labels(lang);
+    let rows = vec![
+        vec![serde_json::json!({ "text": l.btn_agmd_set, "callback_data": cb("agmd:set") })],
+        vec![serde_json::json!({ "text": l.btn_agmd_skip, "callback_data": cb("agmd:skip") })],
+        cancel_row(lang),
+    ];
+    AgentsPage {
+        text: l.agmd_prompt.to_string(),
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+/// Prompt for AGENTS.md text (free text).
+pub fn prompt_agents_md(lang: BotUiLanguage) -> AgentsPage {
+    let l = labels(lang);
+    AgentsPage {
+        text: l.prompt_agmd.to_string(),
+        keyboard: serde_json::json!({ "inline_keyboard": [cancel_input_row(lang)] }),
+    }
+}
+
+/// Step 4 card: choose the model provider. `providers` is `(dotted_ref, model)`.
+pub fn model_card(providers: &[(String, String)], lang: BotUiLanguage) -> AgentsPage {
+    let l = labels(lang);
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    rows.push(vec![serde_json::json!({
+        "text": l.btn_model_keep,
+        "callback_data": cb("model:keep"),
+    })]);
+    for (reference, model) in providers {
+        let label = if model.is_empty() {
+            reference.clone()
+        } else {
+            format!("{reference} · {model}")
+        };
+        let label: String = label.chars().take(48).collect();
+        rows.push(vec![serde_json::json!({
+            "text": label,
+            "callback_data": cb(&format!("model:{reference}")),
+        })]);
+    }
+    rows.push(cancel_row(lang));
+    AgentsPage {
+        text: l.model_prompt.to_string(),
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+/// Final confirmation card after creating an agent, offering to activate it.
+pub fn created_card(name: &str, lang: BotUiLanguage) -> AgentsPage {
+    let l = labels(lang);
+    let rows = vec![
+        vec![serde_json::json!({
+            "text": l.btn_activate_now,
+            "callback_data": cb(&format!("activate:{name}")),
+        })],
+        vec![serde_json::json!({
+            "text": l.btn_back_to_list,
+            "callback_data": cb("list"),
+        })],
+    ];
+    AgentsPage {
+        text: format!("{} <b>{}</b>", l.created, html_escape(name)),
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+/// Confirmation after creating a dedicated-bot agent: bind URL, no activate.
+pub fn created_dedicated_card(
+    name: &str,
+    bind_url: Option<&str>,
+    lang: BotUiLanguage,
+) -> AgentsPage {
+    let l = labels(lang);
+    let mut text = format!("{} <b>{}</b>\n", l.created, html_escape(name));
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    if let Some(url) = bind_url {
+        text.push('\n');
+        text.push_str(l.bind_hint);
+        rows.push(vec![serde_json::json!({
+            "text": l.btn_bind,
+            "url": url,
+        })]);
+    } else {
+        text.push('\n');
+        text.push_str(l.need_bot_management);
+    }
+    rows.push(vec![serde_json::json!({
+        "text": l.btn_back_to_list,
+        "callback_data": cb("list"),
+    })]);
+    AgentsPage {
+        text,
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+// ── Profile submenu ──────────────────────────────────────────────────────────
+
+/// Bot-profile submenu for the active agent.
+pub fn profile_card(active_alias: &str, lang: BotUiLanguage) -> AgentsPage {
+    let l = labels(lang);
+    let rows = vec![
+        vec![
+            serde_json::json!({ "text": l.btn_profile_name, "callback_data": cb("profile:name") }),
+        ],
+        vec![
+            serde_json::json!({ "text": l.btn_profile_desc, "callback_data": cb("profile:desc") }),
+        ],
+        vec![
+            serde_json::json!({ "text": l.btn_profile_short, "callback_data": cb("profile:short") }),
+        ],
+        vec![serde_json::json!({ "text": l.btn_profile_avatar, "callback_data": cb("avatar") })],
+        vec![serde_json::json!({ "text": l.btn_back_to_list, "callback_data": cb("list") })],
+    ];
+    AgentsPage {
+        text: format!(
+            "{}\n\n{} <b>{}</b>",
+            l.profile_title,
+            l.profile_active,
+            html_escape(active_alias)
+        ),
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+/// Avatar submenu: upload / generate self-portrait / generate by prompt /
+/// remove / back to the profile menu.
+pub fn avatar_card(active_alias: &str, lang: BotUiLanguage) -> AgentsPage {
+    let l = labels(lang);
+    let rows = vec![
+        vec![
+            serde_json::json!({ "text": l.btn_avatar_upload, "callback_data": cb("profile:avatar") }),
+        ],
+        vec![
+            serde_json::json!({ "text": l.btn_avatar_gen_self, "callback_data": cb("avatar:self") }),
+        ],
+        vec![
+            serde_json::json!({ "text": l.btn_avatar_gen_prompt, "callback_data": cb("avatar:prompt") }),
+        ],
+        vec![
+            serde_json::json!({ "text": l.btn_profile_rmavatar, "callback_data": cb("profile:rmavatar") }),
+        ],
+        vec![serde_json::json!({ "text": l.btn_back_to_profile, "callback_data": cb("profile") })],
+    ];
+    AgentsPage {
+        text: format!(
+            "{}\n\n{} <b>{}</b>",
+            l.avatar_title,
+            l.profile_active,
+            html_escape(active_alias)
+        ),
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+/// Prompt for a free-text image prompt (generate avatar by prompt).
+pub fn prompt_avatar_prompt(lang: BotUiLanguage) -> AgentsPage {
+    simple_prompt(labels(lang).prompt_avatar_prompt, lang)
+}
+
+/// Simple free-text prompt bodies for profile edits (with a Cancel button).
+pub fn prompt_profile_name(lang: BotUiLanguage) -> AgentsPage {
+    simple_prompt(labels(lang).prompt_profile_name, lang)
+}
+pub fn prompt_profile_description(lang: BotUiLanguage) -> AgentsPage {
+    simple_prompt(labels(lang).prompt_profile_desc, lang)
+}
+pub fn prompt_profile_short(lang: BotUiLanguage) -> AgentsPage {
+    simple_prompt(labels(lang).prompt_profile_short, lang)
+}
+pub fn prompt_avatar(lang: BotUiLanguage) -> AgentsPage {
+    simple_prompt(labels(lang).prompt_avatar, lang)
+}
+
+fn simple_prompt(text: &str, lang: BotUiLanguage) -> AgentsPage {
+    AgentsPage {
+        text: text.to_string(),
+        keyboard: serde_json::json!({ "inline_keyboard": [cancel_input_row(lang)] }),
+    }
+}
+
+/// Localized one-line acknowledgements for terminal wizard outcomes.
+pub fn ack_activated(name: &str, lang: BotUiLanguage) -> String {
+    format!(
+        "{} <b>{}</b>",
+        labels(lang).ack_activated,
+        html_escape(name)
+    )
+}
+pub fn ack_cancelled(lang: BotUiLanguage) -> String {
+    labels(lang).ack_cancelled.to_string()
+}
+pub fn ack_profile_updated(lang: BotUiLanguage) -> String {
+    labels(lang).ack_profile_updated.to_string()
+}
+/// Progress notice shown while an avatar is being generated.
+pub fn avatar_generating(lang: BotUiLanguage) -> String {
+    labels(lang).avatar_generating.to_string()
+}
+/// Acknowledgement after a new avatar is applied.
+pub fn ack_avatar_updated(lang: BotUiLanguage) -> String {
+    labels(lang).ack_avatar_updated.to_string()
+}
+/// Error shown when `[image_gen]` is not configured for avatar generation.
+pub fn err_no_image_gen(lang: BotUiLanguage) -> String {
+    labels(lang).err_no_image_gen.to_string()
+}
+/// Caption for the editable SOUL.md example document.
+pub fn soul_example_caption(lang: BotUiLanguage) -> String {
+    labels(lang).soul_example_caption.to_string()
+}
+/// Caption for the editable AGENTS.md example document.
+pub fn agents_md_example_caption(lang: BotUiLanguage) -> String {
+    labels(lang).agents_md_example_caption.to_string()
+}
+pub fn err_name_taken(name: &str, lang: BotUiLanguage) -> String {
+    format!(
+        "{} <b>{}</b>",
+        labels(lang).err_name_taken,
+        html_escape(name)
+    )
+}
+pub fn ack_bound(name: &str, username: &str, lang: BotUiLanguage) -> String {
+    format!(
+        "{} <b>{}</b> — <code>@{}</code>",
+        labels(lang).ack_bound,
+        html_escape(name),
+        html_escape(username)
+    )
+}
+pub fn ack_unbound(name: &str, lang: BotUiLanguage) -> String {
+    format!("{} <b>{}</b>", labels(lang).ack_unbound, html_escape(name))
+}
+pub fn ack_rotated(lang: BotUiLanguage) -> String {
+    labels(lang).ack_rotated.to_string()
+}
+pub fn ack_restricted(lang: BotUiLanguage) -> String {
+    labels(lang).ack_restricted.to_string()
+}
+pub fn ack_unrestricted(lang: BotUiLanguage) -> String {
+    labels(lang).ack_unrestricted.to_string()
+}
+pub fn err_dedicated_activate(owner: &str, lang: BotUiLanguage) -> String {
+    format!(
+        "{} <b>{}</b>",
+        labels(lang).err_dedicated_activate,
+        html_escape(owner)
+    )
+}
+
+// ── Localization ─────────────────────────────────────────────────────────────
+
+struct Labels {
+    list_title: &'static str,
+    list_empty: &'static str,
+    list_hint: &'static str,
+    list_hint_dedicated: &'static str,
+    list_bound: &'static str,
+    btn_new: &'static str,
+    btn_profile: &'static str,
+    btn_refresh: &'static str,
+    btn_activate: &'static str,
+    btn_bind: &'static str,
+    btn_open_bot: &'static str,
+    btn_manage: &'static str,
+    btn_unbind: &'static str,
+    btn_restrict: &'static str,
+    btn_unrestrict: &'static str,
+    btn_rotate: &'static str,
+    btn_back_to_card: &'static str,
+    btn_mcp: &'static str,
+    mcp_title: &'static str,
+    mcp_empty: &'static str,
+    mcp_status_on: &'static str,
+    mcp_status_off: &'static str,
+    mcp_stdio: &'static str,
+    mcp_signed_in: &'static str,
+    mcp_login_needed: &'static str,
+    mcp_secret_needed: &'static str,
+    mcp_secret_set: &'static str,
+    mcp_hint: &'static str,
+    mcp_slash_hint: &'static str,
+    mcp_known: &'static str,
+    mcp_restart_hint: &'static str,
+    btn_mcp_enable: &'static str,
+    btn_mcp_disable: &'static str,
+    btn_mcp_grant: &'static str,
+    btn_mcp_revoke: &'static str,
+    btn_mcp_connect: &'static str,
+    btn_mcp_token: &'static str,
+    btn_mcp_token_change: &'static str,
+    btn_mcp_login_hint: &'static str,
+    btn_key_connect: &'static str,
+    btn_key_change: &'static str,
+    card_key_set: &'static str,
+    card_key_missing: &'static str,
+    key_need_public_url: &'static str,
+    card_model: &'static str,
+    card_active: &'static str,
+    card_inactive: &'static str,
+    card_bound: &'static str,
+    card_unbound: &'static str,
+    need_bot_management: &'static str,
+    bind_hint: &'static str,
+    card_default_hint: &'static str,
+    manage_title: &'static str,
+    manage_access_restricted: &'static str,
+    manage_access_open: &'static str,
+    assign_title: &'static str,
+    btn_cancel: &'static str,
+    btn_cancel_input: &'static str,
+    kind_prompt: &'static str,
+    btn_kind_dedicated: &'static str,
+    btn_kind_interactive: &'static str,
+    prompt_name: &'static str,
+    persona_for: &'static str,
+    persona_prompt: &'static str,
+    btn_persona_default: &'static str,
+    btn_persona_custom: &'static str,
+    btn_persona_skip: &'static str,
+    role_assistant: &'static str,
+    role_seller: &'static str,
+    role_consultant: &'static str,
+    role_marketer: &'static str,
+    role_content_maker: &'static str,
+    role_support: &'static str,
+    prompt_soul: &'static str,
+    soul_example_caption: &'static str,
+    agents_md_example_caption: &'static str,
+    agmd_prompt: &'static str,
+    btn_agmd_set: &'static str,
+    btn_agmd_skip: &'static str,
+    prompt_agmd: &'static str,
+    model_prompt: &'static str,
+    btn_model_keep: &'static str,
+    created: &'static str,
+    btn_activate_now: &'static str,
+    btn_back_to_list: &'static str,
+    profile_title: &'static str,
+    profile_active: &'static str,
+    btn_profile_name: &'static str,
+    btn_profile_desc: &'static str,
+    btn_profile_short: &'static str,
+    btn_profile_avatar: &'static str,
+    btn_profile_rmavatar: &'static str,
+    btn_back_to_profile: &'static str,
+    avatar_title: &'static str,
+    btn_avatar_upload: &'static str,
+    btn_avatar_gen_self: &'static str,
+    btn_avatar_gen_prompt: &'static str,
+    prompt_profile_name: &'static str,
+    prompt_profile_desc: &'static str,
+    prompt_profile_short: &'static str,
+    prompt_avatar: &'static str,
+    prompt_avatar_prompt: &'static str,
+    avatar_generating: &'static str,
+    ack_activated: &'static str,
+    ack_cancelled: &'static str,
+    ack_profile_updated: &'static str,
+    ack_avatar_updated: &'static str,
+    ack_bound: &'static str,
+    ack_unbound: &'static str,
+    ack_rotated: &'static str,
+    ack_restricted: &'static str,
+    ack_unrestricted: &'static str,
+    err_name_taken: &'static str,
+    err_no_image_gen: &'static str,
+    err_dedicated_activate: &'static str,
+}
+
+fn labels(lang: BotUiLanguage) -> Labels {
+    match lang {
+        BotUiLanguage::Ru => Labels {
+            list_title: "🤖 <b>Агенты</b>",
+            list_empty: "Пока нет агентов. Нажмите «➕ Новый агент», чтобы создать первого.",
+            list_hint: "Нажмите на агента — в карточке: привязать бота и «по умолчанию» (имя + аватар).",
+            list_hint_dedicated: "Это отдельный бот агента. Привязка и «по умолчанию» — в основном боте.",
+            list_bound: "бот привязан",
+            btn_new: "➕ Новый агент",
+            btn_profile: "🪪 Профиль бота",
+            btn_refresh: "🔄 Обновить",
+            btn_activate: "⭐ По умолчанию · имя + аватар",
+            btn_bind: "🔗 Привязать бота",
+            btn_open_bot: "💬 Открыть бота",
+            btn_manage: "⚙️ Управлять ботом",
+            btn_unbind: "🔓 Отвязать бота",
+            btn_restrict: "🔒 Только владелец",
+            btn_unrestrict: "🔓 Открыть всем",
+            btn_rotate: "🔄 Сменить токен",
+            btn_back_to_card: "◀️ К агенту",
+            btn_mcp: "🔌 MCP",
+            mcp_title: "🔌 <b>MCP</b>",
+            mcp_empty: "Нет MCP-серверов (каталог пуст и в конфиге ничего нет).",
+            mcp_status_on: "✅ Доступ к MCP включён",
+            mcp_status_off: "▫️ Доступ к MCP выключен",
+            mcp_stdio: "stdio",
+            mcp_signed_in: "вход выполнен",
+            mcp_login_needed: "нужен вход",
+            mcp_secret_needed: "нужен токен",
+            mcp_secret_set: "токен задан",
+            mcp_hint: "Вкл/выкл — грант этому агенту. Секрет общий на хост. /mcp включает без рестарта.",
+            mcp_slash_hint: "Вкл/выкл: /mcp. HTTP OAuth: /mcp &lt;имя&gt;. Stdio: токен на карточке /mcp.",
+            mcp_known: "Известные серверы",
+            mcp_restart_hint: "",
+            btn_mcp_enable: "✅ Включить MCP",
+            btn_mcp_disable: "🚫 Выключить MCP",
+            btn_mcp_grant: "✅",
+            btn_mcp_revoke: "🚫",
+            btn_mcp_connect: "🔗 Войти",
+            btn_mcp_token: "🔑 Токен",
+            btn_mcp_token_change: "🔑 Сменить токен",
+            btn_mcp_login_hint: "📲 Получить токен",
+            btn_key_connect: "🔑 Подключить ключ",
+            btn_key_change: "🔑 Сменить ключ",
+            card_key_set: "🔑 Ключ задан (в конфиг не светится)",
+            card_key_missing: "🔑 Ключ не задан — по умолчанию Knopka (api.knopka.click)",
+            key_need_public_url: "⚠️ Чтобы открыть форму с телефона, задай <code>mcp.oauth_public_base_url</code> (публичный домен этой машины, http или https). BotFather не нужен.",
+            card_model: "Модель:",
+            card_active: "✅ Активен на этом боте",
+            card_inactive: "▫️ Не активен на этом боте",
+            card_bound: "🔗 Свой бот:",
+            card_unbound: "▫️ Свой бот не привязан",
+            need_bot_management: "⚠️ Чтобы привязать бота, в @BotFather Mini App включите <b>Bot Management Mode</b> для этого бота.",
+            bind_hint: "🔗 «Привязать бота» — Telegram откроет создание бота. После подтверждения он станет ботом этого агента.",
+            card_default_hint: "⭐ «По умолчанию» — этот бот берёт имя и аватарку агента.",
+            manage_title: "⚙️ <b>Управление ботом</b>",
+            manage_access_restricted: "Доступ: только владелец",
+            manage_access_open: "Доступ: все",
+            assign_title: "🔗 Бот создан. К какому агенту привязать?",
+            btn_cancel: "✖️ Отмена",
+            btn_cancel_input: "✖️ Отменить ввод",
+            kind_prompt: "Как будет жить новый агент?\n\n🤖 <b>Отдельный бот</b> — свой Telegram-бот. Активировать на этом не нужно.\n🔀 <b>Интерактивный</b> — на этом боте, переключается кнопкой «По умолчанию».",
+            btn_kind_dedicated: "🤖 Отдельный бот",
+            btn_kind_interactive: "🔀 Интерактивный (переключаемый)",
+            prompt_name: "✍️ Пришлите <b>имя</b> нового агента одним сообщением.",
+            persona_for: "🧬 Персона для",
+            persona_prompt: "Выберите роль или задайте характер (SOUL.md):",
+            btn_persona_default: "📄 Шаблон по умолчанию",
+            btn_persona_custom: "✍️ Свой SOUL.md",
+            btn_persona_skip: "⏭ Быстрое создание",
+            role_assistant: "🤝 Ассистент",
+            role_seller: "🛒 Продавец",
+            role_consultant: "💡 Консультант",
+            role_marketer: "📣 Маркетолог",
+            role_content_maker: "🎬 Контент-мейкер",
+            role_support: "🛟 Поддержка",
+            prompt_soul: "✍️ Пришлите текст <b>SOUL.md</b> одним сообщением или отредактируйте пример-файл и пришлите его обратно.",
+            soul_example_caption: "📄 Пример SOUL.md — отредактируйте и пришлите обратно (или напишите свой текст).",
+            agents_md_example_caption: "📄 Пример AGENTS.md — отредактируйте и пришлите обратно (или напишите свой текст).",
+            agmd_prompt: "📝 Задать <b>AGENTS.md</b> (инструкции для агента)?",
+            btn_agmd_set: "📝 Задать AGENTS.md",
+            btn_agmd_skip: "⏭ Пропустить",
+            prompt_agmd: "📝 Пришлите текст <b>AGENTS.md</b> одним сообщением.",
+            model_prompt: "🧠 Выберите модель (или оставьте по умолчанию):",
+            btn_model_keep: "⏭ По умолчанию",
+            created: "✅ Агент создан:",
+            btn_activate_now: "⭐ По умолчанию",
+            btn_back_to_list: "◀️ К списку",
+            profile_title: "🪪 <b>Профиль бота</b>",
+            profile_active: "Активный агент:",
+            btn_profile_name: "✏️ Имя",
+            btn_profile_desc: "📝 Описание",
+            btn_profile_short: "🏷 Краткое описание",
+            btn_profile_avatar: "🖼 Аватар",
+            btn_profile_rmavatar: "🗑 Убрать аватар",
+            btn_back_to_profile: "◀️ К профилю",
+            avatar_title: "🖼 <b>Аватар</b>",
+            btn_avatar_upload: "⬆️ Загрузить фото",
+            btn_avatar_gen_self: "🎨 Нарисовать себя",
+            btn_avatar_gen_prompt: "🖌 Сгенерировать по промту",
+            prompt_profile_name: "✏️ Пришлите новое <b>имя</b> бота одним сообщением.",
+            prompt_profile_desc: "📝 Пришлите новое <b>описание</b> бота одним сообщением.",
+            prompt_profile_short: "🏷 Пришлите новое <b>краткое описание</b> одним сообщением.",
+            prompt_avatar: "🖼 Пришлите фото (JPG) или видео (MP4, до 5с) для аватара.",
+            prompt_avatar_prompt: "🖌 Опишите желаемую аватарку одним сообщением.",
+            avatar_generating: "⏳ Генерирую аватар…",
+            ack_activated: "✅ Активен агент:",
+            ack_cancelled: "✖️ Отменено.",
+            ack_profile_updated: "✅ Профиль обновлён.",
+            ack_avatar_updated: "✅ Аватар обновлён.",
+            ack_bound: "✅ Бот привязан к агенту",
+            ack_unbound: "✅ Бот отвязан от агента",
+            ack_rotated: "✅ Токен бота обновлён. Перезапускаю Neuro.",
+            ack_restricted: "✅ Доступ ограничен владельцем.",
+            ack_unrestricted: "✅ Бот открыт всем.",
+            err_name_taken: "⚠️ Агент уже существует:",
+            err_no_image_gen: "⚠️ Генерация изображений не настроена. Включите секцию [image_gen] в конфиге.",
+            err_dedicated_activate: "⚠️ Этот бот привязан к агенту",
+        },
+        BotUiLanguage::Uk => Labels {
+            list_title: "🤖 <b>Агенти</b>",
+            list_empty: "Поки немає агентів. Натисніть «➕ Новий агент», щоб створити першого.",
+            list_hint: "Натисніть на агента — у картці: прив'язати бота і «за замовчуванням» (ім'я + аватар).",
+            list_hint_dedicated: "Це окремий бот агента. Прив'язка і «за замовчуванням» — в основному боті.",
+            list_bound: "бот прив'язаний",
+            btn_new: "➕ Новий агент",
+            btn_profile: "🪪 Профіль бота",
+            btn_refresh: "🔄 Оновити",
+            btn_activate: "⭐ За замовчуванням · ім'я + аватар",
+            btn_bind: "🔗 Прив'язати бота",
+            btn_open_bot: "💬 Відкрити бота",
+            btn_manage: "⚙️ Керувати ботом",
+            btn_unbind: "🔓 Відв'язати бота",
+            btn_restrict: "🔒 Лише власник",
+            btn_unrestrict: "🔓 Відкрити всім",
+            btn_rotate: "🔄 Змінити токен",
+            btn_back_to_card: "◀️ До агента",
+            btn_mcp: "🔌 MCP",
+            mcp_title: "🔌 <b>MCP</b>",
+            mcp_empty: "Немає MCP-серверів (каталог порожній і в конфігу нічого немає).",
+            mcp_status_on: "✅ Доступ до MCP увімкнено",
+            mcp_status_off: "▫️ Доступ до MCP вимкнено",
+            mcp_stdio: "stdio",
+            mcp_signed_in: "вхід виконано",
+            mcp_login_needed: "потрібен вхід",
+            mcp_secret_needed: "потрібен токен",
+            mcp_secret_set: "токен задано",
+            mcp_hint: "Вкл/викл — грант цьому агенту. Секрет спільний на хост. /mcp вмикає без рестарту.",
+            mcp_slash_hint: "Вкл/викл: /mcp. HTTP OAuth: /mcp &lt;ім'я&gt;. Stdio: токен на картці /mcp.",
+            mcp_known: "Відомі сервери",
+            mcp_restart_hint: "",
+            btn_mcp_enable: "✅ Увімкнути MCP",
+            btn_mcp_disable: "🚫 Вимкнути MCP",
+            btn_mcp_grant: "✅",
+            btn_mcp_revoke: "🚫",
+            btn_mcp_connect: "🔗 Увійти",
+            btn_mcp_token: "🔑 Токен",
+            btn_mcp_token_change: "🔑 Змінити токен",
+            btn_mcp_login_hint: "📲 Отримати токен",
+            btn_key_connect: "🔑 Підключити ключ",
+            btn_key_change: "🔑 Змінити ключ",
+            card_key_set: "🔑 Ключ задано (у конфіг не світиться)",
+            card_key_missing: "🔑 Ключ не задано — за замовчуванням Knopka (api.knopka.click)",
+            key_need_public_url: "⚠️ Щоб відкрити форму з телефону, задай <code>mcp.oauth_public_base_url</code> (публічний домен цієї машини, http або https). BotFather не потрібен.",
+            card_model: "Модель:",
+            card_active: "✅ Активний на цьому боті",
+            card_inactive: "▫️ Не активний на цьому боті",
+            card_bound: "🔗 Свій бот:",
+            card_unbound: "▫️ Свій бот не прив'язаний",
+            need_bot_management: "⚠️ Щоб прив'язати бота, у @BotFather Mini App увімкніть <b>Bot Management Mode</b> для цього бота.",
+            bind_hint: "🔗 «Прив'язати бота» — Telegram відкриє створення бота. Після підтвердження він стане ботом цього агента.",
+            card_default_hint: "⭐ «За замовчуванням» — цей бот бере ім'я та аватарку агента.",
+            manage_title: "⚙️ <b>Керування ботом</b>",
+            manage_access_restricted: "Доступ: лише власник",
+            manage_access_open: "Доступ: всі",
+            assign_title: "🔗 Бота створено. До якого агента прив'язати?",
+            btn_cancel: "✖️ Скасувати",
+            btn_cancel_input: "✖️ Скасувати ввід",
+            kind_prompt: "Як житиме новий агент?\n\n🤖 <b>Окремий бот</b> — свій Telegram-бот. Активувати на цьому не потрібно.\n🔀 <b>Інтерактивний</b> — на цьому боті, перемикається кнопкою «За замовчуванням».",
+            btn_kind_dedicated: "🤖 Окремий бот",
+            btn_kind_interactive: "🔀 Інтерактивний (перемикається)",
+            prompt_name: "✍️ Надішліть <b>ім'я</b> нового агента одним повідомленням.",
+            persona_for: "🧬 Персона для",
+            persona_prompt: "Оберіть роль або задайте характер (SOUL.md):",
+            btn_persona_default: "📄 Шаблон за замовчуванням",
+            btn_persona_custom: "✍️ Свій SOUL.md",
+            btn_persona_skip: "⏭ Швидке створення",
+            role_assistant: "🤝 Асистент",
+            role_seller: "🛒 Продавець",
+            role_consultant: "💡 Консультант",
+            role_marketer: "📣 Маркетолог",
+            role_content_maker: "🎬 Контент-мейкер",
+            role_support: "🛟 Підтримка",
+            prompt_soul: "✍️ Надішліть текст <b>SOUL.md</b> одним повідомленням або відредагуйте приклад-файл і надішліть його назад.",
+            soul_example_caption: "📄 Приклад SOUL.md — відредагуйте та надішліть назад (або напишіть свій текст).",
+            agents_md_example_caption: "📄 Приклад AGENTS.md — відредагуйте та надішліть назад (або напишіть свій текст).",
+            agmd_prompt: "📝 Задати <b>AGENTS.md</b> (інструкції для агента)?",
+            btn_agmd_set: "📝 Задати AGENTS.md",
+            btn_agmd_skip: "⏭ Пропустити",
+            prompt_agmd: "📝 Надішліть текст <b>AGENTS.md</b> одним повідомленням.",
+            model_prompt: "🧠 Оберіть модель (або залиште за замовчуванням):",
+            btn_model_keep: "⏭ За замовчуванням",
+            created: "✅ Агента створено:",
+            btn_activate_now: "⭐ За замовчуванням",
+            btn_back_to_list: "◀️ До списку",
+            profile_title: "🪪 <b>Профіль бота</b>",
+            profile_active: "Активний агент:",
+            btn_profile_name: "✏️ Ім'я",
+            btn_profile_desc: "📝 Опис",
+            btn_profile_short: "🏷 Короткий опис",
+            btn_profile_avatar: "🖼 Аватар",
+            btn_profile_rmavatar: "🗑 Прибрати аватар",
+            btn_back_to_profile: "◀️ До профілю",
+            avatar_title: "🖼 <b>Аватар</b>",
+            btn_avatar_upload: "⬆️ Завантажити фото",
+            btn_avatar_gen_self: "🎨 Намалювати себе",
+            btn_avatar_gen_prompt: "🖌 Згенерувати за промтом",
+            prompt_profile_name: "✏️ Надішліть нове <b>ім'я</b> бота одним повідомленням.",
+            prompt_profile_desc: "📝 Надішліть новий <b>опис</b> бота одним повідомленням.",
+            prompt_profile_short: "🏷 Надішліть новий <b>короткий опис</b> одним повідомленням.",
+            prompt_avatar: "🖼 Надішліть фото (JPG) або відео (MP4, до 5с) для аватара.",
+            prompt_avatar_prompt: "🖌 Опишіть бажаний аватар одним повідомленням.",
+            avatar_generating: "⏳ Генерую аватар…",
+            ack_activated: "✅ Активний агент:",
+            ack_cancelled: "✖️ Скасовано.",
+            ack_profile_updated: "✅ Профіль оновлено.",
+            ack_avatar_updated: "✅ Аватар оновлено.",
+            ack_bound: "✅ Бота прив'язано до агента",
+            ack_unbound: "✅ Бота відв'язано від агента",
+            ack_rotated: "✅ Токен бота оновлено. Перезапускаю Neuro.",
+            ack_restricted: "✅ Доступ обмежено власником.",
+            ack_unrestricted: "✅ Бот відкритий усім.",
+            err_name_taken: "⚠️ Агент уже існує:",
+            err_no_image_gen: "⚠️ Генерація зображень не налаштована. Увімкніть секцію [image_gen] у конфізі.",
+            err_dedicated_activate: "⚠️ Цей бот прив'язаний до агента",
+        },
+        BotUiLanguage::En => Labels {
+            list_title: "🤖 <b>Agents</b>",
+            list_empty: "No agents yet. Tap “➕ New agent” to create your first one.",
+            list_hint: "Tap an agent — bind bot and “use as default” (name + avatar) are on the card.",
+            list_hint_dedicated: "This is the agent’s dedicated bot. Bind and “use as default” live on the operator bot.",
+            list_bound: "bot bound",
+            btn_new: "➕ New agent",
+            btn_profile: "🪪 Bot profile",
+            btn_refresh: "🔄 Refresh",
+            btn_activate: "⭐ Use as default · name + avatar",
+            btn_bind: "🔗 Bind bot",
+            btn_open_bot: "💬 Open bot",
+            btn_manage: "⚙️ Manage bot",
+            btn_unbind: "🔓 Unbind bot",
+            btn_restrict: "🔒 Owner only",
+            btn_unrestrict: "🔓 Open to everyone",
+            btn_rotate: "🔄 Rotate token",
+            btn_back_to_card: "◀️ Back to agent",
+            btn_mcp: "🔌 MCP",
+            mcp_title: "🔌 <b>MCP</b>",
+            mcp_empty: "No MCP servers (empty catalog and nothing in config).",
+            mcp_status_on: "✅ MCP access on",
+            mcp_status_off: "▫️ MCP access off",
+            mcp_stdio: "stdio",
+            mcp_signed_in: "signed in",
+            mcp_login_needed: "sign-in needed",
+            mcp_secret_needed: "token needed",
+            mcp_secret_set: "token set",
+            mcp_hint: "On/off grants this agent. The secret is host-wide. /mcp enables without restart.",
+            mcp_slash_hint: "Toggle: /mcp. HTTP OAuth: /mcp &lt;name&gt;. Stdio: token on the /mcp card.",
+            mcp_known: "Known servers",
+            mcp_restart_hint: "",
+            btn_mcp_enable: "✅ Enable MCP",
+            btn_mcp_disable: "🚫 Disable MCP",
+            btn_mcp_grant: "✅",
+            btn_mcp_revoke: "🚫",
+            btn_mcp_connect: "🔗 Sign in",
+            btn_mcp_token: "🔑 Token",
+            btn_mcp_token_change: "🔑 Change token",
+            btn_mcp_login_hint: "📲 Get token",
+            btn_key_connect: "🔑 Connect key",
+            btn_key_change: "🔑 Change key",
+            card_key_set: "🔑 API key is set (not shown)",
+            card_key_missing: "🔑 No API key — default is Knopka (api.knopka.click)",
+            key_need_public_url: "⚠️ To open the form from a phone, set <code>mcp.oauth_public_base_url</code> (this machine's public hostname, http or https). BotFather is not required.",
+            card_model: "Model:",
+            card_active: "✅ Active on this bot",
+            card_inactive: "▫️ Not active on this bot",
+            card_bound: "🔗 Dedicated bot:",
+            card_unbound: "▫️ No dedicated bot",
+            need_bot_management: "⚠️ To bind a bot, enable <b>Bot Management Mode</b> for this bot in the @BotFather Mini App.",
+            bind_hint: "🔗 “Bind bot” — Telegram opens the create-bot sheet. After you confirm, it becomes this agent’s bot.",
+            card_default_hint: "⭐ “Use as default” — this bot takes the agent’s name and avatar.",
+            manage_title: "⚙️ <b>Bot management</b>",
+            manage_access_restricted: "Access: owner only",
+            manage_access_open: "Access: everyone",
+            assign_title: "🔗 Bot created. Which agent should it bind to?",
+            btn_cancel: "✖️ Cancel",
+            btn_cancel_input: "✖️ Cancel input",
+            kind_prompt: "How should the new agent live?\n\n🤖 <b>Dedicated bot</b> — its own Telegram bot. No need to activate it here.\n🔀 <b>Interactive</b> — on this bot, switched with “Use as default”.",
+            btn_kind_dedicated: "🤖 Dedicated bot",
+            btn_kind_interactive: "🔀 Interactive (switchable)",
+            prompt_name: "✍️ Send the <b>name</b> of the new agent in one message.",
+            persona_for: "🧬 Persona for",
+            persona_prompt: "Pick a role or set the personality (SOUL.md):",
+            btn_persona_default: "📄 Default template",
+            btn_persona_custom: "✍️ Custom SOUL.md",
+            btn_persona_skip: "⏭ Quick create",
+            role_assistant: "🤝 Assistant",
+            role_seller: "🛒 Seller",
+            role_consultant: "💡 Consultant",
+            role_marketer: "📣 Marketer",
+            role_content_maker: "🎬 Content maker",
+            role_support: "🛟 Support",
+            prompt_soul: "✍️ Send the <b>SOUL.md</b> text in one message, or edit the example file and send it back.",
+            soul_example_caption: "📄 SOUL.md example — edit it and send it back (or type your own text).",
+            agents_md_example_caption: "📄 AGENTS.md example — edit it and send it back (or type your own text).",
+            agmd_prompt: "📝 Set <b>AGENTS.md</b> (agent instructions)?",
+            btn_agmd_set: "📝 Set AGENTS.md",
+            btn_agmd_skip: "⏭ Skip",
+            prompt_agmd: "📝 Send the <b>AGENTS.md</b> text in one message.",
+            model_prompt: "🧠 Pick a model (or keep the default):",
+            btn_model_keep: "⏭ Keep default",
+            created: "✅ Agent created:",
+            btn_activate_now: "⭐ Use as default",
+            btn_back_to_list: "◀️ Back to list",
+            profile_title: "🪪 <b>Bot profile</b>",
+            profile_active: "Active agent:",
+            btn_profile_name: "✏️ Name",
+            btn_profile_desc: "📝 Description",
+            btn_profile_short: "🏷 Short description",
+            btn_profile_avatar: "🖼 Avatar",
+            btn_profile_rmavatar: "🗑 Remove avatar",
+            btn_back_to_profile: "◀️ Back to profile",
+            avatar_title: "🖼 <b>Avatar</b>",
+            btn_avatar_upload: "⬆️ Upload photo",
+            btn_avatar_gen_self: "🎨 Draw myself",
+            btn_avatar_gen_prompt: "🖌 Generate by prompt",
+            prompt_profile_name: "✏️ Send the new bot <b>name</b> in one message.",
+            prompt_profile_desc: "📝 Send the new bot <b>description</b> in one message.",
+            prompt_profile_short: "🏷 Send the new <b>short description</b> in one message.",
+            prompt_avatar: "🖼 Send a photo (JPG) or video (MP4, up to 5s) for the avatar.",
+            prompt_avatar_prompt: "🖌 Describe the avatar you want in one message.",
+            avatar_generating: "⏳ Generating avatar…",
+            ack_activated: "✅ Active agent:",
+            ack_cancelled: "✖️ Cancelled.",
+            ack_profile_updated: "✅ Profile updated.",
+            ack_avatar_updated: "✅ Avatar updated.",
+            ack_bound: "✅ Bot bound to agent",
+            ack_unbound: "✅ Bot unbound from agent",
+            ack_rotated: "✅ Bot token rotated. Restarting Neuro.",
+            ack_restricted: "✅ Access restricted to the owner.",
+            ack_unrestricted: "✅ Bot is open to everyone.",
+            err_name_taken: "⚠️ Agent already exists:",
+            err_no_image_gen: "⚠️ Image generation is not configured. Enable the [image_gen] section in the config.",
+            err_dedicated_activate: "⚠️ This bot is bound to agent",
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_core_callbacks() {
+        assert_eq!(
+            parse_agents_callback("agents:list"),
+            Some(AgentsAction::List)
+        );
+        assert_eq!(
+            parse_agents_callback("agents:refresh"),
+            Some(AgentsAction::List)
+        );
+        assert_eq!(parse_agents_callback("agents:new"), Some(AgentsAction::New));
+        assert_eq!(
+            parse_agents_callback("agents:kind:dedicated"),
+            Some(AgentsAction::KindDedicated)
+        );
+        assert_eq!(
+            parse_agents_callback("agents:kind:interactive"),
+            Some(AgentsAction::KindInteractive)
+        );
+        assert_eq!(parse_agents_callback("agents:kind:bogus"), None);
+        assert_eq!(
+            parse_agents_callback("agents:cancel"),
+            Some(AgentsAction::Cancel)
+        );
+        assert_eq!(
+            parse_agents_callback("agents:profile"),
+            Some(AgentsAction::Profile)
+        );
+    }
+
+    #[test]
+    fn parse_parameterized_callbacks() {
+        assert_eq!(
+            parse_agents_callback("agents:card:alpha"),
+            Some(AgentsAction::Card("alpha".into()))
+        );
+        assert_eq!(
+            parse_agents_callback("agents:activate:alpha"),
+            Some(AgentsAction::Activate("alpha".into()))
+        );
+        assert_eq!(
+            parse_agents_callback("agents:manage:alpha"),
+            Some(AgentsAction::Manage("alpha".into()))
+        );
+        assert_eq!(
+            parse_agents_callback("agents:unbind:alpha"),
+            Some(AgentsAction::Unbind("alpha".into()))
+        );
+        assert_eq!(
+            parse_agents_callback("agents:restrict:alpha"),
+            Some(AgentsAction::RestrictAccess("alpha".into()))
+        );
+        assert_eq!(
+            parse_agents_callback("agents:unrestrict:alpha"),
+            Some(AgentsAction::UnrestrictAccess("alpha".into()))
+        );
+        assert_eq!(
+            parse_agents_callback("agents:rotate:alpha"),
+            Some(AgentsAction::RotateToken("alpha".into()))
+        );
+        assert_eq!(
+            parse_agents_callback("agents:assign:alpha"),
+            Some(AgentsAction::Assign("alpha".into()))
+        );
+        assert_eq!(
+            parse_agents_callback("agents:editprofile:alpha"),
+            Some(AgentsAction::ProfileFor("alpha".into()))
+        );
+        assert_eq!(
+            parse_agents_callback("agents:mcp:alpha"),
+            Some(AgentsAction::Mcp("alpha".into()))
+        );
+        assert_eq!(
+            parse_agents_callback("agents:mon:alpha"),
+            Some(AgentsAction::McpEnable("alpha".into()))
+        );
+        assert_eq!(
+            parse_agents_callback("agents:moff:alpha"),
+            Some(AgentsAction::McpDisable("alpha".into()))
+        );
+        assert_eq!(
+            parse_agents_callback("agents:mtg:alpha:elevenlabs:on"),
+            Some(AgentsAction::McpToggle {
+                alias: "alpha".into(),
+                server: "elevenlabs".into(),
+                grant: true,
+            })
+        );
+        assert_eq!(
+            parse_agents_callback("agents:mln:alpha:elevenlabs"),
+            Some(AgentsAction::McpLogin {
+                alias: "alpha".into(),
+                server: "elevenlabs".into(),
+            })
+        );
+        assert_eq!(
+            parse_agents_callback("agents:persona:custom"),
+            Some(AgentsAction::PersonaCustom)
+        );
+        assert_eq!(
+            parse_agents_callback("agents:agmd:skip"),
+            Some(AgentsAction::AgentsMdSkip)
+        );
+        assert_eq!(
+            parse_agents_callback("agents:model:anthropic.default"),
+            Some(AgentsAction::Model("anthropic.default".into()))
+        );
+        assert_eq!(
+            parse_agents_callback("agents:model:keep"),
+            Some(AgentsAction::Model("keep".into()))
+        );
+        assert_eq!(
+            parse_agents_callback("agents:profile:avatar"),
+            Some(AgentsAction::ProfileSetAvatar)
+        );
+    }
+
+    #[test]
+    fn parse_avatar_and_role_callbacks() {
+        assert_eq!(
+            parse_agents_callback("agents:avatar"),
+            Some(AgentsAction::AvatarMenu)
+        );
+        assert_eq!(
+            parse_agents_callback("agents:avatar:self"),
+            Some(AgentsAction::AvatarGenSelf)
+        );
+        assert_eq!(
+            parse_agents_callback("agents:avatar:prompt"),
+            Some(AgentsAction::AvatarGenPrompt)
+        );
+        assert_eq!(
+            parse_agents_callback("agents:persona:role:seller"),
+            Some(AgentsAction::PersonaRole("seller".into()))
+        );
+        assert_eq!(parse_agents_callback("agents:persona:role:"), None);
+        assert_eq!(parse_agents_callback("agents:avatar:bogus"), None);
+    }
+
+    #[test]
+    fn every_role_key_has_a_label_and_soul() {
+        for &key in crate::role_personas::role_keys() {
+            let label = role_label(key, BotUiLanguage::En);
+            assert!(!label.is_empty(), "missing label for {key}");
+            assert!(
+                crate::role_personas::role_soul(key, BotUiLanguage::En, "Aria").is_some(),
+                "missing soul for {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_rejects_unknown() {
+        assert_eq!(parse_agents_callback("other:list"), None);
+        assert_eq!(parse_agents_callback("agents:activate:"), None);
+        assert_eq!(parse_agents_callback("agents:persona:bogus"), None);
+        assert_eq!(parse_agents_callback("agents:bogus"), None);
+    }
+
+    #[test]
+    fn wizard_step_input_classification() {
+        assert!(!WizardStep::SelectKind.awaits_text());
+        assert!(WizardStep::AwaitName.awaits_text());
+        assert!(WizardStep::AwaitCustomSoul.awaits_text());
+        assert!(WizardStep::AwaitAvatarPrompt.awaits_text());
+        assert!(!WizardStep::SelectPersona.awaits_text());
+        assert!(WizardStep::AwaitAvatar.awaits_photo());
+        assert!(!WizardStep::AwaitName.awaits_photo());
+    }
+
+    #[test]
+    fn persona_card_offers_every_role() {
+        let page = persona_card("Aria", BotUiLanguage::En);
+        let flat = page.keyboard.to_string();
+        for &key in crate::role_personas::role_keys() {
+            assert!(
+                flat.contains(&format!("agents:persona:role:{key}")),
+                "persona card missing role {key}"
+            );
+        }
+        assert!(flat.contains("agents:persona:custom"));
+        assert!(flat.contains("agents:persona:skip"));
+    }
+
+    #[test]
+    fn avatar_card_has_generation_and_remove_controls() {
+        let page = avatar_card("alpha", BotUiLanguage::En);
+        let flat = page.keyboard.to_string();
+        assert!(flat.contains("agents:profile:avatar"));
+        assert!(flat.contains("agents:avatar:self"));
+        assert!(flat.contains("agents:avatar:prompt"));
+        assert!(flat.contains("agents:profile:rmavatar"));
+        assert!(flat.contains("agents:profile"));
+    }
+
+    #[test]
+    fn profile_card_hides_remove_avatar_behind_submenu() {
+        let page = profile_card("alpha", BotUiLanguage::En);
+        let flat = page.keyboard.to_string();
+        // Avatar button now opens the submenu; no top-level remove-avatar.
+        assert!(flat.contains("agents:avatar"));
+        assert!(!flat.contains("agents:profile:rmavatar"));
+    }
+
+    #[test]
+    fn list_marks_active_agent() {
+        let agents = vec![
+            AgentSummary {
+                alias: "alpha".into(),
+                enabled: true,
+                active: true,
+                bound: true,
+                model_provider: "anthropic.default".into(),
+            },
+            AgentSummary {
+                alias: "beta".into(),
+                enabled: true,
+                active: false,
+                bound: false,
+                model_provider: "openai.default".into(),
+            },
+        ];
+        let page = build_agents_list(&agents, BotUiLanguage::En);
+        let rows = page.keyboard["inline_keyboard"].as_array().unwrap();
+        // Two agent rows + New + Profile + Refresh. Bind/default live on the card.
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0][0]["callback_data"], "agents:card:alpha");
+        assert!(rows[0][0]["text"].as_str().unwrap().starts_with("✅"));
+        assert_eq!(rows[1][0]["callback_data"], "agents:card:beta");
+        assert!(!page.keyboard.to_string().contains("agents:activate:"));
+        assert!(page.text.contains("bot bound"));
+        assert!(page.text.contains("on the card"));
+    }
+
+    #[test]
+    fn agents_list_has_no_bind_or_default_buttons() {
+        let agents = [AgentSummary {
+            alias: "n1".into(),
+            enabled: true,
+            active: false,
+            bound: false,
+            model_provider: String::new(),
+        }];
+        let page = build_agents_list_with(
+            &agents,
+            BotUiLanguage::Ru,
+            AgentsListOpts {
+                allow_activate: true,
+            },
+        );
+        let flat = page.keyboard.to_string();
+        assert!(!flat.contains("https://t.me/newbot"));
+        assert!(!flat.contains("agents:activate:n1"));
+        assert!(!flat.contains("⭐ По умолчанию"));
+        assert!(!flat.contains("🔗 Привязать бота"));
+        assert!(page.text.contains("карточке"));
+    }
+
+    #[test]
+    fn dedicated_list_hides_bind_and_default() {
+        let agents = [AgentSummary {
+            alias: "n1".into(),
+            enabled: true,
+            active: true,
+            bound: true,
+            model_provider: String::new(),
+        }];
+        let page = build_agents_list_with(
+            &agents,
+            BotUiLanguage::Ru,
+            AgentsListOpts {
+                allow_activate: false,
+            },
+        );
+        let flat = page.keyboard.to_string();
+        assert!(!flat.contains("agents:activate:"));
+        assert!(!flat.contains("https://t.me/newbot"));
+        assert!(page.text.contains("отдельный бот"));
+    }
+
+    #[test]
+    fn agent_card_unbound_has_bind_url_not_activate_callback_on_name() {
+        let page = build_agent_card(
+            &AgentCardView {
+                alias: "n1".into(),
+                model_provider: "aiworkers.default".into(),
+                active_on_operator: false,
+                bound_username: None,
+                can_manage_bots: true,
+                allow_activate: true,
+                newbot_url: Some("https://t.me/newbot/MgrBot/n1bot?name=n1".into()),
+                open_url: None,
+                key_miniapp_url: None,
+                has_provider_key: false,
+                mcp_granted: false,
+            },
+            BotUiLanguage::Ru,
+        );
+        let flat = page.keyboard.to_string();
+        assert!(flat.contains("agents:activate:n1"));
+        assert!(flat.contains("https://t.me/newbot/MgrBot/n1bot?name=n1"));
+        assert!(flat.contains("\"url\""));
+        assert!(!flat.contains("agents:manage:n1"));
+        assert!(flat.contains("agents:editprofile:n1"));
+        assert!(
+            !flat.contains("agents:mcp:n1"),
+            "MCP button stays hidden until the agent has a grant"
+        );
+    }
+
+    #[test]
+    fn agent_card_bound_has_open_and_manage() {
+        let page = build_agent_card(
+            &AgentCardView {
+                alias: "n1".into(),
+                model_provider: String::new(),
+                active_on_operator: true,
+                bound_username: Some("n1bot".into()),
+                can_manage_bots: true,
+                allow_activate: true,
+                newbot_url: None,
+                open_url: Some("https://t.me/n1bot".into()),
+                key_miniapp_url: None,
+                has_provider_key: false,
+                mcp_granted: false,
+            },
+            BotUiLanguage::En,
+        );
+        let flat = page.keyboard.to_string();
+        assert!(flat.contains("https://t.me/n1bot"));
+        assert!(flat.contains("agents:manage:n1"));
+        assert!(flat.contains("agents:activate:n1"));
+        assert!(page.text.contains("@n1bot"));
+    }
+
+    #[test]
+    fn dedicated_bot_hides_activate() {
+        let page = build_agent_card(
+            &AgentCardView {
+                alias: "n1".into(),
+                model_provider: String::new(),
+                active_on_operator: true,
+                bound_username: Some("n1bot".into()),
+                can_manage_bots: false,
+                allow_activate: false,
+                newbot_url: None,
+                open_url: Some("https://t.me/n1bot".into()),
+                key_miniapp_url: None,
+                has_provider_key: false,
+                mcp_granted: false,
+            },
+            BotUiLanguage::En,
+        );
+        let flat = page.keyboard.to_string();
+        assert!(!flat.contains("agents:activate:"));
+    }
+
+    #[test]
+    fn agent_card_web_app_connect_key_button() {
+        let page = build_agent_card(
+            &AgentCardView {
+                alias: "n1".into(),
+                model_provider: "aiworkers.default".into(),
+                active_on_operator: true,
+                bound_username: None,
+                can_manage_bots: false,
+                allow_activate: true,
+                newbot_url: None,
+                open_url: None,
+                key_miniapp_url: Some(
+                    "https://neuro.example.com/twa/provider-key/n1?tg=tg&family=aiworkers".into(),
+                ),
+                has_provider_key: false,
+                mcp_granted: false,
+            },
+            BotUiLanguage::Ru,
+        );
+        let flat = page.keyboard.to_string();
+        assert!(flat.contains("web_app"));
+        assert!(flat.contains("/twa/provider-key/n1"));
+        assert!(flat.contains("Подключить ключ"));
+        assert!(page.text.contains("api.knopka.click"));
+        let buttons = page.keyboard["inline_keyboard"].as_array().unwrap();
+        let connect = buttons
+            .iter()
+            .flat_map(|row| row.as_array().into_iter().flatten())
+            .find(|b| b["text"].as_str() == Some("🔑 Подключить ключ"))
+            .unwrap();
+        assert!(connect.get("web_app").is_some());
+        assert!(connect.get("url").is_none());
+        let with_key = build_agent_card(
+            &AgentCardView {
+                alias: "n1".into(),
+                model_provider: "aiworkers.default".into(),
+                active_on_operator: true,
+                bound_username: None,
+                can_manage_bots: false,
+                allow_activate: true,
+                newbot_url: None,
+                open_url: None,
+                key_miniapp_url: Some("https://neuro.example.com/twa/provider-key/n1".into()),
+                has_provider_key: true,
+                mcp_granted: false,
+            },
+            BotUiLanguage::Ru,
+        );
+        assert!(with_key.keyboard.to_string().contains("Сменить ключ"));
+        assert!(with_key.text.contains("Ключ задан"));
+    }
+
+    #[test]
+    fn manage_card_toggles_restrict() {
+        let page = build_manage_card("n1", Some("n1bot"), false, BotUiLanguage::En);
+        let flat = page.keyboard.to_string();
+        assert!(flat.contains("agents:restrict:n1"));
+        assert!(flat.contains("agents:rotate:n1"));
+        assert!(flat.contains("agents:unbind:n1"));
+        assert!(flat.contains("agents:card:n1"));
+        let locked = build_manage_card("n1", Some("n1bot"), true, BotUiLanguage::En);
+        assert!(locked.keyboard.to_string().contains("agents:unrestrict:n1"));
+    }
+
+    #[test]
+    fn empty_list_has_controls_only() {
+        let page = build_agents_list(&[], BotUiLanguage::Ru);
+        let rows = page.keyboard["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][0]["callback_data"], "agents:new");
+    }
+
+    #[test]
+    fn model_card_lists_keep_plus_providers() {
+        let providers = vec![
+            ("anthropic.default".to_string(), "claude".to_string()),
+            ("openai.default".to_string(), String::new()),
+        ];
+        let page = model_card(&providers, BotUiLanguage::En);
+        let rows = page.keyboard["inline_keyboard"].as_array().unwrap();
+        // keep + 2 providers + cancel.
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0][0]["callback_data"], "agents:model:keep");
+        assert_eq!(
+            rows[1][0]["callback_data"],
+            "agents:model:anthropic.default"
+        );
+    }
+
+    #[test]
+    fn new_agent_wizard_starts_at_kind() {
+        let w = AgentWizard::new_agent();
+        assert_eq!(w.step, WizardStep::SelectKind);
+        assert_eq!(w.draft.dedicated, None);
+    }
+
+    #[test]
+    fn kind_card_asks_dedicated_or_interactive() {
+        let page = kind_card(BotUiLanguage::Ru);
+        let flat = page.keyboard.to_string();
+        assert!(flat.contains("agents:kind:dedicated"));
+        assert!(flat.contains("agents:kind:interactive"));
+        assert!(page.text.contains("Отдельный бот"));
+    }
+
+    #[test]
+    fn created_dedicated_card_bind_url_not_activate() {
+        let page = created_dedicated_card(
+            "n1",
+            Some("https://t.me/newbot/Mgr/n1bot?name=n1"),
+            BotUiLanguage::Ru,
+        );
+        let flat = page.keyboard.to_string();
+        assert!(flat.contains("https://t.me/newbot/Mgr/n1bot?name=n1"));
+        assert!(!flat.contains("agents:activate:"));
+        assert!(flat.contains("agents:list"));
+    }
+
+    #[test]
+    fn created_dedicated_card_without_manage_shows_warning() {
+        let page = created_dedicated_card("n1", None, BotUiLanguage::Ru);
+        assert!(page.text.contains("Bot Management Mode"));
+        assert!(!page.keyboard.to_string().contains("agents:activate:"));
+    }
+
+    fn mcp_row(name: &str, granted: bool, oauth: bool, signed_in: bool) -> McpServerRow {
+        McpServerRow {
+            name: name.into(),
+            transport: if oauth { "http".into() } else { "stdio".into() },
+            url: oauth.then(|| neuro_tools::mcp_oauth::ELEVENLABS_MCP_URL.into()),
+            granted,
+            oauth,
+            signed_in,
+            needs_secret: false,
+            has_secret: false,
+            login_hint_url: None,
+            secret_miniapp_url: None,
+        }
+    }
+
+    #[test]
+    fn mcp_card_secret_web_app_button() {
+        let mut row = mcp_row("aiworkers", true, false, false);
+        row.needs_secret = true;
+        row.has_secret = false;
+        row.secret_miniapp_url = Some("https://neuro.example.com/twa/mcp-key/aiworkers".into());
+        row.login_hint_url = Some("https://t.me/aiworkersbot?start=mcp".into());
+        let page = build_mcp_card("n1", &[row], BotUiLanguage::Ru);
+        let flat = page.keyboard.to_string();
+        assert!(flat.contains("/twa/mcp-key/aiworkers"));
+        assert!(flat.contains("web_app"));
+        assert!(flat.contains("t.me/aiworkersbot"));
+        assert!(page.text.contains("нужен токен"));
+        assert!(
+            !page.text.contains("/restart"),
+            "grant takes effect on the next turn; do not tell the operator to restart"
+        );
+    }
+
+    #[test]
+    fn agent_card_shows_mcp_button_only_when_granted() {
+        let hidden = build_agent_card(
+            &AgentCardView {
+                alias: "n1".into(),
+                model_provider: String::new(),
+                active_on_operator: true,
+                bound_username: None,
+                can_manage_bots: false,
+                allow_activate: true,
+                newbot_url: None,
+                open_url: None,
+                key_miniapp_url: None,
+                has_provider_key: false,
+                mcp_granted: false,
+            },
+            BotUiLanguage::En,
+        );
+        assert!(!hidden.keyboard.to_string().contains("agents:mcp:n1"));
+        let shown = build_agent_card(
+            &AgentCardView {
+                alias: "n1".into(),
+                model_provider: String::new(),
+                active_on_operator: true,
+                bound_username: None,
+                can_manage_bots: false,
+                allow_activate: true,
+                newbot_url: None,
+                open_url: None,
+                key_miniapp_url: None,
+                has_provider_key: false,
+                mcp_granted: true,
+            },
+            BotUiLanguage::En,
+        );
+        assert!(shown.keyboard.to_string().contains("agents:mcp:n1"));
+    }
+
+    #[test]
+    fn mcp_card_toggles_and_connect_for_http() {
+        let page = build_mcp_card(
+            "n1",
+            &[mcp_row("elevenlabs", false, true, false)],
+            BotUiLanguage::Ru,
+        );
+        let flat = page.keyboard.to_string();
+        assert!(flat.contains("agents:mon:n1"));
+        assert!(flat.contains("agents:mtg:n1:elevenlabs:on"));
+        assert!(flat.contains("agents:mln:n1:elevenlabs"));
+        assert!(page.text.contains("elevenlabs"));
+        assert!(page.text.contains("нужен вход"));
+    }
+
+    #[test]
+    fn mcp_slash_focus_shows_server_not_unknown_command() {
+        let rows = [mcp_row("elevenlabs", true, true, true)];
+        let text = format_mcp_slash(&rows, Some("elevenlabs"), BotUiLanguage::Ru);
+        assert!(text.contains("elevenlabs"));
+        assert!(text.contains("вход выполнен"));
+        assert!(text.contains(neuro_tools::mcp_oauth::ELEVENLABS_MCP_URL));
+        assert!(!text.contains("Unknown command"));
+        assert!(!text.contains("/restart"));
+    }
+}
