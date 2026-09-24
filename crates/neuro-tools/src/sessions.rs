@@ -9,14 +9,14 @@
 //! - `sessions_delete` — permanently delete a session
 
 use async_trait::async_trait;
-use serde_json::json;
-use std::collections::BTreeSet;
-use std::fmt::Write;
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::policy::ToolOperation;
 use neuro_infra::session_backend::SessionBackend;
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::fmt::Write;
+use std::sync::Arc;
 
 /// Validate that a session ID is non-empty and contains at least one
 /// alphanumeric character (prevents blank keys after sanitization).
@@ -769,12 +769,12 @@ impl Tool for SessionDeleteTool {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use tempfile::TempDir;
     use neuro_api::model_provider::ChatMessage;
     use neuro_infra::session_backend::SessionMetadata;
     use neuro_infra::session_store::SessionStore;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tempfile::TempDir;
 
     fn test_security() -> Arc<SecurityPolicy> {
         Arc::new(SecurityPolicy::default())

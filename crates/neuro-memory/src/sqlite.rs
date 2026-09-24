@@ -4,6 +4,8 @@ use super::vector;
 use anyhow::Context;
 use async_trait::async_trait;
 use chrono::Local;
+use neuro_api::session_keys::sanitize_session_key;
+use neuro_config::schema::SearchMode;
 use parking_lot::Mutex;
 use rusqlite::{Connection, params};
 use std::collections::HashSet;
@@ -15,8 +17,6 @@ use std::sync::{Mutex as StdMutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 use uuid::Uuid;
-use neuro_api::session_keys::sanitize_session_key;
-use neuro_config::schema::SearchMode;
 
 /// Maximum allowed open timeout (seconds) to avoid unreasonable waits.
 const SQLITE_OPEN_TIMEOUT_CAP_SECS: u64 = 300;

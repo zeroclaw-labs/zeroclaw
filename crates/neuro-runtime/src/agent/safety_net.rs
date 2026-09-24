@@ -17,12 +17,12 @@
 
 use super::*;
 use async_trait::async_trait;
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::mpsc;
 use neuro_api::ingress::IngressContext;
 use neuro_api::model_provider::TokenUsage;
 use neuro_providers::{ChatResponse, ToolCall};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::mpsc;
 
 // ── shared fixtures ─────────────────────────────────────────────────────
 
@@ -113,11 +113,9 @@ impl ModelProvider for ScriptedProvider {
 
 impl ::neuro_api::attribution::Attributable for ScriptedProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Custom,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Custom,
+        ))
     }
     fn alias(&self) -> &str {
         "ScriptedProvider"
@@ -423,11 +421,9 @@ async fn safety_net_thinking_never_leaks_into_draft_or_chunks() {
     }
     impl ::neuro_api::attribution::Attributable for ThinkStreamProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "ThinkStreamProvider"
@@ -967,10 +963,7 @@ async fn safety_net_streaming_tool_results_input_order_and_midbatch_cancel() {
     struct CancellingTool {
         token: tokio_util::sync::CancellationToken,
     }
-    neuro_api::tool_attribution!(
-        CancellingTool,
-        ::neuro_api::attribution::ToolKind::Plugin
-    );
+    neuro_api::tool_attribution!(CancellingTool, ::neuro_api::attribution::ToolKind::Plugin);
     #[async_trait]
     impl Tool for CancellingTool {
         fn name(&self) -> &str {
@@ -1289,11 +1282,9 @@ impl ModelProvider for ErrAfterScriptProvider {
 
 impl ::neuro_api::attribution::Attributable for ErrAfterScriptProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Custom,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Custom,
+        ))
     }
     fn alias(&self) -> &str {
         "ErrAfterScriptProvider"
@@ -1482,11 +1473,9 @@ impl ModelProvider for StreamThenHangProvider {
 
 impl ::neuro_api::attribution::Attributable for StreamThenHangProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Custom,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Custom,
+        ))
     }
     fn alias(&self) -> &str {
         "StreamThenHangProvider"
@@ -1734,9 +1723,7 @@ struct RecordingApprovalChannel {
 }
 impl ::neuro_api::attribution::Attributable for RecordingApprovalChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::AcpChannel,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::AcpChannel)
     }
     fn alias(&self) -> &str {
         "acp"
@@ -1774,10 +1761,7 @@ struct CapturingArgTool {
     calls: Arc<AtomicUsize>,
     last_args: Arc<parking_lot::Mutex<Option<serde_json::Value>>>,
 }
-neuro_api::tool_attribution!(
-    CapturingArgTool,
-    ::neuro_api::attribution::ToolKind::Plugin
-);
+neuro_api::tool_attribution!(CapturingArgTool, ::neuro_api::attribution::ToolKind::Plugin);
 #[async_trait]
 impl Tool for CapturingArgTool {
     fn name(&self) -> &str {

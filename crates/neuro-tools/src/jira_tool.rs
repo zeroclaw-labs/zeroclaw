@@ -1,10 +1,10 @@
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
+use neuro_config::policy::{SecurityPolicy, ToolOperation};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use neuro_api::tool::{Tool, ToolResult};
-use neuro_config::policy::{SecurityPolicy, ToolOperation};
 
 const JIRA_SEARCH_PAGE_SIZE: u32 = 100;
 const MAX_ERROR_BODY_CHARS: usize = 500;
@@ -542,12 +542,9 @@ impl JiraTool {
                     let resp = req.send().await.map_err(|e| {
                         ::neuro_log::record!(
                             ERROR,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Fail
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "jira: statuses request failed"
                         );
                         anyhow::Error::msg(format!("statuses request failed: {e}"))
@@ -560,12 +557,9 @@ impl JiraTool {
                     resp.json::<Value>().await.map_err(|e| {
                         ::neuro_log::record!(
                             ERROR,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Fail
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "jira: failed to parse statuses response"
                         );
                         anyhow::Error::msg(format!("failed to parse statuses response: {e}"))

@@ -11,14 +11,14 @@ use crate::security::SecurityPolicy;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, stream};
-use std::process::Stdio;
-use std::sync::Arc;
-use tokio::process::Command;
-use tokio::time::{self, Duration};
 use neuro_config::schema::Config;
 use neuro_config::schema::{CronJobDecl, CronScheduleDecl};
 use neuro_log::Instrument;
 use neuro_memory::{MEMORY_CONTEXT_CLOSE, MEMORY_CONTEXT_OPEN};
+use std::process::Stdio;
+use std::sync::Arc;
+use tokio::process::Command;
+use tokio::time::{self, Duration};
 
 const MIN_POLL_SECONDS: u64 = 5;
 const SHELL_JOB_TIMEOUT_SECS: u64 = 120;
@@ -981,12 +981,10 @@ async fn persist_job_result(
 
     let action = if is_one_shot_auto_delete(job) && outcome.success {
         RunCompletionAction::Delete
-    } else if matches!(
-        job.schedule,
-        Schedule::At { .. } | Schedule::AfterRestart { .. }
-    ) {
+    } else if matches!(job.schedule, Schedule::At { .. }) {
         RunCompletionAction::Disable
     } else {
+        // Includes AfterRestart: park until the next cold start re-arms it.
         RunCompletionAction::Reschedule
     };
 
@@ -1057,11 +1055,9 @@ async fn persist_job_result(
 }
 
 fn is_one_shot_auto_delete(job: &CronJob) -> bool {
-    job.delete_after_run
-        && matches!(
-            job.schedule,
-            Schedule::At { .. } | Schedule::AfterRestart { .. }
-        )
+    // AfterRestart is once-per-cold-start (re-armed on daemon start), not a
+    // disposable one-shot — never auto-delete those rows.
+    job.delete_after_run && matches!(job.schedule, Schedule::At { .. })
 }
 
 fn is_high_frequency_agent_job(job: &CronJob) -> bool {
@@ -1334,8 +1330,8 @@ mod tests {
     use crate::cron::{self, DeliveryConfig};
     use crate::security::SecurityPolicy;
     use chrono::{Duration as ChronoDuration, Utc};
-    use tempfile::TempDir;
     use neuro_config::schema::Config;
+    use tempfile::TempDir;
 
     const TEST_AGENT: &str = "test-agent";
 

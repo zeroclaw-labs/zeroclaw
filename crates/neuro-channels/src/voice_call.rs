@@ -399,9 +399,7 @@ impl VoiceCallChannel {
 
 impl ::neuro_api::attribution::Attributable for VoiceCallChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::VoiceCall,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::VoiceCall)
     }
     fn alias(&self) -> &str {
         &self.alias

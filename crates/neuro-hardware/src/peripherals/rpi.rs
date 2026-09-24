@@ -5,11 +5,11 @@
 
 use crate::peripherals::Peripheral;
 use async_trait::async_trait;
-use serde_json::{Value, json};
 use neuro_api::attribution::ToolKind;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_api::tool_attribution;
 use neuro_config::schema::PeripheralBoardConfig;
+use serde_json::{Value, json};
 
 tool_attribution!(RpiGpioReadTool, ToolKind::Plugin);
 tool_attribution!(RpiGpioWriteTool, ToolKind::Plugin);

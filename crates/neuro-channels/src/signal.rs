@@ -1,6 +1,9 @@
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use lru::LruCache;
+use neuro_api::channel::{
+    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
+};
 use parking_lot::Mutex as SyncMutex;
 use reqwest::Client;
 use serde::Deserialize;
@@ -10,9 +13,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use uuid::Uuid;
-use neuro_api::channel::{
-    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
-};
 
 const GROUP_TARGET_PREFIX: &str = "group:";
 
@@ -522,11 +522,8 @@ impl Channel for SignalChannel {
                     Err(e) => {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "SSE chunk error, reconnecting"
                         );
                         break;
@@ -538,11 +535,8 @@ impl Channel for SignalChannel {
                     Err(e) => {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "SSE invalid UTF-8, skipping chunk"
                         );
                         continue;
@@ -630,11 +624,8 @@ impl Channel for SignalChannel {
                     Err(e) => {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "SSE trailing parse skip"
                         );
                     }

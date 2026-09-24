@@ -11,11 +11,11 @@ use crate::security::policy::ToolOperation;
 use crate::subagent::{SubAgentOverrides, SubAgentSpawn};
 use anyhow::Result;
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::schema::Config;
 use neuro_log::scope;
+use serde_json::json;
+use std::sync::Arc;
 
 /// Spawn an ephemeral SubAgent that inherits the parent agent's
 /// identity and runs a focused prompt under the same alias.

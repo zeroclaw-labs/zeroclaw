@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use std::sync::Arc;
 use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
+use std::sync::Arc;
 
 /// WeCom (WeChat Enterprise) Bot Webhook channel.
 ///

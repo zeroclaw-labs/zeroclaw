@@ -5,11 +5,11 @@
 //! JSON to Neuro's system prompt format.
 
 use anyhow::{Context, Result};
+use neuro_config::schema::IdentityConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use neuro_config::schema::IdentityConfig;
 
 /// AIEOS v1.1 identity structure.
 ///

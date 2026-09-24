@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -10,7 +11,6 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 
 const QQ_API_BASE: &str = "https://api.sgroup.qq.com";
 const QQ_AUTH_URL: &str = "https://bots.qq.com/app/getAppAccessToken";
@@ -369,10 +369,7 @@ impl QQChannel {
     }
 
     /// Configure voice transcription for QQ audio attachments.
-    pub fn with_transcription(
-        mut self,
-        config: neuro_config::schema::TranscriptionConfig,
-    ) -> Self {
+    pub fn with_transcription(mut self, config: neuro_config::schema::TranscriptionConfig) -> Self {
         if !config.enabled {
             return self;
         }
@@ -1059,12 +1056,9 @@ impl QQChannel {
                         Err(e) => {
                             ::neuro_log::record!(
                                 WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                                 "failed to download attachment"
                             );
                             (url.clone(), None)

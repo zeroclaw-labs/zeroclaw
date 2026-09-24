@@ -1,9 +1,9 @@
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
+use neuro_config::policy::SecurityPolicy;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
-use neuro_api::tool::{Tool, ToolResult};
-use neuro_config::policy::SecurityPolicy;
 
 /// Text browser tool: renders web pages as plain text using text-based browsers
 /// (lynx, links, w3m). Ideal for headless/SSH environments where graphical

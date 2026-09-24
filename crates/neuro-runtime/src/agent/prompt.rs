@@ -5,9 +5,9 @@ use crate::skills::Skill;
 use crate::tools::Tool;
 use anyhow::Result;
 use chrono::{Datelike, Local};
+use neuro_config::schema::IdentityConfig;
 use std::fmt::Write;
 use std::path::Path;
-use neuro_config::schema::IdentityConfig;
 
 pub struct PromptContext<'a> {
     pub workspace_dir: &'a Path,

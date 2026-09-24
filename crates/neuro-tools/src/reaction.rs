@@ -6,14 +6,14 @@
 //! the pattern used by `DelegateTool` for its parent-tools handle.
 
 use async_trait::async_trait;
-use parking_lot::RwLock;
-use serde_json::json;
-use std::collections::HashMap;
-use std::sync::Arc;
 use neuro_api::channel::Channel;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::policy::ToolOperation;
+use parking_lot::RwLock;
+use serde_json::json;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Shared handle to the channel map. Starts empty; populated once channels boot.
 pub type ChannelMapHandle = Arc<RwLock<HashMap<String, Arc<dyn Channel>>>>;
@@ -209,8 +209,8 @@ impl Tool for ReactionTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use neuro_api::channel::{ChannelMessage, SendMessage};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct MockChannel {
         reaction_added: AtomicBool,
@@ -241,9 +241,7 @@ mod tests {
 
     impl ::neuro_api::attribution::Attributable for MockChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Webhook,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
         }
         fn alias(&self) -> &str {
             "test"

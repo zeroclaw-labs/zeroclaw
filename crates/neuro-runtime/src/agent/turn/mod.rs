@@ -115,15 +115,15 @@ use crate::agent::tool_execution::{
 use crate::security::ingress::{IngressPolicy, ingress_policy};
 use crate::util::truncate_with_ellipsis;
 use anyhow::Result;
+use neuro_api::agent::TurnEvent;
+use neuro_api::channel::Channel;
+use neuro_api::ingress::{IngressContext, IngressDecision};
+use neuro_providers::{ChatMessage, ModelProvider};
 use std::collections::HashSet;
 use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
-use neuro_api::agent::TurnEvent;
-use neuro_api::channel::Channel;
-use neuro_api::ingress::{IngressContext, IngressDecision};
-use neuro_providers::{ChatMessage, ModelProvider};
 
 /// Maximum malformed internal tool-protocol retries before returning a safe fallback.
 pub(crate) const MAX_MALFORMED_TOOL_PROTOCOL_RETRIES: usize = 2;

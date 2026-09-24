@@ -198,7 +198,7 @@ The on-disk JSON shape (`LogEvent` in `event.rs`):
   "severity_number": 9,
   "severity_text": "INFO",
   "event": { "category": "channel", "action": "inbound", "outcome": "success" },
-  "service": { "name": "neuro", "version": "0.8.2" },
+  "service": { "name": "neuro", "version": "1.1.26" },
   "trace_id": "<turn id>",
   "span_id": "<sub-span id>",
   "neuro": {

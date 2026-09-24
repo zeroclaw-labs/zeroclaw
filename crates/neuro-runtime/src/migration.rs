@@ -1,11 +1,11 @@
 use anyhow::{Context, Result, bail};
 use directories::UserDirs;
+use neuro_config::schema::Config;
+use neuro_memory::{self, Memory, MemoryCategory};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use neuro_config::schema::Config;
-use neuro_memory::{self, Memory, MemoryCategory};
 
 #[derive(Debug, Clone)]
 struct SourceEntry {
@@ -415,10 +415,10 @@ fn backup_target_memory(workspace_dir: &Path) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rusqlite::params;
-    use tempfile::TempDir;
     use neuro_config::schema::{Config, MemoryConfig};
     use neuro_memory::SqliteMemory;
+    use rusqlite::params;
+    use tempfile::TempDir;
 
     fn test_config(workspace: &Path) -> Config {
         Config {

@@ -1,10 +1,10 @@
 use async_trait::async_trait;
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 
 const TWITTER_API_BASE: &str = "https://api.x.com/2";
 
@@ -176,9 +176,7 @@ impl TwitterChannel {
 
 impl ::neuro_api::attribution::Attributable for TwitterChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::Twitter,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Twitter)
     }
     fn alias(&self) -> &str {
         &self.alias
@@ -257,12 +255,9 @@ impl Channel for TwitterChannel {
                         Err(e) => {
                             ::neuro_log::record!(
                                 WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                                 "failed to parse mentions response"
                             );
                             tokio::time::sleep(poll_interval).await;
@@ -389,11 +384,8 @@ impl Channel for TwitterChannel {
                         // Rate limited — back off
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown),
                             "rate limited, backing off 60s"
                         );
                         tokio::time::sleep(std::time::Duration::from_secs(60)).await;

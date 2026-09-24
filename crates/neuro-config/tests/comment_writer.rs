@@ -5,8 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-use tempfile::tempdir;
 use neuro_config::comment_writer::apply_comments;
+use tempfile::tempdir;
 
 // ─────────────────────────────────────────────────────────────
 // Helpers

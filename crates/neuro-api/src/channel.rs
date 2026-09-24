@@ -78,6 +78,9 @@ pub struct ChannelMessage {
     pub passive_context: bool,
     /// Controls whether conversation history is sender-scoped or room-scoped.
     pub conversation_scope: ChannelConversationScope,
+    /// Platform-native alternate sender id (e.g. Telegram numeric user id when
+    /// `sender` is the username). Used for allowlist/operator matching only.
+    pub sender_alt: Option<String>,
 }
 
 /// Message to send through a channel
@@ -500,6 +503,19 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
         _request: &ChannelApprovalRequest,
     ) -> anyhow::Result<Option<ChannelApprovalResponse>> {
         Ok(None)
+    }
+
+    /// Request confirmation before executing a direct host terminal command
+    /// (`>` prefix). Returns `Ok(true)` when approved, `Ok(false)` when denied
+    /// or timed out. Default denies — only channels that implement an interactive
+    /// confirmation surface (e.g. Telegram inline keyboard) enable the feature.
+    async fn request_terminal_command_confirmation(
+        &self,
+        _recipient: &str,
+        _command: &str,
+        _inbound_channel_message_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
     }
 
     /// The name of the back-channel that produced the most recent

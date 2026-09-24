@@ -7,9 +7,9 @@ use anyhow::Context;
 use async_trait::async_trait;
 use base64::Engine as _;
 use futures_util::stream::{self, StreamExt};
+use neuro_api::tool::ToolSpec;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use neuro_api::tool::ToolSpec;
 
 /// Anthropic's API documentation lists 1.0 as the default sampling temperature.
 const TEMPERATURE_DEFAULT: f64 = 1.0;
@@ -1057,12 +1057,11 @@ impl AnthropicModelProvider {
                     if stop_reason == "max_tokens" {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"output_tokens": observed_output})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(
+                                    ::serde_json::json!({"output_tokens": observed_output})
+                                ),
                             "response truncated: hit max_tokens limit. Increase provider_max_tokens in config."
                         );
                     } else {
@@ -1694,11 +1693,9 @@ impl ModelProvider for AnthropicModelProvider {
 
 impl ::neuro_api::attribution::Attributable for AnthropicModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Anthropic,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Anthropic,
+        ))
     }
     fn alias(&self) -> &str {
         &self.alias
@@ -2092,12 +2089,7 @@ data: {\"type\":\"message_stop\"}\n\n";
     async fn chat_with_system_fails_without_key() {
         let p = AnthropicModelProvider::new("test", None);
         let result = p
-            .chat_with_system(
-                Some("You are Neuro"),
-                "hello",
-                "claude-3-opus",
-                Some(0.7),
-            )
+            .chat_with_system(Some("You are Neuro"), "hello", "claude-3-opus", Some(0.7))
             .await;
         assert!(result.is_err());
     }

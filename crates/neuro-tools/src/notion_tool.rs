@@ -1,8 +1,8 @@
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::policy::{SecurityPolicy, ToolOperation};
+use serde_json::json;
+use std::sync::Arc;
 
 const NOTION_API_BASE: &str = "https://api.notion.com/v1";
 const NOTION_VERSION: &str = "2022-06-28";

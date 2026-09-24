@@ -5,9 +5,9 @@
 
 use super::report_templates;
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
 use serde_json::json;
 use std::collections::HashMap;
-use neuro_api::tool::{Tool, ToolResult};
 
 /// Standalone report template tool.
 ///

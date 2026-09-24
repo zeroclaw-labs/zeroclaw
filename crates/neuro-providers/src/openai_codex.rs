@@ -11,16 +11,15 @@ use crate::traits::{
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use futures_util::stream;
+use neuro_api::tool::ToolSpec;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use neuro_api::tool::ToolSpec;
 
 const DEFAULT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
-const DEFAULT_CODEX_INSTRUCTIONS: &str =
-    "You are Neuro, a concise and helpful coding assistant.";
+const DEFAULT_CODEX_INSTRUCTIONS: &str = "You are Neuro, a concise and helpful coding assistant.";
 /// OpenAI Codex speaks the "responses" wire protocol, not chat_completions.
 const WIRE_API: &str = "responses";
 const RESPONSES_HISTORY_PROVIDER: &str = "openai_codex";
@@ -118,10 +117,7 @@ impl OpenAiCodexModelProvider {
         options: &ModelProviderRuntimeOptions,
         gateway_api_key: Option<&str>,
     ) -> anyhow::Result<Self> {
-        let state_dir = options
-            .neuro_dir
-            .clone()
-            .unwrap_or_else(default_neuro_dir);
+        let state_dir = options.neuro_dir.clone().unwrap_or_else(default_neuro_dir);
         let auth = AuthService::new(&state_dir, options.secrets_encrypt);
         let responses_url = resolve_responses_url(options)?;
 
@@ -1342,8 +1338,8 @@ impl OpenAiCodexModelProvider {
         if ::neuro_log::debug_enabled() {
             ::neuro_log::record!(
                 DEBUG,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Send)
-                    .with_attrs(::serde_json::json!({
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Send).with_attrs(
+                    ::serde_json::json!({
                         "provider": "openai_codex",
                         "alias": &self.alias,
                         "request_api": WIRE_API,
@@ -1352,7 +1348,8 @@ impl OpenAiCodexModelProvider {
                         "tools_count": tools_count,
                         "tool_choice": request.tool_choice.as_deref(),
                         "parallel_tool_calls": request.parallel_tool_calls,
-                    })),
+                    })
+                ),
                 "openai codex responses provider request prepared"
             );
         }
@@ -1588,8 +1585,8 @@ impl ModelProvider for OpenAiCodexModelProvider {
             if ::neuro_log::debug_enabled() {
                 ::neuro_log::record!(
                     DEBUG,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Send)
-                        .with_attrs(::serde_json::json!({
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Send).with_attrs(
+                        ::serde_json::json!({
                             "provider": "openai_codex",
                             "alias": &provider.alias,
                             "request_api": WIRE_API,
@@ -1598,7 +1595,8 @@ impl ModelProvider for OpenAiCodexModelProvider {
                             "tools_count": tools_count,
                             "tool_choice": request.tool_choice.as_deref(),
                             "parallel_tool_calls": request.parallel_tool_calls,
-                        })),
+                        })
+                    ),
                     "openai codex responses streaming provider request prepared"
                 );
             }
@@ -1626,11 +1624,9 @@ impl ModelProvider for OpenAiCodexModelProvider {
 
 impl ::neuro_api::attribution::Attributable for OpenAiCodexModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::OpenAiCodex,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::OpenAiCodex,
+        ))
     }
     fn alias(&self) -> &str {
         &self.alias

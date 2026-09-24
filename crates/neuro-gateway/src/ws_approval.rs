@@ -19,13 +19,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use parking_lot::Mutex;
-use tokio::sync::{mpsc, oneshot};
-use uuid::Uuid;
 use neuro_api::agent::TurnEvent;
 use neuro_api::channel::{
     Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
 };
+use parking_lot::Mutex;
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
 
 /// Shared map keyed by `request_id`. Consumed by the receive loop to resolve
 /// the oneshot when an `approval_response` frame arrives.
@@ -61,9 +61,7 @@ impl WsApprovalChannel {
 
 impl ::neuro_api::attribution::Attributable for WsApprovalChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::Webhook,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
     }
     fn alias(&self) -> &str {
         "ws_approval"

@@ -10,13 +10,13 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json},
 };
-use parking_lot::Mutex;
-use serde::Deserialize;
-use std::collections::HashMap;
 use neuro_runtime::security::webauthn::{
     AuthenticateCredentialResponse, AuthenticationState, RegisterCredentialResponse,
     RegistrationState, WebAuthnManager,
 };
+use parking_lot::Mutex;
+use serde::Deserialize;
+use std::collections::HashMap;
 
 /// Shared WebAuthn state for the gateway.
 pub struct WebAuthnState {

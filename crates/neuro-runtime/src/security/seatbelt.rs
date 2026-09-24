@@ -283,9 +283,7 @@ mod tests {
         let policy = generate_policy(&workspace);
 
         assert!(
-            policy.contains(
-                r#"(allow file-read* (subpath "/tmp/neuro-seatbelt-test-workspace"))"#
-            )
+            policy.contains(r#"(allow file-read* (subpath "/tmp/neuro-seatbelt-test-workspace"))"#)
         );
         assert!(policy.contains(r#"(subpath "/tmp/neuro-seatbelt-test-workspace")"#));
     }

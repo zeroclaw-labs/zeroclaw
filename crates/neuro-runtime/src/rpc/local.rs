@@ -11,6 +11,7 @@ use super::dispatch::RpcDispatcher;
 use super::transport::RpcTransport;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use neuro_config::schema::Config;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,7 +20,6 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use neuro_config::schema::Config;
 
 use platform::LocalStream;
 
@@ -382,9 +382,9 @@ mod tests {
     use crate::rpc::types::InitializeParams;
     #[cfg(unix)]
     use crate::rpc::types::StatusResult;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     use neuro_api::jsonrpc::{JSONRPC_VERSION, JsonRpcRequest};
     use neuro_infra::session_queue::SessionActorQueue;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     fn test_ctx(tmp: &std::path::Path) -> Arc<RpcContext> {
         let config = Config {

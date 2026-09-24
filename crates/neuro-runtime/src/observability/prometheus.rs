@@ -73,10 +73,7 @@ impl PrometheusObserver {
         .expect("valid metric");
 
         let tokens_output_total = IntCounterVec::new(
-            prometheus::Opts::new(
-                "neuro_tokens_output_total",
-                "Total output tokens consumed",
-            ),
+            prometheus::Opts::new("neuro_tokens_output_total", "Total output tokens consumed"),
             &["model_provider", "model"],
         )
         .expect("valid metric");
@@ -153,11 +150,9 @@ impl PrometheusObserver {
         )
         .expect("valid metric");
 
-        let tokens_used = prometheus::IntGauge::new(
-            "neuro_tokens_used_last",
-            "Tokens used in the last request",
-        )
-        .expect("valid metric");
+        let tokens_used =
+            prometheus::IntGauge::new("neuro_tokens_used_last", "Tokens used in the last request")
+                .expect("valid metric");
 
         let active_sessions = GaugeVec::new(
             prometheus::Opts::new("neuro_active_sessions", "Number of active sessions"),
@@ -205,9 +200,8 @@ impl PrometheusObserver {
         )
         .expect("valid metric");
 
-        let mttr =
-            prometheus::Gauge::new("neuro_mttr_seconds", "Mean time to recovery in seconds")
-                .expect("valid metric");
+        let mttr = prometheus::Gauge::new("neuro_mttr_seconds", "Mean time to recovery in seconds")
+            .expect("valid metric");
 
         // Register all metrics
         registry.register(Box::new(agent_starts.clone())).ok();

@@ -14,10 +14,10 @@
 //!   already-migrated DB is a true no-op (no extra agents row, no new
 //!   backup file, the default agent's UUID is preserved).
 
+use neuro_memory::{Memory, MemoryCategory, SqliteMemory};
 use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 use tempfile::TempDir;
-use neuro_memory::{Memory, MemoryCategory, SqliteMemory};
 
 fn db_path(workspace: &Path) -> std::path::PathBuf {
     workspace.join("memory").join("brain.db")

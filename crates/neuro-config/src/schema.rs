@@ -11,6 +11,7 @@ use crate::traits::{ChannelConfig, HasPropKind, PropKind};
 use crate::validation_bail;
 use anyhow::{Context, Result};
 use directories::UserDirs;
+use neuro_macros::Configurable;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
@@ -20,7 +21,6 @@ use std::sync::{OnceLock, RwLock};
 use tokio::fs::File;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
-use neuro_macros::Configurable;
 
 const SUPPORTED_PROXY_SERVICE_KEYS: &[&str] = &[
     "model_provider.anthropic",
@@ -711,9 +711,7 @@ pub trait FamilyEndpoint {
 /// `chat_completions` routes through the legacy `/v1/chat/completions` (or
 /// the family's chat-completions-compatible endpoint). Auto-selected per
 /// family when unset.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, neuro_macros::ConfigEnum,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, neuro_macros::ConfigEnum)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WireApi {
@@ -4088,16 +4086,58 @@ impl Config {
     }
 
     /// Reverse-lookup the agent alias that owns a configured channel
-    /// (`<type>.<alias>`). Returns the first agent listing the channel in
-    /// its `channels` field. `None` when no agent owns the channel —
-    /// orphaned channels are a config error the orchestrator surfaces at
-    /// startup.
+    /// (`<type>.<alias>`).
+    ///
+    /// Resolution order (mirrors orchestrator routing):
+    /// 1. Explicit ownership — first enabled agent whose `channels` lists the ref.
+    /// 2. `[peer_groups]` membership — first enabled agent in a group whose
+    ///    `channel` matches the ref (dotted alias or type-wide).
+    /// 3. Legacy fallback — when no agent anywhere declares `channels` bindings,
+    ///    [`Self::resolved_runtime_agent_alias`] (same as
+    ///    `build_owner_by_channel_key` in the orchestrator).
     #[must_use]
     pub fn agent_for_channel(&self, channel_alias: &str) -> Option<&str> {
-        self.agents
+        if let Some(alias) = self
+            .agents
             .iter()
             .find(|(_, agent)| agent.enabled && agent.channels.iter().any(|c| c == channel_alias))
             .map(|(alias, _)| alias.as_str())
+        {
+            return Some(alias);
+        }
+
+        for group in self.peer_groups.values() {
+            if !Self::peer_group_channel_matches(group.channel.as_ref(), channel_alias) {
+                continue;
+            }
+            for member in &group.agents {
+                if let Some(agent) = self.agents.get(member.as_str())
+                    && agent.enabled
+                {
+                    return Some(member.as_str());
+                }
+            }
+        }
+
+        if !self.agents.values().any(|a| !a.channels.is_empty()) {
+            return self.resolved_runtime_agent_alias();
+        }
+
+        None
+    }
+
+    /// Whether a `[peer_groups].channel` value applies to `channel_ref`
+    /// (`"<type>.<alias>"`). Dotted groups match one alias; bare-type groups
+    /// match every alias of that type — same rule as [`Self::channel_external_peers`].
+    fn peer_group_channel_matches(group_channel: &str, channel_ref: &str) -> bool {
+        match group_channel.split_once('.') {
+            Some((ty, al)) => channel_ref
+                .split_once('.')
+                .is_some_and(|(rty, ral)| ty == rty && al == ral),
+            None => channel_ref
+                .split_once('.')
+                .is_some_and(|(rty, _)| rty == group_channel),
+        }
     }
 
     /// Workspace dir a channel's inbound-media handler writes into. Resolves
@@ -4192,8 +4232,8 @@ impl Config {
     ///
     /// Secure by default: omission is not a grant. An agent is reached via
     /// `resolved_agent_config`; an unknown alias or one with no `mcp_bundles`
-    /// receives NO MCP servers. See [`Self::mcp_servers_for_bundles`] for how
-    /// a non-empty bundle list resolves to servers.
+    /// receives NO MCP servers. Granted names resolve through
+    /// [`Self::effective_mcp_server`] (catalog ⊕ overlay).
     #[must_use]
     pub fn mcp_servers_for_agent(&self, agent_alias: &str) -> Vec<McpServerConfig> {
         match self.resolved_agent_config(agent_alias) {
@@ -4202,8 +4242,45 @@ impl Config {
         }
     }
 
-    /// Resolve a set of `[mcp_bundles.<alias>]` references to the concrete
-    /// `[mcp.servers]` entries they grant.
+    /// Catalog names first, then operator-configured `[[mcp.servers]]` names
+    /// that are not already in the catalog. Used by the MCP menu so builtins
+    /// show up with an empty TOML table.
+    #[must_use]
+    pub fn listed_mcp_server_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = crate::builtin_mcp::BUILTIN_MCP
+            .iter()
+            .map(|b| b.name.to_string())
+            .collect();
+        for server in &self.mcp.servers {
+            if !names.iter().any(|n| n == &server.name) {
+                names.push(server.name.clone());
+            }
+        }
+        names
+    }
+
+    /// Catalog ⊕ `[[mcp.servers]]` overlay. Catalog supplies launch defaults;
+    /// overlay supplies secret values and optional command/url overrides.
+    /// Unknown names with no overlay row resolve to `None` (fail closed).
+    #[must_use]
+    pub fn effective_mcp_server(&self, name: &str) -> Option<McpServerConfig> {
+        let canonical = crate::builtin_mcp::canonical_mcp_name(name);
+        let overlay = self
+            .mcp
+            .servers
+            .iter()
+            .find(|s| s.name == canonical || s.name.eq_ignore_ascii_case(name.trim()));
+        let catalog = crate::builtin_mcp::builtin_by_name(&canonical);
+        match (catalog, overlay) {
+            (None, None) => None,
+            (None, Some(row)) => Some(row.clone()),
+            (Some(builtin), None) => Some(mcp_server_from_builtin(builtin)),
+            (Some(builtin), Some(row)) => Some(merge_builtin_overlay(builtin, row)),
+        }
+    }
+
+    /// Resolve a set of `[mcp_bundles.<alias>]` references to effective
+    /// MCP server configs (catalog ⊕ overlay).
     ///
     /// Secure by default: omission is not a grant.
     /// - An empty `bundle_aliases` grants NO servers (`Vec::new()`).
@@ -4212,9 +4289,9 @@ impl Config {
     /// - Deny wins: a server name listed in ANY referenced bundle's `exclude`
     ///   is removed from the grant, regardless of which bundle included it.
     /// - An unknown bundle alias grants nothing (it is skipped, not an error)
-    ///   and a server name with no matching `[mcp.servers]` entry grants
-    ///   nothing. Both fail closed: a misconfiguration narrows access, never
-    ///   widens it.
+    ///   and a server name with no catalog entry and no matching
+    ///   `[mcp.servers]` row grants nothing. Both fail closed: a
+    ///   misconfiguration narrows access, never widens it.
     #[must_use]
     pub fn mcp_servers_for_bundles(&self, bundle_aliases: &[String]) -> Vec<McpServerConfig> {
         if bundle_aliases.is_empty() {
@@ -4222,31 +4299,29 @@ impl Config {
         }
         // Deny wins: collect every excluded name across the referenced bundles
         // first, so an include in one bundle cannot defeat an exclude in another.
-        let mut excluded: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut excluded: std::collections::HashSet<String> = std::collections::HashSet::new();
         for alias in bundle_aliases {
             if let Some(bundle) = self.mcp_bundles.get(alias) {
                 for name in &bundle.exclude {
-                    excluded.insert(name.as_str());
+                    excluded.insert(crate::builtin_mcp::canonical_mcp_name(name));
                 }
             }
         }
         // Union of granted names in first-seen order, skipping excludes.
-        let mut granted: Vec<&str> = Vec::new();
+        let mut granted: Vec<String> = Vec::new();
         for alias in bundle_aliases {
             if let Some(bundle) = self.mcp_bundles.get(alias) {
                 for name in &bundle.servers {
-                    let n = name.as_str();
-                    if !excluded.contains(n) && !granted.contains(&n) {
-                        granted.push(n);
+                    let canonical = crate::builtin_mcp::canonical_mcp_name(name);
+                    if !excluded.contains(&canonical) && !granted.contains(&canonical) {
+                        granted.push(canonical);
                     }
                 }
             }
         }
-        // Resolve names against the configured servers. A name that matches no
-        // `[mcp.servers]` entry is not granted.
         granted
             .into_iter()
-            .filter_map(|name| self.mcp.servers.iter().find(|s| s.name == name).cloned())
+            .filter_map(|name| self.effective_mcp_server(&name))
             .collect()
     }
 
@@ -4783,6 +4858,14 @@ pub struct McpConfig {
     #[tab(Settings)]
     #[serde(default = "default_deferred_loading")]
     pub deferred_loading: bool,
+    /// Public origin of this gateway for phone-reachable flows (MCP OAuth
+    /// CIMD + redirect, Telegram connect-key form). Example:
+    /// `https://katya.vps.webdock.cloud` or `http://katya.vps.webdock.cloud`
+    /// when TLS is not terminated yet. Leave empty to use loopback
+    /// `http://127.0.0.1:19847/callback` (CLI login on the same machine).
+    #[tab(Settings)]
+    #[serde(default)]
+    pub oauth_public_base_url: Option<String>,
     /// Configured MCP servers. The `#[nested]` annotation makes the macro
     /// expose this as a List section in `map_key_sections()`, so the
     /// dashboard's `+ Add MCP server` affordance and the `POST
@@ -4818,9 +4901,66 @@ impl Default for McpConfig {
         Self {
             enabled: default_mcp_enabled(),
             deferred_loading: default_deferred_loading(),
+            oauth_public_base_url: None,
             servers: Vec::new(),
         }
     }
+}
+
+fn mcp_transport_from_builtin(transport: crate::builtin_mcp::BuiltinMcpTransport) -> McpTransport {
+    match transport {
+        crate::builtin_mcp::BuiltinMcpTransport::Stdio => McpTransport::Stdio,
+        crate::builtin_mcp::BuiltinMcpTransport::Http => McpTransport::Http,
+        crate::builtin_mcp::BuiltinMcpTransport::Sse => McpTransport::Sse,
+    }
+}
+
+fn mcp_server_from_builtin(builtin: &crate::builtin_mcp::BuiltinMcp) -> McpServerConfig {
+    McpServerConfig {
+        name: builtin.name.to_string(),
+        transport: mcp_transport_from_builtin(builtin.transport),
+        url: builtin.url.map(str::to_string),
+        command: builtin.command.to_string(),
+        args: builtin.args.iter().map(|s| (*s).to_string()).collect(),
+        env: HashMap::new(),
+        headers: HashMap::new(),
+        tool_timeout_secs: None,
+    }
+}
+
+/// Overlay wins on non-empty launch fields; secrets always merge (overlay wins).
+fn merge_builtin_overlay(
+    builtin: &crate::builtin_mcp::BuiltinMcp,
+    overlay: &McpServerConfig,
+) -> McpServerConfig {
+    let mut base = mcp_server_from_builtin(builtin);
+    let overlay_has_command = !overlay.command.trim().is_empty();
+    let overlay_has_url = overlay
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+    if overlay_has_command || overlay_has_url {
+        base.transport = overlay.transport.clone();
+        if overlay_has_command {
+            base.command = overlay.command.clone();
+            base.args = overlay.args.clone();
+        }
+        if overlay_has_url {
+            base.url = overlay.url.clone();
+        }
+    }
+    for (k, v) in &overlay.env {
+        base.env.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &overlay.headers {
+        base.headers.insert(k.clone(), v.clone());
+    }
+    if overlay.tool_timeout_secs.is_some() {
+        base.tool_timeout_secs = overlay.tool_timeout_secs;
+    }
+    base
 }
 
 /// Verifiable Intent (VI) credential verification and issuance (`[verifiable_intent]` section).
@@ -9171,7 +9311,9 @@ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
 
         match server.transport {
             McpTransport::Stdio => {
-                if server.command.trim().is_empty() {
+                if server.command.trim().is_empty()
+                    && !crate::builtin_mcp::is_builtin_mcp_name(&server.name)
+                {
                     anyhow::bail!(
                         "mcp.servers[{i}] with transport=stdio requires non-empty command"
                     );
@@ -9182,36 +9324,51 @@ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
                     .url
                     .as_deref()
                     .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        let transport_str = match server.transport {
-                            McpTransport::Http => "http",
-                            McpTransport::Sse => "sse",
-                            McpTransport::Stdio => "stdio",
-                        };
-                        ::neuro_log::record!(
-                            WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Reject
-                            )
+                    .filter(|value| !value.is_empty());
+                if url.is_none() && crate::builtin_mcp::is_builtin_mcp_name(&server.name) {
+                    continue;
+                }
+                let url = url.ok_or_else(|| {
+                    let transport_str = match server.transport {
+                        McpTransport::Http => "http",
+                        McpTransport::Sse => "sse",
+                        McpTransport::Stdio => "stdio",
+                    };
+                    ::neuro_log::record!(
+                        WARN,
+                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
                             .with_outcome(::neuro_log::EventOutcome::Failure)
                             .with_attrs(::serde_json::json!({
                                 "index": i,
                                 "transport": transport_str,
                             })),
-                            "mcp.servers entry rejected: transport requires url"
-                        );
-                        anyhow::Error::msg(format!(
-                            "mcp.servers[{i}] with transport={transport_str} requires url"
-                        ))
-                    })?;
+                        "mcp.servers entry rejected: transport requires url"
+                    );
+                    anyhow::Error::msg(format!(
+                        "mcp.servers[{i}] with transport={transport_str} requires url"
+                    ))
+                })?;
                 let parsed = reqwest::Url::parse(url)
                     .with_context(|| format!("mcp.servers[{i}].url is not a valid URL"))?;
                 if !matches!(parsed.scheme(), "http" | "https") {
                     anyhow::bail!("mcp.servers[{i}].url must use http/https");
                 }
             }
+        }
+    }
+    if let Some(base) = config
+        .oauth_public_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let parsed = reqwest::Url::parse(base)
+            .with_context(|| "mcp.oauth_public_base_url is not a valid URL")?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            anyhow::bail!("mcp.oauth_public_base_url must be http or https");
+        }
+        if parsed.host_str().unwrap_or("").is_empty() {
+            anyhow::bail!("mcp.oauth_public_base_url must include a host");
         }
     }
     Ok(())
@@ -11132,10 +11289,10 @@ pub struct KnowledgeBundleConfig {
 ///
 /// A reusable group of MCP servers granted to an agent that references the
 /// bundle by alias in `agents.<alias>.mcp_bundles`. Server IDs are matched
-/// against `[mcp.servers]` by `name`. Resolution is secure by default (see
-/// `Config::mcp_servers_for_bundles`): an ID with no matching server grants
-/// nothing, and `exclude` wins over `servers` across every bundle an agent
-/// references.
+/// against the built-in catalog and `[mcp.servers]` by `name` (see
+/// `Config::effective_mcp_server`). Resolution is secure by default: an ID
+/// with no catalog entry and no matching config row grants nothing, and
+/// `exclude` wins over `servers` across every bundle an agent references.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "mcp_bundle"]
@@ -12209,6 +12366,12 @@ pub struct ChannelsConfig {
     /// not forwarded as individual channel messages. Default: `false`.
     #[serde(default = "default_false")]
     pub show_tool_calls: bool,
+    /// Show the full raw provider error text to channel users. When `false`
+    /// (default), users see a short friendly message classified by error kind
+    /// (balance exhausted, rate limit, auth, etc.). Operators can flip this on
+    /// to surface the complete technical error for debugging. Default: `false`.
+    #[serde(default = "default_false")]
+    pub verbose_errors: bool,
     /// Persist channel conversation history to JSONL files so sessions survive
     /// daemon restarts. Files are stored in `{workspace}/sessions/`. Default: `true`.
     #[serde(default = "default_true")]
@@ -12627,12 +12790,30 @@ impl Default for ChannelsConfig {
             max_concurrent_per_channel: default_channel_max_concurrent_per_channel(),
             ack_reactions: true,
             show_tool_calls: false,
+            verbose_errors: false,
             session_persistence: true,
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
             debounce_ms: 0,
         }
     }
+}
+
+/// Telegram bot menu and operator UI language.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, neuro_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum BotUiLanguage {
+    /// Russian (default for Telegram operator surfaces).
+    #[default]
+    Ru,
+    /// English.
+    En,
+    /// Ukrainian.
+    #[serde(rename = "uk")]
+    Uk,
 }
 
 /// Streaming mode for channels that support progressive message updates.
@@ -12770,6 +12951,15 @@ pub struct TelegramConfig {
     /// newest send is dropped and a `WARN` is logged.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
+    /// When true, send the STT transcript as its own Telegram message before
+    /// the agent's reply. Toggle via `/settings` (`voice_echo`).
+    #[tab(Behavior)]
+    #[serde(default = "default_true")]
+    pub echo_voice_transcript: bool,
+    /// Language for the Telegram command menu, `/help`, `/settings`, and `/stat`.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub bot_ui_language: BotUiLanguage,
 }
 
 impl Default for TelegramConfig {
@@ -12788,6 +12978,8 @@ impl Default for TelegramConfig {
             excluded_tools: Vec::new(),
             reply_min_interval_secs: 0,
             reply_queue_depth_max: 0,
+            echo_voice_transcript: true,
+            bot_ui_language: BotUiLanguage::default(),
         }
     }
 }
@@ -16850,6 +17042,29 @@ impl Config {
         out
     }
 
+    /// Operator peers for `<channel_type>.<alias>` who may run direct terminal
+    /// commands (`>` prefix). Source of truth is `[peer_groups].operator_peers`.
+    pub fn channel_operator_peers(&self, channel_type: &str, alias: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for group in self.peer_groups.values() {
+            let group_matches = match group.channel.split_once('.') {
+                Some((ty, al)) => ty == channel_type && al == alias,
+                None => group.channel == channel_type,
+            };
+            if !group_matches {
+                continue;
+            }
+            for peer in &group.operator_peers {
+                let username = peer.as_str().to_string();
+                if seen.insert(username.clone()) {
+                    out.push(username);
+                }
+            }
+        }
+        out
+    }
+
     /// Voice-peer usernames for `<channel_type>.<alias>` that should always
     /// receive TTS voice replies.
     ///
@@ -17111,8 +17326,7 @@ impl Config {
                 "[system] filesystem migration failed; continuing with legacy layout"
             );
         } else if !needs_fs_migration
-            && let Err(e) =
-                crate::schema::v2::relocate_default_agent_skills_to_shared(&neuro_dir)
+            && let Err(e) = crate::schema::v2::relocate_default_agent_skills_to_shared(&neuro_dir)
         {
             ::neuro_log::record!(
                 WARN,
@@ -18013,15 +18227,12 @@ impl Config {
                     .map_err(|e| {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Reject
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "skill_bundle": alias,
-                                "error": format!("{}", e),
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "skill_bundle": alias,
+                                    "error": format!("{}", e),
+                                })),
                             "skill_bundles.<alias>.directory could not be resolved"
                         );
                         anyhow::Error::msg(e.to_string())
@@ -18065,23 +18276,21 @@ impl Config {
                 );
             }
 
-            let known_servers: std::collections::HashSet<&str> =
-                self.mcp.servers.iter().map(|s| s.name.as_str()).collect();
+            let known_servers: std::collections::HashSet<String> =
+                self.listed_mcp_server_names().into_iter().collect();
             for (bundle_alias, bundle) in &self.mcp_bundles {
                 for server in bundle.servers.iter().chain(bundle.exclude.iter()) {
-                    if !known_servers.contains(server.as_str()) {
+                    let canonical = crate::builtin_mcp::canonical_mcp_name(server);
+                    if !known_servers.contains(&canonical) {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({
-                                "mcp_bundle": bundle_alias,
-                                "server": server,
-                            })),
-                            "mcp_bundles.<alias> references an MCP server name not in [mcp.servers]; it grants nothing"
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({
+                                    "mcp_bundle": bundle_alias,
+                                    "server": server,
+                                })),
+                            "mcp_bundles.<alias> references an MCP server name not in the builtin catalog or [mcp.servers]; it grants nothing"
                         );
                     }
                 }
@@ -18094,15 +18303,12 @@ impl Config {
                     if !self.mcp_bundles.contains_key(bundle_alias) {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({
-                                "agent": agent_alias,
-                                "mcp_bundle": bundle_alias,
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({
+                                    "agent": agent_alias,
+                                    "mcp_bundle": bundle_alias,
+                                })),
                             "agents.<alias>.mcp_bundles references an undefined [mcp_bundles.<alias>]; the agent is granted no servers from it"
                         );
                     }
@@ -20730,6 +20936,91 @@ impl HasPropKind for serde_json::Value {
 mod tests {
 
     #[::core::prelude::v1::test]
+    fn agent_for_channel_resolves_via_peer_groups_when_channels_empty() {
+        use crate::multi_agent::PeerGroupConfig;
+        use crate::providers::ChannelRef;
+
+        let mut config = super::Config::default();
+        config.agents.clear();
+        config.peer_groups.clear();
+        config.agents.insert(
+            "q".into(),
+            super::AliasedAgentConfig {
+                enabled: true,
+                channels: vec![],
+                ..Default::default()
+            },
+        );
+        config.peer_groups.insert(
+            "telegram_tg".into(),
+            PeerGroupConfig {
+                channel: ChannelRef::new("telegram.tg"),
+                agents: vec!["q".into()],
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(config.agent_for_channel("telegram.tg"), Some("q"));
+        assert_eq!(
+            config.channel_workspace_dir("telegram.tg"),
+            config.agent_workspace_dir("q")
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn agent_for_channel_legacy_fallback_when_no_bindings_declared() {
+        let mut config = super::Config::default();
+        config.agents.clear();
+        config.peer_groups.clear();
+        config.agents.insert(
+            "q".into(),
+            super::AliasedAgentConfig {
+                enabled: true,
+                channels: vec![],
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(config.agent_for_channel("telegram.tg"), Some("q"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn agent_for_channel_prefers_explicit_channels_over_peer_groups() {
+        use crate::multi_agent::PeerGroupConfig;
+        use crate::providers::ChannelRef;
+
+        let mut config = super::Config::default();
+        config.agents.clear();
+        config.peer_groups.clear();
+        config.agents.insert(
+            "alice".into(),
+            super::AliasedAgentConfig {
+                enabled: true,
+                channels: vec![ChannelRef::new("telegram.tg")],
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "bob".into(),
+            super::AliasedAgentConfig {
+                enabled: true,
+                channels: vec![],
+                ..Default::default()
+            },
+        );
+        config.peer_groups.insert(
+            "telegram_tg".into(),
+            PeerGroupConfig {
+                channel: ChannelRef::new("telegram.tg"),
+                agents: vec!["bob".into()],
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(config.agent_for_channel("telegram.tg"), Some("alice"));
+    }
+
+    #[::core::prelude::v1::test]
     fn skill_bundle_admits_skill_honors_include_and_exclude() {
         let mut bundle = super::SkillBundleConfig::default();
         assert!(bundle.admits_skill("anything"));
@@ -21262,6 +21553,125 @@ untrusted_outbound_redact = false
             vec!["a"],
             "a dangling server name and an unknown bundle alias grant nothing"
         );
+    }
+
+    #[test]
+    async fn mcp_catalog_grant_without_config_row() {
+        let mut config = Config::default();
+        config.mcp_bundles.insert(
+            "aw".into(),
+            McpBundleConfig {
+                servers: vec!["aiworkers".into()],
+                exclude: vec![],
+            },
+        );
+        config.agents.insert(
+            "ops".into(),
+            AliasedAgentConfig {
+                mcp_bundles: vec!["aw".into()],
+                ..AliasedAgentConfig::default()
+            },
+        );
+        assert!(
+            config.mcp.servers.is_empty(),
+            "catalog grant must not require a TOML row"
+        );
+        let granted = config.mcp_servers_for_agent("ops");
+        assert_eq!(granted.len(), 1);
+        assert_eq!(granted[0].name, "aiworkers");
+        assert_eq!(granted[0].command, "aiworkers-mcp");
+        assert!(granted[0].env.is_empty());
+    }
+
+    #[test]
+    async fn mcp_catalog_overlay_env_merges_without_copying_command() {
+        let mut config = Config::default();
+        config.mcp.servers.push(McpServerConfig {
+            name: "aiworkers".into(),
+            env: {
+                let mut env = HashMap::new();
+                env.insert("AIWORKERS_API_KEY".into(), "awp_test".into());
+                env
+            },
+            ..McpServerConfig::default()
+        });
+        config.mcp_bundles.insert(
+            "aw".into(),
+            McpBundleConfig {
+                servers: vec!["aiworkers".into()],
+                exclude: vec![],
+            },
+        );
+        let granted = config.mcp_servers_for_bundles(&["aw".into()]);
+        assert_eq!(granted[0].command, "aiworkers-mcp");
+        assert_eq!(
+            granted[0].env.get("AIWORKERS_API_KEY").map(String::as_str),
+            Some("awp_test")
+        );
+        assert!(
+            granted[0].command != config.mcp.servers[0].command
+                || config.mcp.servers[0].command.is_empty(),
+            "overlay stub must not store the catalog command"
+        );
+        assert!(config.mcp.servers[0].command.is_empty());
+    }
+
+    #[test]
+    async fn mcp_catalog_exclude_wins() {
+        let mut config = Config::default();
+        config.mcp_bundles.insert(
+            "all".into(),
+            McpBundleConfig {
+                servers: vec!["aiworkers".into(), "elevenlabs".into()],
+                exclude: vec!["aiworkers".into()],
+            },
+        );
+        let names: Vec<String> = config
+            .mcp_servers_for_bundles(&["all".into()])
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, vec!["elevenlabs"]);
+    }
+
+    #[test]
+    async fn mcp_catalog_unknown_still_fail_closed() {
+        let mut config = Config::default();
+        config.mcp_bundles.insert(
+            "x".into(),
+            McpBundleConfig {
+                servers: vec!["ghost-mcp".into()],
+                exclude: vec![],
+            },
+        );
+        assert!(config.mcp_servers_for_bundles(&["x".into()]).is_empty());
+    }
+
+    #[test]
+    async fn validate_allows_builtin_overlay_stub_without_command() {
+        let cfg = McpConfig {
+            servers: vec![McpServerConfig {
+                name: "aiworkers".into(),
+                env: {
+                    let mut env = HashMap::new();
+                    env.insert("AIWORKERS_API_KEY".into(), "awp_x".into());
+                    env
+                },
+                ..McpServerConfig::default()
+            }],
+            ..Default::default()
+        };
+        assert!(validate_mcp_config(&cfg).is_ok());
+    }
+
+    #[test]
+    async fn listed_mcp_server_names_puts_catalog_first() {
+        let mut config = Config::default();
+        config.mcp.servers.push(mcp_server("custom-fs"));
+        let names = config.listed_mcp_server_names();
+        assert_eq!(names[0], "elevenlabs");
+        assert!(names.contains(&"aiworkers".to_string()));
+        assert_eq!(names.last().map(String::as_str), Some("custom-fs"));
     }
 
     #[test]
@@ -22436,6 +22846,7 @@ auto_save = true
                         excluded_tools: vec![],
                         reply_min_interval_secs: 0,
                         reply_queue_depth_max: 0,
+                        ..Default::default()
                     },
                 )]),
                 discord: HashMap::new(),
@@ -22476,6 +22887,7 @@ auto_save = true
                 max_concurrent_per_channel: default_channel_max_concurrent_per_channel(),
                 ack_reactions: true,
                 show_tool_calls: true,
+                verbose_errors: false,
                 session_persistence: true,
                 session_backend: default_session_backend(),
                 session_ttl_hours: 0,
@@ -23612,8 +24024,7 @@ default_temperature = 0.7
 
     #[tokio::test]
     async fn config_save_atomic_cleanup() {
-        let dir =
-            std::env::temp_dir().join(format!("neuro_test_config_{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("neuro_test_config_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).await.unwrap();
 
         let config_path = dir.join("config.toml");
@@ -23674,6 +24085,8 @@ default_temperature = 0.7
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
             reply_queue_depth_max: 0,
+            echo_voice_transcript: true,
+            bot_ui_language: BotUiLanguage::default(),
         };
         let json = serde_json::to_string(&tc).unwrap();
         let parsed: TelegramConfig = serde_json::from_str(&json).unwrap();
@@ -24012,6 +24425,7 @@ allowed_users = ["@u:matrix.org"]
             max_concurrent_per_channel: default_channel_max_concurrent_per_channel(),
             ack_reactions: true,
             show_tool_calls: true,
+            verbose_errors: false,
             session_persistence: true,
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
@@ -24189,7 +24603,8 @@ bot_token = "xoxb-tok"
 
     #[test]
     async fn whatsapp_config_deserializes_interrupt_on_new_message_true() {
-        let json = r#"{"session_path":"/tmp/neuro-whatsapp-session.db","interrupt_on_new_message":true}"#;
+        let json =
+            r#"{"session_path":"/tmp/neuro-whatsapp-session.db","interrupt_on_new_message":true}"#;
         let parsed: WhatsAppConfig = serde_json::from_str(json).unwrap();
         assert!(parsed.interrupt_on_new_message);
     }
@@ -24533,6 +24948,7 @@ allowed_numbers = ["+1", "+2"]
             max_concurrent_per_channel: default_channel_max_concurrent_per_channel(),
             ack_reactions: true,
             show_tool_calls: true,
+            verbose_errors: false,
             session_persistence: true,
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
@@ -27654,10 +28070,8 @@ require_otp_to_resume = true
 
     #[tokio::test]
     async fn channel_secret_telegram_bot_token_roundtrip() {
-        let dir = std::env::temp_dir().join(format!(
-            "neuro_test_tg_bot_token_{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("neuro_test_tg_bot_token_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).await.unwrap();
 
         let plaintext_token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11";
@@ -27683,6 +28097,8 @@ require_otp_to_resume = true
                 excluded_tools: vec![],
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
+                echo_voice_transcript: true,
+                bot_ui_language: BotUiLanguage::default(),
             },
         );
 
@@ -27964,7 +28380,25 @@ require_otp_to_resume = true
         let cfg = McpConfig::default();
         assert!(cfg.enabled);
         assert!(!cfg.deferred_loading);
+        assert!(cfg.oauth_public_base_url.is_none());
         assert!(cfg.servers.is_empty());
+    }
+
+    #[test]
+    async fn validate_mcp_oauth_public_base_url_allows_http_or_https() {
+        let mut cfg = McpConfig::default();
+        cfg.oauth_public_base_url = Some("ftp://example.com".into());
+        let err = validate_mcp_config(&cfg).expect_err("non-http scheme must fail");
+        assert!(
+            err.to_string().contains("must be http or https"),
+            "got: {err}"
+        );
+        cfg.oauth_public_base_url = Some("https://neuro.example.com".into());
+        assert!(validate_mcp_config(&cfg).is_ok());
+        cfg.oauth_public_base_url = Some("http://katya.vps.webdock.cloud".into());
+        assert!(validate_mcp_config(&cfg).is_ok());
+        cfg.oauth_public_base_url = Some("http://127.0.0.1:8080".into());
+        assert!(validate_mcp_config(&cfg).is_ok());
     }
 
     #[test]
@@ -28019,10 +28453,8 @@ url = "http://localhost:8080/mcp"
 
     #[tokio::test]
     async fn nevis_client_secret_encrypt_decrypt_roundtrip() {
-        let dir = std::env::temp_dir().join(format!(
-            "neuro_test_nevis_secret_{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("neuro_test_nevis_secret_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).await.unwrap();
 
         let plaintext_secret = "nevis-test-client-secret-value";

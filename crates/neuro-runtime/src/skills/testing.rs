@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
+#[cfg(windows)]
+use neuro_config::platform::native::windows_std_cmd_shell_command;
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-#[cfg(windows)]
-use neuro_config::platform::native::windows_std_cmd_shell_command;
 
 const TEST_FILE_NAME: &str = "TEST.sh";
 

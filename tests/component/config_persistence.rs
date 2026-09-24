@@ -6,8 +6,8 @@
 //! Tests Config::load_or_init() with isolated temp directories, env var overrides,
 //! and config file round-trips to verify workspace discovery and persistence.
 
-use std::fs;
 use neuro::config::{Config, MemoryConfig};
+use std::fs;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Config default construction

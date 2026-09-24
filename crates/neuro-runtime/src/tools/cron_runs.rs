@@ -1,10 +1,10 @@
 use crate::cron;
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
+use neuro_config::schema::Config;
 use serde::Serialize;
 use serde_json::json;
 use std::sync::Arc;
-use neuro_api::tool::{Tool, ToolResult};
-use neuro_config::schema::Config;
 
 const MAX_RUN_OUTPUT_CHARS: usize = 500;
 
@@ -118,8 +118,8 @@ fn truncate(input: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use chrono::{Duration as ChronoDuration, Utc};
-    use tempfile::TempDir;
     use neuro_config::schema::Config;
+    use tempfile::TempDir;
 
     const TEST_AGENT: &str = "test-agent";
 

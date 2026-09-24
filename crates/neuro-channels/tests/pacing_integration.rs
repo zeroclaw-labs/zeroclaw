@@ -15,11 +15,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use parking_lot::Mutex;
 use neuro_api::attribution::{Attributable, ChannelKind, Role};
 use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 use neuro_channels::paced_channel::PacedChannel;
 use neuro_config::schema::HasReplyPacing;
+use parking_lot::Mutex;
 
 /// Minimal `HasReplyPacing` test fixture mirroring the production trait
 /// shape. Avoids dragging a full `TelegramConfig` / `WhatsAppConfig`
@@ -176,10 +176,8 @@ async fn whatsapp_web_shape_queue_overflow_drops_newest() {
     // before the overflow attempt.
     let paced_a = Arc::clone(&paced);
     let paced_b = Arc::clone(&paced);
-    let h_a =
-        neuro_spawn::spawn!(async move { paced_a.send(&SendMessage::new("a", jid)).await });
-    let h_b =
-        neuro_spawn::spawn!(async move { paced_b.send(&SendMessage::new("b", jid)).await });
+    let h_a = neuro_spawn::spawn!(async move { paced_a.send(&SendMessage::new("a", jid)).await });
+    let h_b = neuro_spawn::spawn!(async move { paced_b.send(&SendMessage::new("b", jid)).await });
     tokio::time::sleep(Duration::from_millis(50)).await;
     // Overflow — queue is full (depth=2). Drop newest, returns Ok.
     paced

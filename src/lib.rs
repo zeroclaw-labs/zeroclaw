@@ -282,10 +282,14 @@ from that identity.
 
 Examples:
   neuro channel bind-telegram neuro_user
-  neuro channel bind-telegram 123456789")]
+  neuro channel bind-telegram 123456789
+  neuro channel bind-telegram 123456789 --alias tg")]
     BindTelegram {
         /// Telegram identity to allow (username without '@' or numeric user ID)
         identity: String,
+        /// Telegram channel alias from config (`channels.telegram.<alias>`)
+        #[arg(long)]
+        alias: Option<String>,
     },
     /// Send a message to a configured channel
     // i18n-exempt: clap derive help — framework requires a compile-time literal
@@ -687,7 +691,10 @@ Examples:
     },
     /// Add a one-shot task delayed from the last cold daemon restart
     // i18n-exempt: clap derive help — framework requires a compile-time literal
-    #[command(name = "after-restart", long_about = "\
+    #[command(
+        name = "after-restart",
+        // i18n-exempt: clap derive help — framework requires a compile-time literal
+        long_about = "\
 Add a one-shot task that fires a delay after the last cold daemon restart.
 
 Accepts human-readable durations: s, m, h, d. The anchor is recorded when \
@@ -695,7 +702,8 @@ the daemon process starts (not on in-process config reload).
 
 Examples:
   neuro cron after-restart --agent neuro --prompt 1h 'Hourly post-restart check'
-  neuro cron after-restart --agent neuro 1d 'Daily restart follow-up'")]
+  neuro cron after-restart --agent neuro 1d 'Daily restart follow-up'"
+    )]
     AfterRestart {
         /// Delay duration from daemon restart
         delay: String,
@@ -826,6 +834,23 @@ pub enum IntegrationCommands {
     /// Show details about a specific integration
     Info {
         /// Integration name
+        name: String,
+    },
+}
+
+/// Hosted MCP OAuth (authorization-code + PKCE).
+#[derive(Subcommand, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum McpCommands {
+    /// Open a browser login link for a hosted MCP server
+    Login {
+        /// MCP server `name` from `[[mcp.servers]]`, or a hosted alias (`elevenlabs`)
+        name: String,
+    },
+    /// Show which MCP servers have OAuth tokens stored
+    Status,
+    /// Drop stored OAuth tokens for a server
+    Logout {
+        /// MCP server `name`
         name: String,
     },
 }

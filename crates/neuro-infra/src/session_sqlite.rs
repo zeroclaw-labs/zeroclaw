@@ -9,10 +9,10 @@ use crate::session_backend::{
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, Utc};
+use neuro_api::model_provider::ChatMessage;
 use parking_lot::Mutex;
 use rusqlite::{Connection, params};
 use std::path::Path;
-use neuro_api::model_provider::ChatMessage;
 
 /// SQLite-backed session store with FTS5 and WAL mode.
 pub struct SqliteSessionBackend {

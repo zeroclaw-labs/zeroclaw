@@ -285,8 +285,8 @@ impl RpcContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::oneshot;
     use neuro_api::channel::ChannelApprovalResponse;
+    use tokio::sync::oneshot;
 
     #[test]
     fn pending_map_insert_and_resolve() {

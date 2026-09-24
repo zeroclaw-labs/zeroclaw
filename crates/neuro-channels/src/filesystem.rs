@@ -158,10 +158,9 @@ impl FilesystemChannel {
 
             ::neuro_log::record!(
                 INFO,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(
-                        ::serde_json::json!({ "path": path_str, "event": kind.to_string() })
-                    ),
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({ "path": path_str, "event": kind.to_string() })
+                ),
                 "Filesystem channel: dispatching '' ''"
             );
 
@@ -203,9 +202,7 @@ impl Channel for FilesystemChannel {
 
 impl ::neuro_api::attribution::Attributable for FilesystemChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::Filesystem,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Filesystem)
     }
     fn alias(&self) -> &str {
         &self.alias
@@ -868,8 +865,8 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn invalid_glob_rejection_is_span_attributed() {
-        use std::sync::Arc;
         use neuro_runtime::sop::engine::SopEngine;
+        use std::sync::Arc;
 
         let _writer_guard = neuro_log::__private_test_writer_lock();
         let _hook_guard = neuro_log::__private_test_hook_lock();
@@ -924,9 +921,7 @@ mod tests {
 
         let value = found.expect("expected the invalid-glob rejection event on the broadcast hook");
         assert_eq!(value["severity_text"], "ERROR");
-        let zc = value
-            .get("neuro")
-            .expect("neuro attribution block present");
+        let zc = value.get("neuro").expect("neuro attribution block present");
         assert_eq!(
             zc.get("channel").and_then(|v| v.as_str()),
             Some("filesystem.fs-proof"),

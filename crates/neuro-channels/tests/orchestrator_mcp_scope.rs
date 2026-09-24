@@ -116,6 +116,30 @@ fn resolver_grants_only_to_granted_agent_under_two_agent_config() {
     );
 }
 
+#[test]
+fn resolver_grants_catalog_builtin_without_config_row() {
+    let mut config = make_two_agent_config();
+    config.mcp.servers.clear();
+    config.mcp_bundles.insert(
+        "aw".into(),
+        McpBundleConfig {
+            servers: vec!["aiworkers".into()],
+            exclude: vec![],
+        },
+    );
+    config.agents.get_mut("granted").unwrap().mcp_bundles = vec!["aw".into()];
+
+    let granted: Vec<String> = config
+        .mcp_servers_for_agent("granted")
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(granted, vec!["aiworkers"]);
+    assert!(config.mcp_servers_for_agent("unscoped").is_empty());
+    assert!(config.effective_mcp_server("aiworkers").is_some());
+    assert!(config.mcp.servers.is_empty());
+}
+
 /// Compile-time witness: the symbol the orchestrator depends on must
 /// exist and have the right shape. If a future refactor removes or
 /// renames `Config::mcp_servers_for_agent`, this file stops compiling

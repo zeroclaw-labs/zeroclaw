@@ -1,11 +1,11 @@
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
+use neuro_config::policy::SecurityPolicy;
 use serde_json::json;
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use neuro_api::tool::{Tool, ToolResult};
-use neuro_config::policy::SecurityPolicy;
 
 /// Maximum time to wait for a screenshot command to complete.
 const SCREENSHOT_TIMEOUT_SECS: u64 = 15;

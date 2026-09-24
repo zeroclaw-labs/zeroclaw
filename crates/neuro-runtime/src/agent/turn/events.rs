@@ -5,10 +5,10 @@ use super::outcome::ToolLoopCancelled;
 use super::redact::scrub_credentials;
 use crate::agent::tool_execution::ToolExecutionOutcome;
 use anyhow::Result;
-use tokio::sync::mpsc::Sender;
-use tokio_util::sync::CancellationToken;
 use neuro_api::agent::TurnEvent;
 use neuro_tool_call_parser::ParsedToolCall;
+use tokio::sync::mpsc::Sender;
+use tokio_util::sync::CancellationToken;
 
 /// Minimum characters per chunk when relaying LLM text to a streaming draft.
 pub(crate) const STREAM_CHUNK_MIN_CHARS: usize = 80;

@@ -133,8 +133,8 @@ mod tests {
         Sop, SopEvent, SopExecutionMode, SopPriority, SopStep, SopStepResult, SopStepStatus,
         SopTrigger, SopTriggerSource,
     };
-    use serde_json::json;
     use neuro_config::schema::SopConfig;
+    use serde_json::json;
 
     fn test_sop(name: &str) -> Sop {
         Sop {

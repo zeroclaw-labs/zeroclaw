@@ -1,11 +1,11 @@
 use super::web_search_provider_routing::{WebSearchProviderRoute, resolve_web_search_provider};
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
 use regex::Regex;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
-use neuro_api::tool::{Tool, ToolResult};
 
 /// Web search tool for searching the internet.
 /// Supports multiple model_providers: DuckDuckGo (free), Brave (requires API key),
@@ -158,8 +158,7 @@ impl WebSearchTool {
         // Decrypt if necessary.
         if neuro_config::secrets::SecretStore::is_encrypted(&raw_key) {
             let neuro_dir = self.config_path.parent().unwrap_or_else(|| Path::new("."));
-            let store =
-                neuro_config::secrets::SecretStore::new(neuro_dir, self.secrets_encrypt);
+            let store = neuro_config::secrets::SecretStore::new(neuro_dir, self.secrets_encrypt);
             let plaintext = store.decrypt(&raw_key)?;
             if plaintext.is_empty() {
                 anyhow::bail!("Brave API key not configured (decrypted value is empty)");
@@ -360,8 +359,7 @@ impl WebSearchTool {
 
         if neuro_config::secrets::SecretStore::is_encrypted(&raw_key) {
             let neuro_dir = self.config_path.parent().unwrap_or_else(|| Path::new("."));
-            let store =
-                neuro_config::secrets::SecretStore::new(neuro_dir, self.secrets_encrypt);
+            let store = neuro_config::secrets::SecretStore::new(neuro_dir, self.secrets_encrypt);
             let plaintext = store.decrypt(&raw_key)?;
             if plaintext.is_empty() {
                 anyhow::bail!("Tavily API key not configured (decrypted value is empty)");
@@ -543,8 +541,7 @@ impl WebSearchTool {
 
         if neuro_config::secrets::SecretStore::is_encrypted(&raw_key) {
             let neuro_dir = self.config_path.parent().unwrap_or_else(|| Path::new("."));
-            let store =
-                neuro_config::secrets::SecretStore::new(neuro_dir, self.secrets_encrypt);
+            let store = neuro_config::secrets::SecretStore::new(neuro_dir, self.secrets_encrypt);
             let plaintext = store.decrypt(&raw_key)?;
             if plaintext.is_empty() {
                 anyhow::bail!("Jina AI API key not configured (decrypted value is empty)");

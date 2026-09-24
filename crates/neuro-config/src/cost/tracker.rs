@@ -578,16 +578,13 @@ impl CostStorage {
                     if recovered == 0 {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({
-                                "path": self.path.display().to_string(),
-                                "line": line_number + 1,
-                                "error": error.to_string(),
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({
+                                    "path": self.path.display().to_string(),
+                                    "line": line_number + 1,
+                                    "error": error.to_string(),
+                                })),
                             "skipping malformed cost record"
                         );
                     }

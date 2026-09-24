@@ -5,11 +5,11 @@ use super::outcome::{StreamCancelledAfterOutput, StreamInterruptedAfterOutput, T
 use super::stream_guard::{StreamTextGuard, StreamThinkTagStripper};
 use anyhow::Result;
 use futures_util::StreamExt;
-use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 use neuro_api::agent::TurnEvent;
 use neuro_api::model_provider::StreamEvent;
 use neuro_providers::{ChatMessage, ChatRequest, ModelProvider, ProviderDispatch, ToolCall};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 #[derive(Debug, Default)]
 pub(crate) struct StreamedChatOutcome {
@@ -280,11 +280,9 @@ mod tests {
 
     impl ::neuro_api::attribution::Attributable for ToolThenTextProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "ToolThenTextProvider"

@@ -8,11 +8,13 @@ mod store;
 mod types;
 
 pub mod scheduler;
+pub mod task_ui;
 
 #[allow(unused_imports)]
 pub use restart_anchor::{
-    DaemonLifecycleState, compute_next_run, lifecycle_state_path, read_lifecycle_state,
-    read_restart_anchor, record_daemon_start_once, reschedule_pending_after_restart_jobs,
+    DaemonLifecycleState, LastSessionStats, compute_next_run, last_session_stats_path,
+    lifecycle_state_path, read_last_session_stats, read_lifecycle_state, read_restart_anchor,
+    record_daemon_start_once, record_daemon_stop, reschedule_pending_after_restart_jobs,
 };
 #[allow(unused_imports)]
 pub use schedule::{
@@ -25,6 +27,10 @@ pub use store::{
     release_job, remove_job, remove_jobs_by_agent, rename_jobs_by_agent, reschedule_after_run,
     reschedule_after_run_with_status, resolve_job_id_or_name, skip_missed_run,
     sync_declarative_jobs, update_job, update_job_next_run,
+};
+pub use task_ui::{
+    CronTaskPage, TaskNav, build_cron_task_page, cron_task_page_from_config,
+    cron_task_page_with_ai, format_schedule, generate_cron_ai_summary, parse_task_callback,
 };
 pub use types::{
     CronJob, CronJobPatch, CronRun, DeliveryConfig, JobType, Schedule, SessionTarget,

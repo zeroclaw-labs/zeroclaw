@@ -1,5 +1,10 @@
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
+use neuro_api::channel::{
+    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
+};
+use neuro_api::media::MediaAttachment;
+use neuro_runtime::i18n;
 use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::HashMap;
@@ -9,11 +14,6 @@ use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
-use neuro_api::channel::{
-    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
-};
-use neuro_api::media::MediaAttachment;
-use neuro_runtime::i18n;
 
 // Contract tier: `embed` holds the embed value object that `types`'
 // `DiscordOutgoing` envelope carries; both are contract modules (no impl
@@ -281,10 +281,7 @@ impl DiscordChannel {
     }
 
     /// Configure voice transcription for audio attachments.
-    pub fn with_transcription(
-        mut self,
-        config: neuro_config::schema::TranscriptionConfig,
-    ) -> Self {
+    pub fn with_transcription(mut self, config: neuro_config::schema::TranscriptionConfig) -> Self {
         if !config.enabled {
             return self;
         }
@@ -621,12 +618,13 @@ impl DiscordChannel {
             // the trace for live diagnostics.
             ::neuro_log::record!(
                 DEBUG,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(::serde_json::json!({
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({
                         "event_type": event_type,
                         "emoji": emoji_display,
                         "message_id": message_id,
-                    })),
+                    })
+                ),
                 "discord reaction event (archive disabled, not recorded)"
             );
             return;
@@ -765,11 +763,12 @@ impl DiscordChannel {
         let Some(ref archive_mem) = self.archive_memory else {
             ::neuro_log::record!(
                 DEBUG,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(::serde_json::json!({
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({
                         "event_type": event_type,
                         "message_id": message_id,
-                    })),
+                    })
+                ),
                 "discord reaction sweep (archive disabled, nothing to forget)"
             );
             return;
@@ -865,10 +864,9 @@ impl DiscordChannel {
             if let Err(e) = self.add_reaction(channel_id, message_id, emoji).await {
                 ::neuro_log::record!(
                     DEBUG,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_attrs(
-                            ::serde_json::json!({"emoji": emoji, "error": format!("{}", e)})
-                        ),
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({"emoji": emoji, "error": format!("{}", e)})
+                    ),
                     "failed to add failure reaction to outgoing message"
                 );
             }
@@ -1344,10 +1342,7 @@ async fn process_attachments(
                     if !trimmed.is_empty() {
                         ::neuro_log::record!(
                             INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            ),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                             &format!(
                                 "transcribed audio attachment {} ({} chars)",
                                 name,
@@ -1727,10 +1722,9 @@ async fn discord_thread_parent(
         Ok(Err(e)) => {
             ::neuro_log::record!(
                 DEBUG,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(
-                        ::serde_json::json!({"channel_id": channel_id, "error": format!("{}", e)})
-                    ),
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({"channel_id": channel_id, "error": format!("{}", e)})
+                ),
                 "channel lookup failed"
             );
             return None;
@@ -1852,9 +1846,7 @@ fn requires_new_session_close_code(code: u16) -> bool {
 
 impl ::neuro_api::attribution::Attributable for DiscordChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::Discord,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Discord)
     }
     fn alias(&self) -> &str {
         &self.alias
@@ -2214,11 +2206,12 @@ impl Channel for DiscordChannel {
                 .await?;
             ::neuro_log::record!(
                 INFO,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(::serde_json::json!({
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({
                         "intents": intents,
                         "intent_names": intent_names(intents),
-                    })),
+                    })
+                ),
                 "sent Discord Identify"
             );
         }
@@ -3642,11 +3635,8 @@ impl Channel for DiscordChannel {
                     Err(e) => {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "draft update failed"
                         );
                     }
@@ -3719,11 +3709,8 @@ impl Channel for DiscordChannel {
                     if let Err(e) = self.send(&msg).await {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "multi-message paragraph send failed"
                         );
                     }
@@ -3767,11 +3754,8 @@ impl Channel for DiscordChannel {
                     if let Err(e) = self.send(&msg).await {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "multi-message final flush failed"
                         );
                     }

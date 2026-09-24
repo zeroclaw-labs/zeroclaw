@@ -26,13 +26,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use tokio::sync::{Mutex, oneshot};
 use neuro_api::attribution::{Attributable, Role};
 use neuro_api::channel::{
     Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, RoomCreationOptions,
     SendMessage,
 };
 use neuro_config::schema::{DEFAULT_REPLY_QUEUE_DEPTH, HasReplyPacing, PACING_RECIPIENT_CAP};
+use tokio::sync::{Mutex, oneshot};
 
 /// The outbound operation a queued slot will perform when its turn through
 /// the pacing floor arrives. Both `send` and `finalize_draft` are paced, but
@@ -741,13 +741,9 @@ mod tests {
         let paced_a = Arc::clone(&paced);
         let paced_b = Arc::clone(&paced);
         let h_a =
-            neuro_spawn::spawn!(
-                async move { paced_a.send(&SendMessage::new("a", "alice")).await }
-            );
+            neuro_spawn::spawn!(async move { paced_a.send(&SendMessage::new("a", "alice")).await });
         let h_b =
-            neuro_spawn::spawn!(
-                async move { paced_b.send(&SendMessage::new("b", "alice")).await }
-            );
+            neuro_spawn::spawn!(async move { paced_b.send(&SendMessage::new("b", "alice")).await });
         // Yield enough times for both spawned tasks to make it past the
         // lock acquire and into the queue. 50ms is well inside the 1s
         // pacing floor so the worker hasn't drained anything yet.

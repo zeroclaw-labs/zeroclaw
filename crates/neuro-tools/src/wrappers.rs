@@ -23,10 +23,10 @@
 //! ```
 
 use async_trait::async_trait;
-use std::sync::Arc;
 use neuro_api::attribution::{Attributable, Role};
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::policy::SecurityPolicy;
+use std::sync::Arc;
 
 /// Type alias for a path-extraction closure used by [`PathGuardedTool`].
 type PathExtractor = dyn Fn(&serde_json::Value) -> Option<String> + Send + Sync;
@@ -228,9 +228,9 @@ impl<T: Tool> Tool for PathGuardedTool<T> {
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use neuro_config::autonomy::AutonomyLevel;
     use neuro_config::policy::SecurityPolicy;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     neuro_api::mock_tool_attribution!(CountingTool);
 
@@ -426,9 +426,7 @@ mod tests {
         struct AlwaysFails;
         impl ::neuro_api::attribution::Attributable for AlwaysFails {
             fn role(&self) -> ::neuro_api::attribution::Role {
-                ::neuro_api::attribution::Role::Tool(
-                    ::neuro_api::attribution::ToolKind::Plugin,
-                )
+                ::neuro_api::attribution::Role::Tool(::neuro_api::attribution::ToolKind::Plugin)
             }
             fn alias(&self) -> &str {
                 <Self as Tool>::name(self)

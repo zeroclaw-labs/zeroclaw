@@ -5,10 +5,10 @@
 // under `~/.neuro/workspace/skills/<slug>/`.
 
 use anyhow::{Context, Result};
-use std::path::PathBuf;
 use neuro_config::schema::SkillCreationConfig;
 use neuro_memory::embeddings::EmbeddingProvider;
 use neuro_memory::vector::cosine_similarity;
+use std::path::PathBuf;
 
 /// A record of a single tool call executed during a task.
 #[derive(Debug, Clone)]

@@ -9,10 +9,10 @@ use crate::traits::{
 use async_trait::async_trait;
 use futures_util::StreamExt as _;
 use futures_util::stream;
+use neuro_api::tool::ToolSpec;
 use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use neuro_api::tool::ToolSpec;
 
 pub struct OpenRouterModelProvider {
     /// `[providers.models.<family>.<alias>]` config-key alias.
@@ -1028,11 +1028,9 @@ fn is_valid_openai_tool_name(name: &str) -> bool {
 
 impl ::neuro_api::attribution::Attributable for OpenRouterModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::OpenRouter,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::OpenRouter,
+        ))
     }
     fn alias(&self) -> &str {
         &self.alias

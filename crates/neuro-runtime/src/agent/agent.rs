@@ -9,17 +9,15 @@ use crate::sop::{SopAuditLogger, SopEngine};
 use crate::tools::{self, Tool};
 use anyhow::{Context, Result};
 use chrono::{Datelike, Timelike};
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Instant;
 use neuro_config::schema::Config;
 use neuro_memory::{self, Memory, MemoryCategory};
 #[cfg(test)]
 use neuro_providers::ChatRequest;
-use neuro_providers::{
-    self, ChatMessage, ConversationMessage, ModelProvider, ToolResultMessage,
-};
+use neuro_providers::{self, ChatMessage, ConversationMessage, ModelProvider, ToolResultMessage};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
 
 // Re-export TurnEvent from neuro-types for backwards compatibility.
 pub use neuro_api::agent::TurnEvent;
@@ -703,10 +701,7 @@ impl AgentBuilder {
         self
     }
 
-    pub fn approval_route(
-        mut self,
-        route: Option<neuro_config::autonomy::ApprovalRoute>,
-    ) -> Self {
+    pub fn approval_route(mut self, route: Option<neuro_config::autonomy::ApprovalRoute>) -> Self {
         self.approval_route = route;
         self
     }
@@ -1465,13 +1460,14 @@ impl Agent {
         if tools.len() != before_policy_filter {
             ::neuro_log::record!(
                 INFO,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(::serde_json::json!({
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({
                         "before": before_policy_filter,
                         "retained": tools.len(),
                         "policy_allowed": security.allowed_tools.as_ref().map(|v| v.len()),
                         "policy_excluded": security.excluded_tools.as_ref().map(|v| v.len()),
-                    })),
+                    })
+                ),
                 "Applied SecurityPolicy built-in tool filter (from_config path)"
             );
         }
@@ -1488,123 +1484,89 @@ impl Agent {
         // `crates/neuro-runtime/src/rpc/dispatch.rs::tests::`
         // `chat_session_new_omits_mcp_tools_when_agent_has_no_bundles_{deferred,eager}`
         // - those tests reach this code path via `session/new` -> `Agent::from_config_with_tui_env`.
-        // If you change the call below, update those tests.
-        let agent_mcp_servers = if initialize_mcp && config.mcp.enabled {
-            config.mcp_servers_for_agent(agent_alias)
-        } else {
-            Vec::new()
-        };
-        if !agent_mcp_servers.is_empty() {
+        if let Some(registry) =
+            tools::bind_agent_mcp_registry(config, agent_alias, initialize_mcp).await
+        {
             ::neuro_log::record!(
                 INFO,
                 ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                 &format!(
-                    "Initializing MCP client - {} server(s) granted via mcp_bundles",
-                    agent_mcp_servers.len()
+                    "MCP supervisor bound - {} server(s) granted via mcp_bundles",
+                    registry.server_count()
                 )
             );
-            match tools::McpRegistry::connect_all(&agent_mcp_servers).await {
-                Ok(registry) => {
-                    let registry = std::sync::Arc::new(registry);
-                    mcp_elevation_arcs = tools::collect_mcp_elevation_arcs(&registry).await;
-                    let mcp_policy =
-                        crate::agent::loop_::mcp_tool_access_policy(security.as_ref(), None);
-                    for tool in tools::build_mcp_capability_tools(&registry, mcp_policy.as_ref()) {
-                        crate::agent::loop_::register_eager_mcp_tool_if_allowed(
-                            tool,
+            mcp_elevation_arcs = tools::collect_mcp_elevation_arcs(&registry).await;
+            let mcp_policy = crate::agent::loop_::mcp_tool_access_policy(security.as_ref(), None);
+            for tool in tools::build_mcp_capability_tools(&registry, mcp_policy.as_ref()) {
+                crate::agent::loop_::register_eager_mcp_tool_if_allowed(
+                    tool,
+                    &mut tools,
+                    delegate_handle.as_ref(),
+                    mcp_policy.as_ref(),
+                );
+            }
+            if config.mcp.deferred_loading {
+                let deferred_set =
+                    tools::DeferredMcpToolSet::from_registry(std::sync::Arc::clone(&registry))
+                        .await;
+                ::neuro_log::record!(
+                    INFO,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
+                    &format!(
+                        "MCP deferred: {} tool stub(s) from {} server(s)",
+                        deferred_set.len(),
+                        registry.server_count()
+                    )
+                );
+                let allowed_stub_count = crate::agent::loop_::mcp_allowed_tool_count(
+                    deferred_set
+                        .stubs
+                        .iter()
+                        .map(|stub| stub.prefixed_name.as_str()),
+                    mcp_policy.as_ref(),
+                );
+                if allowed_stub_count > 0 {
+                    let activated = Arc::new(std::sync::Mutex::new(tools::ActivatedToolSet::new()));
+                    activated_tools = Some(Arc::clone(&activated));
+                    let mut tool_search = tools::ToolSearchTool::new(deferred_set, activated);
+                    if let Some(policy) = mcp_policy {
+                        tool_search = tool_search.with_access_policy(policy);
+                    }
+                    tools.push(Box::new(tool_search));
+                }
+            } else {
+                let names = registry.tool_names();
+                let mut registered = 0usize;
+                let mut skipped = 0usize;
+                for name in names {
+                    if !crate::agent::loop_::eager_mcp_tool_allowed(&name, mcp_policy.as_ref()) {
+                        skipped += 1;
+                        continue;
+                    }
+                    if let Some(def) = registry.get_tool_def(&name).await {
+                        let wrapper: std::sync::Arc<dyn tools::Tool> = std::sync::Arc::new(
+                            tools::McpToolWrapper::new(name, def, std::sync::Arc::clone(&registry)),
+                        );
+                        if crate::agent::loop_::register_eager_mcp_tool_if_allowed(
+                            wrapper,
                             &mut tools,
                             delegate_handle.as_ref(),
                             mcp_policy.as_ref(),
-                        );
-                    }
-                    if config.mcp.deferred_loading {
-                        let deferred_set = tools::DeferredMcpToolSet::from_registry(
-                            std::sync::Arc::clone(&registry),
-                        )
-                        .await;
-                        ::neuro_log::record!(
-                            INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            ),
-                            &format!(
-                                "MCP deferred: {} tool stub(s) from {} server(s)",
-                                deferred_set.len(),
-                                registry.server_count()
-                            )
-                        );
-                        let allowed_stub_count = crate::agent::loop_::mcp_allowed_tool_count(
-                            deferred_set
-                                .stubs
-                                .iter()
-                                .map(|stub| stub.prefixed_name.as_str()),
-                            mcp_policy.as_ref(),
-                        );
-                        if allowed_stub_count > 0 {
-                            let activated =
-                                Arc::new(std::sync::Mutex::new(tools::ActivatedToolSet::new()));
-                            activated_tools = Some(Arc::clone(&activated));
-                            let mut tool_search =
-                                tools::ToolSearchTool::new(deferred_set, activated);
-                            if let Some(policy) = mcp_policy {
-                                tool_search = tool_search.with_access_policy(policy);
-                            }
-                            tools.push(Box::new(tool_search));
+                        ) {
+                            registered += 1;
                         }
-                    } else {
-                        let names = registry.tool_names();
-                        let mut registered = 0usize;
-                        let mut skipped = 0usize;
-                        for name in names {
-                            if !crate::agent::loop_::eager_mcp_tool_allowed(
-                                &name,
-                                mcp_policy.as_ref(),
-                            ) {
-                                skipped += 1;
-                                continue;
-                            }
-                            if let Some(def) = registry.get_tool_def(&name).await {
-                                let wrapper: std::sync::Arc<dyn tools::Tool> =
-                                    std::sync::Arc::new(tools::McpToolWrapper::new(
-                                        name,
-                                        def,
-                                        std::sync::Arc::clone(&registry),
-                                    ));
-                                if crate::agent::loop_::register_eager_mcp_tool_if_allowed(
-                                    wrapper,
-                                    &mut tools,
-                                    delegate_handle.as_ref(),
-                                    mcp_policy.as_ref(),
-                                ) {
-                                    registered += 1;
-                                }
-                            }
-                        }
-                        ::neuro_log::record!(
-                            INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            ),
-                            &format!(
-                                "MCP: {} tool(s) registered from {} server(s), {} skipped by policy",
-                                registered,
-                                registry.server_count(),
-                                skipped
-                            )
-                        );
                     }
                 }
-                Err(e) => {
-                    ::neuro_log::record!(
-                        ERROR,
-                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                        "MCP registry failed to initialize"
-                    );
-                }
+                ::neuro_log::record!(
+                    INFO,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
+                    &format!(
+                        "MCP: {} tool(s) registered from {} server(s), {} skipped by policy",
+                        registered,
+                        registry.server_count(),
+                        skipped
+                    )
+                );
             }
         }
 
@@ -2450,9 +2412,7 @@ impl Agent {
 
         impl ::neuro_api::attribution::Attributable for AskUserApprovalBridge {
             fn role(&self) -> ::neuro_api::attribution::Role {
-                ::neuro_api::attribution::Role::Channel(
-                    ::neuro_api::attribution::ChannelKind::Cli,
-                )
+                ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Cli)
             }
             fn alias(&self) -> &str {
                 "agent-approval-bridge"
@@ -2469,10 +2429,7 @@ impl Agent {
                 self.last_decision.lock().clone()
             }
 
-            async fn send(
-                &self,
-                _message: &neuro_api::channel::SendMessage,
-            ) -> anyhow::Result<()> {
+            async fn send(&self, _message: &neuro_api::channel::SendMessage) -> anyhow::Result<()> {
                 Ok(())
             }
 
@@ -2487,8 +2444,7 @@ impl Agent {
                 &self,
                 recipient: &str,
                 request: &neuro_api::channel::ChannelApprovalRequest,
-            ) -> anyhow::Result<Option<neuro_api::channel::ChannelApprovalResponse>>
-            {
+            ) -> anyhow::Result<Option<neuro_api::channel::ChannelApprovalResponse>> {
                 // Clear the previous decision's attribution; only a decisive
                 // answer below sets it, so an all-`None` fan-out leaves it unset
                 // and the gate falls back to the loop's channel name.
@@ -2532,16 +2488,13 @@ impl Agent {
                         Err(e) => {
                             ::neuro_log::record!(
                                 WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({
-                                    "tool": request.tool_name,
-                                    "channel": channel_name,
-                                    "error": format!("{}", e),
-                                })),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                    .with_attrs(::serde_json::json!({
+                                        "tool": request.tool_name,
+                                        "channel": channel_name,
+                                        "error": format!("{}", e),
+                                    })),
                                 "channel approval request failed"
                             );
                         }
@@ -3010,10 +2963,10 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use chrono::TimeZone;
+    use neuro_api::observability_traits::ObserverMetric;
     use parking_lot::Mutex;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use neuro_api::observability_traits::ObserverMetric;
 
     #[test]
     fn build_session_model_provider_rejects_undotted_ref() {
@@ -3077,11 +3030,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for MockModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "MockModelProvider"
@@ -3200,11 +3151,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for ModelCaptureModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "ModelCaptureModelProvider"
@@ -3250,11 +3199,9 @@ mod tests {
 
     impl ::neuro_api::attribution::Attributable for TranscriptCaptureModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "TranscriptCaptureModelProvider"
@@ -3372,11 +3319,9 @@ mod tests {
 
     impl ::neuro_api::attribution::Attributable for StreamingSteeringModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "StreamingSteeringModelProvider"
@@ -3484,11 +3429,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for MultimodalCaptureProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "MultimodalCaptureProvider"
@@ -3630,11 +3573,9 @@ mod tests {
 
     impl ::neuro_api::attribution::Attributable for FailingModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "FailingModelProvider"
@@ -4016,10 +3957,9 @@ mod tests {
             entry.api_key = Some("test-key".to_string());
             entry.model = Some("test-model".to_string());
             entry.uri = Some(format!("http://{mock_addr}"));
-            entry.extra_headers.insert(
-                "User-Agent".to_string(),
-                "neuro-web-test/1.0".to_string(),
-            );
+            entry
+                .extra_headers
+                .insert("User-Agent".to_string(), "neuro-web-test/1.0".to_string());
             entry
                 .extra_headers
                 .insert("X-Title".to_string(), "neuro-web".to_string());
@@ -4067,11 +4007,11 @@ mod tests {
 
     #[tokio::test]
     async fn from_config_accepts_openai_alias_with_requires_openai_auth() {
-        use tempfile::TempDir;
         use neuro_config::schema::{
             AliasedAgentConfig, Config, ModelProviderConfig, OpenAIModelProviderConfig,
             RiskProfileConfig, WireApi,
         };
+        use tempfile::TempDir;
 
         let tmp = TempDir::new().expect("temp dir");
         let workspace_dir = tmp.path().join("workspace");
@@ -4444,14 +4384,13 @@ mod tests {
             let mut count = self.call_count.lock();
             *count += 1;
             if *count == 1 {
-                let tc = neuro_providers::traits::StreamEvent::ToolCall(
-                    neuro_providers::ToolCall {
+                let tc =
+                    neuro_providers::traits::StreamEvent::ToolCall(neuro_providers::ToolCall {
                         id: "00000000-0000-0000-0000-000000000001".into(),
                         name: "echo".into(),
                         arguments: "{}".into(),
                         extra_content: None,
-                    },
-                );
+                    });
                 stream::iter(vec![
                     Ok(tc),
                     Ok(neuro_providers::traits::StreamEvent::Final),
@@ -4476,11 +4415,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for StreamToolCaptureModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "StreamToolCaptureModelProvider"
@@ -4862,11 +4799,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for TwoToolCallStreamModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "TwoToolCallStreamModelProvider"
@@ -4989,18 +4924,14 @@ mod tests {
             use futures_util::stream::{self, StreamExt};
 
             stream::iter(vec![
-                Ok(
-                    neuro_providers::traits::StreamEvent::PreExecutedToolCall {
-                        name: "file_read".into(),
-                        args: "{\"path\":\"a.txt\"}".into(),
-                    },
-                ),
-                Ok(
-                    neuro_providers::traits::StreamEvent::PreExecutedToolCall {
-                        name: "shell".into(),
-                        args: "{\"command\":\"pwd\"}".into(),
-                    },
-                ),
+                Ok(neuro_providers::traits::StreamEvent::PreExecutedToolCall {
+                    name: "file_read".into(),
+                    args: "{\"path\":\"a.txt\"}".into(),
+                }),
+                Ok(neuro_providers::traits::StreamEvent::PreExecutedToolCall {
+                    name: "shell".into(),
+                    args: "{\"command\":\"pwd\"}".into(),
+                }),
                 Ok(
                     neuro_providers::traits::StreamEvent::PreExecutedToolResult {
                         name: "file_read".into(),
@@ -5020,11 +4951,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for PreExecutedToolModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "PreExecutedToolModelProvider"
@@ -5878,11 +5807,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for NarrationStreamModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "NarrationStreamModelProvider"
@@ -7664,10 +7591,10 @@ mod tests {
 #[cfg(test)]
 mod approval_route_tests {
     use super::*;
-    use parking_lot::RwLock;
-    use std::collections::HashMap;
     use neuro_api::channel::{ChannelApprovalRequest, ChannelApprovalResponse};
     use neuro_config::autonomy::{ApprovalRoute, OnNoApprover};
+    use parking_lot::RwLock;
+    use std::collections::HashMap;
 
     enum StubBehavior {
         Answer(ChannelApprovalResponse),

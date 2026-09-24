@@ -11,11 +11,11 @@ use crate::auth::profiles::{
     AuthProfile, AuthProfileKind, AuthProfilesData, AuthProfilesStore, TokenSet, profile_id,
 };
 use anyhow::Result;
+use neuro_config::schema::Config;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use neuro_config::schema::Config;
 
 const OPENAI_CODEX_PROVIDER: &str = "openai-codex";
 const ANTHROPIC_PROVIDER: &str = "anthropic";
@@ -1005,10 +1005,7 @@ fn pending_oauth_login_path(config: &Config, model_provider: &str) -> PathBuf {
 }
 
 fn pending_oauth_secret_store(config: &Config) -> neuro_config::secrets::SecretStore {
-    neuro_config::secrets::SecretStore::new(
-        &state_dir_from_config(config),
-        config.secrets.encrypt,
-    )
+    neuro_config::secrets::SecretStore::new(&state_dir_from_config(config), config.secrets.encrypt)
 }
 
 #[cfg(unix)]

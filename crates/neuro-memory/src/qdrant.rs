@@ -3,12 +3,12 @@ use super::traits::{Memory, MemoryCategory, MemoryEntry, is_recent_recall_query}
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use chrono::Utc;
+use neuro_api::session_keys::sanitize_session_key;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
-use neuro_api::session_keys::sanitize_session_key;
 
 /// Qdrant vector database memory backend.
 ///
@@ -372,10 +372,9 @@ impl QdrantMemory {
         if rewritten > 0 {
             ::neuro_log::record!(
                 INFO,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(
-                        ::serde_json::json!({"rewritten": rewritten, "collection": self.collection})
-                    ),
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({"rewritten": rewritten, "collection": self.collection})
+                ),
                 "Normalized session_id payload values in Qdrant collection to sanitized form"
             );
         }

@@ -149,11 +149,8 @@ impl SkillForge {
                         Ok(mut found) => {
                             ::neuro_log::record!(
                                 INFO,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_attrs(::serde_json::json!({"count": found.len()})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_attrs(::serde_json::json!({"count": found.len()})),
                                 "GitHub scout returned candidates"
                             );
                             candidates.append(&mut found);
@@ -161,12 +158,9 @@ impl SkillForge {
                         Err(e) => {
                             ::neuro_log::record!(
                                 WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                                 "GitHub scout failed, continuing with other sources"
                             );
                         }

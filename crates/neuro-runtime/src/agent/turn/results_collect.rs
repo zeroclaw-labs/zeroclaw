@@ -9,13 +9,13 @@ use crate::agent::history::{
 use crate::agent::loop_detector::LoopDetector;
 use crate::agent::tool_execution::ToolExecutionOutcome;
 use anyhow::Result;
+use neuro_config::schema::PacingConfig;
+use neuro_providers::ChatMessage;
+use neuro_tool_call_parser::ParsedToolCall;
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use neuro_config::schema::PacingConfig;
-use neuro_providers::ChatMessage;
-use neuro_tool_call_parser::ParsedToolCall;
 
 /// One round's collected tool results.
 pub(crate) struct CollectedResults {

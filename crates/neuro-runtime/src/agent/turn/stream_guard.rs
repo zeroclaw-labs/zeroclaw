@@ -6,12 +6,12 @@ use super::protocol_detect::{
     longest_suffix_matching_prefix, starts_suspicious_protocol_prefix,
     starts_suspicious_tag_or_fence_prefix,
 };
-use std::collections::HashSet;
 use neuro_tool_call_parser::{
     ToolProtocolEnvelopeKind, classify_tool_protocol_envelope, contains_tool_protocol_tag_call,
     looks_like_malformed_tool_protocol_envelope_for_known_tools, looks_like_tool_protocol_envelope,
     looks_like_tool_protocol_example, tool_protocol_envelope_mentions_known_tool,
 };
+use std::collections::HashSet;
 
 #[derive(Debug, Default)]
 pub(crate) struct StreamTextGuard {

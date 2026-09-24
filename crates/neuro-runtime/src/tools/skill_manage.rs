@@ -17,9 +17,9 @@
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use neuro_api::tool::{Tool, ToolResult};
 
 const ARCHIVE_DIRNAME: &str = ".archive";
 const ALLOWED_FILE_PREFIXES: &[&str] = &["references/", "templates/", "scripts/"];

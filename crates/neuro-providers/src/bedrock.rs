@@ -13,13 +13,13 @@ use crate::traits::{
 };
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
+use neuro_api::tool::ToolSpec;
+#[cfg(windows)]
+use neuro_config::platform::native::windows_std_cmd_shell_command;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
-use neuro_api::tool::ToolSpec;
-#[cfg(windows)]
-use neuro_config::platform::native::windows_std_cmd_shell_command;
 
 /// Hostname prefix for the Bedrock Runtime endpoint.
 const ENDPOINT_PREFIX: &str = "bedrock-runtime";
@@ -966,11 +966,8 @@ impl BedrockModelProvider {
 
                             ::neuro_log::record!(
                                 WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Unknown),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_outcome(::neuro_log::EventOutcome::Unknown),
                                 &format!(
                                     "Failed to parse tool result message, creating error \
                                  toolResult for tool_use_id={}",
@@ -1445,10 +1442,7 @@ impl BedrockModelProvider {
                             }
                             ::neuro_log::record!(
                                 INFO,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                ),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                                 &format!(
                                     "Bedrock image block: {}",
                                     serde_json::to_string(&b).unwrap_or_default()
@@ -1730,11 +1724,9 @@ impl ModelProvider for BedrockModelProvider {
 
 impl ::neuro_api::attribution::Attributable for BedrockModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Bedrock,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Bedrock,
+        ))
     }
     fn alias(&self) -> &str {
         &self.alias

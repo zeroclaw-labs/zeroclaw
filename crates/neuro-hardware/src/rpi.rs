@@ -16,13 +16,13 @@
 //!    - `rpi_system_info` — return board model, RAM, temp, IP
 
 use async_trait::async_trait;
+use neuro_api::attribution::ToolKind;
+use neuro_api::tool::{Tool, ToolResult};
+use neuro_api::tool_attribution;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::fs;
 use std::time::Duration;
-use neuro_api::attribution::ToolKind;
-use neuro_api::tool::{Tool, ToolResult};
-use neuro_api::tool_attribution;
 
 tool_attribution!(GpioRpiWriteTool, ToolKind::Plugin);
 tool_attribution!(GpioRpiReadTool, ToolKind::Plugin);

@@ -70,11 +70,7 @@ pub fn next_run_for_schedule(schedule: &Schedule, from: DateTime<Utc>) -> Result
     }
 }
 
-pub fn validate_schedule(
-    config: &Config,
-    schedule: &Schedule,
-    now: DateTime<Utc>,
-) -> Result<()> {
+pub fn validate_schedule(config: &Config, schedule: &Schedule, now: DateTime<Utc>) -> Result<()> {
     match schedule {
         Schedule::Cron { expr, .. } => {
             let _ = normalize_expression(expr)?;

@@ -560,7 +560,13 @@ impl DeviceRegistry {
                     )
                 });
 
-            ::neuro_log::record!(INFO, ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(::serde_json::json!({"alias": alias, "port": info.port_path, "vid": info.vid})), "device registered");
+            ::neuro_log::record!(
+                INFO,
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({"alias": alias, "port": info.port_path, "vid": info.vid})
+                ),
+                "device registered"
+            );
         }
 
         registry

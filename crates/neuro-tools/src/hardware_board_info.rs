@@ -4,8 +4,8 @@
 //! Uses probe-rs for Nucleo when available; otherwise static datasheet info.
 
 use async_trait::async_trait;
-use serde_json::json;
 use neuro_api::tool::{Tool, ToolResult};
+use serde_json::json;
 
 /// Static board info (datasheets). Used when probe-rs is unavailable.
 const BOARD_INFO: &[(&str, &str, &str)] = &[

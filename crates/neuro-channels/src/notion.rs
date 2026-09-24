@@ -1,9 +1,9 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 
 const NOTION_API_BASE: &str = "https://api.notion.com/v1";
 const NOTION_VERSION: &str = "2022-06-28";
@@ -119,15 +119,12 @@ impl NotionChannel {
                         return resp.json().await.map_err(|e| {
                             ::neuro_log::record!(
                                 ERROR,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Fail
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Failure)
-                                .with_attrs(::serde_json::json!({
-                                    "phase": "response_parse",
-                                    "error": format!("{}", e),
-                                })),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
+                                    .with_outcome(::neuro_log::EventOutcome::Failure)
+                                    .with_attrs(::serde_json::json!({
+                                        "phase": "response_parse",
+                                        "error": format!("{}", e),
+                                    })),
                                 "notion: failed to parse response JSON"
                             );
                             anyhow::Error::msg(format!("Failed to parse response: {e}"))
@@ -141,15 +138,12 @@ impl NotionChannel {
                             crate::util::truncate_with_ellipsis(&body_text, MAX_ERROR_BODY_CHARS);
                         ::neuro_log::record!(
                             ERROR,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Fail
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "status": status_code,
-                                "body": truncated,
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "status": status_code,
+                                    "body": truncated,
+                                })),
                             "notion: API client error (no retry)"
                         );
                         bail!("API error {status_code}: {truncated}");
@@ -409,10 +403,7 @@ impl Channel for NotionChannel {
                     if !tasks.is_empty() {
                         ::neuro_log::record!(
                             INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            ),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                             &format!("found {} pending task(s)", tasks.len())
                         );
                     }
@@ -431,11 +422,8 @@ impl Channel for NotionChannel {
                             let short_end = crate::util::floor_char_boundary(&page_id, 8);
                             ::neuro_log::record!(
                                 WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Unknown),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_outcome(::neuro_log::EventOutcome::Unknown),
                                 &format!(
                                     "empty input for task {}, skipping",
                                     &page_id[..short_end]
@@ -452,12 +440,9 @@ impl Channel for NotionChannel {
                         if let Err(e) = self.set_status(&page_id, "running").await {
                             ::neuro_log::record!(
                                 ERROR,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Fail
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Failure)
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
+                                    .with_outcome(::neuro_log::EventOutcome::Failure)
+                                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                                 "failed to set running status"
                             );
                             self.release_task(&page_id).await;
@@ -490,10 +475,7 @@ impl Channel for NotionChannel {
                         {
                             ::neuro_log::record!(
                                 INFO,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                ),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                                 "channel shutting down"
                             );
                             return Ok(());

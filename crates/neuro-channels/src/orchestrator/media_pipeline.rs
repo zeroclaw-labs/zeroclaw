@@ -13,8 +13,8 @@
 //! The pipeline is **opt-in** via `[media_pipeline] enabled = true` in config.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use std::borrow::Cow;
 use neuro_config::schema::MediaPipelineConfig;
+use std::borrow::Cow;
 
 use super::super::transcription::TranscriptionManager;
 

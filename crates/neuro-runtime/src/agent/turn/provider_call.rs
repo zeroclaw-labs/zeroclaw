@@ -11,8 +11,8 @@ use crate::cost::types::BudgetCheck;
 use crate::observability::ObserverEvent;
 use crate::tools::ToolSpec;
 use anyhow::Result;
-use std::time::{Duration, Instant};
 use neuro_providers::{ChatMessage, ChatRequest, ChatResponse, ModelProvider, ProviderDispatch};
+use std::time::{Duration, Instant};
 
 /// Result of one provider call.
 ///

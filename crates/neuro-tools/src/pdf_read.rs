@@ -1,8 +1,8 @@
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::policy::SecurityPolicy;
+use serde_json::json;
+use std::sync::Arc;
 
 /// Maximum PDF file size (50 MB).
 const MAX_PDF_BYTES: u64 = 50 * 1024 * 1024;
@@ -231,9 +231,9 @@ impl Tool for PdfReadTool {
 mod tests {
     use super::*;
     use crate::wrappers::{PathGuardedTool, RateLimitedTool};
-    use tempfile::TempDir;
     use neuro_config::autonomy::AutonomyLevel;
     use neuro_config::policy::SecurityPolicy;
+    use tempfile::TempDir;
 
     fn test_security(workspace: std::path::PathBuf) -> Arc<SecurityPolicy> {
         Arc::new(SecurityPolicy {

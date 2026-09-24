@@ -14,8 +14,8 @@
 //! are upheld at config load. By the time the runtime calls
 //! [`resolve_peer_set`], every input is internally consistent.
 
-use std::collections::{BTreeMap, BTreeSet};
 use neuro_config::schema::Config;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Effective peer set for one agent, keyed by channel type.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

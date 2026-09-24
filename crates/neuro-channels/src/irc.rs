@@ -1,9 +1,9 @@
 use async_trait::async_trait;
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 use portable_atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, mpsc};
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 
 // Use tokio_rustls's re-export of rustls types
 use tokio_rustls::rustls;
@@ -466,11 +466,7 @@ impl Channel for IrcChannel {
 
         // --- Nick/User registration ---
         Self::send_raw(&mut writer, &format!("NICK {current_nick}")).await?;
-        Self::send_raw(
-            &mut writer,
-            &format!("USER {} 0 * :Neuro", self.username),
-        )
-        .await?;
+        Self::send_raw(&mut writer, &format!("USER {} 0 * :Neuro", self.username)).await?;
 
         // Store writer for send()
         {
@@ -528,11 +524,8 @@ impl Channel for IrcChannel {
                         // CAP * NAK :sasl — server rejected SASL, proceed without it
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown),
                             "server does not support SASL, continuing without it"
                         );
                         sasl_pending = false;
@@ -556,11 +549,8 @@ impl Channel for IrcChannel {
                         // SASL was requested but no password is configured; abort SASL
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown),
                             "SASL authentication requested but no SASL password is configured; aborting SASL"
                         );
                         sasl_pending = false;

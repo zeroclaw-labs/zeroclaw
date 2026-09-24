@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
-use std::collections::BTreeMap;
 use neuro_config::config::CredentialSurfaceClass;
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::schema::{RiskProfileConfig, SandboxBackend, SandboxConfig};
+use serde::Serialize;
+use std::collections::BTreeMap;
 
 use crate::config::Config;
 

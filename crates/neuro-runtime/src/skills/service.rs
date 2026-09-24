@@ -13,8 +13,8 @@ use super::frontmatter::SkillFrontmatter;
 use super::reference::{self, SkillRef, SkillRefError};
 use super::scaffold::{self, ScaffoldError, ScaffoldOptions};
 use super::{DroppedSkill, ShadowedSkill};
-use std::collections::HashMap;
 use neuro_config::schema::Config;
+use std::collections::HashMap;
 
 /// Per-skill view returned by [`SkillsService::list_skills`].
 // `Eq` dropped: `frontmatter.slash_options` carry `f64` bounds (not `Eq`).
@@ -364,8 +364,8 @@ fn has_manifest(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
     use neuro_config::schema::SkillBundleConfig;
+    use tempfile::TempDir;
 
     fn fixture(bundles: &[&str]) -> (TempDir, Config) {
         let dir = tempfile::tempdir().unwrap();

@@ -10,10 +10,10 @@
 use crate::platform::{NativeRuntime, RuntimeAdapter};
 use crate::security::SecurityPolicy;
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use neuro_api::tool::{Tool, ToolResult};
 
 /// Default execution time for a skill shell command when the manifest does not
 /// set `timeout_secs` (seconds). A skill may raise this via `timeout_secs` in

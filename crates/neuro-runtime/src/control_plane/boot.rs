@@ -48,10 +48,9 @@ impl ControlPlaneHandle {
         if reclaimed > 0 {
             ::neuro_log::record!(
                 INFO,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(
-                        ::serde_json::json!({ "reclaimed": reclaimed, "boot_id": boot_id })
-                    ),
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({ "reclaimed": reclaimed, "boot_id": boot_id })
+                ),
                 "control-plane: reclaimed prior-boot orphan tasks at startup"
             );
         }

@@ -4,6 +4,9 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::NoPadding};
 use futures_util::{SinkExt, StreamExt};
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
+use neuro_config::schema::{StreamMode, WeComWsConfig};
+use neuro_runtime::i18n;
 use parking_lot::Mutex;
 use rand::RngExt;
 use serde_json::Value;
@@ -14,9 +17,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
-use neuro_config::schema::{StreamMode, WeComWsConfig};
-use neuro_runtime::i18n;
 
 // ── Constants ────────────────────────────────────────────────────────
 
@@ -1437,9 +1437,7 @@ impl WeComWsChannel {
 
 impl ::neuro_api::attribution::Attributable for WeComWsChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::WeComWs,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::WeComWs)
     }
 
     fn alias(&self) -> &str {

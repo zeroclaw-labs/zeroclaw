@@ -3,6 +3,7 @@
 //! Supports multiple transports: stdio (spawn local process), HTTP, and SSE.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(not(target_has_atomic = "64"))]
 use std::sync::atomic::AtomicU32;
@@ -18,7 +19,10 @@ use tokio::time::{Duration, timeout};
 use crate::mcp_prompt::{McpGetPromptResult, McpPromptsListResult};
 use crate::mcp_protocol::{JsonRpcRequest, MCP_PROTOCOL_VERSION, McpToolDef, McpToolsListResult};
 use crate::mcp_resource::{McpResourceContents, McpResourcesListResult};
-use crate::mcp_transport::{McpTransportConn, McpTransportError, create_transport};
+use crate::mcp_supervisor::{MCP_IDLE, McpSupervisor};
+#[cfg(test)]
+use crate::mcp_transport::create_transport;
+use crate::mcp_transport::{McpTransportConn, McpTransportError};
 use neuro_config::schema::McpServerConfig;
 
 /// Timeout for receiving a response from an MCP server during init/list.
@@ -183,13 +187,22 @@ pub struct McpServer {
 impl McpServer {
     /// Connect to the server, perform the initialize handshake, and fetch the tool list.
     pub async fn connect(config: McpServerConfig) -> Result<Self> {
-        // Create transport based on config
-        let mut transport = create_transport(&config).with_context(|| {
-            format!(
-                "failed to create transport for MCP server `{}`",
-                config.name
-            )
-        })?;
+        Self::connect_in(config, None).await
+    }
+
+    /// Like [`Self::connect`], passing `data_dir` so builtin stdio can use
+    /// `{data_dir}/libexec/uv`.
+    pub async fn connect_in(
+        config: McpServerConfig,
+        data_dir: Option<&std::path::Path>,
+    ) -> Result<Self> {
+        let mut transport = crate::mcp_transport::create_transport_in(&config, data_dir)
+            .with_context(|| {
+                format!(
+                    "failed to create transport for MCP server `{}`",
+                    config.name
+                )
+            })?;
 
         // Initialize handshake (initialize + initialized notification)
         let capabilities = handshake(transport.as_mut(), &config.name).await?;
@@ -335,18 +348,15 @@ impl McpServer {
                         let server_name = inner.config.name.clone();
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Reconnect
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "mcp_server": &server_name,
-                                "tool": tool_name,
-                                "attempt": attempt,
-                                "max_attempts": MAX_RECONNECT_ATTEMPTS,
-                                "reason": &reason,
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reconnect)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "mcp_server": &server_name,
+                                    "tool": tool_name,
+                                    "attempt": attempt,
+                                    "max_attempts": MAX_RECONNECT_ATTEMPTS,
+                                    "reason": &reason,
+                                })),
                             "mcp_client: reconnecting after transport error and retrying tool call"
                         );
                         tokio::time::sleep(Duration::from_millis(RECONNECT_BACKOFF_MS)).await;
@@ -555,78 +565,136 @@ impl McpServer {
 
 // ── McpRegistry ───────────────────────────────────────────────────────────
 
-/// Registry of all connected MCP servers, with a flat tool index.
+/// Per-agent view over the host [`McpSupervisor`].
+///
+/// Grants are a resolver (typically closing over live `Config`), never a
+/// cached allow-list stored on the supervisor. Process liveness lives only
+/// on the supervisor.
 pub struct McpRegistry {
-    servers: Vec<McpServer>,
-    /// prefixed_name → (server_index, original_tool_name)
-    tool_index: HashMap<String, (usize, String)>,
-    /// server name → index in `servers`.
-    server_index: HashMap<String, usize>,
+    supervisor: Arc<McpSupervisor>,
+    granted: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    /// Materialized prefixed-name → def, rebuilt by [`Self::prime`].
+    index: parking_lot::RwLock<HashMap<String, McpToolDef>>,
 }
 
 impl McpRegistry {
-    /// Connect to all configured servers. Non-fatal: failures are logged and skipped.
-    pub async fn connect_all(configs: &[McpServerConfig]) -> Result<Self> {
-        let mut servers = Vec::new();
-        let mut tool_index = HashMap::new();
-        let mut server_index = HashMap::new();
+    /// Bind a view to an existing supervisor. `granted` is invoked on every
+    /// lookup so a grant change is visible without restart.
+    #[must_use]
+    pub fn bind(
+        supervisor: Arc<McpSupervisor>,
+        granted: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        Self {
+            supervisor,
+            granted,
+            index: parking_lot::RwLock::new(HashMap::new()),
+        }
+    }
 
-        for config in configs {
-            match McpServer::connect(config.clone()).await {
-                Ok(server) => {
-                    let server_idx = servers.len();
-                    server_index.insert(config.name.clone(), server_idx);
-                    // Collect tools while holding the lock once, then release
-                    let tools = server.tools().await;
-                    for tool in &tools {
-                        // Prefix prevents name collisions across servers
-                        let prefixed = format!("{}__{}", config.name, tool.name);
-                        tool_index.insert(prefixed, (server_idx, tool.name.clone()));
-                    }
-                    servers.push(server);
-                }
-                // Non-fatal — log and continue with remaining servers
-                Err(e) => {
-                    ::neuro_log::record!(
-                        ERROR,
-                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
-                            .with_outcome(::neuro_log::EventOutcome::Failure),
-                        &format!("Failed to connect to MCP server `{}`: {:#}", config.name, e)
-                    );
-                }
+    /// Bind with a static name list (tests / snapshot construction).
+    #[must_use]
+    pub fn bind_names(supervisor: Arc<McpSupervisor>, names: Vec<String>) -> Self {
+        Self::bind(supervisor, Arc::new(move || names.clone()))
+    }
+
+    #[must_use]
+    pub fn supervisor(&self) -> &Arc<McpSupervisor> {
+        &self.supervisor
+    }
+
+    fn granted_names(&self) -> Vec<String> {
+        (self.granted)()
+    }
+
+    fn is_granted(&self, name: &str) -> bool {
+        self.granted_names().iter().any(|n| n == name)
+    }
+
+    /// Register configs on an isolated supervisor without connecting.
+    /// Failures happen on first wake (non-fatal at bind time).
+    pub async fn connect_all(configs: &[McpServerConfig]) -> Result<Self> {
+        let supervisor = Arc::new(McpSupervisor::new(MCP_IDLE, PathBuf::new()));
+        supervisor.register(configs).await;
+        let names: Vec<String> = configs.iter().map(|c| c.name.clone()).collect();
+        Ok(Self::bind_names(supervisor, names))
+    }
+
+    /// Bind to the process supervisor when installed, else an isolated one.
+    pub async fn bind_process(
+        configs: &[McpServerConfig],
+        granted: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+        data_dir: PathBuf,
+    ) -> Self {
+        let supervisor = crate::mcp_supervisor::process_supervisor()
+            .unwrap_or_else(|| Arc::new(McpSupervisor::with_data_dir(data_dir)));
+        supervisor.register(configs).await;
+        Self::bind(supervisor, granted)
+    }
+
+    /// Wake granted servers with an empty schema cache, list tools, sleep.
+    pub async fn prime(&self) {
+        for name in self.granted_names() {
+            if !self.supervisor.cached_tools(&name).await.is_empty() {
+                continue;
+            }
+            if let Err(e) = self.supervisor.prime_and_sleep(&name).await {
+                ::neuro_log::record!(
+                    ERROR,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
+                        .with_outcome(::neuro_log::EventOutcome::Failure),
+                    &format!("Failed to prime MCP server `{name}`: {e:#}")
+                );
             }
         }
-
-        Ok(Self {
-            servers,
-            tool_index,
-            server_index,
-        })
+        self.rebuild_index().await;
     }
 
-    /// All prefixed tool names across all connected servers.
+    async fn rebuild_index(&self) {
+        let mut map = HashMap::new();
+        for server in self.granted_names() {
+            for tool in self.supervisor.cached_tools(&server).await {
+                map.insert(format!("{}__{}", server, tool.name), tool);
+            }
+        }
+        *self.index.write() = map;
+    }
+
+    /// All prefixed tool names from the schema cache (no wake).
     pub fn tool_names(&self) -> Vec<String> {
-        self.tool_index.keys().cloned().collect()
-    }
-
-    /// Tool definition for a given prefixed name (cloned).
-    pub async fn get_tool_def(&self, prefixed_name: &str) -> Option<McpToolDef> {
-        let (server_idx, original_name) = self.tool_index.get(prefixed_name)?;
-        let inner = self.servers[*server_idx].inner.lock().await;
-        inner
-            .tools
-            .iter()
-            .find(|t| &t.name == original_name)
+        let granted = self.granted_names();
+        self.index
+            .read()
+            .keys()
+            .filter(|prefixed| {
+                Self::split_prefixed(prefixed)
+                    .map(|(server, _)| granted.iter().any(|g| g == &server))
+                    .unwrap_or(false)
+            })
             .cloned()
+            .collect()
     }
 
-    /// Execute a tool by prefixed name.
+    /// Tool definition for a given prefixed name (cloned from cache).
+    pub async fn get_tool_def(&self, prefixed_name: &str) -> Option<McpToolDef> {
+        let (server, original_name) = Self::split_prefixed(prefixed_name)?;
+        if !self.is_granted(&server) {
+            return None;
+        }
+        self.supervisor
+            .cached_tools(&server)
+            .await
+            .into_iter()
+            .find(|t| t.name == original_name)
+    }
+
+    /// Execute a tool by prefixed name (wakes the server if asleep).
     pub async fn call_tool(
         &self,
         prefixed_name: &str,
         arguments: serde_json::Value,
     ) -> Result<String> {
-        let (server_idx, original_name) = self.tool_index.get(prefixed_name).ok_or_else(|| {
+        let (server, _) = Self::split_prefixed(prefixed_name).ok_or_else(|| {
             ::neuro_log::record!(
                 WARN,
                 ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
@@ -636,50 +704,61 @@ impl McpRegistry {
             );
             anyhow::Error::msg(format!("unknown MCP tool `{prefixed_name}`"))
         })?;
-        let result = self.servers[*server_idx]
-            .call_tool(original_name, arguments)
-            .await?;
+        if !self.is_granted(&server) {
+            bail!("unknown MCP tool `{prefixed_name}`");
+        }
+        let result =
+            crate::mcp_supervisor::call_prefixed(&self.supervisor, prefixed_name, arguments)
+                .await?;
         serde_json::to_string_pretty(&result)
             .with_context(|| format!("failed to serialize result of MCP tool `{prefixed_name}`"))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.servers.is_empty()
+        self.granted_names().is_empty()
     }
 
     pub fn server_count(&self) -> usize {
-        self.servers.len()
+        self.granted_names().len()
     }
 
     pub fn tool_count(&self) -> usize {
-        self.tool_index.len()
+        self.tool_names().len()
     }
 
     /// Split a `<server>__<rest>` prefixed name. Returns None if no prefix.
     pub fn split_prefixed(prefixed: &str) -> Option<(String, String)> {
-        prefixed
-            .split_once("__")
-            .map(|(s, r)| (s.to_string(), r.to_string()))
+        crate::mcp_supervisor::split_prefixed(prefixed)
     }
 
-    fn server_by_name(&self, name: &str) -> Option<&McpServer> {
-        self.server_index.get(name).map(|i| &self.servers[*i])
+    async fn with_live<T, F, Fut>(&self, server: &str, f: F) -> Result<T>
+    where
+        F: FnOnce(McpServer) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        if !self.is_granted(server) {
+            bail!("unknown MCP server `{server}`");
+        }
+        let (guard, srv) = crate::mcp_supervisor::InFlight::start(&self.supervisor, server).await?;
+        let result = f(srv).await;
+        drop(guard);
+        result
     }
 
     /// Whether the named server advertised resource capability.
     pub async fn server_supports_resources(&self, name: &str) -> bool {
-        match self.server_by_name(name) {
-            Some(srv) => srv.capabilities().await.supports_resources(),
-            None => false,
+        if !self.is_granted(name) {
+            return false;
         }
+        self.supervisor.cached_supports_resources(name).await
     }
 
     /// Whether the named server advertised prompt capability.
     pub async fn server_supports_prompts(&self, name: &str) -> bool {
-        match self.server_by_name(name) {
-            Some(srv) => srv.capabilities().await.supports_prompts(),
-            None => false,
+        if !self.is_granted(name) {
+            return false;
         }
+        self.supervisor.cached_supports_prompts(name).await
     }
 
     /// Read a resource by prefixed uri (`<server>__<uri>`).
@@ -690,10 +769,8 @@ impl McpRegistry {
         let (server, uri) = Self::split_prefixed(prefixed_uri).ok_or_else(|| {
             anyhow::Error::msg(format!("missing server prefix in `{prefixed_uri}`"))
         })?;
-        let srv = self
-            .server_by_name(&server)
-            .ok_or_else(|| anyhow::Error::msg(format!("unknown MCP server `{server}`")))?;
-        srv.read_resource(&uri).await
+        self.with_live(&server, |srv| async move { srv.read_resource(&uri).await })
+            .await
     }
 
     /// Get a prompt by prefixed name (`<server>__<name>`).
@@ -705,10 +782,11 @@ impl McpRegistry {
         let (server, name) = Self::split_prefixed(prefixed_name).ok_or_else(|| {
             anyhow::Error::msg(format!("missing server prefix in `{prefixed_name}`"))
         })?;
-        let srv = self
-            .server_by_name(&server)
-            .ok_or_else(|| anyhow::Error::msg(format!("unknown MCP server `{server}`")))?;
-        srv.get_prompt(&name, arguments).await
+        self.with_live(&server, move |srv| {
+            let name = name.clone();
+            async move { srv.get_prompt(&name, arguments).await }
+        })
+        .await
     }
 
     /// List one server's resources with optional pagination cursor. Returns the
@@ -719,20 +797,24 @@ impl McpRegistry {
         server: &str,
         cursor: Option<String>,
     ) -> Result<(Vec<crate::mcp_resource::McpResourceDef>, Option<String>)> {
-        let srv = self
-            .server_by_name(server)
-            .ok_or_else(|| anyhow::Error::msg(format!("unknown MCP server `{server}`")))?;
-        let list = srv.list_resources(cursor).await?;
-        let next = list.next_cursor.clone();
-        let defs = list
-            .resources
-            .into_iter()
-            .map(|mut def| {
-                def.uri = format!("{server}__{}", def.uri);
-                def
-            })
-            .collect();
-        Ok((defs, next))
+        let server_owned = server.to_string();
+        self.with_live(server, move |srv| {
+            let server = server_owned;
+            async move {
+                let list = srv.list_resources(cursor).await?;
+                let next = list.next_cursor.clone();
+                let defs = list
+                    .resources
+                    .into_iter()
+                    .map(|mut def| {
+                        def.uri = format!("{}__{}", server, def.uri);
+                        def
+                    })
+                    .collect();
+                Ok((defs, next))
+            }
+        })
+        .await
     }
 
     /// List one server's prompts with optional pagination cursor. Returns the
@@ -742,52 +824,46 @@ impl McpRegistry {
         server: &str,
         cursor: Option<String>,
     ) -> Result<(Vec<crate::mcp_prompt::McpPromptDef>, Option<String>)> {
-        let srv = self
-            .server_by_name(server)
-            .ok_or_else(|| anyhow::Error::msg(format!("unknown MCP server `{server}`")))?;
-        let list = srv.list_prompts(cursor).await?;
-        let next = list.next_cursor.clone();
-        let defs = list
-            .prompts
-            .into_iter()
-            .map(|mut def| {
-                def.name = format!("{server}__{}", def.name);
-                def
-            })
-            .collect();
-        Ok((defs, next))
+        let server_owned = server.to_string();
+        self.with_live(server, move |srv| {
+            let server = server_owned;
+            async move {
+                let list = srv.list_prompts(cursor).await?;
+                let next = list.next_cursor.clone();
+                let defs = list
+                    .prompts
+                    .into_iter()
+                    .map(|mut def| {
+                        def.name = format!("{}__{}", server, def.name);
+                        def
+                    })
+                    .collect();
+                Ok((defs, next))
+            }
+        })
+        .await
     }
 
-    /// List resources across all servers that support them. Each entry's uri is
-    /// returned prefixed with `<server>__`. Per-server errors are skipped.
+    /// List resources across all granted servers that support them.
     pub async fn list_all_resources(&self) -> Vec<(String, crate::mcp_resource::McpResourceDef)> {
         let mut out = Vec::new();
-        for (name, idx) in &self.server_index {
-            let srv = &self.servers[*idx];
-            if let Ok(list) = srv.list_resources(None).await {
-                for mut def in list.resources {
-                    let prefixed_uri = format!("{name}__{}", def.uri);
-                    def.uri = prefixed_uri.clone();
-                    out.push((prefixed_uri, def));
+        for name in self.granted_names() {
+            if let Ok((defs, _)) = self.list_server_resources(&name, None).await {
+                for def in defs {
+                    out.push((def.uri.clone(), def));
                 }
             }
         }
         out
     }
 
-    /// List prompts across all servers that support them, prefixed by server.
+    /// List prompts across all granted servers that support them.
     pub async fn list_all_prompts(&self) -> Vec<(String, crate::mcp_prompt::McpPromptDef)> {
         let mut out = Vec::new();
-        for (name, idx) in &self.server_index {
-            let srv = &self.servers[*idx];
-            if let Ok(list) = srv.list_prompts(None).await {
-                for mut def in list.prompts {
-                    // Rewrite the def's name to the prefixed form so the value
-                    // emitted by `mcp_prompts list` can be passed straight back
-                    // to `mcp_prompts get` (mirrors `list_all_resources`).
-                    let prefixed = format!("{name}__{}", def.name);
-                    def.name = prefixed.clone();
-                    out.push((prefixed, def));
+        for name in self.granted_names() {
+            if let Ok((defs, _)) = self.list_server_prompts(&name, None).await {
+                for def in defs {
+                    out.push((def.name.clone(), def));
                 }
             }
         }
@@ -948,7 +1024,10 @@ mod tests {
         let registry = McpRegistry::connect_all(&configs)
             .await
             .expect("connect_all should not fail");
-        assert!(registry.is_empty());
+        // Lazy: the bad server is registered, tools stay empty until wake.
+        assert_eq!(registry.server_count(), 1);
+        assert_eq!(registry.tool_count(), 0);
+        registry.prime().await;
         assert_eq!(registry.tool_count(), 0);
     }
 
@@ -1324,21 +1403,30 @@ done
             .expect("connect_all should not fail");
         assert_eq!(registry.server_count(), 1);
         assert_eq!(registry.tool_count(), 0);
+        assert!(
+            !pid_path.exists(),
+            "lazy connect_all must not spawn the stdio child"
+        );
+
+        registry
+            .supervisor()
+            .ensure_awake("echo")
+            .await
+            .expect("wake echo");
         let child_pid = read_pid(&pid_path).await;
         assert!(
             process_is_alive(child_pid),
-            "stdio MCP child should be alive while the registry is alive"
+            "stdio MCP child should be alive while awake"
         );
 
-        drop(registry);
-
+        registry.supervisor().sleep_now("echo").await;
         for _ in 0..50 {
             if !process_is_alive(child_pid) {
                 return;
             }
             sleep(Duration::from_millis(20)).await;
         }
-        panic!("stdio MCP child process {child_pid} survived after registry drop");
+        panic!("stdio MCP child process {child_pid} survived after supervisor sleep");
     }
 
     // ── Server capabilities parsing ──────────────────────────────────────────
@@ -1381,6 +1469,71 @@ done
             url: Some(uri),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn ungranted_registry_hides_tools_of_awake_server() {
+        use wiremock::matchers::{body_partial_json, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "initialize"})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Mcp-Session-Id", "s")
+                    .set_body_json(json!({
+                        "jsonrpc":"2.0","id":1,
+                        "result":{"capabilities":{"tools":{}}}
+                    })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                json!({"method":"notifications/initialized"}),
+            ))
+            .respond_with(ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method":"tools/list"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc":"2.0","id":2,
+                "result":{"tools":[{"name":"ping","inputSchema":{"type":"object"}}]}
+            })))
+            .mount(&server)
+            .await;
+
+        let supervisor = Arc::new(McpSupervisor::new(std::time::Duration::MAX, PathBuf::new()));
+        supervisor
+            .register(&[http_server_config(server.uri())])
+            .await;
+        supervisor.ensure_awake("remote").await.expect("wake");
+
+        let granted = McpRegistry::bind_names(Arc::clone(&supervisor), vec!["remote".into()]);
+        granted.prime().await;
+        assert!(
+            granted.tool_names().iter().any(|n| n == "remote__ping"),
+            "granted view must advertise cached tools"
+        );
+
+        let denied = McpRegistry::bind_names(Arc::clone(&supervisor), vec![]);
+        denied.prime().await;
+        assert!(
+            denied.tool_names().is_empty(),
+            "agent without a grant must not see another agent's MCP tools"
+        );
+        assert_eq!(denied.server_count(), 0);
+        let err = denied
+            .call_tool("remote__ping", json!({}))
+            .await
+            .expect_err("ungranted call must fail");
+        assert!(err.to_string().contains("unknown MCP tool"), "got: {err}");
+        assert!(
+            supervisor.is_awake("remote").await,
+            "ungranted view must not kill a process another agent still holds"
+        );
     }
 
     #[tokio::test]

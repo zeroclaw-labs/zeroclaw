@@ -3,9 +3,9 @@
 //! These methods are only available to authenticated WSS sessions and are
 //! subject to daemon-side path policy.
 
-use std::path::Path;
 use neuro_api::jsonrpc::error_codes::*;
 use neuro_api::jsonrpc::{FsEntry, FsListDirRequest, FsListDirResponse};
+use std::path::Path;
 
 /// Handle `fs/list_dir`.
 pub async fn handle_fs_list_dir(

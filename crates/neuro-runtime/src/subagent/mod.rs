@@ -244,8 +244,8 @@ impl SubAgentSpawn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use neuro_config::schema::{AliasedAgentConfig, RiskProfileConfig};
+    use std::path::PathBuf;
 
     fn config_with_agent(alias: &str) -> Config {
         let mut config = Config::default();

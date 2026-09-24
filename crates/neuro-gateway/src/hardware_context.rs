@@ -306,10 +306,9 @@ pub async fn handle_hardware_context_post(
         Ok(()) => {
             ::neuro_log::record!(
                 INFO,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(
-                        ::serde_json::json!({"device": req.device, "bytes": content.len()})
-                    ),
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({"device": req.device, "bytes": content.len()})
+                ),
                 "Hardware context appended"
             );
             (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response()

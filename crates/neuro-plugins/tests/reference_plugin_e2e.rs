@@ -14,12 +14,12 @@
 use std::fs;
 use std::path::PathBuf;
 
-use tokio::sync::Mutex;
 use neuro_config::schema::Config;
 use neuro_plugins::component::PluginLimits;
 use neuro_plugins::host::PluginHost;
 use neuro_plugins::runtime;
 use neuro_plugins::{PluginCapability, PluginPermission};
+use tokio::sync::Mutex;
 
 static ENV_LOCK: Mutex<()> = Mutex::const_new(());
 

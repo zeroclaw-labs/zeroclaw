@@ -1,7 +1,7 @@
 use async_trait::async_trait;
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 use std::sync::Arc;
 use uuid::Uuid;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 
 /// Linq channel — uses the Linq Partner V3 API for iMessage, RCS, and SMS.
 ///
@@ -246,11 +246,8 @@ impl LinqChannel {
                         } else {
                             ::neuro_log::record!(
                                 DEBUG,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_attrs(::serde_json::json!({"part_type": part_type})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_attrs(::serde_json::json!({"part_type": part_type})),
                                 "skipping unsupported part"
                             );
                             None
@@ -259,11 +256,8 @@ impl LinqChannel {
                     _ => {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"part_type": part_type})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"part_type": part_type})),
                             "skipping part"
                         );
                         None

@@ -420,12 +420,12 @@ impl<'a> ProviderDispatchRef<'a> {
 mod tests {
     use super::*;
     use futures_util::StreamExt;
-    use std::sync::Arc;
     use neuro_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
     use neuro_api::model_provider::{
         ChatRequest, ChatResponse, ModelProvider, StreamChunk, StreamEvent, StreamOptions,
         StreamResult,
     };
+    use std::sync::Arc;
 
     struct FakeAnthropic {
         alias: String,

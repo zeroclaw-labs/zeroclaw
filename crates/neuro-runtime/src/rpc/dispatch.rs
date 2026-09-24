@@ -1033,9 +1033,9 @@ impl RpcDispatcher {
                     let cwd_owned = cwd.clone();
                     tokio::task::spawn_blocking(move || -> anyhow::Result<AcpSessionNewLoad> {
                         match store_cloned.load_session_for_restore(&sid)? {
-                            neuro_infra::acp_session_store::AcpSessionRestore::Restorable(
-                                data,
-                            ) => Ok(AcpSessionNewLoad::Restored(data)),
+                            neuro_infra::acp_session_store::AcpSessionRestore::Restorable(data) => {
+                                Ok(AcpSessionNewLoad::Restored(data))
+                            }
                             neuro_infra::acp_session_store::AcpSessionRestore::Missing => {
                                 store_cloned.create_session(&sid, &alias, &cwd_owned)?;
                                 Ok(AcpSessionNewLoad::Created)
@@ -1446,13 +1446,10 @@ impl RpcDispatcher {
                     None => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Fail,
-                            )
-                            .with_category(::neuro_log::EventCategory::Agent)
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({ "session_id": sid })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail,)
+                                .with_category(::neuro_log::EventCategory::Agent)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({ "session_id": sid })),
                             "session/prompt on a session absent from memory and the durable store; emitting TurnComplete so the client exits the working state"
                         );
                         self.emit_turn_complete(
@@ -1731,12 +1728,11 @@ impl RpcDispatcher {
                     if let Some(detail) = error {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"session_id": sid, "error": detail})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(
+                                    ::serde_json::json!({"session_id": sid, "error": detail})
+                                ),
                             "Failed to persist ACP turn"
                         );
                     }
@@ -2712,17 +2708,14 @@ impl RpcDispatcher {
                     Err(e) => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({
-                                "session_id": session_id,
-                                "agent_alias": agent_alias,
-                                "model_provider": model_provider_ref,
-                                "error": e.to_string(),
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({
+                                    "session_id": session_id,
+                                    "agent_alias": agent_alias,
+                                    "model_provider": model_provider_ref,
+                                    "error": e.to_string(),
+                                })),
                             "config/set saved provider profile but live session refresh failed"
                         );
                         continue;
@@ -2865,12 +2858,9 @@ impl RpcDispatcher {
             // Shared guarded boundary: enforces the reserved-agent rule (the
             // `default` runtime fallback) on this surface too, so the RPC create
             // path cannot author an `agents.default` the rename guard then traps.
-            let created = neuro_config::alias_refs::create_map_key_checked(
-                &mut config,
-                &req.path,
-                &req.key,
-            )
-            .map_err(|e| rpc_err(INVALID_PARAMS, e.to_string()))?;
+            let created =
+                neuro_config::alias_refs::create_map_key_checked(&mut config, &req.path, &req.key)
+                    .map_err(|e| rpc_err(INVALID_PARAMS, e.to_string()))?;
             if created {
                 config.mark_dirty(&format!("{}.{}", req.path, req.key));
             }
@@ -3560,11 +3550,9 @@ impl RpcDispatcher {
                         .to_string(),
                     is_quickstart: wizard.is_some(),
                     shape: wizard.map(Section::shape),
-                    cost_category: neuro_config::schema::cost_category_for_provider_section(
-                        &key,
-                    )
-                    .unwrap_or_default()
-                    .to_string(),
+                    cost_category: neuro_config::schema::cost_category_for_provider_section(&key)
+                        .unwrap_or_default()
+                        .to_string(),
                     label,
                     key,
                 }
@@ -4979,8 +4967,8 @@ mod tests {
     use neuro_tools::MEMORY_TOOL_NAMES as MEMORY_TOOLS;
 
     fn make_acp_test_config(tmp: &tempfile::TempDir) -> neuro_config::schema::Config {
-        use std::collections::HashMap;
         use neuro_config::schema::{AliasedAgentConfig, RiskProfileConfig};
+        use std::collections::HashMap;
 
         let workspace_dir = tmp.path().join("workspace");
         std::fs::create_dir_all(&workspace_dir).unwrap();
@@ -5402,9 +5390,7 @@ mod tests {
         assert_eq!(config.acp.default_agent.as_deref(), Some("beta"));
         assert_eq!(
             config.agents["beta"].delegates,
-            vec![neuro_config::schema::DelegateTargetConfig::bounded(
-                "beta"
-            )]
+            vec![neuro_config::schema::DelegateTargetConfig::bounded("beta")]
         );
         assert!(
             config.agents["beta"]
@@ -5414,9 +5400,7 @@ mod tests {
         );
         assert_eq!(
             config.agents["reviewer"].delegates,
-            vec![neuro_config::schema::DelegateTargetConfig::bounded(
-                "beta"
-            )]
+            vec![neuro_config::schema::DelegateTargetConfig::bounded("beta")]
         );
         assert_eq!(
             config.agents["reviewer"].workspace.read_memory_from,
@@ -5576,9 +5560,9 @@ mod tests {
     /// reports a non-zero `message_count`.
     #[tokio::test]
     async fn session_messages_falls_back_to_acp_store_for_acp_sessions() {
-        use serde_json::from_value;
         use neuro_api::model_provider::{ChatMessage, ConversationMessage};
         use neuro_providers::{ToolCall, ToolResultMessage};
+        use serde_json::from_value;
 
         let tmp = tempfile::TempDir::new().unwrap();
         let config = make_acp_test_config(&tmp);
@@ -6215,8 +6199,8 @@ mod tests {
     }
 
     fn make_model_refresh_test_config(tmp: &tempfile::TempDir) -> neuro_config::schema::Config {
-        use std::collections::HashMap;
         use neuro_config::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
+        use std::collections::HashMap;
 
         let workspace_dir = tmp.path().join("workspace");
         std::fs::create_dir_all(&workspace_dir).unwrap();
@@ -6863,11 +6847,9 @@ mod tests {
 
     impl neuro_api::attribution::Attributable for DummyModelProvider {
         fn role(&self) -> neuro_api::attribution::Role {
-            neuro_api::attribution::Role::Provider(
-                neuro_api::attribution::ProviderKind::Model(
-                    neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            neuro_api::attribution::Role::Provider(neuro_api::attribution::ProviderKind::Model(
+                neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "dummy"

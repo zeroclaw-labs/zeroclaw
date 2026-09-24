@@ -34,10 +34,7 @@ impl McpPromptsTool {
     }
 }
 
-neuro_api::tool_attribution!(
-    McpPromptsTool,
-    ::neuro_api::attribution::ToolKind::Plugin
-);
+neuro_api::tool_attribution!(McpPromptsTool, ::neuro_api::attribution::ToolKind::Plugin);
 
 #[async_trait]
 impl Tool for McpPromptsTool {

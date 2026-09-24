@@ -26,7 +26,9 @@ fn create_vision_model_provider(
                     })),
                 "vision model_provider construction failed"
             );
-            anyhow::Error::msg(format!("failed to create vision model_provider '{vp}': {e}"))
+            anyhow::Error::msg(format!(
+                "failed to create vision model_provider '{vp}': {e}"
+            ))
         });
     };
 
@@ -70,7 +72,9 @@ fn create_vision_model_provider(
                 })),
             "vision model_provider construction failed"
         );
-        anyhow::Error::msg(format!("failed to create vision model_provider '{vp}': {e}"))
+        anyhow::Error::msg(format!(
+            "failed to create vision model_provider '{vp}': {e}"
+        ))
     })
 }
 

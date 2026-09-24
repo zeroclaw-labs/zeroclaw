@@ -92,6 +92,9 @@ pub use neuro_tools::mcp_deferred::{
 };
 pub use neuro_tools::mcp_prompts_tool::McpPromptsTool;
 pub use neuro_tools::mcp_resources_tool::McpResourcesTool;
+pub use neuro_tools::mcp_supervisor::{
+    McpSupervisor, clear_process_supervisor, install_process_supervisor, process_supervisor,
+};
 pub use neuro_tools::mcp_tool::McpToolWrapper;
 pub use neuro_tools::memory_export::MemoryExportTool;
 pub use neuro_tools::memory_forget::MemoryForgetTool;
@@ -163,19 +166,18 @@ use crate::security::{SecurityPolicy, create_sandbox};
 use crate::sop::audit::SopAuditLogger;
 use crate::sop::engine::SopEngine;
 use async_trait::async_trait;
+use neuro_config::schema::{AliasedAgentConfig, Config};
+use neuro_memory::Memory;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use neuro_config::schema::{AliasedAgentConfig, Config};
-use neuro_memory::Memory;
 
 /// Per-tool channel-map handle — `Arc<RwLock<HashMap<channel_name, channel>>>`.
 ///
 /// Each channel-driven tool owns its own handle so callers can populate it
 /// independently (late-bound registration). Shared alias of the same
 /// underlying type formerly known as `ChannelMapHandle`.
-pub type PerToolChannelHandle =
-    Arc<RwLock<HashMap<String, Arc<dyn neuro_api::channel::Channel>>>>;
+pub type PerToolChannelHandle = Arc<RwLock<HashMap<String, Arc<dyn neuro_api::channel::Channel>>>>;
 
 /// Shared handle to the delegate tool's parent-tools list.
 /// Callers can push additional tools (e.g. MCP wrappers) after construction.
@@ -390,16 +392,65 @@ pub fn register_skill_tools_with_context_and_runtime(
     );
 }
 
+fn listed_effective_mcp_servers(config: &Config) -> Vec<neuro_config::schema::McpServerConfig> {
+    config
+        .listed_mcp_server_names()
+        .into_iter()
+        .filter_map(|n| config.effective_mcp_server(&n))
+        .collect()
+}
+
+/// Install the process-wide MCP supervisor (liveness SoT) and register
+/// catalog/overlay launch configs without connecting.
+pub async fn install_host_mcp_supervisor(config: &Config) -> Arc<McpSupervisor> {
+    let supervisor = Arc::new(McpSupervisor::with_data_dir(config.data_dir.clone()));
+    supervisor
+        .register(&listed_effective_mcp_servers(config))
+        .await;
+    install_process_supervisor(Arc::clone(&supervisor));
+    supervisor
+}
+
+/// Bind this agent's granted MCP servers to the process supervisor (lazy).
+///
+/// Does **not** spawn stdio children: [`McpRegistry::prime`] lists tools then
+/// sleeps. Returns `None` when MCP is off or the agent has no grant. Grants
+/// are resolved from this `config` snapshot (per-turn SoT), not from a
+/// supervisor-side allow-list.
+pub async fn bind_agent_mcp_registry(
+    config: &Config,
+    agent_alias: &str,
+    initialize_mcp: bool,
+) -> Option<Arc<McpRegistry>> {
+    if !initialize_mcp || !config.mcp.enabled {
+        return None;
+    }
+    let servers = config.mcp_servers_for_agent(agent_alias);
+    if servers.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = servers.iter().map(|s| s.name.clone()).collect();
+    let registry = McpRegistry::bind_process(
+        &servers,
+        Arc::new(move || names.clone()),
+        config.data_dir.clone(),
+    )
+    .await;
+    registry.prime().await;
+    Some(Arc::new(registry))
+}
+
 /// Build resolution-only MCP tool wrappers for skill MCP elevation
 /// (`kind = "mcp"`).
 ///
 /// These wrappers are **not** added to the model-visible tool registry — they
 /// exist solely so a skill MCP elevation can resolve its `target`
 /// (`{server}__{tool}`, e.g. `images__generate`) by name at registration time
-/// and delegate to it. Cheap: MCP tool definitions are cached at connect time,
-/// so this performs no network I/O. Returned alongside the built-in
+/// and delegate to it. Cheap: schemas come from the supervisor cache after
+/// [`McpRegistry::prime`]. Returned alongside the built-in
 /// `unfiltered_tool_arcs` to form the skill resolution registry.
 pub async fn collect_mcp_elevation_arcs(registry: &Arc<McpRegistry>) -> Vec<Arc<dyn Tool>> {
+    registry.prime().await;
     let mut arcs: Vec<Arc<dyn Tool>> = Vec::new();
     for name in registry.tool_names() {
         if let Some(def) = registry.get_tool_def(&name).await {
@@ -699,9 +750,9 @@ pub fn all_tools_with_runtime(
 
         if !email_configs.is_empty() {
             let auth_service = if email_configs.values().any(|c| c.oauth2.is_some()) {
-                Some(Arc::new(
-                    neuro_providers::auth::AuthService::from_config(root_config),
-                ))
+                Some(Arc::new(neuro_providers::auth::AuthService::from_config(
+                    root_config,
+                )))
             } else {
                 None
             };
@@ -1548,8 +1599,8 @@ pub fn all_tools_with_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
     use neuro_config::schema::{BrowserConfig, Config, MemoryConfig};
+    use tempfile::TempDir;
 
     #[tokio::test]
     async fn mcp_capability_tools_respect_policy() {
@@ -1569,6 +1620,21 @@ mod tests {
         let names: Vec<_> = one.iter().map(|t| t.name().to_string()).collect();
         assert!(names.contains(&"mcp_resources".to_string()));
         assert!(!names.contains(&"mcp_prompts".to_string()));
+    }
+
+    #[tokio::test]
+    async fn bind_agent_mcp_registry_none_without_grant() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = test_config(&tmp);
+        cfg.mcp.enabled = true;
+        assert!(bind_agent_mcp_registry(&cfg, "ghost", true).await.is_none());
+        cfg.mcp.enabled = false;
+        assert!(bind_agent_mcp_registry(&cfg, "ghost", true).await.is_none());
+        assert!(
+            bind_agent_mcp_registry(&cfg, "ghost", false)
+                .await
+                .is_none()
+        );
     }
 
     fn test_config(tmp: &TempDir) -> Config {
@@ -2419,8 +2485,7 @@ mod tests {
         let browser = BrowserConfig::default();
         let http = neuro_config::schema::HttpRequestConfig::default();
         let mut cfg = test_config(&tmp);
-        cfg.skills.prompt_injection_mode =
-            neuro_config::schema::SkillsPromptInjectionMode::Compact;
+        cfg.skills.prompt_injection_mode = neuro_config::schema::SkillsPromptInjectionMode::Compact;
 
         let tools = all_tools(
             Arc::new(cfg.clone()),

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use neuro_config::secrets::SecretStore;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -8,7 +9,6 @@ use std::time::Duration;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
-use neuro_config::secrets::SecretStore;
 
 const CURRENT_SCHEMA_VERSION: u32 = 1;
 const PROFILES_FILENAME: &str = "auth-profiles.json";
@@ -288,15 +288,12 @@ impl AuthProfilesStore {
                     let access = access_token.ok_or_else(|| {
                         ::neuro_log::record!(
                             ERROR,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Reject
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "profile_id": id,
-                                "missing": "access_token",
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "profile_id": id,
+                                    "missing": "access_token",
+                                })),
                             "auth_profiles: OAuth profile missing access_token"
                         );
                         anyhow::Error::msg(format!("OAuth profile missing access_token: {id}"))

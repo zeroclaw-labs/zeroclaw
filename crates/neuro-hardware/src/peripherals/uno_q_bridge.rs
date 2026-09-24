@@ -4,13 +4,13 @@
 //! digitalWrite/digitalRead over a local socket. These tools connect to it.
 
 use async_trait::async_trait;
+use neuro_api::attribution::ToolKind;
+use neuro_api::tool::{Tool, ToolResult};
+use neuro_api::tool_attribution;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use neuro_api::attribution::ToolKind;
-use neuro_api::tool::{Tool, ToolResult};
-use neuro_api::tool_attribution;
 
 tool_attribution!(UnoQGpioReadTool, ToolKind::Plugin);
 tool_attribution!(UnoQGpioWriteTool, ToolKind::Plugin);

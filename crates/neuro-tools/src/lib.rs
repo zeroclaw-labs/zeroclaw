@@ -50,11 +50,14 @@ pub mod linkedin_client;
 pub mod llm_task;
 pub mod mcp_client;
 pub mod mcp_deferred;
+pub mod mcp_oauth;
 pub mod mcp_prompt;
 pub mod mcp_prompts_tool;
 pub mod mcp_protocol;
 pub mod mcp_resource;
 pub mod mcp_resources_tool;
+pub mod mcp_spawn;
+pub mod mcp_supervisor;
 pub mod mcp_tool;
 pub mod mcp_transport;
 pub mod memory_export;
@@ -102,11 +105,11 @@ pub const MEMORY_TOOL_NAMES: &[&str] = &[
 #[cfg(test)]
 mod memory_tool_names_guard {
     use super::*;
-    use std::collections::BTreeSet;
-    use std::sync::Arc;
     use neuro_api::tool::Tool;
     use neuro_config::policy::SecurityPolicy;
     use neuro_memory::NoneMemory;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
 
     #[test]
     fn memory_tool_names_match_tools() {

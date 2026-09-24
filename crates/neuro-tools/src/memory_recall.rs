@@ -1,9 +1,9 @@
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
+use neuro_memory::Memory;
 use serde_json::json;
 use std::fmt::Write;
 use std::sync::Arc;
-use neuro_api::tool::{Tool, ToolResult};
-use neuro_memory::Memory;
 
 /// Let the agent search its own memory
 pub struct MemoryRecallTool {
@@ -139,9 +139,9 @@ impl Tool for MemoryRecallTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neuro_memory::{MemoryCategory, MemoryEntry, SqliteMemory, is_recent_recall_query};
     use std::sync::Mutex;
     use tempfile::TempDir;
-    use neuro_memory::{MemoryCategory, MemoryEntry, SqliteMemory, is_recent_recall_query};
 
     fn seeded_mem() -> (TempDir, Arc<dyn Memory>) {
         let tmp = TempDir::new().unwrap();
@@ -253,9 +253,7 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for QueryEchoMemory {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Memory(
-                ::neuro_api::attribution::MemoryKind::InMemory,
-            )
+            ::neuro_api::attribution::Role::Memory(::neuro_api::attribution::MemoryKind::InMemory)
         }
         fn alias(&self) -> &str {
             "QueryEchoMemory"

@@ -2,9 +2,9 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use std::sync::{Arc, Mutex};
 use neuro::providers::traits::{ChatMessage, TokenUsage};
 use neuro::providers::{ChatRequest, ChatResponse, ModelProvider, ToolCall};
+use std::sync::{Arc, Mutex};
 
 use super::trace::{LlmTrace, TraceResponse};
 
@@ -58,11 +58,9 @@ impl ModelProvider for MockModelProvider {
 }
 impl ::neuro_api::attribution::Attributable for MockModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Custom,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Custom,
+        ))
     }
     fn alias(&self) -> &str {
         "MockModelProvider"
@@ -123,11 +121,9 @@ impl ModelProvider for RecordingModelProvider {
 }
 impl ::neuro_api::attribution::Attributable for RecordingModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Custom,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Custom,
+        ))
     }
     fn alias(&self) -> &str {
         "RecordingModelProvider"
@@ -229,11 +225,9 @@ impl ModelProvider for TraceLlmModelProvider {
 }
 impl ::neuro_api::attribution::Attributable for TraceLlmModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Custom,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Custom,
+        ))
     }
     fn alias(&self) -> &str {
         "TraceLlmModelProvider"

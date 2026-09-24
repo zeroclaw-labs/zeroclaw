@@ -6,10 +6,10 @@
 //! inheritance live in the runtime crate; this module only carries the
 //! data shapes.
 
+use neuro_macros::Configurable;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use neuro_macros::Configurable;
 
 crate::define_provider_ref!(AgentAlias, "agents");
 crate::define_provider_ref!(PeerGroupName, "peer_groups");
@@ -155,6 +155,9 @@ pub struct PeerGroupConfig {
     pub agents: Vec<AgentAlias>,
     /// Non-agent members by channel-native username.
     pub external_peers: Vec<PeerUsername>,
+    /// Peers allowed to run direct terminal commands (`>` prefix) on the host.
+    /// Resolved live at message time; must also pass the normal inbound allowlist.
+    pub operator_peers: Vec<PeerUsername>,
     /// Per-group blocklist; subtracts from the resolved peer set.
     pub ignore: Vec<PeerUsername>,
     /// Preferred output modality for all peers in this group.
@@ -388,6 +391,7 @@ ignore = ["@known_spammer"]
         assert!(cfg.channel.is_empty());
         assert!(cfg.agents.is_empty());
         assert!(cfg.external_peers.is_empty());
+        assert!(cfg.operator_peers.is_empty());
         assert!(cfg.ignore.is_empty());
         // Default modality preserves the existing input-driven behavior.
         assert_eq!(cfg.output_modality, OutputModality::Mirror);

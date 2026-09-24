@@ -376,7 +376,13 @@ pub fn process_headless_results(results: &[DispatchResult]) {
                 }
             },
             DispatchResult::Skipped { sop_name, reason } => {
-                ::neuro_log::record!(INFO, ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(::serde_json::json!({"sop_name": sop_name, "reason": reason.to_string()})), &format!("SOP headless dispatch: skipped '{sop_name}': {reason}"));
+                ::neuro_log::record!(
+                    INFO,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({"sop_name": sop_name, "reason": reason.to_string()})
+                    ),
+                    &format!("SOP headless dispatch: skipped '{sop_name}': {reason}")
+                );
             }
             DispatchResult::BlockedUnsafe { sop_name, reason } => {
                 ::neuro_log::record!(
@@ -456,11 +462,8 @@ impl SopCronCache {
                         Err(e) => {
                             ::neuro_log::record!(
                                 WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Unknown),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_outcome(::neuro_log::EventOutcome::Unknown),
                                 &format!(
                                     "SopCronCache: invalid cron expression '{}' in SOP '{}': {e}",
                                     expression, sop.name
@@ -476,11 +479,8 @@ impl SopCronCache {
                         Err(e) => {
                             ::neuro_log::record!(
                                 WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Unknown),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_outcome(::neuro_log::EventOutcome::Unknown),
                                 &format!(
                                     "SopCronCache: failed to parse cron schedule '{}' for SOP '{}': {e}",
                                     normalized, sop.name
@@ -754,9 +754,7 @@ mod tests {
 
     impl ::neuro_api::attribution::Attributable for TestMemory {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Memory(
-                ::neuro_api::attribution::MemoryKind::InMemory,
-            )
+            ::neuro_api::attribution::Role::Memory(::neuro_api::attribution::MemoryKind::InMemory)
         }
 
         fn alias(&self) -> &str {

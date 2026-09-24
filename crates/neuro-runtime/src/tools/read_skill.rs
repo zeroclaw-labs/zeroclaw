@@ -1,8 +1,8 @@
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::schema::Config;
+use serde_json::json;
+use std::sync::Arc;
 
 /// Compact-mode helper for loading a skill's source file on demand.
 /// Supports workspace skills, open-skills, agent-bound skill bundles, and plugin skills.
@@ -120,9 +120,9 @@ impl Tool for ReadSkillTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neuro_config::schema::{Config, SkillsConfig};
     use std::sync::Arc;
     use tempfile::TempDir;
-    use neuro_config::schema::{Config, SkillsConfig};
 
     fn config_for_tmp(tmp: &TempDir) -> Config {
         Config {
@@ -245,8 +245,8 @@ description = "Ship safely"
 
     #[tokio::test]
     async fn reads_skill_from_agent_bundle() {
-        use tempfile::TempDir;
         use neuro_config::schema::{AliasedAgentConfig, SkillBundleConfig};
+        use tempfile::TempDir;
 
         let tmp = TempDir::new().unwrap();
 
@@ -294,8 +294,8 @@ description = "Ship safely"
 
     #[tokio::test]
     async fn workspace_skill_overrides_bundle_skill() {
-        use tempfile::TempDir;
         use neuro_config::schema::{AliasedAgentConfig, SkillBundleConfig};
+        use tempfile::TempDir;
 
         let tmp = TempDir::new().unwrap();
 

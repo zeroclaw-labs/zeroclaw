@@ -1614,10 +1614,9 @@ fn synthesize_agent_brains(
                 .or_insert_with(|| toml::Value::String(profile_alias.clone()));
             ::neuro_log::record!(
                 INFO,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(
-                        ::serde_json::json!({"alias": alias, "profile_alias": profile_alias})
-                    ),
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({"alias": alias, "profile_alias": profile_alias})
+                ),
                 "agents..allowed_tools → risk_profiles..allowed_tools"
             );
         }
@@ -1646,10 +1645,9 @@ fn synthesize_agent_brains(
                 .or_insert_with(|| toml::Value::String(profile_alias.clone()));
             ::neuro_log::record!(
                 INFO,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(
-                        ::serde_json::json!({"alias": alias, "profile_alias": profile_alias})
-                    ),
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({"alias": alias, "profile_alias": profile_alias})
+                ),
                 "agents.: agentic/max_depth/agentic_timeout_secs/max_iterations → runtime_profiles."
             );
         }
@@ -1699,10 +1697,9 @@ fn synthesize_agent_brains(
             agent_table.insert("skill_bundles".to_string(), toml::Value::Array(new_list));
             ::neuro_log::record!(
                 INFO,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(
-                        ::serde_json::json!({"alias": alias, "bundle_alias": bundle_alias})
-                    ),
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({"alias": alias, "bundle_alias": bundle_alias})
+                ),
                 "agents..skills_directory → [skill_bundles.] (referenced \
                  from agents..skill_bundles)"
             );
@@ -2518,10 +2515,9 @@ fn adapt_storage_provider_config(mut config: toml::Table) -> (String, toml::Tabl
         _ => {
             ::neuro_log::record!(
                 INFO,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(
-                        ::serde_json::json!({"provider_type": format!("{:?}", provider_type)})
-                    ),
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({"provider_type": format!("{:?}", provider_type)})
+                ),
                 "[storage.provider.config] unknown provider type ; passthrough as-is"
             );
             (provider_type, config)

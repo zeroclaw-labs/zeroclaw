@@ -1,9 +1,9 @@
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_memory::traits::ExportFilter;
 use neuro_memory::{Memory, MemoryCategory};
+use serde_json::json;
+use std::sync::Arc;
 
 /// Bulk-export memories as a JSON array for GDPR Art. 20 data portability.
 pub struct MemoryExportTool {
@@ -107,8 +107,8 @@ impl Tool for MemoryExportTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
     use neuro_memory::SqliteMemory;
+    use tempfile::TempDir;
 
     fn test_mem() -> (TempDir, Arc<dyn Memory>) {
         let tmp = TempDir::new().unwrap();

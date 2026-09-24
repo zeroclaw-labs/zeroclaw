@@ -3,9 +3,9 @@ use crate::traits::{
     ModelProvider, ProviderCapabilities, TokenUsage, ToolCall as ProviderToolCall, ToolsPayload,
 };
 use async_trait::async_trait;
+use neuro_api::tool::ToolSpec;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use neuro_api::tool::ToolSpec;
 
 const DEFAULT_API_VERSION: &str = "2024-08-01-preview";
 
@@ -630,11 +630,9 @@ impl ModelProvider for AzureOpenAiModelProvider {
 
 impl ::neuro_api::attribution::Attributable for AzureOpenAiModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Azure,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Azure,
+        ))
     }
     fn alias(&self) -> &str {
         &self.alias

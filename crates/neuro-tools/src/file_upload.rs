@@ -1,10 +1,10 @@
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use serde_json::json;
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::schema::FileUploadConfig;
+use serde_json::json;
+use std::sync::Arc;
 
 const RESPONSE_BODY_LIMIT_BYTES: usize = 4 * 1024;
 
@@ -394,13 +394,13 @@ impl Tool for FileUploadTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neuro_config::autonomy::AutonomyLevel;
     use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
     use tempfile::TempDir;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-    use neuro_config::autonomy::AutonomyLevel;
 
     fn test_security(workspace: PathBuf, level: AutonomyLevel) -> Arc<SecurityPolicy> {
         Arc::new(SecurityPolicy {

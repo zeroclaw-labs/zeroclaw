@@ -3,6 +3,10 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
+use neuro_api::channel::{
+    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
+};
+use neuro_api::media::MediaAttachment;
 use reqwest::header::HeaderMap;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -11,10 +15,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use neuro_api::channel::{
-    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
-};
-use neuro_api::media::MediaAttachment;
 
 #[derive(Clone)]
 struct CachedSlackDisplayName {
@@ -377,10 +377,7 @@ impl SlackChannel {
     }
 
     /// Configure voice transcription for audio file attachments.
-    pub fn with_transcription(
-        mut self,
-        config: neuro_config::schema::TranscriptionConfig,
-    ) -> Self {
+    pub fn with_transcription(mut self, config: neuro_config::schema::TranscriptionConfig) -> Self {
         if !config.enabled {
             return self;
         }
@@ -1781,14 +1778,15 @@ impl SlackChannel {
         if block.is_some() {
             ::neuro_log::record!(
                 DEBUG,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(::serde_json::json!({
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({
                         "channel_id": channel_id,
                         "thread_ts": thread_ts,
                         "rendered": total_allowed.saturating_sub(reply_cap_omitted),
                         "dropped_by_allow_list": dropped_by_allow_list,
                         "reply_cap_omitted": reply_cap_omitted,
-                    })),
+                    })
+                ),
                 "Slack: thread-context backfill prepended"
             );
         }
@@ -3570,12 +3568,9 @@ impl SlackChannel {
                         if let Err(e) = write.send(WsMessage::Pong(payload)).await {
                             ::neuro_log::record!(
                                 WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                                 "Socket Mode: pong send failed"
                             );
                             break;
@@ -3585,11 +3580,8 @@ impl SlackChannel {
                     Ok(WsMessage::Close(_)) => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown),
                             "Socket Mode: websocket closed by server"
                         );
                         break;
@@ -3598,12 +3590,9 @@ impl SlackChannel {
                     Err(e) => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "Socket Mode: websocket read failed"
                         );
                         break;
@@ -3615,12 +3604,9 @@ impl SlackChannel {
                     Err(e) => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "Socket Mode: invalid JSON payload"
                         );
                         continue;
@@ -3632,12 +3618,9 @@ impl SlackChannel {
                     if let Err(e) = write.send(WsMessage::Text(ack.to_string().into())).await {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "Socket Mode: ack send failed"
                         );
                         break;
@@ -4611,11 +4594,8 @@ impl Channel for SlackChannel {
                             .unwrap_or("unknown");
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"error": format!("{}", err)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", err)})),
                             "chat.update (draft) failed"
                         );
                     }
@@ -4907,12 +4887,9 @@ impl Channel for SlackChannel {
                         Err(e) => {
                             ::neuro_log::record!(
                                 WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                                 "channel discovery failed"
                             );
                         }
@@ -5002,16 +4979,13 @@ impl Channel for SlackChannel {
                         ) {
                             ::neuro_log::record!(
                                 WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({
-                                    "user": user,
-                                    "alias": self.alias,
-                                    "allowed_peer_count": allowed_peers.len(),
-                                })),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                    .with_attrs(::serde_json::json!({
+                                        "user": user,
+                                        "alias": self.alias,
+                                        "allowed_peer_count": allowed_peers.len(),
+                                    })),
                                 if allowed_peers.is_empty() {
                                     "ignoring message: no peers resolved for this channel — add a [peer_groups.<name>] with channel = \"slack.<alias>\" and external_peers (use [\"*\"] to allow everyone)"
                                 } else {

@@ -3,30 +3,30 @@ members = [".", "crates/neuro-api", "crates/neuro-infra", "crates/neuro-config",
 resolver = "2"
 
 [workspace.package]
-version = "0.8.2"
+version = "1.1.26"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/dimaneuron/neuro"
-rust-version = "1.87"
+rust-version = "1.96"
 
 [workspace.dependencies]
-neuro-api = { path = "crates/neuro-api", version = "0.8.2" }
-neuro-infra = { path = "crates/neuro-infra", version = "0.8.2" }
-neuro-config = { path = "crates/neuro-config", version = "0.8.2", default-features = false }
-neuro-log = { path = "crates/neuro-log", version = "0.8.2" }
-neuro-spawn = { path = "crates/neuro-spawn", version = "0.8.2" }
-neuro-providers = { path = "crates/neuro-providers", version = "0.8.2" }
-neuro-memory = { path = "crates/neuro-memory", version = "0.8.2" }
-neuro-channels = { path = "crates/neuro-channels", version = "0.8.2", default-features = false }
-neuro-tools = { path = "crates/neuro-tools", version = "0.8.2" }
-neuro-runtime = { path = "crates/neuro-runtime", version = "0.8.2", default-features = false }
-neuro-eval = { path = "crates/neuro-eval", version = "0.8.2" }
-neuro-plugins = { path = "crates/neuro-plugins", version = "0.8.2" }
-neuro-gateway = { path = "crates/neuro-gateway", version = "0.8.2" }
-neuro-hardware = { path = "crates/neuro-hardware", version = "0.8.2" }
-neuro-tool-call-parser = { path = "crates/neuro-tool-call-parser", version = "0.8.2" }
-neuro-macros = { path = "crates/neuro-macros", version = "0.8.2" }
-zerocode = { path = "apps/zerocode", version = "0.8.2" }
+neuro-api = { path = "crates/neuro-api", version = "1.1.26" }
+neuro-infra = { path = "crates/neuro-infra", version = "1.1.26" }
+neuro-config = { path = "crates/neuro-config", version = "1.1.26", default-features = false }
+neuro-log = { path = "crates/neuro-log", version = "1.1.26" }
+neuro-spawn = { path = "crates/neuro-spawn", version = "1.1.26" }
+neuro-providers = { path = "crates/neuro-providers", version = "1.1.26" }
+neuro-memory = { path = "crates/neuro-memory", version = "1.1.26" }
+neuro-channels = { path = "crates/neuro-channels", version = "1.1.26", default-features = false }
+neuro-tools = { path = "crates/neuro-tools", version = "1.1.26" }
+neuro-runtime = { path = "crates/neuro-runtime", version = "1.1.26", default-features = false }
+neuro-eval = { path = "crates/neuro-eval", version = "1.1.26" }
+neuro-plugins = { path = "crates/neuro-plugins", version = "1.1.26" }
+neuro-gateway = { path = "crates/neuro-gateway", version = "1.1.26" }
+neuro-hardware = { path = "crates/neuro-hardware", version = "1.1.26" }
+neuro-tool-call-parser = { path = "crates/neuro-tool-call-parser", version = "1.1.26" }
+neuro-macros = { path = "crates/neuro-macros", version = "1.1.26" }
+zerocode = { path = "apps/zerocode", version = "1.1.26" }
 aardvark-sys = { path = "crates/aardvark-sys", version = "0.1.0" }
 directories = "6.0"
 sys-locale = "0.3"

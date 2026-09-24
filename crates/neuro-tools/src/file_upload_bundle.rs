@@ -1,12 +1,12 @@
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use neuro_api::tool::{Tool, ToolResult};
+use neuro_config::policy::SecurityPolicy;
+use neuro_config::schema::FileUploadBundleConfig;
 use serde_json::json;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use neuro_api::tool::{Tool, ToolResult};
-use neuro_config::policy::SecurityPolicy;
-use neuro_config::schema::FileUploadBundleConfig;
 
 /// Read at most `limit` bytes from a response body via streaming,
 /// then lossily convert to UTF-8. This avoids loading an unbounded
@@ -563,13 +563,13 @@ impl Tool for FileUploadBundleTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neuro_config::autonomy::AutonomyLevel;
     use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
     use tempfile::TempDir;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-    use neuro_config::autonomy::AutonomyLevel;
 
     fn test_security(workspace: PathBuf, level: AutonomyLevel) -> Arc<SecurityPolicy> {
         Arc::new(SecurityPolicy {

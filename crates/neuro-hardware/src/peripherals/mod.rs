@@ -208,12 +208,8 @@ pub fn create_board_info_tools(config: &PeripheralsConfig) -> Vec<Box<dyn Tool>>
     }
     let board_names: Vec<String> = config.boards.iter().map(|b| b.board.clone()).collect();
     vec![
-        Box::new(
-            neuro_tools::hardware_memory_map::HardwareMemoryMapTool::new(board_names.clone()),
-        ),
-        Box::new(
-            neuro_tools::hardware_board_info::HardwareBoardInfoTool::new(board_names.clone()),
-        ),
+        Box::new(neuro_tools::hardware_memory_map::HardwareMemoryMapTool::new(board_names.clone())),
+        Box::new(neuro_tools::hardware_board_info::HardwareBoardInfoTool::new(board_names.clone())),
         Box::new(neuro_tools::hardware_memory_read::HardwareMemoryReadTool::new(board_names)),
     ]
 }

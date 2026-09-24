@@ -1,11 +1,11 @@
 use anyhow::{Context, Result, bail};
+use neuro::plugins::PluginManifest;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use neuro::plugins::PluginManifest;
 
 pub(crate) const DEFAULT_REGISTRY_URL: &str =
     "https://raw.githubusercontent.com/dimaneuron/neuro-plugins/main/registry.json";

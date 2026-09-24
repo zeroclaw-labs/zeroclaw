@@ -202,10 +202,9 @@ impl Scout for GitHubScout {
             let mut items = Self::parse_items(&body);
             ::neuro_log::record!(
                 DEBUG,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(
-                        ::serde_json::json!({"count": items.len(), "query": query.as_str()})
-                    ),
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({"count": items.len(), "query": query.as_str()})
+                ),
                 "Parsed items"
             );
             all.append(&mut items);

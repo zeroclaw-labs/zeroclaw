@@ -2,9 +2,9 @@
 
 use crate::tools::{ActivatedToolSet, Tool, ToolSpec};
 use anyhow::Result;
+use neuro_providers::ModelProvider;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use neuro_providers::ModelProvider;
 
 /// Tool specs assembled for one loop iteration.
 pub(crate) struct IterationToolSpecs {
@@ -70,11 +70,11 @@ mod tests {
     use super::build_iteration_tool_specs;
     use crate::tools::ActivatedToolSet;
     use async_trait::async_trait;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
     use neuro_api::attribution::Role;
     use neuro_api::model_provider::{ModelProvider, ProviderCapabilities};
     use neuro_api::tool::Tool;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     struct NativeToolsProvider;
 

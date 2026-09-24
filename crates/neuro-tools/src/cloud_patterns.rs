@@ -5,9 +5,9 @@
 
 use crate::util_helpers::truncate_with_ellipsis;
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use neuro_api::tool::{Tool, ToolResult};
 
 /// A cloud architecture pattern with metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]

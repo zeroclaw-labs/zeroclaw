@@ -2,9 +2,9 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
+use neuro::tools::{Tool, ToolResult};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
-use neuro::tools::{Tool, ToolResult};
 
 neuro_api::mock_tool_attribution!(EchoTool, CountingTool, FailingTool, RecordingTool);
 

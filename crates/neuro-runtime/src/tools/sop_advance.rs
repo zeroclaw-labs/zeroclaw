@@ -498,9 +498,7 @@ mod tests {
         // Verify step audit was written
         let entries = memory
             .list(
-                Some(&neuro_memory::traits::MemoryCategory::Custom(
-                    "sop".into(),
-                )),
+                Some(&neuro_memory::traits::MemoryCategory::Custom("sop".into())),
                 None,
             )
             .await

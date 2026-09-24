@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::Mutex;
@@ -32,7 +33,7 @@ struct DebouncerEntry {
 /// Accumulates rapid inbound messages per sender and fires a single combined
 /// message after the debounce window elapses without new input.
 pub struct MessageDebouncer {
-    window: Duration,
+    window_ms: Arc<AtomicU64>,
     entries: Arc<Mutex<HashMap<String, DebouncerEntry>>>,
 }
 
@@ -41,14 +42,24 @@ impl MessageDebouncer {
     /// A zero duration disables debouncing (all messages pass through).
     pub fn new(window: Duration) -> Self {
         Self {
-            window,
+            window_ms: Arc::new(AtomicU64::new(window.as_millis() as u64)),
             entries: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
+    /// Update the debounce window at runtime (e.g. after `/settings` changes).
+    pub fn set_window(&self, window: Duration) {
+        self.window_ms
+            .store(window.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    fn window(&self) -> Duration {
+        Duration::from_millis(self.window_ms.load(Ordering::Relaxed))
+    }
+
     /// Returns `true` when debouncing is active (non-zero window).
     pub fn enabled(&self) -> bool {
-        !self.window.is_zero()
+        !self.window().is_zero()
     }
 
     /// Submit a message for debouncing.
@@ -68,7 +79,7 @@ impl MessageDebouncer {
         let mut entries = self.entries.lock().await;
         let entries_ref = Arc::clone(&self.entries);
         let key = sender_key.to_owned();
-        let window = self.window;
+        let window = self.window();
 
         if let Some(entry) = entries.get_mut(&key) {
             // Cancel the previous timer — we'll start a fresh one.
@@ -187,5 +198,21 @@ mod tests {
 
         assert_eq!(rx_a.await.unwrap(), "hi alice");
         assert_eq!(rx_b.await.unwrap(), "hi bob");
+    }
+
+    #[tokio::test]
+    async fn set_window_takes_effect_on_next_debounce() {
+        let debouncer = MessageDebouncer::new(Duration::ZERO);
+        match debouncer.debounce("user1", "hello").await {
+            DebounceResult::Passthrough(msg) => assert_eq!(msg, "hello"),
+            DebounceResult::Pending(_) => panic!("expected Passthrough"),
+        }
+
+        debouncer.set_window(Duration::from_millis(50));
+        let rx = match debouncer.debounce("user1", "buffered").await {
+            DebounceResult::Pending(rx) => rx,
+            DebounceResult::Passthrough(_) => panic!("expected Pending"),
+        };
+        assert_eq!(rx.await.unwrap(), "buffered");
     }
 }

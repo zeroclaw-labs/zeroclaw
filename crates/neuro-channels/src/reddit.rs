@@ -1,9 +1,9 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use std::time::{Duration, Instant};
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 
 /// Reddit channel — polls for mentions, DMs, and comment replies via Reddit OAuth2 API.
 pub struct RedditChannel {
@@ -302,10 +302,7 @@ impl Channel for RedditChannel {
             }
         } else {
             // Direct message
-            let subject = message
-                .subject
-                .as_deref()
-                .unwrap_or("Message from Neuro");
+            let subject = message.subject.as_deref().unwrap_or("Message from Neuro");
             let resp = client
                 .post(format!("{REDDIT_API_BASE}/api/compose"))
                 .bearer_auth(&token)

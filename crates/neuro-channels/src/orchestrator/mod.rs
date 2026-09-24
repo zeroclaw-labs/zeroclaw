@@ -340,6 +340,23 @@ enum ChannelRuntimeCommand {
     /// `/model --user|--agent <ref>` — set the model at an explicit scope.
     SetModelScoped(OverrideScope, String),
     ShowConfig,
+    /// `/settings` — operator settings card (Telegram gets inline buttons).
+    ShowSettings,
+    /// `/settings <key> <on|off|toggle>` — apply a settings mutation.
+    ApplySetting {
+        key: String,
+        value: String,
+    },
+    /// `/restart` — restart Neuro; `/restart --full` reboots the host.
+    Restart {
+        full: bool,
+    },
+    /// `/stat` — uptime, session stats, and usage.
+    ShowStat,
+    /// `/usage` — alias for [`ShowStat`] on Telegram; legacy on other channels.
+    ShowUsage,
+    /// `/help` — localized command list (Telegram).
+    ShowHelp,
     NewSession,
     SetThinking(Option<ThinkingLevel>),
     InvalidThinking(String),
@@ -506,7 +523,6 @@ struct ChannelRuntimeContext {
     model_routes: Arc<Vec<neuro_config::schema::ModelRouteConfig>>,
     query_classification: neuro_config::schema::QueryClassificationConfig,
     ack_reactions: bool,
-    show_tool_calls: bool,
     session_store: Option<Arc<dyn neuro_infra::session_backend::SessionBackend>>,
     /// Non-interactive approval manager for channel-driven runs.
     /// Enforces `auto_approve` / `always_ask` / supervised policy from
@@ -1389,11 +1405,8 @@ fn resolve_channel_thinking(
             Some((level, remaining)) => (Some(level), remaining),
             None => (None, content.to_string()),
         };
-    let level = neuro_runtime::agent::thinking::resolve_thinking_level(
-        directive,
-        session_override,
-        config,
-    );
+    let level =
+        neuro_runtime::agent::thinking::resolve_thinking_level(directive, session_override, config);
     let params = neuro_runtime::agent::thinking::apply_thinking_level_with_config(level, config);
     let effective_temperature = base_temperature.map(|temperature| {
         neuro_runtime::agent::thinking::clamp_temperature(
@@ -1424,8 +1437,8 @@ fn parse_runtime_command(channel_name: &str, content: &str) -> Option<ChannelRun
         .to_ascii_lowercase();
 
     match base_command.as_str() {
-        // `/new` and bare `/clear` are available on every channel — no model-switch gate.
-        "/new" => Some(ChannelRuntimeCommand::NewSession),
+        // `/start`, `/new`, and bare `/clear` start a fresh session on every channel.
+        "/start" | "/new" => Some(ChannelRuntimeCommand::NewSession),
         "/clear" => {
             if parts.next().is_none() {
                 Some(ChannelRuntimeCommand::NewSession)
@@ -1433,6 +1446,7 @@ fn parse_runtime_command(channel_name: &str, content: &str) -> Option<ChannelRun
                 None
             }
         }
+        "/help" => Some(ChannelRuntimeCommand::ShowHelp),
         "/thinking" => {
             let arg = parts.next();
             if parts.next().is_some() {
@@ -1456,6 +1470,37 @@ fn parse_runtime_command(channel_name: &str, content: &str) -> Option<ChannelRun
                 Some(ChannelRuntimeCommand::ShowProviders)
             }
         }
+        "/settings" => {
+            let key = parts.next().map(str::to_ascii_lowercase);
+            let value = parts.next().map(str::to_ascii_lowercase);
+            if parts.next().is_some() {
+                return Some(ChannelRuntimeCommand::ApplySetting {
+                    key: "invalid".into(),
+                    value: "too many arguments".into(),
+                });
+            }
+            match (key, value) {
+                (None, None) => Some(ChannelRuntimeCommand::ShowSettings),
+                (Some(key), Some(value)) => {
+                    Some(ChannelRuntimeCommand::ApplySetting { key, value })
+                }
+                (Some(key), None) => Some(ChannelRuntimeCommand::ApplySetting {
+                    key,
+                    value: "toggle".into(),
+                }),
+                (None, Some(_)) => None,
+            }
+        }
+        "/restart" => {
+            let arg = parts.next().map(str::to_ascii_lowercase);
+            if parts.next().is_some() {
+                return Some(ChannelRuntimeCommand::Restart { full: false });
+            }
+            let full = matches!(arg.as_deref(), Some("--full") | Some("full") | Some("-f"));
+            Some(ChannelRuntimeCommand::Restart { full })
+        }
+        "/stat" | "/stats" => Some(ChannelRuntimeCommand::ShowStat),
+        "/usage" => Some(ChannelRuntimeCommand::ShowUsage),
         "/model" if supports_runtime_model_switch(channel_name) => {
             let rest: Vec<&str> = parts.collect();
             // An optional leading `--user|--agent` flag selects the override
@@ -1719,8 +1764,7 @@ async fn load_runtime_config_and_defaults(
     parsed.config_path = path.to_path_buf();
 
     if let Some(neuro_dir) = path.parent() {
-        let store =
-            neuro_runtime::security::SecretStore::new(neuro_dir, parsed.secrets.encrypt);
+        let store = neuro_runtime::security::SecretStore::new(neuro_dir, parsed.secrets.encrypt);
         parsed.decrypt_secrets(&store)?;
     }
     let applied = neuro_config::env_overrides::apply_env_overrides(&mut parsed)?;
@@ -1813,6 +1857,9 @@ async fn maybe_apply_runtime_config_update(ctx: &ChannelRuntimeContext) -> Resul
     *ctx.last_applied_config_stamp
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(stamp);
+
+    ctx.debouncer
+        .set_window(Duration::from_millis(next_config.channels.debounce_ms));
 
     ::neuro_log::record!(INFO, ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(::serde_json::json!({"path": config_path.display().to_string(), "model_provider": next_defaults.default_model_provider, "model": next_defaults.model, "temperature": next_defaults.temperature, "agent_model_provider": next_defaults.default_model_provider})), "Applied updated channel runtime config from disk");
 
@@ -2895,6 +2942,109 @@ async fn handle_runtime_command_if_needed(
                 build_config_text_response(&current, ctx.workspace_dir.as_path(), &ctx.model_routes)
             }
         }
+        ChannelRuntimeCommand::ShowSettings => {
+            let settings = neuro_runtime::ops::settings_snapshot_for_telegram(
+                defaults_snapshot.config.as_ref(),
+                "",
+                msg.channel_alias.as_deref(),
+            );
+            if msg.channel == "telegram" {
+                let body = serde_json::json!({
+                    "text": neuro_runtime::ops::format_settings_text(&settings),
+                    "reply_markup": neuro_runtime::ops::settings_inline_keyboard(&settings),
+                });
+                format!("__NEURO_TG_UI__{body}")
+            } else {
+                neuro_runtime::ops::format_settings_text(&settings)
+                    .replace("<b>", "**")
+                    .replace("</b>", "**")
+                    .replace("<code>", "`")
+                    .replace("</code>", "`")
+            }
+        }
+        ChannelRuntimeCommand::ApplySetting { key, value } => {
+            if key == "invalid" {
+                format!("⚠️ Settings: {value}")
+            } else {
+                let mut config = (*defaults_snapshot.config).clone();
+                match neuro_runtime::ops::apply_setting_for_telegram(
+                    &mut config,
+                    &key,
+                    &value,
+                    msg.channel_alias.as_deref(),
+                )
+                .await
+                {
+                    Ok(settings) => format!(
+                        "✅ Updated `{key}`.\n\n{}",
+                        neuro_runtime::ops::format_settings_text(&settings)
+                            .replace("<b>", "**")
+                            .replace("</b>", "**")
+                            .replace("<code>", "`")
+                            .replace("</code>", "`")
+                    ),
+                    Err(e) => format!("⚠️ Settings error: {e}"),
+                }
+            }
+        }
+        ChannelRuntimeCommand::Restart { full } => {
+            let result = if full {
+                neuro_runtime::ops::restart_host_async()
+            } else {
+                neuro_runtime::ops::restart_neuro_async()
+            };
+            match result {
+                Ok(m) => format!("🔄 {m}"),
+                Err(e) => format!("⚠️ Restart failed: {e}"),
+            }
+        }
+        ChannelRuntimeCommand::ShowStat => if msg.channel == "telegram" {
+            let lang = neuro_runtime::telegram_ui::resolve_language(
+                defaults_snapshot.config.as_ref(),
+                msg.channel_alias.as_deref(),
+            );
+            neuro_runtime::ops::format_telegram_stat_report(defaults_snapshot.config.as_ref(), lang)
+                .await
+        } else {
+            neuro_runtime::ops::format_stat_report(defaults_snapshot.config.as_ref())
+        }
+        .replace("<b>", "**")
+        .replace("</b>", "**")
+        .replace("<code>", "`")
+        .replace("</code>", "`")
+        .replace("<i>", "_")
+        .replace("</i>", "_"),
+        ChannelRuntimeCommand::ShowUsage => if msg.channel == "telegram" {
+            let lang = neuro_runtime::telegram_ui::resolve_language(
+                defaults_snapshot.config.as_ref(),
+                msg.channel_alias.as_deref(),
+            );
+            neuro_runtime::ops::format_telegram_stat_report(defaults_snapshot.config.as_ref(), lang)
+                .await
+        } else {
+            neuro_runtime::ops::format_usage_report(defaults_snapshot.config.as_ref()).await
+        }
+        .replace("<b>", "**")
+        .replace("</b>", "**")
+        .replace("<code>", "`")
+        .replace("</code>", "`")
+        .replace("<i>", "_")
+        .replace("</i>", "_"),
+        ChannelRuntimeCommand::ShowHelp => {
+            if msg.channel == "telegram" {
+                let lang = neuro_runtime::telegram_ui::resolve_language(
+                    defaults_snapshot.config.as_ref(),
+                    msg.channel_alias.as_deref(),
+                );
+                neuro_runtime::telegram_ui::format_help(lang)
+            } else {
+                neuro_runtime::telegram_ui::format_help(neuro_config::schema::BotUiLanguage::En)
+                    .replace("<b>", "**")
+                    .replace("</b>", "**")
+                    .replace("<code>", "`")
+                    .replace("</code>", "`")
+            }
+        }
         ChannelRuntimeCommand::NewSession => {
             // Serialize per-sender persistence to prevent interleaving (#7753).
             let persist_lock = acquire_persist_lock(ctx, &sender_key);
@@ -2918,7 +3068,15 @@ async fn handle_runtime_command_if_needed(
                 );
             }
             mark_sender_for_new_session(ctx, &sender_key);
-            neuro_runtime::i18n::get_required_cli_string("channel-runtime-new-session")
+            if msg.channel == "telegram" {
+                let lang = neuro_runtime::telegram_ui::resolve_language(
+                    defaults_snapshot.config.as_ref(),
+                    msg.channel_alias.as_deref(),
+                );
+                neuro_runtime::telegram_ui::new_session_ack(lang)
+            } else {
+                neuro_runtime::i18n::get_required_cli_string("channel-runtime-new-session")
+            }
         }
         ChannelRuntimeCommand::SetThinking(level) => match level {
             Some(level) => {
@@ -2978,6 +3136,63 @@ async fn handle_runtime_command_if_needed(
                 .with_outcome(::neuro_log::EventOutcome::Unknown),
             &format!(
                 "Failed to send runtime command response on {}: {err}",
+                channel.name()
+            )
+        );
+    }
+
+    true
+}
+
+async fn handle_direct_terminal_command_if_needed(
+    ctx: &ChannelRuntimeContext,
+    msg: &neuro_api::channel::ChannelMessage,
+    target_channel: Option<&Arc<dyn Channel>>,
+) -> bool {
+    let Some(command) = neuro_runtime::terminal::parse_direct_terminal_command(&msg.content) else {
+        return false;
+    };
+
+    let Some(channel) = target_channel else {
+        return true;
+    };
+
+    let config = ctx.prompt_config.as_ref();
+    if !neuro_runtime::terminal::is_channel_operator(config, msg) {
+        let response = "⛔ Direct terminal commands (`>`) are restricted to \
+                          `peer_groups.*.operator_peers`."
+            .to_string();
+        let _ = channel.send(&SendMessage::reply_to(msg, response)).await;
+        return true;
+    }
+
+    let approved = match channel
+        .request_terminal_command_confirmation(&msg.reply_target, &command, Some(&msg.id))
+        .await
+    {
+        Ok(approved) => approved,
+        Err(err) => {
+            let response = format!("⚠️ Terminal confirmation failed: {err}");
+            let _ = channel.send(&SendMessage::reply_to(msg, response)).await;
+            return true;
+        }
+    };
+
+    if !approved {
+        return true;
+    }
+
+    let result =
+        neuro_runtime::terminal::execute_operator_command(&command, ctx.workspace_dir.as_path())
+            .await;
+    let response = neuro_runtime::terminal::format_operator_command_reply(&command, &result);
+    if let Err(err) = channel.send(&SendMessage::reply_to(msg, response)).await {
+        ::neuro_log::record!(
+            WARN,
+            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                .with_outcome(::neuro_log::EventOutcome::Unknown),
+            &format!(
+                "Failed to send terminal command response on {}: {err}",
                 channel.name()
             )
         );
@@ -3739,8 +3954,7 @@ fn sanitize_tool_json_value(
     known_tool_names: &HashSet<String>,
     saw_tool_call_payload: bool,
 ) -> Option<(String, bool)> {
-    if let Some(kind) =
-        neuro_tool_call_parser::classify_tool_protocol_envelope(&value.to_string())
+    if let Some(kind) = neuro_tool_call_parser::classify_tool_protocol_envelope(&value.to_string())
     {
         if known_tool_names.is_empty() {
             return None;
@@ -4478,28 +4692,28 @@ async fn process_channel_message_body(
             let channel_label = channel.name().to_string();
             let span = ::neuro_log::attribution_span!(&*channel);
             Some(neuro_spawn::spawn!(
-            ::neuro_log::scope!(
-                category: "channel",
-                agent_alias: agent_alias.as_str(),
-                channel: channel_label.as_str(),
-                sender: sender.as_str(),
-                message_id: message_id_label.as_str(),
-                => async move {
-                    if let Err(e) = channel
-                        .add_reaction(&reply_target, &message_id, "\u{1F440}")
-                        .await
-                    {
-                        ::neuro_log::record!(
-                            DEBUG,
-                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                            "Failed to add ack reaction"
-                        );
+                ::neuro_log::scope!(
+                    category: "channel",
+                    agent_alias: agent_alias.as_str(),
+                    channel: channel_label.as_str(),
+                    sender: sender.as_str(),
+                    message_id: message_id_label.as_str(),
+                    => async move {
+                        if let Err(e) = channel
+                            .add_reaction(&reply_target, &message_id, "\u{1F440}")
+                            .await
+                        {
+                            ::neuro_log::record!(
+                                DEBUG,
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                                "Failed to add ack reaction"
+                            );
+                        }
                     }
-                }
-            )
-            .instrument(span)
-        ))
+                )
+                .instrument(span)
+            ))
         } else {
             None
         };
@@ -4532,10 +4746,7 @@ async fn process_channel_message_body(
     // ── Media pipeline: enrich inbound message with media annotations ──
     if runtime_config.media_pipeline.enabled && !msg.attachments.is_empty() {
         let vision = ctx.model_provider.supports_vision()
-            || runtime_config
-                .multimodal
-                .vision_model_provider
-                .is_some();
+            || runtime_config.multimodal.vision_model_provider.is_some();
         // Build from legacy config; if that fails (e.g. no legacy api_key
         // but typed providers are configured), fall back to an empty shell
         // so with_typed_providers() can still populate the registry.
@@ -4589,6 +4800,17 @@ async fn process_channel_message_body(
         );
     }
     if handle_runtime_command_if_needed(ctx.as_ref(), &msg, target_channel.as_ref()).await {
+        reconcile_early_ack(
+            ctx.as_ref(),
+            &msg,
+            target_channel.as_ref(),
+            early_ack_task,
+            Some("\u{2705}"),
+        )
+        .await;
+        return;
+    }
+    if handle_direct_terminal_command_if_needed(ctx.as_ref(), &msg, target_channel.as_ref()).await {
         reconcile_early_ack(
             ctx.as_ref(),
             &msg,
@@ -5122,7 +5344,11 @@ async fn process_channel_message_body(
     let notify_channel = target_channel.clone();
     let notify_reply_target = msg.reply_target.clone();
     let notify_thread_root = followup_thread_id(&msg);
-    let notify_task = if msg.channel == "cli" || !ctx.show_tool_calls {
+    let show_tool_calls = runtime_defaults_snapshot(ctx.as_ref())
+        .config
+        .channels
+        .show_tool_calls;
+    let notify_task = if msg.channel == "cli" || !show_tool_calls {
         Some(neuro_spawn::spawn!(async move {
             while notify_rx.recv().await.is_some() {}
         }))
@@ -5297,12 +5523,9 @@ async fn process_channel_message_body(
                     Err(err) => {
                         ::neuro_log::record!(
                             ERROR,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Fail
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"err": err.to_string()})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"err": err.to_string()})),
                             "Failed to resolve model_provider after model switch"
                         );
                         clear_model_switch_request();
@@ -5337,12 +5560,9 @@ async fn process_channel_message_body(
                     Err(err) => {
                         ::neuro_log::record!(
                             ERROR,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Fail
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"err": err.to_string()})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"err": err.to_string()})),
                             "Failed to create model_provider after model switch"
                         );
                         clear_model_switch_request();
@@ -5458,11 +5678,8 @@ async fn process_channel_message_body(
                     neuro_runtime::hooks::HookResult::Cancel(reason) => {
                         ::neuro_log::record!(
                             INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"reason": reason.to_string()})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"reason": reason.to_string()})),
                             "outgoing message suppressed by hook"
                         );
                         if let (Some(channel), Some(draft_id)) =
@@ -5598,11 +5815,8 @@ async fn process_channel_message_body(
                     {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "Memory consolidation skipped"
                         );
                     }
@@ -5647,12 +5861,9 @@ async fn process_channel_message_body(
                     {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "Failed to finalize draft; sending as new message"
                         );
                         let _ = channel
@@ -5792,13 +6003,10 @@ async fn process_channel_message_body(
                     if cache.remove(&cache_key).is_some() {
                         ::neuro_log::record!(
                             INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(
-                                ::serde_json::json!({"model_provider": route.model_provider})
-                            ),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(
+                                    ::serde_json::json!({"model_provider": route.model_provider})
+                                ),
                             "Evicted cached model_provider after auth error; next request will re-create with fresh credentials"
                         );
                     }
@@ -5833,7 +6041,20 @@ async fn process_channel_message_body(
                     );
                 }
                 if let Some(channel) = target_channel.as_ref() {
-                    let user_msg = format!("⚠️ Error: {safe_error}");
+                    // Default: show a short, friendly, localized message keyed by
+                    // error category. Operators can flip `[channels].verbose_errors`
+                    // on to surface the full technical error instead. Read from the
+                    // live runtime config so the toggle takes effect on hot reload.
+                    let user_msg = if runtime_config.channels.verbose_errors {
+                        format!("⚠️ Error: {safe_error}")
+                    } else {
+                        let lang = neuro_runtime::telegram_ui::resolve_language(
+                            runtime_config,
+                            msg.channel_alias.as_deref(),
+                        );
+                        let kind = neuro_providers::classify_user_facing_error(&safe_error);
+                        neuro_runtime::telegram_ui::friendly_error_message(kind, lang)
+                    };
                     // Cancel any in-progress draft (don't finalize it with the
                     // error text, which would trigger TTS on the error message)
                     // then deliver the error as a plain suppressed send.
@@ -5883,9 +6104,8 @@ async fn process_channel_message_body(
                 ChatMessage::assistant("[Task timed out — not continuing this request]"),
             );
             if let Some(channel) = target_channel.as_ref() {
-                let error_text = neuro_runtime::i18n::get_required_cli_string(
-                    "channel-runtime-request-timeout",
-                );
+                let error_text =
+                    neuro_runtime::i18n::get_required_cli_string("channel-runtime-request-timeout");
                 if let Some(ref draft_id) = draft_message_id {
                     let _ = channel
                         .finalize_draft(&msg.reply_target, draft_id, error_text.as_str())
@@ -6091,6 +6311,8 @@ async fn run_message_dispatch_loop(
 
         // ── Debounce: accumulate rapid messages per sender ──────────
         // CLI messages bypass debouncing so the interactive loop stays responsive.
+        let debounce_ms = runtime_defaults_snapshot(&ctx).config.channels.debounce_ms;
+        ctx.debouncer.set_window(Duration::from_millis(debounce_ms));
         let msg = if msg.channel != "cli" && ctx.debouncer.enabled() {
             let debounce_key = conversation_history_key(&msg);
             match ctx.debouncer.debounce(&debounce_key, &msg.content).await {
@@ -6166,16 +6388,28 @@ fn normalize_telegram_identity(value: &str) -> String {
     value.trim().trim_start_matches('@').to_string()
 }
 
-pub async fn bind_telegram_identity(config: &Config, identity: &str) -> Result<()> {
-    use neuro_config::multi_agent::{PeerGroupConfig, PeerUsername};
+fn list_telegram_aliases(config: &Config) -> String {
+    let mut aliases: Vec<_> = config.channels.telegram.keys().cloned().collect();
+    aliases.sort();
+    aliases.join(", ")
+}
 
-    let normalized = normalize_telegram_identity(identity);
-    if normalized.is_empty() {
-        anyhow::bail!("Telegram identity cannot be empty");
+fn resolve_telegram_bind_alias(config: &Config, alias: Option<&str>) -> Result<String> {
+    if let Some(requested) = alias {
+        let requested = requested.trim();
+        if requested.is_empty() {
+            anyhow::bail!("Telegram alias cannot be empty");
+        }
+        if config.channels.telegram.contains_key(requested) {
+            return Ok(requested.to_string());
+        }
+        anyhow::bail!(
+            "Telegram alias '{requested}' is not configured. Available: {}",
+            list_telegram_aliases(config)
+        );
     }
 
-    let mut updated = config.clone();
-    if !updated.channels.telegram.contains_key("default") {
+    if config.channels.telegram.is_empty() {
         anyhow::bail!(
             "Telegram channel is not configured. Run \
              `neuro config set channels.telegram.<alias>.bot-token=<token>` \
@@ -6183,7 +6417,44 @@ pub async fn bind_telegram_identity(config: &Config, identity: &str) -> Result<(
         );
     }
 
-    // Locate (or create) the peer group bound to telegram.default. The
+    if config.channels.telegram.contains_key("default") {
+        return Ok("default".to_string());
+    }
+
+    if config.channels.telegram.len() == 1 {
+        return Ok(config
+            .channels
+            .telegram
+            .keys()
+            .next()
+            .expect("single telegram alias")
+            .clone());
+    }
+
+    anyhow::bail!(
+        "Multiple Telegram channels are configured ({}). \
+         Pass `--alias <alias>` to `neuro channel bind-telegram`.",
+        list_telegram_aliases(config)
+    );
+}
+
+pub async fn bind_telegram_identity(
+    config: &Config,
+    identity: &str,
+    alias: Option<&str>,
+) -> Result<()> {
+    use neuro_config::multi_agent::{PeerGroupConfig, PeerUsername};
+    use neuro_config::providers::ChannelRef;
+
+    let normalized = normalize_telegram_identity(identity);
+    if normalized.is_empty() {
+        anyhow::bail!("Telegram identity cannot be empty");
+    }
+
+    let alias = resolve_telegram_bind_alias(config, alias)?;
+    let mut updated = config.clone();
+
+    // Locate (or create) the peer group bound to telegram.<alias>. The
     // V3 surface puts inbound peer authorization in `peer_groups`,
     // not on the channel block. Convention: the synthesized group
     // name is `<type>_<alias>` (matching what the V2→V3 fold uses)
@@ -6192,14 +6463,18 @@ pub async fn bind_telegram_identity(config: &Config, identity: &str) -> Result<(
     // dotted alias ref so authorization stays scoped to the bound
     // alias; a bare type would broaden the peer across every
     // telegram alias on the install.
-    let group_name = "telegram_default".to_string();
+    let group_name = format!("telegram_{alias}");
+    let channel_ref = ChannelRef::new(format!("telegram.{alias}"));
     let group = updated
         .peer_groups
         .entry(group_name.clone())
         .or_insert_with(|| PeerGroupConfig {
-            channel: "telegram.default".into(),
+            channel: channel_ref.clone(),
             ..PeerGroupConfig::default()
         });
+    if group.channel != channel_ref {
+        group.channel = channel_ref;
+    }
 
     if group
         .external_peers
@@ -6214,7 +6489,7 @@ pub async fn bind_telegram_identity(config: &Config, identity: &str) -> Result<(
         .external_peers
         .push(PeerUsername::new(normalized.clone()));
     updated.save().await?;
-    println!("✅ Bound Telegram identity: {normalized}");
+    println!("✅ Bound Telegram identity: {normalized} (telegram.{alias})");
     println!("   Saved to {}", updated.config_path.display());
     match maybe_restart_managed_daemon_service() {
         Ok(true) => {
@@ -7352,9 +7627,7 @@ impl ActiveChannelAliases {
 /// Constructs channel instances without starting listen loops.
 /// Called by CLI and other callers that need a channel map
 /// for late-bound tool handle population.
-pub fn build_channel_map(
-    config: &Config,
-) -> HashMap<String, Arc<dyn neuro_api::channel::Channel>> {
+pub fn build_channel_map(config: &Config) -> HashMap<String, Arc<dyn neuro_api::channel::Channel>> {
     let config_arc = Arc::new(RwLock::new(config.clone()));
     let configured = collect_configured_channels(&config_arc, "", &[]);
     configured_channel_map(&configured)
@@ -7573,11 +7846,8 @@ fn collect_configured_channels(
                     return Vec::new();
                 };
                 let workspace = config.agent_workspace_dir(&agent_alias);
-                let skills = neuro_runtime::skills::load_skills_for_agent(
-                    &workspace,
-                    &config,
-                    &agent_alias,
-                );
+                let skills =
+                    neuro_runtime::skills::load_skills_for_agent(&workspace, &config, &agent_alias);
                 crate::discord::discord_slash_specs_from_skills(&skills)
             }));
         }
@@ -9332,8 +9602,7 @@ pub async fn start_channels(
         let workspace = config.agent_workspace_dir(agent_alias);
         // Per-agent skills: install-wide workspace + open_skills set,
         // unioned with this agent's declared `skill_bundles`.
-        let skills =
-            neuro_runtime::skills::load_skills_for_agent(&workspace, &config, agent_alias);
+        let skills = neuro_runtime::skills::load_skills_for_agent(&workspace, &config, agent_alias);
 
         let all_tools_result_ch = tools::all_tools_with_runtime(
             Arc::new(config.clone()),
@@ -9402,14 +9671,15 @@ pub async fn start_channels(
         if built_tools.len() != before_policy_filter_ch {
             ::neuro_log::record!(
                 INFO,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(::serde_json::json!({
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({
                         "agent": agent_alias,
                         "before": before_policy_filter_ch,
                         "retained": built_tools.len(),
                         "policy_allowed": security.allowed_tools.as_ref().map(|v| v.len()),
                         "policy_excluded": security.excluded_tools.as_ref().map(|v| v.len()),
-                    })),
+                    })
+                ),
                 "Applied SecurityPolicy built-in tool filter (channel path)"
             );
         }
@@ -9452,13 +9722,18 @@ pub async fn start_channels(
                         INFO,
                         ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                         &format!(
-                            "Initializing MCP client - {} server(s) granted via mcp_bundles",
+                            "MCP supervisor bound - {} server(s) granted via mcp_bundles",
                             agent_mcp_servers.len()
                         )
                     );
-                    match neuro_runtime::tools::McpRegistry::connect_all(&agent_mcp_servers).await {
-                        Ok(registry) => {
-                            let registry = std::sync::Arc::new(registry);
+                    let Some(registry) = neuro_runtime::tools::bind_agent_mcp_registry(
+                        &config,
+                        agent_alias,
+                        true,
+                    )
+                    .await else {
+                        return;
+                    };
                             ch_mcp_elevation_arcs =
                                 neuro_runtime::tools::collect_mcp_elevation_arcs(&registry).await;
                             let mcp_policy = mcp_tool_access_policy(security.as_ref(), None);
@@ -9541,11 +9816,6 @@ pub async fn start_channels(
                                     )
                                 );
                             }
-                        }
-                        Err(e) => {
-                            ::neuro_log::record!(ERROR, ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail).with_outcome(::neuro_log::EventOutcome::Failure).with_attrs(::serde_json::json!({"error": format!("{}", e)})), "MCP registry failed to initialize");
-                        }
-                    }
                 }
             )
             .instrument(attribution_span)
@@ -10001,7 +10271,6 @@ pub async fn start_channels(
             model_routes: Arc::new(config.model_routes.clone()),
             query_classification: config.query_classification.clone(),
             ack_reactions: config.channels.ack_reactions,
-            show_tool_calls: config.channels.show_tool_calls,
             session_store: shared_session_store.clone(),
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(&risk_profile)),
             activated_tools: ch_activated_handle,
@@ -10482,13 +10751,13 @@ fn expand_tilde_in_path(path: &str) -> PathBuf {
 #[cfg(test)]
 #[test]
 fn concurrent_persist_lock_serialization() {
-    use std::sync::Barrier;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
     use neuro_infra::session_backend::SessionBackend;
     use neuro_providers::ChatMessage;
     use neuro_runtime::approval::ApprovalManager;
     use neuro_runtime::observability::NoopObserver;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     /// Backend that records the append *sequence* (not just a count)
     /// and introduces a per-caller varying delay **after** the push.
@@ -10585,7 +10854,6 @@ fn concurrent_persist_lock_serialization() {
         model_routes: Arc::new(Vec::new()),
         query_classification: neuro_config::schema::QueryClassificationConfig::default(),
         ack_reactions: true,
-        show_tool_calls: true,
         session_store: Some(Arc::new(backend) as Arc<dyn SessionBackend>),
         approval_manager: Arc::new(ApprovalManager::for_non_interactive(
             &neuro_config::schema::RiskProfileConfig::default(),
@@ -10595,9 +10863,7 @@ fn concurrent_persist_lock_serialization() {
         pacing: neuro_config::schema::PacingConfig::default(),
         max_tool_result_chars: 0,
         context_token_budget: 0,
-        debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-            Duration::ZERO,
-        )),
+        debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
         receipt_generator: None,
         show_receipts_in_response: false,
         last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -10659,13 +10925,13 @@ fn concurrent_persist_lock_serialization() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neuro_memory::{Memory, MemoryCategory, SqliteMemory};
+    use neuro_providers::{ChatMessage, ModelProvider};
+    use neuro_runtime::agent::loop_::build_tool_instructions;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tempfile::TempDir;
-    use neuro_memory::{Memory, MemoryCategory, SqliteMemory};
-    use neuro_providers::{ChatMessage, ModelProvider};
-    use neuro_runtime::agent::loop_::build_tool_instructions;
 
     #[test]
     fn no_real_time_channels_message_points_at_quickstart_not_onboard() {
@@ -10759,9 +11025,7 @@ temperature = 0.3
 
     impl ::neuro_api::attribution::Attributable for NamedMockChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Webhook,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
         }
         fn alias(&self) -> &str {
             "test"
@@ -10795,9 +11059,7 @@ temperature = 0.3
 
     impl ::neuro_api::attribution::Attributable for MentionMockChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Discord,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Discord)
         }
         fn alias(&self) -> &str {
             "test"
@@ -10827,10 +11089,7 @@ temperature = 0.3
         Arc::new(MentionMockChannel { name, mention })
     }
 
-    fn channel_message(
-        channel: &str,
-        alias: Option<&str>,
-    ) -> neuro_api::channel::ChannelMessage {
+    fn channel_message(channel: &str, alias: Option<&str>) -> neuro_api::channel::ChannelMessage {
         neuro_api::channel::ChannelMessage {
             id: "m1".into(),
             sender: "u1".into(),
@@ -11084,7 +11343,6 @@ temperature = 0.3
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -11094,9 +11352,7 @@ temperature = 0.3
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -11675,7 +11931,6 @@ temperature = 0.3
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -11685,9 +11940,7 @@ temperature = 0.3
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -12147,7 +12400,6 @@ api_key = "anthropic-key"
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -12157,9 +12409,7 @@ api_key = "anthropic-key"
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -12240,7 +12490,6 @@ api_key = "anthropic-key"
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -12250,9 +12499,7 @@ api_key = "anthropic-key"
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -12351,7 +12598,6 @@ api_key = "anthropic-key"
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -12361,9 +12607,7 @@ api_key = "anthropic-key"
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -12466,7 +12710,6 @@ api_key = "anthropic-key"
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: Some(Arc::clone(&store)),
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -12476,9 +12719,7 @@ api_key = "anthropic-key"
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -12527,11 +12768,9 @@ api_key = "anthropic-key"
     }
     impl ::neuro_api::attribution::Attributable for DummyModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "DummyModelProvider"
@@ -12572,11 +12811,9 @@ api_key = "anthropic-key"
     }
     impl ::neuro_api::attribution::Attributable for FormatErrorModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "FormatErrorModelProvider"
@@ -12609,9 +12846,7 @@ api_key = "anthropic-key"
 
     impl ::neuro_api::attribution::Attributable for TelegramRecordingChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Webhook,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
         }
         fn alias(&self) -> &str {
             "test"
@@ -12650,9 +12885,7 @@ api_key = "anthropic-key"
 
     impl ::neuro_api::attribution::Attributable for SlackRecordingChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Webhook,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
         }
         fn alias(&self) -> &str {
             "test"
@@ -12691,9 +12924,7 @@ api_key = "anthropic-key"
 
     impl ::neuro_api::attribution::Attributable for WhatsAppRecordingChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Webhook,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
         }
         fn alias(&self) -> &str {
             "test"
@@ -12732,9 +12963,7 @@ api_key = "anthropic-key"
 
     impl ::neuro_api::attribution::Attributable for RecordingChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Webhook,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
         }
         fn alias(&self) -> &str {
             "test"
@@ -12863,7 +13092,6 @@ api_key = "anthropic-key"
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -12873,9 +13101,7 @@ api_key = "anthropic-key"
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -12903,11 +13129,9 @@ api_key = "anthropic-key"
     }
     impl ::neuro_api::attribution::Attributable for SlowModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "SlowModelProvider"
@@ -12930,11 +13154,9 @@ api_key = "anthropic-key"
     }
     impl ::neuro_api::attribution::Attributable for NoReplyModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "NoReplyModelProvider"
@@ -12987,11 +13209,9 @@ api_key = "anthropic-key"
     }
     impl ::neuro_api::attribution::Attributable for ToolCallingModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "ToolCallingModelProvider"
@@ -13043,11 +13263,9 @@ api_key = "anthropic-key"
     }
     impl ::neuro_api::attribution::Attributable for SessionsCurrentModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "SessionsCurrentModelProvider"
@@ -13086,11 +13304,9 @@ api_key = "anthropic-key"
     }
     impl ::neuro_api::attribution::Attributable for ToolCallingAliasModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "ToolCallingAliasModelProvider"
@@ -13125,11 +13341,9 @@ BTC is currently around $65,000 based on latest tool output."#
     }
     impl ::neuro_api::attribution::Attributable for RawToolArtifactModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "RawToolArtifactModelProvider"
@@ -13179,11 +13393,9 @@ BTC is currently around $65,000 based on latest tool output."#
     }
     impl ::neuro_api::attribution::Attributable for IterativeToolModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "IterativeToolModelProvider"
@@ -13229,11 +13441,9 @@ BTC is currently around $65,000 based on latest tool output."#
     }
     impl ::neuro_api::attribution::Attributable for HistoryCaptureModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "HistoryCaptureModelProvider"
@@ -13370,11 +13580,9 @@ BTC is currently around $65,000 based on latest tool output."#
     }
     impl ::neuro_api::attribution::Attributable for DelayedHistoryCaptureModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "DelayedHistoryCaptureModelProvider"
@@ -13426,11 +13634,9 @@ BTC is currently around $65,000 based on latest tool output."#
     }
     impl ::neuro_api::attribution::Attributable for ModelCaptureModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "ModelCaptureModelProvider"
@@ -13470,11 +13676,9 @@ BTC is currently around $65,000 based on latest tool output."#
 
     impl ::neuro_api::attribution::Attributable for PrecheckProbeModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "PrecheckProbeModelProvider"
@@ -13719,7 +13923,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -13729,9 +13932,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -13800,7 +14001,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -13810,9 +14010,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -13914,7 +14112,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: Some(Arc::clone(&session_store)),
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(&{
                 let mut profile = neuro_config::schema::RiskProfileConfig::default();
@@ -13926,9 +14123,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -14038,7 +14233,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig {
@@ -14052,12 +14246,8 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
-            receipt_generator: Some(
-                neuro_runtime::agent::tool_receipts::ReceiptGenerator::new(),
-            ),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
+            receipt_generator: Some(neuro_runtime::agent::tool_receipts::ReceiptGenerator::new()),
             show_receipts_in_response: true,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
             runtime_defaults_override: Arc::new(Mutex::new(None)),
@@ -14189,7 +14379,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig {
@@ -14203,12 +14392,8 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
-            receipt_generator: Some(
-                neuro_runtime::agent::tool_receipts::ReceiptGenerator::new(),
-            ),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
+            receipt_generator: Some(neuro_runtime::agent::tool_receipts::ReceiptGenerator::new()),
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
             runtime_defaults_override: Arc::new(Mutex::new(None)),
@@ -14311,7 +14496,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig {
@@ -14325,9 +14509,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -14453,7 +14635,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -14463,9 +14644,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -14577,7 +14756,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -14587,9 +14765,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -14686,7 +14862,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -14696,9 +14871,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -14815,7 +14988,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -14825,9 +14997,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -14961,7 +15131,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -14971,9 +15140,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -15172,7 +15339,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -15182,9 +15348,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -15276,7 +15440,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -15289,9 +15452,7 @@ BTC is currently around $65,000 based on latest tool output."#
             },
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -15390,7 +15551,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -15403,9 +15563,7 @@ BTC is currently around $65,000 based on latest tool output."#
             },
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -15533,9 +15691,7 @@ BTC is currently around $65,000 based on latest tool output."#
     }
     impl ::neuro_api::attribution::Attributable for NoopMemory {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Memory(
-                ::neuro_api::attribution::MemoryKind::InMemory,
-            )
+            ::neuro_api::attribution::Role::Memory(::neuro_api::attribution::MemoryKind::InMemory)
         }
         fn alias(&self) -> &str {
             "NoopMemory"
@@ -15639,9 +15795,7 @@ BTC is currently around $65,000 based on latest tool output."#
     }
     impl ::neuro_api::attribution::Attributable for RecallMemory {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Memory(
-                ::neuro_api::attribution::MemoryKind::InMemory,
-            )
+            ::neuro_api::attribution::Role::Memory(::neuro_api::attribution::MemoryKind::InMemory)
         }
         fn alias(&self) -> &str {
             "RecallMemory"
@@ -15685,11 +15839,9 @@ BTC is currently around $65,000 based on latest tool output."#
 
     impl ::neuro_api::attribution::Attributable for ConcurrencyTrackingProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "ConcurrencyTrackingProvider"
@@ -15763,7 +15915,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -15773,9 +15924,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -15908,7 +16057,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -15918,9 +16066,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -16055,7 +16201,6 @@ BTC is currently around $65,000 based on latest tool output."#
                 whatsapp: false,
             },
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             transcription_config: neuro_config::schema::TranscriptionConfig::default(),
             agent_transcription_provider: String::new(),
@@ -16073,9 +16218,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -16221,7 +16364,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -16231,9 +16373,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -16369,7 +16509,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -16379,9 +16518,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -16499,7 +16636,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -16509,9 +16645,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -16608,7 +16742,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -16618,9 +16751,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -16731,7 +16862,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -16741,9 +16871,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -16796,9 +16924,7 @@ BTC is currently around $65,000 based on latest tool output."#
 
     impl ::neuro_api::attribution::Attributable for AckTimingChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Webhook,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
         }
         fn alias(&self) -> &str {
             "ack-timing"
@@ -16902,7 +17028,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -16912,9 +17037,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -17075,10 +17198,7 @@ BTC is currently around $65,000 based on latest tool output."#
         assert!(prompt.contains("### SOUL.md"), "missing SOUL.md header");
         assert!(prompt.contains("Be helpful"), "missing SOUL content");
         assert!(prompt.contains("### IDENTITY.md"), "missing IDENTITY.md");
-        assert!(
-            prompt.contains("Name: Neuro"),
-            "missing IDENTITY content"
-        );
+        assert!(prompt.contains("Name: Neuro"), "missing IDENTITY content");
         assert!(prompt.contains("### USER.md"), "missing USER.md");
         assert!(prompt.contains("### AGENTS.md"), "missing AGENTS.md");
         assert!(prompt.contains("### TOOLS.md"), "missing TOOLS.md");
@@ -18676,7 +18796,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -18686,9 +18805,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -18847,7 +18964,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -18857,9 +18973,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -18992,12 +19106,18 @@ BTC is currently around $65,000 based on latest tool output."#
         }
 
         let sent_messages = channel_impl.sent_messages.lock().await;
-        let new_session_reply =
-            neuro_runtime::i18n::get_required_cli_string("channel-runtime-new-session");
+        // This test drives a `telegram` message, so the ack comes from the
+        // Telegram bot UI surface (hardcoded ru/en/uk), not the Fluent CLI
+        // catalogue. Resolve the expectation from the same source the
+        // production path uses so the two cannot drift.
+        let new_session_reply = neuro_runtime::telegram_ui::new_session_ack(
+            neuro_config::schema::BotUiLanguage::default(),
+        );
         assert!(
             sent_messages
                 .iter()
-                .any(|message| message.contains(&new_session_reply))
+                .any(|message| message.contains(&new_session_reply)),
+            "expected the Telegram new-session ack {new_session_reply:?} in {sent_messages:?}"
         );
     }
 
@@ -19243,7 +19363,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -19253,9 +19372,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -19428,10 +19545,7 @@ BTC is currently around $65,000 based on latest tool output."#
                     agent_id: None,
                 }])
             }
-            async fn get(
-                &self,
-                _key: &str,
-            ) -> anyhow::Result<Option<neuro_memory::MemoryEntry>> {
+            async fn get(&self, _key: &str) -> anyhow::Result<Option<neuro_memory::MemoryEntry>> {
                 Ok(None)
             }
             async fn list(
@@ -19721,7 +19835,14 @@ BTC is currently around $65,000 based on latest tool output."#
             reliability: Arc::new(neuro_config::schema::ReliabilityConfig::default()),
             provider_runtime_options: neuro_providers::ModelProviderRuntimeOptions::default(),
             workspace_dir: Arc::new(std::env::temp_dir()),
-            prompt_config: Arc::new(neuro_config::schema::Config::default()),
+            prompt_config: Arc::new({
+                // This test asserts the media pipeline persists the inline image
+                // payload verbatim, so the pipeline must be on. It is off by
+                // default.
+                let mut cfg = neuro_config::schema::Config::default();
+                cfg.media_pipeline.enabled = true;
+                cfg
+            }),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
                 telegram: false,
@@ -19740,7 +19861,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -19750,9 +19870,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -19884,7 +20002,6 @@ BTC is currently around $65,000 based on latest tool output."#
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -19894,9 +20011,7 @@ BTC is currently around $65,000 based on latest tool output."#
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -20140,8 +20255,8 @@ This is an example JSON object for profile settings."#;
 
     #[test]
     fn aieos_identity_from_file() {
-        use tempfile::TempDir;
         use neuro_config::schema::IdentityConfig;
+        use tempfile::TempDir;
 
         let tmp = TempDir::new().unwrap();
         let identity_path = tmp.path().join("aieos_identity.json");
@@ -20776,9 +20891,7 @@ This is an example JSON object for profile settings."#;
 
     impl ::neuro_api::attribution::Attributable for AlwaysFailChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Webhook,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
         }
         fn alias(&self) -> &str {
             "test"
@@ -20806,9 +20919,7 @@ This is an example JSON object for profile settings."#;
 
     impl ::neuro_api::attribution::Attributable for BlockUntilClosedChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Webhook,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
         }
         fn alias(&self) -> &str {
             "test"
@@ -20817,9 +20928,7 @@ This is an example JSON object for profile settings."#;
 
     impl ::neuro_api::attribution::Attributable for FailOnceChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Discord,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Discord)
         }
 
         fn alias(&self) -> &str {
@@ -20922,16 +21031,16 @@ This is an example JSON object for profile settings."#;
         );
 
         tokio::time::sleep(Duration::from_millis(35)).await;
-        let first_last_ok = neuro_runtime::health::snapshot_json()["components"]
-            [&component_name]["last_ok"]
-            .as_str()
-            .unwrap_or("")
-            .to_string();
+        let first_last_ok =
+            neuro_runtime::health::snapshot_json()["components"][&component_name]["last_ok"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
         assert!(!first_last_ok.is_empty());
 
         tokio::time::sleep(Duration::from_millis(70)).await;
-        let second_last_ok = neuro_runtime::health::snapshot_json()["components"]
-            [&component_name]["last_ok"]
+        let second_last_ok = neuro_runtime::health::snapshot_json()["components"][&component_name]
+            ["last_ok"]
             .as_str()
             .unwrap_or("")
             .to_string();
@@ -21160,10 +21269,7 @@ This is an example JSON object for profile settings."#;
             SYSTEMD_STATUS_ARGS,
             ["--user", "is-active", "neuro.service"]
         );
-        assert_eq!(
-            SYSTEMD_RESTART_ARGS,
-            ["--user", "restart", "neuro.service"]
-        );
+        assert_eq!(SYSTEMD_RESTART_ARGS, ["--user", "restart", "neuro.service"]);
     }
 
     #[test]
@@ -21306,7 +21412,18 @@ This is an example JSON object for profile settings."#;
     /// marker) sent through `process_channel_message` with a non-vision
     /// model_provider must produce a `"⚠️ Error: …does not support vision"` reply
     /// on the recording channel — no real Telegram or LLM API required.
-
+    ///
+    /// NOTE: this test is currently incomplete and therefore ignored. It starts
+    /// a `wiremock` vision server and asserts on its recorded requests, but
+    /// never wires that server into the runtime: the config leaves
+    /// `multimodal.vision_model_provider` unset and `provider_cache` is empty,
+    /// so vision routing never activates and the attachment is annotated as
+    /// `[Image: <name> attached]` on the default provider instead. Completing it
+    /// requires a test provider that performs real HTTP against the mock
+    /// server's base URL. Tracked as a follow-up; the sibling test
+    /// `process_channel_message_persists_image_payload_verbatim` covers the
+    /// inline-payload path and is green.
+    #[ignore = "incomplete: mock vision server is never wired into provider_cache"]
     #[tokio::test]
     async fn media_pipeline_preserves_image_bytes_when_vision_route_configured() {
         use wiremock::matchers::{body_string_contains, method, path};
@@ -21340,7 +21457,13 @@ This is an example JSON object for profile settings."#;
         let base_ctx = peer_prompt_test_context(
             channels_by_name,
             provider_impl.clone(),
-            Arc::new(neuro_config::schema::Config::default()),
+            Arc::new({
+                // This test asserts the media pipeline preserves image bytes, so
+                // the pipeline must be on. It is off by default.
+                let mut cfg = neuro_config::schema::Config::default();
+                cfg.media_pipeline.enabled = true;
+                cfg
+            }),
             Arc::new(vec![]),
         );
         let runtime_ctx = Arc::new(ChannelRuntimeContext {
@@ -21454,7 +21577,15 @@ This is an example JSON object for profile settings."#;
             reliability: Arc::new(neuro_config::schema::ReliabilityConfig::default()),
             provider_runtime_options: neuro_providers::ModelProviderRuntimeOptions::default(),
             workspace_dir: Arc::new(std::env::temp_dir()),
-            prompt_config: Arc::new(neuro_config::schema::Config::default()),
+            prompt_config: Arc::new({
+                // These e2e tests assert on the technical error text, which is
+                // only surfaced when `[channels].verbose_errors` is on. The
+                // default (`false`) replaces it with a localized friendly
+                // message, so opt in explicitly here.
+                let mut cfg = neuro_config::schema::Config::default();
+                cfg.channels.verbose_errors = true;
+                cfg
+            }),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
                 telegram: false,
@@ -21473,7 +21604,6 @@ This is an example JSON object for profile settings."#;
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -21483,9 +21613,7 @@ This is an example JSON object for profile settings."#;
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -21570,7 +21698,15 @@ This is an example JSON object for profile settings."#;
             reliability: Arc::new(neuro_config::schema::ReliabilityConfig::default()),
             provider_runtime_options: neuro_providers::ModelProviderRuntimeOptions::default(),
             workspace_dir: Arc::new(std::env::temp_dir()),
-            prompt_config: Arc::new(neuro_config::schema::Config::default()),
+            prompt_config: Arc::new({
+                // These e2e tests assert on the technical error text, which is
+                // only surfaced when `[channels].verbose_errors` is on. The
+                // default (`false`) replaces it with a localized friendly
+                // message, so opt in explicitly here.
+                let mut cfg = neuro_config::schema::Config::default();
+                cfg.channels.verbose_errors = true;
+                cfg
+            }),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
                 telegram: false,
@@ -21589,7 +21725,6 @@ This is an example JSON object for profile settings."#;
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -21599,9 +21734,7 @@ This is an example JSON object for profile settings."#;
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -21728,7 +21861,15 @@ This is an example JSON object for profile settings."#;
             reliability: Arc::new(neuro_config::schema::ReliabilityConfig::default()),
             provider_runtime_options: neuro_providers::ModelProviderRuntimeOptions::default(),
             workspace_dir: Arc::new(std::env::temp_dir()),
-            prompt_config: Arc::new(neuro_config::schema::Config::default()),
+            prompt_config: Arc::new({
+                // These e2e tests assert on the technical error text, which is
+                // only surfaced when `[channels].verbose_errors` is on. The
+                // default (`false`) replaces it with a localized friendly
+                // message, so opt in explicitly here.
+                let mut cfg = neuro_config::schema::Config::default();
+                cfg.channels.verbose_errors = true;
+                cfg
+            }),
             message_timeout_secs: CHANNEL_MESSAGE_TIMEOUT_SECS,
             interrupt_on_new_message: InterruptOnNewMessageConfig {
                 telegram: false,
@@ -21745,7 +21886,6 @@ This is an example JSON object for profile settings."#;
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -21978,7 +22118,6 @@ This is an example JSON object for profile settings."#;
             model_routes: Arc::new(model_routes),
             query_classification: classification_config,
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -21988,9 +22127,7 @@ This is an example JSON object for profile settings."#;
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -22127,7 +22264,6 @@ This is an example JSON object for profile settings."#;
             model_routes: Arc::new(model_routes),
             query_classification: classification_config,
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -22137,9 +22273,7 @@ This is an example JSON object for profile settings."#;
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -22268,7 +22402,6 @@ This is an example JSON object for profile settings."#;
             model_routes: Arc::new(model_routes),
             query_classification: classification_config,
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -22278,9 +22411,7 @@ This is an example JSON object for profile settings."#;
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -22429,7 +22560,6 @@ This is an example JSON object for profile settings."#;
             model_routes: Arc::new(model_routes),
             query_classification: classification_config,
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -22439,9 +22569,7 @@ This is an example JSON object for profile settings."#;
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),
@@ -22530,6 +22658,7 @@ This is an example JSON object for profile settings."#;
                 excluded_tools: vec![],
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
+                ..Default::default()
             },
         );
         let config_arc = Arc::new(RwLock::new(config));
@@ -22835,7 +22964,6 @@ This is an example JSON object for profile settings."#;
             model_routes: Arc::new(Vec::new()),
             query_classification: neuro_config::schema::QueryClassificationConfig::default(),
             ack_reactions: true,
-            show_tool_calls: true,
             session_store: None,
             approval_manager: Arc::new(ApprovalManager::for_non_interactive(
                 &neuro_config::schema::RiskProfileConfig::default(),
@@ -22845,9 +22973,7 @@ This is an example JSON object for profile settings."#;
             pacing: neuro_config::schema::PacingConfig::default(),
             max_tool_result_chars: 0,
             context_token_budget: 0,
-            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(
-                Duration::ZERO,
-            )),
+            debouncer: Arc::new(neuro_infra::debounce::MessageDebouncer::new(Duration::ZERO)),
             receipt_generator: None,
             show_receipts_in_response: false,
             last_applied_config_stamp: Arc::new(Mutex::new(None)),

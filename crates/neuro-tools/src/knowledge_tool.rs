@@ -3,10 +3,10 @@
 //! Exposes the knowledge graph to the agent via the `Tool` trait.
 
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_memory::knowledge_graph::{KnowledgeGraph, NodeType, Relation};
+use serde_json::json;
+use std::sync::Arc;
 
 const CLIENT_NETWORK_INTERACTION_LIMIT: usize = 20;
 const CLIENT_NETWORK_ENTITY_LIMIT: usize = 100;
@@ -818,8 +818,8 @@ fn truncate_str(s: &str, max_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
     use neuro_memory::knowledge_graph::KnowledgeGraph;
+    use tempfile::TempDir;
 
     fn test_tool() -> (TempDir, KnowledgeTool) {
         let tmp = TempDir::new().unwrap();

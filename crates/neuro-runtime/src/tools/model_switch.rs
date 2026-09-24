@@ -2,10 +2,10 @@ use crate::agent::loop_::get_model_switch_state;
 use crate::security::SecurityPolicy;
 use crate::security::policy::ToolOperation;
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::schema::Config;
+use serde_json::json;
+use std::sync::Arc;
 
 #[cfg(test)]
 type ModelCatalogResolver = std::sync::Arc<

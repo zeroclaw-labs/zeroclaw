@@ -4,12 +4,10 @@
 //! engine backs both the shipped `neuro eval` command and the test suite.
 
 use async_trait::async_trait;
+use neuro_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
+use neuro_api::model_provider::{ChatRequest, ChatResponse, ModelProvider, TokenUsage, ToolCall};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use neuro_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
-use neuro_api::model_provider::{
-    ChatRequest, ChatResponse, ModelProvider, TokenUsage, ToolCall,
-};
 
 use crate::case::{LlmTrace, TraceResponse};
 

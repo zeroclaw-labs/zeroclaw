@@ -1,8 +1,8 @@
 use super::history::canonicalize_tool_result_media_markers_for;
 use crate::tools::{Tool, ToolSpec};
+use neuro_providers::{ChatMessage, ChatResponse, ConversationMessage, ToolResultMessage};
 use serde_json::Value;
 use std::fmt::Write;
-use neuro_providers::{ChatMessage, ChatResponse, ConversationMessage, ToolResultMessage};
 
 #[derive(Debug, Clone)]
 pub struct ParsedToolCall {
@@ -71,13 +71,10 @@ impl XmlToolDispatcher {
                     Err(e) => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_category(::neuro_log::EventCategory::Agent)
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_category(::neuro_log::EventCategory::Agent)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "Malformed <tool_call> JSON"
                         );
                     }

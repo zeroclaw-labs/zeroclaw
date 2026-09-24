@@ -16,13 +16,13 @@ use crate::traits::{
     ModelProvider, TokenUsage, ToolCall as ProviderToolCall,
 };
 use async_trait::async_trait;
+use neuro_api::tool::ToolSpec;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
-use neuro_api::tool::ToolSpec;
 
 /// GitHub OAuth client ID for Copilot (VS Code extension).
 const GITHUB_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
@@ -756,11 +756,9 @@ impl ModelProvider for CopilotModelProvider {
 
 impl ::neuro_api::attribution::Attributable for CopilotModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Copilot,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Copilot,
+        ))
     }
     fn alias(&self) -> &str {
         &self.alias

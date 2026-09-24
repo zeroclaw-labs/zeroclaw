@@ -1,14 +1,18 @@
 use anyhow::Context;
 use async_trait::async_trait;
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
+use neuro_config::schema::{Config, StreamMode, TELEGRAM_OFFICIAL_API_BASE_URL};
+use neuro_runtime::security::pairing::PairingGuard;
 use parking_lot::{Mutex, RwLock};
 use reqwest::multipart::{Form, Part};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
-use neuro_config::schema::{Config, StreamMode, TELEGRAM_OFFICIAL_API_BASE_URL};
-use neuro_runtime::security::pairing::PairingGuard;
+
+/// Magic prefix for operator UI payloads (`/settings` cards with inline keyboards).
+/// Body is JSON: `{"text":"...","reply_markup":{...}}` with HTML `text`.
+const NEURO_TG_UI_PREFIX: &str = "__NEURO_TG_UI__";
 
 /// Telegram's maximum message length for text messages
 const TELEGRAM_MAX_MESSAGE_LENGTH: usize = 4096;
@@ -37,54 +41,6 @@ enum IncomingAttachmentKind {
     Photo,
 }
 const TELEGRAM_BIND_COMMAND: &str = "/bind";
-/// Telegram Bot API allows at most 100 commands via setMyCommands.
-const TELEGRAM_MAX_BOT_COMMANDS: usize = 100;
-/// Telegram command names: 1-32 lowercase a-z, 0-9, and underscore.
-const TELEGRAM_COMMAND_NAME_MAX_LEN: usize = 32;
-/// Telegram command descriptions nominally allow up to 256 characters per the API docs,
-/// but empirical testing shows the API returns errors for descriptions substantially
-/// longer than 100 characters. This conservative cap avoids that in practice.
-const TELEGRAM_COMMAND_DESCRIPTION_MAX_LEN: usize = 100;
-
-/// Sanitize a skill name into a valid Telegram command name.
-/// Telegram commands must be 1-32 characters, lowercase a-z, 0-9, underscore only.
-fn sanitize_telegram_command_name(raw: &str) -> String {
-    let mut result = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        let lower = ch.to_ascii_lowercase();
-        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
-            result.push(lower);
-        } else if !result.ends_with('_') {
-            // Replace non-alphanumeric with underscore, collapsing consecutive runs.
-            result.push('_');
-        }
-    }
-
-    let trimmed = result.trim_matches('_');
-    if trimmed.len() <= TELEGRAM_COMMAND_NAME_MAX_LEN {
-        trimmed.to_string()
-    } else {
-        trimmed[..TELEGRAM_COMMAND_NAME_MAX_LEN]
-            .trim_end_matches('_')
-            .to_string()
-    }
-}
-
-/// Truncate a description to the conservative `TELEGRAM_COMMAND_DESCRIPTION_MAX_LEN` cap.
-/// The API nominally supports 256 characters, but empirical testing shows errors occur
-/// for descriptions substantially longer than 100 characters.
-fn truncate_telegram_command_description(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.chars().count() <= TELEGRAM_COMMAND_DESCRIPTION_MAX_LEN {
-        return trimmed.to_string();
-    }
-    let mut truncated: String = trimmed
-        .chars()
-        .take(TELEGRAM_COMMAND_DESCRIPTION_MAX_LEN - 1)
-        .collect();
-    truncated.push('…');
-    truncated
-}
 
 /// Split a message into chunks that respect Telegram's 4096 character limit.
 /// Tries to split at word boundaries when possible, and handles continuation.
@@ -546,7 +502,7 @@ fn find_matching_close(s: &str) -> Option<usize> {
     None
 }
 
-fn parse_attachment_markers(message: &str) -> (String, Vec<TelegramAttachment>) {
+fn parse_bracket_attachment_markers(message: &str) -> (String, Vec<TelegramAttachment>) {
     let mut cleaned = String::with_capacity(message.len());
     let mut attachments = Vec::new();
     let mut cursor = 0;
@@ -596,8 +552,75 @@ fn parse_attachment_markers(message: &str) -> (String, Vec<TelegramAttachment>) 
     (cleaned.trim().to_string(), attachments)
 }
 
+/// Normalize model-hallucinated attachment targets (`sandbox:/path`, `file://`).
+fn normalize_attachment_target(target: &str) -> String {
+    let mut t = target.trim();
+    if let Some(rest) = t.strip_prefix("sandbox:") {
+        t = rest;
+    }
+    if let Some(rest) = t.strip_prefix("file://") {
+        t = rest;
+    }
+    t.to_string()
+}
+
+/// Extract standard markdown images `![alt](target)` for Telegram delivery.
+fn parse_markdown_image_attachments(message: &str) -> (String, Vec<TelegramAttachment>) {
+    let mut cleaned = String::with_capacity(message.len());
+    let mut attachments = Vec::new();
+    let mut cursor = 0;
+
+    while cursor < message.len() {
+        let Some(rel) = message[cursor..].find("![") else {
+            cleaned.push_str(&message[cursor..]);
+            break;
+        };
+        let start = cursor + rel;
+        cleaned.push_str(&message[cursor..start]);
+
+        let after_bang = start + 2;
+        let Some(paren_rel) = message[after_bang..].find("](") else {
+            cleaned.push_str(&message[start..]);
+            break;
+        };
+        let target_start = after_bang + paren_rel + 2;
+        let Some(close_paren) = message[target_start..].find(')') else {
+            cleaned.push_str(&message[start..]);
+            break;
+        };
+        let target = message[target_start..target_start + close_paren].trim();
+        let end = target_start + close_paren + 1;
+
+        let normalized = normalize_attachment_target(target);
+        if let Some(kind) = infer_attachment_kind_from_target(&normalized) {
+            attachments.push(TelegramAttachment {
+                kind,
+                target: normalized,
+            });
+        } else {
+            cleaned.push_str(&message[start..end]);
+        }
+        cursor = end;
+    }
+
+    (cleaned.trim().to_string(), attachments)
+}
+
+fn parse_attachment_markers(message: &str) -> (String, Vec<TelegramAttachment>) {
+    let (cleaned, mut attachments) = parse_bracket_attachment_markers(message);
+    let (cleaned_md, md_attachments) = parse_markdown_image_attachments(&cleaned);
+    attachments.extend(md_attachments);
+    (cleaned_md, attachments)
+}
+
 /// When outbound text accompanies image attachment markers, attach the text
 /// as a Telegram photo caption (first image only) instead of a separate message.
+///
+/// `text` is the message with attachment markers already stripped, so a message
+/// that was *only* markers leaves behind connective debris (`"Files:  and"`).
+/// Such a caption carries no prose and would also suppress the standalone text
+/// send, so it is rejected here and the caller falls back to sending the text
+/// as its own message.
 fn telegram_photo_caption(text: &str, attachments: &[TelegramAttachment]) -> Option<String> {
     if text.is_empty() {
         return None;
@@ -606,6 +629,9 @@ fn telegram_photo_caption(text: &str, attachments: &[TelegramAttachment]) -> Opt
         .iter()
         .any(|a| a.kind == TelegramAttachmentKind::Image)
     {
+        return None;
+    }
+    if !caption_has_prose(text) {
         return None;
     }
     let mut caption = text.to_string();
@@ -619,11 +645,32 @@ fn telegram_photo_caption(text: &str, attachments: &[TelegramAttachment]) -> Opt
     Some(caption)
 }
 
+/// True when `text` still carries translatable prose after marker removal.
+///
+/// Stripping `[IMAGE:…]` / `[DOCUMENT:…]` markers leaves the surrounding words
+/// and punctuation behind, so `"Files: [DOCUMENT:x] and [IMAGE:y]"` becomes
+/// `"Files:  and"`. That residue is not a caption — it is the skeleton of a
+/// sentence whose payload moved into attachments. Require at least one word of
+/// two or more letters that is not a bare connector, which keeps real captions
+/// ("Here is the report") and rejects debris ("and", "Files: and").
+fn caption_has_prose(text: &str) -> bool {
+    const CONNECTORS: &[&str] = &[
+        "and", "or", "the", "a", "an", "to", "of", "for", "with", "is", "are", "here", "this",
+        "that", "files", "file", "images", "image", "photos", "photo",
+    ];
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.chars().count() >= 2)
+        .any(|word| !CONNECTORS.contains(&word.to_ascii_lowercase().as_str()))
+}
+
 /// Telegram Bot API maximum file download size (20 MB).
 const TELEGRAM_MAX_FILE_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024;
 
 /// Default minimum interval between Telegram draft edits.
 const TELEGRAM_DRAFT_UPDATE_INTERVAL_MS: u64 = 1000;
+
+/// Long-poll update types. `managed_bot` is required for `/agents` bind flow.
+const TELEGRAM_ALLOWED_UPDATES: &[&str] = &["message", "callback_query", "managed_bot"];
 
 /// Telegram channel — long-polls the Bot API for updates
 pub struct TelegramChannel {
@@ -678,10 +725,50 @@ pub struct TelegramChannel {
             >,
         >,
     >,
+    /// Pending direct terminal command confirmations (`termcmd:` callbacks).
+    pending_terminal_commands:
+        Arc<tokio::sync::Mutex<std::collections::HashMap<String, PendingTerminalCommand>>>,
+    /// Per-chat `/agents` wizard state (new-agent onboarding / profile edit).
+    /// Ephemeral input buffer keyed by chat id — transient, not duplicated
+    /// config (see AGENTS.md "SINGLE SOURCE OF TRUTH"). Only present while a
+    /// wizard is mid-flight.
+    pending_agent_wizard: Arc<
+        tokio::sync::Mutex<
+            std::collections::HashMap<String, neuro_runtime::agents_ui::AgentWizard>,
+        >,
+    >,
+    /// Operator who opened an agent card and may complete a Managed Bot bind.
+    /// Keyed by Telegram user id (not chat id) because `managed_bot` updates
+    /// carry the creator, not the original card message.
+    pending_bind: Arc<tokio::sync::Mutex<std::collections::HashMap<String, PendingAgentBind>>>,
+    /// Profile edits from an agent card target this alias (chat id → agent).
+    pending_profile_target: Arc<tokio::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// Managed bot created without a pending card; waiting for an Assign tap.
+    pending_unassigned: Arc<tokio::sync::Mutex<Option<PendingUnassignedBot>>>,
+    /// Cached `getMe.can_manage_bots` for the operator/manager bot.
+    can_manage_bots: Mutex<Option<bool>>,
     /// Seconds to wait for the operator to tap an inline-keyboard button on a
     /// tool approval prompt before auto-denying. Configurable via
     /// `channels.telegram.approval_timeout_secs`. Default: 120.
     approval_timeout_secs: u64,
+}
+
+struct PendingTerminalCommand {
+    respond: tokio::sync::oneshot::Sender<bool>,
+    chat_id: String,
+    confirm_message_id: i64,
+    source_message_id: Option<i64>,
+}
+
+struct PendingAgentBind {
+    agent: String,
+    chat_id: String,
+    thread_id: Option<String>,
+}
+
+struct PendingUnassignedBot {
+    bot_username: String,
+    token: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -741,6 +828,18 @@ impl TelegramChannel {
             proxy_url: None,
             tool_command_specs: Vec::new(),
             pending_approvals: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            pending_terminal_commands: Arc::new(tokio::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            pending_agent_wizard: Arc::new(tokio::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            pending_bind: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            pending_profile_target: Arc::new(tokio::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            pending_unassigned: Arc::new(tokio::sync::Mutex::new(None)),
+            can_manage_bots: Mutex::new(None),
             approval_timeout_secs: 120,
         }
     }
@@ -807,10 +906,7 @@ impl TelegramChannel {
     }
 
     /// Configure voice transcription.
-    pub fn with_transcription(
-        mut self,
-        config: neuro_config::schema::TranscriptionConfig,
-    ) -> Self {
+    pub fn with_transcription(mut self, config: neuro_config::schema::TranscriptionConfig) -> Self {
         if !config.enabled {
             return self;
         }
@@ -1072,86 +1168,31 @@ impl TelegramChannel {
         format!("{}/bot{}/{method}", self.api_base, self.bot_token)
     }
 
-    /// Register the bot's slash commands with Telegram via `setMyCommands`.
-    /// Called once at startup so that users see a command menu when pressing `/`.
-    /// Includes built-in runtime commands, user-installed skill commands, and
-    /// enabled tool commands from the configuration.
+    fn bot_ui_language(&self) -> neuro_config::schema::BotUiLanguage {
+        self.persist
+            .as_ref()
+            .and_then(|persist| {
+                persist
+                    .read()
+                    .channels
+                    .telegram
+                    .get(&self.alias)
+                    .map(|entry| entry.bot_ui_language)
+            })
+            .unwrap_or_default()
+    }
+
+    /// Register operator slash commands with Telegram via `setMyCommands`.
+    /// Called at startup and when operator settings change. Only built-in
+    /// ops commands appear in the `/` hint menu; workspace skills use `/knopka`.
     async fn register_bot_commands(&self) {
-        let mut commands: Vec<serde_json::Value> = vec![
-            serde_json::json!({ "command": "new",    "description": "Start a new conversation session" }),
-            serde_json::json!({ "command": "clear",  "description": "Clear this conversation session" }),
-            serde_json::json!({ "command": "stop",   "description": "Cancel the current in-flight task" }),
-            serde_json::json!({ "command": "model",  "description": "Show or switch the current model" }),
-            serde_json::json!({ "command": "models", "description": "List available model_providers or switch model_provider" }),
-            serde_json::json!({ "command": "config", "description": "Show current configuration" }),
-        ];
-
-        // Track registered names to deduplicate across skills and tools.
-        let mut used_names: std::collections::HashSet<String> = commands
+        let lang = self.bot_ui_language();
+        let commands: Vec<serde_json::Value> = neuro_runtime::telegram_ui::builtin_bot_commands(lang)
             .iter()
-            .filter_map(|c| c.get("command").and_then(|v| v.as_str()).map(String::from))
+            .map(|(command, description)| {
+                serde_json::json!({ "command": command, "description": description })
+            })
             .collect();
-
-        // Collect commands from installed skills.
-        if let Some(ref workspace_dir) = self.workspace_dir {
-            let skills = neuro_runtime::skills::load_skills(workspace_dir);
-
-            for skill in &skills {
-                let sanitized = sanitize_telegram_command_name(&skill.name);
-                if sanitized.is_empty() {
-                    ::neuro_log::record!(
-                        DEBUG,
-                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
-                        &format!(
-                            "Skipping skill '{}': name produces empty Telegram command",
-                            skill.name
-                        )
-                    );
-                    continue;
-                }
-                if used_names.contains(&sanitized) {
-                    ::neuro_log::record!(
-                        DEBUG,
-                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
-                        &format!(
-                            "Skipping skill '{}': command /{sanitized} conflicts with an existing command",
-                            skill.name
-                        )
-                    );
-                    continue;
-                }
-                let description = if skill.description.is_empty() {
-                    format!("Run the {name} skill", name = skill.name)
-                } else {
-                    truncate_telegram_command_description(&skill.description)
-                };
-                used_names.insert(sanitized.clone());
-                commands.push(serde_json::json!({
-                    "command": sanitized,
-                    "description": description,
-                }));
-            }
-        }
-
-        // Collect commands from enabled tools.
-        for (name, description) in &self.tool_command_specs {
-            let sanitized = sanitize_telegram_command_name(name);
-            if sanitized.is_empty() || used_names.contains(&sanitized) {
-                continue;
-            }
-            used_names.insert(sanitized.clone());
-            commands.push(serde_json::json!({
-                "command": sanitized,
-                "description": truncate_telegram_command_description(description),
-            }));
-        }
-
-        // Telegram allows at most 100 commands.
-        let total_before_cap = commands.len();
-        commands.truncate(TELEGRAM_MAX_BOT_COMMANDS);
-        if total_before_cap > TELEGRAM_MAX_BOT_COMMANDS {
-            ::neuro_log::record!(WARN, ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_outcome(::neuro_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"TELEGRAM_MAX_BOT_COMMANDS": TELEGRAM_MAX_BOT_COMMANDS, "total_before_cap": total_before_cap})), "Telegram limits bots to commands; configured, registering first . Reduce installed skills to expose more commands.");
-        }
 
         let url = self.api_url("setMyCommands");
         let body = serde_json::json!({ "commands": commands });
@@ -1190,6 +1231,135 @@ impl TelegramChannel {
                 );
             }
         }
+    }
+
+    /// Set the bot's public display name via `setMyName`. Used when the active
+    /// agent changes (the single shared bot morphs into the selected agent) and
+    /// from the `/agents` profile submenu.
+    pub async fn set_my_name(&self, name: &str) -> anyhow::Result<()> {
+        // Telegram caps setMyName at 64 chars; clamp so overlong input doesn't
+        // 400 (see neuro_runtime::agents_ui limits).
+        let name = Self::clamp_chars(name.trim(), 64);
+        let body = serde_json::json!({ "name": name });
+        let resp = self
+            .http_client()
+            .post(self.api_url("setMyName"))
+            .json(&body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await.unwrap_or_default();
+            anyhow::bail!("setMyName failed: {err}");
+        }
+        Ok(())
+    }
+
+    /// Set the bot's long description (shown on the empty-chat screen) via
+    /// `setMyDescription`.
+    pub async fn set_my_description(&self, description: &str) -> anyhow::Result<()> {
+        // Telegram caps setMyDescription at 512 chars.
+        let description = Self::clamp_chars(description.trim(), 512);
+        let body = serde_json::json!({ "description": description });
+        let resp = self
+            .http_client()
+            .post(self.api_url("setMyDescription"))
+            .json(&body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await.unwrap_or_default();
+            anyhow::bail!("setMyDescription failed: {err}");
+        }
+        Ok(())
+    }
+
+    /// Set the bot's short description (shown on the profile page) via
+    /// `setMyShortDescription`.
+    pub async fn set_my_short_description(&self, short_description: &str) -> anyhow::Result<()> {
+        // Telegram caps setMyShortDescription at 120 chars.
+        let short_description = Self::clamp_chars(short_description.trim(), 120);
+        let body = serde_json::json!({ "short_description": short_description });
+        let resp = self
+            .http_client()
+            .post(self.api_url("setMyShortDescription"))
+            .json(&body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await.unwrap_or_default();
+            anyhow::bail!("setMyShortDescription failed: {err}");
+        }
+        Ok(())
+    }
+
+    /// Clamp a string to at most `max` Unicode scalar values (Telegram limits
+    /// are measured in characters, not bytes).
+    fn clamp_chars(s: &str, max: usize) -> String {
+        s.chars().take(max).collect()
+    }
+
+    /// Set the bot's profile photo via `setMyProfilePhoto`. Static images
+    /// (`image/*`, must be JPG) are uploaded as `type=static`; videos
+    /// (`video/*`, MPEG4 up to 5s / 640x640) as `type=animated`. Profile photos
+    /// cannot be reused by `file_id`, so the file is always uploaded fresh as
+    /// multipart/form-data with an `attach://` reference.
+    pub async fn set_my_profile_photo(
+        &self,
+        bytes: Vec<u8>,
+        filename: &str,
+        mime: &str,
+    ) -> anyhow::Result<()> {
+        let animated =
+            mime.starts_with("video/") || filename.to_ascii_lowercase().ends_with(".mp4");
+        let attach_name = "neuro_profile_photo";
+        let photo_json = if animated {
+            serde_json::json!({
+                "type": "animated",
+                "animation": format!("attach://{attach_name}"),
+                "main_frame_timestamp": 0.0,
+            })
+        } else {
+            serde_json::json!({
+                "type": "static",
+                "photo": format!("attach://{attach_name}"),
+            })
+        };
+
+        let form = reqwest::multipart::Form::new()
+            .text("photo", photo_json.to_string())
+            .part(
+                attach_name,
+                reqwest::multipart::Part::bytes(bytes)
+                    .file_name(filename.to_string())
+                    .mime_str(mime)?,
+            );
+
+        let resp = self
+            .http_client()
+            .post(self.api_url("setMyProfilePhoto"))
+            .multipart(form)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await.unwrap_or_default();
+            anyhow::bail!("setMyProfilePhoto failed: {err}");
+        }
+        Ok(())
+    }
+
+    /// Remove the bot's profile photo (revert to the default avatar) via
+    /// `removeMyProfilePhoto`.
+    pub async fn remove_my_profile_photo(&self) -> anyhow::Result<()> {
+        let resp = self
+            .http_client()
+            .post(self.api_url("removeMyProfilePhoto"))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await.unwrap_or_default();
+            anyhow::bail!("removeMyProfilePhoto failed: {err}");
+        }
+        Ok(())
     }
 
     /// Check whether a voice reply should be queued for the given recipient and
@@ -1258,10 +1428,7 @@ impl TelegramChannel {
                     Ok(()) => {
                         ::neuro_log::record!(
                             INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            ),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                             &format!("voice reply sent ({} chars)", text.len())
                         );
                     }
@@ -1324,10 +1491,7 @@ impl TelegramChannel {
                     Ok(()) => {
                         ::neuro_log::record!(
                             INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            ),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                             &format!("voice reply sent ({} chars)", text.len())
                         );
                     }
@@ -1440,6 +1604,10 @@ impl TelegramChannel {
             let mut cache = self.bot_id.lock();
             *cache = Some(id);
         }
+        {
+            let mut cache = self.can_manage_bots.lock();
+            *cache = Some(Self::json_flag(result.get("can_manage_bots")));
+        }
 
         Ok(username.to_string())
     }
@@ -1469,6 +1637,757 @@ impl TelegramChannel {
                 None
             }
         }
+    }
+
+    async fn get_can_manage_bots(&self) -> bool {
+        if *self.can_manage_bots.lock() == Some(true) {
+            return true;
+        }
+        // Username cache must not skip getMe: Bot Management Mode can flip on
+        // after the first getMe, and a cached username would leave this stuck
+        // on false forever (no Bind button, only the BotFather warning).
+        match self.fetch_bot_username().await {
+            Ok(_) => (*self.can_manage_bots.lock()).unwrap_or(false),
+            Err(_) => false,
+        }
+    }
+
+    fn api_url_for_token(&self, token: &str, method: &str) -> String {
+        format!("{}/bot{}/{method}", self.api_base, token)
+    }
+
+    async fn bot_api_json(
+        &self,
+        token: &str,
+        method: &str,
+        body: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let resp = self
+            .http_client()
+            .post(self.api_url_for_token(token, method))
+            .json(&body)
+            .send()
+            .await?;
+        let data: serde_json::Value = resp.json().await?;
+        if data.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+            let desc = data
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("telegram api error");
+            anyhow::bail!("{method} failed: {desc}");
+        }
+        Ok(data
+            .get("result")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null))
+    }
+
+    async fn get_me_for_token(&self, token: &str) -> anyhow::Result<(i64, String)> {
+        let resp = self
+            .http_client()
+            .get(self.api_url_for_token(token, "getMe"))
+            .send()
+            .await?;
+        let data: serde_json::Value = resp.json().await?;
+        if data.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+            let desc = data
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("getMe failed");
+            anyhow::bail!("{desc}");
+        }
+        let result = data.get("result").context("getMe missing result")?;
+        let id = result
+            .get("id")
+            .and_then(serde_json::Value::as_i64)
+            .context("getMe missing id")?;
+        let username = result
+            .get("username")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        Ok((id, username))
+    }
+
+    async fn get_managed_bot_token(&self, bot_user_id: i64) -> anyhow::Result<String> {
+        let result = self
+            .bot_api_json(
+                &self.bot_token,
+                "getManagedBotToken",
+                serde_json::json!({ "user_id": bot_user_id }),
+            )
+            .await?;
+        match result {
+            serde_json::Value::String(s) if !s.is_empty() => Ok(s),
+            other => {
+                let s = other.as_str().unwrap_or("").to_string();
+                if s.is_empty() {
+                    anyhow::bail!("getManagedBotToken returned empty token");
+                }
+                Ok(s)
+            }
+        }
+    }
+
+    async fn replace_managed_bot_token(&self, bot_user_id: i64) -> anyhow::Result<String> {
+        let result = self
+            .bot_api_json(
+                &self.bot_token,
+                "replaceManagedBotToken",
+                serde_json::json!({ "user_id": bot_user_id }),
+            )
+            .await?;
+        result
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .context("replaceManagedBotToken returned empty token")
+    }
+
+    async fn get_managed_bot_access_restricted(&self, bot_user_id: i64) -> anyhow::Result<bool> {
+        let result = self
+            .bot_api_json(
+                &self.bot_token,
+                "getManagedBotAccessSettings",
+                serde_json::json!({ "user_id": bot_user_id }),
+            )
+            .await?;
+        Ok(result
+            .get("is_access_restricted")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false))
+    }
+
+    async fn set_managed_bot_access_restricted(
+        &self,
+        bot_user_id: i64,
+        restricted: bool,
+    ) -> anyhow::Result<()> {
+        let _ = self
+            .bot_api_json(
+                &self.bot_token,
+                "setManagedBotAccessSettings",
+                serde_json::json!({
+                    "user_id": bot_user_id,
+                    "is_access_restricted": restricted,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn json_user_id(user: &serde_json::Value) -> Option<String> {
+        user.get("id").and_then(|id| {
+            id.as_i64()
+                .map(|n| n.to_string())
+                .or_else(|| id.as_str().map(str::to_string))
+        })
+    }
+
+    /// Telegram optional flags: JSON bool, 0/1, or omitted (treat as false).
+    fn json_flag(value: Option<&serde_json::Value>) -> bool {
+        match value {
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(serde_json::Value::Number(n)) => n.as_u64() == Some(1) || n.as_i64() == Some(1),
+            Some(serde_json::Value::String(s)) => {
+                matches!(s.to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+            }
+            _ => false,
+        }
+    }
+
+    fn callback_from_id(cb: &serde_json::Value) -> Option<String> {
+        cb.get("from").and_then(Self::json_user_id)
+    }
+
+    fn is_dedicated_self(&self, config: &neuro_config::schema::Config) -> bool {
+        neuro_runtime::ops::is_dedicated_telegram_channel(config, &self.alias)
+    }
+
+    async fn show_agent_card(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        message_id: i64,
+        agent: &str,
+        user_id: Option<&str>,
+    ) {
+        let lang = self.resolve_ui_language();
+        let Some(persist) = &self.persist else {
+            return;
+        };
+        let config = persist.read().clone();
+        if !config.agents.contains_key(agent) {
+            self.send_ops_text(chat_id, thread_id, "⚠️ Unknown agent")
+                .await;
+            return;
+        }
+        if let Some(uid) = user_id {
+            self.pending_bind.lock().await.insert(
+                uid.to_string(),
+                PendingAgentBind {
+                    agent: agent.to_string(),
+                    chat_id: chat_id.to_string(),
+                    thread_id: thread_id.map(str::to_string),
+                },
+            );
+        }
+        self.pending_profile_target
+            .lock()
+            .await
+            .insert(chat_id.to_string(), agent.to_string());
+
+        let page = self
+            .build_agent_card_page(&config, agent, lang, user_id)
+            .await;
+        self.show_agents_page(chat_id, thread_id, message_id, &page)
+            .await;
+    }
+
+    async fn build_agent_card_page(
+        &self,
+        config: &neuro_config::schema::Config,
+        agent: &str,
+        lang: neuro_config::schema::BotUiLanguage,
+        user_id: Option<&str>,
+    ) -> neuro_runtime::agents_ui::AgentsPage {
+        let dedicated = neuro_runtime::ops::is_dedicated_telegram_channel(config, &self.alias);
+        let can_manage = self.get_can_manage_bots().await;
+        let active = neuro_runtime::ops::active_agent_alias(config, Some(self.alias.as_str()));
+        let bound_token = neuro_runtime::ops::dedicated_telegram_token(config, agent, &self.alias);
+        let mut bound_username = None;
+        if let Some(token) = &bound_token
+            && let Ok((_, u)) = self.get_me_for_token(token).await
+            && !u.is_empty()
+        {
+            bound_username = Some(u);
+        }
+        let manager = self.get_bot_username().await.unwrap_or_default();
+        let display = neuro_runtime::ops::agent_display_name(config, agent);
+        let suggested = neuro_runtime::ops::suggested_bot_username(agent);
+        let newbot_url = if bound_username.is_none() && !dedicated && !manager.is_empty() {
+            Some(neuro_runtime::ops::managed_bot_creation_url(
+                &manager, &suggested, &display,
+            ))
+        } else {
+            None
+        };
+        let open_url = bound_username.as_ref().map(|u| format!("https://t.me/{u}"));
+        let model = config
+            .agents
+            .get(agent)
+            .map(|a| a.model_provider.to_string())
+            .unwrap_or_default();
+        neuro_runtime::agents_ui::build_agent_card(
+            &neuro_runtime::agents_ui::AgentCardView {
+                alias: agent.to_string(),
+                model_provider: model,
+                active_on_operator: active.as_deref() == Some(agent),
+                bound_username: bound_username.clone(),
+                can_manage_bots: can_manage,
+                allow_activate: !dedicated,
+                newbot_url,
+                open_url,
+                key_miniapp_url: user_id.and_then(|uid| {
+                    neuro_runtime::ops::provider_key_connect_url(config, agent, &self.alias, uid)
+                }),
+                has_provider_key: neuro_runtime::ops::agent_provider_has_key(config, agent),
+                mcp_granted: config.mcp.enabled && !config.mcp_servers_for_agent(agent).is_empty(),
+            },
+            lang,
+        )
+    }
+
+    async fn handle_managed_bot_update(&self, managed: &serde_json::Value) {
+        let Some(bot) = managed.get("bot") else {
+            return;
+        };
+        let Some(bot_id) = bot.get("id").and_then(serde_json::Value::as_i64) else {
+            return;
+        };
+        let bot_username = bot
+            .get("username")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let creator_id = managed
+            .get("user")
+            .and_then(Self::json_user_id)
+            .unwrap_or_default();
+
+        let token = match self.get_managed_bot_token(bot_id).await {
+            Ok(t) => t,
+            Err(e) => {
+                if !creator_id.is_empty() {
+                    self.send_ops_text(
+                        &creator_id,
+                        None,
+                        &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                    )
+                    .await;
+                }
+                return;
+            }
+        };
+
+        let pending = self.pending_bind.lock().await.remove(&creator_id);
+        if let Some(pending) = pending {
+            if self
+                .finish_dedicated_bind(
+                    &pending.agent,
+                    &token,
+                    &bot_username,
+                    &pending.chat_id,
+                    pending.thread_id.as_deref(),
+                )
+                .await
+            {
+                return;
+            }
+            self.offer_unassigned_bot(
+                &bot_username,
+                token,
+                &pending.chat_id,
+                pending.thread_id.as_deref(),
+            )
+            .await;
+            return;
+        }
+
+        if let Some(agent) = self.persist.as_ref().and_then(|p| {
+            let cfg = p.read();
+            neuro_runtime::ops::unbound_agent_for_suggested_bot(&cfg, &self.alias, &bot_username)
+        }) {
+            let chat = if creator_id.is_empty() {
+                return;
+            } else {
+                creator_id.clone()
+            };
+            if self
+                .finish_dedicated_bind(&agent, &token, &bot_username, &chat, None)
+                .await
+            {
+                return;
+            }
+            self.offer_unassigned_bot(&bot_username, token, &chat, None)
+                .await;
+            return;
+        }
+
+        self.offer_unassigned_bot(&bot_username, token, &creator_id, None)
+            .await;
+    }
+
+    async fn offer_unassigned_bot(
+        &self,
+        bot_username: &str,
+        token: String,
+        chat_id: &str,
+        thread_id: Option<&str>,
+    ) {
+        let lang = self.resolve_ui_language();
+        let candidates = self
+            .persist
+            .as_ref()
+            .map(|p| {
+                let cfg = p.read();
+                cfg.agents
+                    .keys()
+                    .filter(|a| {
+                        neuro_runtime::ops::dedicated_telegram_alias(&cfg, a, &self.alias).is_none()
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        *self.pending_unassigned.lock().await = Some(PendingUnassignedBot {
+            bot_username: bot_username.to_string(),
+            token,
+        });
+        if chat_id.is_empty() {
+            return;
+        }
+        let page = neuro_runtime::agents_ui::build_assign_card(bot_username, &candidates, lang);
+        self.send_agents_page(chat_id, thread_id, &page).await;
+    }
+
+    /// Bind a dedicated bot. Returns `true` on success. On failure the token
+    /// is left with the caller so it can be offered as an unassigned bind.
+    async fn finish_dedicated_bind(
+        &self,
+        agent: &str,
+        token: &str,
+        bot_username: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+    ) -> bool {
+        let lang = self.resolve_ui_language();
+        let Some(persist) = &self.persist else {
+            return false;
+        };
+        let mut config = persist.write().clone();
+        match neuro_runtime::ops::bind_dedicated_telegram(&mut config, agent, &self.alias, token)
+            .await
+        {
+            Ok(_) => {
+                *persist.write() = config.clone();
+            }
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                )
+                .await;
+                return false;
+            }
+        }
+
+        self.apply_agent_profile_with_token(&config, agent, token)
+            .await;
+        self.send_ops_text(
+            chat_id,
+            thread_id,
+            &neuro_runtime::agents_ui::ack_bound(agent, bot_username, lang),
+        )
+        .await;
+        self.restart_after_ops(chat_id, thread_id).await;
+        true
+    }
+
+    async fn apply_agent_profile_with_token(
+        &self,
+        config: &neuro_config::schema::Config,
+        alias: &str,
+        token: &str,
+    ) {
+        let name = neuro_runtime::ops::agent_display_name(config, alias);
+        let _ = self
+            .bot_api_json(
+                token,
+                "setMyName",
+                serde_json::json!({ "name": Self::clamp_chars(name.trim(), 64) }),
+            )
+            .await;
+        let profile = neuro_runtime::ops::agent_profile(config, alias);
+        if let Some(desc) = profile.description {
+            let _ = self
+                .bot_api_json(
+                    token,
+                    "setMyDescription",
+                    serde_json::json!({
+                        "description": Self::clamp_chars(desc.trim(), 512)
+                    }),
+                )
+                .await;
+        }
+        if let Some(short) = profile.short_description {
+            let _ = self
+                .bot_api_json(
+                    token,
+                    "setMyShortDescription",
+                    serde_json::json!({
+                        "short_description": Self::clamp_chars(short.trim(), 120)
+                    }),
+                )
+                .await;
+        }
+        if let Some(path) = profile.avatar_path
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("avatar.jpg")
+                .to_string();
+            let mime = Self::avatar_mime_for(&filename);
+            let _ = self
+                .set_profile_photo_on_token(token, bytes, &filename, &mime)
+                .await;
+        }
+    }
+
+    async fn set_profile_photo_on_token(
+        &self,
+        token: &str,
+        bytes: Vec<u8>,
+        filename: &str,
+        mime: &str,
+    ) -> anyhow::Result<()> {
+        let animated =
+            mime.starts_with("video/") || filename.to_ascii_lowercase().ends_with(".mp4");
+        let attach_name = "neuro_profile_photo";
+        let photo_json = if animated {
+            serde_json::json!({
+                "type": "animated",
+                "animation": format!("attach://{attach_name}"),
+                "main_frame_timestamp": 0.0,
+            })
+        } else {
+            serde_json::json!({
+                "type": "static",
+                "photo": format!("attach://{attach_name}"),
+            })
+        };
+        let form = reqwest::multipart::Form::new()
+            .text("photo", photo_json.to_string())
+            .part(
+                attach_name,
+                reqwest::multipart::Part::bytes(bytes)
+                    .file_name(filename.to_string())
+                    .mime_str(mime)?,
+            );
+        let resp = self
+            .http_client()
+            .post(self.api_url_for_token(token, "setMyProfilePhoto"))
+            .multipart(form)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let err = resp.text().await.unwrap_or_default();
+            anyhow::bail!("setMyProfilePhoto failed: {err}");
+        }
+        Ok(())
+    }
+
+    fn profile_api_token(
+        &self,
+        config: &neuro_config::schema::Config,
+        agent: &str,
+    ) -> Option<String> {
+        if let Some(t) = neuro_runtime::ops::dedicated_telegram_token(config, agent, &self.alias) {
+            return Some(t);
+        }
+        let active = neuro_runtime::ops::active_agent_alias(config, Some(self.alias.as_str()));
+        if active.as_deref() == Some(agent) {
+            Some(self.bot_token.clone())
+        } else {
+            None
+        }
+    }
+
+    async fn set_profile_text_on_token(
+        &self,
+        token: Option<&str>,
+        method: &str,
+        field: &str,
+        value: &str,
+    ) -> anyhow::Result<()> {
+        let token = token.unwrap_or(self.bot_token.as_str());
+        let _ = self
+            .bot_api_json(token, method, serde_json::json!({ field: value }))
+            .await?;
+        Ok(())
+    }
+
+    async fn restart_after_ops(&self, chat_id: &str, thread_id: Option<&str>) {
+        match neuro_runtime::ops::restart_neuro_async() {
+            Ok(m) => {
+                self.send_ops_text(chat_id, thread_id, &format!("🔄 {m}"))
+                    .await;
+            }
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn dedicated_child_id(
+        &self,
+        config: &neuro_config::schema::Config,
+        agent: &str,
+    ) -> anyhow::Result<(i64, String, String)> {
+        let token = neuro_runtime::ops::dedicated_telegram_token(config, agent, &self.alias)
+            .context("no dedicated bot token")?;
+        let (id, username) = self.get_me_for_token(&token).await?;
+        Ok((id, username, token))
+    }
+
+    async fn show_manage_card(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        message_id: i64,
+        agent: &str,
+    ) {
+        let lang = self.resolve_ui_language();
+        let Some(persist) = &self.persist else {
+            return;
+        };
+        let config = persist.read().clone();
+        let (username, restricted) = match self.dedicated_child_id(&config, agent).await {
+            Ok((id, username, _)) => {
+                let restricted = self
+                    .get_managed_bot_access_restricted(id)
+                    .await
+                    .unwrap_or(false);
+                (Some(username), restricted)
+            }
+            Err(_) => (None, false),
+        };
+        let page = neuro_runtime::agents_ui::build_manage_card(
+            agent,
+            username.as_deref(),
+            restricted,
+            lang,
+        );
+        self.show_agents_page(chat_id, thread_id, message_id, &page)
+            .await;
+    }
+
+    async fn unbind_dedicated(&self, agent: &str, chat_id: &str, thread_id: Option<&str>) {
+        let lang = self.resolve_ui_language();
+        let Some(persist) = &self.persist else {
+            return;
+        };
+        let mut config = persist.write().clone();
+        match neuro_runtime::ops::unbind_dedicated_telegram(&mut config, agent, &self.alias).await {
+            Ok(_) => {
+                *persist.write() = config;
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &neuro_runtime::agents_ui::ack_unbound(agent, lang),
+                )
+                .await;
+                self.restart_after_ops(chat_id, thread_id).await;
+            }
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn set_dedicated_access(
+        &self,
+        agent: &str,
+        restricted: bool,
+        chat_id: &str,
+        thread_id: Option<&str>,
+    ) {
+        let lang = self.resolve_ui_language();
+        let Some(persist) = &self.persist else {
+            return;
+        };
+        let config = persist.read().clone();
+        match self.dedicated_child_id(&config, agent).await {
+            Ok((id, _, _)) => match self.set_managed_bot_access_restricted(id, restricted).await {
+                Ok(()) => {
+                    let msg = if restricted {
+                        neuro_runtime::agents_ui::ack_restricted(lang)
+                    } else {
+                        neuro_runtime::agents_ui::ack_unrestricted(lang)
+                    };
+                    self.send_ops_text(chat_id, thread_id, &msg).await;
+                }
+                Err(e) => {
+                    self.send_ops_text(
+                        chat_id,
+                        thread_id,
+                        &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                    )
+                    .await;
+                }
+            },
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn rotate_dedicated_token(&self, agent: &str, chat_id: &str, thread_id: Option<&str>) {
+        let lang = self.resolve_ui_language();
+        let Some(persist) = &self.persist else {
+            return;
+        };
+        let config = persist.read().clone();
+        let child_id = match self.dedicated_child_id(&config, agent).await {
+            Ok((id, _, _)) => id,
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                )
+                .await;
+                return;
+            }
+        };
+        let new_token = match self.replace_managed_bot_token(child_id).await {
+            Ok(t) => t,
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                )
+                .await;
+                return;
+            }
+        };
+        let mut config = persist.write().clone();
+        match neuro_runtime::ops::set_dedicated_telegram_token(
+            &mut config,
+            agent,
+            &self.alias,
+            &new_token,
+        )
+        .await
+        {
+            Ok(_) => {
+                *persist.write() = config;
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &neuro_runtime::agents_ui::ack_rotated(lang),
+                )
+                .await;
+                self.restart_after_ops(chat_id, thread_id).await;
+            }
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn resolve_profile_target(&self, chat_id: &str) -> Option<String> {
+        if let Some(alias) = self
+            .pending_profile_target
+            .lock()
+            .await
+            .get(chat_id)
+            .cloned()
+            && !alias.is_empty()
+        {
+            return Some(alias);
+        }
+        if let Some(w) = self.pending_agent_wizard.lock().await.get(chat_id)
+            && !w.draft.target_alias.is_empty()
+        {
+            return Some(w.draft.target_alias.clone());
+        }
+        let persist = self.persist.as_ref()?;
+        neuro_runtime::ops::active_agent_alias(&persist.read(), Some(self.alias.as_str()))
     }
 
     fn is_telegram_username_char(ch: char) -> bool {
@@ -2049,6 +2968,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         Some(ChannelMessage {
             id: format!("telegram_{chat_id}_{message_id}"),
             sender: sender_identity,
+            sender_alt: Self::sender_alt_from_extract(&username, &sender_id),
             reply_target,
             content,
             channel: "telegram".into(),
@@ -2190,6 +3110,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             return None;
         }
 
+        if self.echo_voice_transcript_enabled() {
+            self.send_voice_transcript_preview(&chat_id, thread_id.as_deref(), text.trim())
+                .await;
+        }
+
         // Enter voice-chat mode so outgoing replies get a TTS voice note
         if let Ok(mut vc) = self.voice_chats.lock() {
             vc.insert(reply_target.clone());
@@ -2220,6 +3145,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         Some(ChannelMessage {
             id: format!("telegram_{chat_id}_{message_id}"),
             sender: sender_identity,
+            sender_alt: Self::sender_alt_from_extract(&username, &sender_id),
             reply_target,
             content,
             channel: "telegram".into(),
@@ -2256,6 +3182,59 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             username.clone()
         };
         (username, sender_id, sender_identity)
+    }
+
+    /// When `sender` is a username, expose the numeric Telegram id as `sender_alt`
+    /// so operator/allowlist checks can match either form from config.
+    fn sender_alt_from_extract(username: &str, sender_id: &Option<String>) -> Option<String> {
+        if username == "unknown" {
+            return None;
+        }
+        sender_id.clone().filter(|id| !id.is_empty())
+    }
+
+    fn telegram_inbound_message_id(channel_msg_id: &str) -> Option<i64> {
+        let rest = channel_msg_id.strip_prefix("telegram_")?;
+        let (_, msg_id) = rest.rsplit_once('_')?;
+        msg_id.parse().ok()
+    }
+
+    async fn delete_telegram_message(&self, chat_id: &str, message_id: i64) {
+        let response = self
+            .http_client()
+            .post(self.api_url("deleteMessage"))
+            .json(&serde_json::json!({
+                "chat_id": chat_id,
+                "message_id": message_id,
+            }))
+            .send()
+            .await;
+
+        if let Ok(resp) = response
+            && !resp.status().is_success()
+        {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            ::neuro_log::record!(
+                DEBUG,
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                    .with_attrs(::serde_json::json!({"status": status.to_string(), "body": body})),
+                "deleteMessage failed"
+            );
+        }
+    }
+
+    async fn delete_terminal_command_messages(
+        &self,
+        chat_id: &str,
+        confirm_message_id: i64,
+        source_message_id: Option<i64>,
+    ) {
+        self.delete_telegram_message(chat_id, confirm_message_id)
+            .await;
+        if let Some(source_id) = source_message_id {
+            self.delete_telegram_message(chat_id, source_id).await;
+        }
     }
 
     /// Build a forwarding attribution prefix from Telegram forward fields.
@@ -2497,6 +3476,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         Some(ChannelMessage {
             id: format!("telegram_{chat_id}_{message_id}"),
             sender: sender_identity,
+            sender_alt: Self::sender_alt_from_extract(&username, &sender_id),
             reply_target,
             content,
             channel: "telegram".into(),
@@ -2675,6 +3655,2386 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .replace('>', "&gt;")
             .replace('"', "&quot;")
             .replace('\'', "&#39;")
+    }
+
+    /// Read `channels.telegram.<alias>.echo_voice_transcript` from live config.
+    fn echo_voice_transcript_enabled(&self) -> bool {
+        self.persist
+            .as_ref()
+            .and_then(|p| {
+                p.read()
+                    .channels
+                    .telegram
+                    .get(&self.alias)
+                    .map(|c| c.echo_voice_transcript)
+            })
+            .unwrap_or(true)
+    }
+
+    async fn send_voice_transcript_preview(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        transcript: &str,
+    ) {
+        let body = format!("🎙️ <b>Расшифровка:</b>\n{}", Self::escape_html(transcript));
+        self.send_ops_text(chat_id, thread_id, &body).await;
+    }
+
+    fn settings_ui_payload(settings: &neuro_runtime::ops::OpsSettings) -> String {
+        let body = serde_json::json!({
+            "text": neuro_runtime::ops::format_settings_text(settings),
+            "reply_markup": neuro_runtime::ops::settings_inline_keyboard(settings),
+        });
+        format!("{NEURO_TG_UI_PREFIX}{body}")
+    }
+
+    fn task_ui_payload(page: &neuro_runtime::cron::CronTaskPage) -> String {
+        let body = serde_json::json!({
+            "text": page.text,
+            "reply_markup": page.keyboard,
+        });
+        format!("{NEURO_TG_UI_PREFIX}{body}")
+    }
+
+    fn knopka_ui_payload(page: &neuro_runtime::knopka_ui::KnopkaPage) -> String {
+        let body = serde_json::json!({
+            "text": page.text,
+            "reply_markup": page.keyboard,
+        });
+        format!("{NEURO_TG_UI_PREFIX}{body}")
+    }
+
+    fn agents_ui_payload(page: &neuro_runtime::agents_ui::AgentsPage) -> String {
+        let body = serde_json::json!({
+            "text": page.text,
+            "reply_markup": page.keyboard,
+        });
+        format!("{NEURO_TG_UI_PREFIX}{body}")
+    }
+
+    /// Resolve the current bot UI language from the live config (defaults when
+    /// no persist handle).
+    fn resolve_ui_language(&self) -> neuro_config::schema::BotUiLanguage {
+        self.persist
+            .as_ref()
+            .map(|p| {
+                neuro_runtime::telegram_ui::resolve_language(&p.read(), Some(self.alias.as_str()))
+            })
+            .unwrap_or_default()
+    }
+
+    async fn send_agents_page(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        page: &neuro_runtime::agents_ui::AgentsPage,
+    ) {
+        let payload = Self::agents_ui_payload(page);
+        let mut sm = SendMessage::new(&payload, chat_id);
+        if let Some(tid) = thread_id {
+            sm = sm.in_thread(Some(tid.to_string()));
+        }
+        let _ = self.send(&sm).await;
+    }
+
+    async fn edit_agents_page(
+        &self,
+        chat_id: &str,
+        message_id: i64,
+        page: &neuro_runtime::agents_ui::AgentsPage,
+    ) {
+        self.edit_ui_page(chat_id, message_id, &page.text, &page.keyboard)
+            .await;
+    }
+
+    async fn send_mcp_oauth_link(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        start: &neuro_tools::mcp_oauth::McpLoginStart,
+    ) {
+        let hint = if start.uses_loopback {
+            "\n\n⚠️ Нет <code>mcp.oauth_public_base_url</code> — редирект на localhost этой машины. Для входа с телефона задай публичный HTTPS origin gateway."
+        } else {
+            "\n\nПосле входа тулы подхватятся на следующем ходе — рестарт не нужен."
+        };
+        self.send_ops_text(
+            chat_id,
+            thread_id,
+            &format!(
+                "🔗 Войди в MCP <code>{}</code>:\n\n<a href=\"{}\">Открыть вход</a>{}",
+                Self::escape_html(&start.server),
+                Self::escape_html(&start.authorize_url),
+                hint
+            ),
+        )
+        .await;
+    }
+
+    async fn handle_mcp_slash(&self, arg: Option<&str>, chat_id: &str, thread_id: Option<&str>) {
+        let Some(persist) = &self.persist else {
+            self.send_ops_text(
+                chat_id,
+                thread_id,
+                "⚠️ /mcp unavailable (no live config handle).",
+            )
+            .await;
+            return;
+        };
+        let focus = arg.map(str::trim).filter(|s| !s.is_empty());
+
+        if let Some(name) = focus {
+            self.send_ops_text(
+                chat_id,
+                thread_id,
+                &format!("⏳ Подключаю MCP <code>{}</code>…", Self::escape_html(name)),
+            )
+            .await;
+            let mut config = persist.write().clone();
+            let agent = neuro_runtime::ops::active_agent_alias(&config, Some(self.alias.as_str()))
+                .unwrap_or_else(|| self.alias.clone());
+            match neuro_runtime::ops::ensure_mcp_server(&mut config, name).await {
+                Ok(canonical) => {
+                    let uses_oauth = neuro_runtime::ops::mcp_server_uses_oauth(&config, &canonical);
+                    if uses_oauth {
+                        match neuro_runtime::ops::connect_mcp_oauth(
+                            &mut config,
+                            Some(&agent),
+                            &canonical,
+                        )
+                        .await
+                        {
+                            Ok(start) => {
+                                *persist.write() = config;
+                                self.send_mcp_oauth_link(chat_id, thread_id, &start).await;
+                            }
+                            Err(e) => {
+                                self.send_ops_text(
+                                    chat_id,
+                                    thread_id,
+                                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                                )
+                                .await;
+                            }
+                        }
+                    } else {
+                        match neuro_runtime::ops::set_agent_mcp_server_grant(
+                            &mut config,
+                            &agent,
+                            &canonical,
+                            true,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                *persist.write() = config;
+                            }
+                            Err(e) => {
+                                self.send_ops_text(
+                                    chat_id,
+                                    thread_id,
+                                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.send_ops_text(
+                        chat_id,
+                        thread_id,
+                        &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                    )
+                    .await;
+                }
+            }
+        }
+
+        let config = persist.read().clone();
+        let agent = neuro_runtime::ops::active_agent_alias(&config, Some(self.alias.as_str()))
+            .unwrap_or_else(|| self.alias.clone());
+        if let Some(page) = self.mcp_card_page(&agent, Some(chat_id)).await {
+            self.send_agents_page(chat_id, thread_id, &page).await;
+        }
+    }
+
+    async fn mcp_card_page(
+        &self,
+        alias: &str,
+        user_id: Option<&str>,
+    ) -> Option<neuro_runtime::agents_ui::AgentsPage> {
+        let persist = self.persist.as_ref()?;
+        let config = persist.read().clone();
+        if !config.agents.contains_key(alias) {
+            return None;
+        }
+        let mut rows = neuro_runtime::ops::mcp_server_rows(&config, alias).await;
+        if let Some(uid) = user_id {
+            for row in &mut rows {
+                if row.needs_secret {
+                    row.secret_miniapp_url = neuro_runtime::ops::mcp_key_connect_url(
+                        &config,
+                        alias,
+                        &row.name,
+                        &self.alias,
+                        uid,
+                    );
+                }
+            }
+        }
+        Some(neuro_runtime::agents_ui::build_mcp_card(
+            alias,
+            &rows,
+            self.resolve_ui_language(),
+        ))
+    }
+
+    async fn show_mcp_page(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        message_id: i64,
+        alias: &str,
+        user_id: Option<&str>,
+    ) {
+        if !self
+            .persist
+            .as_ref()
+            .is_some_and(|p| p.read().agents.contains_key(alias))
+        {
+            self.send_ops_text(chat_id, thread_id, "⚠️ Unknown agent")
+                .await;
+            return;
+        }
+        let Some(page) = self.mcp_card_page(alias, user_id).await else {
+            return;
+        };
+        self.show_agents_page(chat_id, thread_id, message_id, &page)
+            .await;
+    }
+
+    /// Build and send the `/agents` list card.
+    async fn send_agents_list(&self, chat_id: &str, thread_id: Option<&str>) {
+        let Some(page) = self.agents_list_page().await else {
+            self.send_ops_text(
+                chat_id,
+                thread_id,
+                "⚠️ /agents unavailable (no live config handle).",
+            )
+            .await;
+            return;
+        };
+        self.send_agents_page(chat_id, thread_id, &page).await;
+    }
+
+    async fn agents_list_page(&self) -> Option<neuro_runtime::agents_ui::AgentsPage> {
+        let persist = self.persist.as_ref()?;
+        let config = persist.read().clone();
+        let lang = neuro_runtime::telegram_ui::resolve_language(&config, Some(self.alias.as_str()));
+        let agents = neuro_runtime::ops::agents_snapshot(&config, Some(self.alias.as_str()));
+        let dedicated = neuro_runtime::ops::is_dedicated_telegram_channel(&config, &self.alias);
+        Some(neuro_runtime::agents_ui::build_agents_list_with(
+            &agents,
+            lang,
+            neuro_runtime::agents_ui::AgentsListOpts {
+                allow_activate: !dedicated,
+            },
+        ))
+    }
+
+    fn knopka_help_keyboard(lang: neuro_config::schema::BotUiLanguage) -> serde_json::Value {
+        let back = match lang {
+            neuro_config::schema::BotUiLanguage::Ru => "◀️ К кнопкам",
+            neuro_config::schema::BotUiLanguage::Uk => "◀️ До кнопок",
+            neuro_config::schema::BotUiLanguage::En => "◀️ Back to buttons",
+        };
+        serde_json::json!({
+            "inline_keyboard": [[{
+                "text": back,
+                "callback_data": "knopka:menu:0",
+            }]]
+        })
+    }
+
+    async fn send_task_page(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        page: &neuro_runtime::cron::CronTaskPage,
+    ) {
+        let payload = Self::task_ui_payload(page);
+        let mut sm = SendMessage::new(&payload, chat_id);
+        if let Some(tid) = thread_id {
+            sm = sm.in_thread(Some(tid.to_string()));
+        }
+        let _ = self.send(&sm).await;
+    }
+
+    async fn edit_task_page(
+        &self,
+        chat_id: &str,
+        message_id: i64,
+        page: &neuro_runtime::cron::CronTaskPage,
+    ) {
+        self.edit_ui_page(chat_id, message_id, &page.text, &page.keyboard)
+            .await;
+    }
+
+    async fn edit_knopka_page(
+        &self,
+        chat_id: &str,
+        message_id: i64,
+        page: &neuro_runtime::knopka_ui::KnopkaPage,
+    ) {
+        self.edit_ui_page(chat_id, message_id, &page.text, &page.keyboard)
+            .await;
+    }
+
+    async fn edit_ui_page(
+        &self,
+        chat_id: &str,
+        message_id: i64,
+        text: &str,
+        keyboard: &serde_json::Value,
+    ) {
+        let body = serde_json::json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "reply_markup": keyboard,
+        });
+        let _ = self
+            .http_client()
+            .post(self.api_url("editMessageText"))
+            .json(&body)
+            .send()
+            .await;
+    }
+
+    async fn send_knopka_page(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        page: &neuro_runtime::knopka_ui::KnopkaPage,
+    ) {
+        let payload = Self::knopka_ui_payload(page);
+        let mut sm = SendMessage::new(&payload, chat_id);
+        if let Some(tid) = thread_id {
+            sm = sm.in_thread(Some(tid.to_string()));
+        }
+        let _ = self.send(&sm).await;
+    }
+
+    async fn send_ops_text(&self, chat_id: &str, thread_id: Option<&str>, text: &str) {
+        let _ = self.send_ops_text_id(chat_id, thread_id, text).await;
+    }
+
+    async fn send_ops_text_id(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        text: &str,
+    ) -> Option<i64> {
+        let mut body = serde_json::json!({
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+        });
+        if let Some(tid) = thread_id {
+            body["message_thread_id"] = serde_json::Value::String(tid.to_string());
+        }
+        let resp = match self
+            .http_client()
+            .post(self.api_url("sendMessage"))
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                ::neuro_log::record!(
+                    WARN,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                        .with_outcome(::neuro_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"error": neuro_runtime::security::scrub(&format!("{e}"))})),
+                    "send_ops_text failed"
+                );
+                return None;
+            }
+        };
+        let json: serde_json::Value = match resp.json().await {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
+        if json.get("ok") != Some(&serde_json::Value::Bool(true)) {
+            ::neuro_log::record!(
+                WARN,
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                    .with_outcome(::neuro_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"response": json})),
+                "send_ops_text telegram rejected"
+            );
+            return None;
+        }
+        json.get("result")?
+            .get("message_id")
+            .and_then(serde_json::Value::as_i64)
+    }
+
+    async fn edit_ops_text(&self, chat_id: &str, message_id: i64, text: &str) -> bool {
+        let body = serde_json::json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "parse_mode": "HTML",
+        });
+        let Ok(resp) = self
+            .http_client()
+            .post(self.api_url("editMessageText"))
+            .json(&body)
+            .send()
+            .await
+        else {
+            return false;
+        };
+        match Self::classify_edit_message_response(resp).await {
+            EditMessageResult::Success | EditMessageResult::NotModified => true,
+            EditMessageResult::Failed(_) => false,
+        }
+    }
+
+    async fn publish_update_card(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        message_id: Option<i64>,
+        text: &str,
+    ) -> Option<i64> {
+        if let Some(id) = message_id
+            && self.edit_ops_text(chat_id, id, text).await
+        {
+            return Some(id);
+        }
+        self.send_ops_text_id(chat_id, thread_id, text).await
+    }
+
+    async fn handle_update_slash(&self, check_only: bool, chat_id: &str, thread_id: Option<&str>) {
+        use neuro_runtime::ops::{
+            PendingUpdateNotice, SelfUpdateOutcome, run_cli_self_update_with_progress,
+            save_pending_update_notice,
+        };
+        use neuro_runtime::telegram_ui::{UpdateCardState, format_update_card};
+
+        let lang = self.bot_ui_language();
+        let mut card = UpdateCardState::checking();
+        let mut message_id = self
+            .send_ops_text_id(chat_id, thread_id, &format_update_card(lang, &card))
+            .await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = neuro_spawn::spawn!(async move {
+            run_cli_self_update_with_progress(check_only, move |ev| {
+                let _ = tx.send(ev);
+            })
+            .await
+        });
+
+        while let Some(ev) = rx.recv().await {
+            card.apply_event(&ev, check_only);
+            message_id = self
+                .publish_update_card(
+                    chat_id,
+                    thread_id,
+                    message_id,
+                    &format_update_card(lang, &card),
+                )
+                .await;
+        }
+
+        let outcome = match worker.await {
+            Ok(outcome) => outcome,
+            Err(e) => SelfUpdateOutcome::Failed {
+                error: e.to_string(),
+            },
+        };
+
+        match outcome {
+            SelfUpdateOutcome::AlreadyCurrent { .. } | SelfUpdateOutcome::CheckAvailable { .. } => {
+                message_id = self
+                    .publish_update_card(
+                        chat_id,
+                        thread_id,
+                        message_id,
+                        &format_update_card(lang, &card),
+                    )
+                    .await;
+                let _ = message_id;
+            }
+            SelfUpdateOutcome::Failed { error } => {
+                if !card.failed {
+                    card.mark_failed(&error);
+                }
+                let _ = self
+                    .publish_update_card(
+                        chat_id,
+                        thread_id,
+                        message_id,
+                        &format_update_card(lang, &card),
+                    )
+                    .await;
+            }
+            SelfUpdateOutcome::Applied { from, to } => {
+                card.from = Some(from.clone());
+                card.to = Some(to.clone());
+                card.mark_restarting();
+                message_id = self
+                    .publish_update_card(
+                        chat_id,
+                        thread_id,
+                        message_id,
+                        &format_update_card(lang, &card),
+                    )
+                    .await;
+
+                if let Some(persist) = &self.persist {
+                    let config = persist.read().clone();
+                    let notice = PendingUpdateNotice {
+                        from,
+                        to,
+                        chat_id: chat_id.to_string(),
+                        thread_id: thread_id.map(str::to_string),
+                        message_id: message_id.unwrap_or(0),
+                        channel_alias: self.alias.clone(),
+                        created_at_epoch: chrono::Utc::now().timestamp(),
+                    };
+                    if let Err(e) = save_pending_update_notice(&config, &notice) {
+                        ::neuro_log::record!(
+                            WARN,
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({"error": e.to_string()})),
+                            "failed to persist pending update notice"
+                        );
+                    }
+                }
+
+                if let Err(e) = neuro_runtime::ops::restart_neuro_async() {
+                    card.mark_failed(&e.to_string());
+                    let _ = self
+                        .publish_update_card(
+                            chat_id,
+                            thread_id,
+                            message_id,
+                            &format_update_card(lang, &card),
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn announce_pending_update(&self) {
+        use neuro_runtime::telegram_ui::{UpdateCardState, format_update_card};
+
+        let Some(persist) = &self.persist else {
+            return;
+        };
+        let config = persist.read().clone();
+        let Some(notice) = neuro_runtime::ops::take_pending_update_notice(&config, &self.alias)
+        else {
+            return;
+        };
+
+        let lang = self.bot_ui_language();
+        let running = env!("CARGO_PKG_VERSION").trim_start_matches('v');
+        let expected = notice.to.trim_start_matches('v');
+        let mut card = UpdateCardState::checking();
+        card.from = Some(notice.from.clone());
+        card.to = Some(notice.to.clone());
+        if running == expected {
+            card.mark_applied();
+        } else {
+            card.mark_not_applied(running);
+        }
+        let text = format_update_card(lang, &card);
+        let edited = notice.message_id > 0
+            && self
+                .edit_ops_text(&notice.chat_id, notice.message_id, &text)
+                .await;
+        if !edited {
+            self.send_ops_text(&notice.chat_id, notice.thread_id.as_deref(), &text)
+                .await;
+        }
+    }
+
+    async fn handle_ops_slash_command(
+        &self,
+        content: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+    ) -> bool {
+        let trimmed = content.trim();
+        let mut parts = trimmed.split_whitespace();
+        let cmd = parts
+            .next()
+            .map(|c| c.split('@').next().unwrap_or(c).to_ascii_lowercase())
+            .unwrap_or_default();
+
+        match cmd.as_str() {
+            "/settings" => {
+                let key = parts.next().map(str::to_ascii_lowercase);
+                let value = parts
+                    .next()
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_else(|| "toggle".into());
+                let Some(persist) = &self.persist else {
+                    self.send_ops_text(
+                        chat_id,
+                        thread_id,
+                        "⚠️ Settings unavailable (no live config handle).",
+                    )
+                    .await;
+                    return true;
+                };
+                let mut config = persist.write().clone();
+                let settings = if let Some(key) = key {
+                    match neuro_runtime::ops::apply_setting_for_telegram(
+                        &mut config,
+                        &key,
+                        &value,
+                        Some(self.alias.as_str()),
+                    )
+                    .await
+                    {
+                        Ok(s) => {
+                            *persist.write() = config;
+                            if key == "bot_lang" {
+                                self.register_bot_commands().await;
+                            }
+                            s
+                        }
+                        Err(e) => {
+                            self.send_ops_text(
+                                chat_id,
+                                thread_id,
+                                &format!(
+                                    "⚠️ Settings error: {}",
+                                    Self::escape_html(&e.to_string())
+                                ),
+                            )
+                            .await;
+                            return true;
+                        }
+                    }
+                } else {
+                    neuro_runtime::ops::settings_snapshot_for_telegram(
+                        &config,
+                        "",
+                        Some(self.alias.as_str()),
+                    )
+                };
+                let payload = Self::settings_ui_payload(&settings);
+                let _ = self.send(&SendMessage::new(&payload, chat_id)).await;
+                true
+            }
+            "/restart" => {
+                let arg = parts.next().map(str::to_ascii_lowercase);
+                let full = matches!(arg.as_deref(), Some("--full") | Some("full") | Some("-f"));
+                let msg = if full {
+                    match neuro_runtime::ops::restart_host_async() {
+                        Ok(m) => format!("🔁 {m}"),
+                        Err(e) => format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                    }
+                } else {
+                    match neuro_runtime::ops::restart_neuro_async() {
+                        Ok(m) => format!("🔄 {m}"),
+                        Err(e) => format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                    }
+                };
+                self.send_ops_text(chat_id, thread_id, &msg).await;
+                true
+            }
+            "/update" => {
+                let sub = parts.next().map(str::to_ascii_lowercase);
+                let check_only = matches!(sub.as_deref(), Some("check"));
+                self.handle_update_slash(check_only, chat_id, thread_id)
+                    .await;
+                true
+            }
+            "/stat" | "/stats" | "/usage" => {
+                let Some(persist) = &self.persist else {
+                    self.send_ops_text(chat_id, thread_id, "⚠️ Stats unavailable.")
+                        .await;
+                    return true;
+                };
+                let config = persist.read().clone();
+                let lang = neuro_runtime::telegram_ui::resolve_language(
+                    &config,
+                    Some(self.alias.as_str()),
+                );
+                let report = neuro_runtime::ops::format_telegram_stat_report(&config, lang).await;
+                self.send_ops_text(chat_id, thread_id, &report).await;
+                true
+            }
+            "/help" => {
+                let lang = self.bot_ui_language();
+                let text = neuro_runtime::telegram_ui::format_help(lang);
+                self.send_ops_text(chat_id, thread_id, &text).await;
+                true
+            }
+            "/task" | "/tasks" => {
+                let Some(persist) = &self.persist else {
+                    self.send_ops_text(
+                        chat_id,
+                        thread_id,
+                        "⚠️ /task unavailable (no live config handle).",
+                    )
+                    .await;
+                    return true;
+                };
+                let config = persist.read().clone();
+                let lang = neuro_runtime::telegram_ui::resolve_language(
+                    &config,
+                    Some(self.alias.as_str()),
+                );
+                match neuro_runtime::cron::cron_task_page_with_ai(&config, lang, 0).await {
+                    Ok(page) => self.send_task_page(chat_id, thread_id, &page).await,
+                    Err(e) => {
+                        self.send_ops_text(
+                            chat_id,
+                            thread_id,
+                            &format!("⚠️ /task error: {}", Self::escape_html(&e.to_string())),
+                        )
+                        .await;
+                    }
+                }
+                true
+            }
+            "/knopka" => {
+                let Some(workspace_dir) = &self.workspace_dir else {
+                    self.send_ops_text(
+                        chat_id,
+                        thread_id,
+                        "⚠️ /knopka unavailable (workspace not configured).",
+                    )
+                    .await;
+                    return true;
+                };
+                let allow_scripts = self
+                    .persist
+                    .as_ref()
+                    .map(|p| p.read().skills.allow_scripts)
+                    .unwrap_or(false);
+                let lang = self.bot_ui_language();
+                let skills = neuro_runtime::knopka_ui::load_user_workspace_skills(
+                    workspace_dir,
+                    allow_scripts,
+                );
+                let page = neuro_runtime::knopka_ui::build_knopka_page(&skills, lang, 0);
+                self.send_knopka_page(chat_id, thread_id, &page).await;
+                true
+            }
+            "/agents" => {
+                // Starting the /agents flow drops any half-finished wizard for
+                // this chat so the operator gets a clean list.
+                self.pending_agent_wizard.lock().await.remove(chat_id);
+                self.send_agents_list(chat_id, thread_id).await;
+                true
+            }
+            "/mcp" | "/mcp_login" => {
+                self.handle_mcp_slash(parts.next(), chat_id, thread_id)
+                    .await;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    async fn handle_settings_callback(
+        &self,
+        cb: &serde_json::Value,
+        cb_id: &str,
+        cb_data: &str,
+    ) -> bool {
+        let Some(rest) = cb_data.strip_prefix("settings:") else {
+            return false;
+        };
+        let (key, value) = rest
+            .split_once(':')
+            .map_or((rest, "toggle"), |(k, v)| (k, v));
+
+        let answer = |text: &str| {
+            let body = serde_json::json!({
+                "callback_query_id": cb_id,
+                "text": text,
+            });
+            let client = self.http_client();
+            let url = self.api_url("answerCallbackQuery");
+            async move {
+                let _ = client.post(url).json(&body).send().await;
+            }
+        };
+
+        let Some(persist) = &self.persist else {
+            answer("No config").await;
+            return true;
+        };
+
+        let mut config = persist.write().clone();
+        let settings = match neuro_runtime::ops::apply_setting_for_telegram(
+            &mut config,
+            key,
+            value,
+            Some(self.alias.as_str()),
+        )
+        .await
+        {
+            Ok(s) => {
+                if key != "refresh" {
+                    *persist.write() = config;
+                }
+                if key == "bot_lang" {
+                    self.register_bot_commands().await;
+                }
+                s
+            }
+            Err(e) => {
+                answer(&format!("Error: {e}")).await;
+                return true;
+            }
+        };
+
+        answer("Updated").await;
+
+        // Refresh the settings card in-place when we have the message id.
+        if let Some(msg) = cb.get("message") {
+            let chat_id = msg
+                .get("chat")
+                .and_then(|c| c.get("id"))
+                .and_then(|id| {
+                    id.as_i64()
+                        .map(|n| n.to_string())
+                        .or_else(|| id.as_str().map(str::to_string))
+                })
+                .unwrap_or_default();
+            let message_id = msg.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0);
+            if !chat_id.is_empty() && message_id != 0 {
+                let body = serde_json::json!({
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": neuro_runtime::ops::format_settings_text(&settings),
+                    "parse_mode": "HTML",
+                    "reply_markup": neuro_runtime::ops::settings_inline_keyboard(&settings),
+                });
+                let _ = self
+                    .http_client()
+                    .post(self.api_url("editMessageText"))
+                    .json(&body)
+                    .send()
+                    .await;
+            }
+        }
+        true
+    }
+
+    async fn handle_task_callback(
+        &self,
+        cb: &serde_json::Value,
+        cb_id: &str,
+        cb_data: &str,
+    ) -> bool {
+        let Some(nav) = neuro_runtime::cron::parse_task_callback(cb_data) else {
+            return false;
+        };
+
+        let answer = |text: &str| {
+            let body = serde_json::json!({
+                "callback_query_id": cb_id,
+                "text": text,
+            });
+            let client = self.http_client();
+            let url = self.api_url("answerCallbackQuery");
+            async move {
+                let _ = client.post(url).json(&body).send().await;
+            }
+        };
+
+        let Some(persist) = &self.persist else {
+            answer("No config").await;
+            return true;
+        };
+
+        let config = persist.read().clone();
+        let lang = neuro_runtime::telegram_ui::resolve_language(&config, Some(self.alias.as_str()));
+
+        let page_result = match nav {
+            neuro_runtime::cron::TaskNav::Refresh => {
+                neuro_runtime::cron::cron_task_page_with_ai(&config, lang, 0).await
+            }
+            neuro_runtime::cron::TaskNav::Goto(p) => {
+                neuro_runtime::cron::cron_task_page_from_config(&config, lang, p, None)
+            }
+        };
+
+        let page = match page_result {
+            Ok(p) => p,
+            Err(e) => {
+                answer(&format!("Error: {e}")).await;
+                return true;
+            }
+        };
+
+        answer("OK").await;
+
+        if let Some(msg) = cb.get("message") {
+            let chat_id = msg
+                .get("chat")
+                .and_then(|c| c.get("id"))
+                .and_then(|id| {
+                    id.as_i64()
+                        .map(|n| n.to_string())
+                        .or_else(|| id.as_str().map(str::to_string))
+                })
+                .unwrap_or_default();
+            let message_id = msg.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0);
+            if !chat_id.is_empty() && message_id != 0 {
+                self.edit_task_page(&chat_id, message_id, &page).await;
+            }
+        }
+        true
+    }
+
+    async fn handle_knopka_callback(
+        &self,
+        cb: &serde_json::Value,
+        cb_id: &str,
+        cb_data: &str,
+        tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
+    ) -> bool {
+        let Some(action) = neuro_runtime::knopka_ui::parse_knopka_callback(cb_data) else {
+            return false;
+        };
+
+        let answer = |text: &str| {
+            let body = serde_json::json!({
+                "callback_query_id": cb_id,
+                "text": text,
+            });
+            let client = self.http_client();
+            let url = self.api_url("answerCallbackQuery");
+            async move {
+                let _ = client.post(url).json(&body).send().await;
+            }
+        };
+
+        let Some(workspace_dir) = &self.workspace_dir else {
+            answer("No workspace").await;
+            return true;
+        };
+
+        let allow_scripts = self
+            .persist
+            .as_ref()
+            .map(|p| p.read().skills.allow_scripts)
+            .unwrap_or(false);
+        let lang = self
+            .persist
+            .as_ref()
+            .map(|p| {
+                neuro_runtime::telegram_ui::resolve_language(&p.read(), Some(self.alias.as_str()))
+            })
+            .unwrap_or_default();
+
+        let skills =
+            neuro_runtime::knopka_ui::load_user_workspace_skills(workspace_dir, allow_scripts);
+
+        match action {
+            neuro_runtime::knopka_ui::KnopkaAction::RunSkill(slug) => {
+                let Some(skill) = neuro_runtime::knopka_ui::find_skill_by_slug(&skills, &slug)
+                else {
+                    answer("Skill not found").await;
+                    return true;
+                };
+                let content = neuro_runtime::knopka_ui::skill_invoke_content(skill);
+                answer(&skill.name).await;
+                if let Some(msg) =
+                    Self::channel_message_from_callback_query(cb, &self.alias, content)
+                {
+                    let _ = tx.send(msg).await;
+                }
+                true
+            }
+            neuro_runtime::knopka_ui::KnopkaAction::ShowHelp => {
+                answer("OK").await;
+                if let Some(message) = cb.get("message") {
+                    let chat_id = message
+                        .get("chat")
+                        .and_then(|c| c.get("id"))
+                        .and_then(|id| {
+                            id.as_i64()
+                                .map(|n| n.to_string())
+                                .or_else(|| id.as_str().map(str::to_string))
+                        })
+                        .unwrap_or_default();
+                    let message_id = message
+                        .get("message_id")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    if !chat_id.is_empty() && message_id != 0 {
+                        let body = serde_json::json!({
+                            "chat_id": chat_id,
+                            "message_id": message_id,
+                            "text": neuro_runtime::knopka_ui::format_knopka_help(lang),
+                            "parse_mode": "HTML",
+                            "reply_markup": Self::knopka_help_keyboard(lang),
+                        });
+                        let _ = self
+                            .http_client()
+                            .post(self.api_url("editMessageText"))
+                            .json(&body)
+                            .send()
+                            .await;
+                    }
+                }
+                true
+            }
+            neuro_runtime::knopka_ui::KnopkaAction::Menu(page)
+            | neuro_runtime::knopka_ui::KnopkaAction::NextPage(page)
+            | neuro_runtime::knopka_ui::KnopkaAction::PrevPage(page) => {
+                answer("OK").await;
+                let page = neuro_runtime::knopka_ui::build_knopka_page(&skills, lang, page);
+                if let Some(message) = cb.get("message") {
+                    let chat_id = message
+                        .get("chat")
+                        .and_then(|c| c.get("id"))
+                        .and_then(|id| {
+                            id.as_i64()
+                                .map(|n| n.to_string())
+                                .or_else(|| id.as_str().map(str::to_string))
+                        })
+                        .unwrap_or_default();
+                    let message_id = message
+                        .get("message_id")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    if !chat_id.is_empty() && message_id != 0 {
+                        self.edit_knopka_page(&chat_id, message_id, &page).await;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// Resolve `(chat_id, message_id)` from an inline-keyboard callback query.
+    fn callback_chat_and_message(cb: &serde_json::Value) -> (String, i64) {
+        let message = cb.get("message");
+        let chat_id = message
+            .and_then(|m| m.get("chat"))
+            .and_then(|c| c.get("id"))
+            .and_then(|id| {
+                id.as_i64()
+                    .map(|n| n.to_string())
+                    .or_else(|| id.as_str().map(str::to_string))
+            })
+            .unwrap_or_default();
+        let message_id = message
+            .and_then(|m| m.get("message_id"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        (chat_id, message_id)
+    }
+
+    fn callback_thread(cb: &serde_json::Value) -> Option<String> {
+        cb.get("message")
+            .and_then(|m| m.get("message_thread_id"))
+            .and_then(serde_json::Value::as_i64)
+            .map(|n| n.to_string())
+    }
+
+    /// Show an `/agents` page: edit the existing card in place when a message id
+    /// is known, otherwise send a fresh card.
+    async fn show_agents_page(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        message_id: i64,
+        page: &neuro_runtime::agents_ui::AgentsPage,
+    ) {
+        if message_id != 0 {
+            self.edit_agents_page(chat_id, message_id, page).await;
+        } else {
+            self.send_agents_page(chat_id, thread_id, page).await;
+        }
+    }
+
+    /// Route an `agents:*` inline-keyboard tap. Returns `true` when handled.
+    async fn handle_agents_callback(
+        &self,
+        cb: &serde_json::Value,
+        cb_id: &str,
+        cb_data: &str,
+    ) -> bool {
+        use neuro_runtime::agents_ui::{self, AgentWizard, AgentsAction, WizardStep};
+
+        let Some(action) = agents_ui::parse_agents_callback(cb_data) else {
+            return false;
+        };
+
+        let answer = |text: &str| {
+            let body = serde_json::json!({ "callback_query_id": cb_id, "text": text });
+            let client = self.http_client();
+            let url = self.api_url("answerCallbackQuery");
+            async move {
+                let _ = client.post(url).json(&body).send().await;
+            }
+        };
+
+        let Some(persist) = &self.persist else {
+            answer("No config").await;
+            return true;
+        };
+
+        let (chat_id, message_id) = Self::callback_chat_and_message(cb);
+        let thread_id = Self::callback_thread(cb);
+        let lang = self.resolve_ui_language();
+        let user_id = Self::callback_from_id(cb);
+
+        match action {
+            AgentsAction::List => {
+                answer("OK").await;
+                self.pending_bind
+                    .lock()
+                    .await
+                    .retain(|_, p| p.chat_id != chat_id);
+                self.pending_profile_target.lock().await.remove(&chat_id);
+                if let Some(page) = self.agents_list_page().await {
+                    self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                        .await;
+                }
+            }
+            AgentsAction::Card(alias) => {
+                answer("OK").await;
+                self.show_agent_card(
+                    &chat_id,
+                    thread_id.as_deref(),
+                    message_id,
+                    &alias,
+                    Self::callback_from_id(cb).as_deref(),
+                )
+                .await;
+            }
+            AgentsAction::New => {
+                self.pending_agent_wizard
+                    .lock()
+                    .await
+                    .insert(chat_id.clone(), AgentWizard::new_agent());
+                answer("OK").await;
+                let page = agents_ui::kind_card(lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::KindDedicated | AgentsAction::KindInteractive => {
+                let dedicated = matches!(action, AgentsAction::KindDedicated);
+                {
+                    let mut g = self.pending_agent_wizard.lock().await;
+                    if let Some(w) = g.get_mut(&chat_id) {
+                        w.draft.dedicated = Some(dedicated);
+                        w.step = WizardStep::AwaitName;
+                    } else {
+                        g.insert(
+                            chat_id.clone(),
+                            AgentWizard {
+                                step: WizardStep::AwaitName,
+                                draft: neuro_runtime::agents_ui::NewAgentDraft {
+                                    dedicated: Some(dedicated),
+                                    ..Default::default()
+                                },
+                            },
+                        );
+                    }
+                }
+                answer("OK").await;
+                let page = agents_ui::prompt_name(lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::Activate(alias) => {
+                answer("…").await;
+                self.pending_agent_wizard.lock().await.remove(&chat_id);
+                let dedicated_owner = {
+                    let cfg = persist.read();
+                    self.is_dedicated_self(&cfg).then(|| {
+                        neuro_runtime::ops::active_agent_alias(&cfg, Some(self.alias.as_str()))
+                            .unwrap_or_else(|| self.alias.clone())
+                    })
+                };
+                if let Some(owner) = dedicated_owner {
+                    if alias != owner {
+                        self.send_ops_text(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            &agents_ui::err_dedicated_activate(&owner, lang),
+                        )
+                        .await;
+                        return true;
+                    }
+                    self.send_ops_text(
+                        &chat_id,
+                        thread_id.as_deref(),
+                        &agents_ui::ack_activated(&alias, lang),
+                    )
+                    .await;
+                    return true;
+                }
+                self.activate_agent(&alias, &chat_id, thread_id.as_deref())
+                    .await;
+            }
+            AgentsAction::Manage(alias) => {
+                answer("OK").await;
+                self.show_manage_card(&chat_id, thread_id.as_deref(), message_id, &alias)
+                    .await;
+            }
+            AgentsAction::Unbind(alias) => {
+                answer("…").await;
+                self.unbind_dedicated(&alias, &chat_id, thread_id.as_deref())
+                    .await;
+            }
+            AgentsAction::RestrictAccess(alias) => {
+                answer("…").await;
+                self.set_dedicated_access(&alias, true, &chat_id, thread_id.as_deref())
+                    .await;
+            }
+            AgentsAction::UnrestrictAccess(alias) => {
+                answer("…").await;
+                self.set_dedicated_access(&alias, false, &chat_id, thread_id.as_deref())
+                    .await;
+            }
+            AgentsAction::RotateToken(alias) => {
+                answer("…").await;
+                self.rotate_dedicated_token(&alias, &chat_id, thread_id.as_deref())
+                    .await;
+            }
+            AgentsAction::Assign(alias) => {
+                answer("…").await;
+                let pending = self.pending_unassigned.lock().await.take();
+                if let Some(pending) = pending {
+                    if !self
+                        .finish_dedicated_bind(
+                            &alias,
+                            &pending.token,
+                            &pending.bot_username,
+                            &chat_id,
+                            thread_id.as_deref(),
+                        )
+                        .await
+                    {
+                        *self.pending_unassigned.lock().await = Some(pending);
+                    }
+                } else {
+                    self.send_ops_text(
+                        &chat_id,
+                        thread_id.as_deref(),
+                        "⚠️ No pending bot to assign",
+                    )
+                    .await;
+                }
+            }
+            AgentsAction::ProfileFor(alias) => {
+                self.pending_profile_target
+                    .lock()
+                    .await
+                    .insert(chat_id.clone(), alias.clone());
+                answer("OK").await;
+                let page = agents_ui::profile_card(&alias, lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::Mcp(alias) => {
+                answer("OK").await;
+                self.show_mcp_page(
+                    &chat_id,
+                    thread_id.as_deref(),
+                    message_id,
+                    &alias,
+                    user_id.as_deref(),
+                )
+                .await;
+            }
+            AgentsAction::McpEnable(alias) => {
+                answer("…").await;
+                let mut config = persist.write().clone();
+                match neuro_runtime::ops::set_agent_mcp_enabled(&mut config, &alias, true).await {
+                    Ok(()) => {
+                        *persist.write() = config;
+                        self.show_mcp_page(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            message_id,
+                            &alias,
+                            user_id.as_deref(),
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        self.send_ops_text(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                        )
+                        .await;
+                    }
+                }
+            }
+            AgentsAction::McpDisable(alias) => {
+                answer("…").await;
+                let mut config = persist.write().clone();
+                match neuro_runtime::ops::set_agent_mcp_enabled(&mut config, &alias, false).await {
+                    Ok(()) => {
+                        *persist.write() = config;
+                        self.show_mcp_page(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            message_id,
+                            &alias,
+                            user_id.as_deref(),
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        self.send_ops_text(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                        )
+                        .await;
+                    }
+                }
+            }
+            AgentsAction::McpToggle {
+                alias,
+                server,
+                grant,
+            } => {
+                answer("…").await;
+                let mut config = persist.write().clone();
+                match neuro_runtime::ops::set_agent_mcp_server_grant(
+                    &mut config,
+                    &alias,
+                    &server,
+                    grant,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        *persist.write() = config;
+                        self.show_mcp_page(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            message_id,
+                            &alias,
+                            user_id.as_deref(),
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        self.send_ops_text(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                        )
+                        .await;
+                    }
+                }
+            }
+            AgentsAction::McpLogin { alias, server } => {
+                answer("…").await;
+                let mut config = persist.write().clone();
+                match neuro_runtime::ops::connect_mcp_oauth(&mut config, Some(&alias), &server)
+                    .await
+                {
+                    Ok(start) => {
+                        *persist.write() = config;
+                        self.send_mcp_oauth_link(&chat_id, thread_id.as_deref(), &start)
+                            .await;
+                        self.show_mcp_page(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            message_id,
+                            &alias,
+                            user_id.as_deref(),
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        self.send_ops_text(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                        )
+                        .await;
+                    }
+                }
+            }
+            AgentsAction::PersonaDefault => {
+                {
+                    let mut g = self.pending_agent_wizard.lock().await;
+                    if let Some(w) = g.get_mut(&chat_id) {
+                        w.draft.soul = None;
+                        w.step = WizardStep::SelectAgentsMd;
+                    }
+                }
+                answer("OK").await;
+                let page = agents_ui::agents_md_card(lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::PersonaRole(role) => {
+                {
+                    let mut g = self.pending_agent_wizard.lock().await;
+                    if let Some(w) = g.get_mut(&chat_id) {
+                        w.draft.soul =
+                            neuro_runtime::role_personas::role_soul(&role, lang, &w.draft.name);
+                        w.step = WizardStep::SelectAgentsMd;
+                    }
+                }
+                answer("OK").await;
+                let page = agents_ui::agents_md_card(lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::PersonaCustom => {
+                {
+                    let mut g = self.pending_agent_wizard.lock().await;
+                    if let Some(w) = g.get_mut(&chat_id) {
+                        w.step = WizardStep::AwaitCustomSoul;
+                    }
+                }
+                answer("OK").await;
+                let page = agents_ui::prompt_custom_soul(lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+                self.send_personality_example(&chat_id, thread_id.as_deref(), "SOUL.md")
+                    .await;
+            }
+            AgentsAction::PersonaSkip => {
+                answer("OK").await;
+                self.finish_create_from_wizard(
+                    &chat_id,
+                    thread_id.as_deref(),
+                    message_id,
+                    Self::callback_from_id(cb).as_deref(),
+                )
+                .await;
+            }
+            AgentsAction::AgentsMdSet => {
+                {
+                    let mut g = self.pending_agent_wizard.lock().await;
+                    if let Some(w) = g.get_mut(&chat_id) {
+                        w.step = WizardStep::AwaitAgentsMd;
+                    }
+                }
+                answer("OK").await;
+                let page = agents_ui::prompt_agents_md(lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+                self.send_personality_example(&chat_id, thread_id.as_deref(), "AGENTS.md")
+                    .await;
+            }
+            AgentsAction::AgentsMdSkip => {
+                {
+                    let mut g = self.pending_agent_wizard.lock().await;
+                    if let Some(w) = g.get_mut(&chat_id) {
+                        w.step = WizardStep::SelectModel;
+                    }
+                }
+                answer("OK").await;
+                let providers = neuro_runtime::ops::available_model_providers(&persist.read());
+                let page = agents_ui::model_card(&providers, lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::Model(reference) => {
+                {
+                    let mut g = self.pending_agent_wizard.lock().await;
+                    if let Some(w) = g.get_mut(&chat_id) {
+                        w.draft.model_provider = if reference == "keep" {
+                            None
+                        } else {
+                            Some(reference)
+                        };
+                    }
+                }
+                answer("OK").await;
+                self.finish_create_from_wizard(
+                    &chat_id,
+                    thread_id.as_deref(),
+                    message_id,
+                    Self::callback_from_id(cb).as_deref(),
+                )
+                .await;
+            }
+            AgentsAction::Cancel => {
+                self.pending_agent_wizard.lock().await.remove(&chat_id);
+                *self.pending_unassigned.lock().await = None;
+                answer("OK").await;
+                if let Some(page) = self.agents_list_page().await {
+                    self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                        .await;
+                }
+            }
+            AgentsAction::Profile => {
+                answer("OK").await;
+                let active = neuro_runtime::ops::active_agent_alias(
+                    &persist.read(),
+                    Some(self.alias.as_str()),
+                )
+                .unwrap_or_else(|| "—".to_string());
+                self.pending_profile_target
+                    .lock()
+                    .await
+                    .insert(chat_id.clone(), active.clone());
+                let page = agents_ui::profile_card(&active, lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::AvatarMenu => {
+                answer("OK").await;
+                let active = self
+                    .resolve_profile_target(&chat_id)
+                    .await
+                    .unwrap_or_else(|| "—".to_string());
+                let page = agents_ui::avatar_card(&active, lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::AvatarGenSelf => {
+                answer("…").await;
+                self.pending_agent_wizard.lock().await.remove(&chat_id);
+                let prompt = self.self_portrait_prompt_for(&chat_id).await;
+                self.generate_and_apply_avatar(&chat_id, thread_id.as_deref(), &prompt)
+                    .await;
+            }
+            AgentsAction::AvatarGenPrompt => {
+                let target = self
+                    .resolve_profile_target(&chat_id)
+                    .await
+                    .unwrap_or_default();
+                self.pending_agent_wizard.lock().await.insert(
+                    chat_id.clone(),
+                    AgentWizard::profile_edit_for(WizardStep::AwaitAvatarPrompt, target),
+                );
+                answer("OK").await;
+                let page = agents_ui::prompt_avatar_prompt(lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::ProfileSetName
+            | AgentsAction::ProfileSetDescription
+            | AgentsAction::ProfileSetShort
+            | AgentsAction::ProfileSetAvatar => {
+                let (step, page) = match action {
+                    AgentsAction::ProfileSetName => (
+                        WizardStep::AwaitProfileName,
+                        agents_ui::prompt_profile_name(lang),
+                    ),
+                    AgentsAction::ProfileSetDescription => (
+                        WizardStep::AwaitProfileDescription,
+                        agents_ui::prompt_profile_description(lang),
+                    ),
+                    AgentsAction::ProfileSetShort => (
+                        WizardStep::AwaitProfileShort,
+                        agents_ui::prompt_profile_short(lang),
+                    ),
+                    _ => (WizardStep::AwaitAvatar, agents_ui::prompt_avatar(lang)),
+                };
+                let target = self
+                    .resolve_profile_target(&chat_id)
+                    .await
+                    .unwrap_or_default();
+                self.pending_agent_wizard
+                    .lock()
+                    .await
+                    .insert(chat_id.clone(), AgentWizard::profile_edit_for(step, target));
+                answer("OK").await;
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::ProfileRemoveAvatar => {
+                let config = persist.read().clone();
+                if let Some(active) = self.resolve_profile_target(&chat_id).await {
+                    let _ = neuro_runtime::ops::remove_agent_avatar(&config, &active);
+                    if let Some(token) = self.profile_api_token(&config, &active) {
+                        let _ = self
+                            .bot_api_json(&token, "removeMyProfilePhoto", serde_json::json!({}))
+                            .await;
+                    }
+                }
+                answer("OK").await;
+                self.send_ops_text(
+                    &chat_id,
+                    thread_id.as_deref(),
+                    &agents_ui::ack_profile_updated(lang),
+                )
+                .await;
+            }
+        }
+        true
+    }
+
+    /// Intercept the operator's next text/photo when a `/agents` wizard is
+    /// awaiting free input for this chat. Returns `true` when consumed.
+    async fn handle_agent_wizard_message(
+        &self,
+        msg: &ChannelMessage,
+        update: &serde_json::Value,
+    ) -> bool {
+        use neuro_runtime::agents_ui::WizardStep;
+        let (chat_id, thread_id) = msg.reply_target.split_once(':').map_or_else(
+            || (msg.reply_target.clone(), None),
+            |(c, t)| (c.to_string(), Some(t.to_string())),
+        );
+        let step = self
+            .pending_agent_wizard
+            .lock()
+            .await
+            .get(&chat_id)
+            .map(|w| w.step);
+        let Some(step) = step else {
+            return false;
+        };
+
+        // Any slash command (e.g. /stop, /agents, /settings) resets the pending
+        // wizard for this chat and is handled normally afterwards. This runs
+        // before step branching so button/photo-awaiting states never get stuck.
+        if msg.content.trim_start().starts_with('/') {
+            self.pending_agent_wizard.lock().await.remove(&chat_id);
+            return false;
+        }
+
+        // The custom SOUL.md / AGENTS.md steps also accept an uploaded
+        // `.md`/`.txt` document (the operator edits the example we sent).
+        if matches!(
+            step,
+            WizardStep::AwaitCustomSoul | WizardStep::AwaitAgentsMd
+        ) && let Some(file_id) = Self::extract_document_file_id(update)
+            && let Ok(path) = self.get_file_path(&file_id).await
+            && let Ok(bytes) = self.download_file(&path).await
+        {
+            let text = String::from_utf8_lossy(&bytes).trim().to_string();
+            if !text.is_empty() {
+                self.advance_wizard_text(&chat_id, thread_id.as_deref(), step, &text)
+                    .await;
+                return true;
+            }
+        }
+
+        if step.awaits_text() {
+            let text = msg.content.trim().to_string();
+            if text.is_empty() {
+                return false;
+            }
+            self.advance_wizard_text(&chat_id, thread_id.as_deref(), step, &text)
+                .await;
+            return true;
+        }
+
+        if step.awaits_photo() {
+            let lang = self.resolve_ui_language();
+            if let Some((file_id, filename, mime)) = Self::extract_avatar_media(update) {
+                self.advance_wizard_avatar(
+                    &chat_id,
+                    thread_id.as_deref(),
+                    &file_id,
+                    &filename,
+                    &mime,
+                )
+                .await;
+            } else {
+                self.send_ops_text(
+                    &chat_id,
+                    thread_id.as_deref(),
+                    &neuro_runtime::agents_ui::prompt_avatar(lang).text,
+                )
+                .await;
+            }
+            return true;
+        }
+
+        false
+    }
+
+    async fn advance_wizard_text(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        step: neuro_runtime::agents_ui::WizardStep,
+        text: &str,
+    ) {
+        use neuro_runtime::agents_ui::{self, WizardStep};
+        let lang = self.resolve_ui_language();
+
+        match step {
+            WizardStep::AwaitName => {
+                let taken = self
+                    .persist
+                    .as_ref()
+                    .map(|p| p.read().agents.contains_key(text))
+                    .unwrap_or(false);
+                if taken || text == "default" {
+                    self.send_ops_text(chat_id, thread_id, &agents_ui::err_name_taken(text, lang))
+                        .await;
+                    return;
+                }
+                {
+                    let mut g = self.pending_agent_wizard.lock().await;
+                    if let Some(w) = g.get_mut(chat_id) {
+                        w.draft.name = text.to_string();
+                        w.step = WizardStep::SelectPersona;
+                    }
+                }
+                let page = agents_ui::persona_card(text, lang);
+                self.send_agents_page(chat_id, thread_id, &page).await;
+            }
+            WizardStep::AwaitCustomSoul => {
+                {
+                    let mut g = self.pending_agent_wizard.lock().await;
+                    if let Some(w) = g.get_mut(chat_id) {
+                        w.draft.soul = Some(text.to_string());
+                        w.step = WizardStep::SelectAgentsMd;
+                    }
+                }
+                let page = agents_ui::agents_md_card(lang);
+                self.send_agents_page(chat_id, thread_id, &page).await;
+            }
+            WizardStep::AwaitAgentsMd => {
+                {
+                    let mut g = self.pending_agent_wizard.lock().await;
+                    if let Some(w) = g.get_mut(chat_id) {
+                        w.draft.agents_md = Some(text.to_string());
+                        w.step = WizardStep::SelectModel;
+                    }
+                }
+                let providers = self
+                    .persist
+                    .as_ref()
+                    .map(|p| neuro_runtime::ops::available_model_providers(&p.read()))
+                    .unwrap_or_default();
+                let page = agents_ui::model_card(&providers, lang);
+                self.send_agents_page(chat_id, thread_id, &page).await;
+            }
+            WizardStep::AwaitProfileName
+            | WizardStep::AwaitProfileDescription
+            | WizardStep::AwaitProfileShort => {
+                self.apply_profile_text_edit(chat_id, thread_id, step, text)
+                    .await;
+            }
+            WizardStep::AwaitAvatarPrompt => {
+                self.pending_agent_wizard.lock().await.remove(chat_id);
+                self.generate_and_apply_avatar(chat_id, thread_id, text)
+                    .await;
+            }
+            _ => {}
+        }
+    }
+
+    /// Apply a profile text edit (name / description / short description) to the
+    /// active agent: push to Telegram and persist to the workspace file.
+    async fn apply_profile_text_edit(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        step: neuro_runtime::agents_ui::WizardStep,
+        text: &str,
+    ) {
+        use neuro_runtime::agents_ui::WizardStep;
+        let lang = self.resolve_ui_language();
+        let Some(persist) = &self.persist else {
+            self.pending_agent_wizard.lock().await.remove(chat_id);
+            return;
+        };
+        let config = persist.read().clone();
+        let Some(active) = self.resolve_profile_target(chat_id).await else {
+            self.pending_agent_wizard.lock().await.remove(chat_id);
+            self.send_ops_text(chat_id, thread_id, "⚠️ No active agent")
+                .await;
+            return;
+        };
+        let token = self.profile_api_token(&config, &active);
+
+        // Clamp to the same limits the Bot API enforces so the workspace file
+        // mirrors exactly what Telegram accepts.
+        let (file, clamped, res) = match step {
+            WizardStep::AwaitProfileName => {
+                let v = Self::clamp_chars(text.trim(), 64);
+                let r = self
+                    .set_profile_text_on_token(token.as_deref(), "setMyName", "name", &v)
+                    .await;
+                (neuro_runtime::ops::AGENT_NAME_FILE, v, r)
+            }
+            WizardStep::AwaitProfileDescription => {
+                let v = Self::clamp_chars(text.trim(), 512);
+                let r = self
+                    .set_profile_text_on_token(
+                        token.as_deref(),
+                        "setMyDescription",
+                        "description",
+                        &v,
+                    )
+                    .await;
+                (neuro_runtime::ops::AGENT_DESCRIPTION_FILE, v, r)
+            }
+            _ => {
+                let v = Self::clamp_chars(text.trim(), 120);
+                let r = self
+                    .set_profile_text_on_token(
+                        token.as_deref(),
+                        "setMyShortDescription",
+                        "short_description",
+                        &v,
+                    )
+                    .await;
+                (neuro_runtime::ops::AGENT_SHORT_DESCRIPTION_FILE, v, r)
+            }
+        };
+        let _ = neuro_runtime::ops::write_agent_profile_text(&config, &active, file, &clamped);
+        self.pending_agent_wizard.lock().await.remove(chat_id);
+
+        match res {
+            Ok(()) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &neuro_runtime::agents_ui::ack_profile_updated(lang),
+                )
+                .await;
+            }
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn advance_wizard_avatar(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        file_id: &str,
+        filename: &str,
+        mime: &str,
+    ) {
+        let lang = self.resolve_ui_language();
+        let Some(persist) = &self.persist else {
+            self.pending_agent_wizard.lock().await.remove(chat_id);
+            return;
+        };
+        let config = persist.read().clone();
+        let active = self.resolve_profile_target(chat_id).await;
+
+        let bytes = match self.get_file_path(file_id).await {
+            Ok(path) => match self.download_file(&path).await {
+                Ok(b) => b,
+                Err(e) => {
+                    self.pending_agent_wizard.lock().await.remove(chat_id);
+                    self.send_ops_text(
+                        chat_id,
+                        thread_id,
+                        &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                    )
+                    .await;
+                    return;
+                }
+            },
+            Err(e) => {
+                self.pending_agent_wizard.lock().await.remove(chat_id);
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                )
+                .await;
+                return;
+            }
+        };
+
+        if let Some(active) = &active {
+            let ext = filename.rsplit('.').next().unwrap_or("jpg");
+            let _ = neuro_runtime::ops::write_agent_avatar(&config, active, &bytes, ext);
+        }
+
+        let res = match active
+            .as_deref()
+            .and_then(|a| self.profile_api_token(&config, a))
+        {
+            Some(token) => {
+                self.set_profile_photo_on_token(&token, bytes, filename, mime)
+                    .await
+            }
+            None => self.set_my_profile_photo(bytes, filename, mime).await,
+        };
+        self.pending_agent_wizard.lock().await.remove(chat_id);
+        match res {
+            Ok(()) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &neuro_runtime::agents_ui::ack_profile_updated(lang),
+                )
+                .await;
+            }
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Render an editable personality example (SOUL.md / AGENTS.md) and send it
+    /// as a document, so the operator can edit it and reply with the file.
+    async fn send_personality_example(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        filename: &str,
+    ) {
+        use neuro_runtime::agent::personality_templates::{TemplateContext, render};
+        let lang = self.resolve_ui_language();
+        let name = self
+            .pending_agent_wizard
+            .lock()
+            .await
+            .get(chat_id)
+            .map(|w| w.draft.name.clone())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "Neuro".to_string());
+        let ctx = TemplateContext {
+            agent: name,
+            ..TemplateContext::default()
+        };
+        let Some(body) = render(filename, &ctx) else {
+            return;
+        };
+        let caption = if filename == "SOUL.md" {
+            neuro_runtime::agents_ui::soul_example_caption(lang)
+        } else {
+            neuro_runtime::agents_ui::agents_md_example_caption(lang)
+        };
+        let _ = self
+            .send_document_bytes(
+                chat_id,
+                thread_id,
+                body.into_bytes(),
+                filename,
+                Some(&caption),
+            )
+            .await;
+    }
+
+    /// Build a self-portrait image prompt from the target agent's display name
+    /// and a trimmed SOUL.md excerpt (resolved live from the workspace).
+    async fn self_portrait_prompt_for(&self, chat_id: &str) -> String {
+        let Some(alias) = self.resolve_profile_target(chat_id).await else {
+            return Self::self_portrait_fallback();
+        };
+        let Some(persist) = &self.persist else {
+            return Self::self_portrait_fallback();
+        };
+        let cfg = persist.read();
+        Self::self_portrait_prompt_for_alias(&cfg, &alias)
+    }
+
+    fn self_portrait_fallback() -> String {
+        "profile avatar portrait, friendly, digital art, centered, clean background, high detail of an AI assistant".into()
+    }
+
+    fn self_portrait_prompt_for_alias(cfg: &neuro_config::schema::Config, alias: &str) -> String {
+        let base = "profile avatar portrait, friendly, digital art, centered, clean background, high detail";
+        let name = neuro_runtime::ops::agent_display_name(cfg, alias);
+        let soul = std::fs::read_to_string(cfg.agent_workspace_dir(alias).join("SOUL.md"))
+            .unwrap_or_default();
+        let excerpt: String = soul
+            .split_whitespace()
+            .take(60)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let excerpt: String = excerpt.chars().take(400).collect();
+        if excerpt.trim().is_empty() {
+            format!("{base} of an AI assistant named {name}")
+        } else {
+            format!("{base} of an AI assistant named {name}. Personality: {excerpt}")
+        }
+    }
+
+    /// Generate an avatar from `prompt`, persist it to the active agent's
+    /// workspace, and apply it via `setMyProfilePhoto`. Surfaces a localized
+    /// error when `[image_gen]` is not configured.
+    async fn generate_and_apply_avatar(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        prompt: &str,
+    ) {
+        use neuro_runtime::agents_ui;
+        let lang = self.resolve_ui_language();
+        let Some(persist) = &self.persist else {
+            return;
+        };
+        let (image_gen, providers) = {
+            let cfg = persist.read();
+            (cfg.image_gen.clone(), cfg.providers.models.clone())
+        };
+        let active = self.resolve_profile_target(chat_id).await;
+
+        self.send_ops_text(chat_id, thread_id, &agents_ui::avatar_generating(lang))
+            .await;
+
+        let bytes = match neuro_tools::image_gen::generate_avatar_jpeg(
+            &image_gen, &providers, prompt,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                let s = e.to_string();
+                let msg = if s.contains("model_provider") || s.contains("OpenAI-compatible") {
+                    agents_ui::err_no_image_gen(lang)
+                } else {
+                    format!("⚠️ {}", Self::escape_html(&s))
+                };
+                self.send_ops_text(chat_id, thread_id, &msg).await;
+                return;
+            }
+        };
+
+        if let Some(active) = &active {
+            let config = persist.read().clone();
+            let _ = neuro_runtime::ops::write_agent_avatar(&config, active, &bytes, "jpg");
+        }
+
+        let config = persist.read().clone();
+        let photo_res = if let Some(active) = active.as_deref() {
+            if let Some(token) = self.profile_api_token(&config, active) {
+                self.set_profile_photo_on_token(&token, bytes, "avatar.jpg", "image/jpeg")
+                    .await
+            } else {
+                self.set_my_profile_photo(bytes, "avatar.jpg", "image/jpeg")
+                    .await
+            }
+        } else {
+            self.set_my_profile_photo(bytes, "avatar.jpg", "image/jpeg")
+                .await
+        };
+        match photo_res {
+            Ok(()) => {
+                self.send_ops_text(chat_id, thread_id, &agents_ui::ack_avatar_updated(lang))
+                    .await;
+            }
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Create the pending agent from the wizard draft and show the confirmation.
+    async fn finish_create_from_wizard(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        message_id: i64,
+        user_id: Option<&str>,
+    ) {
+        let lang = self.resolve_ui_language();
+        let Some(persist) = &self.persist else {
+            return;
+        };
+        let draft = self
+            .pending_agent_wizard
+            .lock()
+            .await
+            .get(chat_id)
+            .map(|w| w.draft.clone());
+        let Some(draft) = draft else {
+            return;
+        };
+
+        let mut config = persist.write().clone();
+        let result = neuro_runtime::ops::create_agent(
+            &mut config,
+            &draft.name,
+            draft.model_provider.as_deref(),
+            draft.soul.as_deref(),
+            draft.agents_md.as_deref(),
+            Some(self.alias.as_str()),
+        )
+        .await;
+
+        self.pending_agent_wizard.lock().await.remove(chat_id);
+
+        match result {
+            Ok(name) => {
+                *persist.write() = config.clone();
+                let dedicated = draft.dedicated.unwrap_or(false);
+                if dedicated {
+                    if let Some(uid) = user_id {
+                        self.pending_bind.lock().await.insert(
+                            uid.to_string(),
+                            PendingAgentBind {
+                                agent: name.clone(),
+                                chat_id: chat_id.to_string(),
+                                thread_id: thread_id.map(str::to_string),
+                            },
+                        );
+                    }
+                    self.pending_profile_target
+                        .lock()
+                        .await
+                        .insert(chat_id.to_string(), name.clone());
+                    let manager = self.get_bot_username().await.unwrap_or_default();
+                    let bind_url = if !manager.is_empty() {
+                        Some(neuro_runtime::ops::managed_bot_creation_url(
+                            &manager,
+                            &neuro_runtime::ops::suggested_bot_username(&name),
+                            &neuro_runtime::ops::agent_display_name(&config, &name),
+                        ))
+                    } else {
+                        None
+                    };
+                    let page = neuro_runtime::agents_ui::created_dedicated_card(
+                        &name,
+                        bind_url.as_deref(),
+                        lang,
+                    );
+                    self.show_agents_page(chat_id, thread_id, message_id, &page)
+                        .await;
+                } else {
+                    let page = neuro_runtime::agents_ui::created_card(&name, lang);
+                    self.show_agents_page(chat_id, thread_id, message_id, &page)
+                        .await;
+                }
+            }
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Make `alias` the active agent: persist ownership, morph the bot profile,
+    /// then restart so the orchestrator routes to it.
+    async fn activate_agent(&self, alias: &str, chat_id: &str, thread_id: Option<&str>) {
+        let Some(persist) = &self.persist else {
+            return;
+        };
+        let mut config = persist.write().clone();
+        let already_active = {
+            let current =
+                neuro_runtime::ops::active_agent_alias(&config, Some(self.alias.as_str()));
+            current.as_deref() == Some(alias)
+        };
+        if !already_active {
+            match neuro_runtime::ops::set_active_agent(
+                &mut config,
+                alias,
+                Some(self.alias.as_str()),
+            )
+            .await
+            {
+                Ok(_) => {
+                    *persist.write() = config.clone();
+                }
+                Err(e) => {
+                    self.send_ops_text(
+                        chat_id,
+                        thread_id,
+                        &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+
+        self.apply_agent_profile_to_telegram(&config, alias).await;
+
+        let lang = self.resolve_ui_language();
+        self.send_ops_text(
+            chat_id,
+            thread_id,
+            &neuro_runtime::agents_ui::ack_activated(alias, lang),
+        )
+        .await;
+
+        if already_active {
+            return;
+        }
+
+        match neuro_runtime::ops::restart_neuro_async() {
+            Ok(m) => {
+                self.send_ops_text(chat_id, thread_id, &format!("🔄 {m}"))
+                    .await;
+            }
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Push the active agent's profile (name / description / short / avatar)
+    /// to Telegram. Best-effort: failures are ignored so activation proceeds.
+    async fn apply_agent_profile_to_telegram(&self, config: &Config, alias: &str) {
+        let name = neuro_runtime::ops::agent_display_name(config, alias);
+        let _ = self.set_my_name(&name).await;
+
+        let profile = neuro_runtime::ops::agent_profile(config, alias);
+        if let Some(desc) = profile.description {
+            let _ = self.set_my_description(&desc).await;
+        }
+        if let Some(short) = profile.short_description {
+            let _ = self.set_my_short_description(&short).await;
+        }
+        if let Some(path) = profile.avatar_path
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("avatar.jpg")
+                .to_string();
+            let mime = Self::avatar_mime_for(&filename);
+            let _ = self.set_my_profile_photo(bytes, &filename, &mime).await;
+        }
+    }
+
+    fn avatar_mime_for(filename: &str) -> String {
+        let lower = filename.to_ascii_lowercase();
+        if lower.ends_with(".png") {
+            "image/png".to_string()
+        } else if lower.ends_with(".mp4") {
+            "video/mp4".to_string()
+        } else {
+            "image/jpeg".to_string()
+        }
+    }
+
+    /// Extract `(file_id, filename, mime)` from an inbound photo/document/video
+    /// message for the avatar wizard step.
+    fn extract_avatar_media(update: &serde_json::Value) -> Option<(String, String, String)> {
+        let message = update.get("message")?;
+        if let Some(photos) = message.get("photo").and_then(serde_json::Value::as_array)
+            && let Some(largest) = photos.last()
+            && let Some(file_id) = largest.get("file_id").and_then(serde_json::Value::as_str)
+        {
+            return Some((
+                file_id.to_string(),
+                "avatar.jpg".to_string(),
+                "image/jpeg".to_string(),
+            ));
+        }
+        if let Some(doc) = message.get("document")
+            && let Some(file_id) = doc.get("file_id").and_then(serde_json::Value::as_str)
+        {
+            let filename = doc
+                .get("file_name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("avatar.jpg")
+                .to_string();
+            let mime = doc
+                .get("mime_type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("image/jpeg")
+                .to_string();
+            return Some((file_id.to_string(), filename, mime));
+        }
+        for key in ["video", "animation"] {
+            if let Some(v) = message.get(key)
+                && let Some(file_id) = v.get("file_id").and_then(serde_json::Value::as_str)
+            {
+                return Some((
+                    file_id.to_string(),
+                    "avatar.mp4".to_string(),
+                    "video/mp4".to_string(),
+                ));
+            }
+        }
+        None
+    }
+
+    /// Extract a document `file_id` from an inbound message, for the custom
+    /// SOUL.md / AGENTS.md steps that accept an uploaded text file.
+    fn extract_document_file_id(update: &serde_json::Value) -> Option<String> {
+        update
+            .get("message")?
+            .get("document")?
+            .get("file_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    }
+
+    fn channel_message_from_callback_query(
+        cb: &serde_json::Value,
+        alias: &str,
+        content: String,
+    ) -> Option<ChannelMessage> {
+        let message = cb.get("message")?;
+        let chat = message.get("chat")?;
+        let chat_id = chat.get("id").and_then(|id| {
+            id.as_i64()
+                .map(|n| n.to_string())
+                .or_else(|| id.as_str().map(str::to_string))
+        })?;
+        let thread_id = message
+            .get("message_thread_id")
+            .and_then(|v| v.as_i64())
+            .map(|n| n.to_string());
+        let reply_target = if let Some(ref tid) = thread_id {
+            format!("{chat_id}:{tid}")
+        } else {
+            chat_id.clone()
+        };
+        let wrapper = serde_json::json!({ "from": cb.get("from") });
+        let (username, sender_id, sender_identity) = Self::extract_sender_info(&wrapper);
+        let message_id = message.get("message_id")?.as_i64()?;
+        Some(ChannelMessage {
+            id: format!("telegram_cb_{chat_id}_{message_id}"),
+            sender: sender_identity,
+            sender_alt: Self::sender_alt_from_extract(&username, &sender_id),
+            reply_target,
+            content,
+            channel: "telegram".into(),
+            channel_alias: Some(alias.to_string()),
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            thread_ts: thread_id,
+            ..Default::default()
+        })
     }
 
     async fn send_text_chunks(
@@ -3373,9 +6733,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
 
 impl ::neuro_api::attribution::Attributable for TelegramChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::Telegram,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Telegram)
     }
     fn alias(&self) -> &str {
         &self.alias
@@ -3529,7 +6887,13 @@ impl Channel for TelegramChannel {
         } else {
             let status = resp.status();
             let err = resp.text().await.unwrap_or_default();
-            ::neuro_log::record!(DEBUG, ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(::serde_json::json!({"error": format!("{}", err), "status": status.to_string()})), "editMessageText failed");
+            ::neuro_log::record!(
+                DEBUG,
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({"error": format!("{}", err), "status": status.to_string()})
+                ),
+                "editMessageText failed"
+            );
         }
 
         Ok(())
@@ -3769,6 +7133,38 @@ impl Channel for TelegramChannel {
             None => (message.recipient.as_str(), None),
         };
 
+        if let Some(rest) = content.strip_prefix(NEURO_TG_UI_PREFIX)
+            && let Ok(ui) = serde_json::from_str::<serde_json::Value>(rest)
+        {
+            let text = ui
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Settings");
+            let mut body = serde_json::json!({
+                "chat_id": chat_id,
+                "text": text,
+                "parse_mode": "HTML",
+            });
+            if let Some(markup) = ui.get("reply_markup") {
+                body["reply_markup"] = markup.clone();
+            }
+            if let Some(tid) = thread_id {
+                body["message_thread_id"] = serde_json::Value::String(tid.to_string());
+            }
+            let resp = self
+                .http_client()
+                .post(self.api_url("sendMessage"))
+                .json(&body)
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let err = resp.text().await.unwrap_or_default();
+                anyhow::bail!("Telegram UI send failed ({status}): {err}");
+            }
+            return Ok(());
+        }
+
         // Voice chat mode: send text normally AND queue a voice note of the
         // final answer. Text in → text out. Voice in → text + voice out.
         // Suppressed messages (errors, system notices) are never voiced.
@@ -3791,7 +7187,9 @@ impl Channel for TelegramChannel {
             return Ok(());
         }
 
-        if let Some(attachment) = parse_path_only_attachment(&content, self.workspace_dir.as_deref()) {
+        if let Some(attachment) =
+            parse_path_only_attachment(&content, self.workspace_dir.as_deref())
+        {
             self.send_attachment(chat_id, thread_id, &attachment, None)
                 .await?;
             return Ok(());
@@ -3823,7 +7221,7 @@ impl Channel for TelegramChannel {
             let probe = serde_json::json!({
                 "offset": offset,
                 "timeout": 0,
-                "allowed_updates": ["message", "callback_query"]
+                "allowed_updates": TELEGRAM_ALLOWED_UPDATES
             });
             match self.http_client().post(&url).json(&probe).send().await {
                 Err(e) => {
@@ -3843,12 +7241,9 @@ impl Channel for TelegramChannel {
                         Err(e) => {
                             ::neuro_log::record!(
                                 WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({"e": e.to_string()})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                    .with_attrs(::serde_json::json!({"e": e.to_string()})),
                                 "startup probe parse error: ; retrying in 5s"
                             );
                             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
@@ -3909,6 +7304,7 @@ impl Channel for TelegramChannel {
         );
 
         self.register_bot_commands().await;
+        self.announce_pending_update().await;
 
         loop {
             if self.mention_only {
@@ -3922,7 +7318,7 @@ impl Channel for TelegramChannel {
             let body = serde_json::json!({
                 "offset": offset,
                 "timeout": 30,
-                "allowed_updates": ["message", "callback_query"]
+                "allowed_updates": TELEGRAM_ALLOWED_UPDATES
             });
 
             let resp = match self.http_client().post(&url).json(&body).send().await {
@@ -4008,6 +7404,11 @@ Ensure only one `neuro` process is using this bot token."
                         offset = uid + 1;
                     }
 
+                    if let Some(managed) = update.get("managed_bot") {
+                        self.handle_managed_bot_update(managed).await;
+                        continue;
+                    }
+
                     // ── Handle callback_query (inline keyboard taps) ──
                     if let Some(cb) = update.get("callback_query") {
                         let cb_id = cb
@@ -4019,6 +7420,57 @@ Ensure only one `neuro` process is using this bot token."
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or_default();
 
+                        if self.handle_knopka_callback(cb, cb_id, cb_data, &tx).await {
+                            continue;
+                        }
+
+                        if self.handle_task_callback(cb, cb_id, cb_data).await {
+                            continue;
+                        }
+
+                        if self.handle_settings_callback(cb, cb_id, cb_data).await {
+                            continue;
+                        }
+
+                        if self.handle_agents_callback(cb, cb_id, cb_data).await {
+                            continue;
+                        }
+
+                        if let Some(rest) = cb_data.strip_prefix("termcmd:")
+                            && let Some((term_id, action)) = rest.rsplit_once(':')
+                        {
+                            let approved = action == "approve";
+                            if let Some(pending) =
+                                self.pending_terminal_commands.lock().await.remove(term_id)
+                            {
+                                let _ = pending.respond.send(approved);
+                                if !approved {
+                                    self.delete_terminal_command_messages(
+                                        &pending.chat_id,
+                                        pending.confirm_message_id,
+                                        pending.source_message_id,
+                                    )
+                                    .await;
+                                }
+                            }
+                            let answer_text = if approved {
+                                "✅ Command approved"
+                            } else {
+                                "❌ Command cancelled"
+                            };
+                            let answer_body = serde_json::json!({
+                                "callback_query_id": cb_id,
+                                "text": answer_text,
+                            });
+                            let _ = self
+                                .http_client()
+                                .post(self.api_url("answerCallbackQuery"))
+                                .json(&answer_body)
+                                .send()
+                                .await;
+                            continue;
+                        }
+
                         if let Some(rest) = cb_data.strip_prefix("approval:")
                             && let Some((approval_id, action)) = rest.rsplit_once(':')
                         {
@@ -4026,12 +7478,10 @@ Ensure only one `neuro` process is using this bot token."
                                 "approve" => {
                                     Some(neuro_api::channel::ChannelApprovalResponse::Approve)
                                 }
-                                "always" => Some(
-                                    neuro_api::channel::ChannelApprovalResponse::AlwaysApprove,
-                                ),
-                                "deny" => {
-                                    Some(neuro_api::channel::ChannelApprovalResponse::Deny)
+                                "always" => {
+                                    Some(neuro_api::channel::ChannelApprovalResponse::AlwaysApprove)
                                 }
+                                "deny" => Some(neuro_api::channel::ChannelApprovalResponse::Deny),
                                 other => {
                                     ::neuro_log::record!(
                                         WARN,
@@ -4098,6 +7548,25 @@ Ensure only one `neuro` process is using this bot token."
                         Box::pin(self.handle_unauthorized_message(update)).await;
                         continue;
                     };
+
+                    // `/agents` wizard input capture — consumes the next
+                    // free-text/photo when a wizard is mid-flight for this chat.
+                    if self.handle_agent_wizard_message(&msg, update).await {
+                        continue;
+                    }
+
+                    // Operator controls — handled here so we can use the live
+                    // config handle and Telegram inline keyboards.
+                    let (ops_chat, ops_thread) = msg
+                        .reply_target
+                        .split_once(':')
+                        .map_or((msg.reply_target.as_str(), None), |(c, t)| (c, Some(t)));
+                    if self
+                        .handle_ops_slash_command(&msg.content, ops_chat, ops_thread)
+                        .await
+                    {
+                        continue;
+                    }
 
                     if self.ack_reactions
                         && let Some((reaction_chat_id, reaction_message_id)) =
@@ -4324,6 +7793,92 @@ Ensure only one `neuro` process is using this bot token."
 
         Ok(result)
     }
+
+    async fn request_terminal_command_confirmation(
+        &self,
+        recipient: &str,
+        command: &str,
+        inbound_channel_message_id: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let (chat_id, thread_id) = recipient
+            .split_once(':')
+            .map_or((recipient, None), |(c, t)| (c, Some(t)));
+
+        let term_id = uuid::Uuid::new_v4().to_string();
+        let escaped = Self::escape_html(command);
+        let text = format!(
+            "\u{1f5a5}\u{fe0f} <b>Terminal command</b>\n\n\
+             <code>{escaped}</code>\n\n\
+             Execute on the Neuro host?",
+        );
+
+        let reply_markup = serde_json::json!({
+            "inline_keyboard": [[
+                { "text": "✅ Execute", "callback_data": format!("termcmd:{}:approve", term_id) },
+                { "text": "❌ Cancel",  "callback_data": format!("termcmd:{}:deny", term_id) },
+            ]]
+        });
+
+        let mut body = serde_json::json!({
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "reply_markup": reply_markup,
+        });
+        if let Some(tid) = thread_id {
+            body["message_thread_id"] = serde_json::Value::String(tid.to_string());
+        }
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let source_message_id =
+            inbound_channel_message_id.and_then(Self::telegram_inbound_message_id);
+
+        let resp = self
+            .http_client()
+            .post(self.api_url("sendMessage"))
+            .json(&body)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err = resp.text().await.unwrap_or_default();
+            anyhow::bail!("Telegram sendMessage (terminal confirm) failed ({status}): {err}");
+        }
+
+        let resp_json: serde_json::Value = resp.json().await?;
+        let confirm_message_id = resp_json
+            .get("result")
+            .and_then(|r| r.get("message_id"))
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(|| anyhow::Error::msg("Telegram sendMessage missing message_id"))?;
+
+        self.pending_terminal_commands.lock().await.insert(
+            term_id.clone(),
+            PendingTerminalCommand {
+                respond: tx,
+                chat_id: chat_id.to_string(),
+                confirm_message_id,
+                source_message_id,
+            },
+        );
+
+        match tokio::time::timeout(Duration::from_secs(self.approval_timeout_secs), rx).await {
+            Ok(Ok(approved)) => Ok(approved),
+            _ => {
+                if let Some(pending) = self.pending_terminal_commands.lock().await.remove(&term_id)
+                {
+                    self.delete_terminal_command_messages(
+                        &pending.chat_id,
+                        pending.confirm_message_id,
+                        pending.source_message_id,
+                    )
+                    .await;
+                }
+                Ok(false)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4342,6 +7897,32 @@ mod tests {
     fn scrub_leaves_unrelated_text_untouched() {
         let raw = "connection reset by peer";
         assert_eq!(neuro_runtime::security::scrub(raw), raw);
+    }
+
+    #[test]
+    fn json_flag_accepts_bool_number_and_string() {
+        assert!(TelegramChannel::json_flag(Some(&serde_json::json!(true))));
+        assert!(!TelegramChannel::json_flag(Some(&serde_json::json!(false))));
+        assert!(TelegramChannel::json_flag(Some(&serde_json::json!(1))));
+        assert!(!TelegramChannel::json_flag(Some(&serde_json::json!(0))));
+        assert!(TelegramChannel::json_flag(Some(&serde_json::json!("true"))));
+        assert!(!TelegramChannel::json_flag(None));
+        assert!(!TelegramChannel::json_flag(Some(&serde_json::json!(null))));
+    }
+
+    #[test]
+    fn clamp_chars_respects_unicode_char_limit() {
+        // Under the limit is untouched.
+        assert_eq!(TelegramChannel::clamp_chars("hello", 64), "hello");
+        // Over the limit truncates by chars, not bytes (Cyrillic is multi-byte).
+        let long = "я".repeat(200);
+        let clamped = TelegramChannel::clamp_chars(&long, 120);
+        assert_eq!(clamped.chars().count(), 120);
+        // Description limit.
+        assert_eq!(
+            TelegramChannel::clamp_chars(&"x".repeat(600), 512).len(),
+            512
+        );
     }
 
     #[test]
@@ -5080,8 +8661,7 @@ mod tests {
         let image_path = images.join("map.png");
         std::fs::write(&image_path, b"x").unwrap();
 
-        let resolved =
-            resolve_local_attachment_path("images/map.png", Some(dir.path()));
+        let resolved = resolve_local_attachment_path("images/map.png", Some(dir.path()));
         assert_eq!(resolved, image_path);
     }
 
@@ -5092,6 +8672,16 @@ mod tests {
         assert!(cleaned.is_empty());
         assert_eq!(attachments.len(), 1);
         assert_eq!(attachments[0].target, "images/map.png");
+    }
+
+    #[test]
+    fn parse_attachment_markers_extracts_markdown_image_with_sandbox_path() {
+        let message = "Вот собака:\n\n![Собака](sandbox:/tmp/dog.png)";
+        let (cleaned, attachments) = parse_attachment_markers(message);
+        assert_eq!(cleaned, "Вот собака:");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].kind, TelegramAttachmentKind::Image);
+        assert_eq!(attachments[0].target, "/tmp/dog.png");
     }
 
     #[test]
@@ -6580,6 +10170,18 @@ mod tests {
     // ─────────────────────────────────────────────────────────────────────
 
     #[test]
+    fn telegram_inbound_message_id_parses_channel_message_id() {
+        assert_eq!(
+            TelegramChannel::telegram_inbound_message_id("telegram_12345_678"),
+            Some(678)
+        );
+        assert_eq!(
+            TelegramChannel::telegram_inbound_message_id("not-telegram"),
+            None
+        );
+    }
+
+    #[test]
     fn extract_sender_info_with_username() {
         let msg = serde_json::json!({
             "from": { "id": 123, "username": "alice" }
@@ -7805,12 +11407,17 @@ mod tests {
 
         let expected_body = serde_json::json!({
             "commands": [
-                { "command": "new",    "description": "Start a new conversation session" },
-                { "command": "clear",  "description": "Clear this conversation session" },
-                { "command": "stop",   "description": "Cancel the current in-flight task" },
-                { "command": "model",  "description": "Show or switch the current model" },
-                { "command": "models", "description": "List available model_providers or switch model_provider" },
-                { "command": "config", "description": "Show current configuration" },
+                { "command": "start",    "description": "Новая сессия" },
+                { "command": "stop",     "description": "Отменить текущую задачу" },
+                { "command": "restart",  "description": "Перезапустить Neuro" },
+                { "command": "update",   "description": "Обновить Neuro" },
+                { "command": "stat",     "description": "Статистика и расход токенов" },
+                { "command": "settings", "description": "Настройки оператора" },
+                { "command": "agents",   "description": "Агенты: выбрать/создать, профиль бота" },
+                { "command": "mcp",      "description": "MCP: статус, грант агенту, вход (ElevenLabs и др.)" },
+                { "command": "task",     "description": "Cron-задачи (листать стрелками)" },
+                { "command": "knopka",   "description": "Кнопки навыков" },
+                { "command": "help",     "description": "Список команд" },
             ]
         });
 
@@ -7868,89 +11475,8 @@ mod tests {
         ch.register_bot_commands().await;
     }
 
-    #[test]
-    fn sanitize_telegram_command_name_basic() {
-        assert_eq!(sanitize_telegram_command_name("hello"), "hello");
-        assert_eq!(sanitize_telegram_command_name("Hello"), "hello");
-        assert_eq!(sanitize_telegram_command_name("my-skill"), "my_skill");
-        assert_eq!(sanitize_telegram_command_name("my skill"), "my_skill");
-        assert_eq!(
-            sanitize_telegram_command_name("My Cool Skill!"),
-            "my_cool_skill"
-        );
-    }
-
-    #[test]
-    fn sanitize_telegram_command_name_trims_underscores() {
-        assert_eq!(sanitize_telegram_command_name("_leading"), "leading");
-        assert_eq!(sanitize_telegram_command_name("trailing_"), "trailing");
-        assert_eq!(sanitize_telegram_command_name("__both__"), "both");
-    }
-
-    #[test]
-    fn sanitize_telegram_command_name_collapses_double_underscores() {
-        assert_eq!(sanitize_telegram_command_name("a--b"), "a_b");
-        assert_eq!(sanitize_telegram_command_name("a---b"), "a_b");
-    }
-
-    #[test]
-    fn sanitize_telegram_command_name_truncates_to_32_chars() {
-        let long = "a".repeat(50);
-        let result = sanitize_telegram_command_name(&long);
-        assert!(result.len() <= TELEGRAM_COMMAND_NAME_MAX_LEN);
-        assert_eq!(result.len(), 32);
-    }
-
-    #[test]
-    fn sanitize_telegram_command_name_empty_input() {
-        assert_eq!(sanitize_telegram_command_name(""), "");
-        assert_eq!(sanitize_telegram_command_name("---"), "");
-    }
-
-    #[test]
-    fn truncate_telegram_command_description_short() {
-        assert_eq!(
-            truncate_telegram_command_description("Short desc"),
-            "Short desc"
-        );
-    }
-
-    #[test]
-    fn truncate_telegram_command_description_at_limit() {
-        let exact = "a".repeat(TELEGRAM_COMMAND_DESCRIPTION_MAX_LEN);
-        assert_eq!(truncate_telegram_command_description(&exact), exact);
-    }
-
-    #[test]
-    fn truncate_telegram_command_description_over_limit() {
-        let long = "a".repeat(TELEGRAM_COMMAND_DESCRIPTION_MAX_LEN + 10);
-        let result = truncate_telegram_command_description(&long);
-        assert!(result.chars().count() <= TELEGRAM_COMMAND_DESCRIPTION_MAX_LEN);
-        assert!(result.ends_with('…'));
-    }
-
-    #[test]
-    fn truncate_telegram_command_description_multibyte_within_char_limit() {
-        // Multibyte string within Telegram's 100-character description limit
-        // but well over 100 bytes in UTF-8 encoding. The function must use
-        // character count (not byte count) to decide whether to truncate, so
-        // a string like this should pass through unchanged with no trailing
-        // ellipsis. Construction is deterministic via `repeat` so the byte
-        // arithmetic is verifiable from the source: 31 ASCII bytes + 30 × 4
-        // bytes (`🌧` is U+1F327, 4 bytes UTF-8) = 151 bytes, 61 chars.
-        let desc = format!("Multibyte weather description: {}", "🌧".repeat(30));
-        assert!(desc.chars().count() <= TELEGRAM_COMMAND_DESCRIPTION_MAX_LEN);
-        assert!(desc.len() > TELEGRAM_COMMAND_DESCRIPTION_MAX_LEN);
-        let result = truncate_telegram_command_description(&desc);
-        assert!(
-            !result.ends_with('…'),
-            "should not append ellipsis when within char limit"
-        );
-        assert_eq!(result, desc.trim());
-    }
-
     #[tokio::test]
-    async fn register_bot_commands_includes_skills() {
+    async fn register_bot_commands_omits_workspace_skills() {
         use wiremock::matchers::{body_json, method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -7967,13 +11493,17 @@ mod tests {
 
         let expected_body = serde_json::json!({
             "commands": [
-                { "command": "new",     "description": "Start a new conversation session" },
-                { "command": "clear",   "description": "Clear this conversation session" },
-                { "command": "stop",    "description": "Cancel the current in-flight task" },
-                { "command": "model",   "description": "Show or switch the current model" },
-                { "command": "models",  "description": "List available model_providers or switch model_provider" },
-                { "command": "config",  "description": "Show current configuration" },
-                { "command": "weather", "description": "Check the weather forecast" },
+                { "command": "start",    "description": "Новая сессия" },
+                { "command": "stop",     "description": "Отменить текущую задачу" },
+                { "command": "restart",  "description": "Перезапустить Neuro" },
+                { "command": "update",   "description": "Обновить Neuro" },
+                { "command": "stat",     "description": "Статистика и расход токенов" },
+                { "command": "settings", "description": "Настройки оператора" },
+                { "command": "agents",   "description": "Агенты: выбрать/создать, профиль бота" },
+                { "command": "mcp",      "description": "MCP: статус, грант агенту, вход (ElevenLabs и др.)" },
+                { "command": "task",     "description": "Cron-задачи (листать стрелками)" },
+                { "command": "knopka",   "description": "Кнопки навыков" },
+                { "command": "help",     "description": "Список команд" },
             ]
         });
 
@@ -8002,7 +11532,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn register_bot_commands_includes_tools_from_config() {
+    async fn register_bot_commands_omits_tool_specs() {
         use wiremock::matchers::{body_json, method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -8010,13 +11540,17 @@ mod tests {
 
         let expected_body = serde_json::json!({
             "commands": [
-                { "command": "new",       "description": "Start a new conversation session" },
-                { "command": "clear",     "description": "Clear this conversation session" },
-                { "command": "stop",      "description": "Cancel the current in-flight task" },
-                { "command": "model",     "description": "Show or switch the current model" },
-                { "command": "models",    "description": "List available model_providers or switch model_provider" },
-                { "command": "config",    "description": "Show current configuration" },
-                { "command": "test_tool", "description": "A test tool" },
+                { "command": "start",     "description": "Новая сессия" },
+                { "command": "stop",      "description": "Отменить текущую задачу" },
+                { "command": "restart",   "description": "Перезапустить Neuro" },
+                { "command": "update",    "description": "Обновить Neuro" },
+                { "command": "stat",      "description": "Статистика и расход токенов" },
+                { "command": "settings",  "description": "Настройки оператора" },
+                { "command": "agents",    "description": "Агенты: выбрать/создать, профиль бота" },
+                { "command": "mcp",       "description": "MCP: статус, грант агенту, вход (ElevenLabs и др.)" },
+                { "command": "task",      "description": "Cron-задачи (листать стрелками)" },
+                { "command": "knopka",    "description": "Кнопки навыков" },
+                { "command": "help",      "description": "Список команд" },
             ]
         });
 

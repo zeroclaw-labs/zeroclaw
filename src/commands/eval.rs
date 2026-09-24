@@ -6,8 +6,8 @@
 //! can gate CI.
 
 use anyhow::Result;
-use std::path::PathBuf;
 use neuro_eval::{Mode, SuiteReport};
+use std::path::PathBuf;
 
 /// Run a suite of eval cases and return the aggregated report.
 pub async fn run(suite: PathBuf, mode: Mode) -> Result<SuiteReport> {

@@ -104,8 +104,8 @@ mod tests {
         Sop, SopEvent, SopExecutionMode, SopPriority, SopRunAction, SopStep, SopStepKind,
         SopTrigger, SopTriggerSource,
     };
-    use std::sync::Arc;
     use neuro_config::schema::{ApprovalMode, SopConfig};
+    use std::sync::Arc;
 
     /// A store that fails every `append_event` (the gate ledger) but delegates
     /// everything else to a real in-memory store - to prove gate resolution fails

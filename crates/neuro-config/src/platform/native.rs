@@ -1,7 +1,7 @@
-use std::path::{Path, PathBuf};
 #[cfg(not(target_os = "windows"))]
 use neuro_api::platform::is_android;
 use neuro_api::runtime_traits::RuntimeAdapter;
+use std::path::{Path, PathBuf};
 
 /// Command-line argument passed after `cmd.exe /C`.
 ///
@@ -83,10 +83,8 @@ impl RuntimeAdapter for NativeRuntime {
     }
 
     fn storage_path(&self) -> PathBuf {
-        directories::UserDirs::new().map_or_else(
-            || PathBuf::from(".neuro"),
-            |u| u.home_dir().join(".neuro"),
-        )
+        directories::UserDirs::new()
+            .map_or_else(|| PathBuf::from(".neuro"), |u| u.home_dir().join(".neuro"))
     }
 
     fn supports_long_running(&self) -> bool {

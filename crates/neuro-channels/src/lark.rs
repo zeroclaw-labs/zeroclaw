@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
+use neuro_config::schema::StreamMode;
 use prost::Message as ProstMessage;
 use reqwest::multipart::{Form, Part};
 use std::borrow::Cow;
@@ -12,8 +14,6 @@ use tokio::fs;
 use tokio::sync::RwLock;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use uuid::Uuid;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
-use neuro_config::schema::StreamMode;
 
 const FEISHU_BASE_URL: &str = "https://open.feishu.cn/open-apis";
 const FEISHU_WS_BASE_URL: &str = "https://open.feishu.cn";
@@ -1036,10 +1036,7 @@ impl LarkChannel {
         }
     }
 
-    pub fn with_transcription(
-        mut self,
-        config: neuro_config::schema::TranscriptionConfig,
-    ) -> Self {
+    pub fn with_transcription(mut self, config: neuro_config::schema::TranscriptionConfig) -> Self {
         if !config.enabled {
             return self;
         }
@@ -2570,10 +2567,7 @@ impl LarkChannel {
                     None => {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            ),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                             "image message missing image_key"
                         );
                         return messages;
@@ -2617,10 +2611,7 @@ impl LarkChannel {
                     None => {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            ),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                             "file message missing file_key"
                         );
                         return messages;
@@ -2800,12 +2791,13 @@ impl Channel for LarkChannel {
             if cache.contains_key(&(message_id.to_string(), emoji.to_string())) {
                 ::neuro_log::record!(
                     DEBUG,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_attrs(::serde_json::json!({
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({
                             "message_id": message_id,
                             "emoji": emoji,
                             "error_key": "lark.add_reaction.cache_hit_dedupe",
-                        })),
+                        })
+                    ),
                     "Lark add_reaction: cache hit, skipping duplicate POST"
                 );
                 return Ok(());
@@ -2921,11 +2913,12 @@ impl Channel for LarkChannel {
         let Some(reaction_id) = reaction_id else {
             ::neuro_log::record!(
                 DEBUG,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(::serde_json::json!({
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({
                         "message_id": message_id,
                         "emoji": emoji,
-                    })),
+                    })
+                ),
                 "Lark remove_reaction: cache miss, skipping"
             );
             return Ok(());
@@ -3294,26 +3287,24 @@ impl LarkChannel {
             self.invalidate_token().await;
             // Retry PATCH after token refresh — same soft-fail discipline:
             // a transport error on the retry must not propagate.
-            let (retry_status, retry_response) = match self
-                .patch_or_send_once(&url, &body, true)
-                .await
-            {
-                Ok(pair) => pair,
-                Err(err) => {
-                    ::neuro_log::record!(
-                        WARN,
-                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note,)
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "message_id": message_id,
-                                "error": format!("{err}"),
-                                "error_key": "lark.draft_patch.transport_failure_on_retry",
-                            })),
-                        "Lark: draft PATCH retry transport-failed (soft)"
-                    );
-                    return Ok(());
-                }
-            };
+            let (retry_status, retry_response) =
+                match self.patch_or_send_once(&url, &body, true).await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        ::neuro_log::record!(
+                            WARN,
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note,)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "message_id": message_id,
+                                    "error": format!("{err}"),
+                                    "error_key": "lark.draft_patch.transport_failure_on_retry",
+                                })),
+                            "Lark: draft PATCH retry transport-failed (soft)"
+                        );
+                        return Ok(());
+                    }
+                };
             if should_refresh_lark_tenant_token(retry_status, &retry_response) {
                 ::neuro_log::record!(
                     WARN,
@@ -3337,11 +3328,12 @@ impl LarkChannel {
         if code == LARK_DRAFT_RATE_LIMIT_CODE {
             ::neuro_log::record!(
                 DEBUG,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(::serde_json::json!({
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({
                         "message_id": message_id,
                         "error_key": "lark.draft_patch.rate_limited",
-                    })),
+                    })
+                ),
                 "Lark: draft PATCH rate-limited (code=230020)"
             );
             return Ok(());
@@ -3434,15 +3426,12 @@ impl LarkChannel {
                     if should_refresh_lark_tenant_token(retry_status, &retry_response) {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Send
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "message_id": message_id,
-                                "body": retry_response.to_string(),
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Send)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "message_id": message_id,
+                                    "body": retry_response.to_string(),
+                                })),
                             "Lark: approval card PATCH still unauthorized after token refresh"
                         );
                         return;
@@ -3735,12 +3724,9 @@ impl LarkChannel {
                 if let Err(e) = state.channel.handle_card_action_event(inner).await {
                     ::neuro_log::record!(
                         WARN,
-                        ::neuro_log::Event::new(
-                            module_path!(),
-                            ::neuro_log::Action::Dispatch
-                        )
-                        .with_outcome(::neuro_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"error": e.to_string()})),
+                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Dispatch)
+                            .with_outcome(::neuro_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"error": e.to_string()})),
                         "Lark webhook: card action dispatch error"
                     );
                 }
@@ -3782,15 +3768,12 @@ impl LarkChannel {
                     {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note,
-                            )
-                            .with_attrs(::serde_json::json!({
-                                "message_id": reaction_message_id,
-                                "error": format!("{e}"),
-                                "error_key": "lark.inbound_fast_ack.failed",
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note,)
+                                .with_attrs(::serde_json::json!({
+                                    "message_id": reaction_message_id,
+                                    "error": format!("{e}"),
+                                    "error_key": "lark.inbound_fast_ack.failed",
+                                })),
                             "Lark inbound fast-ack failed (soft, webhook path)"
                         );
                     }
@@ -6475,9 +6458,9 @@ mod tests {
 
     #[tokio::test]
     async fn remove_reaction_caches_id_from_add_and_deletes() {
+        use neuro_api::channel::Channel;
         use wiremock::matchers::{method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        use neuro_api::channel::Channel;
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -6537,9 +6520,9 @@ mod tests {
 
     #[tokio::test]
     async fn remove_reaction_silent_on_cache_miss() {
+        use neuro_api::channel::Channel;
         use wiremock::matchers::{method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        use neuro_api::channel::Channel;
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -6571,9 +6554,9 @@ mod tests {
 
     #[tokio::test]
     async fn remove_reaction_tolerates_server_stale_codes() {
+        use neuro_api::channel::Channel;
         use wiremock::matchers::{method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        use neuro_api::channel::Channel;
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -6631,9 +6614,9 @@ mod tests {
 
     #[tokio::test]
     async fn add_reaction_caches_glance_under_unicode_key() {
+        use neuro_api::channel::Channel;
         use wiremock::matchers::{method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        use neuro_api::channel::Channel;
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -6712,9 +6695,9 @@ mod tests {
     ///      i.e. the 👀 entry was removed and no orphan was left behind.
     #[tokio::test]
     async fn lark_inbound_ack_lifecycle_swaps_glance_to_done_with_no_orphan() {
+        use neuro_api::channel::Channel;
         use wiremock::matchers::{method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        use neuro_api::channel::Channel;
 
         let server = MockServer::start().await;
 
@@ -6846,9 +6829,9 @@ mod tests {
     /// then ONE DELETE on R1.
     #[tokio::test]
     async fn lark_fast_ack_and_generic_path_dedupe_on_cache_hit() {
+        use neuro_api::channel::Channel;
         use wiremock::matchers::{method, path_regex};
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        use neuro_api::channel::Channel;
 
         let server = MockServer::start().await;
 

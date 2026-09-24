@@ -7,12 +7,12 @@ use axum::{
     http::HeaderMap,
     response::{IntoResponse, Response},
 };
-use serde::{Deserialize, Serialize};
 use neuro_config::api_error::{ConfigApiCode, ConfigApiError};
 use neuro_runtime::rpc::types::{
     CatalogModelProvider, CatalogModelsResult, CatalogResponse, ConfigSectionEntry,
     ConfigSectionsResult, ConfigStatusResult, PickerItem, PickerResponse, SelectItemResponse,
 };
+use serde::{Deserialize, Serialize};
 
 use super::AppState;
 use super::api::require_auth;
@@ -66,8 +66,7 @@ pub async fn handle_catalog_models(
     }
     let _ = state;
     let local = neuro_runtime::quickstart::model_provider_is_local(&q.model_provider);
-    let (models, pricing, live) =
-        neuro_runtime::quickstart::model_catalog(&q.model_provider).await;
+    let (models, pricing, live) = neuro_runtime::quickstart::model_catalog(&q.model_provider).await;
     axum::Json(CatalogModelsResult {
         model_provider: q.model_provider,
         models,
@@ -752,16 +751,15 @@ fn schema_walk_picker(cfg: &neuro_config::schema::Config, section: &str) -> Vec<
 
     // All known channel/section types from schema metadata — statically known,
     // no HashMap entries needed.
-    let all: std::collections::BTreeSet<String> =
-        neuro_config::schema::Config::map_key_sections()
-            .into_iter()
-            .filter_map(|s| {
-                s.path
-                    .strip_prefix(&prefix_with_dot)
-                    .filter(|rest| !rest.contains('.'))
-                    .map(String::from)
-            })
-            .collect();
+    let all: std::collections::BTreeSet<String> = neuro_config::schema::Config::map_key_sections()
+        .into_iter()
+        .filter_map(|s| {
+            s.path
+                .strip_prefix(&prefix_with_dot)
+                .filter(|rest| !rest.contains('.'))
+                .map(String::from)
+        })
+        .collect();
 
     all.into_iter()
         .map(|name| {
@@ -792,10 +790,7 @@ fn schema_walk_picker(cfg: &neuro_config::schema::Config, section: &str) -> Vec<
 /// existing alias is reported `configured`; the dashboard's `+ Add`
 /// affordance handles new-key creation through
 /// [`handle_select_item`].
-fn one_tier_alias_map_picker(
-    cfg: &neuro_config::schema::Config,
-    section: &str,
-) -> Vec<PickerItem> {
+fn one_tier_alias_map_picker(cfg: &neuro_config::schema::Config, section: &str) -> Vec<PickerItem> {
     let prefix_with_dot = format!("{section}.");
     let mut keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for field in cfg.prop_fields() {
@@ -1122,8 +1117,7 @@ pub async fn handle_section_select(
                         .with_path(section_key),
                     );
                 }
-                if let Err(err) =
-                    neuro_config::schema::ensure_bootstrap_files(&workspace_dir).await
+                if let Err(err) = neuro_config::schema::ensure_bootstrap_files(&workspace_dir).await
                 {
                     ::neuro_log::record!(WARN, ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_outcome(::neuro_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"agent": key, "workspace": workspace_dir.display().to_string(), "err": err.to_string()})), "agent workspace scaffolded but bootstrap files seed failed (continuing)");
                 }

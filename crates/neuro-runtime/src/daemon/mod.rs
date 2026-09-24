@@ -1,10 +1,10 @@
 use anyhow::Result;
 use chrono::Utc;
+use neuro_config::schema::Config;
+use neuro_memory::{MEMORY_CONTEXT_CLOSE, MEMORY_CONTEXT_OPEN};
 use std::path::PathBuf;
 use tokio::task::JoinHandle;
 use tokio::time::Duration;
-use neuro_config::schema::Config;
-use neuro_memory::{MEMORY_CONTEXT_CLOSE, MEMORY_CONTEXT_OPEN};
 
 mod registry;
 pub use registry::{DaemonRegistry, GatewayReloadControls};
@@ -351,6 +351,10 @@ pub async fn run(
 
     crate::health::mark_component_ok("daemon");
 
+    // Host-wide MCP liveness SoT. Grants stay on Config and are resolved per
+    // turn; this only owns process/HTTP sessions (sleep/wake).
+    crate::tools::install_host_mcp_supervisor(&config).await;
+
     if let Ok(true) = crate::cron::record_daemon_start_once(&config) {
         match crate::cron::reschedule_pending_after_restart_jobs(&config) {
             Ok(count) if count > 0 => {
@@ -553,14 +557,11 @@ pub async fn run(
                         let _guard = span.enter();
                         ::neuro_log::record!(
                             INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note,
-                            )
-                            .with_category(::neuro_log::EventCategory::Agent)
-                            .with_attrs(::serde_json::json!({
-                                "evicted_queue_slots": queue_evicted,
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note,)
+                                .with_category(::neuro_log::EventCategory::Agent)
+                                .with_attrs(::serde_json::json!({
+                                    "evicted_queue_slots": queue_evicted,
+                                })),
                             "Session queue: released idle actor-queue slots"
                         );
                         crate::util::release_freed_heap();
@@ -568,39 +569,35 @@ pub async fn run(
                 }
             });
         }
-        let session_backend = neuro_infra::make_session_backend(
-            &config.data_dir,
-            &config.channels.session_backend,
-        )
-        .ok();
+        let session_backend =
+            neuro_infra::make_session_backend(&config.data_dir, &config.channels.session_backend)
+                .ok();
 
         // Wire the memory subsystem so `memory/list` and `memory/search`
         // work over RPC transports (same pattern as the gateway).
-        let rpc_memory: Option<std::sync::Arc<dyn neuro_api::memory_traits::Memory>> = if config
-            .agents
-            .is_empty()
-        {
-            None
-        } else {
-            match neuro_memory::create_memory_with_storage_and_routes(
-                &config.memory,
-                &config.embedding_routes,
-                config.resolve_active_storage(),
-                &config.data_dir,
-                None,
-                Some(&config.providers.models),
-            ) {
-                Ok(mem) => Some(std::sync::Arc::from(mem)),
-                Err(_e) => {
-                    ::neuro_log::record!(
-                        WARN,
-                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
-                        "RPC memory subsystem unavailable"
-                    );
-                    None
+        let rpc_memory: Option<std::sync::Arc<dyn neuro_api::memory_traits::Memory>> =
+            if config.agents.is_empty() {
+                None
+            } else {
+                match neuro_memory::create_memory_with_storage_and_routes(
+                    &config.memory,
+                    &config.embedding_routes,
+                    config.resolve_active_storage(),
+                    &config.data_dir,
+                    None,
+                    Some(&config.providers.models),
+                ) {
+                    Ok(mem) => Some(std::sync::Arc::from(mem)),
+                    Err(_e) => {
+                        ::neuro_log::record!(
+                            WARN,
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
+                            "RPC memory subsystem unavailable"
+                        );
+                        None
+                    }
                 }
-            }
-        };
+            };
 
         // Open the ACP session DB at boot so the file exists from the
         // moment the daemon is up, not when (if ever) `neuro acp`
@@ -773,6 +770,46 @@ pub async fn run(
 
     record_daemon_started(&config, &host, port);
 
+    // Delayed startup report to Telegram (previous session + offline gap).
+    {
+        let announce_config = config.clone();
+        neuro_spawn::spawn!(async move {
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            let Some((channel, target)) = crate::ops::telegram_announce_target(&announce_config)
+            else {
+                return;
+            };
+            let report = crate::ops::format_startup_report(&announce_config);
+            let delivery_fut = crate::cron::scheduler::deliver_announcement(
+                &announce_config,
+                &channel,
+                &target,
+                None,
+                &report,
+            );
+            match tokio::time::timeout(Duration::from_secs(30), delivery_fut).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    ::neuro_log::record!(
+                        WARN,
+                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                            .with_outcome(::neuro_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{e}")})),
+                        "startup report delivery failed"
+                    );
+                }
+                Err(_) => {
+                    ::neuro_log::record!(
+                        WARN,
+                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                            .with_outcome(::neuro_log::EventOutcome::Unknown),
+                        "startup report delivery timed out"
+                    );
+                }
+            }
+        });
+    }
+
     // Wait for shutdown (SIGINT/SIGTERM/Ctrl+C) or reload (in-process channel).
     let exit = wait_for_exit_signal(reload_rx, ephemeral, socket_client_count).await?;
     crate::health::mark_component_error(
@@ -782,6 +819,28 @@ pub async fn run(
             DaemonExit::Reload => "reload requested",
         },
     );
+
+    // Persist previous-session stats before tearing channels down.
+    if matches!(exit, DaemonExit::Shutdown) {
+        let (requests, tokens, cost) = if let Some(tracker) =
+            crate::cost::CostTracker::get_or_init_global(config.cost.clone(), &config.data_dir)
+        {
+            tracker.get_summary().map_or((0, 0, 0.0), |s| {
+                (s.request_count as u64, s.total_tokens, s.session_cost_usd)
+            })
+        } else {
+            (0, 0, 0.0)
+        };
+        if let Err(e) = crate::cron::record_daemon_stop(&config, requests, tokens, cost) {
+            ::neuro_log::record!(
+                WARN,
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                    .with_outcome(::neuro_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"error": format!("{e}")})),
+                "failed to record daemon stop stats"
+            );
+        }
+    }
 
     // Fire channel cancellation before aborting supervisors so listener tasks
     // get a chance to drop their `Arc<dyn Channel>` (and the matrix-sdk SQLite
@@ -972,23 +1031,17 @@ async fn run_heartbeat_worker(config: Config) -> Result<()> {
                         Ok(Err(e)) => {
                             ::neuro_log::record!(
                                 WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                                 "Deadman alert delivery failed"
                             );
                         }
                         Err(_) => {
                             ::neuro_log::record!(
                                 WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Unknown),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_outcome(::neuro_log::EventOutcome::Unknown),
                                 "Deadman alert delivery timed out (30s)"
                             );
                         }
@@ -1068,15 +1121,12 @@ async fn run_heartbeat_worker(config: Config) -> Result<()> {
                     Err(_) => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Timeout
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "phase": "phase1_decision",
-                                "timeout_secs": config.heartbeat.task_timeout_secs,
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Timeout)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "phase": "phase1_decision",
+                                    "timeout_secs": config.heartbeat.task_timeout_secs,
+                                })),
                             "heartbeat: phase1 decision timed out"
                         );
                         Err(anyhow::Error::msg(format!(
@@ -1094,10 +1144,7 @@ async fn run_heartbeat_worker(config: Config) -> Result<()> {
                     if indices.is_empty() {
                         ::neuro_log::record!(
                             INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            ),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                             "heartbeat phase 1: skip (nothing to do)"
                         );
                         crate::health::mark_component_ok("heartbeat");
@@ -1223,15 +1270,12 @@ async fn run_heartbeat_worker(config: Config) -> Result<()> {
                     Err(_) => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Timeout
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "phase": "phase2_heartbeat",
-                                "timeout_secs": config.heartbeat.task_timeout_secs,
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Timeout)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "phase": "phase2_heartbeat",
+                                    "timeout_secs": config.heartbeat.task_timeout_secs,
+                                })),
                             "heartbeat task timed out"
                         );
                         Err(anyhow::Error::msg(format!(
@@ -1305,12 +1349,9 @@ async fn run_heartbeat_worker(config: Config) -> Result<()> {
                     if suppress_delivery {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Success)
-                            .with_attrs(::serde_json::json!({"task": task.text})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Success)
+                                .with_attrs(::serde_json::json!({"task": task.text})),
                             "Heartbeat task returned NO_REPLY sentinel — skipping delivery"
                         );
                     }
@@ -1986,6 +2027,8 @@ mod tests {
                 excluded_tools: vec![],
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
+                echo_voice_transcript: true,
+                ..Default::default()
             },
         );
         assert!(has_supervised_channels(&config));
@@ -2226,6 +2269,8 @@ mod tests {
                 excluded_tools: vec![],
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
+                echo_voice_transcript: true,
+                ..Default::default()
             },
         );
 
@@ -2254,6 +2299,8 @@ mod tests {
                 excluded_tools: vec![],
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
+                echo_voice_transcript: true,
+                ..Default::default()
             },
         );
         // Inbound peer authorization lives in peer_groups in V3.

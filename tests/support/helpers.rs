@@ -2,7 +2,6 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use std::sync::Arc;
 use neuro::agent::agent::Agent;
 use neuro::agent::dispatcher::{NativeToolDispatcher, XmlToolDispatcher};
 use neuro::config::MemoryConfig;
@@ -12,6 +11,7 @@ use neuro::observability::{NoopObserver, Observer};
 use neuro::providers::{ChatResponse, ModelProvider, ToolCall};
 use neuro::tools::Tool;
 use neuro_api::memory_traits::MemoryStrategy;
+use std::sync::Arc;
 
 /// Create an in-memory "none" backend for tests.
 pub fn make_memory() -> Arc<dyn Memory> {

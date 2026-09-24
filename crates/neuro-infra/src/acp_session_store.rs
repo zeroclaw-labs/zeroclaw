@@ -21,11 +21,11 @@
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use neuro_api::model_provider::{ChatMessage, ConversationMessage, ToolCall, ToolResultMessage};
+use neuro_log::{Action, EventOutcome};
 use parking_lot::Mutex;
 use rusqlite::{Connection, params};
 use std::path::Path;
-use neuro_api::model_provider::{ChatMessage, ConversationMessage, ToolCall, ToolResultMessage};
-use neuro_log::{Action, EventOutcome};
 
 /// Internal discriminator for `acp_tool_calls.event_kind`. The 'in' row
 /// records the call args; the 'out' row records the result. Two append-only
@@ -395,16 +395,13 @@ impl AcpSessionStore {
                     other => {
                         ::neuro_log::record!(
                             ERROR,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Read,
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "session_id": session_id,
-                                "message_id": msg_id,
-                                "event_kind": other,
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Read,)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "session_id": session_id,
+                                    "message_id": msg_id,
+                                    "event_kind": other,
+                                })),
                             "unknown event_kind in acp_tool_calls"
                         );
                         return Err(anyhow::Error::msg(format!(
@@ -822,8 +819,8 @@ fn parse_ts(s: &str, field: &'static str, session_uuid: &str) -> DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
     use neuro_api::model_provider::{ChatMessage, ToolCall, ToolResultMessage};
+    use tempfile::TempDir;
 
     fn open_store() -> (TempDir, AcpSessionStore) {
         let tmp = TempDir::new().unwrap();

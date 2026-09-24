@@ -15,11 +15,11 @@
 //   *gating* whether the fork runs.
 
 use anyhow::{Context, Result, bail};
+use neuro_config::schema::SkillImprovementConfig;
+use neuro_providers::ChatMessage;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
-use neuro_config::schema::SkillImprovementConfig;
-use neuro_providers::ChatMessage;
 
 const FRONT_MATTER_DELIM: &str = "---";
 

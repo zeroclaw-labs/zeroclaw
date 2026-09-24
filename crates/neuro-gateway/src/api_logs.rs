@@ -24,10 +24,8 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use neuro_log::{ATTRIBUTION_FIELDS, COMPOSITE_PREFIXES, LogFilter, LogPage, is_attribution_field};
 use serde::Serialize;
-use neuro_log::{
-    ATTRIBUTION_FIELDS, COMPOSITE_PREFIXES, LogFilter, LogPage, is_attribution_field,
-};
 
 use super::AppState;
 use super::api::require_auth;

@@ -47,7 +47,7 @@ pub use chain::display_chain;
 pub use config::{LlmRequestPayloadPolicy, LogConfig, ResolvedPolicy, StoragePolicy, ToolIoPolicy};
 pub use event::{
     ATTRIBUTION_FIELDS, Action, COMPOSITE_PREFIXES, Event, EventCategory, EventOutcome, LogEvent,
-    Severity, NeuroAttribution, is_attribution_field, severity_text_from_number,
+    NeuroAttribution, Severity, is_attribution_field, severity_text_from_number,
     severity_text_from_tracing_level,
 };
 pub use layer::LogCaptureLayer;

@@ -8,9 +8,9 @@
 //! dropped.
 
 use anyhow::Context as _;
+use neuro_runtime::i18n;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use neuro_runtime::i18n;
 
 use super::embed::{DiscordEmbed, EmbedAuthor, EmbedField, EmbedFooter, EmbedMedia};
 

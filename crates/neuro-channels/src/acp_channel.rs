@@ -43,9 +43,6 @@
 //! [acp-conventions]: https://agentclientprotocol.com/protocol/v1/overview#conventions
 
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
-use std::time::Duration;
 use neuro_api::channel::{
     Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
 };
@@ -53,6 +50,9 @@ use neuro_api::elicitation::{
     ElicitationCapabilities, ElicitationMode, ElicitationRequest, ElicitationResponse,
     multi_select_schema, single_select_schema,
 };
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::orchestrator::acp_server::RpcOutbound;
 
@@ -208,8 +208,7 @@ impl AcpChannel {
             .map_err(|e| anyhow::Error::msg(format!("malformed elicitation response: {e}")))?;
         match parsed {
             ElicitationResponse::Accept { content } => {
-                let text =
-                    neuro_api::elicitation::decode_single_select_accept(&content, choices)?;
+                let text = neuro_api::elicitation::decode_single_select_accept(&content, choices)?;
                 Ok(Some(text))
             }
             ElicitationResponse::Decline | ElicitationResponse::Cancel => Ok(None),
@@ -219,9 +218,7 @@ impl AcpChannel {
 
 impl ::neuro_api::attribution::Attributable for AcpChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::AcpChannel,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::AcpChannel)
     }
     fn alias(&self) -> &str {
         &self.name
@@ -480,8 +477,7 @@ impl Channel for AcpChannel {
             .map_err(|e| anyhow::Error::msg(format!("malformed elicitation response: {e}")))?;
         match parsed {
             ElicitationResponse::Accept { content } => {
-                let texts =
-                    neuro_api::elicitation::decode_multi_select_accept(&content, choices)?;
+                let texts = neuro_api::elicitation::decode_multi_select_accept(&content, choices)?;
                 Ok(Some(texts))
             }
             ElicitationResponse::Decline | ElicitationResponse::Cancel => Ok(None),
@@ -600,9 +596,9 @@ impl Channel for AcpChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::sync::mpsc;
     use neuro_api::elicitation::single_select_schema_with_property_name;
     use neuro_api::jsonrpc::JSONRPC_VERSION;
+    use tokio::sync::mpsc;
 
     fn make_rpc() -> (Arc<RpcOutbound>, mpsc::Receiver<String>) {
         let (tx, rx) = mpsc::channel::<String>(16);

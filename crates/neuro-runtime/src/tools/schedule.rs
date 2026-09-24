@@ -3,10 +3,10 @@ use crate::security::SecurityPolicy;
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use serde_json::json;
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::schema::Config;
+use serde_json::json;
+use std::sync::Arc;
 
 /// Tool that lets the agent manage recurring and one-shot scheduled tasks.
 pub struct ScheduleTool {
@@ -107,12 +107,9 @@ impl Tool for ScheduleTool {
                     .ok_or_else(|| {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Reject
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"param": "id"})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"param": "id"})),
                             "tool argument validation failed"
                         );
 
@@ -137,12 +134,9 @@ impl Tool for ScheduleTool {
                     .ok_or_else(|| {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Reject
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"param": "id"})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"param": "id"})),
                             "tool argument validation failed"
                         );
 
@@ -160,12 +154,9 @@ impl Tool for ScheduleTool {
                     .ok_or_else(|| {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Reject
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"param": "id"})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"param": "id"})),
                             "tool argument validation failed"
                         );
 
@@ -183,12 +174,9 @@ impl Tool for ScheduleTool {
                     .ok_or_else(|| {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Reject
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"param": "id"})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"param": "id"})),
                             "tool argument validation failed"
                         );
 

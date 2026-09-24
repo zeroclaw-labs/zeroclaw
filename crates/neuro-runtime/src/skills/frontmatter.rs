@@ -21,8 +21,8 @@
 //! (the flat form can't render a nested list; the dashboard gets a bespoke
 //! editor for it).
 
-use serde::{Deserialize, Serialize};
 use neuro_config::traits::{PropFieldInfo, PropKind};
+use serde::{Deserialize, Serialize};
 
 use super::SkillSlashOption;
 

@@ -11,15 +11,15 @@ use crate::component::bindings::memory::exports::neuro::plugin::memory::{
 use crate::component::{PluginState, call_plugin, engine, load_component, wt};
 use anyhow::Result;
 use async_trait::async_trait;
+use neuro_api::attribution::{Attributable, MemoryKind, Role};
+use neuro_api::memory_traits::{
+    ExportFilter, Memory, MemoryCategory, MemoryEntry, ProceduralMessage,
+};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use wasmtime::Store;
 use wasmtime::component::Linker;
-use neuro_api::attribution::{Attributable, MemoryKind, Role};
-use neuro_api::memory_traits::{
-    ExportFilter, Memory, MemoryCategory, MemoryEntry, ProceduralMessage,
-};
 
 /// A memory backend backed by a WIT component-model plugin.
 pub struct WasmMemory {
@@ -227,10 +227,7 @@ impl Memory for WasmMemory {
             self,
             async move |store: &mut Store<PluginState>, bindings: &mut MemoryPlugin| {
                 let out = wt(
-                    bindings
-                        .neuro_plugin_memory()
-                        .call_get(store, &key)
-                        .await,
+                    bindings.neuro_plugin_memory().call_get(store, &key).await,
                     "memory.get trapped",
                 )?
                 .map_err(anyhow::Error::msg)?;

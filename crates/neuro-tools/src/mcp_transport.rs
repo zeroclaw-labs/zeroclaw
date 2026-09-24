@@ -237,6 +237,7 @@ impl McpTransportConn for StdioTransport {
 /// HTTP-based transport (POST requests).
 pub struct HttpTransport {
     url: String,
+    server_name: String,
     /// Per-server tool-call timeout, from `McpServerConfig.tool_timeout_secs`.
     /// Non-tool requests keep the legacy HTTP request timeout and short SSE
     /// read timeout. Tool calls use the configured budget when present; when
@@ -245,6 +246,7 @@ pub struct HttpTransport {
     client: reqwest::Client,
     headers: std::collections::HashMap<String, String>,
     session_id: Option<String>,
+    oauth: Option<crate::mcp_oauth::McpOAuthStore>,
 }
 
 impl HttpTransport {
@@ -273,10 +275,12 @@ impl HttpTransport {
 
         Ok(Self {
             url,
+            server_name: config.name.clone(),
             tool_timeout_secs: config.tool_timeout_secs,
             client,
             headers: config.headers.clone(),
             session_id: None,
+            oauth: Some(crate::mcp_oauth::McpOAuthStore::from_default_location()),
         })
     }
 
@@ -324,6 +328,15 @@ impl McpTransportConn for HttpTransport {
         for (key, value) in &self.headers {
             req = req.header(key, value);
         }
+        if !self
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("Authorization"))
+            && let Some(store) = &self.oauth
+            && let Ok(Some(token)) = store.access_token(&self.server_name).await
+        {
+            req = req.bearer_auth(token);
+        }
         req = self.apply_session_header(req);
         if !has_accept {
             req = req.header("Accept", MCP_STREAMABLE_ACCEPT);
@@ -348,6 +361,13 @@ impl McpTransportConn for HttpTransport {
                     status: status.as_u16(),
                 }
                 .into());
+            }
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                bail!(
+                    "MCP server `{}` requires OAuth. Authorize with: neuro mcp login {}",
+                    self.server_name,
+                    self.server_name
+                );
             }
             bail!("MCP server returned HTTP {}", status);
         }
@@ -1086,8 +1106,19 @@ impl McpTransportConn for SseTransport {
 
 /// Create a transport based on config.
 pub fn create_transport(config: &McpServerConfig) -> Result<Box<dyn McpTransportConn>> {
+    create_transport_in(config, None)
+}
+
+/// Create a transport, consulting `{data_dir}/libexec/uv` for builtin stdio.
+pub fn create_transport_in(
+    config: &McpServerConfig,
+    data_dir: Option<&std::path::Path>,
+) -> Result<Box<dyn McpTransportConn>> {
     match config.transport {
-        McpTransport::Stdio => Ok(Box::new(StdioTransport::new(config)?)),
+        McpTransport::Stdio => {
+            let launched = crate::mcp_spawn::prepare_stdio_launch_in(config, data_dir);
+            Ok(Box::new(StdioTransport::new(&launched)?))
+        }
         McpTransport::Http => Ok(Box::new(HttpTransport::new(config)?)),
         McpTransport::Sse => Ok(Box::new(SseTransport::new(config)?)),
     }

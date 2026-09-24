@@ -30,6 +30,9 @@ use axum::{
     response::{Html, IntoResponse},
     routing::{get, post},
 };
+use neuro_hardware::util::serial_open_baud;
+#[cfg(unix)]
+use neuro_hardware::util::should_open_serial_nonexclusive;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -38,9 +41,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{RwLock, broadcast};
-use neuro_hardware::util::serial_open_baud;
-#[cfg(unix)]
-use neuro_hardware::util::should_open_serial_nonexclusive;
 
 const PTY_FIRMWARE_PATH: &str = "/tmp/zc-sim-firmware";
 const PTY_HOST_PATH: &str = "/tmp/zc-sim-esp32";

@@ -85,7 +85,9 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
         "sambanova" | "hyperbolic" | "anyscale" | "nscale" | "lepton" | "yi" | "baichuan"
         | "avian" | "deepmyst" | "astrai" | "sglang" | "vllm" | "osaurus" | "litellm"
         | "llamacpp" | "ollama" | "manifest" | "morph" | "github_models" | "upstage"
-        | "featherless" | "arcee" | "lambda_ai" | "inception" | "custom" => (None, None),
+        | "featherless" | "arcee" | "lambda_ai" | "inception" | "custom" | "aiworkers" => {
+            (None, None)
+        }
         _ => return None,
     };
     Some(pair)
@@ -276,8 +278,7 @@ mod tests {
                 vec![$($type_str),+]
             };
         }
-        let families: Vec<&str> =
-            neuro_config::for_each_model_provider_slot!(collect_family_names);
+        let families: Vec<&str> = neuro_config::for_each_model_provider_slot!(collect_family_names);
         let mut missing: Vec<&str> = Vec::new();
         for family in &families {
             if catalog_source_for(family).is_none() {

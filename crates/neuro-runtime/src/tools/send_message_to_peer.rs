@@ -40,10 +40,10 @@ use crate::cron::scheduler::deliver_announcement;
 use crate::peers::resolve_peer_set;
 use anyhow::Result;
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::schema::Config;
+use serde_json::json;
+use std::sync::Arc;
 
 /// Send a message to a peer on a shared channel. Bound to a single
 /// calling agent's alias; the tool validates every send against that

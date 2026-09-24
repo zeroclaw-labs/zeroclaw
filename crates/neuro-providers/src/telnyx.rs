@@ -328,11 +328,9 @@ pub mod models {
 
 impl ::neuro_api::attribution::Attributable for TelnyxModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Telnyx,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Telnyx,
+        ))
     }
     fn alias(&self) -> &str {
         &self.alias

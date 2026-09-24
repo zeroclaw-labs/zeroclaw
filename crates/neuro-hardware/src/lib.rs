@@ -319,10 +319,9 @@ pub async fn boot(
             discovered_paths.insert(path.clone());
             ::neuro_log::record!(
                 INFO,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(
-                        ::serde_json::json!({"board": board.board, "path": path, "alias": alias})
-                    ),
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({"board": board.board, "path": path, "alias": alias})
+                ),
                 "pre-registered config board with lazy serial transport"
             );
         }

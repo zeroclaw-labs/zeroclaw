@@ -1,12 +1,12 @@
 use crate::security::secrets::SecretStore;
 use anyhow::{Context, Result};
+use neuro_config::schema::OtpConfig;
 use parking_lot::Mutex;
 use ring::hmac;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use neuro_config::schema::OtpConfig;
 
 const OTP_SECRET_FILE: &str = "otp-secret";
 const OTP_DIGITS: u32 = 6;

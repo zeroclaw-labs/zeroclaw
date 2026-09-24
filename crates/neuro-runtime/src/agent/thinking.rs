@@ -538,8 +538,8 @@ mod tests {
 
     #[test]
     fn budget_tokens_clamped_to_min_when_below() {
-        use std::collections::HashMap;
         use neuro_config::scattered_types::MIN_BUDGET_TOKENS;
+        use std::collections::HashMap;
         let mut overrides = HashMap::new();
         overrides.insert("high".to_string(), 100);
         let config = ThinkingConfig {
@@ -573,8 +573,8 @@ mod tests {
 
     #[test]
     fn budget_tokens_clamped_to_max_when_above() {
-        use std::collections::HashMap;
         use neuro_config::scattered_types::MAX_BUDGET_TOKENS;
+        use std::collections::HashMap;
         let mut overrides = HashMap::new();
         overrides.insert("high".to_string(), MAX_BUDGET_TOKENS + 1_000);
         let config = ThinkingConfig {

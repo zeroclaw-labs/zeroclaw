@@ -4,8 +4,8 @@
 //! injection and response capture for race-free testing.
 
 use async_trait::async_trait;
-use std::sync::{Arc, Mutex};
 use neuro::channels::{Channel, ChannelMessage, SendMessage};
+use std::sync::{Arc, Mutex};
 
 /// A test channel that captures sent messages and supports message injection.
 pub struct TestChannel {
@@ -48,9 +48,7 @@ impl TestChannel {
 
 impl ::neuro_api::attribution::Attributable for TestChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::Webhook,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
     }
     fn alias(&self) -> &str {
         "test"

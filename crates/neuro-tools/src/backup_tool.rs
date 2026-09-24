@@ -1,10 +1,10 @@
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tokio::fs;
-use neuro_api::tool::{Tool, ToolResult};
 
 /// Workspace backup tool: create, list, verify, and restore timestamped backups
 /// with SHA-256 manifest integrity checking.
@@ -278,15 +278,12 @@ impl Tool for BackupTool {
                     .ok_or_else(|| {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Reject
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "param": "backup_name",
-                                "command": "verify",
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "param": "backup_name",
+                                    "command": "verify",
+                                })),
                             "backup_tool: missing backup_name for verify"
                         );
                         anyhow::Error::msg("Missing 'backup_name' for verify")
@@ -300,15 +297,12 @@ impl Tool for BackupTool {
                     .ok_or_else(|| {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Reject
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "param": "backup_name",
-                                "command": "restore",
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "param": "backup_name",
+                                    "command": "restore",
+                                })),
                             "backup_tool: missing backup_name for restore"
                         );
                         anyhow::Error::msg("Missing 'backup_name' for restore")

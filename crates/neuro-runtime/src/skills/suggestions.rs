@@ -1,10 +1,10 @@
 use super::{EXTRA_REGISTRY_DIR_PREFIX, SKILLS_REGISTRY_DIR_NAME, Skill};
+use neuro_config::schema::ExternalRegistryKind;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use neuro_config::schema::ExternalRegistryKind;
 
 /// Server-side, post-submit install suggestions for cached skill registry metadata.
 ///

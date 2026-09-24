@@ -399,6 +399,7 @@ pub fn handle_command(command: crate::CronCommands, config: &Config) -> Result<(
             }
             let allowed_tools = agent_allowed_tools_arg(no_tools, allowed_tools)?;
             if prompt {
+                // Keep the row across restarts (once-per-cold-start, not once-ever).
                 let job = add_agent_job(
                     config,
                     &agent_alias,
@@ -408,7 +409,7 @@ pub fn handle_command(command: crate::CronCommands, config: &Config) -> Result<(
                     SessionTarget::Isolated,
                     None,
                     delivery,
-                    true,
+                    false,
                     allowed_tools,
                 )?;
                 println!(
@@ -433,7 +434,15 @@ pub fn handle_command(command: crate::CronCommands, config: &Config) -> Result<(
                     )
                 );
             } else {
-                let job = add_shell_job(config, &agent_alias, name, schedule, &command)?;
+                let job = add_shell_job_with_approval(
+                    config,
+                    &agent_alias,
+                    name,
+                    schedule,
+                    &command,
+                    delivery,
+                    true,
+                )?;
                 println!(
                     "{}",
                     get_required_cli_string_with_args("cli-cron-added-oneshot", &[("id", &job.id)])

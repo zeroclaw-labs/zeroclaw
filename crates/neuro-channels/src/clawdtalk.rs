@@ -4,10 +4,10 @@
 //! using Telnyx's global SIP network for low-latency, high-quality calls.
 
 use async_trait::async_trait;
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 
 pub use neuro_config::scattered_types::ClawdTalkConfig;
 
@@ -258,9 +258,7 @@ struct VoiceSettings {
 
 impl ::neuro_api::attribution::Attributable for ClawdTalkChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::ClawdTalk,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::ClawdTalk)
     }
     fn alias(&self) -> &str {
         &self.alias

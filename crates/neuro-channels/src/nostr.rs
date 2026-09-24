@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 use nostr_sdk::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 
 /// Protocol used by a sender, tracked so replies use the same protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,10 +324,7 @@ impl Channel for NostrChannel {
                         if tx.send(msg).await.is_err() {
                             ::neuro_log::record!(
                                 INFO,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                ),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                                 "listener: message bus closed, stopping"
                             );
                             break;

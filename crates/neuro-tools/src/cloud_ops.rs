@@ -6,9 +6,9 @@
 
 use crate::util_helpers::truncate_with_ellipsis;
 use async_trait::async_trait;
-use serde_json::json;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::schema::CloudOpsConfig;
+use serde_json::json;
 
 /// Read-only cloud operations advisory tool.
 ///

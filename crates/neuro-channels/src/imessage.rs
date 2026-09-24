@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use directories::UserDirs;
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 use rusqlite::{Connection, OpenFlags};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 
 /// Extract plain text from an iMessage `attributedBody` typedstream blob.
 ///
@@ -170,9 +170,7 @@ fn is_valid_imessage_target(target: &str) -> bool {
 
 impl ::neuro_api::attribution::Attributable for IMessageChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::IMessage,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::IMessage)
     }
     fn alias(&self) -> &str {
         &self.alias

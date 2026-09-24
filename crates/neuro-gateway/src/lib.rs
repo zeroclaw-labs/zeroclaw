@@ -20,6 +20,8 @@ pub mod api;
 pub mod api_browse;
 pub mod api_config;
 pub mod api_logs;
+pub mod api_mcp_oauth;
+pub mod api_ops;
 pub mod api_pairing;
 pub mod api_personality;
 #[cfg(feature = "plugins-wasm")]
@@ -28,6 +30,7 @@ pub mod api_quickstart;
 pub mod api_sections;
 pub mod api_skills;
 pub mod api_sop;
+pub mod api_twa;
 #[cfg(feature = "webauthn")]
 pub mod api_webauthn;
 #[cfg(any(
@@ -119,9 +122,6 @@ fn is_recoverable_accept_error(e: &std::io::Error) -> bool {
     }
     false
 }
-use tower_http::limit::RequestBodyLimitLayer;
-use tower_http::timeout::TimeoutLayer;
-use uuid::Uuid;
 #[cfg(any(
     feature = "channel-linq",
     feature = "channel-nextcloud",
@@ -156,6 +156,9 @@ use neuro_runtime::platform;
 use neuro_runtime::security::pairing::{PairingGuard, constant_time_eq, is_public_bind};
 use neuro_runtime::tools;
 use neuro_runtime::tools::CanvasStore;
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::timeout::TimeoutLayer;
+use uuid::Uuid;
 
 /// Maximum request body size (64KB) — prevents memory exhaustion
 pub const MAX_BODY_SIZE: usize = 65_536;
@@ -180,9 +183,7 @@ pub fn gateway_request_timeout_secs(cfg: &neuro_config::schema::GatewayConfig) -
 /// Manual cron-trigger request timeout (seconds), exempt from the
 /// gateway-wide [`gateway_request_timeout_secs`] limit so synchronous agent
 /// jobs can run to completion. Reads from typed config.
-pub fn gateway_long_running_request_timeout_secs(
-    cfg: &neuro_config::schema::GatewayConfig,
-) -> u64 {
+pub fn gateway_long_running_request_timeout_secs(cfg: &neuro_config::schema::GatewayConfig) -> u64 {
     cfg.long_running_request_timeout_secs
 }
 /// Sliding window used by gateway rate limiting.
@@ -479,14 +480,6 @@ async fn append_scoped_mcp_tools(
     gw_tools: &mut Vec<Box<dyn tools::Tool>>,
     gw_delegate: Option<&tools::DelegateParentToolsHandle>,
 ) {
-    let agent_mcp_servers = if config.mcp.enabled {
-        config.mcp_servers_for_agent(agent_alias)
-    } else {
-        Vec::new()
-    };
-    if agent_mcp_servers.is_empty() {
-        return;
-    }
     use ::neuro_log::Instrument;
     let mcp_policy = mcp_tool_access_policy(security, None);
     let mcp_model_provider = config
@@ -505,10 +498,12 @@ async fn append_scoped_mcp_tools(
         model: mcp_model,
         =>
         async {
-            match tools::McpRegistry::connect_all(&agent_mcp_servers).await {
-                Ok(registry) => {
-                    let registry = std::sync::Arc::new(registry);
-                    if config.mcp.deferred_loading {
+            let Some(registry) =
+                tools::bind_agent_mcp_registry(config, agent_alias, true).await
+            else {
+                return;
+            };
+            if config.mcp.deferred_loading {
                         let deferred_set = tools::DeferredMcpToolSet::from_registry(
                             std::sync::Arc::clone(&registry),
                         )
@@ -574,20 +569,6 @@ async fn append_scoped_mcp_tools(
                             )
                         );
                     }
-                }
-                Err(e) => {
-                    ::neuro_log::record!(
-                        ERROR,
-                        ::neuro_log::Event::new(
-                            module_path!(),
-                            ::neuro_log::Action::Fail
-                        )
-                        .with_outcome(::neuro_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                        "Gateway MCP registry failed to initialize"
-                    );
-                }
-            }
         }
     )
     .instrument(attribution_span)
@@ -743,12 +724,13 @@ pub async fn run_gateway(
     }
     let config_state = Arc::new(RwLock::new(config.clone()));
 
+    if neuro_runtime::tools::process_supervisor().is_none() {
+        neuro_runtime::tools::install_host_mcp_supervisor(&config).await;
+    }
+
     // ── Hooks ──────────────────────────────────────────────────────
-    let hooks: Option<std::sync::Arc<neuro_runtime::hooks::HookRunner>> = if config.hooks.enabled
-    {
-        Some(std::sync::Arc::new(
-            neuro_runtime::hooks::HookRunner::new(),
-        ))
+    let hooks: Option<std::sync::Arc<neuro_runtime::hooks::HookRunner>> = if config.hooks.enabled {
+        Some(std::sync::Arc::new(neuro_runtime::hooks::HookRunner::new()))
     } else {
         None
     };
@@ -1375,10 +1357,8 @@ pub async fn run_gateway(
     // to SQLite while channel + tool reads went to JSONL — the original
     // #5769 split, just on a different backend pairing.
     let session_backend: Option<Arc<dyn SessionBackend>> = if config.gateway.session_persistence {
-        match neuro_infra::make_session_backend(
-            &config.data_dir,
-            &config.channels.session_backend,
-        ) {
+        match neuro_infra::make_session_backend(&config.data_dir, &config.channels.session_backend)
+        {
             Ok(backend) => {
                 ::neuro_log::record!(
                     INFO,
@@ -1604,6 +1584,12 @@ pub async fn run_gateway(
         println!("  GET  {pfx}/ws/nodes  — WebSocket node discovery");
     }
     println!("  GET  {pfx}/health    — health check");
+    println!("  GET  {pfx}/mcp-oauth-client.json — MCP OAuth client metadata (public)");
+    println!("  GET  {pfx}/mcp/oauth/callback    — MCP OAuth browser redirect (public)");
+    println!(
+        "  GET  {pfx}/twa/provider-key/{{agent}} — Telegram Mini App: connect provider API key"
+    );
+    println!("  GET  {pfx}/twa/mcp-key/{{server}} — Telegram Mini App: connect builtin MCP secret");
     println!("  GET  {pfx}/metrics   — Prometheus metrics");
     println!("  Press Ctrl+C to stop.\n");
 
@@ -1772,6 +1758,14 @@ pub async fn run_gateway(
         // ── Existing routes ──
         .route("/health", get(handle_health))
         .route("/metrics", get(handle_metrics))
+        .route("/mcp-oauth-client.json", get(api_mcp_oauth::handle_client_metadata))
+        .route("/mcp/oauth/callback", get(api_mcp_oauth::handle_callback))
+        .route("/twa/provider-key", get(api_twa::handle_provider_key_page))
+        .route("/twa/provider-key/{agent}", get(api_twa::handle_provider_key_page_agent))
+        .route("/api/twa/provider-key", post(api_twa::handle_provider_key_post))
+        .route("/twa/mcp-key", get(api_twa::handle_mcp_key_page))
+        .route("/twa/mcp-key/{server}", get(api_twa::handle_mcp_key_page_server))
+        .route("/api/twa/mcp-key", post(api_twa::handle_mcp_key_post))
         .route("/pair", post(handle_pair))
         .route("/pair/code", get(handle_pair_code))
         .route("/webhook", post(handle_webhook))
@@ -1887,6 +1881,14 @@ pub async fn run_gateway(
             "/api/agents/{alias}/skills",
             get(api_skills::handle_agent_skills),
         )
+        .route(
+            "/api/agents/{alias}/mcp",
+            get(api_mcp_oauth::handle_agent_mcp_get).patch(api_mcp_oauth::handle_agent_mcp_patch),
+        )
+        .route(
+            "/api/mcp/oauth/login",
+            post(api_mcp_oauth::handle_oauth_login_start),
+        )
         .route("/api/skills/bundles", get(api_skills::handle_list_bundles))
         .route(
             "/api/skills/bundles/{alias}/skills",
@@ -1909,6 +1911,11 @@ pub async fn run_gateway(
             "/api/cron/settings",
             get(api::handle_api_cron_settings_get).patch(api::handle_api_cron_settings_patch),
         )
+        .route(
+            "/api/ops/settings",
+            get(api_ops::handle_ops_settings_get).patch(api_ops::handle_ops_settings_patch),
+        )
+        .route("/api/ops/restart", post(api_ops::handle_ops_restart))
         .route(
             "/api/cron/{id}",
             delete(api::handle_api_cron_delete).patch(api::handle_api_cron_patch),
@@ -2511,11 +2518,9 @@ impl ModelProvider for UnconfiguredModelProvider {
 
 impl ::neuro_api::attribution::Attributable for UnconfiguredModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Custom,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Custom,
+        ))
     }
     fn alias(&self) -> &str {
         "unconfigured"
@@ -2917,25 +2922,25 @@ async fn handle_webhook(
     let agent_alias = resolved_agent_alias.as_deref();
     let channel_name = "gateway";
 
-    state.observer.record_event(
-        &neuro_runtime::observability::ObserverEvent::AgentStart {
+    state
+        .observer
+        .record_event(&neuro_runtime::observability::ObserverEvent::AgentStart {
             model_provider: provider_label.clone(),
             model: model_label.clone(),
             channel: Some(channel_name.to_string()),
             agent_alias: agent_alias.map(|s| s.to_string()),
             turn_id: Some(turn_id.clone()),
-        },
-    );
-    state.observer.record_event(
-        &neuro_runtime::observability::ObserverEvent::LlmRequest {
+        });
+    state
+        .observer
+        .record_event(&neuro_runtime::observability::ObserverEvent::LlmRequest {
             model_provider: provider_label.clone(),
             model: model_label.clone(),
             messages_count: 1,
             channel: Some(channel_name.to_string()),
             agent_alias: agent_alias.map(|s| s.to_string()),
             turn_id: Some(turn_id.clone()),
-        },
-    );
+        });
 
     match run_gateway_chat_with_tools(&state, message, session_id.as_deref(), agent_override).await
     {
@@ -2977,8 +2982,9 @@ async fn handle_webhook(
             state.observer.record_metric(
                 &neuro_runtime::observability::traits::ObserverMetric::RequestLatency(duration),
             );
-            state.observer.record_event(
-                &neuro_runtime::observability::ObserverEvent::AgentEnd {
+            state
+                .observer
+                .record_event(&neuro_runtime::observability::ObserverEvent::AgentEnd {
                     model_provider: provider_label,
                     model: model_label.clone(),
                     duration,
@@ -2987,8 +2993,7 @@ async fn handle_webhook(
                     channel: Some(channel_name.to_string()),
                     agent_alias: agent_alias.map(|s| s.to_string()),
                     turn_id: Some(turn_id.clone()),
-                },
-            );
+                });
 
             let body = serde_json::json!({"response": response, "model": model_label});
             (StatusCode::OK, Json(body))
@@ -3021,8 +3026,9 @@ async fn handle_webhook(
                     component: "gateway".to_string(),
                     message: sanitized.clone(),
                 });
-            state.observer.record_event(
-                &neuro_runtime::observability::ObserverEvent::AgentEnd {
+            state
+                .observer
+                .record_event(&neuro_runtime::observability::ObserverEvent::AgentEnd {
                     model_provider: provider_label,
                     model: model_label,
                     duration,
@@ -3031,8 +3037,7 @@ async fn handle_webhook(
                     channel: Some(channel_name.to_string()),
                     agent_alias: agent_alias.map(|s| s.to_string()),
                     turn_id: Some(turn_id),
-                },
-            );
+                });
 
             if is_needs_quickstart_err(&e) {
                 ::neuro_log::record!(
@@ -3258,8 +3263,7 @@ async fn process_whatsapp_message(
         ::neuro_log::record!(INFO, ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(::serde_json::json!({"channel": "whatsapp", "sender": msg.sender, "content": msg.content})), "inbound webhook message");
 
         // Route approval replies to pending approval requests before dispatching to agent
-        if let Some((token, response)) = neuro_channels::util::parse_approval_reply(&msg.content)
-        {
+        if let Some((token, response)) = neuro_channels::util::parse_approval_reply(&msg.content) {
             let mut map = wa.pending_approvals().lock().await;
             if let Some(sender) = map.remove(&token) {
                 let _ = sender.send(response);
@@ -3856,12 +3860,9 @@ async fn process_nextcloud_talk_webhook(
                     {
                         ::neuro_log::record!(
                             ERROR,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Fail
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "Failed to send Nextcloud Talk reply"
                         );
                     }
@@ -3870,11 +3871,8 @@ async fn process_nextcloud_talk_webhook(
                     let reply = if is_needs_quickstart_err(&e) {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown),
                             "Nextcloud Talk chat refused: gateway has no model configured; \
                              visit /quickstart"
                         );
@@ -3946,11 +3944,11 @@ async fn handle_gmail_push_webhook(
     }
 
     let body_str = String::from_utf8_lossy(&body);
-    let envelope: neuro_channels::gmail_push::PubSubEnvelope =
-        match serde_json::from_str(&body_str) {
-            Ok(e) => e,
-            Err(e) => {
-                ::neuro_log::record!(
+    let envelope: neuro_channels::gmail_push::PubSubEnvelope = match serde_json::from_str(&body_str)
+    {
+        Ok(e) => e,
+        Err(e) => {
+            ::neuro_log::record!(
                 WARN,
                 ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
                     .with_outcome(::neuro_log::EventOutcome::Unknown)
@@ -3959,12 +3957,12 @@ async fn handle_gmail_push_webhook(
                     ),
                 "webhook: invalid payload"
             );
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({"error": "Invalid Pub/Sub envelope"})),
-                );
-            }
-        };
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "Invalid Pub/Sub envelope"})),
+            );
+        }
+    };
 
     // Process the notification asynchronously (non-blocking for the webhook response)
     let channel = Arc::clone(gmail_push);
@@ -4412,12 +4410,12 @@ mod tests {
     use axum::http::{HeaderValue, Uri};
     use axum::response::IntoResponse;
     use http_body_util::BodyExt;
-    use parking_lot::{Mutex, RwLock};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     #[cfg(feature = "channel-whatsapp-cloud")]
     use neuro_api::channel::ChannelMessage;
     use neuro_memory::{Memory, MemoryCategory, MemoryEntry};
     use neuro_providers::ModelProvider;
+    use parking_lot::{Mutex, RwLock};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn default_agent_alias_picks_smallest_enabled_and_is_deterministic() {
@@ -4498,10 +4496,10 @@ mod tests {
     /// agent.
     #[tokio::test]
     async fn append_scoped_mcp_tools_is_a_noop_for_agent_without_bundles() {
-        use std::sync::Arc;
         use neuro_config::schema::{
             AliasedAgentConfig, McpServerConfig, McpTransport, RiskProfileConfig,
         };
+        use std::sync::Arc;
 
         let mut config = Config::default();
         config.mcp.enabled = true;
@@ -5928,9 +5926,7 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for MockMemory {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Memory(
-                ::neuro_api::attribution::MemoryKind::InMemory,
-            )
+            ::neuro_api::attribution::Role::Memory(::neuro_api::attribution::MemoryKind::InMemory)
         }
         fn alias(&self) -> &str {
             "MockMemory"
@@ -5957,11 +5953,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for MockModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "MockModelProvider"
@@ -5978,8 +5972,7 @@ mod tests {
             self.events.lock().push(event.clone());
         }
 
-        fn record_metric(&self, _metric: &neuro_runtime::observability::traits::ObserverMetric) {
-        }
+        fn record_metric(&self, _metric: &neuro_runtime::observability::traits::ObserverMetric) {}
 
         fn name(&self) -> &str {
             "capturing"
@@ -6079,9 +6072,7 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for TrackingMemory {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Memory(
-                ::neuro_api::attribution::MemoryKind::InMemory,
-            )
+            ::neuro_api::attribution::Role::Memory(::neuro_api::attribution::MemoryKind::InMemory)
         }
         fn alias(&self) -> &str {
             "TrackingMemory"
@@ -7021,11 +7012,9 @@ mod tests {
     #[cfg(feature = "channel-nextcloud")]
     impl ::neuro_api::attribution::Attributable for SlowProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "SlowProvider"

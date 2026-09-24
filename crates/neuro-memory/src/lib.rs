@@ -80,12 +80,12 @@ pub use traits::{
 };
 
 use anyhow::Context;
-use std::path::Path;
-use std::sync::Arc;
 use neuro_config::providers::ModelProviders;
 use neuro_config::schema::{
     ActiveStorage, EmbeddingRouteConfig, MemoryConfig, PostgresStorageConfig,
 };
+use std::path::Path;
+use std::sync::Arc;
 
 #[cfg(feature = "memory-postgres")]
 fn build_postgres_memory(storage: &PostgresStorageConfig) -> anyhow::Result<Box<dyn Memory>> {
@@ -784,8 +784,8 @@ pub fn create_response_cache(config: &MemoryConfig, workspace_dir: &Path) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
     use neuro_config::schema::EmbeddingRouteConfig;
+    use tempfile::TempDir;
 
     #[test]
     fn factory_sqlite() {

@@ -878,6 +878,130 @@ pub fn sanitize_api_error(input: &str) -> String {
     format!("{}...", &scrubbed[..end])
 }
 
+/// Coarse, user-facing category of a provider error.
+///
+/// Classification is done from the final (already-sanitized) error *text*
+/// because by the time the channel layer surfaces a failure it only has the
+/// concatenated attempt trail — the original typed `reqwest`/HTTP error is
+/// gone. The substrings mirror the detectors in `reliable.rs`
+/// (`is_rate_limited`, `is_non_retryable_rate_limit`, `is_context_window_exceeded`,
+/// `is_auth_error`) so both surfaces agree on what each error means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserFacingErrorKind {
+    /// Balance/budget/quota exhausted — retries cannot fix it; top up or switch.
+    BudgetExhausted,
+    /// Transient 429 rate limit — retry later.
+    RateLimited,
+    /// Authentication/authorization failure — bad or missing credentials.
+    Auth,
+    /// Prompt/context exceeded the model's context window.
+    ContextWindow,
+    /// Configured model id is unknown/unavailable for the provider.
+    ModelNotFound,
+    /// Provider request timed out.
+    Timeout,
+    /// Network/connection/DNS/TLS failure reaching the provider.
+    Network,
+    /// Anything not matched above.
+    Other,
+}
+
+/// Classify a sanitized provider error string into a coarse [`UserFacingErrorKind`].
+///
+/// Order matters: budget/quota exhaustion is checked before the generic rate
+/// limit because a `budget_exceeded` error is also an HTTP 429.
+pub fn classify_user_facing_error(raw: &str) -> UserFacingErrorKind {
+    let lower = raw.to_lowercase();
+
+    const BUDGET_HINTS: &[&str] = &[
+        "budget has been exceeded",
+        "budget_exceeded",
+        "insufficient balance",
+        "insufficient_balance",
+        "insufficient quota",
+        "insufficient_quota",
+        "quota exhausted",
+        "exceeded your current quota",
+        "out of credits",
+        "no available package",
+        "package not active",
+        "purchase package",
+        "payment required",
+    ];
+    if BUDGET_HINTS.iter().any(|h| lower.contains(h)) {
+        return UserFacingErrorKind::BudgetExhausted;
+    }
+
+    let is_rate_limited = lower.contains("429")
+        || lower.contains("too many requests")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("ratelimit");
+    if is_rate_limited {
+        return UserFacingErrorKind::RateLimited;
+    }
+
+    const AUTH_HINTS: &[&str] = &[
+        "401",
+        "403",
+        "unauthorized",
+        "forbidden",
+        "invalid api key",
+        "invalid_api_key",
+        "invalid token",
+        "expired token",
+        "authentication",
+        "api key",
+    ];
+    if AUTH_HINTS.iter().any(|h| lower.contains(h)) {
+        return UserFacingErrorKind::Auth;
+    }
+
+    const CONTEXT_HINTS: &[&str] = &[
+        "context length",
+        "context window",
+        "context_length_exceeded",
+        "maximum context",
+        "too many tokens",
+        "reduce the length",
+        "prompt is too long",
+        "prompt exceeds max length",
+    ];
+    if CONTEXT_HINTS.iter().any(|h| lower.contains(h)) {
+        return UserFacingErrorKind::ContextWindow;
+    }
+
+    let is_model_not_found = lower.contains("model")
+        && (lower.contains("not found")
+            || lower.contains("unknown")
+            || lower.contains("unsupported")
+            || lower.contains("does not exist")
+            || lower.contains("no such"));
+    if is_model_not_found {
+        return UserFacingErrorKind::ModelNotFound;
+    }
+
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return UserFacingErrorKind::Timeout;
+    }
+
+    const NETWORK_HINTS: &[&str] = &[
+        "connection",
+        "connect",
+        "dns",
+        "resolve",
+        "tls",
+        "ssl",
+        "unreachable",
+        "network",
+    ];
+    if NETWORK_HINTS.iter().any(|h| lower.contains(h)) {
+        return UserFacingErrorKind::Network;
+    }
+
+    UserFacingErrorKind::Other
+}
+
 /// Format an error including its full source chain and sanitize the result.
 pub fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     let mut formatted = String::new();
@@ -1724,15 +1848,15 @@ impl ModelProviderCategory {
 pub fn default_model_provider_url(name: &str) -> Option<&'static str> {
     use factory::CompatFamilySpec;
     use neuro_config::schema::{
-        Ai21ModelProviderConfig, AihubmixModelProviderConfig, AnyscaleModelProviderConfig,
-        ArceeModelProviderConfig, AstraiModelProviderConfig, BaichuanModelProviderConfig,
-        BasetenModelProviderConfig, CerebrasModelProviderConfig, CloudflareModelProviderConfig,
-        CohereModelProviderConfig, DeepinfraModelProviderConfig, DeepseekModelProviderConfig,
-        DoubaoModelProviderConfig, FeatherlessModelProviderConfig, FireworksModelProviderConfig,
-        FriendliModelProviderConfig, GithubModelsModelProviderConfig,
+        Ai21ModelProviderConfig, AihubmixModelProviderConfig, AiworkersModelProviderConfig,
+        AnyscaleModelProviderConfig, ArceeModelProviderConfig, AstraiModelProviderConfig,
+        BaichuanModelProviderConfig, BasetenModelProviderConfig, CerebrasModelProviderConfig,
+        CloudflareModelProviderConfig, CohereModelProviderConfig, DeepinfraModelProviderConfig,
+        DeepseekModelProviderConfig, DoubaoModelProviderConfig, FeatherlessModelProviderConfig,
+        FireworksModelProviderConfig, FriendliModelProviderConfig, GithubModelsModelProviderConfig,
         HuggingfaceModelProviderConfig, HyperbolicModelProviderConfig,
         InceptionModelProviderConfig, LambdaAiModelProviderConfig, LeptonModelProviderConfig,
-        LitellmModelProviderConfig, AiworkersModelProviderConfig, MistralModelProviderConfig, MorphModelProviderConfig,
+        LitellmModelProviderConfig, MistralModelProviderConfig, MorphModelProviderConfig,
         NearaiModelProviderConfig, NebiusModelProviderConfig, NovitaModelProviderConfig,
         NscaleModelProviderConfig, OpencodeModelProviderConfig, PerplexityModelProviderConfig,
         RekaModelProviderConfig, SambanovaModelProviderConfig, SglangModelProviderConfig,
@@ -2037,6 +2161,45 @@ mod tests {
     fn resolve_provider_credential_returns_trimmed_override() {
         let resolved = resolve_model_provider_credential("openrouter", Some("  explicit-key  "));
         assert_eq!(resolved, Some("explicit-key".to_string()));
+    }
+
+    #[test]
+    fn classify_budget_exhausted_from_429_budget_error() {
+        let raw = r#"AiWorkers API error (429 Too Many Requests): {"error":{"message":"Budget has been exceeded! Current cost: 10.0, Max budget: 10.0","type":"budget_exceeded","code":"429"}}"#;
+        assert_eq!(
+            classify_user_facing_error(raw),
+            UserFacingErrorKind::BudgetExhausted
+        );
+    }
+
+    #[test]
+    fn classify_plain_rate_limit() {
+        let raw = "Provider API error (429 Too Many Requests): rate limit reached";
+        assert_eq!(
+            classify_user_facing_error(raw),
+            UserFacingErrorKind::RateLimited
+        );
+    }
+
+    #[test]
+    fn classify_auth_error() {
+        let raw = "Provider API error (401 Unauthorized): invalid api key";
+        assert_eq!(classify_user_facing_error(raw), UserFacingErrorKind::Auth);
+    }
+
+    #[test]
+    fn classify_context_window_error() {
+        let raw = "This model's maximum context length is 8192 tokens";
+        assert_eq!(
+            classify_user_facing_error(raw),
+            UserFacingErrorKind::ContextWindow
+        );
+    }
+
+    #[test]
+    fn classify_falls_back_to_other() {
+        let raw = "Agent exceeded maximum tool iterations (3)";
+        assert_eq!(classify_user_facing_error(raw), UserFacingErrorKind::Other);
     }
 
     #[test]
@@ -2779,6 +2942,15 @@ mod tests {
         assert!(
             provider.supports_vision(),
             "nvidia provider must report supports_vision()=true for multimodal models"
+        );
+    }
+
+    #[test]
+    fn factory_aiworkers_supports_vision() {
+        let provider = create_model_provider("aiworkers", Some("sk-aiworkers-test")).unwrap();
+        assert!(
+            provider.supports_vision(),
+            "aiworkers gateway must report supports_vision()=true for multimodal models"
         );
     }
 
@@ -3700,9 +3872,7 @@ mod tests {
                 base: ModelProviderConfig {
                     model: Some("gpt-4.1".to_string()),
                     api_key: Some("route-key".to_string()),
-                    fallback: vec![neuro_config::providers::ModelProviderRef::new(
-                        "openai.bad",
-                    )],
+                    fallback: vec![neuro_config::providers::ModelProviderRef::new("openai.bad")],
                     ..Default::default()
                 },
             },
@@ -4131,9 +4301,7 @@ mod tests {
                 base: ModelProviderConfig {
                     model: Some("gpt-4o".to_string()),
                     api_key: Some("primary-key".to_string()),
-                    fallback: vec![neuro_config::providers::ModelProviderRef::new(
-                        "xai.oauth",
-                    )],
+                    fallback: vec![neuro_config::providers::ModelProviderRef::new("xai.oauth")],
                     ..Default::default()
                 },
             },
@@ -4257,9 +4425,7 @@ mod tests {
                 base: ModelProviderConfig {
                     model: Some("gpt-4o".to_string()),
                     api_key: Some("a-key".to_string()),
-                    fallback: vec![neuro_config::providers::ModelProviderRef::new(
-                        "openai.b",
-                    )],
+                    fallback: vec![neuro_config::providers::ModelProviderRef::new("openai.b")],
                     ..Default::default()
                 },
             },
@@ -4270,9 +4436,7 @@ mod tests {
                 base: ModelProviderConfig {
                     model: Some("gpt-4.1".to_string()),
                     api_key: Some("b-key".to_string()),
-                    fallback: vec![neuro_config::providers::ModelProviderRef::new(
-                        "openai.a",
-                    )],
+                    fallback: vec![neuro_config::providers::ModelProviderRef::new("openai.a")],
                     ..Default::default()
                 },
             },

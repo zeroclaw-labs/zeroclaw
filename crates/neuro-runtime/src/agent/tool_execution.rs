@@ -11,8 +11,8 @@ use tokio_util::sync::CancellationToken;
 use crate::approval::ApprovalManager;
 use crate::observability::{Observer, ObserverEvent};
 use crate::tools::{ActivatedToolSet, Tool};
-use tokio::sync::mpsc::Sender;
 use neuro_api::agent::TurnEvent;
+use tokio::sync::mpsc::Sender;
 
 // Items that still live in `loop_` — import via the parent module.
 use super::loop_::{ParsedToolCall, ToolLoopCancelled, is_tool_loop_cancelled, scrub_credentials};
@@ -134,16 +134,13 @@ pub(crate) async fn execute_one_tool(
                     Err(poisoned) => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_category(::neuro_log::EventCategory::Tool)
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({
-                                "tool": call_name,
-                                "tool_call_id": tool_call_id,
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_category(::neuro_log::EventCategory::Tool)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({
+                                    "tool": call_name,
+                                    "tool_call_id": tool_call_id,
+                                })),
                             "activated-tool lock poisoned while resolving tool; recovering guard for read"
                         );
                         poisoned.into_inner()
@@ -259,19 +256,16 @@ pub(crate) async fn execute_one_tool(
                 if r.success {
                     ::neuro_log::record!(
                         DEBUG,
-                        ::neuro_log::Event::new(
-                            module_path!(),
-                            ::neuro_log::Action::Complete
-                        )
-                        .with_category(::neuro_log::EventCategory::Tool)
-                        .with_outcome(::neuro_log::EventOutcome::Success)
-                        .with_duration(duration.as_millis() as u64)
-                        .with_attrs(::serde_json::json!({
-                            "tool": call_name,
-                            "tool_call_id": tool_call_id,
-                            "input": call_arguments,
-                            "output": r.output,
-                        })),
+                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Complete)
+                            .with_category(::neuro_log::EventCategory::Tool)
+                            .with_outcome(::neuro_log::EventOutcome::Success)
+                            .with_duration(duration.as_millis() as u64)
+                            .with_attrs(::serde_json::json!({
+                                "tool": call_name,
+                                "tool_call_id": tool_call_id,
+                                "input": call_arguments,
+                                "output": r.output,
+                            })),
                         format!("tool result: {call_name}")
                     );
                 } else {
@@ -525,9 +519,9 @@ mod tests {
     use crate::observability::noop::NoopObserver;
     use crate::tools::ActivatedToolSet;
     use async_trait::async_trait;
+    use neuro_api::tool::Tool;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use neuro_api::tool::Tool;
 
     /// Minimal tool that records invocations. Used to verify that the
     /// poisoned-lock recovery path still resolves an activated tool and

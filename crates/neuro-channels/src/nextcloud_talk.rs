@@ -1,13 +1,13 @@
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
+use neuro_config::schema::StreamMode;
 use parking_lot::Mutex;
 use reqwest::Method;
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
-use neuro_config::schema::StreamMode;
 
 /// Maximum message length accepted by Nextcloud Talk (characters, not bytes).
 /// The OCS API rejects messages longer than 32 000 characters.
@@ -683,10 +683,9 @@ impl Channel for NextcloudTalkChannel {
             Ok(id) => {
                 ::neuro_log::record!(
                     DEBUG,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_attrs(
-                            ::serde_json::json!({"room": message.recipient, "message_id": id})
-                        ),
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({"room": message.recipient, "message_id": id})
+                    ),
                     "Talk: draft message sent"
                 );
                 self.last_draft_edit
@@ -760,10 +759,9 @@ impl Channel for NextcloudTalkChannel {
             Ok(()) => {
                 ::neuro_log::record!(
                     DEBUG,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_attrs(
-                            ::serde_json::json!({"room": recipient, "message_id": message_id})
-                        ),
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({"room": recipient, "message_id": message_id})
+                    ),
                     "Talk: draft finalized"
                 );
                 Ok(())

@@ -1494,12 +1494,9 @@ impl ModelProvider for GeminiModelProvider {
                     let auth_service = self.auth_service.as_ref().ok_or_else(|| {
                         ::neuro_log::record!(
                             ERROR,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Reject
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"missing": "auth_service"})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"missing": "auth_service"})),
                             "gemini: ManagedOAuth requires auth_service"
                         );
                         anyhow::Error::msg("ManagedOAuth requires auth_service")
@@ -1564,11 +1561,9 @@ impl ModelProvider for GeminiModelProvider {
 
 impl ::neuro_api::attribution::Attributable for GeminiModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Gemini,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Gemini,
+        ))
     }
     fn alias(&self) -> &str {
         &self.alias

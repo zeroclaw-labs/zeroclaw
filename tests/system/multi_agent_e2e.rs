@@ -95,9 +95,8 @@ fn legacy_install_upgrades_cleanly_with_backup() {
     );
 
     // Idempotent re-run: legacy gone → no-op (no backup, nothing moved).
-    let report_again =
-        neuro_config::schema::v2::migrate_v2_to_v3_install_filesystem(install_root)
-            .expect("idempotent re-run must succeed");
+    let report_again = neuro_config::schema::v2::migrate_v2_to_v3_install_filesystem(install_root)
+        .expect("idempotent re-run must succeed");
     assert!(
         report_again.backup_dir.is_none() && report_again.entries_relocated == 0,
         "second run is a no-op when the legacy dir is already gone"
@@ -216,14 +215,14 @@ async fn two_sqlite_agents_on_one_install_have_isolated_memory() {
 ///      design) and the success output names that path.
 #[tokio::test]
 async fn peer_group_routes_messages_only_within_resolved_peer_set() {
-    use serde_json::json;
-    use std::sync::Arc;
     use neuro_api::tool::Tool;
     use neuro_config::multi_agent::{AgentAlias, PeerGroupConfig, PeerUsername};
     use neuro_config::providers::ChannelRef;
     use neuro_config::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
     use neuro_runtime::peers::resolve_peer_set;
     use neuro_runtime::tools::SendMessageToPeerTool;
+    use serde_json::json;
+    use std::sync::Arc;
 
     let mut cfg = Config::default();
     cfg.risk_profiles
@@ -312,14 +311,14 @@ async fn peer_group_routes_messages_only_within_resolved_peer_set() {
 
 #[tokio::test]
 async fn peer_group_dotted_channel_refs_remain_alias_scoped_for_dispatch() {
-    use serde_json::json;
-    use std::sync::Arc;
     use neuro_api::tool::Tool;
     use neuro_config::multi_agent::{AgentAlias, PeerGroupConfig};
     use neuro_config::providers::ChannelRef;
     use neuro_config::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
     use neuro_runtime::peers::resolve_peer_set;
     use neuro_runtime::tools::SendMessageToPeerTool;
+    use serde_json::json;
+    use std::sync::Arc;
 
     let mut cfg = Config::default();
     cfg.risk_profiles

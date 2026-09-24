@@ -390,11 +390,9 @@ impl ModelProvider for RouterModelProvider {
 
 impl ::neuro_api::attribution::Attributable for RouterModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Router,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Router,
+        ))
     }
     fn alias(&self) -> &str {
         &self.alias
@@ -405,9 +403,9 @@ impl ::neuro_api::attribution::Attributable for RouterModelProvider {
 mod tests {
     use super::*;
     use futures_util::StreamExt;
+    use neuro_api::tool::ToolSpec;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use neuro_api::tool::ToolSpec;
 
     struct MockModelProvider {
         calls: Arc<AtomicUsize>,
@@ -460,11 +458,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for MockModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "MockModelProvider"
@@ -581,11 +577,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for StreamingMockModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "StreamingMockModelProvider"
@@ -656,11 +650,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for ToolEventStreamingMockModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "ToolEventStreamingMockModelProvider"
@@ -906,11 +898,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for CapableMockModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "CapableMockModelProvider"

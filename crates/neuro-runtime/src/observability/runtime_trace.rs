@@ -40,10 +40,7 @@ fn to_log_config(config: &neuro_config::schema::ObservabilityConfig) -> neuro_lo
 }
 
 /// Initialize log persistence from the observability config.
-pub fn init_from_config(
-    config: &neuro_config::schema::ObservabilityConfig,
-    workspace_dir: &Path,
-) {
+pub fn init_from_config(config: &neuro_config::schema::ObservabilityConfig, workspace_dir: &Path) {
     neuro_log::init_from_config(&to_log_config(config), workspace_dir);
 }
 

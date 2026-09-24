@@ -32,9 +32,9 @@ use crate::observability::{NoopObserver, Observer};
 use crate::tools::{Tool, ToolResult};
 use anyhow::Result;
 use async_trait::async_trait;
-use std::sync::{Arc, Mutex};
 use neuro_config::schema::{AliasedAgentConfig, MemoryConfig};
 use neuro_memory::{self, Memory};
+use std::sync::{Arc, Mutex};
 
 neuro_api::mock_tool_attribution!(CountingTool, EchoTool, FailingTool, PanickingTool);
 use neuro_providers::{
@@ -92,11 +92,9 @@ impl ModelProvider for ScriptedModelProvider {
 }
 impl ::neuro_api::attribution::Attributable for ScriptedModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Custom,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Custom,
+        ))
     }
     fn alias(&self) -> &str {
         "ScriptedModelProvider"
@@ -129,11 +127,9 @@ impl ModelProvider for FailingModelProvider {
 }
 impl ::neuro_api::attribution::Attributable for FailingModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Custom,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Custom,
+        ))
     }
     fn alias(&self) -> &str {
         "FailingModelProvider"
@@ -319,11 +315,9 @@ impl ModelProvider for ToolSpecCaptureModelProvider {
 }
 impl ::neuro_api::attribution::Attributable for ToolSpecCaptureModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Custom,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Custom,
+        ))
     }
     fn alias(&self) -> &str {
         "ToolSpecCaptureModelProvider"

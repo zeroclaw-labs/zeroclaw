@@ -11,9 +11,9 @@ use crate::traits::{
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use futures_util::stream;
+use neuro_api::tool::ToolSpec;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use neuro_api::tool::ToolSpec;
 
 /// OpenAI's public API endpoint.
 pub(crate) const BASE_URL: &str = "https://api.openai.com/v1";
@@ -504,8 +504,8 @@ impl ModelProvider for OpenAiModelProvider {
         if ::neuro_log::debug_enabled() {
             ::neuro_log::record!(
                 DEBUG,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Send)
-                    .with_attrs(::serde_json::json!({
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Send).with_attrs(
+                    ::serde_json::json!({
                         "provider": "openai",
                         "alias": &self.alias,
                         "request_api": "chat_completions",
@@ -513,7 +513,8 @@ impl ModelProvider for OpenAiModelProvider {
                         "stream": false,
                         "tools_count": tools_count,
                         "tool_choice": native_request.tool_choice.as_deref(),
-                    })),
+                    })
+                ),
                 "openai provider request prepared"
             );
         }
@@ -662,11 +663,9 @@ impl ModelProvider for OpenAiModelProvider {
 
 impl ::neuro_api::attribution::Attributable for OpenAiModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::OpenAi,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::OpenAi,
+        ))
     }
     fn alias(&self) -> &str {
         &self.alias
@@ -1051,8 +1050,8 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         if ::neuro_log::debug_enabled() {
             ::neuro_log::record!(
                 DEBUG,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Send)
-                    .with_attrs(::serde_json::json!({
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Send).with_attrs(
+                    ::serde_json::json!({
                         "provider": "openai",
                         "alias": &self.alias,
                         "request_api": "responses",
@@ -1061,7 +1060,8 @@ impl ModelProvider for OpenAiResponsesModelProvider {
                         "tools_count": tools_count,
                         "tool_choice": req.tool_choice.as_deref(),
                         "parallel_tool_calls": req.parallel_tool_calls,
-                    })),
+                    })
+                ),
                 "openai responses provider request prepared"
             );
         }
@@ -1143,8 +1143,8 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             if let Some(alias) = alias.as_deref() {
                 ::neuro_log::record!(
                     DEBUG,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Send)
-                        .with_attrs(::serde_json::json!({
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Send).with_attrs(
+                        ::serde_json::json!({
                             "provider": "openai",
                             "alias": alias,
                             "request_api": "responses",
@@ -1153,7 +1153,8 @@ impl ModelProvider for OpenAiResponsesModelProvider {
                             "tools_count": tools_count,
                             "tool_choice": req.tool_choice.as_deref(),
                             "parallel_tool_calls": req.parallel_tool_calls,
-                        })),
+                        })
+                    ),
                     "openai responses streaming provider request prepared"
                 );
             }
@@ -1177,11 +1178,9 @@ impl ModelProvider for OpenAiResponsesModelProvider {
 
 impl ::neuro_api::attribution::Attributable for OpenAiResponsesModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::OpenAi,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::OpenAi,
+        ))
     }
     fn alias(&self) -> &str {
         &self.alias

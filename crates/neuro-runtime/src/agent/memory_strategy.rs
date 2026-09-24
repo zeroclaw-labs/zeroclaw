@@ -1,7 +1,7 @@
-use std::sync::Arc;
 use neuro_api::memory_traits::{Memory, MemoryStrategy};
 use neuro_api::model_provider::ModelProvider;
 use neuro_api::observability_traits::Observer;
+use std::sync::Arc;
 
 use crate::agent::memory_loader::{DefaultMemoryLoader, MemoryLoader};
 

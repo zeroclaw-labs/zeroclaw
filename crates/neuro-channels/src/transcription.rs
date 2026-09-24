@@ -460,8 +460,7 @@ impl TranscriptionProvider for AssemblyAiProvider {
     async fn transcribe(&self, audio_data: &[u8], file_name: &str) -> Result<String> {
         let (_, _) = validate_audio(audio_data, file_name)?;
 
-        let client =
-            neuro_config::schema::build_runtime_proxy_client("transcription.assemblyai");
+        let client = neuro_config::schema::build_runtime_proxy_client("transcription.assemblyai");
 
         // Step 1: Upload the audio file.
         let upload_resp = client
@@ -2023,9 +2022,7 @@ mod tests {
     #[tokio::test]
     async fn with_typed_providers_registers_dotted_alias_keys() {
         use neuro_config::providers::TranscriptionProviders;
-        use neuro_config::schema::{
-            GroqTranscriptionProviderConfig, TranscriptionProviderConfig,
-        };
+        use neuro_config::schema::{GroqTranscriptionProviderConfig, TranscriptionProviderConfig};
 
         let mut typed = TranscriptionProviders::default();
         typed.groq.insert(

@@ -1,7 +1,7 @@
 use async_trait::async_trait;
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 use std::sync::Arc;
 use uuid::Uuid;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 
 const MAX_WATI_AUDIO_BYTES: u64 = 25 * 1024 * 1024;
 
@@ -64,10 +64,7 @@ impl WatiChannel {
         &self.alias
     }
 
-    pub fn with_transcription(
-        mut self,
-        config: neuro_config::schema::TranscriptionConfig,
-    ) -> Self {
+    pub fn with_transcription(mut self, config: neuro_config::schema::TranscriptionConfig) -> Self {
         if !config.enabled {
             return self;
         }

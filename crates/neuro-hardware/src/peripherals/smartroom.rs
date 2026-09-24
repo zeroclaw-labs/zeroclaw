@@ -10,10 +10,10 @@
 
 use super::serial::SerialTransport;
 use async_trait::async_trait;
-use serde_json::{Value, json};
-use std::sync::Arc;
 use neuro_api::attribution::{Attributable, Role};
 use neuro_api::tool::{Tool, ToolResult};
+use serde_json::{Value, json};
+use std::sync::Arc;
 
 /// Pin mapping for the smart-room demo board.
 ///

@@ -21,9 +21,9 @@
 use super::manifest::ToolManifest;
 use super::subprocess::SubprocessTool;
 use anyhow::Result;
+use neuro_api::tool::Tool;
 use std::fs;
 use std::path::{Path, PathBuf};
-use neuro_api::tool::Tool;
 
 /// A successfully loaded plugin, ready for registration.
 pub struct LoadedPlugin {
@@ -87,10 +87,7 @@ pub fn scan_plugin_dir() -> Vec<LoadedPlugin> {
                 .to_str()
                 .unwrap_or("~/.neuro/tools")
                 .replace(home, "~"),
-            None => tools_dir
-                .to_str()
-                .unwrap_or("~/.neuro/tools")
-                .to_string(),
+            None => tools_dir.to_str().unwrap_or("~/.neuro/tools").to_string(),
         }
     );
 

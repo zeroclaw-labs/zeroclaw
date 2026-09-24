@@ -7,12 +7,12 @@
 
 use crate::ask_user::ChannelMapHandle;
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
 use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::policy::ToolOperation;
+use serde_json::json;
+use std::sync::Arc;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 600;
 
@@ -76,12 +76,9 @@ impl EscalateToHumanTool {
                     } else {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"name": name})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({"name": name})),
                             "escalate_to_human: alert channel '' not found in channel map"
                         );
                         None
@@ -279,8 +276,7 @@ impl Tool for EscalateToHumanTool {
             let timeout = std::time::Duration::from_secs(timeout_secs);
 
             let listen_channel = Arc::clone(&channel);
-            let listen_handle =
-                neuro_spawn::spawn!(async move { listen_channel.listen(tx).await });
+            let listen_handle = neuro_spawn::spawn!(async move { listen_channel.listen(tx).await });
 
             let response = tokio::time::timeout(timeout, rx.recv()).await;
             listen_handle.abort();
@@ -343,9 +339,7 @@ mod tests {
 
     impl ::neuro_api::attribution::Attributable for SilentChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Webhook,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
         }
         fn alias(&self) -> &str {
             "test"
@@ -392,9 +386,7 @@ mod tests {
 
     impl ::neuro_api::attribution::Attributable for RespondingChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Webhook,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
         }
         fn alias(&self) -> &str {
             "test"
@@ -641,9 +633,7 @@ mod tests {
 
     impl ::neuro_api::attribution::Attributable for StructuredOnlyChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Webhook,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
         }
         fn alias(&self) -> &str {
             "test"

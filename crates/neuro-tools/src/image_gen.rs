@@ -1,6 +1,6 @@
 use anyhow::Context;
 use async_trait::async_trait;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use neuro_api::tool::{Tool, ToolResult, with_ephemeral_workspace_warning};
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::policy::ToolOperation;
@@ -213,8 +213,15 @@ impl ImageGenTool {
                         error: Some(msg),
                     });
                 }
-                self.generate_openai_compatible(api_base_url, api_key, model, &prompt, size, &safe_name)
-                    .await
+                self.generate_openai_compatible(
+                    api_base_url,
+                    api_key,
+                    model,
+                    &prompt,
+                    size,
+                    &safe_name,
+                )
+                .await
             }
             ImageGenCredentials::Fal { api_key_env } => {
                 let model = args
@@ -290,7 +297,9 @@ impl ImageGenTool {
             return Ok(ToolResult {
                 success: false,
                 output: String::new(),
-                error: Some(format!("image generation API error ({status}): {body_text}")),
+                error: Some(format!(
+                    "image generation API error ({status}): {body_text}"
+                )),
             });
         }
 
@@ -423,6 +432,85 @@ impl ImageGenTool {
     }
 }
 
+/// Generate an avatar image and return square JPEG bytes (in memory, no
+/// filesystem write) using the OpenAI-compatible backend configured in
+/// `[image_gen]`.
+///
+/// Telegram's `setMyProfilePhoto type=static` requires a JPEG, so the decoded
+/// image (typically PNG) is center-cropped to a square and re-encoded as JPEG.
+/// Returns an error when `[image_gen]` has no OpenAI-compatible
+/// `model_provider` (e.g. fal.ai-only), so the caller can prompt the operator
+/// to enable it.
+pub async fn generate_avatar_jpeg(
+    config: &ImageGenConfig,
+    providers: &ModelProviders,
+    prompt: &str,
+) -> anyhow::Result<Vec<u8>> {
+    if config.model_provider.trim().is_empty() {
+        anyhow::bail!(
+            "image_gen: avatar generation needs an OpenAI-compatible [image_gen].model_provider"
+        );
+    }
+    let (api_base_url, api_key) =
+        resolve_openai_provider(&config.model_provider, providers).map_err(anyhow::Error::msg)?;
+    let model = config.default_model.clone();
+    let size = square_size(&config.default_size);
+
+    let client = ImageGenTool::http_client();
+    let url = openai_images_generations_url(&api_base_url);
+    let body = json!({ "model": model, "prompt": prompt, "n": 1, "size": size });
+
+    let resp = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("Content-Type", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .with_context(|| format!("avatar generation request failed ({url})"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body_text = resp.text().await.unwrap_or_default();
+        anyhow::bail!("image generation API error ({status}): {body_text}");
+    }
+
+    let resp_json: serde_json::Value = resp
+        .json()
+        .await
+        .context("Failed to parse image generation response as JSON")?;
+    let bytes = decode_openai_image_bytes(&client, &resp_json).await?;
+    encode_square_jpeg(&bytes)
+}
+
+/// Pick a square `WxH` size string for avatar generation: reuse the configured
+/// `default_size` when it is already square, otherwise fall back to 1024x1024.
+fn square_size(default_size: &str) -> String {
+    if let Some((w, h)) = default_size.split_once('x')
+        && w == h
+        && w.chars().all(|c| c.is_ascii_digit())
+        && !w.is_empty()
+    {
+        return default_size.to_string();
+    }
+    "1024x1024".to_string()
+}
+
+/// Center-crop decoded image bytes to a square and re-encode as JPEG.
+fn encode_square_jpeg(bytes: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let img = image::load_from_memory(bytes).context("Failed to decode generated image")?;
+    let (w, h) = (img.width(), img.height());
+    let side = w.min(h);
+    let x = (w - side) / 2;
+    let y = (h - side) / 2;
+    let square = img.crop_imm(x, y, side, side).to_rgb8();
+    let mut out = std::io::Cursor::new(Vec::new());
+    square
+        .write_to(&mut out, image::ImageFormat::Jpeg)
+        .context("Failed to encode avatar as JPEG")?;
+    Ok(out.into_inner())
+}
+
 fn openai_images_generations_url(api_base_url: &str) -> String {
     format!(
         "{}/images/generations",
@@ -459,9 +547,7 @@ fn resolve_openai_provider(
                 .resolved_endpoint_uri(family, &alias)
                 .map(|s| s.to_string())
         })
-        .or_else(|| {
-            neuro_providers::default_model_provider_url(family).map(|s| s.to_string())
-        })
+        .or_else(|| neuro_providers::default_model_provider_url(family).map(|s| s.to_string()))
         .ok_or_else(|| {
             format!("image_gen: model_provider '{model_provider}' has no uri configured")
         })?;
@@ -553,7 +639,10 @@ async fn decode_openai_image_bytes(
             .await
             .with_context(|| format!("Failed to download image from {url}"))?;
         if !img_resp.status().is_success() {
-            anyhow::bail!("Failed to download image from {url} ({})", img_resp.status());
+            anyhow::bail!(
+                "Failed to download image from {url} ({})",
+                img_resp.status()
+            );
         }
         return Ok(img_resp.bytes().await?.to_vec());
     }
@@ -669,7 +758,12 @@ mod tests {
         let schema = tool.parameters_schema();
         assert!(schema["properties"]["filename"].is_object());
         assert!(schema["properties"]["size"].is_object());
-        assert!(!schema["properties"].as_object().unwrap().contains_key("model"));
+        assert!(
+            !schema["properties"]
+                .as_object()
+                .unwrap()
+                .contains_key("model")
+        );
     }
 
     #[test]
@@ -892,5 +986,28 @@ mod tests {
     fn validate_openai_size_accepts_1024() {
         assert!(validate_openai_size("1024x1024").is_ok());
         assert!(validate_openai_size("bad").is_err());
+    }
+
+    #[test]
+    fn square_size_reuses_square_default_else_falls_back() {
+        assert_eq!(square_size("512x512"), "512x512");
+        assert_eq!(square_size("1024x768"), "1024x1024");
+        assert_eq!(square_size("weird"), "1024x1024");
+        assert_eq!(square_size(""), "1024x1024");
+    }
+
+    #[test]
+    fn encode_square_jpeg_center_crops_and_reencodes() {
+        // Build a non-square PNG in memory, then confirm the output is a square JPEG.
+        let src = image::RgbImage::from_fn(40, 20, |x, _| image::Rgb([x as u8, 10, 20]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(src)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+
+        let jpeg = encode_square_jpeg(&png.into_inner()).unwrap();
+        let decoded = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!(decoded.width(), decoded.height());
+        assert_eq!(decoded.width(), 20, "crops to the smaller side");
     }
 }

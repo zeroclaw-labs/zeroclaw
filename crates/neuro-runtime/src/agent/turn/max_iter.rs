@@ -5,10 +5,10 @@
 use super::knobs::{LoopKnobs, MaxIterationBehavior};
 use super::outcome::ToolLoopCancelled;
 use anyhow::Result;
-use std::time::Duration;
-use tokio_util::sync::CancellationToken;
 use neuro_config::schema::PacingConfig;
 use neuro_providers::{ChatMessage, ModelProvider, ProviderDispatch};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// Graceful shutdown after the loop exhausts `max_iterations` (upstream loop
 /// body, max-iteration exit): log exhaustion, push a summary-request user

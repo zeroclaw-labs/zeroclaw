@@ -556,12 +556,9 @@ impl OpenAiCompatibleModelProvider {
                     _ => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"header": key})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({"header": key})),
                             "Skipping invalid extra header name or value"
                         );
                     }
@@ -625,12 +622,9 @@ impl OpenAiCompatibleModelProvider {
                     _ => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"header": key})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({"header": key})),
                             "Skipping invalid extra header name or value"
                         );
                     }
@@ -1887,9 +1881,8 @@ impl OpenAiCompatibleModelProvider {
             items
                 .iter()
                 .map(|tool| {
-                    let params = neuro_api::schema::SchemaCleanr::clean_for_openai(
-                        tool.parameters.clone(),
-                    );
+                    let params =
+                        neuro_api::schema::SchemaCleanr::clean_for_openai(tool.parameters.clone());
                     serde_json::json!({
                         "type": "function",
                         "function": {
@@ -2005,10 +1998,19 @@ impl OpenAiCompatibleModelProvider {
         content: &str,
         allow_user_image_parts: bool,
     ) -> MessageContent {
-        if role != "user" || !allow_user_image_parts {
-            return MessageContent::Text(content.to_string());
+        if role == "user" && allow_user_image_parts {
+            return Self::content_with_image_parts(content);
         }
-        Self::content_with_image_parts(content)
+        // OpenAI-compatible APIs reject `image_url` on non-user roles (LiteLLM
+        // / OpenAI 400: "Image URLs are only allowed for messages with role
+        // 'user'"). Tool results from `image_gen` / screenshot tools still
+        // carry `[IMAGE:data:…]` markers after multimodal normalization —
+        // strip them to plain text so we neither violate the role rule nor
+        // ship base64 as text tokens (#8327).
+        if role == "tool" {
+            return MessageContent::Text(multimodal::strip_media_markers(content));
+        }
+        MessageContent::Text(content.to_string())
     }
 
     /// Promote inline `[IMAGE:…]` markers in `content` to OpenAI-compatible
@@ -2176,25 +2178,23 @@ impl OpenAiCompatibleModelProvider {
                     if tool_call_id.is_none() && !last_assistant_tool_call_ids.is_empty() {
                         tool_call_id = last_assistant_tool_call_ids.first().cloned();
                     }
-                    // Tool results can carry inline `[IMAGE:…]` markers (e.g. a
-                    // snapshot tool returning a base64 image). Route them through
-                    // the same marker→`image_url` promotion as user messages,
-                    // gated on the model accepting structured image parts. Without
-                    // this the markers ship as one large text blob, so vision
-                    // backends count base64 bytes as text tokens and reject the
-                    // request as over-context (#8327). Mirrors the Anthropic-side
-                    // fix in #1626.
+                    // Tool results can carry inline `[IMAGE:…]` markers (e.g.
+                    // `image_gen` / screenshot). OpenAI-compatible APIs only
+                    // allow `image_url` on role=user (LiteLLM/OpenAI 400
+                    // otherwise), so we must not promote markers here. Strip
+                    // image payloads to a short placeholder — keeps the text
+                    // metadata (`File: …`) and avoids base64-as-text token
+                    // blowups (#8327). User-sent images still promote via
+                    // `to_message_content` on role=user.
                     let content = value
                         .get("content")
                         .and_then(serde_json::Value::as_str)
-                        .map(|value| {
-                            if allow_user_image_parts {
-                                Self::content_with_image_parts(value)
-                            } else {
-                                MessageContent::Text(value.to_string())
-                            }
-                        })
-                        .or_else(|| Some(MessageContent::Text(message.content.clone())));
+                        .map(|value| MessageContent::Text(multimodal::strip_media_markers(value)))
+                        .or_else(|| {
+                            Some(MessageContent::Text(multimodal::strip_media_markers(
+                                &message.content,
+                            )))
+                        });
 
                     return NativeMessage {
                         role: "tool".to_string(),
@@ -2352,22 +2352,21 @@ impl OpenAiCompatibleModelProvider {
             .filter_map(|tc| {
                 let name = tc.function_name()?;
                 let arguments = tc.function_arguments().unwrap_or_else(|| "{}".to_string());
-                let normalized_arguments = if serde_json::from_str::<serde_json::Value>(&arguments)
-                    .is_ok()
-                {
-                    arguments
-                } else {
-                    ::neuro_log::record!(
-                        WARN,
-                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(
-                                ::serde_json::json!({"function": name, "arguments": arguments})
-                            ),
-                        "Invalid JSON in native tool-call arguments, using empty object"
-                    );
-                    "{}".to_string()
-                };
+                let normalized_arguments =
+                    if serde_json::from_str::<serde_json::Value>(&arguments).is_ok() {
+                        arguments
+                    } else {
+                        ::neuro_log::record!(
+                            WARN,
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(
+                                    ::serde_json::json!({"function": name, "arguments": arguments})
+                                ),
+                            "Invalid JSON in native tool-call arguments, using empty object"
+                        );
+                        "{}".to_string()
+                    };
                 Some(ProviderToolCall {
                     id: self.reserve_tool_call_id(tc.id, &mut used_tool_call_ids),
                     name,
@@ -2901,8 +2900,8 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         if ::neuro_log::debug_enabled() {
             ::neuro_log::record!(
                 DEBUG,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Send)
-                    .with_attrs(::serde_json::json!({
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Send).with_attrs(
+                    ::serde_json::json!({
                         "provider": &self.name,
                         "alias": &self.alias,
                         "request_api": "chat_completions",
@@ -2911,7 +2910,8 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                         "native_tool_calling": self.native_tool_calling,
                         "tools_count": tools_count,
                         "tool_choice": native_request.tool_choice.as_deref(),
-                    })),
+                    })
+                ),
                 "compatible provider request prepared"
             );
         }
@@ -3028,8 +3028,8 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
             if ::neuro_log::debug_enabled() {
                 ::neuro_log::record!(
                     DEBUG,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Send)
-                        .with_attrs(::serde_json::json!({
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Send).with_attrs(
+                        ::serde_json::json!({
                             "provider": &provider.name,
                             "alias": &provider.alias,
                             "request_api": "chat_completions",
@@ -3038,7 +3038,8 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                             "native_tool_calling": provider.native_tool_calling,
                             "tools_count": tools_count,
                             "tool_choice": tools.as_ref().map(|_| "auto"),
-                        })),
+                        })
+                    ),
                     "compatible streaming provider request prepared"
                 );
             }
@@ -3441,11 +3442,9 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
 
 impl ::neuro_api::attribution::Attributable for OpenAiCompatibleModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Plugin,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Plugin,
+        ))
     }
     fn alias(&self) -> &str {
         &self.alias
@@ -4274,11 +4273,11 @@ mod tests {
     }
 
     #[test]
-    fn convert_messages_for_native_promotes_tool_result_image_markers() {
-        // A tool result carrying an inline base64 image marker (e.g. a snapshot
-        // tool) must serialize as structured `image_url` parts, not one large
-        // text blob — vision backends count base64 bytes as text tokens and
-        // reject the request as over-context otherwise (#8327).
+    fn convert_messages_for_native_strips_tool_result_image_markers() {
+        // OpenAI-compatible APIs reject `image_url` on role=tool. Tool results
+        // with `[IMAGE:data:…]` must stay text-only, with the payload replaced
+        // by a short placeholder (not promoted to parts, not left as base64
+        // text — both #8327 token blowup and the LiteLLM/OpenAI role rule).
         let input = vec![ChatMessage::tool(
             r#"{"tool_call_id":"call_img","content":"snapshot captured\n\n[IMAGE:data:image/jpeg;base64,/9j/4AAQ]"}"#,
         )];
@@ -4296,24 +4295,28 @@ mod tests {
                 .expect("tool message should carry content"),
         )
         .unwrap();
-        let parts = value
-            .as_array()
-            .expect("tool image content should serialize as a parts array");
-        assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0]["type"], "text");
-        assert_eq!(parts[0]["text"], "snapshot captured");
-        assert_eq!(parts[1]["type"], "image_url");
-        assert_eq!(
-            parts[1]["image_url"]["url"],
-            "data:image/jpeg;base64,/9j/4AAQ"
+        let text = value
+            .as_str()
+            .expect("tool image content should serialize as plain text");
+        assert!(text.contains("snapshot captured"), "got: {text}");
+        assert!(
+            text.contains("[media attachment]"),
+            "image marker should be replaced with placeholder, got: {text}"
+        );
+        assert!(
+            !text.contains("data:image"),
+            "base64 payload must not remain in tool text, got: {text}"
+        );
+        assert!(
+            value.as_array().is_none(),
+            "tool content must not be multimodal parts"
         );
     }
 
     #[test]
-    fn convert_messages_for_native_keeps_tool_result_image_markers_as_text_when_disabled() {
-        // Models that don't accept structured image parts (the same gate that
-        // keeps user image markers as text) must keep tool-result markers
-        // verbatim — preserving prior behavior and the #6399 safety posture.
+    fn convert_messages_for_native_strips_tool_result_images_even_when_vision_disabled() {
+        // Same stripping applies when vision parts are disabled — tool role
+        // never carries image payloads on the OpenAI-compatible wire.
         let input = vec![ChatMessage::tool(
             r#"{"tool_call_id":"call_img","content":"snapshot captured\n\n[IMAGE:data:image/jpeg;base64,/9j/4AAQ]"}"#,
         )];
@@ -4325,7 +4328,9 @@ mod tests {
         assert!(matches!(
             converted[0].content.as_ref(),
             Some(MessageContent::Text(value))
-                if value == "snapshot captured\n\n[IMAGE:data:image/jpeg;base64,/9j/4AAQ]"
+                if value.contains("snapshot captured")
+                    && value.contains("[media attachment]")
+                    && !value.contains("data:image")
         ));
     }
 

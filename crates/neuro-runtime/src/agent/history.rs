@@ -1,10 +1,10 @@
 use crate::agent::history_pruner::remove_orphaned_tool_messages;
 use anyhow::Result;
+use neuro_providers::ChatMessage;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::LazyLock;
-use neuro_providers::ChatMessage;
 
 /// Default trigger for auto-compaction when non-system message count exceeds this threshold.
 /// Prefer passing the config-driven value via `run_tool_call_loop`; this constant is only

@@ -1976,8 +1976,8 @@ impl ::neuro_api::attribution::Attributable for ReliableModelProvider {
 mod tests {
     use super::*;
     use futures_util::StreamExt;
-    use std::sync::Arc;
     use neuro_api::tool::ToolSpec;
+    use std::sync::Arc;
 
     struct MockModelProvider {
         calls: Arc<AtomicUsize>,
@@ -2017,11 +2017,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for MockModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "MockModelProvider"
@@ -2055,11 +2053,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for ModelAwareMock {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "ModelAwareMock"
@@ -2189,11 +2185,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for EmptyThenTextMock {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "EmptyThenTextMock"
@@ -3400,11 +3394,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for NativeToolMock {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "NativeToolMock"
@@ -3620,11 +3612,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for NativeModelAwareMock {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "NativeModelAwareMock"
@@ -3830,11 +3820,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for ContextOverflowMock {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "ContextOverflowMock"
@@ -4021,11 +4009,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for StreamingToolEventMock {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "StreamingToolEventMock"
@@ -4173,11 +4159,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for StreamingHistoryMock {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "StreamingHistoryMock"
@@ -4482,8 +4466,8 @@ mod tests {
     #[tokio::test]
     async fn reliable_wrapper_exposes_inner_provider_attribution() {
         use crate::ProviderDispatch;
-        use std::sync::Arc;
         use neuro_api::attribution::Attributable;
+        use std::sync::Arc;
 
         let inner_mock = MockModelProvider {
             calls: Arc::new(AtomicUsize::new(0)),

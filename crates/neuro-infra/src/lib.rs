@@ -108,8 +108,8 @@ fn open_sqlite_with_jsonl_import(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
     use neuro_api::model_provider::ChatMessage;
+    use tempfile::TempDir;
 
     fn user_msg(content: &str) -> ChatMessage {
         ChatMessage::user(content)

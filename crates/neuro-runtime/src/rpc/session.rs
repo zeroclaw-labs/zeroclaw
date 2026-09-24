@@ -2,13 +2,13 @@
 
 use crate::agent::agent::Agent;
 use crate::agent::dispatcher::ToolDispatcher;
+use neuro_infra::session_queue::SessionActorQueue;
+use neuro_providers::ModelProvider;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
-use neuro_infra::session_queue::SessionActorQueue;
-use neuro_providers::ModelProvider;
 
 /// Why a session's in-flight turn cancel token was fired. Recorded at the
 /// firing site and drained at the turn-verdict site so the durable audit row
@@ -521,9 +521,8 @@ mod tests {
             backend: "none".into(),
             ..neuro_config::schema::MemoryConfig::default()
         };
-        let mem = Arc::from(
-            neuro_memory::create_memory(&mem_cfg, &std::env::temp_dir(), None).unwrap(),
-        );
+        let mem =
+            Arc::from(neuro_memory::create_memory(&mem_cfg, &std::env::temp_dir(), None).unwrap());
 
         Agent::builder()
             .model_provider(Box::new(StubProvider))
@@ -566,11 +565,9 @@ mod tests {
     }
     impl neuro_api::attribution::Attributable for StubProvider {
         fn role(&self) -> neuro_api::attribution::Role {
-            neuro_api::attribution::Role::Provider(
-                neuro_api::attribution::ProviderKind::Model(
-                    neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            neuro_api::attribution::Role::Provider(neuro_api::attribution::ProviderKind::Model(
+                neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "stub"

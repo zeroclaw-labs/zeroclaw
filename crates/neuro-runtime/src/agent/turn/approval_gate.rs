@@ -59,13 +59,10 @@ pub(crate) async fn gate_tool_approval(
                     Err(e) => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Fail
-                            )
-                            .with_category(::neuro_log::EventCategory::Tool)
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
+                                .with_category(::neuro_log::EventCategory::Tool)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "Channel approval request failed"
                         );
                         None
@@ -75,16 +72,14 @@ pub(crate) async fn gate_tool_approval(
                 None
             };
             match channel_decision {
-                Some(neuro_api::channel::ChannelApprovalResponse::Approve) => {
-                    ApprovalResponse::Yes
-                }
+                Some(neuro_api::channel::ChannelApprovalResponse::Approve) => ApprovalResponse::Yes,
                 Some(neuro_api::channel::ChannelApprovalResponse::AlwaysApprove) => {
                     ApprovalResponse::Always
                 }
                 Some(neuro_api::channel::ChannelApprovalResponse::Deny) => ApprovalResponse::No,
-                Some(neuro_api::channel::ChannelApprovalResponse::DenyWithEdit {
-                    replacement,
-                }) => ApprovalResponse::ReplaceWith(replacement),
+                Some(neuro_api::channel::ChannelApprovalResponse::DenyWithEdit { replacement }) => {
+                    ApprovalResponse::ReplaceWith(replacement)
+                }
                 // Channel doesn't support approval — auto-deny.
                 None => ApprovalResponse::No,
             }

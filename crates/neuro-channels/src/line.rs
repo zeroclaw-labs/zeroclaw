@@ -1,14 +1,14 @@
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use hmac::{Hmac, Mac};
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
+use neuro_config::schema::{Config, LineDmPolicy, LineGroupPolicy};
+use neuro_runtime::security::pairing::PairingGuard;
 use parking_lot::RwLock;
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
-use neuro_config::schema::{Config, LineDmPolicy, LineGroupPolicy};
-use neuro_runtime::security::pairing::PairingGuard;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -342,11 +342,8 @@ async fn handle_webhook(
                     Ok(_) => {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"msg_id": msg_id})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"msg_id": msg_id})),
                             "empty transcript for"
                         );
                         continue;
@@ -395,10 +392,7 @@ async fn handle_webhook(
                     if mention_span.is_none() {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            ),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                             &format!(
                                 "skipping group message without bot mention (userId: {})",
                                 state.bot_user_id
@@ -418,12 +412,9 @@ async fn handle_webhook(
                     if !is_line_user_allowed(&*state, user_id) {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"user_id": user_id})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({"user_id": user_id})),
                             "ignoring DM from unauthorized user: . Add to the channel peer group or use dm_policy = pairing."
                         );
                         continue;
@@ -636,10 +627,8 @@ impl LineChannel {
 
     /// Override the proxy URL for outbound HTTP calls.
     pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
-        self.client = neuro_config::schema::build_channel_proxy_client(
-            "channel.line",
-            proxy_url.as_deref(),
-        );
+        self.client =
+            neuro_config::schema::build_channel_proxy_client("channel.line", proxy_url.as_deref());
         self
     }
 
@@ -647,10 +636,7 @@ impl LineChannel {
     ///
     /// When enabled, `type = "audio"` webhook events are downloaded from the
     /// LINE Content API and transcribed before being forwarded to the agent.
-    pub fn with_transcription(
-        mut self,
-        config: neuro_config::schema::TranscriptionConfig,
-    ) -> Self {
+    pub fn with_transcription(mut self, config: neuro_config::schema::TranscriptionConfig) -> Self {
         if !config.enabled {
             return self;
         }

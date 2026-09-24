@@ -5,10 +5,10 @@ use crate::cron::{self, DeliveryConfig, JobType, Schedule, SessionTarget};
 use crate::security::SecurityPolicy;
 use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
-use serde_json::{Value, json};
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::schema::Config;
+use serde_json::{Value, json};
+use std::sync::Arc;
 
 pub struct CronAddTool {
     config: Arc<Config>,
@@ -171,9 +171,9 @@ impl CronAddScheduleArg {
                 })?;
                 Ok(Schedule::At { at })
             }
-            Self::AfterRestartSeconds(after_seconds) => Ok(Schedule::AfterRestart {
-                after_seconds,
-            }),
+            Self::AfterRestartSeconds(after_seconds) => {
+                Ok(Schedule::AfterRestart { after_seconds })
+            }
         }
     }
 }
@@ -568,8 +568,8 @@ impl Tool for CronAddTool {
 mod tests {
     use super::*;
     use crate::security::AutonomyLevel;
-    use tempfile::TempDir;
     use neuro_config::schema::Config;
+    use tempfile::TempDir;
 
     const TEST_AGENT: &str = "test-agent";
 
@@ -1313,14 +1313,15 @@ mod tests {
         let top_required = schema["required"].as_array().expect("top-level required");
         assert!(top_required.iter().any(|v| v == "schedule"));
 
-        // schedule is a oneOf with four variants: cron, at, after, every
+        // schedule is a oneOf with five variants: cron, at, after,
+        // after_restart, every
         let one_of = schema["properties"]["schedule"]["oneOf"]
             .as_array()
             .expect("schedule.oneOf must be an array");
         assert_eq!(
             one_of.len(),
-            4,
-            "expected cron, at, after, and every variants"
+            5,
+            "expected cron, at, after, after_restart, and every variants"
         );
 
         let kinds: Vec<&str> = one_of
@@ -1330,6 +1331,10 @@ mod tests {
         assert!(kinds.contains(&"cron"), "missing cron variant");
         assert!(kinds.contains(&"at"), "missing at variant");
         assert!(kinds.contains(&"after"), "missing after variant");
+        assert!(
+            kinds.contains(&"after_restart"),
+            "missing after_restart variant"
+        );
         assert!(kinds.contains(&"every"), "missing every variant");
 
         // Each variant declares its required fields and duration fields are typed integers.
@@ -1375,6 +1380,18 @@ mod tests {
                         variant["properties"]["every_ms"]["type"].as_str(),
                         Some("integer"),
                         "every_ms must be typed as integer"
+                    );
+                }
+                // `after_restart` accepts either `after` (human duration) or
+                // `after_seconds`, so only `kind` is required.
+                "after_restart" => {
+                    assert!(
+                        variant["properties"]["after_seconds"]["type"].as_str() == Some("integer"),
+                        "after_restart after_seconds must be typed as integer"
+                    );
+                    assert!(
+                        variant["properties"]["after"]["type"].as_str() == Some("string"),
+                        "after_restart after must be typed as string"
                     );
                 }
                 _ => panic!("unexpected kind: {kind}"),

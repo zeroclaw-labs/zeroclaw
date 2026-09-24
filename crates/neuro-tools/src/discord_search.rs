@@ -1,9 +1,9 @@
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
+use neuro_memory::Memory;
 use serde_json::json;
 use std::fmt::Write;
 use std::sync::Arc;
-use neuro_api::tool::{Tool, ToolResult};
-use neuro_memory::Memory;
 
 /// Search Discord message history stored in discord.db.
 pub struct DiscordSearchTool {
@@ -148,8 +148,8 @@ impl Tool for DiscordSearchTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
     use neuro_memory::{MemoryCategory, SqliteMemory};
+    use tempfile::TempDir;
 
     fn seeded_discord_mem() -> (TempDir, Arc<dyn Memory>) {
         let tmp = TempDir::new().unwrap();

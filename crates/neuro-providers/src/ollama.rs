@@ -1094,11 +1094,9 @@ impl ModelProvider for OllamaModelProvider {
 
 impl ::neuro_api::attribution::Attributable for OllamaModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::Ollama,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::Ollama,
+        ))
     }
     fn alias(&self) -> &str {
         &self.alias
@@ -1239,9 +1237,9 @@ mod tests {
     #[tokio::test]
     async fn chat_with_tool_specs_omits_native_tools_payload() {
         use axum::{Json, Router, extract::State, routing::post};
-        use tokio::net::TcpListener;
         use neuro_api::model_provider::ChatRequest;
         use neuro_api::tool::ToolSpec;
+        use tokio::net::TcpListener;
 
         type CapturedBody = Arc<Mutex<Option<serde_json::Value>>>;
 

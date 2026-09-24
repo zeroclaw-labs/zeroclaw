@@ -386,10 +386,7 @@ mod tests {
         // The walker's tail filter accepts `[a-z0-9_]+` so this gets past
         // the prefilter, and the failure must surface as the validator's
         // specific message — not a generic "Unknown property".
-        let _v = EnvVarGuard::set(
-            "NEURO_providers__models__anthropic___invalid__api_key",
-            "x",
-        );
+        let _v = EnvVarGuard::set("NEURO_providers__models__anthropic___invalid__api_key", "x");
 
         let mut config = Config::default();
         let err = apply_env_overrides(&mut config).expect_err("must hard-error");

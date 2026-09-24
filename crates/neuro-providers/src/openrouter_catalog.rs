@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use neuro_api::model_provider::ModelPricing;
 use serde::Deserialize;
 use tokio::sync::OnceCell;
-use neuro_api::model_provider::ModelPricing;
 
 const CATALOG_URL: &str = "https://openrouter.ai/api/v1/models";
 const FETCH_TIMEOUT_SECS: u64 = 10;
@@ -168,8 +168,7 @@ fn all_models_with_pricing(
 /// `<vendor>/<slug>` id. Sorted and deduplicated by id. Backs the first-class
 /// `OpenRouterModelProvider::list_models_with_pricing` so the cost-rates editor
 /// can prefill rates from the public catalog.
-pub async fn list_all_models_with_pricing() -> Result<Vec<neuro_api::model_provider::ModelInfo>>
-{
+pub async fn list_all_models_with_pricing() -> Result<Vec<neuro_api::model_provider::ModelInfo>> {
     let catalog = CACHED_CATALOG_WITH_PRICING
         .get_or_try_init(fetch_catalog_with_pricing)
         .await?;

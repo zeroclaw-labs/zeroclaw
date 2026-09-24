@@ -192,9 +192,7 @@ impl CapturingChannel {
 
 impl ::neuro_api::attribution::Attributable for CapturingChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::Webhook,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
     }
     fn alias(&self) -> &str {
         "test"

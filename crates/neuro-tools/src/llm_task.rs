@@ -5,13 +5,13 @@
 //! Ideal for structured data extraction in workflows.
 
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
 use neuro_api::model_provider::ModelProvider;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::policy::ToolOperation;
 use neuro_providers::ProviderDispatch;
+use serde_json::json;
+use std::sync::Arc;
 
 /// Tool that runs a single prompt through an LLM and optionally validates
 /// the response against a JSON Schema. No tools are provided to the LLM —

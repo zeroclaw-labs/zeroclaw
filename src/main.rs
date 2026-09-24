@@ -38,12 +38,12 @@
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use dialoguer::{Password, Select};
+use neuro_config::api_error::{ConfigApiCode, ConfigApiError};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use neuro_config::api_error::{ConfigApiCode, ConfigApiError};
 
 /// Resolve a `cli-*` Fluent key for CLI output. Routes through the runtime
 /// i18n catalogue under `agent-runtime` (default + CI/release); without that
@@ -272,6 +272,8 @@ mod i18n;
 mod identity;
 #[cfg(feature = "agent-runtime")]
 mod integrations;
+#[cfg(feature = "agent-runtime")]
+mod mcp;
 mod memory;
 #[cfg(feature = "agent-runtime")]
 mod migration;
@@ -316,8 +318,8 @@ use config::Config;
 // Re-export so binary modules can use crate::<CommandEnum> while keeping a single source of truth.
 pub use neuro::{
     AgentsCommands, ChannelCommands, ChannelsCommands, CronCommands, GatewayCommands,
-    HardwareCommands, IntegrationCommands, MigrateCommands, PeripheralCommands, ProvidersCommands,
-    ServiceCommands, SkillBundleCommands, SkillCommands, SopCommands,
+    HardwareCommands, IntegrationCommands, McpCommands, MigrateCommands, PeripheralCommands,
+    ProvidersCommands, ServiceCommands, SkillBundleCommands, SkillCommands, SopCommands,
 };
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -766,6 +768,12 @@ Examples:
         integration_command: IntegrationCommands,
     },
 
+    /// Hosted MCP servers (OAuth login for HTTP/SSE)
+    Mcp {
+        #[command(subcommand)]
+        mcp_command: McpCommands,
+    },
+
     /// Manage skills (user-defined capabilities)
     Skills {
         #[command(subcommand)]
@@ -913,7 +921,8 @@ Examples:
   neuro update                      # download and install latest
   neuro update --check              # check only, don't install
   neuro update --force              # install without confirmation
-  neuro update --version 0.6.0      # install specific version")]
+  neuro update --version 0.6.0      # install specific version
+  neuro update --json               # NDJSON progress events (for operator UIs)")]
     Update {
         /// Only check for updates, don't install
         #[arg(long)]
@@ -924,6 +933,9 @@ Examples:
         /// Target version (default: latest)
         #[arg(long)]
         version: Option<String>,
+        /// Emit NDJSON progress events instead of human-readable lines
+        #[arg(long)]
+        json: bool,
     },
 
     /// Run diagnostic self-tests
@@ -1068,13 +1080,11 @@ fn resolve_homebrew_onboard_config_dir(
     exe: &Path,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Option<PathBuf> {
-    let explicit_runtime_dir = [
-        "NEURO_CONFIG_DIR",
-        "NEURO_DATA_DIR",
-        "NEURO_WORKSPACE",
-    ]
-    .iter()
-    .any(|name| env_lookup(name).is_some_and(|value| runtime_dir_env_is_explicit(name, &value)));
+    let explicit_runtime_dir = ["NEURO_CONFIG_DIR", "NEURO_DATA_DIR", "NEURO_WORKSPACE"]
+        .iter()
+        .any(|name| {
+            env_lookup(name).is_some_and(|value| runtime_dir_env_is_explicit(name, &value))
+        });
 
     if explicit_runtime_dir {
         return None;
@@ -1872,8 +1882,7 @@ async fn run_quickstart_cli(
                                 aborted = true;
                                 break;
                             };
-                            if !value.is_empty() && value != neuro_config::traits::UNSET_DISPLAY
-                            {
+                            if !value.is_empty() && value != neuro_config::traits::UNSET_DISPLAY {
                                 extras.insert(d.key.clone(), value);
                             }
                         }
@@ -2060,13 +2069,12 @@ async fn run_quickstart_cli(
                     .unwrap_or_default();
                 // Pre-render the default template set once; the per-file
                 // [t] Use template option seeds the editor from this map.
-                let template_ctx =
-                    neuro_runtime::agent::personality_templates::TemplateContext {
-                        agent: trimmed_agent_name_for_templates(
-                            form.agent.as_ref().map(|a| a.name.as_str()),
-                        ),
-                        ..Default::default()
-                    };
+                let template_ctx = neuro_runtime::agent::personality_templates::TemplateContext {
+                    agent: trimmed_agent_name_for_templates(
+                        form.agent.as_ref().map(|a| a.name.as_str()),
+                    ),
+                    ..Default::default()
+                };
                 let templates: std::collections::HashMap<String, String> =
                     neuro_runtime::agent::personality_templates::render_preset_default(
                         &template_ctx,
@@ -3060,9 +3068,8 @@ async fn fetch_locales(locale: &str, catalog: Option<&str>) -> Result<()> {
         let repo_path = path_tmpl.replace("{locale}", &locale);
         let mut body: Option<String> = None;
         for git_ref in &refs {
-            let url = format!(
-                "https://raw.githubusercontent.com/dimaneuron/neuro/{git_ref}/{repo_path}"
-            );
+            let url =
+                format!("https://raw.githubusercontent.com/dimaneuron/neuro/{git_ref}/{repo_path}");
             let resp = client.get(&url).send().await?;
             if resp.status().is_success() {
                 body = Some(resp.text().await?);
@@ -3226,11 +3233,7 @@ async fn main() -> Result<()> {
     let default_filter =
         format!("{default_floor},matrix_sdk=warn,matrix_sdk_base=warn,matrix_sdk_crypto=warn");
 
-    neuro_log::install_global_subscriber(
-        recording_filter.as_deref(),
-        &default_filter,
-        cli.verbose,
-    );
+    neuro_log::install_global_subscriber(recording_filter.as_deref(), &default_filter, cli.verbose);
 
     // `neuro onboard` is deprecated. The legacy section-by-section
     // wizard is gone; new installs run `neuro quickstart`. Any old
@@ -3304,10 +3307,7 @@ async fn main() -> Result<()> {
         if let Some(uri) = enrollment_uri {
             println!(
                 "{}",
-                t(
-                    "cli-otp-initialized",
-                    "Initialized OTP secret for Neuro."
-                )
+                t("cli-otp-initialized", "Initialized OTP secret for Neuro.")
             );
             println!(
                 "{}",
@@ -3541,22 +3541,18 @@ async fn main() -> Result<()> {
                 if let Some(timeout) = session_timeout {
                     acp_config.session_timeout_secs = timeout;
                 }
-                let store =
-                    neuro_infra::acp_session_store::AcpSessionStore::new(&config.data_dir)
-                        .map(std::sync::Arc::new)
-                        .inspect_err(|e| {
-                            ::neuro_log::record!(
-                                WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
+                let store = neuro_infra::acp_session_store::AcpSessionStore::new(&config.data_dir)
+                    .map(std::sync::Arc::new)
+                    .inspect_err(|e| {
+                        ::neuro_log::record!(
+                            WARN,
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
                                 .with_outcome(::neuro_log::EventOutcome::Unknown)
                                 .with_attrs(::serde_json::json!({"error": e.to_string()})),
-                                "Failed to open ACP session store"
-                            );
-                        })
-                        .ok();
+                            "Failed to open ACP session store"
+                        );
+                    })
+                    .ok();
                 let server = if let Some(store) = store {
                     std::sync::Arc::new(channels::acp_server::AcpServer::new_with_store(
                         config, acp_config, store,
@@ -3596,11 +3592,8 @@ async fn main() -> Result<()> {
                         Ok(()) => {
                             ::neuro_log::record!(
                                 INFO,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_attrs(::serde_json::json!({"addr": addr})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_attrs(::serde_json::json!({"addr": addr})),
                                 "✓ Existing gateway on shut down gracefully"
                             );
                             // Poll until the port is free (connection refused) or timeout
@@ -3632,11 +3625,8 @@ async fn main() -> Result<()> {
                         Err(e) => {
                             ::neuro_log::record!(
                                 INFO,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                                 "   No existing gateway to shut down"
                             );
                         }
@@ -3679,11 +3669,11 @@ async fn main() -> Result<()> {
                                 t("cli-pairing-enabled", "🔐 Gateway pairing is enabled.")
                             );
                             println!();
-                            if let Some(message) = message.as_deref() {
-                                if rotating {
-                                    println!("  ✅ {message}");
-                                    println!();
-                                }
+                            if let Some(message) = message.as_deref()
+                                && rotating
+                            {
+                                println!("  ✅ {message}");
+                                println!();
                             }
                             println!("  ┌──────────────┐");
                             println!("  │  {code}  │");
@@ -4059,10 +4049,7 @@ async fn main() -> Result<()> {
                     daemon::DaemonExit::Reload => {
                         ::neuro_log::record!(
                             INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            ),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                             "🔄 Daemon reload — re-reading config from disk"
                         );
                         current_config = Box::pin(Config::load_or_init()).await?;
@@ -4692,6 +4679,10 @@ async fn main() -> Result<()> {
             integration_command,
         } => integrations::handle_command(integration_command, &config),
 
+        Commands::Mcp { mcp_command } => {
+            Box::pin(mcp::handle_command(mcp_command, &mut config)).await
+        }
+
         Commands::Skills { skill_command } => skills::handle_command(skill_command, &config).await,
 
         Commands::Browse { path } => browse::handle_browse(path, &config),
@@ -4738,34 +4729,14 @@ async fn main() -> Result<()> {
             check,
             force,
             version,
+            json,
         } => {
             if check {
                 let info = commands::update::check(version.as_deref()).await?;
-                if info.is_newer {
-                    println!(
-                        "{}",
-                        ta(
-                            "cli-update-available",
-                            &[
-                                ("current", &info.current_version),
-                                ("latest", &info.latest_version)
-                            ],
-                            "Update available"
-                        )
-                    );
-                } else {
-                    println!(
-                        "{}",
-                        ta(
-                            "cli-update-already-current",
-                            &[("version", &info.current_version)],
-                            "Already up to date"
-                        )
-                    );
-                }
+                commands::update::print_check_result(&info, json);
                 Ok(())
             } else {
-                commands::update::run(version.as_deref(), force).await
+                commands::update::run(version.as_deref(), force, json).await
             }
         }
 
@@ -4851,10 +4822,10 @@ async fn main() -> Result<()> {
                     if secrets && !entry.is_secret {
                         continue;
                     }
-                    if let Some(ref f) = filter {
-                        if !entry.name.starts_with(f.as_str()) {
-                            continue;
-                        }
+                    if let Some(ref f) = filter
+                        && !entry.name.starts_with(f.as_str())
+                    {
+                        continue;
                     }
                     if entry.category != current_category {
                         if !current_category.is_empty() {
@@ -4934,11 +4905,10 @@ async fn main() -> Result<()> {
                             // the CLI's --json envelope matches the HTTP shape.
                             // Same single-source-of-truth helper the gateway
                             // uses; never hardcode a code at the call site.
-                            let api_err =
-                                neuro_config::api_error::ConfigApiError::from_validation(
-                                    anyhow::Error::msg(e.to_string()),
-                                )
-                                .with_path(&path);
+                            let api_err = neuro_config::api_error::ConfigApiError::from_validation(
+                                anyhow::Error::msg(e.to_string()),
+                            )
+                            .with_path(&path);
                             if json {
                                 eprintln!("{}", serde_json::to_string_pretty(&api_err)?);
                                 std::process::exit(1);
@@ -5852,10 +5822,7 @@ fn handle_estop_command(
                 if let Some(uri) = enrollment_uri {
                     println!(
                         "{}",
-                        t(
-                            "cli-otp-initialized",
-                            "Initialized OTP secret for Neuro."
-                        )
+                        t("cli-otp-initialized", "Initialized OTP secret for Neuro.")
                     );
                     println!(
                         "{}",
@@ -7010,15 +6977,16 @@ fn spawn_sop_maintenance(
             if !report.is_empty() {
                 ::neuro_log::record!(
                     INFO,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_attrs(::serde_json::json!({
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({
                             "timed_out": report.maintenance.timed_out,
                             "reaped_claims": report.maintenance.reaped_claims,
                             "pruned_runs": report.maintenance.pruned_runs,
                             "cron_started": report.cron_started,
                             "cron_skipped": report.cron_skipped,
                             "cron_no_match": report.cron_no_match,
-                        })),
+                        })
+                    ),
                     "SOP maintenance tick"
                 );
             }
@@ -7249,9 +7217,7 @@ async fn handle_models_set(config: &mut Config, model: &str) -> Result<()> {
             .iter_entries()
             .find(|(_, _, entry)| entry.model.as_ref().map_or(false, |m| !m.trim().is_empty()))
             .ok_or_else(|| {
-                anyhow::Error::msg(
-                    "No model provider configured. Run `neuro config init` first.",
-                )
+                anyhow::Error::msg("No model provider configured. Run `neuro config init` first.")
             })?;
         (entry.0, entry.1.to_string())
     };
@@ -7552,9 +7518,8 @@ mod tests {
             .expect_err("security status requires --agent");
         assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
 
-        let cli =
-            Cli::try_parse_from(["neuro", "security", "status", "--agent", "ops", "--json"])
-                .expect("security status --agent --json should parse");
+        let cli = Cli::try_parse_from(["neuro", "security", "status", "--agent", "ops", "--json"])
+            .expect("security status --agent --json should parse");
         match cli.command {
             Commands::Security {
                 security_command: SecurityCommands::Status { agent, json },
@@ -7597,8 +7562,7 @@ mod tests {
         }
 
         assert!(
-            Cli::try_parse_from(["neuro", "gateway", "get-paircode", "--new", "--rotate"])
-                .is_err(),
+            Cli::try_parse_from(["neuro", "gateway", "get-paircode", "--new", "--rotate"]).is_err(),
             "--new and --rotate must conflict"
         );
         assert!(
@@ -7672,9 +7636,7 @@ mod tests {
             None,
         );
 
-        assert!(
-            msg.contains("neuro gateway get-paircode --new --port 9001 --host 192.168.1.20")
-        );
+        assert!(msg.contains("neuro gateway get-paircode --new --port 9001 --host 192.168.1.20"));
         assert!(
             msg.contains("neuro gateway get-paircode --rotate --port 9001 --host 192.168.1.20")
         );
@@ -7931,11 +7893,7 @@ mod tests {
     fn homebrew_onboard_config_dir_preserves_explicit_runtime_paths() {
         let exe = Path::new("/opt/homebrew/Cellar/neuro/0.8.0/bin/neuro");
 
-        for var in [
-            "NEURO_CONFIG_DIR",
-            "NEURO_DATA_DIR",
-            "NEURO_WORKSPACE",
-        ] {
+        for var in ["NEURO_CONFIG_DIR", "NEURO_DATA_DIR", "NEURO_WORKSPACE"] {
             assert_eq!(
                 resolve_homebrew_onboard_config_dir(exe, |name| {
                     (name == var).then(|| "/tmp/neuro-explicit".to_string())
@@ -7974,10 +7932,7 @@ mod tests {
         assert_eq!(detected, Some(PathBuf::from("/opt/homebrew/var/neuro")));
         assert_eq!(
             applied,
-            Some((
-                "NEURO_CONFIG_DIR",
-                PathBuf::from("/opt/homebrew/var/neuro"),
-            )),
+            Some(("NEURO_CONFIG_DIR", PathBuf::from("/opt/homebrew/var/neuro"),)),
         );
     }
 
@@ -8264,12 +8219,12 @@ mod tests {
     #[tokio::test]
     #[cfg(feature = "agent-runtime")]
     async fn sop_maintenance_tick_dispatches_cached_cron_triggers() {
-        use std::sync::{Arc, Mutex};
         use neuro_config::schema::{MemoryConfig, SopConfig};
         use neuro_memory::traits::Memory;
         use neuro_runtime::sop::{
             Sop, SopEngine, SopExecutionMode, SopPriority, SopStep, SopStepKind, SopTrigger,
         };
+        use std::sync::{Arc, Mutex};
 
         let mut engine = SopEngine::new(SopConfig::default());
         engine.set_sops_for_test(vec![Sop {

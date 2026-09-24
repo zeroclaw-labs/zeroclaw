@@ -5,9 +5,9 @@
 //! template and args are substituted as query parameters or path segments.
 
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
 use std::collections::HashMap;
 use std::time::Duration;
-use neuro_api::tool::{Tool, ToolResult};
 
 /// Maximum response body size (1 MB).
 const MAX_RESPONSE_BYTES: usize = 1_048_576;

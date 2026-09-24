@@ -155,11 +155,8 @@ impl RetrievalPipeline {
                     if let Some(cached) = self.check_cache(&ck) {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"query": query})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"query": query})),
                             "retrieval pipeline: cache hit for ''"
                         );
                         return Ok(cached);
@@ -187,11 +184,8 @@ impl RetrievalPipeline {
                         {
                             ::neuro_log::record!(
                                 DEBUG,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_attrs(::serde_json::json!({"top_score": top_score})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_attrs(::serde_json::json!({"top_score": top_score})),
                                 "retrieval pipeline: FTS early return (score=)"
                             );
                             self.store_in_cache(ck, results.clone());

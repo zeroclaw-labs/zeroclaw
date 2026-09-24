@@ -116,8 +116,8 @@ fn title_from_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
     use neuro_config::schema::SkillBundleConfig;
+    use tempfile::TempDir;
 
     fn fixture() -> (TempDir, Config) {
         let dir = tempfile::tempdir().unwrap();

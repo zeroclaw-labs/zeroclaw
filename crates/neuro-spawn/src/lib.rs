@@ -46,10 +46,10 @@
 /// dependencies.
 #[doc(hidden)]
 pub mod __private {
+    pub use ::neuro_log;
     pub use ::serde_json;
     pub use ::tokio;
     pub use ::tracing;
-    pub use ::neuro_log;
 }
 
 /// Stable event name for spawn-lifecycle records emitted by [`spawn!`].

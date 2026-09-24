@@ -218,8 +218,8 @@ mod allowlist {
 
 // ─── approval ──────────────────────────────────────────────────────────────
 mod approval {
-    use rand::{Rng, RngExt};
     use neuro_api::channel::ChannelApprovalResponse;
+    use rand::{Rng, RngExt};
 
     pub(super) const TOKEN_LEN: usize = 8;
     const TOKEN_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -1619,12 +1619,9 @@ mod inbound {
                     if let Err(e) = handle_message(ctx, ev, room, raw).await {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "matrix: handle_message failed"
                         );
                     }
@@ -2118,12 +2115,9 @@ mod inbound {
                         Ok(_) => {}
                         Err(e) => ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "matrix: voice transcription failed"
                         ),
                     }
@@ -2798,11 +2792,8 @@ mod outbound {
                     Err(e) => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown),
                             &format!(
                                 "matrix: skipping outbound marker for {} (read failed): {e}",
                                 marker.target
@@ -2817,11 +2808,8 @@ mod outbound {
                     Err(e) => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown),
                             &format!(
                                 "matrix: skipping outbound marker for {} (http failed): {e}",
                                 marker.target
@@ -4046,10 +4034,10 @@ mod tests {
         use super::super::approval::{
             TOKEN_LEN, generate_token, generate_token_default, parse_reply,
         };
+        use neuro_api::channel::ChannelApprovalResponse;
         use rand::SeedableRng;
         use rand::rngs::StdRng;
         use std::collections::HashSet;
-        use neuro_api::channel::ChannelApprovalResponse;
 
         #[test]
         fn token_length_and_alphabet() {
@@ -4129,8 +4117,8 @@ mod tests {
     mod room_management {
         use super::super::room_management::{build_create_room_request, build_invite_user_request};
         use matrix_sdk::ruma::api::client::room::Visibility as MatrixVisibility;
-        use serde_json::json;
         use neuro_api::channel::{RoomCreationOptions, RoomVisibility};
+        use serde_json::json;
 
         #[test]
         fn create_room_request_maps_typed_options() {
@@ -4232,12 +4220,7 @@ mod tests {
         #[test]
         fn no_mention_rejects() {
             let bot = user_id!("@bot:example.org");
-            assert!(!is_mentioned(
-                bot,
-                Some("Neuro"),
-                None,
-                "no mention here"
-            ));
+            assert!(!is_mentioned(bot, Some("Neuro"), None, "no mention here"));
         }
     }
 
@@ -4303,9 +4286,9 @@ mod tests {
     mod ack_reactions {
         use std::sync::Arc;
 
-        use tempfile::TempDir;
         use neuro_api::channel::Channel;
         use neuro_config::schema::MatrixConfig;
+        use tempfile::TempDir;
 
         use super::super::MatrixChannel;
 
@@ -4637,9 +4620,9 @@ mod tests {
         };
 
         use matrix_sdk::config::SyncSettings;
-        use tempfile::TempDir;
         use neuro_api::channel::{Channel, SendMessage};
         use neuro_config::schema::{MatrixConfig, StreamMode};
+        use tempfile::TempDir;
 
         use super::super::{MatrixChannel, inbound::SYNC_LONGPOLL_TIMEOUT, streaming_key};
 
@@ -4652,10 +4635,7 @@ mod tests {
         #[tokio::test]
         #[ignore = "requires Matrix smoke credentials and a disposable test room"]
         async fn same_room_partial_draft_lifecycle_uses_real_draft_ids() {
-            let homeserver = env_first(
-                "NEURO_MATRIX_SMOKE_HOMESERVER",
-                "NEURO_MATRIX_HOMESERVER",
-            );
+            let homeserver = env_first("NEURO_MATRIX_SMOKE_HOMESERVER", "NEURO_MATRIX_HOMESERVER");
             let room_id = env_first("NEURO_MATRIX_SMOKE_ROOM_ID", "NEURO_MATRIX_ROOM_ID");
             let access_token = env_first(
                 "NEURO_MATRIX_SMOKE_ACCESS_TOKEN",
@@ -4802,10 +4782,7 @@ mod tests {
         #[tokio::test]
         #[ignore = "requires Matrix smoke credentials and a disposable idle test room"]
         async fn idle_sync_does_not_error_at_30s_cadence() {
-            let homeserver = env_first(
-                "NEURO_MATRIX_SMOKE_HOMESERVER",
-                "NEURO_MATRIX_HOMESERVER",
-            );
+            let homeserver = env_first("NEURO_MATRIX_SMOKE_HOMESERVER", "NEURO_MATRIX_HOMESERVER");
             let room_id = env_first("NEURO_MATRIX_SMOKE_ROOM_ID", "NEURO_MATRIX_ROOM_ID");
             let access_token = env_first(
                 "NEURO_MATRIX_SMOKE_ACCESS_TOKEN",
@@ -4994,12 +4971,12 @@ mod tests {
             can_password_relogin, resolve_access_token_identity, saved_session_is_foreign,
             store_has_orphan_data,
         };
+        use neuro_config::schema::MatrixConfig;
         use tempfile::TempDir;
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
             matchers::{header, method, path},
         };
-        use neuro_config::schema::MatrixConfig;
 
         const WHOAMI_PATH: &str = "/_matrix/client/v3/account/whoami";
 

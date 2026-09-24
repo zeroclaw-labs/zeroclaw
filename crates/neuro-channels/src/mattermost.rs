@@ -1,11 +1,11 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 
 const MAX_MATTERMOST_AUDIO_BYTES: u64 = 25 * 1024 * 1024;
 /// Cadence at which auto-discovery re-runs to pick up newly-created DMs
@@ -333,10 +333,7 @@ impl MattermostChannel {
         self
     }
 
-    pub fn with_transcription(
-        mut self,
-        config: neuro_config::schema::TranscriptionConfig,
-    ) -> Self {
+    pub fn with_transcription(mut self, config: neuro_config::schema::TranscriptionConfig) -> Self {
         if !config.enabled {
             return self;
         }
@@ -570,9 +567,7 @@ impl MattermostChannel {
 
 impl ::neuro_api::attribution::Attributable for MattermostChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::Mattermost,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Mattermost)
     }
     fn alias(&self) -> &str {
         &self.alias
@@ -675,15 +670,12 @@ impl Channel for MattermostChannel {
                         if refreshed != target_channels {
                             ::neuro_log::record!(
                                 INFO,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note,
-                                )
-                                .with_attrs(::serde_json::json!({
-                                    "alias": self.alias,
-                                    "before": target_channels.len(),
-                                    "after": refreshed.len(),
-                                })),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note,)
+                                    .with_attrs(::serde_json::json!({
+                                        "alias": self.alias,
+                                        "before": target_channels.len(),
+                                        "after": refreshed.len(),
+                                    })),
                                 "Mattermost auto-discovery refreshed channel list"
                             );
                             target_channels = refreshed;
@@ -692,15 +684,12 @@ impl Channel for MattermostChannel {
                     Err(e) => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note,
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({
-                                "alias": self.alias,
-                                "error": format!("{}", e),
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note,)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({
+                                    "alias": self.alias,
+                                    "error": format!("{}", e),
+                                })),
                             "Mattermost auto-discovery refresh failed; keeping previous channel list"
                         );
                     }

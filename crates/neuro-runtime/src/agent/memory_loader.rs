@@ -1,7 +1,7 @@
 use async_trait::async_trait;
+use neuro_memory::{self, MEMORY_CONTEXT_CLOSE, MEMORY_CONTEXT_OPEN, Memory, decay};
 use std::fmt::Write;
 use std::time::Instant;
-use neuro_memory::{self, MEMORY_CONTEXT_CLOSE, MEMORY_CONTEXT_OPEN, Memory, decay};
 
 use crate::observability::{Observer, ObserverEvent};
 
@@ -135,10 +135,10 @@ impl MemoryLoader for DefaultMemoryLoader {
 mod tests {
     use super::*;
     use crate::observability::NoopObserver;
-    use std::sync::Arc;
     use neuro_memory::{
         MEMORY_CONTEXT_CLOSE, MEMORY_CONTEXT_OPEN, Memory, MemoryCategory, MemoryEntry,
     };
+    use std::sync::Arc;
 
     struct MockMemory;
     struct MockMemoryWithEntries {
@@ -243,9 +243,7 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for MockMemory {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Memory(
-                ::neuro_api::attribution::MemoryKind::InMemory,
-            )
+            ::neuro_api::attribution::Role::Memory(::neuro_api::attribution::MemoryKind::InMemory)
         }
         fn alias(&self) -> &str {
             "MockMemory"
@@ -334,9 +332,7 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for MockMemoryWithEntries {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Memory(
-                ::neuro_api::attribution::MemoryKind::InMemory,
-            )
+            ::neuro_api::attribution::Role::Memory(::neuro_api::attribution::MemoryKind::InMemory)
         }
         fn alias(&self) -> &str {
             "MockMemoryWithEntries"

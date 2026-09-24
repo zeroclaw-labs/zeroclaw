@@ -28,10 +28,9 @@ impl Observer for LogObserver {
             } => {
                 ::neuro_log::record!(
                     INFO,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_attrs(
-                            ::serde_json::json!({"model_provider": model_provider, "model": model})
-                        ),
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({"model_provider": model_provider, "model": model})
+                    ),
                     "agent.start"
                 );
             }
@@ -63,7 +62,13 @@ impl Observer for LogObserver {
                 ..
             } => {
                 let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
-                ::neuro_log::record!(INFO, ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(::serde_json::json!({"tool": tool, "duration_ms": ms, "success": success})), "tool.call");
+                ::neuro_log::record!(
+                    INFO,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({"tool": tool, "duration_ms": ms, "success": success})
+                    ),
+                    "tool.call"
+                );
             }
             ObserverEvent::TurnComplete => {
                 ::neuro_log::record!(
@@ -75,10 +80,9 @@ impl Observer for LogObserver {
             ObserverEvent::ChannelMessage { channel, direction } => {
                 ::neuro_log::record!(
                     INFO,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_attrs(
-                            ::serde_json::json!({"channel": channel, "direction": direction})
-                        ),
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({"channel": channel, "direction": direction})
+                    ),
                     "channel.message"
                 );
             }
@@ -106,10 +110,9 @@ impl Observer for LogObserver {
             ObserverEvent::Error { component, message } => {
                 ::neuro_log::record!(
                     INFO,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_attrs(
-                            ::serde_json::json!({"component": component, "error": message})
-                        ),
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({"component": component, "error": message})
+                    ),
                     "error"
                 );
             }
@@ -127,13 +130,14 @@ impl Observer for LogObserver {
                 let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
                 ::neuro_log::record!(
                     INFO,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_attrs(::serde_json::json!({
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({
                             "backend": backend,
                             "num_entries": num_entries,
                             "duration_ms": ms,
                             "success": success
-                        })),
+                        })
+                    ),
                     "memory.recall"
                 );
             }
@@ -146,13 +150,14 @@ impl Observer for LogObserver {
                 let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
                 ::neuro_log::record!(
                     INFO,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_attrs(::serde_json::json!({
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({
                             "category": category,
                             "backend": backend,
                             "duration_ms": ms,
                             "success": success
-                        })),
+                        })
+                    ),
                     "memory.store"
                 );
             }
@@ -165,12 +170,13 @@ impl Observer for LogObserver {
                 let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
                 ::neuro_log::record!(
                     INFO,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_attrs(::serde_json::json!({
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({
                             "num_chunks": num_chunks,
                             "num_boards": num_boards,
                             "duration_ms": ms
-                        })),
+                        })
+                    ),
                     "rag.retrieve"
                 );
             }
@@ -211,15 +217,20 @@ impl Observer for LogObserver {
             } => {
                 ::neuro_log::record!(
                     INFO,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_attrs(
-                            ::serde_json::json!({"deploy_id": deploy_id, "commit_sha": commit_sha})
-                        ),
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({"deploy_id": deploy_id, "commit_sha": commit_sha})
+                    ),
                     "deployment.completed"
                 );
             }
             ObserverEvent::DeploymentFailed { deploy_id, reason } => {
-                ::neuro_log::record!(INFO, ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(::serde_json::json!({"deploy_id": deploy_id, "reason": reason.to_string()})), "deployment.failed");
+                ::neuro_log::record!(
+                    INFO,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({"deploy_id": deploy_id, "reason": reason.to_string()})
+                    ),
+                    "deployment.failed"
+                );
             }
             ObserverEvent::RecoveryCompleted { deploy_id } => {
                 ::neuro_log::record!(

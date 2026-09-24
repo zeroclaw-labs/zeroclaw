@@ -10,9 +10,9 @@ use super::redact::scrub_credentials;
 use crate::agent::tool_execution::ToolExecutionOutcome;
 use crate::util::truncate_with_ellipsis;
 use anyhow::Result;
+use neuro_tool_call_parser::{ParsedToolCall, canonicalize_json_for_tool_signature};
 use std::collections::HashSet;
 use std::time::Duration;
-use neuro_tool_call_parser::{ParsedToolCall, canonicalize_json_for_tool_signature};
 
 /// The prepared subset of one round's tool calls.
 ///

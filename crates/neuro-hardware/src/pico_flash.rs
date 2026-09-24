@@ -12,12 +12,12 @@
 use super::device::DeviceRegistry;
 use super::uf2;
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
-use tokio::sync::RwLock;
 use neuro_api::attribution::ToolKind;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_api::tool_attribution;
+use serde_json::json;
+use std::sync::Arc;
+use tokio::sync::RwLock;
 
 tool_attribution!(PicoFlashTool, ToolKind::Plugin);
 
@@ -185,12 +185,9 @@ impl Tool for PicoFlashTool {
                     None => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Fail
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"port": port_str})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"port": port_str})),
                             "no pico alias in registry; cannot reconnect transport after flash"
                         );
                         Err(anyhow::Error::msg(

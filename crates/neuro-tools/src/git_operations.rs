@@ -1,10 +1,10 @@
 use async_trait::async_trait;
-use serde_json::json;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::autonomy::AutonomyLevel;
 use neuro_config::policy::SecurityPolicy;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Git operations tool for structured repository management.
 /// Provides safe, parsed git operations with JSON output.
@@ -1050,8 +1050,8 @@ impl Tool for GitOperationsTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
     use neuro_config::policy::SecurityPolicy;
+    use tempfile::TempDir;
 
     fn test_tool(dir: &std::path::Path) -> GitOperationsTool {
         let security = Arc::new(SecurityPolicy {

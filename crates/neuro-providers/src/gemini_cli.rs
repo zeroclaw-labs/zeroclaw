@@ -298,11 +298,9 @@ impl ModelProvider for GeminiCliModelProvider {
 
 impl ::neuro_api::attribution::Attributable for GeminiCliModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::GeminiCli,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::GeminiCli,
+        ))
     }
     fn alias(&self) -> &str {
         &self.alias

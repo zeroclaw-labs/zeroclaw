@@ -287,11 +287,9 @@ impl ModelProvider for KiloCliModelProvider {
 
 impl ::neuro_api::attribution::Attributable for KiloCliModelProvider {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Provider(
-            ::neuro_api::attribution::ProviderKind::Model(
-                ::neuro_api::attribution::ModelProviderKind::KiloCli,
-            ),
-        )
+        ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+            ::neuro_api::attribution::ModelProviderKind::KiloCli,
+        ))
     }
     fn alias(&self) -> &str {
         &self.alias

@@ -1,8 +1,8 @@
 use crate::security::SecurityPolicy;
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult, with_ephemeral_workspace_warning};
 use serde_json::json;
 use std::sync::Arc;
-use neuro_api::tool::{Tool, ToolResult, with_ephemeral_workspace_warning};
 
 const MAX_FILE_SIZE_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -1253,10 +1253,10 @@ mod tests {
 
     mod e2e_helpers {
         use crate::observability::{NoopObserver, Observer};
-        use std::sync::{Arc, Mutex};
         use neuro_config::schema::MemoryConfig;
         use neuro_memory::{self, Memory};
         use neuro_providers::{ChatMessage, ChatRequest, ChatResponse, ModelProvider};
+        use std::sync::{Arc, Mutex};
 
         pub type SharedRequests = Arc<Mutex<Vec<Vec<ChatMessage>>>>;
 

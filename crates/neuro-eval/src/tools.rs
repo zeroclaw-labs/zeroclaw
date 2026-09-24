@@ -6,9 +6,9 @@
 //! registry (sandboxed) for live evals.
 
 use async_trait::async_trait;
-use serde_json::json;
 use neuro_api::attribution::{Attributable, Role, ToolKind};
 use neuro_api::tool::{Tool, ToolResult};
+use serde_json::json;
 
 /// Echoes its `message` argument back as the tool output.
 pub struct EchoTool;

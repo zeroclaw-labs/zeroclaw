@@ -72,9 +72,7 @@ impl VoiceWakeChannel {
 
 impl ::neuro_api::attribution::Attributable for VoiceWakeChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::VoiceWake,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::VoiceWake)
     }
     fn alias(&self) -> &str {
         &self.alias
@@ -192,11 +190,8 @@ impl Channel for VoiceWakeChannel {
                     if energy >= energy_threshold {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"energy": energy})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"energy": energy})),
                             "VoiceWake: energy spike — transitioning to Triggered"
                         );
                         state = WakeState::Triggered;
@@ -220,10 +215,7 @@ impl Channel for VoiceWakeChannel {
                     if since_voice >= silence_timeout || since_start >= max_capture {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            ),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                             "VoiceWake: Triggered window closed — transcribing for wake word"
                         );
 
@@ -294,10 +286,7 @@ impl Channel for VoiceWakeChannel {
                     if since_voice >= silence_timeout || since_start >= max_capture {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            ),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                             "VoiceWake: utterance capture complete — transcribing"
                         );
 

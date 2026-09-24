@@ -6,10 +6,10 @@
 //! are loaded from disk to restore conversation context.
 
 use crate::session_backend::SessionBackend;
-use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
 use neuro_api::model_provider::ChatMessage;
 pub use neuro_api::session_keys::sanitize_session_key;
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 
 /// Append-only JSONL session store for channel conversations.
 pub struct SessionStore {

@@ -8,6 +8,9 @@
 
 use anyhow::Context;
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
+use neuro_config::policy::SecurityPolicy;
+use neuro_config::policy::ToolOperation;
 use parking_lot::RwLock;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -15,9 +18,6 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
-use neuro_api::tool::{Tool, ToolResult};
-use neuro_config::policy::SecurityPolicy;
-use neuro_config::policy::ToolOperation;
 
 const COMPOSIO_API_BASE_V3: &str = "https://backend.composio.dev/api/v3";
 const COMPOSIO_TOOL_VERSION_LATEST: &str = "latest";
@@ -763,14 +763,11 @@ impl Tool for ComposioTool {
                     .ok_or_else(|| {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Reject
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(
-                                ::serde_json::json!({"missing": "action_name_or_tool_slug"})
-                            ),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(
+                                    ::serde_json::json!({"missing": "action_name_or_tool_slug"})
+                                ),
                             "composio: execute missing action_name/tool_slug"
                         );
                         anyhow::Error::msg("Missing 'action_name' (or 'tool_slug') for execute")

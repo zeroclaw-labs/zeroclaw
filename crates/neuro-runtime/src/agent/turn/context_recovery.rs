@@ -5,8 +5,8 @@ use super::outcome::is_tool_loop_cancelled;
 use crate::agent::history::estimate_history_tokens;
 use crate::agent::history_trim::trim_to_recent_turns;
 use crate::observability::{Observer, ObserverEvent};
-use std::time::Instant;
 use neuro_providers::ChatMessage;
+use std::time::Instant;
 
 /// Record a failed provider call: observer `LlmResponse` (failure) and the
 /// `llm_response` failure log line.

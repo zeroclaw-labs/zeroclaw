@@ -17,10 +17,10 @@
 //! PDF file path and instructs the LLM to use a future RAG step.
 
 use async_trait::async_trait;
-use std::path::PathBuf;
 use neuro_api::attribution::ToolKind;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_api::tool_attribution;
+use std::path::PathBuf;
 
 tool_attribution!(DatasheetTool, ToolKind::Plugin);
 

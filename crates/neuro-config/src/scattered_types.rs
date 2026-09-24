@@ -2,10 +2,10 @@
 //! but are needed by the config schema. Moved here to break circular dependencies.
 
 use crate::traits::{ChannelConfig, HasPropKind, PropKind};
+use neuro_macros::Configurable;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
-use neuro_macros::Configurable;
 
 // ── Agent config types ──────────────────────────────────────────
 
@@ -60,9 +60,7 @@ impl ThinkingLevel {
     }
 }
 
-pub use neuro_api::model_provider::{
-    MAX_BUDGET_TOKENS, MIN_BUDGET_TOKENS, NativeThinkingParams,
-};
+pub use neuro_api::model_provider::{MAX_BUDGET_TOKENS, MIN_BUDGET_TOKENS, NativeThinkingParams};
 
 /// Configuration for thinking/reasoning level control.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]

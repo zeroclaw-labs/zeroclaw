@@ -7,13 +7,6 @@ use crate::observability::traits::{Observer, ObserverEvent, ObserverMetric};
 use crate::security::SecurityPolicy;
 use crate::security::policy::ToolOperation;
 use async_trait::async_trait;
-use parking_lot::RwLock;
-use serde_json::json;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
-use tokio_util::sync::CancellationToken;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::schema::{
     AliasedAgentConfig, Config, DelegateExecutionMode, DelegateToolConfig, ModelProviderConfig,
@@ -27,6 +20,13 @@ use neuro_tools::memory_forget::MemoryForgetTool;
 use neuro_tools::memory_purge::MemoryPurgeTool;
 use neuro_tools::memory_recall::MemoryRecallTool;
 use neuro_tools::memory_store::MemoryStoreTool;
+use parking_lot::RwLock;
+use serde_json::json;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 fn current_tool_loop_session_key() -> Option<String> {
     TOOL_LOOP_SESSION_KEY.try_with(Clone::clone).ok().flatten()
@@ -2567,9 +2567,6 @@ mod tests {
     use crate::platform::RuntimeAdapter;
     use crate::security::{AutonomyLevel, SecurityPolicy};
     use crate::tools::{MemoryRecallTool, MemoryStoreTool};
-    use std::path::{Path, PathBuf};
-    use tempfile::TempDir;
-    use tokio::time::{Instant, sleep};
     use neuro_config::schema::{
         Config, CustomModelProviderConfig, DEFAULT_DELEGATE_AGENTIC_TIMEOUT_SECS,
         DEFAULT_DELEGATE_TIMEOUT_SECS, DelegateExecutionMode, DelegateTargetConfig,
@@ -2577,6 +2574,9 @@ mod tests {
     };
     use neuro_memory::{AgentScopedMemory, SqliteMemory};
     use neuro_providers::{ChatRequest, ChatResponse, ToolCall};
+    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
+    use tokio::time::{Instant, sleep};
 
     neuro_api::mock_tool_attribution!(EchoTool, FakeMcpTool);
 
@@ -2887,11 +2887,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for OneToolThenFinalModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "OneToolThenFinalModelProvider"
@@ -2957,11 +2955,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for EchoToolResultThenFinalModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "EchoToolResultThenFinalModelProvider"
@@ -3001,11 +2997,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for TextFallbackToolModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "TextFallbackToolModelProvider"
@@ -3047,11 +3041,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for InfiniteToolCallModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "InfiniteToolCallModelProvider"
@@ -3083,11 +3075,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for FailingModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "FailingModelProvider"
@@ -3329,11 +3319,9 @@ mod tests {
 
     impl ::neuro_api::attribution::Attributable for MemoryStoreRecallThenFinalModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
 
         fn alias(&self) -> &str {
@@ -4881,11 +4869,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for McpToolThenFinalModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "McpToolThenFinalModelProvider"
@@ -4922,11 +4908,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for FinalOnlyModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "FinalOnlyModelProvider"
@@ -4975,11 +4959,9 @@ mod tests {
 
     impl ::neuro_api::attribution::Attributable for ToolCountModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
 
         fn alias(&self) -> &str {
@@ -5278,9 +5260,7 @@ mod tests {
         struct MockShellTool;
         impl ::neuro_api::attribution::Attributable for MockShellTool {
             fn role(&self) -> ::neuro_api::attribution::Role {
-                ::neuro_api::attribution::Role::Tool(
-                    ::neuro_api::attribution::ToolKind::Shell,
-                )
+                ::neuro_api::attribution::Role::Tool(::neuro_api::attribution::ToolKind::Shell)
             }
             fn alias(&self) -> &str {
                 <Self as Tool>::name(self)
@@ -5483,10 +5463,8 @@ mod tests {
 
     #[tokio::test]
     async fn background_delegation_returns_task_id() {
-        let workspace = std::env::temp_dir().join(format!(
-            "neuro_delegate_bg_test_{}",
-            uuid::Uuid::new_v4()
-        ));
+        let workspace =
+            std::env::temp_dir().join(format!("neuro_delegate_bg_test_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&workspace).unwrap();
 
         let tool = DelegateTool::new(sample_agents(), None, test_security())
@@ -5930,10 +5908,8 @@ mod tests {
         use neuro_config::schema::{
             AliasedAgentConfig, Config, RiskProfileConfig, RuntimeProfileConfig,
         };
-        let root = std::env::temp_dir().join(format!(
-            "neuro-delegate-narrowed-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("neuro-delegate-narrowed-{}", uuid::Uuid::new_v4()));
         let mut config = Config {
             data_dir: root.join("data"),
             config_path: root.join("config.toml"),
@@ -7157,11 +7133,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for ToolListInspector {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "ToolListInspector"

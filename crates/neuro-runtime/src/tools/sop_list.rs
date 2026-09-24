@@ -127,8 +127,8 @@ mod tests {
     use super::*;
     use crate::sop::engine::SopEngine;
     use crate::sop::types::*;
-    use std::sync::Arc;
     use neuro_config::schema::SopConfig;
+    use std::sync::Arc;
 
     fn test_sop(name: &str, priority: SopPriority) -> Sop {
         Sop {

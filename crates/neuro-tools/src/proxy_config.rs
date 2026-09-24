@@ -1,13 +1,13 @@
 use crate::util_helpers::MaybeSet;
 use async_trait::async_trait;
-use serde_json::{Value, json};
-use std::fs;
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::schema::{
     Config, ProxyConfig, ProxyScope, runtime_proxy_config, set_runtime_proxy_config,
 };
+use serde_json::{Value, json};
+use std::fs;
+use std::sync::Arc;
 
 pub struct ProxyConfigTool {
     config: Arc<Config>,
@@ -497,9 +497,9 @@ impl Tool for ProxyConfigTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
     use neuro_config::autonomy::AutonomyLevel;
     use neuro_config::policy::SecurityPolicy;
+    use tempfile::TempDir;
 
     fn test_security() -> Arc<SecurityPolicy> {
         Arc::new(SecurityPolicy {

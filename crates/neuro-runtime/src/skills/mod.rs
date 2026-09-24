@@ -1599,10 +1599,8 @@ pub fn skills_to_prompt_with_mode(
         // In Full mode, inline both instructions and tools.
         // In Compact mode, skip instructions (loaded on demand) but keep tools
         // so the LLM knows which skill tools are available.
-        if matches!(
-            mode,
-            neuro_config::schema::SkillsPromptInjectionMode::Full
-        ) && !skill.prompts.is_empty()
+        if matches!(mode, neuro_config::schema::SkillsPromptInjectionMode::Full)
+            && !skill.prompts.is_empty()
         {
             let _ = writeln!(prompt, "    <instructions>");
             for instruction in &skill.prompts {
@@ -2335,8 +2333,7 @@ pub fn is_extra_registry_source(source: &str) -> bool {
 pub fn parse_extra_registry_source(source: &str) -> Option<(String, String)> {
     let rest = source.strip_prefix("registry:")?;
     let (name, skill) = rest.split_once('/')?;
-    if !neuro_config::schema::ExternalRegistry::is_valid_name(name) || !is_registry_source(skill)
-    {
+    if !neuro_config::schema::ExternalRegistry::is_valid_name(name) || !is_registry_source(skill) {
         return None;
     }
     Some((name.to_string(), skill.to_string()))

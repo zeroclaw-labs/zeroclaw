@@ -1,11 +1,11 @@
 use crate::security::domain_matcher::DomainMatcher;
 use crate::security::otp::OtpValidator;
 use anyhow::{Context, Result};
+use neuro_config::schema::EstopConfig;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use neuro_config::schema::EstopConfig;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EstopLevel {
@@ -299,8 +299,8 @@ mod tests {
     use super::*;
     use crate::security::SecretStore;
     use crate::security::otp::OtpValidator;
-    use tempfile::tempdir;
     use neuro_config::schema::OtpConfig;
+    use tempfile::tempdir;
 
     fn estop_config(path: &Path) -> EstopConfig {
         EstopConfig {

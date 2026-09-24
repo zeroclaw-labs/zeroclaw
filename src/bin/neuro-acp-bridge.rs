@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use futures_util::{SinkExt, StreamExt};
+use neuro_config::schema::resolve_runtime_dirs;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use tokio::io::{self, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -11,7 +12,6 @@ use tokio_tungstenite::{
         http::{HeaderValue, header},
     },
 };
-use neuro_config::schema::resolve_runtime_dirs;
 
 const CONFIG_NOT_FOUND_ERROR: &str = "ERROR: config.toml not found.  Are you sure the bridge and Neuro are running on the same host?  Tool use will not work remotely!";
 const PAIRING_TOKEN_NOT_FOUND_ERROR: &str = "ERROR: Gateway pairing is active but no ACP bridge token is cached. Run `neuro gateway get-paircode --new`, then run `neuro-acp-bridge --pair-code <code>`, or set NEURO_ACP_BRIDGE_TOKEN.";
@@ -608,8 +608,7 @@ mod tests {
     #[test]
     fn config_dir_from_args_supports_flag_forms() {
         assert_eq!(
-            config_dir_from_args(["--config-dir".to_string(), "/tmp/neuro".to_string()])
-                .unwrap(),
+            config_dir_from_args(["--config-dir".to_string(), "/tmp/neuro".to_string()]).unwrap(),
             Some("/tmp/neuro".to_string())
         );
         assert_eq!(

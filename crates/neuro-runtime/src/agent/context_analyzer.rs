@@ -1,5 +1,5 @@
-use std::collections::HashSet;
 use neuro_api::model_provider::ChatMessage;
+use std::collections::HashSet;
 
 /// Signals extracted from conversation context to guide tool filtering.
 #[derive(Debug, Clone)]

@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ReactNode, ComponentType } from 'react';
 import { Link } from 'react-router-dom';
 import {
@@ -29,6 +29,12 @@ import { Badge } from '@/components/ui';
 import { t } from '@/lib/i18n';
 import { formatRelative, formatUsd } from '@/lib/format';
 import EntityLink from './EntityLink';
+import {
+  getAgentMcp,
+  patchAgentMcp,
+  startMcpOAuthLogin,
+  type AgentMcpStatus,
+} from '@/lib/api';
 
 export interface AgentDrawerProps {
   /** The agent to show. When null the drawer is closed (renders nothing). */
@@ -86,6 +92,9 @@ export default function AgentDrawer({
 }: AgentDrawerProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const [mcp, setMcp] = useState<AgentMcpStatus | null>(null);
+  const [mcpBusy, setMcpBusy] = useState(false);
+  const [mcpError, setMcpError] = useState<string | null>(null);
 
   const open = agent !== null;
 
@@ -107,6 +116,28 @@ export default function AgentDrawer({
     closeBtnRef.current?.focus();
   }, [open]);
 
+  useEffect(() => {
+    if (!agent) {
+      setMcp(null);
+      setMcpError(null);
+      return;
+    }
+    let cancelled = false;
+    setMcpError(null);
+    getAgentMcp(agent.alias)
+      .then((status) => {
+        if (!cancelled) setMcp(status);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setMcpError(err instanceof Error ? err.message : t('agent.mcp_load_failed'));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [agent?.alias]);
+
   if (!agent) return null;
 
   const channelCount = agent.channels.length;
@@ -115,6 +146,41 @@ export default function AgentDrawer({
   const mcpCount = agent.mcpBundles.length;
   const cronCount = agent.cronJobs.length;
   const peerCount = agent.peerGroups.length;
+  const mcpVisible =
+    mcp?.mcp_enabled !== false && (mcp?.granted ?? mcpCount > 0);
+
+  const applyMcp = async (body: {
+    enabled?: boolean;
+    server?: string;
+    granted?: boolean;
+  }) => {
+    setMcpBusy(true);
+    setMcpError(null);
+    try {
+      const next = await patchAgentMcp(agent.alias, body);
+      setMcp(next);
+    } catch (err: unknown) {
+      setMcpError(err instanceof Error ? err.message : t('agent.mcp_save_failed'));
+    } finally {
+      setMcpBusy(false);
+    }
+  };
+
+  const connectMcp = async (server: string) => {
+    setMcpBusy(true);
+    setMcpError(null);
+    try {
+      const start = await startMcpOAuthLogin(server, agent.alias);
+      window.open(start.authorize_url, '_blank', 'noopener,noreferrer');
+      if (start.uses_loopback) {
+        setMcpError(t('agent.mcp_loopback_hint'));
+      }
+    } catch (err: unknown) {
+      setMcpError(err instanceof Error ? err.message : t('agent.mcp_connect_failed'));
+    } finally {
+      setMcpBusy(false);
+    }
+  };
 
   return (
     <div
@@ -298,20 +364,65 @@ export default function AgentDrawer({
             </DetailGroup>
           )}
 
-          {mcpCount > 0 && (
-            <DetailGroup icon={Plug} label={t('agent.section.mcp')}>
-              {agent.mcpBundles.map((m) => (
-                <EntityLink
-                  key={m}
-                  kind="mcp-bundle"
-                  id={m}
-                  className={CHIP_CLASS}
-                  title={`${t('agent.open_config_prefix')}mcp-bundles.${m}${t('agent.open_config_suffix')}`}
+          {mcpVisible && (
+          <DetailGroup icon={Plug} label={t('agent.section.mcp')}>
+            <button
+              type="button"
+              onClick={() => void applyMcp({ enabled: !(mcp?.granted ?? mcpCount > 0) })}
+              disabled={mcpBusy}
+              className="rounded-full transition-opacity disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
+              aria-pressed={mcp?.granted ?? mcpCount > 0}
+              title={t('agent.mcp_toggle')}
+            >
+              <Badge tone={(mcp?.granted ?? mcpCount > 0) ? 'ok' : 'neutral'}>
+                <Plug className="h-3 w-3" />
+                {(mcp?.granted ?? mcpCount > 0) ? t('agent.mcp_on') : t('agent.mcp_off')}
+              </Badge>
+            </button>
+            {mcp?.mcp_enabled === false && (
+              <span className="text-pc-text-muted">{t('agent.mcp_global_off')}</span>
+            )}
+            {mcpError && (
+              <span className="text-status-error text-xs w-full">{mcpError}</span>
+            )}
+            {mcp && mcp.servers.length === 0 && (
+              <Link
+                to="/config/mcp.servers"
+                className="text-pc-text-muted hover:underline"
+                title={t('agent.mcp_none_hint')}
+              >
+                {t('agent.mcp_none')}
+              </Link>
+            )}
+            {mcp?.servers.map((server) => (
+              <div key={server.name} className="flex items-center gap-1.5 w-full">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void applyMcp({ server: server.name, granted: !server.granted })
+                  }
+                  disabled={mcpBusy}
+                  className={`${CHIP_CLASS} border-0 cursor-pointer disabled:opacity-50`}
+                  aria-pressed={server.granted}
+                  title={
+                    server.granted ? t('agent.mcp_revoke') : t('agent.mcp_grant')
+                  }
                 >
-                  {m}
-                </EntityLink>
-              ))}
-            </DetailGroup>
+                  {server.granted ? '✅' : '▫️'} {server.name}
+                </button>
+                {server.oauth && (
+                  <button
+                    type="button"
+                    onClick={() => void connectMcp(server.name)}
+                    disabled={mcpBusy}
+                    className="text-[11px] text-pc-accent hover:underline disabled:opacity-50"
+                  >
+                    {server.signed_in ? t('agent.mcp_reconnect') : t('agent.mcp_connect')}
+                  </button>
+                )}
+              </div>
+            ))}
+          </DetailGroup>
           )}
 
           {peerCount > 0 && (

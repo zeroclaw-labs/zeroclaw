@@ -12,7 +12,6 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
 use neuro_runtime::rpc::types::{
     AgentSkillEntry, AgentSkillsResult, DroppedSkillEntry, ShadowedSkillEntry, SkillBundleEntry,
     SkillListEntry, SkillsBundlesResult, SkillsListResult, SkillsReadResult,
@@ -21,6 +20,7 @@ use neuro_runtime::skills::{
     DroppedSkill, EffectiveSkill, RemoveMode, ScaffoldOptions, ServiceError, SkillDropReason,
     SkillFrontmatter, SkillOrigin, SkillsService,
 };
+use serde::Deserialize;
 
 use super::AppState;
 use super::api::require_auth;
@@ -338,8 +338,8 @@ fn service_error_response(err: ServiceError) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use neuro_runtime::skills::{ShadowedSkill, SkillOrigin};
+    use std::path::PathBuf;
 
     // #7963: the write-guard error maps to 403, distinct from 404/400.
     #[test]

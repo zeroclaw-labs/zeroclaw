@@ -7,13 +7,13 @@ use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context, Result};
 use async_imap::Session;
+use neuro_config::scattered_types::EmailConfig;
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::DnsName;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
-use neuro_config::scattered_types::EmailConfig;
 
 /// Tolerates TLS streams from servers that omit `close_notify` (e.g. Exchange).
 pub struct TlsStreamTolerant(pub TlsStream<TcpStream>);

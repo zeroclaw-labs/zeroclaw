@@ -307,12 +307,10 @@ pub async fn apply_with_surface(
         })?;
     ::neuro_log::record!(
         INFO,
-        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
-            merge_attrs(
-                ctx.base_attrs(),
-                serde_json::json!({"flag": "quickstart_completed"}),
-            )
-        ),
+        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(merge_attrs(
+            ctx.base_attrs(),
+            serde_json::json!({"flag": "quickstart_completed"}),
+        )),
         "quickstart: completion flag flipped"
     );
 
@@ -932,16 +930,14 @@ fn emit_selector_pick(ctx: Option<&RunCtx>, selector: &str, mode: &str, value: &
     let Some(ctx) = ctx else { return };
     ::neuro_log::record!(
         DEBUG,
-        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
-            merge_attrs(
-                ctx.base_attrs(),
-                serde_json::json!({
-                    "selector": selector,
-                    "mode": mode,
-                    "value": value,
-                }),
-            )
-        ),
+        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(merge_attrs(
+            ctx.base_attrs(),
+            serde_json::json!({
+                "selector": selector,
+                "mode": mode,
+                "value": value,
+            }),
+        )),
         "quickstart: selector pick"
     );
 }
@@ -1769,8 +1765,7 @@ pub async fn model_catalog(
             .filter_map(|m| m.pricing.as_ref().map(|p| (m.id.clone(), p.clone())))
             .collect();
         let ids = models.into_iter().map(|m| m.id).collect();
-        let Some(ids) =
-            neuro_providers::catalog::sort_model_catalog_for_chat(model_provider, ids)
+        let Some(ids) = neuro_providers::catalog::sort_model_catalog_for_chat(model_provider, ids)
         else {
             return (Vec::new(), None, false);
         };

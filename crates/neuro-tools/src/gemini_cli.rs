@@ -1,12 +1,12 @@
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::process::Command;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::policy::ToolOperation;
 use neuro_config::schema::GeminiCliConfig;
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::process::Command;
 
 /// Environment variables safe to pass through to the `gemini` subprocess.
 const SAFE_ENV_VARS: &[&str] = &[

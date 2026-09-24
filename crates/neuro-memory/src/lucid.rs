@@ -261,10 +261,9 @@ impl LucidMemory {
         if let Err(error) = self.run_lucid_command(&args, self.store_timeout).await {
             ::neuro_log::record!(
                 DEBUG,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(
-                        ::serde_json::json!({"command": self.lucid_cmd, "error": format!("{}", error)})
-                    ),
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({"command": self.lucid_cmd, "error": format!("{}", error)})
+                ),
                 "Lucid store sync failed; sqlite remains authoritative"
             );
         }

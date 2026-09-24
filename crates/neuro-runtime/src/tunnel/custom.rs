@@ -77,11 +77,8 @@ impl Tunnel for CustomTunnel {
                     Ok(Ok(Some(l))) => {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"l": l})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"l": l})),
                             "custom-tunnel: "
                         );
                         // Simple substring match on the pattern

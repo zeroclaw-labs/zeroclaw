@@ -2,8 +2,8 @@ mod groups;
 
 use std::collections::HashSet;
 
-use serde::{Deserialize, Serialize};
 use neuro_config::policy::SecurityPolicy;
+use serde::{Deserialize, Serialize};
 
 /// Per-step allow/deny tool scope. Enforcement is opt-in through SOP config.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

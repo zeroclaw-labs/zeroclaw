@@ -1,5 +1,7 @@
 use crate::helpers::domain_guard;
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
+use neuro_config::policy::SecurityPolicy;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use serde_json::json;
 use std::future::Future;
@@ -8,8 +10,6 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use neuro_api::tool::{Tool, ToolResult};
-use neuro_config::policy::SecurityPolicy;
 
 /// HTTP request tool for API interactions.
 /// Supports GET, POST, PUT, DELETE methods with configurable security.
@@ -277,8 +277,7 @@ impl HttpRequestTool {
 
         if neuro_config::secrets::SecretStore::is_encrypted(raw_secret) {
             let neuro_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
-            let store =
-                neuro_config::secrets::SecretStore::new(neuro_dir, self.secrets_encrypt);
+            let store = neuro_config::secrets::SecretStore::new(neuro_dir, self.secrets_encrypt);
             let plaintext = store.decrypt(raw_secret)?;
             if plaintext.is_empty() {
                 anyhow::bail!("auth_secret '{secret_name}' is empty after decryption");
@@ -647,11 +646,11 @@ fn validate_resolved_ips_for_ssrf(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neuro_config::autonomy::AutonomyLevel;
+    use neuro_config::policy::SecurityPolicy;
     use reqwest::header::AUTHORIZATION;
     use std::path::PathBuf;
     use tempfile::TempDir;
-    use neuro_config::autonomy::AutonomyLevel;
-    use neuro_config::policy::SecurityPolicy;
 
     fn test_tool(allowed_domains: Vec<&str>) -> HttpRequestTool {
         test_tool_with_private(allowed_domains, false)

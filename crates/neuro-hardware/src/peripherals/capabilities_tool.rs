@@ -2,11 +2,11 @@
 
 use super::serial::SerialTransport;
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
 use neuro_api::attribution::ToolKind;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_api::tool_attribution;
+use serde_json::json;
+use std::sync::Arc;
 
 tool_attribution!(HardwareCapabilitiesTool, ToolKind::Plugin);
 

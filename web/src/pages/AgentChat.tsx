@@ -14,6 +14,7 @@ import {
   parseCommand,
   type CommandSpec,
 } from '@/lib/slashCommands';
+import { getAgentMcp, patchAgentMcp, startMcpOAuthLogin, type AgentMcpStatus } from '@/lib/api';
 import { Badge, Button } from '@/components/ui';
 import ChatWorkspace from '@/pages/ChatWorkspace';
 
@@ -21,6 +22,39 @@ import ToolCallCard from '@/components/ToolCallCard';
 import ApprovalBanner from '@/components/ApprovalBanner';
 
 const DRAFT_KEY_PREFIX = 'agent-chat';
+
+function formatMcpStatus(status: AgentMcpStatus, focus: string): string {
+  if (!status.servers.length) {
+    return t('agent.cmd_mcp_empty');
+  }
+  const header = status.granted
+    ? t('agent.cmd_mcp_on')
+    : t('agent.cmd_mcp_off');
+  const wanted = focus.toLowerCase();
+  const servers = wanted
+    ? status.servers.filter((s) => s.name.toLowerCase() === wanted)
+    : status.servers;
+  if (wanted && servers.length === 0) {
+    const names = status.servers.map((s) => s.name).join(', ');
+    return t('agent.cmd_mcp_unknown')
+      .replace('{name}', focus)
+      .replace('{servers}', names);
+  }
+  const lines = servers.map((s) => {
+    const grant = s.granted ? t('agent.cmd_mcp_granted') : t('agent.cmd_mcp_revoked');
+    let auth = s.transport;
+    if (s.oauth) {
+      auth = s.signed_in
+        ? t('agent.cmd_mcp_signed_in')
+        : t('agent.cmd_mcp_login_needed');
+    } else if (s.needs_secret && !s.has_secret) {
+      auth = t('agent.cmd_mcp_token_needed');
+    }
+    const url = s.url ? ` · ${s.url}` : '';
+    return `- \`${s.name}\` · ${s.transport} · ${grant} · ${auth}${url}`;
+  });
+  return `**${t('agent.cmd_mcp_header')}** (${header})\n${lines.join('\n')}`;
+}
 
 /**
  * Route entry point for `/agent/:alias`. Reads the alias from the URL and
@@ -198,11 +232,56 @@ export function AgentChatInner({
         return true;
       }
 
+      case 'mcp': {
+        const focus = args.trim();
+        addLocalMessage(
+          focus
+            ? t('agent.cmd_mcp_connecting').replace('{name}', focus)
+            : t('agent.cmd_mcp_loading'),
+        );
+        void (async () => {
+          try {
+            if (focus) {
+              const before = await getAgentMcp(agentAlias);
+              const match = before.servers.find(
+                (s) => s.name.toLowerCase() === focus.toLowerCase(),
+              );
+              if (!match) {
+                addLocalMessage(
+                  t('agent.cmd_mcp_unknown')
+                    .replace('{name}', focus)
+                    .replace('{servers}', before.servers.map((s) => s.name).join(', ')),
+                );
+                return;
+              }
+              await patchAgentMcp(agentAlias, { server: match.name, granted: true });
+              if (match.oauth) {
+                const start = await startMcpOAuthLogin(match.name, agentAlias);
+                addLocalMessage(
+                  t('agent.cmd_mcp_login_link')
+                    .replace('{name}', start.server)
+                    .replace('{url}', start.authorize_url),
+                );
+                window.open(start.authorize_url, '_blank', 'noopener,noreferrer');
+                if (start.uses_loopback) {
+                  addLocalMessage(t('agent.mcp_loopback_hint'));
+                }
+              }
+            }
+            const status = await getAgentMcp(agentAlias);
+            addLocalMessage(formatMcpStatus(status, focus));
+          } catch (err: unknown) {
+            addLocalMessage(err instanceof Error ? err.message : t('agent.cmd_mcp_failed'));
+          }
+        })();
+        return true;
+      }
+
       default:
         addLocalMessage(t('agent.cmd_unknown').replace('{cmd}', `/${command}`));
         return true;
     }
-  }, [addLocalMessage, clearAllMessages, currentModel, availableModels, switchModel, modelLoading]);
+  }, [addLocalMessage, clearAllMessages, currentModel, availableModels, switchModel, modelLoading, agentAlias]);
 
   const handleSend = () => {
     const trimmed = input.trim();

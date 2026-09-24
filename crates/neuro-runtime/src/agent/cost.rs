@@ -1,9 +1,9 @@
 use crate::cost::CostTracker;
 use crate::cost::types::{BudgetCheck, TokenUsage as CostTokenUsage};
+use neuro_config::schema::Config;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
-use neuro_config::schema::Config;
 
 // ── Cost tracking via task-local ──
 

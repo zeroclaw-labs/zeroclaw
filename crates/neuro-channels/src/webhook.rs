@@ -1,9 +1,9 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, Utc};
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 
 const DEFAULT_MAX_RETRIES: u32 = 3;
 const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 500;
@@ -194,9 +194,7 @@ impl WebhookChannel {
 
 impl ::neuro_api::attribution::Attributable for WebhookChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::Webhook,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
     }
     fn alias(&self) -> &str {
         &self.alias

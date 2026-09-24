@@ -31,15 +31,15 @@
 use super::whatsapp_storage::RusqliteStore;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use neuro_api::channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage};
+#[cfg(feature = "whatsapp-web")]
+use neuro_api::media::MediaAttachment;
+use neuro_runtime::i18n;
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::select;
 use waproto::whatsapp::device_props::PlatformType;
-use neuro_api::channel::{Channel, ChannelConversationScope, ChannelMessage, SendMessage};
-#[cfg(feature = "whatsapp-web")]
-use neuro_api::media::MediaAttachment;
-use neuro_runtime::i18n;
 
 /// WhatsApp Web channel using wa-rs with custom rusqlite storage
 ///
@@ -213,10 +213,7 @@ impl WhatsAppWebChannel {
 
     /// Configure voice transcription (STT) for incoming voice notes.
     #[cfg(feature = "whatsapp-web")]
-    pub fn with_transcription(
-        mut self,
-        config: neuro_config::schema::TranscriptionConfig,
-    ) -> Self {
+    pub fn with_transcription(mut self, config: neuro_config::schema::TranscriptionConfig) -> Self {
         if !config.enabled {
             return self;
         }
@@ -1521,9 +1518,7 @@ fn whatsapp_delivery_failure_note(failure_count: usize) -> Option<String> {
 #[cfg(feature = "whatsapp-web")]
 impl ::neuro_api::attribution::Attributable for WhatsAppWebChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::WhatsappWeb,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::WhatsappWeb)
     }
     fn alias(&self) -> &str {
         &self.alias
@@ -2364,11 +2359,8 @@ impl Channel for WhatsAppWebChannel {
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                             Err(e) => ::neuro_log::record!(
                                 WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Unknown),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_outcome(::neuro_log::EventOutcome::Unknown),
                                 &format!("failed to remove session file {}: {e}", path)
                             ),
                         }
@@ -2530,9 +2522,7 @@ impl WhatsAppWebChannel {
 #[cfg(not(feature = "whatsapp-web"))]
 impl ::neuro_api::attribution::Attributable for WhatsAppWebChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::WhatsappWeb,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::WhatsappWeb)
     }
     fn alias(&self) -> &str {
         "whatsapp"

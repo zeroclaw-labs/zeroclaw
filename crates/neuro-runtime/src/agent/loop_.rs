@@ -47,8 +47,7 @@ pub async fn load_peripheral_tools(
 /// Injected by the binary so `neuro-runtime` doesn't depend on
 /// `neuro-channels`.
 type ChannelMapFn = Box<
-    dyn Fn()
-            -> std::collections::HashMap<String, std::sync::Arc<dyn neuro_api::channel::Channel>>
+    dyn Fn() -> std::collections::HashMap<String, std::sync::Arc<dyn neuro_api::channel::Channel>>
         + Send
         + Sync,
 >;
@@ -128,15 +127,6 @@ use crate::security::{AutonomyLevel, SecurityPolicy};
 use crate::tools::{self, Tool};
 use crate::util::truncate_with_ellipsis;
 use anyhow::{Context, Result};
-use regex::Regex;
-use std::collections::HashSet;
-use std::fmt::Write;
-use std::io::Write as _;
-use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Instant;
-use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 use neuro_api::channel::Channel;
 use neuro_api::ingress::IngressContext;
 use neuro_config::schema::Config;
@@ -146,6 +136,15 @@ use neuro_memory::{
 #[cfg(test)]
 use neuro_providers::ChatRequest;
 use neuro_providers::{self, ChatMessage, ModelProvider, ToolCall};
+use regex::Regex;
+use std::collections::HashSet;
+use std::fmt::Write;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 // Cost tracking moved to `super::cost`.
 pub use super::cost::{
@@ -500,9 +499,9 @@ fn elide_image_data(content: &str) -> String {
 /// alone covers free-form content. Residual secrets/PII may remain — this is
 /// disclosed in the PR/docs, not eliminated.
 fn scrub_for_export(content: &str) -> String {
-    scrub_credentials(&neuro_providers::scrub_secret_patterns(
-        &elide_image_data(content),
-    ))
+    scrub_credentials(&neuro_providers::scrub_secret_patterns(&elide_image_data(
+        content,
+    )))
 }
 
 /// Capture and sanitize the prompt/completion content for one `llm.call` so the
@@ -521,9 +520,7 @@ pub(crate) fn capture_llm_messages(
         return None;
     }
 
-    use neuro_api::observability_traits::{
-        LlmMessageSnapshot, MessageSnapshot, ToolCallSnapshot,
-    };
+    use neuro_api::observability_traits::{LlmMessageSnapshot, MessageSnapshot, ToolCallSnapshot};
 
     let system_instructions = messages
         .iter()
@@ -1386,147 +1383,123 @@ pub async fn run(
         let mut mcp_elevation_arcs: Vec<std::sync::Arc<dyn Tool>> = Vec::new();
         // Secure by default: only the MCP servers granted by this agent's
         // `mcp_bundles` (omission is not a grant).
-        let agent_mcp_servers = if config.mcp.enabled {
-            config.mcp_servers_for_agent(agent_alias)
-        } else {
-            Vec::new()
-        };
-        if !agent_mcp_servers.is_empty() {
+        if let Some(registry) =
+            crate::tools::bind_agent_mcp_registry(&config, agent_alias, true).await
+        {
             ::neuro_log::record!(
                 INFO,
                 ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Load)
                     .with_category(::neuro_log::EventCategory::Tool),
                 &format!(
-                    "Initializing MCP client - {} server(s) granted via mcp_bundles",
-                    agent_mcp_servers.len()
+                    "MCP supervisor bound - {} server(s) granted via mcp_bundles",
+                    registry.server_count()
                 )
             );
-            match crate::tools::McpRegistry::connect_all(&agent_mcp_servers).await {
-                Ok(registry) => {
-                    let registry = std::sync::Arc::new(registry);
-                    mcp_elevation_arcs = crate::tools::collect_mcp_elevation_arcs(&registry).await;
-                    let mcp_policy =
-                        mcp_tool_access_policy(security.as_ref(), allowed_tools.as_deref());
-                    // Register the generic MCP resource/prompt capability tools
-                    // (policy-gated, both deferred and eager modes).
-                    for tool in
-                        crate::tools::build_mcp_capability_tools(&registry, mcp_policy.as_ref())
-                    {
-                        register_eager_mcp_tool_if_allowed(
-                            tool,
-                            &mut tools_registry,
-                            delegate_handle.as_ref(),
-                            mcp_policy.as_ref(),
-                        );
-                    }
-                    if config.mcp.deferred_loading {
-                        // Deferred path: build stubs and register tool_search
-                        let deferred_set = crate::tools::DeferredMcpToolSet::from_registry(
-                            std::sync::Arc::clone(&registry),
-                        )
-                        .await;
-                        ::neuro_log::record!(
-                            INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Load
-                            )
-                            .with_category(::neuro_log::EventCategory::Tool),
-                            &format!(
-                                "MCP deferred: {} tool stub(s) from {} server(s)",
-                                deferred_set.len(),
-                                registry.server_count()
-                            )
-                        );
-                        let allowed_stub_count = mcp_allowed_tool_count(
-                            deferred_set
-                                .stubs
-                                .iter()
-                                .map(|stub| stub.prefixed_name.as_str()),
-                            mcp_policy.as_ref(),
-                        );
-                        deferred_section = crate::tools::build_deferred_tools_section_filtered(
-                            &deferred_set,
-                            mcp_policy.as_ref(),
-                        );
-                        if allowed_stub_count > 0 {
-                            let activated = std::sync::Arc::new(std::sync::Mutex::new(
-                                crate::tools::ActivatedToolSet::new(),
-                            ));
-                            activated_handle = Some(std::sync::Arc::clone(&activated));
-                            let mut tool_search =
-                                crate::tools::ToolSearchTool::new(deferred_set, activated);
-                            if let Some(policy) = mcp_policy {
-                                tool_search = tool_search.with_access_policy(policy);
-                            }
-                            if let Some(ref handle) = delegate_handle {
-                                let delegate_tools = std::sync::Arc::clone(handle);
-                                tool_search = tool_search.with_activation_hook(
-                                    std::sync::Arc::new(move |tool| {
-                                        let mut tools = delegate_tools.write();
-                                        let already_registered = tools
-                                            .iter()
-                                            .any(|existing| existing.name() == tool.name());
-                                        if !already_registered {
-                                            tools.push(tool);
-                                        }
-                                    }),
-                                );
-                            }
-                            tools_registry.push(Box::new(tool_search));
-                        }
-                    } else {
-                        // Eager path: register only MCP tools admitted by the
-                        // same policy used by deferred MCP discovery.
-                        let names = registry.tool_names();
-                        let mut registered = 0usize;
-                        let mut skipped = 0usize;
-                        for name in names {
-                            if !eager_mcp_tool_allowed(&name, mcp_policy.as_ref()) {
-                                skipped += 1;
-                                continue;
-                            }
-                            if let Some(def) = registry.get_tool_def(&name).await {
-                                let wrapper: std::sync::Arc<dyn Tool> =
-                                    std::sync::Arc::new(crate::tools::McpToolWrapper::new(
-                                        name,
-                                        def,
-                                        std::sync::Arc::clone(&registry),
-                                    ));
-                                if register_eager_mcp_tool_if_allowed(
-                                    wrapper,
-                                    &mut tools_registry,
-                                    delegate_handle.as_ref(),
-                                    mcp_policy.as_ref(),
-                                ) {
-                                    registered += 1;
-                                }
-                            }
-                        }
-                        ::neuro_log::record!(
-                            INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Register
-                            )
-                            .with_category(::neuro_log::EventCategory::Tool),
-                            &format!(
-                                "MCP: {} tool(s) registered from {} server(s), {} skipped by policy",
-                                registered,
-                                registry.server_count(),
-                                skipped
-                            )
-                        );
-                    }
+            {
+                mcp_elevation_arcs = crate::tools::collect_mcp_elevation_arcs(&registry).await;
+                let mcp_policy =
+                    mcp_tool_access_policy(security.as_ref(), allowed_tools.as_deref());
+                // Register the generic MCP resource/prompt capability tools
+                // (policy-gated, both deferred and eager modes).
+                for tool in crate::tools::build_mcp_capability_tools(&registry, mcp_policy.as_ref())
+                {
+                    register_eager_mcp_tool_if_allowed(
+                        tool,
+                        &mut tools_registry,
+                        delegate_handle.as_ref(),
+                        mcp_policy.as_ref(),
+                    );
                 }
-                Err(e) => {
+                if config.mcp.deferred_loading {
+                    // Deferred path: build stubs and register tool_search
+                    let deferred_set = crate::tools::DeferredMcpToolSet::from_registry(
+                        std::sync::Arc::clone(&registry),
+                    )
+                    .await;
                     ::neuro_log::record!(
-                        ERROR,
-                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
-                            .with_category(::neuro_log::EventCategory::Agent)
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                        "MCP registry failed to initialize"
+                        INFO,
+                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Load)
+                            .with_category(::neuro_log::EventCategory::Tool),
+                        &format!(
+                            "MCP deferred: {} tool stub(s) from {} server(s)",
+                            deferred_set.len(),
+                            registry.server_count()
+                        )
+                    );
+                    let allowed_stub_count = mcp_allowed_tool_count(
+                        deferred_set
+                            .stubs
+                            .iter()
+                            .map(|stub| stub.prefixed_name.as_str()),
+                        mcp_policy.as_ref(),
+                    );
+                    deferred_section = crate::tools::build_deferred_tools_section_filtered(
+                        &deferred_set,
+                        mcp_policy.as_ref(),
+                    );
+                    if allowed_stub_count > 0 {
+                        let activated = std::sync::Arc::new(std::sync::Mutex::new(
+                            crate::tools::ActivatedToolSet::new(),
+                        ));
+                        activated_handle = Some(std::sync::Arc::clone(&activated));
+                        let mut tool_search =
+                            crate::tools::ToolSearchTool::new(deferred_set, activated);
+                        if let Some(policy) = mcp_policy {
+                            tool_search = tool_search.with_access_policy(policy);
+                        }
+                        if let Some(ref handle) = delegate_handle {
+                            let delegate_tools = std::sync::Arc::clone(handle);
+                            tool_search = tool_search.with_activation_hook(std::sync::Arc::new(
+                                move |tool| {
+                                    let mut tools = delegate_tools.write();
+                                    let already_registered =
+                                        tools.iter().any(|existing| existing.name() == tool.name());
+                                    if !already_registered {
+                                        tools.push(tool);
+                                    }
+                                },
+                            ));
+                        }
+                        tools_registry.push(Box::new(tool_search));
+                    }
+                } else {
+                    // Eager path: register only MCP tools admitted by the
+                    // same policy used by deferred MCP discovery.
+                    let names = registry.tool_names();
+                    let mut registered = 0usize;
+                    let mut skipped = 0usize;
+                    for name in names {
+                        if !eager_mcp_tool_allowed(&name, mcp_policy.as_ref()) {
+                            skipped += 1;
+                            continue;
+                        }
+                        if let Some(def) = registry.get_tool_def(&name).await {
+                            let wrapper: std::sync::Arc<dyn Tool> =
+                                std::sync::Arc::new(crate::tools::McpToolWrapper::new(
+                                    name,
+                                    def,
+                                    std::sync::Arc::clone(&registry),
+                                ));
+                            if register_eager_mcp_tool_if_allowed(
+                                wrapper,
+                                &mut tools_registry,
+                                delegate_handle.as_ref(),
+                                mcp_policy.as_ref(),
+                            ) {
+                                registered += 1;
+                            }
+                        }
+                    }
+                    ::neuro_log::record!(
+                        INFO,
+                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Register)
+                            .with_category(::neuro_log::EventCategory::Tool),
+                        &format!(
+                            "MCP: {} tool(s) registered from {} server(s), {} skipped by policy",
+                            registered,
+                            registry.server_count(),
+                            skipped
+                        )
                     );
                 }
             }
@@ -1865,12 +1838,9 @@ pub async fn run(
                     Some((level, remaining)) => {
                         ::neuro_log::record!(
                             INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_category(::neuro_log::EventCategory::Agent)
-                            .with_attrs(::serde_json::json!({"thinking_level": level})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_category(::neuro_log::EventCategory::Agent)
+                                .with_attrs(::serde_json::json!({"thinking_level": level})),
                             "Thinking directive parsed from message"
                         );
                         (Some(level), remaining)
@@ -2184,23 +2154,17 @@ pub async fn run(
                         Ok(None) => {
                             ::neuro_log::record!(
                                 DEBUG,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Skip
-                                )
-                                .with_category(::neuro_log::EventCategory::Agent),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Skip)
+                                    .with_category(::neuro_log::EventCategory::Agent),
                                 "Skill creation skipped (duplicate or disabled)"
                             );
                         }
                         Err(e) => ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Fail
-                            )
-                            .with_category(::neuro_log::EventCategory::Agent)
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
+                                .with_category(::neuro_log::EventCategory::Agent)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "Skill creation failed"
                         ),
                     }
@@ -2358,12 +2322,9 @@ pub async fn run(
                         Some((level, remaining)) => {
                             ::neuro_log::record!(
                                 INFO,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_category(::neuro_log::EventCategory::Agent)
-                                .with_attrs(::serde_json::json!({"thinking_level": level})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_category(::neuro_log::EventCategory::Agent)
+                                    .with_attrs(::serde_json::json!({"thinking_level": level})),
                                 "Thinking directive parsed"
                             );
                             (Some(level), remaining)
@@ -3019,141 +2980,118 @@ pub async fn process_message(
         let mut mcp_elevation_arcs: Vec<std::sync::Arc<dyn Tool>> = Vec::new();
         // Secure by default: only the MCP servers granted by this agent's
         // `mcp_bundles` (omission is not a grant).
-        let agent_mcp_servers = if config.mcp.enabled {
-            config.mcp_servers_for_agent(agent_alias)
-        } else {
-            Vec::new()
-        };
-        if !agent_mcp_servers.is_empty() {
+        if let Some(registry) =
+            crate::tools::bind_agent_mcp_registry(&config, agent_alias, true).await
+        {
             ::neuro_log::record!(
                 INFO,
                 ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Load)
                     .with_category(::neuro_log::EventCategory::Tool),
                 &format!(
-                    "Initializing MCP client - {} server(s) granted via mcp_bundles",
-                    agent_mcp_servers.len()
+                    "MCP supervisor bound - {} server(s) granted via mcp_bundles",
+                    registry.server_count()
                 )
             );
-            match crate::tools::McpRegistry::connect_all(&agent_mcp_servers).await {
-                Ok(registry) => {
-                    let registry = std::sync::Arc::new(registry);
-                    mcp_elevation_arcs = crate::tools::collect_mcp_elevation_arcs(&registry).await;
-                    let mcp_policy_pm = mcp_tool_access_policy(security.as_ref(), None);
-                    for tool in
-                        crate::tools::build_mcp_capability_tools(&registry, mcp_policy_pm.as_ref())
-                    {
-                        register_eager_mcp_tool_if_allowed(
-                            tool,
-                            &mut tools_registry,
-                            delegate_handle_pm.as_ref(),
-                            mcp_policy_pm.as_ref(),
-                        );
-                    }
-                    if config.mcp.deferred_loading {
-                        let deferred_set = crate::tools::DeferredMcpToolSet::from_registry(
-                            std::sync::Arc::clone(&registry),
-                        )
-                        .await;
-                        ::neuro_log::record!(
-                            INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Load
-                            )
-                            .with_category(::neuro_log::EventCategory::Tool),
-                            &format!(
-                                "MCP deferred: {} tool stub(s) from {} server(s)",
-                                deferred_set.len(),
-                                registry.server_count()
-                            )
-                        );
-                        let allowed_stub_count_pm = mcp_allowed_tool_count(
-                            deferred_set
-                                .stubs
-                                .iter()
-                                .map(|stub| stub.prefixed_name.as_str()),
-                            mcp_policy_pm.as_ref(),
-                        );
-                        deferred_section = crate::tools::build_deferred_tools_section_filtered(
-                            &deferred_set,
-                            mcp_policy_pm.as_ref(),
-                        );
-                        if allowed_stub_count_pm > 0 {
-                            let activated = std::sync::Arc::new(std::sync::Mutex::new(
-                                crate::tools::ActivatedToolSet::new(),
-                            ));
-                            activated_handle_pm = Some(std::sync::Arc::clone(&activated));
-                            let mut tool_search_pm =
-                                crate::tools::ToolSearchTool::new(deferred_set, activated);
-                            if let Some(policy) = mcp_policy_pm {
-                                tool_search_pm = tool_search_pm.with_access_policy(policy);
-                            }
-                            if let Some(ref handle) = delegate_handle_pm {
-                                let delegate_tools = std::sync::Arc::clone(handle);
-                                tool_search_pm = tool_search_pm.with_activation_hook(
-                                    std::sync::Arc::new(move |tool| {
-                                        let mut tools = delegate_tools.write();
-                                        let already_registered = tools
-                                            .iter()
-                                            .any(|existing| existing.name() == tool.name());
-                                        if !already_registered {
-                                            tools.push(tool);
-                                        }
-                                    }),
-                                );
-                            }
-                            tools_registry.push(Box::new(tool_search_pm));
-                        }
-                    } else {
-                        let names = registry.tool_names();
-                        let mut registered = 0usize;
-                        let mut skipped = 0usize;
-                        for name in names {
-                            if !eager_mcp_tool_allowed(&name, mcp_policy_pm.as_ref()) {
-                                skipped += 1;
-                                continue;
-                            }
-                            if let Some(def) = registry.get_tool_def(&name).await {
-                                let wrapper: std::sync::Arc<dyn Tool> =
-                                    std::sync::Arc::new(crate::tools::McpToolWrapper::new(
-                                        name,
-                                        def,
-                                        std::sync::Arc::clone(&registry),
-                                    ));
-                                if register_eager_mcp_tool_if_allowed(
-                                    wrapper,
-                                    &mut tools_registry,
-                                    delegate_handle_pm.as_ref(),
-                                    mcp_policy_pm.as_ref(),
-                                ) {
-                                    registered += 1;
-                                }
-                            }
-                        }
-                        ::neuro_log::record!(
-                            INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Register
-                            )
-                            .with_category(::neuro_log::EventCategory::Tool),
-                            &format!(
-                                "MCP: {} tool(s) registered from {} server(s), {} skipped by policy",
-                                registered,
-                                registry.server_count(),
-                                skipped
-                            )
-                        );
-                    }
+            {
+                mcp_elevation_arcs = crate::tools::collect_mcp_elevation_arcs(&registry).await;
+                let mcp_policy_pm = mcp_tool_access_policy(security.as_ref(), None);
+                for tool in
+                    crate::tools::build_mcp_capability_tools(&registry, mcp_policy_pm.as_ref())
+                {
+                    register_eager_mcp_tool_if_allowed(
+                        tool,
+                        &mut tools_registry,
+                        delegate_handle_pm.as_ref(),
+                        mcp_policy_pm.as_ref(),
+                    );
                 }
-                Err(e) => {
+                if config.mcp.deferred_loading {
+                    let deferred_set = crate::tools::DeferredMcpToolSet::from_registry(
+                        std::sync::Arc::clone(&registry),
+                    )
+                    .await;
                     ::neuro_log::record!(
-                        ERROR,
-                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
-                            .with_category(::neuro_log::EventCategory::Agent)
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
-                        "MCP registry failed to initialize"
+                        INFO,
+                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Load)
+                            .with_category(::neuro_log::EventCategory::Tool),
+                        &format!(
+                            "MCP deferred: {} tool stub(s) from {} server(s)",
+                            deferred_set.len(),
+                            registry.server_count()
+                        )
+                    );
+                    let allowed_stub_count_pm = mcp_allowed_tool_count(
+                        deferred_set
+                            .stubs
+                            .iter()
+                            .map(|stub| stub.prefixed_name.as_str()),
+                        mcp_policy_pm.as_ref(),
+                    );
+                    deferred_section = crate::tools::build_deferred_tools_section_filtered(
+                        &deferred_set,
+                        mcp_policy_pm.as_ref(),
+                    );
+                    if allowed_stub_count_pm > 0 {
+                        let activated = std::sync::Arc::new(std::sync::Mutex::new(
+                            crate::tools::ActivatedToolSet::new(),
+                        ));
+                        activated_handle_pm = Some(std::sync::Arc::clone(&activated));
+                        let mut tool_search_pm =
+                            crate::tools::ToolSearchTool::new(deferred_set, activated);
+                        if let Some(policy) = mcp_policy_pm {
+                            tool_search_pm = tool_search_pm.with_access_policy(policy);
+                        }
+                        if let Some(ref handle) = delegate_handle_pm {
+                            let delegate_tools = std::sync::Arc::clone(handle);
+                            tool_search_pm = tool_search_pm.with_activation_hook(
+                                std::sync::Arc::new(move |tool| {
+                                    let mut tools = delegate_tools.write();
+                                    let already_registered =
+                                        tools.iter().any(|existing| existing.name() == tool.name());
+                                    if !already_registered {
+                                        tools.push(tool);
+                                    }
+                                }),
+                            );
+                        }
+                        tools_registry.push(Box::new(tool_search_pm));
+                    }
+                } else {
+                    let names = registry.tool_names();
+                    let mut registered = 0usize;
+                    let mut skipped = 0usize;
+                    for name in names {
+                        if !eager_mcp_tool_allowed(&name, mcp_policy_pm.as_ref()) {
+                            skipped += 1;
+                            continue;
+                        }
+                        if let Some(def) = registry.get_tool_def(&name).await {
+                            let wrapper: std::sync::Arc<dyn Tool> =
+                                std::sync::Arc::new(crate::tools::McpToolWrapper::new(
+                                    name,
+                                    def,
+                                    std::sync::Arc::clone(&registry),
+                                ));
+                            if register_eager_mcp_tool_if_allowed(
+                                wrapper,
+                                &mut tools_registry,
+                                delegate_handle_pm.as_ref(),
+                                mcp_policy_pm.as_ref(),
+                            ) {
+                                registered += 1;
+                            }
+                        }
+                    }
+                    ::neuro_log::record!(
+                        INFO,
+                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Register)
+                            .with_category(::neuro_log::EventCategory::Tool),
+                        &format!(
+                            "MCP: {} tool(s) registered from {} server(s), {} skipped by policy",
+                            registered,
+                            registry.server_count(),
+                            skipped
+                        )
                     );
                 }
             }
@@ -3539,15 +3477,15 @@ mod tests {
     };
     use crate::agent::history::{DEFAULT_MAX_HISTORY_MESSAGES, InteractiveSessionState};
     use crate::agent::tool_execution::{ToolDispatchContext, execute_one_tool};
-    use parking_lot::RwLock;
-    use std::collections::HashMap;
-    use std::sync::Arc;
-    use tempfile::tempdir;
     use neuro_api::channel::{
         Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
     };
     use neuro_providers::{ChatMessage, ToolCall};
     use neuro_tool_call_parser::parse_tool_calls;
+    use parking_lot::RwLock;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tempfile::tempdir;
 
     fn extract_sop_started_run_id(content: &str) -> Option<String> {
         content
@@ -3593,9 +3531,7 @@ mod tests {
 
     impl ::neuro_api::attribution::Attributable for SeedMockChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Matrix,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Matrix)
         }
 
         fn alias(&self) -> &str {
@@ -4263,13 +4199,13 @@ mod tests {
         assert!(!result.contains("abcd1234efgh5678"));
     }
     use crate::observability::NoopObserver;
-    use tempfile::TempDir;
     use neuro_api::model_provider::{
         ProviderCapabilities, StreamChunk, StreamEvent, StreamOptions,
     };
     use neuro_memory::{Memory, MemoryCategory, SqliteMemory};
     use neuro_providers::ChatResponse;
     use neuro_providers::router::{Route, RouterModelProvider};
+    use tempfile::TempDir;
 
     macro_rules! impl_test_model_provider_attribution {
         ($ty:ty) => {
@@ -4308,11 +4244,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for NonVisionModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "NonVisionModelProvider"
@@ -4352,8 +4286,7 @@ mod tests {
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            let marker_count =
-                neuro_providers::multimodal::count_image_markers(request.messages);
+            let marker_count = neuro_providers::multimodal::count_image_markers(request.messages);
             if marker_count == 0 {
                 anyhow::bail!("expected image markers in request messages");
             }
@@ -4372,11 +4305,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for VisionModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "VisionModelProvider"
@@ -4477,11 +4408,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for ScriptedModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "ScriptedModelProvider"
@@ -4543,11 +4472,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for RecordingModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "RecordingModelProvider"
@@ -4630,11 +4557,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for StreamingScriptedModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "StreamingScriptedModelProvider"
@@ -4800,11 +4725,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for StreamingNativeToolEventModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "StreamingNativeToolEventModelProvider"
@@ -4882,11 +4805,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for RouteAwareStreamingModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "RouteAwareStreamingModelProvider"
@@ -12061,9 +11982,7 @@ This is an example, not an invocation."#;
     }
     impl ::neuro_api::attribution::Attributable for FailingRecallMemory {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Memory(
-                ::neuro_api::attribution::MemoryKind::InMemory,
-            )
+            ::neuro_api::attribution::Role::Memory(::neuro_api::attribution::MemoryKind::InMemory)
         }
         fn alias(&self) -> &str {
             "FailingRecallMemory"
@@ -14663,8 +14582,7 @@ Let me check the result."#;
             ..TestPolicy::default()
         });
         let risk = neuro_config::schema::RiskProfileConfig::default();
-        let mem: Arc<dyn neuro_memory::Memory> =
-            Arc::new(neuro_memory::NoneMemory::new("test"));
+        let mem: Arc<dyn neuro_memory::Memory> = Arc::new(neuro_memory::NoneMemory::new("test"));
 
         let mut registry = crate::tools::all_tools(
             Arc::new(config.clone()),
@@ -14989,8 +14907,7 @@ Let me check the result."#;
             ..TestPolicy::default()
         });
         let risk = neuro_config::schema::RiskProfileConfig::default();
-        let mem: Arc<dyn neuro_memory::Memory> =
-            Arc::new(neuro_memory::NoneMemory::new("test"));
+        let mem: Arc<dyn neuro_memory::Memory> = Arc::new(neuro_memory::NoneMemory::new("test"));
 
         // Restrict allowed_tools to shell only — nothing else is
         // admitted by the policy itself.
@@ -15052,8 +14969,7 @@ Let me check the result."#;
             ..TestPolicy::default()
         });
         let risk = neuro_config::schema::RiskProfileConfig::default();
-        let mem: Arc<dyn neuro_memory::Memory> =
-            Arc::new(neuro_memory::NoneMemory::new("test"));
+        let mem: Arc<dyn neuro_memory::Memory> = Arc::new(neuro_memory::NoneMemory::new("test"));
 
         // Operator added shell to auto_approve but allowed_tools
         // only lists file_read. Under the safe-defaults gate,

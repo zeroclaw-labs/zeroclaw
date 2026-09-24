@@ -18,15 +18,6 @@
 //! | `session/update`  | Streaming events and bidirectional events |
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, mpsc};
-use uuid::Uuid;
 use neuro_api::elicitation::ElicitationCapabilities;
 pub use neuro_api::jsonrpc::RpcOutbound;
 use neuro_api::jsonrpc::error_codes::*;
@@ -38,6 +29,15 @@ use neuro_config::schema::Config;
 use neuro_infra::acp_session_store::AcpSessionStore;
 use neuro_runtime::agent::agent::{Agent, TurnEvent};
 use neuro_runtime::tools::CanvasStore;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, mpsc};
+use uuid::Uuid;
 
 use crate::acp_channel::AcpChannel;
 

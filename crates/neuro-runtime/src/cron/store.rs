@@ -3,11 +3,11 @@ use crate::cron::{
     compute_next_run, schedule_cron_expression, validate_delivery_config, validate_schedule,
 };
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use neuro_config::schema::Config;
 use rusqlite::types::{FromSqlResult, ValueRef};
 use rusqlite::{Connection, OpenFlags, params};
 use uuid::Uuid;
-use neuro_config::schema::Config;
 
 const MAX_CRON_OUTPUT_BYTES: usize = 16 * 1024;
 const TRUNCATED_OUTPUT_MARKER: &str = "\n...[truncated]";
@@ -504,17 +504,63 @@ pub fn record_last_run_with_status(
     })
 }
 
-pub fn update_job_next_run(
-    config: &Config,
-    job_id: &str,
-    next_run: DateTime<Utc>,
-) -> Result<()> {
+pub fn update_job_next_run(config: &Config, job_id: &str, next_run: DateTime<Utc>) -> Result<()> {
     with_initialized_connection(config, |conn| {
         conn.execute(
             "UPDATE cron_jobs SET next_run = ?1 WHERE id = ?2",
             params![next_run.to_rfc3339(), job_id],
         )
         .with_context(|| format!("Failed to update next_run for cron job '{job_id}'"))?;
+        Ok(())
+    })
+}
+
+/// Re-enable a job and set its next run (used to arm `after_restart` jobs on
+/// each cold daemon start, including jobs parked/disabled by the previous run).
+pub fn reenable_and_set_next_run(
+    config: &Config,
+    job_id: &str,
+    next_run: DateTime<Utc>,
+) -> Result<()> {
+    with_initialized_connection(config, |conn| {
+        conn.execute(
+            "UPDATE cron_jobs SET enabled = 1, next_run = ?1 WHERE id = ?2",
+            params![next_run.to_rfc3339(), job_id],
+        )
+        .with_context(|| format!("Failed to re-enable cron job '{job_id}'"))?;
+        Ok(())
+    })
+}
+
+/// Park an `after_restart` job until the next cold start reschedules it.
+///
+/// Keeps the row enabled so `reschedule_pending_after_restart_jobs` can arm it
+/// again, but pushes `next_run` far into the future so the polling loop does
+/// not re-fire within the same daemon session.
+fn park_after_restart_job(
+    config: &Config,
+    job_id: &str,
+    now: DateTime<Utc>,
+    status: &str,
+    bounded_output: &str,
+) -> Result<()> {
+    let parked_next = now
+        .checked_add_signed(ChronoDuration::days(365 * 100))
+        .unwrap_or(now);
+    with_initialized_connection(config, |conn| {
+        conn.execute(
+            "UPDATE cron_jobs
+             SET enabled = 1, next_run = ?1, last_run = ?2, last_status = ?3, last_output = ?4
+             WHERE id = ?5",
+            params![
+                parked_next.to_rfc3339(),
+                now.to_rfc3339(),
+                status,
+                bounded_output,
+                job_id
+            ],
+        )
+        .with_context(|| format!("Failed to park after_restart cron job '{job_id}'"))?;
         Ok(())
     })
 }
@@ -538,12 +584,13 @@ pub fn reschedule_after_run_with_status(
     let now = Utc::now();
     let bounded_output = truncate_cron_output(output);
 
-    // One-shot `At` schedules have no future occurrence — record the run
-    // result and disable the job so it won't be picked up again.
-    if matches!(
-        job.schedule,
-        Schedule::At { .. } | Schedule::AfterRestart { .. }
-    ) {
+    // `At` is a true one-shot: disable after run.
+    // `AfterRestart` is once-per-cold-start: park until the next daemon start
+    // re-arms it via `reschedule_pending_after_restart_jobs`.
+    if matches!(job.schedule, Schedule::AfterRestart { .. }) {
+        return park_after_restart_job(config, &job.id, now, status, &bounded_output);
+    }
+    if matches!(job.schedule, Schedule::At { .. }) {
         with_initialized_connection(config, |conn| {
             conn.execute(
                 "UPDATE cron_jobs
@@ -584,10 +631,14 @@ pub fn reschedule_after_run_with_status(
 /// so the subsequent normal polling loop won't pick up jobs whose
 /// `next_run` is still in the past.
 pub fn skip_missed_run(config: &Config, job: &CronJob, now: DateTime<Utc>) -> Result<()> {
-    if matches!(
-        job.schedule,
-        Schedule::At { .. } | Schedule::AfterRestart { .. }
-    ) {
+    if matches!(job.schedule, Schedule::AfterRestart { .. }) {
+        // after_restart jobs are armed by the cold-start path; if catch-up is
+        // off and the delay already elapsed, park until the next restart
+        // rather than permanently disabling (which silenced TG restart pings).
+        let bounded_output = truncate_cron_output("parked — catch_up_on_startup disabled");
+        return park_after_restart_job(config, &job.id, now, "skipped", &bounded_output);
+    }
+    if matches!(job.schedule, Schedule::At { .. }) {
         // One-shot job whose scheduled moment has already passed —
         // disable it so it won't execute late.
         let bounded_output = truncate_cron_output("skipped — catch_up_on_startup disabled");
@@ -1443,11 +1494,20 @@ fn apply_run_completion_state(
 
     match action {
         RunCompletionAction::Reschedule => {
-            let next_run = compute_next_run(config, &job.schedule, job_state_at)?;
+            // AfterRestart: park far in the future (still enabled) so the same
+            // session does not re-fire; the next cold start re-arms via
+            // `reschedule_pending_after_restart_jobs`.
+            let next_run = if matches!(job.schedule, Schedule::AfterRestart { .. }) {
+                job_state_at
+                    .checked_add_signed(ChronoDuration::days(365 * 100))
+                    .unwrap_or(job_state_at)
+            } else {
+                compute_next_run(config, &job.schedule, job_state_at)?
+            };
             let changed = conn
                 .execute(
                     "UPDATE cron_jobs
-                     SET next_run = ?1, last_run = ?2, last_status = ?3, last_output = ?4
+                     SET enabled = 1, next_run = ?1, last_run = ?2, last_status = ?3, last_output = ?4
                      WHERE id = ?5",
                     params![
                         next_run.to_rfc3339(),
@@ -1563,8 +1623,8 @@ fn initialize_schema(conn: &Connection) -> Result<()> {
 mod tests {
     use super::*;
     use chrono::Duration as ChronoDuration;
-    use tempfile::TempDir;
     use neuro_config::schema::Config;
+    use tempfile::TempDir;
 
     fn test_config(tmp: &TempDir) -> Config {
         let config = Config {
@@ -1588,6 +1648,27 @@ mod tests {
         rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
         message: &str,
     ) -> serde_json::Value {
+        recv_log_event_matching(rx, message, None).await
+    }
+
+    /// Like [`recv_log_event`], but also requires the event's `attributes.job_id`
+    /// to equal `job_id`. Tests run in parallel within one process and share the
+    /// global broadcast channel, so several tests can emit an event with the
+    /// same `message`; matching on the job id keeps the assertion deterministic
+    /// instead of picking up a sibling test's event.
+    async fn recv_log_event_for_job(
+        rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
+        message: &str,
+        job_id: &str,
+    ) -> serde_json::Value {
+        recv_log_event_matching(rx, message, Some(job_id)).await
+    }
+
+    async fn recv_log_event_matching(
+        rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
+        message: &str,
+        job_id: Option<&str>,
+    ) -> serde_json::Value {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1597,7 +1678,14 @@ mod tests {
                     if value
                         .get("message")
                         .and_then(|v| v.as_str())
-                        .is_some_and(|candidate| candidate == message) =>
+                        .is_some_and(|candidate| candidate == message)
+                        && job_id.is_none_or(|expected| {
+                            value
+                                .get("attributes")
+                                .and_then(|a| a.get("job_id"))
+                                .and_then(|v| v.as_str())
+                                == Some(expected)
+                        }) =>
                 {
                     return value;
                 }
@@ -2003,7 +2091,7 @@ mod tests {
 
         remove_job(&config, &job.id).unwrap();
 
-        let value = recv_log_event(&mut rx, "Removed cron job").await;
+        let value = recv_log_event_for_job(&mut rx, "Removed cron job", &job.id).await;
         assert_eq!(value["event"]["category"], "cron");
         assert_eq!(value["event"]["action"], "delete");
         assert_eq!(value["event"]["outcome"], "success");

@@ -1,8 +1,8 @@
 //! `neuro self-test` — quick and full diagnostic checks.
 
 use anyhow::Result;
-use std::path::Path;
 use neuro_runtime::i18n::get_required_cli_string_with_args;
+use std::path::Path;
 
 /// Result of a single diagnostic check.
 pub struct CheckResult {
@@ -311,9 +311,7 @@ fn check_web_dist_dir(config: &crate::config::Config) -> CheckResult {
     match config.gateway.web_dist_dir.as_deref() {
         None => CheckResult::pass(
             name,
-            neuro_runtime::i18n::get_required_cli_string(
-                "cli-self-test-web-dist-dir-pass-unset",
-            ),
+            neuro_runtime::i18n::get_required_cli_string("cli-self-test-web-dist-dir-pass-unset"),
         ),
         Some(value) => match web_dist_dir_expansion_reason_key(value) {
             None => CheckResult::pass(
@@ -480,10 +478,10 @@ async fn check_websocket_handshake(config: &crate::config::Config) -> CheckResul
 
     let request = match probe_url.as_str().into_client_request() {
         Ok(mut req) => {
-            if let Some(token) = token {
-                if let Ok(value) = header::HeaderValue::from_str(&format!("Bearer {token}")) {
-                    req.headers_mut().insert(header::AUTHORIZATION, value);
-                }
+            if let Some(token) = token
+                && let Ok(value) = header::HeaderValue::from_str(&format!("Bearer {token}"))
+            {
+                req.headers_mut().insert(header::AUTHORIZATION, value);
             }
             req
         }
@@ -524,13 +522,11 @@ fn build_websocket_probe_url(
         Some(alias) => format!("ws://{probe_host}:{port}/ws/chat?agent={alias}"),
         None => format!("ws://{probe_host}:{port}/ws/chat"),
     };
-    if require_pairing {
-        if let Some(token) = token {
-            let sep = if url.contains('?') { '&' } else { '?' };
-            url.push(sep);
-            url.push_str("token=");
-            url.push_str(token);
-        }
+    if require_pairing && let Some(token) = token {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        url.push(sep);
+        url.push_str("token=");
+        url.push_str(token);
     }
     url
 }
@@ -645,9 +641,8 @@ mod tests {
         let result = super::check_web_dist_dir(&config);
         assert!(result.passed);
 
-        let expected_detail = neuro_runtime::i18n::get_required_cli_string(
-            "cli-self-test-web-dist-dir-pass-unset",
-        );
+        let expected_detail =
+            neuro_runtime::i18n::get_required_cli_string("cli-self-test-web-dist-dir-pass-unset");
         assert_eq!(result.detail, expected_detail);
     }
 

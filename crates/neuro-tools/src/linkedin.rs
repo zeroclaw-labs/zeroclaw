@@ -1,11 +1,11 @@
 use super::linkedin_client::{ImageGenerator, LinkedInClient};
 use async_trait::async_trait;
-use serde_json::json;
-use std::path::PathBuf;
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::schema::{LinkedInContentConfig, LinkedInImageConfig};
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 pub struct LinkedInTool {
     security: Arc<SecurityPolicy>,
@@ -285,12 +285,9 @@ impl Tool for LinkedInTool {
                             // Image generation failed entirely — post without image
                             ::neuro_log::record!(
                                 WARN,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_outcome(::neuro_log::EventOutcome::Unknown)
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                                 "Image generation failed, posting without image"
                             );
                         }

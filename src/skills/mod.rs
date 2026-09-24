@@ -2,9 +2,9 @@
 pub use neuro_runtime::skills::*;
 
 use anyhow::{Context, Result};
-use std::path::PathBuf;
 use neuro_runtime::i18n::{get_required_cli_string, get_required_cli_string_with_args};
 use neuro_runtime::skills::{ScaffoldOptions, SkillFrontmatter, SkillsService};
+use std::path::PathBuf;
 
 /// Resolve a `cli-*` Fluent key for skill-bundle CLI output. Under `agent-runtime`
 /// (default + what CI/release build) this routes through Fluent; without it the
@@ -248,10 +248,10 @@ pub async fn handle_command(
             let canonical_skills = skills_dir(workspace_dir)
                 .canonicalize()
                 .unwrap_or_else(|_| skills_dir(workspace_dir));
-            if let Ok(canonical_skill) = skill_path.canonicalize() {
-                if !canonical_skill.starts_with(&canonical_skills) {
-                    anyhow::bail!("Skill path escapes skills directory: {name}");
-                }
+            if let Ok(canonical_skill) = skill_path.canonicalize()
+                && !canonical_skill.starts_with(&canonical_skills)
+            {
+                anyhow::bail!("Skill path escapes skills directory: {name}");
             }
 
             if !skill_path.exists() {
@@ -400,9 +400,7 @@ fn handle_add(
     );
 
     if edit {
-        open_in_editor(
-            &skill_dir.join(neuro_runtime::skills::constants::SKILL_MANIFEST_FILENAME),
-        )?;
+        open_in_editor(&skill_dir.join(neuro_runtime::skills::constants::SKILL_MANIFEST_FILENAME))?;
     }
     Ok(())
 }
@@ -658,8 +656,7 @@ async fn handle_bundle_rename(
     dirty.push(format!("skill_bundles.{from}"));
     dirty.push(format!("skill_bundles.{to}"));
     // Resolve the NEW directory (the entry now lives under `to`) for the move.
-    let new_dir =
-        neuro_config::skill_bundles::resolve_directory(&working, &install_root, &to).ok();
+    let new_dir = neuro_config::skill_bundles::resolve_directory(&working, &install_root, &to).ok();
     for p in &dirty {
         working.mark_dirty(p);
     }

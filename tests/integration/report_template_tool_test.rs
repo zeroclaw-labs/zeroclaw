@@ -1,7 +1,7 @@
 //! Integration tests for ReportTemplateTool.
 
-use serde_json::json;
 use neuro::tools::{ReportTemplateTool, Tool};
+use serde_json::json;
 
 #[tokio::test]
 async fn render_weekly_status_en() {

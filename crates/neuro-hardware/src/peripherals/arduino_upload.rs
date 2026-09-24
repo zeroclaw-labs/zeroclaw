@@ -5,11 +5,11 @@
 //! manual IDE or file editing.
 
 use async_trait::async_trait;
-use serde_json::{Value, json};
-use std::process::Command;
 use neuro_api::attribution::ToolKind;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_api::tool_attribution;
+use serde_json::{Value, json};
+use std::process::Command;
 
 tool_attribution!(ArduinoUploadTool, ToolKind::Plugin);
 

@@ -11,13 +11,13 @@ use super::tool_specs::IterationToolSpecs;
 use crate::agent::cost::record_tool_loop_cost_usage;
 use crate::agent::loop_::capture_llm_messages;
 use crate::observability::ObserverEvent;
-use std::time::Instant;
 use neuro_api::agent::TurnEvent;
 use neuro_providers::{ChatMessage, ChatResponse, ToolCall};
 use neuro_tool_call_parser::{
     ParsedToolCall, build_native_assistant_history_from_parsed_calls,
     looks_like_tool_protocol_example, parse_tool_calls, strip_think_tags,
 };
+use std::time::Instant;
 
 /// Build assistant history entry in JSON format for native tool-call APIs.
 /// `convert_messages` in the OpenRouter model_provider parses this JSON to reconstruct
@@ -342,9 +342,9 @@ mod tests {
 #[cfg(test)]
 mod cost_usd_regression_tests {
     use super::*;
+    use neuro_providers::traits::TokenUsage;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
-    use neuro_providers::traits::TokenUsage;
 
     /// Regression guard for the per-call USD that
     /// `record_tool_loop_cost_usage` returns and `interpret_chat_response`

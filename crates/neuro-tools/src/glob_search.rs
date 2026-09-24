@@ -1,8 +1,8 @@
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::policy::SecurityPolicy;
+use serde_json::json;
+use std::sync::Arc;
 
 const MAX_RESULTS: usize = 1000;
 
@@ -175,10 +175,10 @@ impl Tool for GlobSearchTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    use tempfile::TempDir;
     use neuro_config::autonomy::AutonomyLevel;
     use neuro_config::policy::SecurityPolicy;
+    use std::path::PathBuf;
+    use tempfile::TempDir;
 
     fn test_security(workspace: PathBuf) -> Arc<SecurityPolicy> {
         Arc::new(SecurityPolicy {

@@ -8,9 +8,9 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Json},
 };
-use serde::{Deserialize, Serialize};
 use neuro_config::schema::{ChannelAliasInfo, Config};
 use neuro_memory::MemoryEntry;
+use serde::{Deserialize, Serialize};
 
 const MEMORY_API_CONTENT_MAX_CHARS: usize = 4096;
 
@@ -656,9 +656,7 @@ pub async fn handle_api_cron_patch(
                 };
                 (expr, existing_tz)
             }
-            (neuro_runtime::cron::Schedule::Cron { expr, tz }, None) => {
-                (expr.clone(), tz.clone())
-            }
+            (neuro_runtime::cron::Schedule::Cron { expr, tz }, None) => (expr.clone(), tz.clone()),
             (_, None) => {
                 return bad_request("tz can only be updated on cron schedules").into_response();
             }
@@ -1911,16 +1909,16 @@ mod tests {
     use async_trait::async_trait;
     use axum::response::IntoResponse;
     use http_body_util::BodyExt;
-    use parking_lot::RwLock;
-    #[cfg(feature = "channel-linq")]
-    use std::collections::HashMap;
-    use std::sync::Arc;
-    use std::time::Duration;
     use neuro_infra::session_backend::SessionBackend;
     use neuro_infra::session_store::SessionStore;
     use neuro_memory::{Memory, MemoryCategory, MemoryEntry};
     use neuro_providers::ModelProvider;
     use neuro_runtime::security::pairing::PairingGuard;
+    use parking_lot::RwLock;
+    #[cfg(feature = "channel-linq")]
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[derive(Default)]
     struct MockMemory {
@@ -2009,9 +2007,7 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for MockMemory {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Memory(
-                ::neuro_api::attribution::MemoryKind::InMemory,
-            )
+            ::neuro_api::attribution::Role::Memory(::neuro_api::attribution::MemoryKind::InMemory)
         }
         fn alias(&self) -> &str {
             "MockMemory"
@@ -2034,11 +2030,9 @@ mod tests {
     }
     impl ::neuro_api::attribution::Attributable for MockModelProvider {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Provider(
-                ::neuro_api::attribution::ProviderKind::Model(
-                    ::neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            ::neuro_api::attribution::Role::Provider(::neuro_api::attribution::ProviderKind::Model(
+                ::neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "MockModelProvider"
@@ -2047,9 +2041,7 @@ mod tests {
 
     /// Wire a minimal agent + model_provider + risk_profile into a test config
     /// so cron-add API tests have an `agent` reference to bind to.
-    fn with_test_agent(
-        mut config: neuro_config::schema::Config,
-    ) -> neuro_config::schema::Config {
+    fn with_test_agent(mut config: neuro_config::schema::Config) -> neuro_config::schema::Config {
         config.providers.models.openrouter.insert(
             "default".to_string(),
             neuro_config::schema::OpenRouterModelProviderConfig::default(),
@@ -3566,8 +3558,8 @@ mod tests {
             StatusCode::OK,
             "agent-type prompt patch must not require an agent"
         );
-        let updated = neuro_runtime::cron::get_job(&state.config.read().clone(), &id)
-            .expect("updated job");
+        let updated =
+            neuro_runtime::cron::get_job(&state.config.read().clone(), &id).expect("updated job");
         assert_eq!(updated.prompt.as_deref(), Some("new prompt"));
     }
 
@@ -3612,11 +3604,7 @@ mod tests {
         );
 
         let config = state.config.read().clone();
-        assert!(
-            neuro_runtime::cron::list_jobs(&config)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(neuro_runtime::cron::list_jobs(&config).unwrap().is_empty());
     }
 
     #[tokio::test]

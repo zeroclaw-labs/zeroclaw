@@ -1,13 +1,13 @@
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use neuro_api::tool::{Tool, ToolResult, with_ephemeral_workspace_warning};
+use neuro_config::policy::SecurityPolicy;
+use neuro_config::schema::FileDownloadConfig;
 use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
-use neuro_api::tool::{Tool, ToolResult, with_ephemeral_workspace_warning};
-use neuro_config::policy::SecurityPolicy;
-use neuro_config::schema::FileDownloadConfig;
 
 const RESPONSE_BODY_LIMIT_BYTES: usize = 4 * 1024;
 const TOOL_DESCRIPTION_KEY: &str = "tool-file-download";
@@ -430,13 +430,13 @@ impl Tool for FileDownloadTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use neuro_config::autonomy::AutonomyLevel;
     use std::collections::HashMap;
     use std::fs;
     use std::path::PathBuf;
     use tempfile::TempDir;
     use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-    use neuro_config::autonomy::AutonomyLevel;
 
     fn test_security(workspace: PathBuf, level: AutonomyLevel) -> Arc<SecurityPolicy> {
         Arc::new(SecurityPolicy {

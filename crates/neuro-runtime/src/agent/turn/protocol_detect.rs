@@ -1,12 +1,12 @@
 //! Heuristics for detecting tool-protocol fragments in streamed model text.
 
-use std::collections::HashSet;
 use neuro_tool_call_parser::{
     ParsedToolCall, ToolProtocolEnvelopeKind, classify_tool_protocol_envelope,
     contains_tool_protocol_tag_call, looks_like_malformed_tool_protocol_envelope,
     looks_like_malformed_tool_protocol_envelope_for_known_tools, looks_like_tool_protocol_envelope,
     looks_like_tool_protocol_example, tool_protocol_envelope_mentions_known_tool,
 };
+use std::collections::HashSet;
 
 pub(crate) fn longest_suffix_matching_prefix(text: &str, pattern: &str) -> usize {
     (1..pattern.len())

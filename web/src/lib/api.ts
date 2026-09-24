@@ -1705,6 +1705,48 @@ export function getTools(agent?: string): Promise<ToolSpec[]> {
   );
 }
 
+export interface AgentMcpServer {
+  name: string;
+  transport: string;
+  url?: string | null;
+  granted: boolean;
+  oauth: boolean;
+  signed_in: boolean;
+  needs_secret?: boolean;
+  has_secret?: boolean;
+}
+
+export interface AgentMcpStatus {
+  alias: string;
+  mcp_enabled: boolean;
+  granted: boolean;
+  servers: AgentMcpServer[];
+}
+
+export function getAgentMcp(alias: string): Promise<AgentMcpStatus> {
+  return apiFetch<AgentMcpStatus>(`/api/agents/${encodeURIComponent(alias)}/mcp`);
+}
+
+export function patchAgentMcp(
+  alias: string,
+  body: { enabled?: boolean; server?: string; granted?: boolean },
+): Promise<AgentMcpStatus> {
+  return apiFetch<AgentMcpStatus>(`/api/agents/${encodeURIComponent(alias)}/mcp`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+}
+
+export function startMcpOAuthLogin(
+  server: string,
+  agent?: string,
+): Promise<{ server: string; authorize_url: string; uses_loopback: boolean }> {
+  return apiFetch(`/api/mcp/oauth/login`, {
+    method: "POST",
+    body: JSON.stringify({ server, ...(agent ? { agent } : {}) }),
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Cron
 // ---------------------------------------------------------------------------

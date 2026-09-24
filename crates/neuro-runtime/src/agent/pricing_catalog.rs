@@ -150,11 +150,12 @@ pub fn load_global_pricing_catalog(data_dir: &Path) -> usize {
                 *cell().write() = Arc::new(catalog);
                 ::neuro_log::record!(
                     INFO,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_attrs(::serde_json::json!({
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({
                             "path": path.display().to_string(),
                             "priced_models": n
-                        })),
+                        })
+                    ),
                     "Loaded global pricing catalog"
                 );
                 n

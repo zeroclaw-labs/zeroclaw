@@ -2,7 +2,17 @@
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// Machine-readable progress for `/update` (Telegram) and `neuro update --json`.
+fn emit_json_event(json: bool, event: serde_json::Value) {
+    if !json {
+        return;
+    }
+    println!("{event}");
+    let _ = std::io::stdout().flush();
+}
 
 #[cfg(feature = "agent-runtime")]
 use neuro_runtime::i18n::{get_required_cli_string, get_required_cli_string_with_args};
@@ -91,10 +101,58 @@ fn install_dir_not_writable_message(dir: &str, error: &str) -> String {
     }
 }
 
+/// Print `neuro update --check` output (human or NDJSON).
+pub fn print_check_result(info: &UpdateInfo, json: bool) {
+    emit_json_event(json, serde_json::json!({"event": "checking"}));
+    if info.is_newer {
+        emit_json_event(
+            json,
+            serde_json::json!({
+                "event": "available",
+                "current": info.current_version,
+                "latest": info.latest_version,
+            }),
+        );
+        if !json {
+            println!(
+                "{}",
+                update_available_message(&info.current_version, &info.latest_version)
+            );
+        }
+    } else {
+        emit_json_event(
+            json,
+            serde_json::json!({
+                "event": "already_current",
+                "version": info.current_version,
+            }),
+        );
+        if !json {
+            println!("{}", update_already_current_message(&info.current_version));
+        }
+    }
+}
+
 const GITHUB_RELEASES_LATEST_URL: &str =
     "https://api.github.com/repos/dimaneuron/neuro/releases/latest";
-const GITHUB_RELEASES_TAG_URL: &str =
-    "https://api.github.com/repos/dimaneuron/neuro/releases/tags";
+const GITHUB_RELEASES_TAG_URL: &str = "https://api.github.com/repos/dimaneuron/neuro/releases/tags";
+/// Default flat release mirror (public download — see publish-knopka.sh).
+const DEFAULT_RELEASE_BASE: &str = "https://api.knopka.click/files";
+
+fn release_base() -> String {
+    std::env::var("NEURO_RELEASE_BASE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_RELEASE_BASE.to_string())
+}
+
+fn use_github_releases() -> bool {
+    matches!(
+        std::env::var("NEURO_UPDATE_USE_GITHUB").ok().as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
 
 #[derive(Debug)]
 pub struct UpdateInfo {
@@ -116,6 +174,63 @@ pub async fn check(target_version: Option<&str>) -> Result<UpdateInfo> {
         .timeout(std::time::Duration::from_secs(15))
         .build()?;
 
+    if use_github_releases() {
+        return check_github(&client, target_version, &current).await;
+    }
+
+    check_release_mirror(&client, target_version, &current).await
+}
+
+async fn check_release_mirror(
+    client: &reqwest::Client,
+    target_version: Option<&str>,
+    current: &str,
+) -> Result<UpdateInfo> {
+    let base = release_base().trim_end_matches('/').to_string();
+    let tag = match target_version {
+        Some(v) => {
+            if v.starts_with('v') {
+                v.to_string()
+            } else {
+                format!("v{v}")
+            }
+        }
+        None => {
+            let url = format!("{base}/latest.txt");
+            let resp = client
+                .get(&url)
+                .send()
+                .await
+                .with_context(|| format!("failed to fetch release version from {url}"))?;
+            if !resp.status().is_success() {
+                bail!("release mirror returned {}", resp.status());
+            }
+            resp.text()
+                .await
+                .context("failed to read release version from mirror")?
+                .trim()
+                .to_string()
+        }
+    };
+
+    let latest = tag.trim_start_matches('v').to_string();
+    let triple = current_target_triple().context("no pre-built binary for this platform")?;
+    let asset_name = format!("neuro-{triple}.tar.gz");
+
+    Ok(UpdateInfo {
+        current_version: current.to_string(),
+        latest_version: latest.clone(),
+        download_url: Some(format!("{base}/{asset_name}")),
+        sha256sums_url: Some(format!("{base}/SHA256SUMS")),
+        is_newer: version_is_newer(current, &latest),
+    })
+}
+
+async fn check_github(
+    client: &reqwest::Client,
+    target_version: Option<&str>,
+    current: &str,
+) -> Result<UpdateInfo> {
     let url = match target_version {
         Some(v) => {
             let tag = if v.starts_with('v') {
@@ -147,10 +262,10 @@ pub async fn check(target_version: Option<&str>) -> Result<UpdateInfo> {
 
     let download_url = find_asset_url(&release);
     let sha256sums_url = find_sha256sums_url(&release);
-    let is_newer = version_is_newer(&current, &tag);
+    let is_newer = version_is_newer(current, &tag);
 
     Ok(UpdateInfo {
-        current_version: current,
+        current_version: current.to_string(),
         latest_version: tag,
         download_url,
         sha256sums_url,
@@ -163,45 +278,92 @@ pub async fn check(target_version: Option<&str>) -> Result<UpdateInfo> {
 /// If `target_version` is `Some`, fetch that specific version instead of latest.
 /// When `force` is set, install the target even if it is not newer than the
 /// current version (reinstall, or downgrade/pin to a specific `--version`).
-pub async fn run(target_version: Option<&str>, force: bool) -> Result<()> {
+/// When `json` is set, emit NDJSON progress events to stdout instead of
+/// human-readable status lines.
+pub async fn run(target_version: Option<&str>, force: bool, json: bool) -> Result<()> {
+    match run_pipeline(target_version, force, json).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            emit_json_event(
+                json,
+                serde_json::json!({
+                    "event": "error",
+                    "error": e.to_string(),
+                }),
+            );
+            Err(e)
+        }
+    }
+}
+
+async fn run_pipeline(target_version: Option<&str>, force: bool, json: bool) -> Result<()> {
     // Phase 1: Preflight
     ::neuro_log::record!(
         INFO,
         ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
         "Phase 1/6: Preflight checks..."
     );
+    emit_json_event(json, serde_json::json!({"event": "checking"}));
     let update_info = check(target_version).await?;
 
     if !should_install(update_info.is_newer, force) {
-        println!(
-            "{}",
-            update_already_current_message(&update_info.current_version)
+        emit_json_event(
+            json,
+            serde_json::json!({
+                "event": "already_current",
+                "version": update_info.current_version,
+            }),
         );
+        if !json {
+            println!(
+                "{}",
+                update_already_current_message(&update_info.current_version)
+            );
+        }
         return Ok(());
     }
 
     if update_info.is_newer {
-        println!(
-            "{}",
-            update_available_message(&update_info.current_version, &update_info.latest_version)
+        emit_json_event(
+            json,
+            serde_json::json!({
+                "event": "available",
+                "current": update_info.current_version,
+                "latest": update_info.latest_version,
+            }),
         );
+        if !json {
+            println!(
+                "{}",
+                update_available_message(&update_info.current_version, &update_info.latest_version)
+            );
+        }
     } else {
         // --force on a version that is not newer: reinstall or downgrade/pin.
-        println!(
-            "{}",
-            update_forcing_reinstall_message(
-                &update_info.current_version,
-                &update_info.latest_version
-            )
+        emit_json_event(
+            json,
+            serde_json::json!({
+                "event": "forcing_reinstall",
+                "current": update_info.current_version,
+                "latest": update_info.latest_version,
+            }),
         );
+        if !json {
+            println!(
+                "{}",
+                update_forcing_reinstall_message(
+                    &update_info.current_version,
+                    &update_info.latest_version
+                )
+            );
+        }
     }
 
     let download_url = update_info
         .download_url
         .context("no suitable binary found for this platform")?;
 
-    let current_exe =
-        std::env::current_exe().context("cannot determine current executable path")?;
+    let current_exe = install_exe_path()?;
 
     // Fail fast before downloading if the install directory is not writable
     // (e.g. a system-wide install that needs sudo / an elevated console).
@@ -213,6 +375,14 @@ pub async fn run(target_version: Option<&str>, force: bool) -> Result<()> {
         ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
         "Phase 2/6: Downloading..."
     );
+    emit_json_event(
+        json,
+        serde_json::json!({
+            "event": "downloading",
+            "current": update_info.current_version,
+            "latest": update_info.latest_version,
+        }),
+    );
     let temp_dir = tempfile::tempdir().context("failed to create temp dir")?;
     let download_path = temp_dir.path().join("neuro_new");
     download_binary(
@@ -221,6 +391,14 @@ pub async fn run(target_version: Option<&str>, force: bool) -> Result<()> {
         &download_path,
     )
     .await?;
+
+    emit_json_event(
+        json,
+        serde_json::json!({
+            "event": "installing",
+            "latest": update_info.latest_version,
+        }),
+    );
 
     // Phase 3: Backup
     ::neuro_log::record!(
@@ -277,8 +455,17 @@ pub async fn run(target_version: Option<&str>, force: bool) -> Result<()> {
         Ok(()) => {
             // Cleanup backup on success
             let _ = tokio::fs::remove_file(&backup_path).await;
-            println!("{}", update_success_message(&update_info.latest_version));
-            println!("{}", prebuilt_channel_note_message());
+            emit_json_event(
+                json,
+                serde_json::json!({
+                    "event": "success",
+                    "version": update_info.latest_version,
+                }),
+            );
+            if !json {
+                println!("{}", update_success_message(&update_info.latest_version));
+                println!("{}", prebuilt_channel_note_message());
+            }
             Ok(())
         }
         Err(e) => {
@@ -402,7 +589,7 @@ fn should_install(is_newer: bool, force: bool) -> bool {
 async fn download_binary(url: &str, sha256sums_url: Option<&str>, dest: &Path) -> Result<()> {
     let client = reqwest::Client::builder()
         .user_agent(format!("neuro/{}", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(300))
+        .timeout(std::time::Duration::from_mins(5))
         .build()?;
 
     let resp = client
@@ -648,13 +835,13 @@ async fn check_binary_arch(path: &Path) -> Result<()> {
     let binary_arch = detect_arch_from_header(&header);
     let host_arch = host_architecture();
 
-    if let (Some(bin), Some(host)) = (binary_arch, host_arch) {
-        if bin != host {
-            bail!(
-                "architecture mismatch: downloaded binary is {bin} but this host is {host} — \
-                 the release asset may be mispackaged"
-            );
-        }
+    if let (Some(bin), Some(host)) = (binary_arch, host_arch)
+        && bin != host
+    {
+        bail!(
+            "architecture mismatch: downloaded binary is {bin} but this host is {host} — \
+             the release asset may be mispackaged"
+        );
     }
 
     Ok(())
@@ -699,17 +886,16 @@ fn detect_arch_from_header(header: &[u8]) -> Option<&'static str> {
         if let Some(coff) = pe_off
             .checked_add(6)
             .and_then(|end| header.get(pe_off..end))
+            && &coff[0..4] == b"PE\0\0"
         {
-            if &coff[0..4] == b"PE\0\0" {
-                let machine = u16::from_le_bytes([coff[4], coff[5]]);
-                return match machine {
-                    0x8664 => Some("x86_64"),
-                    0xAA64 => Some("aarch64"),
-                    0x014C => Some("x86"),
-                    0x01C0 => Some("arm"),
-                    _ => None,
-                };
-            }
+            let machine = u16::from_le_bytes([coff[4], coff[5]]);
+            return match machine {
+                0x8664 => Some("x86_64"),
+                0xAA64 => Some("aarch64"),
+                0x014C => Some("x86"),
+                0x01C0 => Some("arm"),
+                _ => None,
+            };
         }
     }
 
@@ -729,6 +915,29 @@ fn host_architecture() -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// On-disk path of this install. `current_exe()` grows a `" (deleted)"` suffix
+/// after `neuro update` unlinks the running inode; swapping/copying that
+/// phantom path fails. Prefer the real file at the stripped path or
+/// `$HOME/.cargo/bin/neuro`.
+fn install_exe_path() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("cannot determine current executable path")?;
+    let raw = exe.to_string_lossy();
+    let cleaned = match raw.split_once(" (deleted)") {
+        Some((head, rest)) if rest.trim().is_empty() => PathBuf::from(head),
+        _ => exe.clone(),
+    };
+    if !cleaned.to_string_lossy().contains("(deleted)") && cleaned.is_file() {
+        return Ok(cleaned);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let fallback = PathBuf::from(home).join(".cargo/bin/neuro");
+        if fallback.is_file() {
+            return Ok(fallback);
+        }
+    }
+    Ok(cleaned)
 }
 
 /// Verify the directory containing the executable is writable, so the update
@@ -876,6 +1085,11 @@ async fn smoke_test(binary: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_base_defaults_to_knopka_mirror() {
+        assert_eq!(DEFAULT_RELEASE_BASE, "https://api.knopka.click/files");
+    }
 
     #[test]
     fn should_install_requires_newer_or_force() {
@@ -1488,9 +1702,7 @@ mod tests {
             let mut writer = zip::ZipWriter::new(cursor);
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
-            writer
-                .start_file("neuro-v0.9/neuro.exe", options)
-                .unwrap();
+            writer.start_file("neuro-v0.9/neuro.exe", options).unwrap();
             writer.write_all(fake_exe).unwrap();
             writer.finish().unwrap();
         }
@@ -1518,10 +1730,7 @@ mod tests {
             .to_string();
         // Assert on the install-directory path, which the message interpolates in
         // every locale, rather than the (now localized) "not writable" wording.
-        assert!(
-            err.contains("no-such-neuro-install-dir-9f1c"),
-            "got: {err}"
-        );
+        assert!(err.contains("no-such-neuro-install-dir-9f1c"), "got: {err}");
     }
 
     #[tokio::test]

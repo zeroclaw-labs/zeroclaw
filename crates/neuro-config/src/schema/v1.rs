@@ -153,10 +153,9 @@ impl V1Config {
 
                 ::neuro_log::record!(
                     INFO,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_attrs(
-                            ::serde_json::json!({"default_provider_key": default_provider_key})
-                        ),
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({"default_provider_key": default_provider_key})
+                    ),
                     "V1 top-level provider globals folded into [providers.models.]"
                 );
             }

@@ -1,12 +1,12 @@
 use async_trait::async_trait;
-use parking_lot::RwLock;
-use serde_json::json;
-use std::collections::HashMap;
-use std::sync::Arc;
 use neuro_api::channel::{Channel, SendMessage};
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::policy::ToolOperation;
+use parking_lot::RwLock;
+use serde_json::json;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Shared handle giving tools late-bound access to the live channel map.
 pub type ChannelMapHandle = Arc<RwLock<HashMap<String, Arc<dyn Channel>>>>;
@@ -387,9 +387,7 @@ mod tests {
 
     impl ::neuro_api::attribution::Attributable for StubChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Webhook,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
         }
         fn alias(&self) -> &str {
             "test"
@@ -664,9 +662,7 @@ mod tests {
 
     impl ::neuro_api::attribution::Attributable for ElicitationCapableChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Webhook,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
         }
         fn alias(&self) -> &str {
             "test"
@@ -736,9 +732,7 @@ mod tests {
 
     impl ::neuro_api::attribution::Attributable for FallbackOnlyChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Webhook,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
         }
         fn alias(&self) -> &str {
             "test"

@@ -1,13 +1,13 @@
 use crate::observability::{Observer, ObserverEvent};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use neuro_config::schema::HeartbeatConfig;
 use parking_lot::Mutex as ParkingMutex;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::time::{self, Duration};
-use neuro_config::schema::HeartbeatConfig;
 
 // ── Structured task types ────────────────────────────────────────
 
@@ -220,10 +220,7 @@ impl HeartbeatEngine {
                     if tasks > 0 {
                         ::neuro_log::record!(
                             INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            ),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                             &format!("💓 Heartbeat: processed {} tasks", tasks)
                         );
                     }

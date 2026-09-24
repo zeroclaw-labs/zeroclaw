@@ -34,9 +34,9 @@ use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use types::{SopManifest, SopMeta};
 use neuro_config::schema::SopConfig;
 use neuro_memory::traits::Memory;
+use types::{SopManifest, SopMeta};
 
 /// Build a single shared SopEngine + SopAuditLogger pair.
 ///

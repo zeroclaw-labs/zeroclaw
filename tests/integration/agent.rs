@@ -12,9 +12,9 @@ use crate::support::helpers::{
     tool_response,
 };
 use crate::support::{CountingTool, EchoTool, MockModelProvider, RecordingModelProvider};
-use std::sync::Arc;
 use neuro::providers::traits::ChatMessage;
 use neuro::providers::{ChatResponse, ConversationMessage, ToolCall};
+use std::sync::Arc;
 
 // ═════════════════════════════════════════════════════════════════════════════
 // E2E smoke tests — full agent turn cycle

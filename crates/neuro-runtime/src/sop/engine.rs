@@ -21,8 +21,8 @@ use super::types::{
 };
 use crate::calendar::{CALENDAR_NO_SHOW_TOPIC, CalendarNoShowEvent};
 use crate::security::{ContentSafety, new_marker_id};
-use serde_json::Value;
 use neuro_config::schema::{ApprovalMode, SopConfig};
+use serde_json::Value;
 
 /// Central SOP orchestrator: loads SOPs, matches triggers, manages run lifecycle.
 pub struct SopEngine {

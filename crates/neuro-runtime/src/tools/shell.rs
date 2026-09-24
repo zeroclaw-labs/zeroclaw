@@ -2,12 +2,12 @@ use crate::platform::RuntimeAdapter;
 use crate::security::SecurityPolicy;
 use crate::security::traits::Sandbox;
 use async_trait::async_trait;
+use neuro_api::platform::is_android;
+use neuro_api::tool::{Tool, ToolResult, with_ephemeral_workspace_warning};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
-use neuro_api::platform::is_android;
-use neuro_api::tool::{Tool, ToolResult, with_ephemeral_workspace_warning};
 
 /// Maximum output size in bytes (1MB).
 const MAX_OUTPUT_BYTES: usize = 1_048_576;

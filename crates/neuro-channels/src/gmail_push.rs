@@ -494,11 +494,8 @@ impl GmailPushChannel {
                     if !self.is_sender_allowed(&sender_email) {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown),
                             &format!("Gmail push: blocked message from {}", sender_email)
                         );
                         continue;
@@ -538,10 +535,7 @@ impl GmailPushChannel {
                     if tx.send(channel_msg).await.is_err() {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            ),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
                             "Gmail push: listener channel closed"
                         );
                         return Ok(());
@@ -564,9 +558,7 @@ impl GmailPushChannel {
 
 impl ::neuro_api::attribution::Attributable for GmailPushChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::GmailPush,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::GmailPush)
     }
     fn alias(&self) -> &str {
         &self.alias

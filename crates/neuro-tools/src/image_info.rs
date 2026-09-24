@@ -1,9 +1,9 @@
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
+use neuro_config::policy::SecurityPolicy;
 use serde_json::json;
 use std::fmt::Write;
 use std::sync::Arc;
-use neuro_api::tool::{Tool, ToolResult};
-use neuro_config::policy::SecurityPolicy;
 
 /// Upper bound on the image file size we will read for metadata extraction.
 ///
@@ -309,10 +309,10 @@ impl Tool for ImageInfoTool {
 mod tests {
     use super::*;
     use crate::wrappers::{PathGuardedTool, RateLimitedTool};
-    use std::path::{Component, Path, PathBuf};
-    use tempfile::TempDir;
     use neuro_config::autonomy::AutonomyLevel;
     use neuro_config::policy::SecurityPolicy;
+    use std::path::{Component, Path, PathBuf};
+    use tempfile::TempDir;
 
     const MINIMAL_PNG: &[u8] = &[
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,

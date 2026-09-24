@@ -1,8 +1,8 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use neuro_config::schema::Config;
 use std::io::Write;
 use std::path::Path;
-use neuro_config::schema::Config;
 
 const DAEMON_STALE_SECONDS: i64 = 30;
 const SCHEDULER_STALE_SECONDS: i64 = 120;
@@ -493,9 +493,7 @@ pub async fn run_configured_models(
     let entries = configured_model_entries(config, provider_override);
 
     if entries.is_empty() {
-        anyhow::bail!(
-            "No configured model_providers — run `neuro quickstart` to set one up first"
-        );
+        anyhow::bail!("No configured model_providers — run `neuro quickstart` to set one up first");
     }
 
     if verify {

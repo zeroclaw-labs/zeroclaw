@@ -1,4 +1,5 @@
 use anyhow::Result;
+use neuro_config::schema::{Config, MqttConfig};
 use serde_json::Value;
 use std::future::Future;
 use std::pin::Pin;
@@ -6,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::{broadcast, watch};
 use tokio_util::sync::CancellationToken;
-use neuro_config::schema::{Config, MqttConfig};
 
 use crate::rpc::context::RpcContext;
 use crate::rpc::tui_identity::TuiRegistry;

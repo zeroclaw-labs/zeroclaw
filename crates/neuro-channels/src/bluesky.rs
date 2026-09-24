@@ -1,9 +1,9 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 
 /// Bluesky channel — polls for mentions via AT Protocol and replies as posts.
 pub struct BlueskyChannel {
@@ -293,9 +293,7 @@ impl BlueskyChannel {
 
 impl ::neuro_api::attribution::Attributable for BlueskyChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::Bluesky,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Bluesky)
     }
     fn alias(&self) -> &str {
         &self.alias

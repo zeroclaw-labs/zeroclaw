@@ -3,10 +3,10 @@
 use crate::agent::agent::{Agent, StreamedTurnError, StreamedTurnSuccess, TurnEvent};
 use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
 use crate::agent::loop_::is_tool_loop_cancelled;
+use neuro_api::model_provider::ConversationMessage;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
-use neuro_api::model_provider::ConversationMessage;
 
 pub enum TurnOutcome {
     Completed {
@@ -406,11 +406,11 @@ mod tests {
         use crate::cost::CostTracker;
         use crate::observability::{NoopObserver, Observer};
         use async_trait::async_trait;
-        use std::collections::HashMap;
         use neuro_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
         use neuro_api::model_provider::ModelProvider;
         use neuro_memory::Memory;
         use neuro_providers::ChatRequest;
+        use std::collections::HashMap;
 
         // Minimal provider that returns a final answer carrying non-zero token
         // usage on the non-streaming `chat` path (the default the engine takes

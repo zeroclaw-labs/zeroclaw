@@ -66,14 +66,14 @@ use axum::{
     response::IntoResponse,
 };
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
 use neuro_api::channel::ChannelApprovalResponse;
 use neuro_runtime::sop::approval::{
     ApprovalDecision as SopApprovalDecision, ApprovalPrincipal as SopApprovalPrincipal,
 };
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Default wall-clock budget for the operator to answer an
 /// `approval_request` frame before the channel auto-denies. Mirrors the
@@ -439,15 +439,11 @@ async fn handle_socket(
                     if cp.msg_type == "connect" {
                         ::neuro_log::record!(DEBUG, ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(::serde_json::json!({"session_id": cp.session_id, "device_name": cp.device_name, "capabilities": cp.capabilities, "cwd": cp.cwd})), "WebSocket connect params received");
                         if let Some(sid) = &cp.session_id {
-                            memory_session_id =
-                                neuro_api::session_keys::sanitize_session_key(sid);
+                            memory_session_id = neuro_api::session_keys::sanitize_session_key(sid);
                             ::neuro_log::record!(
                                 DEBUG,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_attrs(::serde_json::json!({"session_id": sid})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_attrs(::serde_json::json!({"session_id": sid})),
                                 "WebSocket connect session override received"
                             );
                         }
@@ -905,9 +901,7 @@ fn has_assistant_chat_message(messages: &[neuro_providers::ConversationMessage])
     })
 }
 
-fn needs_onboarding_ws_error(
-    config: &neuro_config::schema::Config,
-) -> Option<serde_json::Value> {
+fn needs_onboarding_ws_error(config: &neuro_config::schema::Config) -> Option<serde_json::Value> {
     let model = config.resolve_default_model().unwrap_or_default();
     crate::needs_quickstart_for(&model)?;
     Some(serde_json::json!({
@@ -1338,8 +1332,7 @@ async fn process_chat_message(
                             } else {
                                 format!("{accumulated_text}\n\n{marker}")
                             };
-                            let assistant_msg =
-                                neuro_providers::ChatMessage::assistant(&truncated);
+                            let assistant_msg = neuro_providers::ChatMessage::assistant(&truncated);
                             // Re-check before the raw append — the user can
                             // delete the session between the outer check and
                             // here; `persist_conversation_messages` already
@@ -1437,11 +1430,8 @@ async fn process_chat_message(
                         {
                             ::neuro_log::record!(
                                 DEBUG,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                                 "WS memory consolidation skipped"
                             );
                         }
@@ -1746,9 +1736,9 @@ mod tests {
 
     #[tokio::test]
     async fn ws_memory_resolution_honors_agent_backend_none_over_install_backend() {
-        use tempfile::TempDir;
         use neuro_config::multi_agent::MemoryBackendKind;
         use neuro_config::schema::{AliasedAgentConfig, Config};
+        use tempfile::TempDir;
 
         let tmp = TempDir::new().unwrap();
         let mut config = Config {
@@ -1870,8 +1860,8 @@ mod tests {
 
     #[test]
     fn resolve_ws_session_cwd_defaults_to_agent_workspace_without_request() {
-        use tempfile::TempDir;
         use neuro_config::schema::{AliasedAgentConfig, Config};
+        use tempfile::TempDir;
 
         let tmp = TempDir::new().unwrap();
         let mut config = Config {
@@ -1895,8 +1885,8 @@ mod tests {
 
     #[test]
     fn resolve_ws_session_cwd_keeps_requested_cwd_strict() {
-        use tempfile::TempDir;
         use neuro_config::schema::{AliasedAgentConfig, Config};
+        use tempfile::TempDir;
 
         let tmp = TempDir::new().unwrap();
         let mut config = Config {

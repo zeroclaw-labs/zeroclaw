@@ -8,8 +8,8 @@
 //! competitive feature parity across all supported platforms.
 
 use async_trait::async_trait;
-use std::sync::{Arc, Mutex};
 use neuro::channels::{Channel, ChannelMessage, SendMessage};
+use std::sync::{Arc, Mutex};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Matrix test channel — records all trait method calls for assertion
@@ -108,9 +108,7 @@ impl MatrixTestChannel {
 
 impl ::neuro_api::attribution::Attributable for MatrixTestChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::Webhook,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
     }
     fn alias(&self) -> &str {
         "test"
@@ -1391,9 +1389,7 @@ struct MinimalChannel;
 
 impl ::neuro_api::attribution::Attributable for MinimalChannel {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Channel(
-            ::neuro_api::attribution::ChannelKind::Webhook,
-        )
+        ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Webhook)
     }
     fn alias(&self) -> &str {
         "minimal"

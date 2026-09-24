@@ -772,9 +772,9 @@ mod tests {
     use crate::api::test_state;
     use axum::Json;
     use http_body_util::BodyExt;
-    use std::sync::Arc;
     use neuro_config::pairing::PairingGuard;
     use neuro_config::schema::Config;
+    use std::sync::Arc;
 
     /// Build an `AppState` whose device-registry points at a non-existent
     /// path so every SQLite write fails. Pairing enabled so a freshly

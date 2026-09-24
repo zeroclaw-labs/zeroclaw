@@ -63,6 +63,7 @@ pub struct DeferredMcpToolSet {
 impl DeferredMcpToolSet {
     /// Build the set from a connected [`McpRegistry`].
     pub async fn from_registry(registry: Arc<McpRegistry>) -> Self {
+        registry.prime().await;
         let names = registry.tool_names();
         let mut stubs = Vec::with_capacity(names.len());
         for name in names {
@@ -310,9 +311,7 @@ mod tests {
         struct FakeTool;
         impl ::neuro_api::attribution::Attributable for FakeTool {
             fn role(&self) -> ::neuro_api::attribution::Role {
-                ::neuro_api::attribution::Role::Tool(
-                    ::neuro_api::attribution::ToolKind::Plugin,
-                )
+                ::neuro_api::attribution::Role::Tool(::neuro_api::attribution::ToolKind::Plugin)
             }
             fn alias(&self) -> &str {
                 <Self as Tool>::name(self)
@@ -354,9 +353,7 @@ mod tests {
         struct FakeTool;
         impl ::neuro_api::attribution::Attributable for FakeTool {
             fn role(&self) -> ::neuro_api::attribution::Role {
-                ::neuro_api::attribution::Role::Tool(
-                    ::neuro_api::attribution::ToolKind::Plugin,
-                )
+                ::neuro_api::attribution::Role::Tool(::neuro_api::attribution::ToolKind::Plugin)
             }
             fn alias(&self) -> &str {
                 <Self as Tool>::name(self)
@@ -395,9 +392,7 @@ mod tests {
         struct FakeTool(&'static str);
         impl ::neuro_api::attribution::Attributable for FakeTool {
             fn role(&self) -> ::neuro_api::attribution::Role {
-                ::neuro_api::attribution::Role::Tool(
-                    ::neuro_api::attribution::ToolKind::Plugin,
-                )
+                ::neuro_api::attribution::Role::Tool(::neuro_api::attribution::ToolKind::Plugin)
             }
             fn alias(&self) -> &str {
                 <Self as Tool>::name(self)

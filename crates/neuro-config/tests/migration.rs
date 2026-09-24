@@ -2035,9 +2035,9 @@ fn v3_channel_types_covers_every_typed_channel_slot() {
     // ChannelsConfig must appear in V3_CHANNEL_TYPES (or be intentionally
     // folded into a sibling type — today only `feishu` qualifies, since
     // V2 `[channels.feishu]` is migrated to `[channels.lark.feishu]`).
-    use std::collections::HashSet;
     use neuro_config::schema::Config;
     use neuro_config::schema::v2::V3_CHANNEL_TYPES;
+    use std::collections::HashSet;
 
     let listed: HashSet<&str> = V3_CHANNEL_TYPES.iter().copied().collect();
 

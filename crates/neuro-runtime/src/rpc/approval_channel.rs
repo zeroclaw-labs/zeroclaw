@@ -276,10 +276,10 @@ impl RpcApprovalChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use tokio::sync::mpsc;
     use neuro_api::channel::{ChannelApprovalRequest, ChannelApprovalResponse};
     use neuro_api::jsonrpc::RpcOutbound;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
 
     fn make_rpc() -> (Arc<RpcOutbound>, mpsc::Receiver<String>) {
         let (tx, rx) = mpsc::channel::<String>(16);

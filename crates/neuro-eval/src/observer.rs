@@ -5,8 +5,8 @@
 //! harness observes them without touching the agent. It is the Phase 0 seed of
 //! the richer run-record capture used by later phases.
 
-use std::sync::Mutex;
 use neuro_api::observability_traits::{Observer, ObserverEvent, ObserverMetric};
+use std::sync::Mutex;
 
 /// Captures `(tool_name, success)` for each dispatched tool call and accumulates
 /// reported token usage across the run.
@@ -85,8 +85,8 @@ impl Observer for RecordingObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
     use neuro_api::observability_traits::{Observer, ObserverEvent};
+    use std::time::Duration;
 
     fn tool_call_event(tool: &str, success: bool) -> ObserverEvent {
         ObserverEvent::ToolCall {

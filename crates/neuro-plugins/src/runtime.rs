@@ -6,6 +6,7 @@ use crate::component::bindings::tool::ToolPlugin;
 use crate::component::bindings::tool::exports::neuro::plugin::tool::ToolResult as WitToolResult;
 use crate::component::{PluginState, call_plugin, engine, load_component, wt};
 use anyhow::{Context, Result};
+use neuro_api::tool::ToolResult;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -13,7 +14,6 @@ use std::sync::OnceLock;
 use tokio::sync::Mutex;
 use wasmtime::Store;
 use wasmtime::component::Linker;
-use neuro_api::tool::ToolResult;
 
 /// Tool metadata read from a plugin's exported `tool` interface.
 #[derive(Debug)]

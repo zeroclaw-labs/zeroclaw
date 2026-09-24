@@ -98,12 +98,9 @@ pub async fn handle_locales_fetch(
                     None => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Reject
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({ "catalog": name })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({ "catalog": name })),
                             "locales/fetch rejected: unknown catalog"
                         );
                         return Err(rpc_err(INVALID_PARAMS, format!("unknown catalog '{name}'")));
@@ -142,12 +139,9 @@ pub async fn handle_locales_fetch(
                     Err(e) => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({ "catalog": name, "url": url })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({ "catalog": name, "url": url })),
                             "locales/fetch network error"
                         );
                         return Err(rpc_err(INTERNAL_ERROR, e.to_string()));
@@ -237,8 +231,8 @@ mod tests {
     //! arbitrary host or path. Lock the boundaries down.
 
     use super::*;
-    use serde_json::json;
     use neuro_api::jsonrpc::LocalesFetchRequest;
+    use serde_json::json;
 
     /// Pick a known locale from the embedded registry. Tests should
     /// never hardcode `en` — if the registry is ever trimmed, the

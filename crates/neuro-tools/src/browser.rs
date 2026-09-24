@@ -8,6 +8,8 @@
 use crate::helpers::domain_guard;
 use anyhow::Context;
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
+use neuro_config::policy::SecurityPolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::net::ToSocketAddrs;
@@ -15,8 +17,6 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
-use neuro_api::tool::{Tool, ToolResult};
-use neuro_config::policy::SecurityPolicy;
 
 /// Computer-use sidecar settings.
 #[derive(Clone)]

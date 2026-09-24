@@ -26,9 +26,9 @@ pub use verbose::VerboseObserver;
 use std::any::Any;
 use std::sync::{Arc, OnceLock};
 
+use neuro_config::schema::{ObservabilityBackend, ObservabilityConfig};
 use parking_lot::RwLock;
 use traits::ObserverMetric;
-use neuro_config::schema::{ObservabilityBackend, ObservabilityConfig};
 
 /// Process-wide broadcast hook installed by long-running subsystems (today: the
 /// gateway) so that events emitted by observers built in *other* subsystems —

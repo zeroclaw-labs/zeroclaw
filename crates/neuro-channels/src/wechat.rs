@@ -8,15 +8,15 @@ use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyInit, block_padding::Pkcs
 use anyhow::Context;
 use async_trait::async_trait;
 use base64::Engine;
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
+use neuro_config::schema::Config;
+use neuro_runtime::i18n;
+use neuro_runtime::security::pairing::PairingGuard;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
-use neuro_config::schema::Config;
-use neuro_runtime::i18n;
-use neuro_runtime::security::pairing::PairingGuard;
 
 const DEFAULT_API_BASE_URL: &str = "https://ilinkai.weixin.qq.com";
 const CDN_BASE_URL: &str = "https://novac2c.cdn.weixin.qq.com/c2c";
@@ -1632,11 +1632,8 @@ impl WeChatChannel {
                     Ok(Err(e)) => {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "QR poll error"
                         );
                         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1653,11 +1650,8 @@ impl WeChatChannel {
                     Err(e) => {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "QR poll parse error"
                         );
                         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1717,11 +1711,8 @@ impl WeChatChannel {
                     other => {
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"other": other})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"other": other})),
                             "QR status"
                         );
                     }
@@ -1941,11 +1932,8 @@ impl WeChatChannel {
                         let _ = self.send_text(from_user_id, &reply, ctx.as_deref()).await;
                         ::neuro_log::record!(
                             INFO,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"from_user_id": from_user_id})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"from_user_id": from_user_id})),
                             "user bound via pairing code"
                         );
                     }
@@ -1957,12 +1945,9 @@ impl WeChatChannel {
                     Err(e) => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "pairing error"
                         );
                     }
@@ -2064,12 +2049,9 @@ impl Channel for WeChatChannel {
                     if let Err(e) = self.ensure_logged_in().await {
                         ::neuro_log::record!(
                             ERROR,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Fail
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "re-login failed"
                         );
                         tokio::time::sleep(BACKOFF_DELAY).await;
@@ -2173,12 +2155,9 @@ impl Channel for WeChatChannel {
                     if let Err(e) = self.ensure_logged_in().await {
                         ::neuro_log::record!(
                             ERROR,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Fail
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                             "re-login after session expiry failed"
                         );
                     }

@@ -1,12 +1,12 @@
 use crate::helpers::domain_guard;
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use serde_json::json;
-use std::sync::Arc;
-use std::time::Duration;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::schema::FirecrawlConfig;
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
 
 /// Minimum body length to consider a standard fetch successful.
 /// Bodies shorter than this are treated as JS-only pages that need Firecrawl.

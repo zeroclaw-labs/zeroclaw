@@ -1,9 +1,9 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use neuro_api::model_provider::ChatMessage;
+use neuro_config::schema::{MultimodalConfig, build_runtime_proxy_client_with_timeouts};
 use reqwest::Client;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use neuro_api::model_provider::ChatMessage;
-use neuro_config::schema::{MultimodalConfig, build_runtime_proxy_client_with_timeouts};
 
 const IMAGE_MARKER_PREFIX: &str = "[IMAGE:";
 // MIME types we will inline for vision providers. Deliberately excludes
@@ -621,13 +621,14 @@ async fn prepare_messages_inner(
         if after < before {
             ::neuro_log::record!(
                 INFO,
-                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                    .with_attrs(::serde_json::json!({
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                    ::serde_json::json!({
                         "max_image_turns": config.max_image_turns,
                         "images_before": before,
                         "images_after": after,
                         "images_dropped": before - after,
-                    })),
+                    })
+                ),
                 "multimodal: age-trimmed old images from conversation history"
             );
         }

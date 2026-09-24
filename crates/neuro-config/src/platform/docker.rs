@@ -1,7 +1,7 @@
 use crate::schema::DockerRuntimeConfig;
 use anyhow::{Context, Result};
-use std::path::{Path, PathBuf};
 use neuro_api::runtime_traits::RuntimeAdapter;
+use std::path::{Path, PathBuf};
 
 /// Docker runtime with lightweight container isolation.
 #[derive(Debug, Clone)]

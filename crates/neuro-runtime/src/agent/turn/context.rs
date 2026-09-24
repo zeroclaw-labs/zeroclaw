@@ -4,11 +4,11 @@ use super::events::DraftEvent;
 use crate::approval::ApprovalManager;
 use crate::hooks::HookRunner;
 use crate::observability::Observer;
-use tokio::sync::mpsc::Sender;
-use tokio_util::sync::CancellationToken;
 use neuro_api::agent::TurnEvent;
 use neuro_api::channel::Channel;
 use neuro_config::schema::PacingConfig;
+use tokio::sync::mpsc::Sender;
+use tokio_util::sync::CancellationToken;
 
 /// Shared references threaded through the turn step functions.
 ///

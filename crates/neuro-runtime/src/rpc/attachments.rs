@@ -433,11 +433,9 @@ mod tests {
     }
     impl neuro_api::attribution::Attributable for StubProvider {
         fn role(&self) -> neuro_api::attribution::Role {
-            neuro_api::attribution::Role::Provider(
-                neuro_api::attribution::ProviderKind::Model(
-                    neuro_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
+            neuro_api::attribution::Role::Provider(neuro_api::attribution::ProviderKind::Model(
+                neuro_api::attribution::ModelProviderKind::Custom,
+            ))
         }
         fn alias(&self) -> &str {
             "stub"

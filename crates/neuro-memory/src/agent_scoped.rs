@@ -486,9 +486,7 @@ impl Memory for AgentScopedMemory {
 
 impl ::neuro_api::attribution::Attributable for AgentScopedMemory {
     fn role(&self) -> ::neuro_api::attribution::Role {
-        ::neuro_api::attribution::Role::Memory(
-            ::neuro_api::attribution::MemoryKind::AgentScoped,
-        )
+        ::neuro_api::attribution::Role::Memory(::neuro_api::attribution::MemoryKind::AgentScoped)
     }
     fn alias(&self) -> &str {
         &self.agent_id

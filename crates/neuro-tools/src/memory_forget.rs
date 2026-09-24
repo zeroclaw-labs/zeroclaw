@@ -1,10 +1,10 @@
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::policy::ToolOperation;
 use neuro_memory::Memory;
+use serde_json::json;
+use std::sync::Arc;
 
 /// Let the agent forget/delete a memory entry
 pub struct MemoryForgetTool {
@@ -87,10 +87,10 @@ impl Tool for MemoryForgetTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
     use neuro_config::autonomy::AutonomyLevel;
     use neuro_config::policy::SecurityPolicy;
     use neuro_memory::{MemoryCategory, SqliteMemory};
+    use tempfile::TempDir;
 
     fn test_security() -> Arc<SecurityPolicy> {
         Arc::new(SecurityPolicy::default())

@@ -6,10 +6,10 @@
 
 use super::report_templates;
 use async_trait::async_trait;
+use neuro_api::tool::{Tool, ToolResult};
 use serde_json::json;
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use neuro_api::tool::{Tool, ToolResult};
 
 /// Project intelligence tool for consulting project management.
 ///

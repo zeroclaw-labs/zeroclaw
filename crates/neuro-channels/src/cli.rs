@@ -1,7 +1,7 @@
 use async_trait::async_trait;
+use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 use tokio::io::{self, AsyncBufReadExt, BufReader};
 use uuid::Uuid;
-use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
 
 /// CLI channel — stdin/stdout, always available, zero deps
 pub struct CliChannel {

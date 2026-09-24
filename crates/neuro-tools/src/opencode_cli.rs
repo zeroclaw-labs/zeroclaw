@@ -1,12 +1,12 @@
 use async_trait::async_trait;
-use serde_json::json;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::process::Command;
 use neuro_api::tool::{Tool, ToolResult};
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::policy::ToolOperation;
 use neuro_config::schema::OpenCodeCliConfig;
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::process::Command;
 
 /// Environment variables safe to pass through to the `opencode` subprocess.
 const SAFE_ENV_VARS: &[&str] = &[

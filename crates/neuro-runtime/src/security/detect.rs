@@ -1,9 +1,9 @@
 //! Auto-detection of available security features
 
 use crate::security::traits::Sandbox;
+use neuro_config::schema::{SandboxBackend, SandboxConfig};
 use std::path::Path;
 use std::sync::Arc;
-use neuro_config::schema::{SandboxBackend, SandboxConfig};
 
 const NOOP_DESCRIPTION: &str = "No sandboxing (application-layer security only)";
 const LANDLOCK_DESCRIPTION: &str = "Linux kernel LSM sandboxing (filesystem access control)";

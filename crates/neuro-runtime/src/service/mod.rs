@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail};
+use neuro_config::schema::Config;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
-use neuro_config::schema::Config;
 
 const SERVICE_LABEL: &str = "com.neuro.daemon";
 const WINDOWS_TASK_NAME: &str = "Neuro Daemon";
@@ -751,11 +751,8 @@ mod homebrew_tests {
 
         let opt_parent = prefix.join("opt");
         std::fs::create_dir_all(&opt_parent).expect("create opt dir");
-        std::os::unix::fs::symlink(
-            prefix.join("Cellar/neuro/1.2.3"),
-            opt_parent.join("neuro"),
-        )
-        .expect("create opt symlink");
+        std::os::unix::fs::symlink(prefix.join("Cellar/neuro/1.2.3"), opt_parent.join("neuro"))
+            .expect("create opt symlink");
 
         let expected_prefix = prefix
             .canonicalize()
@@ -2145,8 +2142,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn openrc_writability_probe_prefers_runuser_when_available() {
-        let (program, args) =
-            build_openrc_writability_probe_command(Path::new("/etc/neuro"), true);
+        let (program, args) = build_openrc_writability_probe_command(Path::new("/etc/neuro"), true);
         assert_eq!(program, "runuser");
         assert_eq!(
             args,

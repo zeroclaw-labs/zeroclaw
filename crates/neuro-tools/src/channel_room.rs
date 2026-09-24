@@ -6,14 +6,14 @@
 
 use crate::ask_user::ChannelMapHandle;
 use async_trait::async_trait;
+use neuro_api::channel::{Channel, RoomCreationOptions, RoomVisibility};
+use neuro_api::tool::{Tool, ToolResult};
+use neuro_config::policy::{SecurityPolicy, ToolOperation};
 use serde_json::json;
 use std::{
     str::FromStr,
     sync::{Arc, OnceLock},
 };
-use neuro_api::channel::{Channel, RoomCreationOptions, RoomVisibility};
-use neuro_api::tool::{Tool, ToolResult};
-use neuro_config::policy::{SecurityPolicy, ToolOperation};
 
 const TOOL_DESCRIPTION_KEY: &str = "tool-channel-room";
 static TOOL_DESCRIPTION: OnceLock<String> = OnceLock::new();
@@ -331,11 +331,11 @@ fn tool_msg_with_args(key: &str, args: &[(&str, &str)]) -> String {
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    use neuro_api::channel::{ChannelMessage, SendMessage};
     use parking_lot::Mutex;
     use parking_lot::RwLock;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use neuro_api::channel::{ChannelMessage, SendMessage};
 
     struct MockChannel {
         created: AtomicUsize,
@@ -366,9 +366,7 @@ mod tests {
 
     impl ::neuro_api::attribution::Attributable for MockChannel {
         fn role(&self) -> ::neuro_api::attribution::Role {
-            ::neuro_api::attribution::Role::Channel(
-                ::neuro_api::attribution::ChannelKind::Matrix,
-            )
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Matrix)
         }
         fn alias(&self) -> &str {
             "test"

@@ -1,12 +1,12 @@
 use async_trait::async_trait;
+use neuro_api::channel::{
+    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
+};
 use regex::Regex;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::{Mutex, oneshot};
 use uuid::Uuid;
-use neuro_api::channel::{
-    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
-};
 
 /// Module-level `pending_approvals` map shared across every
 /// `Arc<WhatsAppChannel>` regardless of who constructs it.
@@ -147,14 +147,11 @@ impl WhatsAppChannel {
                     Err(e) => {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(
-                                ::serde_json::json!({"trimmed": trimmed, "e": e.to_string()})
-                            ),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(
+                                    ::serde_json::json!({"trimmed": trimmed, "e": e.to_string()})
+                                ),
                             "ignoring invalid mention_pattern"
                         );
                         None
@@ -265,12 +262,11 @@ impl WhatsAppChannel {
                     if !self.is_number_allowed(&normalized_from) {
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Unknown)
-                            .with_attrs(::serde_json::json!({"normalized_from": normalized_from})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                                .with_attrs(
+                                    ::serde_json::json!({"normalized_from": normalized_from})
+                                ),
                             "ignoring message from unauthorized number: . Add to channels.whatsapp.allowed_numbers in config.toml, or run `neuro config set channels.whatsapp.allowed-numbers='[\"<msisdn>\"]'`."
                         );
                         continue;
@@ -287,11 +283,8 @@ impl WhatsAppChannel {
                         // Could be image, audio, etc. — skip for now
                         ::neuro_log::record!(
                             DEBUG,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Note
-                            )
-                            .with_attrs(::serde_json::json!({"from": from})),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_attrs(::serde_json::json!({"from": from})),
                             "skipping non-text message from"
                         );
                         continue;
@@ -316,11 +309,8 @@ impl WhatsAppChannel {
                         None => {
                             ::neuro_log::record!(
                                 DEBUG,
-                                ::neuro_log::Event::new(
-                                    module_path!(),
-                                    ::neuro_log::Action::Note
-                                )
-                                .with_attrs(::serde_json::json!({"from": from})),
+                                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                    .with_attrs(::serde_json::json!({"from": from})),
                                 "message from did not match mention patterns, dropping"
                             );
                             continue;
@@ -1669,8 +1659,7 @@ mod tests {
 
     #[test]
     fn whatsapp_compile_skips_empty_patterns() {
-        let patterns =
-            WhatsAppChannel::compile_mention_patterns(&["@?Neuro".into(), "  ".into()]);
+        let patterns = WhatsAppChannel::compile_mention_patterns(&["@?Neuro".into(), "  ".into()]);
         assert_eq!(patterns.len(), 1);
     }
 
@@ -1694,10 +1683,7 @@ mod tests {
     #[test]
     fn whatsapp_text_matches_name_only() {
         let pats = WhatsAppChannel::compile_mention_patterns(&["@?Neuro".into()]);
-        assert!(WhatsAppChannel::text_matches_patterns(
-            &pats,
-            "Hello Neuro"
-        ));
+        assert!(WhatsAppChannel::text_matches_patterns(&pats, "Hello Neuro"));
     }
 
     #[test]
@@ -1707,10 +1693,7 @@ mod tests {
             &pats,
             "Hello @neuro"
         ));
-        assert!(WhatsAppChannel::text_matches_patterns(
-            &pats,
-            "Hello NEURO"
-        ));
+        assert!(WhatsAppChannel::text_matches_patterns(&pats, "Hello NEURO"));
     }
 
     #[test]

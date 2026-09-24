@@ -13,6 +13,11 @@ use crate::component::bindings::channel::exports::neuro::plugin::channel::{
 use crate::component::{PluginState, call_plugin, engine, load_component, wt};
 use anyhow::Result;
 use async_trait::async_trait;
+use neuro_api::attribution::{Attributable, ChannelKind, Role};
+use neuro_api::channel::{
+    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
+};
+use neuro_api::media::MediaAttachment;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,11 +25,6 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 use wasmtime::Store;
 use wasmtime::component::Linker;
-use neuro_api::attribution::{Attributable, ChannelKind, Role};
-use neuro_api::channel::{
-    Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
-};
-use neuro_api::media::MediaAttachment;
 
 /// A channel backed by a WIT component-model plugin.
 pub struct WasmChannel {
@@ -258,15 +258,12 @@ impl Channel for WasmChannel {
                         mark_poll_healthy(&poll_healthy, false);
                         ::neuro_log::record!(
                             WARN,
-                            ::neuro_log::Event::new(
-                                module_path!(),
-                                ::neuro_log::Action::Inbound
-                            )
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({
-                                "channel_alias": channel_name,
-                                "error": format!("{e:#}"),
-                            })),
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Inbound)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "channel_alias": channel_name,
+                                    "error": format!("{e:#}"),
+                                })),
                             "channel plugin poll-message trapped; backing off"
                         );
                         tokio::time::sleep(backoff).await;
