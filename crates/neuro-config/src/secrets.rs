@@ -106,6 +106,35 @@ impl SecretStore {
         }
     }
 
+    /// Resolve a secret for use: decrypt it if it is encrypted, otherwise
+    /// return it unchanged.
+    ///
+    /// This is the **single entry point** every consumer of a `#[secret]`
+    /// config field must go through before handing the value to a runtime
+    /// handle (channel token, provider API key, webhook secret, …). It is
+    /// the only place that decides what "encrypted" means — see
+    /// [`Self::is_encrypted`] for the prefix set (`enc2:`, legacy `enc:`,
+    /// `op://`).
+    ///
+    /// Why this exists: `Config::load_or_init` decrypts every `#[secret]`
+    /// field in place, but a `Config` that reaches a runtime constructor by
+    /// any other route (a caller-supplied clone, a snapshot, a test fixture)
+    /// still carries ciphertext. Passing that ciphertext into a channel
+    /// handle produces a silent auth failure — e.g. Telegram's
+    /// `bot/enc2:…/getMe` returns HTTP 404 with no hint that the token was
+    /// never decrypted. Resolving at the point of use makes the handle
+    /// correct regardless of which route the `Config` took.
+    ///
+    /// Idempotent: plaintext passes through, so calling it on an
+    /// already-decrypted value is a no-op.
+    pub fn decrypt_if_encrypted(&self, value: &str) -> Result<String> {
+        if Self::is_encrypted(value) {
+            self.decrypt(value)
+        } else {
+            Ok(value.to_string())
+        }
+    }
+
     /// Decrypt a secret and return a migrated `enc2:` value if the input used legacy `enc:` format.
     ///
     /// Returns `(plaintext, Some(new_enc2_value))` if migration occurred, or
@@ -556,6 +585,97 @@ mod tests {
 
         let decrypted = store.decrypt(&encrypted).unwrap();
         assert_eq!(decrypted, secret, "Roundtrip must preserve original");
+    }
+
+    // ── decrypt_if_encrypted: the single "resolve for use" entry point ──
+
+    #[test]
+    fn decrypt_if_encrypted_roundtrips_enc2() {
+        let tmp = TempDir::new().unwrap();
+        let store = SecretStore::new(tmp.path(), true);
+        let secret = "123456:AAH-telegram-bot-token";
+
+        let encrypted = store.encrypt(secret).unwrap();
+        assert!(encrypted.starts_with("enc2:"));
+
+        let resolved = store.decrypt_if_encrypted(&encrypted).unwrap();
+        assert_eq!(
+            resolved, secret,
+            "an enc2: value must come back as plaintext"
+        );
+    }
+
+    #[test]
+    fn decrypt_if_encrypted_passes_plaintext_through() {
+        let tmp = TempDir::new().unwrap();
+        let store = SecretStore::new(tmp.path(), true);
+
+        // Idempotence: a value that already went through `load_or_init`'s
+        // decrypt pass must survive a second resolution unchanged.
+        let resolved = store.decrypt_if_encrypted("plain-token").unwrap();
+        assert_eq!(resolved, "plain-token");
+    }
+
+    #[test]
+    fn decrypt_if_encrypted_passes_empty_through() {
+        let tmp = TempDir::new().unwrap();
+        let store = SecretStore::new(tmp.path(), true);
+        assert_eq!(store.decrypt_if_encrypted("").unwrap(), "");
+    }
+
+    #[test]
+    fn decrypt_if_encrypted_migrates_legacy_enc_prefix() {
+        let tmp = TempDir::new().unwrap();
+        let store = SecretStore::new(tmp.path(), true);
+        let secret = "legacy-xor-secret";
+
+        // Build a legacy `enc:` value the same way the migration path does.
+        let key = store.load_or_create_key().unwrap();
+        let legacy = format!("enc:{}", hex_encode(&xor_cipher(secret.as_bytes(), &key)));
+
+        let resolved = store.decrypt_if_encrypted(&legacy).unwrap();
+        assert_eq!(
+            resolved, secret,
+            "legacy enc: values must still resolve (backward compatibility)"
+        );
+    }
+
+    #[test]
+    fn decrypt_if_encrypted_errors_on_wrong_key() {
+        let tmp_a = TempDir::new().unwrap();
+        let tmp_b = TempDir::new().unwrap();
+        let store_a = SecretStore::new(tmp_a.path(), true);
+        let store_b = SecretStore::new(tmp_b.path(), true);
+
+        let encrypted = store_a.encrypt("secret-under-key-a").unwrap();
+        // A different key directory cannot decrypt — the error must surface,
+        // not silently return the ciphertext.
+        assert!(
+            store_b.decrypt_if_encrypted(&encrypted).is_err(),
+            "wrong .secret_key must be a hard error, never a silent passthrough"
+        );
+    }
+
+    #[test]
+    fn decrypt_if_encrypted_agrees_with_is_encrypted() {
+        let tmp = TempDir::new().unwrap();
+        let store = SecretStore::new(tmp.path(), true);
+
+        // The prefix set is owned by `is_encrypted`; `decrypt_if_encrypted`
+        // must not carry its own copy of that knowledge.
+        for value in ["plain", "enc2:deadbeef", "enc:deadbeef", "op://vault/item"] {
+            let encrypted = SecretStore::is_encrypted(value);
+            let result = store.decrypt_if_encrypted(value);
+            if !encrypted {
+                assert_eq!(result.unwrap(), value, "plaintext must pass through");
+            } else {
+                // Encrypted-shaped input either decrypts or errors — it must
+                // never come back verbatim as if it were plaintext.
+                if let Ok(out) = result {
+                    assert_ne!(out, value, "encrypted-shaped input must be transformed");
+                }
+            }
+        }
     }
 
     #[test]

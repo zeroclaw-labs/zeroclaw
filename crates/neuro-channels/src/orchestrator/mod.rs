@@ -6618,6 +6618,35 @@ fn one_shot_channel_workspace_dir(config: &Config, channel_type: &str, alias: &s
     config.channel_workspace_dir(&format!("{channel_type}.{alias}"))
 }
 
+/// Resolve a `#[secret]` channel config field into the plaintext value a
+/// channel handle needs.
+///
+/// Every channel constructor below receives its credential through this
+/// function — never a raw `cfg.<secret_field>.clone()`. `Config` reaches
+/// these builders by several routes (`Config::load_or_init`, a
+/// caller-supplied clone in `send_channel_message`, a reload snapshot), and
+/// only some of them decrypt. Resolving here makes the handle correct on
+/// every route; skipping it ships ciphertext into the channel and the
+/// platform rejects it with an opaque auth error (Telegram answers
+/// `bot/enc2:…/getMe` with HTTP 404).
+///
+/// The store is built from the canonical locations — `config.config_path`'s
+/// parent directory and `config.secrets.encrypt` — so there is no second
+/// copy of either the key path or the encryption toggle.
+fn resolve_channel_secret(config: &Config, raw: &str) -> Result<String> {
+    let neuro_dir = config
+        .config_path
+        .parent()
+        .context("config_path has no parent directory")?;
+    let store = neuro_config::secrets::SecretStore::new(neuro_dir, config.secrets.encrypt);
+    store.decrypt_if_encrypted(raw).with_context(|| {
+        format!(
+            "failed to resolve channel secret at {}",
+            config.config_path.display()
+        )
+    })
+}
+
 /// Build a single channel instance by config section name (e.g. "telegram").
 fn build_channel_by_id(
     config_arc: &Arc<RwLock<Config>>,
@@ -6648,7 +6677,7 @@ fn build_channel_by_id(
             };
             Ok(Arc::new(
                 TelegramChannel::new(
-                    tg.bot_token.clone(),
+                    resolve_channel_secret(&config, &tg.bot_token)?,
                     alias.clone(),
                     peer_resolver,
                     tg.mention_only,
@@ -6684,7 +6713,7 @@ fn build_channel_by_id(
             let workspace_dir = one_shot_channel_workspace_dir(&config, "discord", &alias);
             Ok(Arc::new(
                 DiscordChannel::new(
-                    dc.bot_token.clone(),
+                    resolve_channel_secret(&config, &dc.bot_token)?,
                     dc.guild_ids.clone(),
                     alias,
                     peer_resolver,
@@ -6730,10 +6759,18 @@ fn build_channel_by_id(
                      NEURO_SLACK_BOT_TOKEN / SLACK_BOT_TOKEN environment variable."
                 )
             })?;
+            // `resolved_bot_token` / `resolved_app_token` return the raw
+            // configured value, which may be `enc2:` ciphertext — resolve
+            // before it reaches the channel.
+            let bot_token = resolve_channel_secret(&config, &bot_token)?;
+            let app_token = match sl.resolved_app_token() {
+                Some(t) => Some(resolve_channel_secret(&config, &t)?),
+                None => None,
+            };
             Ok(Arc::new(
                 SlackChannel::new(
                     bot_token,
-                    sl.resolved_app_token(),
+                    app_token,
                     sl.channel_ids.clone(),
                     alias,
                     peer_resolver,
@@ -6766,9 +6803,9 @@ fn build_channel_by_id(
             Ok(Arc::new(
                 MattermostChannel::new(
                     mm.url.clone(),
-                    mm.bot_token.clone(),
+                    resolve_channel_secret(&config, &mm.bot_token)?,
                     mm.login_id.clone(),
-                    mm.password.clone(),
+                    resolve_channel_secret(&config, mm.password.as_deref().unwrap_or_default())?,
                     mm.channel_ids.clone(),
                     alias,
                     peer_resolver,
@@ -6831,8 +6868,23 @@ fn build_channel_by_id(
                 };
                 let ack = mx.ack_reactions.unwrap_or(config.channels.ack_reactions);
                 let workspace_dir = one_shot_channel_workspace_dir(&config, "matrix", &alias);
+                // `MatrixChannel::new` reads `access_token` / `recovery_key` /
+                // `password` off the struct — resolve them first.
+                let mut mx_resolved = mx.clone();
+                mx_resolved.access_token = match mx.access_token.as_deref() {
+                    Some(v) => Some(resolve_channel_secret(&config, v)?),
+                    None => None,
+                };
+                mx_resolved.recovery_key = match mx.recovery_key.as_deref() {
+                    Some(v) => Some(resolve_channel_secret(&config, v)?),
+                    None => None,
+                };
+                mx_resolved.password = match mx.password.as_deref() {
+                    Some(v) => Some(resolve_channel_secret(&config, v)?),
+                    None => None,
+                };
                 Ok(Arc::new(
-                    MatrixChannel::new(mx.clone(), alias, peer_resolver, state_dir)?
+                    MatrixChannel::new(mx_resolved, alias, peer_resolver, state_dir)?
                         .with_transcription(config.transcription.clone())
                         .with_workspace_dir(workspace_dir)
                         .with_ack_reactions(ack),
@@ -6901,7 +6953,7 @@ fn build_channel_by_id(
             };
             Ok(Arc::new(QQChannel::new(
                 qq.app_id.clone(),
-                qq.app_secret.clone(),
+                resolve_channel_secret(&config, &qq.app_secret)?,
                 alias,
                 peer_resolver,
             )))
@@ -6924,8 +6976,25 @@ fn build_channel_by_id(
                     let alias = alias.clone();
                     Arc::new(move || cfg_arc.read().channel_external_peers("lark", &alias))
                 };
+                // `LarkChannel::from_config` reads `app_secret` /
+                // `encrypt_key` / `verification_token` straight off the
+                // struct, so the secrets must already be plaintext by the
+                // time it sees them. Resolve into a local copy rather than
+                // teaching the channel crate about `SecretStore` — the
+                // store's key path and encryption toggle live on `Config`,
+                // which the channel crate has no handle on.
+                let mut lk_resolved = lk.clone();
+                lk_resolved.app_secret = resolve_channel_secret(&config, &lk.app_secret)?;
+                lk_resolved.encrypt_key = match lk.encrypt_key.as_deref() {
+                    Some(v) => Some(resolve_channel_secret(&config, v)?),
+                    None => None,
+                };
+                lk_resolved.verification_token = match lk.verification_token.as_deref() {
+                    Some(v) => Some(resolve_channel_secret(&config, v)?),
+                    None => None,
+                };
                 Ok(Arc::new(
-                    LarkChannel::from_config(lk, alias, peer_resolver)
+                    LarkChannel::from_config(&lk_resolved, alias, peer_resolver)
                         .with_workspace_dir(one_shot_channel_workspace_dir(
                             &config, "lark", "default",
                         ))
@@ -6958,7 +7027,7 @@ fn build_channel_by_id(
             Ok(Arc::new(
                 DingTalkChannel::new(
                     dt.client_id.clone(),
-                    dt.client_secret.clone(),
+                    resolve_channel_secret(&config, &dt.client_secret)?,
                     alias,
                     peer_resolver,
                 )
@@ -6983,7 +7052,7 @@ fn build_channel_by_id(
                 Arc::new(move || cfg_arc.read().channel_external_peers("wecom", &alias))
             };
             Ok(Arc::new(WeComChannel::new(
-                wc.webhook_key.clone(),
+                resolve_channel_secret(&config, &wc.webhook_key)?,
                 alias,
                 peer_resolver,
             )))
@@ -7094,7 +7163,7 @@ fn build_channel_by_id(
             Ok(Arc::new(
                 NextcloudTalkChannel::new_with_proxy(
                     nc.base_url.clone(),
-                    nc.app_token.clone(),
+                    resolve_channel_secret(&config, &nc.app_token)?,
                     nc.bot_name.clone().unwrap_or_default(),
                     alias,
                     peer_resolver,
@@ -7121,7 +7190,7 @@ fn build_channel_by_id(
                 Arc::new(move || cfg_arc.read().channel_external_peers("wati", &alias))
             };
             Ok(Arc::new(WatiChannel::new_with_proxy(
-                wati_cfg.api_token.clone(),
+                resolve_channel_secret(&config, &wati_cfg.api_token)?,
                 wati_cfg.api_url.clone(),
                 wati_cfg.tenant_id.clone(),
                 alias,
@@ -7147,7 +7216,7 @@ fn build_channel_by_id(
                 Arc::new(move || cfg_arc.read().channel_external_peers("linq", &alias))
             };
             Ok(Arc::new(LinqChannel::new(
-                lq.api_token.clone(),
+                resolve_channel_secret(&config, &lq.api_token)?,
                 lq.from_phone.clone(),
                 alias,
                 peer_resolver,
@@ -7167,7 +7236,7 @@ fn build_channel_by_id(
                 Arc::new(move || cfg_arc.read().channel_external_peers("linq", &alias))
             };
             Ok(Arc::new(LinqChannel::new(
-                lq.api_token.clone(),
+                resolve_channel_secret(&config, &lq.api_token)?,
                 lq.from_phone.clone(),
                 alias.to_string(),
                 peer_resolver,
@@ -7190,8 +7259,16 @@ fn build_channel_by_id(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("email", &alias))
             };
+            // `EmailChannel::new` reads `smtp_password` / `password` off the
+            // struct — resolve them first.
+            let mut em_resolved = em.clone();
+            em_resolved.smtp_password = match em.smtp_password.as_deref() {
+                Some(v) => Some(resolve_channel_secret(&config, v)?),
+                None => None,
+            };
+            em_resolved.password = resolve_channel_secret(&config, &em.password)?;
             Ok(Arc::new(EmailChannel::new(
-                em.clone(),
+                em_resolved,
                 alias,
                 peer_resolver,
             )))
@@ -7213,8 +7290,12 @@ fn build_channel_by_id(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("gmail_push", &alias))
             };
+            // `GmailPushChannel::new` reads `oauth_token` off the struct —
+            // resolve it first.
+            let mut gp_resolved = gp.clone();
+            gp_resolved.oauth_token = resolve_channel_secret(&config, &gp.oauth_token)?;
             Ok(Arc::new(GmailPushChannel::new(
-                gp.clone(),
+                gp_resolved,
                 alias,
                 peer_resolver,
             )))
@@ -7244,9 +7325,18 @@ fn build_channel_by_id(
                 channels: irc_cfg.channels.clone(),
                 alias,
                 peer_resolver,
-                server_password: irc_cfg.server_password.clone(),
-                nickserv_password: irc_cfg.nickserv_password.clone(),
-                sasl_password: irc_cfg.sasl_password.clone(),
+                server_password: resolve_channel_secret(
+                    &config,
+                    irc_cfg.server_password.as_deref().unwrap_or_default(),
+                )?,
+                nickserv_password: resolve_channel_secret(
+                    &config,
+                    irc_cfg.nickserv_password.as_deref().unwrap_or_default(),
+                )?,
+                sasl_password: resolve_channel_secret(
+                    &config,
+                    irc_cfg.sasl_password.as_deref().unwrap_or_default(),
+                )?,
                 verify_tls: irc_cfg.verify_tls.unwrap_or(true),
                 mention_only: irc_cfg.mention_only,
             })))
@@ -7270,7 +7360,7 @@ fn build_channel_by_id(
             };
             Ok(Arc::new(TwitchChannel::new(
                 tw_cfg.bot_username.clone(),
-                tw_cfg.oauth_token.clone(),
+                resolve_channel_secret(&config, &tw_cfg.oauth_token)?,
                 tw_cfg.channels.clone(),
                 tw_cfg.mention_only,
                 alias,
@@ -7295,7 +7385,7 @@ fn build_channel_by_id(
                 Arc::new(move || cfg_arc.read().channel_external_peers("twitter", &alias))
             };
             Ok(Arc::new(TwitterChannel::new(
-                tw.bearer_token.clone(),
+                resolve_channel_secret(&config, &tw.bearer_token)?,
                 alias,
                 peer_resolver,
             )))
@@ -7319,7 +7409,7 @@ fn build_channel_by_id(
             };
             Ok(Arc::new(MochatChannel::new(
                 mc.api_url.clone(),
-                mc.api_token.clone(),
+                resolve_channel_secret(&config, &mc.api_token)?,
                 alias,
                 peer_resolver,
                 mc.poll_interval_secs,
@@ -7360,8 +7450,14 @@ fn build_channel_by_id(
                     let alias = alias.clone();
                     Arc::new(move || cfg_arc.read().channel_external_peers("line", &alias))
                 };
+                // `LineChannel::from_config` reads the secrets off the
+                // struct — resolve them first (see `resolve_channel_secret`).
+                let mut ln_resolved = ln.clone();
+                ln_resolved.channel_access_token =
+                    resolve_channel_secret(&config, &ln.channel_access_token)?;
+                ln_resolved.channel_secret = resolve_channel_secret(&config, &ln.channel_secret)?;
                 Ok(Arc::new(
-                    LineChannel::from_config(ln, alias, peer_resolver)
+                    LineChannel::from_config(&ln_resolved, alias, peer_resolver)
                         .with_persistence(config_arc.clone()),
                 ))
             }
@@ -7746,13 +7842,32 @@ fn collect_configured_channels(
                 }
             })
             .unwrap_or_default();
+        // `collect_configured_channels` is fail-soft by contract (returns
+        // `Vec`, not `Result`): one unresolvable secret must not abort
+        // startup for every other channel. Skip + log at ERROR.
+        let tg_bot_token = match resolve_channel_secret(&config, &tg.bot_token) {
+            Ok(t) => t,
+            Err(e) => {
+                ::neuro_log::record!(
+                    ERROR,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                        .with_outcome(::neuro_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "alias": alias.clone(),
+                            "error": e.to_string(),
+                        })),
+                    "Telegram channel skipped: bot_token could not be resolved"
+                );
+                continue;
+            }
+        };
         channels.push(ConfiguredChannel {
             display_name: "Telegram",
             alias: Some(alias.clone()),
             channel: crate::paced_channel::PacedChannel::wrap(
                 Arc::new(
                     TelegramChannel::new(
-                        tg.bot_token.clone(),
+                        tg_bot_token,
                         alias.clone(),
                         peer_resolver,
                         tg.mention_only,
@@ -7803,8 +7918,24 @@ fn collect_configured_channels(
             let alias = alias.clone();
             Arc::new(move || cfg_arc.read().channel_external_peers("discord", &alias))
         };
+        let dc_bot_token = match resolve_channel_secret(&config, &dc.bot_token) {
+            Ok(t) => t,
+            Err(e) => {
+                ::neuro_log::record!(
+                    ERROR,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                        .with_outcome(::neuro_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "alias": alias.clone(),
+                            "error": e.to_string(),
+                        })),
+                    "Discord channel skipped: bot_token could not be resolved"
+                );
+                continue;
+            }
+        };
         let mut discord_ch = DiscordChannel::new(
-            dc.bot_token.clone(),
+            dc_bot_token,
             dc.guild_ids.clone(),
             alias.clone(),
             peer_resolver,
@@ -7917,6 +8048,45 @@ fn collect_configured_channels(
             );
             continue;
         };
+        // `resolved_bot_token` / `resolved_app_token` return the raw
+        // configured value, which may be `enc2:` ciphertext — resolve
+        // before it reaches the channel. A decryption failure is treated
+        // like a missing token: skip this channel, don't abort startup.
+        let bot_token = match resolve_channel_secret(&config, &bot_token) {
+            Ok(t) => t,
+            Err(e) => {
+                ::neuro_log::record!(
+                    ERROR,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                        .with_outcome(::neuro_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "alias": alias.clone(),
+                            "error": e.to_string(),
+                        })),
+                    "Slack channel skipped: bot_token could not be resolved"
+                );
+                continue;
+            }
+        };
+        let app_token = match sl.resolved_app_token() {
+            Some(t) => match resolve_channel_secret(&config, &t) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    ::neuro_log::record!(
+                        ERROR,
+                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                            .with_outcome(::neuro_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "alias": alias.clone(),
+                                "error": e.to_string(),
+                            })),
+                        "Slack channel skipped: app_token could not be resolved"
+                    );
+                    continue;
+                }
+            },
+            None => None,
+        };
         channels.push(ConfiguredChannel {
             display_name: "Slack",
             alias: Some(alias.clone()),
@@ -7924,7 +8094,7 @@ fn collect_configured_channels(
                 Arc::new(
                     SlackChannel::new(
                         bot_token,
-                        sl.resolved_app_token(),
+                        app_token,
                         sl.channel_ids.clone(),
                         alias.clone(),
                         peer_resolver,
@@ -7976,9 +8146,12 @@ fn collect_configured_channels(
                 Arc::new(
                     MattermostChannel::new(
                         mm.url.clone(),
-                        mm.bot_token.clone(),
+                        resolve_channel_secret(&config, &mm.bot_token)?,
                         mm.login_id.clone(),
-                        mm.password.clone(),
+                        resolve_channel_secret(
+                            &config,
+                            mm.password.as_deref().unwrap_or_default(),
+                        )?,
                         mm.channel_ids.clone(),
                         alias.clone(),
                         peer_resolver,
@@ -8056,7 +8229,22 @@ fn collect_configured_channels(
             Arc::new(move || cfg_arc.read().channel_external_peers("matrix", &alias))
         };
         let ack = mx.ack_reactions.unwrap_or(config.channels.ack_reactions);
-        match MatrixChannel::new(mx.clone(), alias.clone(), peer_resolver, state_dir) {
+        // See the matching comment in `build_channel_by_id`: `MatrixChannel::new`
+        // reads the secrets off the struct, so resolve them first.
+        let mut mx_resolved = mx.clone();
+        mx_resolved.access_token = match mx.access_token.as_deref() {
+            Some(v) => Some(resolve_channel_secret(&config, v)?),
+            None => None,
+        };
+        mx_resolved.recovery_key = match mx.recovery_key.as_deref() {
+            Some(v) => Some(resolve_channel_secret(&config, v)?),
+            None => None,
+        };
+        mx_resolved.password = match mx.password.as_deref() {
+            Some(v) => Some(resolve_channel_secret(&config, v)?),
+            None => None,
+        };
+        match MatrixChannel::new(mx_resolved, alias.clone(), peer_resolver, state_dir) {
             Ok(channel) => {
                 let channel = channel
                     .with_transcription(config.transcription.clone())
@@ -8173,9 +8361,15 @@ fn collect_configured_channels(
                         channel: crate::paced_channel::PacedChannel::wrap(
                             Arc::new(
                                 WhatsAppChannel::new(
-                                    wa.access_token.clone().unwrap_or_default(),
+                                    resolve_channel_secret(
+                                        &config,
+                                        wa.access_token.as_deref().unwrap_or_default(),
+                                    )?,
                                     wa.phone_number_id.clone().unwrap_or_default(),
-                                    wa.verify_token.clone().unwrap_or_default(),
+                                    resolve_channel_secret(
+                                        &config,
+                                        wa.verify_token.as_deref().unwrap_or_default(),
+                                    )?,
                                     alias.clone(),
                                     peer_resolver,
                                 )
@@ -8307,7 +8501,7 @@ fn collect_configured_channels(
             display_name: "Linq",
             alias: Some(alias.clone()),
             channel: Arc::new(LinqChannel::new(
-                lq.api_token.clone(),
+                resolve_channel_secret(&config, &lq.api_token)?,
                 lq.from_phone.clone(),
                 alias.clone(),
                 peer_resolver,
@@ -8340,7 +8534,7 @@ fn collect_configured_channels(
             Arc::new(move || cfg_arc.read().channel_external_peers("wati", &alias))
         };
         let wati_channel = WatiChannel::new_with_proxy(
-            wati_cfg.api_token.clone(),
+            resolve_channel_secret(&config, &wati_cfg.api_token)?,
             wati_cfg.api_url.clone(),
             wati_cfg.tenant_id.clone(),
             alias.clone(),
@@ -8388,7 +8582,7 @@ fn collect_configured_channels(
             alias: Some(alias.clone()),
             channel: Arc::new(NextcloudTalkChannel::new_with_proxy(
                 nc.base_url.clone(),
-                nc.app_token.clone(),
+                resolve_channel_secret(&config, &nc.app_token)?,
                 nc.bot_name.clone().unwrap_or_default(),
                 alias.clone(),
                 peer_resolver,
@@ -8425,7 +8619,45 @@ fn collect_configured_channels(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("email", &alias))
             };
-            let mut channel = EmailChannel::new(email_cfg.clone(), alias.clone(), peer_resolver);
+            // `EmailChannel::new` reads `smtp_password` / `password` off the
+            // struct — resolve them first. Fail-soft: skip + log.
+            let mut em_resolved = email_cfg.clone();
+            em_resolved.smtp_password = match email_cfg.smtp_password.as_deref() {
+                Some(v) => match resolve_channel_secret(&config, v) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        ::neuro_log::record!(
+                            ERROR,
+                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                                .with_outcome(::neuro_log::EventOutcome::Failure)
+                                .with_attrs(::serde_json::json!({
+                                    "alias": alias.clone(),
+                                    "error": e.to_string(),
+                                })),
+                            "Email channel skipped: smtp_password could not be resolved"
+                        );
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            em_resolved.password = match resolve_channel_secret(&config, &email_cfg.password) {
+                Ok(v) => v,
+                Err(e) => {
+                    ::neuro_log::record!(
+                        ERROR,
+                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                            .with_outcome(::neuro_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "alias": alias.clone(),
+                                "error": e.to_string(),
+                            })),
+                        "Email channel skipped: password could not be resolved"
+                    );
+                    continue;
+                }
+            };
+            let mut channel = EmailChannel::new(em_resolved, alias.clone(), peer_resolver);
             if email_cfg.oauth2.is_some() {
                 channel = channel.with_auth_service(auth_service.clone());
             }
@@ -8450,11 +8682,30 @@ fn collect_configured_channels(
             let alias = alias.clone();
             Arc::new(move || cfg_arc.read().channel_external_peers("gmail_push", &alias))
         };
+        // `GmailPushChannel::new` reads `oauth_token` off the struct —
+        // resolve it first. Fail-soft: skip + log.
+        let mut gp_resolved = gp_cfg.clone();
+        gp_resolved.oauth_token = match resolve_channel_secret(&config, &gp_cfg.oauth_token) {
+            Ok(v) => v,
+            Err(e) => {
+                ::neuro_log::record!(
+                    ERROR,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                        .with_outcome(::neuro_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "alias": alias.clone(),
+                            "error": e.to_string(),
+                        })),
+                    "Gmail Push channel skipped: oauth_token could not be resolved"
+                );
+                continue;
+            }
+        };
         channels.push(ConfiguredChannel {
             display_name: "Gmail Push",
             alias: Some(alias.clone()),
             channel: Arc::new(GmailPushChannel::new(
-                gp_cfg.clone(),
+                gp_resolved,
                 alias.clone(),
                 peer_resolver,
             )),
@@ -8496,9 +8747,18 @@ fn collect_configured_channels(
                 channels: irc.channels.clone(),
                 alias: alias.clone(),
                 peer_resolver,
-                server_password: irc.server_password.clone(),
-                nickserv_password: irc.nickserv_password.clone(),
-                sasl_password: irc.sasl_password.clone(),
+                server_password: resolve_channel_secret(
+                    &config,
+                    irc.server_password.as_deref().unwrap_or_default(),
+                )?,
+                nickserv_password: resolve_channel_secret(
+                    &config,
+                    irc.nickserv_password.as_deref().unwrap_or_default(),
+                )?,
+                sasl_password: resolve_channel_secret(
+                    &config,
+                    irc.sasl_password.as_deref().unwrap_or_default(),
+                )?,
                 verify_tls: irc.verify_tls.unwrap_or(true),
                 mention_only: irc.mention_only,
             })),
@@ -8579,7 +8839,7 @@ fn collect_configured_channels(
             alias: Some(alias.clone()),
             channel: Arc::new(TwitchChannel::new(
                 tw.bot_username.clone(),
-                tw.oauth_token.clone(),
+                resolve_channel_secret(&config, &tw.oauth_token)?,
                 tw.channels.clone(),
                 tw.mention_only,
                 alias.clone(),
@@ -8613,11 +8873,23 @@ fn collect_configured_channels(
             Arc::new(move || cfg_arc.read().channel_external_peers("lark", &alias))
         };
         let display_name = if lk.use_feishu { "Feishu" } else { "Lark" };
+        // See the matching comment in `build_channel_by_id`: `from_config`
+        // reads the secrets off the struct, so resolve them first.
+        let mut lk_resolved = lk.clone();
+        lk_resolved.app_secret = resolve_channel_secret(&config, &lk.app_secret)?;
+        lk_resolved.encrypt_key = match lk.encrypt_key.as_deref() {
+            Some(v) => Some(resolve_channel_secret(&config, v)?),
+            None => None,
+        };
+        lk_resolved.verification_token = match lk.verification_token.as_deref() {
+            Some(v) => Some(resolve_channel_secret(&config, v)?),
+            None => None,
+        };
         channels.push(ConfiguredChannel {
             display_name,
             alias: Some(alias.clone()),
             channel: Arc::new(
-                LarkChannel::from_config(lk, alias.clone(), peer_resolver)
+                LarkChannel::from_config(&lk_resolved, alias.clone(), peer_resolver)
                     .with_workspace_dir(config.channel_workspace_dir(&format!("lark.{alias}")))
                     .with_approval_timeout_secs(lk.approval_timeout_secs)
                     .with_per_user_session(lk.per_user_session)
@@ -8651,11 +8923,17 @@ fn collect_configured_channels(
             let alias = alias.clone();
             Arc::new(move || cfg_arc.read().channel_external_peers("line", &alias))
         };
+        // See the matching comment in `build_channel_by_id`: `from_config`
+        // reads the secrets off the struct, so resolve them first.
+        let mut ln_resolved = ln.clone();
+        ln_resolved.channel_access_token =
+            resolve_channel_secret(&config, &ln.channel_access_token)?;
+        ln_resolved.channel_secret = resolve_channel_secret(&config, &ln.channel_secret)?;
         channels.push(ConfiguredChannel {
             display_name: "LINE",
             alias: Some(alias.clone()),
             channel: Arc::new(
-                LineChannel::from_config(ln, alias.clone(), peer_resolver)
+                LineChannel::from_config(&ln_resolved, alias.clone(), peer_resolver)
                     .with_persistence(config_arc.clone())
                     .with_transcription(config.transcription.clone()),
             ),
@@ -8691,7 +8969,7 @@ fn collect_configured_channels(
             channel: Arc::new(
                 DingTalkChannel::new(
                     dt.client_id.clone(),
-                    dt.client_secret.clone(),
+                    resolve_channel_secret(&config, &dt.client_secret)?,
                     alias.clone(),
                     peer_resolver,
                 )
@@ -8730,7 +9008,7 @@ fn collect_configured_channels(
             channel: Arc::new(
                 QQChannel::new(
                     qq.app_id.clone(),
-                    qq.app_secret.clone(),
+                    resolve_channel_secret(&config, &qq.app_secret)?,
                     alias.clone(),
                     peer_resolver,
                 )
@@ -8769,7 +9047,7 @@ fn collect_configured_channels(
             display_name: "X/Twitter",
             alias: Some(alias.clone()),
             channel: Arc::new(TwitterChannel::new(
-                tw.bearer_token.clone(),
+                resolve_channel_secret(&config, &tw.bearer_token)?,
                 alias.clone(),
                 peer_resolver,
             )),
@@ -8805,7 +9083,7 @@ fn collect_configured_channels(
             alias: Some(alias.clone()),
             channel: Arc::new(MochatChannel::new(
                 mc.api_url.clone(),
-                mc.api_token.clone(),
+                resolve_channel_secret(&config, &mc.api_token)?,
                 alias.clone(),
                 peer_resolver,
                 mc.poll_interval_secs,
@@ -8841,7 +9119,7 @@ fn collect_configured_channels(
             display_name: "WeCom",
             alias: Some(alias.clone()),
             channel: Arc::new(WeComChannel::new(
-                wc.webhook_key.clone(),
+                resolve_channel_secret(&config, &wc.webhook_key)?,
                 alias.clone(),
                 peer_resolver,
             )),
@@ -8986,10 +9264,48 @@ fn collect_configured_channels(
         if !ct.enabled {
             continue;
         }
+        // `ClawdTalkChannel::new` reads `api_key` / `webhook_secret` off the
+        // struct — resolve them first. Fail-soft: skip + log.
+        let mut ct_resolved = ct.clone();
+        ct_resolved.api_key = match resolve_channel_secret(&config, &ct.api_key) {
+            Ok(v) => v,
+            Err(e) => {
+                ::neuro_log::record!(
+                    ERROR,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                        .with_outcome(::neuro_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "alias": alias.clone(),
+                            "error": e.to_string(),
+                        })),
+                    "ClawdTalk channel skipped: api_key could not be resolved"
+                );
+                continue;
+            }
+        };
+        ct_resolved.webhook_secret = match ct.webhook_secret.as_deref() {
+            Some(v) => match resolve_channel_secret(&config, v) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    ::neuro_log::record!(
+                        ERROR,
+                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                            .with_outcome(::neuro_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "alias": alias.clone(),
+                                "error": e.to_string(),
+                            })),
+                        "ClawdTalk channel skipped: webhook_secret could not be resolved"
+                    );
+                    continue;
+                }
+            },
+            None => None,
+        };
         channels.push(ConfiguredChannel {
             display_name: "ClawdTalk",
             alias: Some(alias.clone()),
-            channel: Arc::new(ClawdTalkChannel::new(alias.clone(), ct.clone())),
+            channel: Arc::new(ClawdTalkChannel::new(alias.clone(), ct_resolved)),
         });
     }
 
@@ -9007,7 +9323,21 @@ fn collect_configured_channels(
     // Notion database poller channel
     #[cfg(feature = "channel-notion")]
     if config.notion.enabled && !config.notion.database_id.trim().is_empty() {
-        let notion_api_key = config.notion.api_key.trim().to_string();
+        // `notion.api_key` is `#[secret]` — resolve before it reaches the
+        // channel. Fail-soft: skip + log.
+        let notion_api_key = match resolve_channel_secret(&config, config.notion.api_key.trim()) {
+            Ok(k) => k,
+            Err(e) => {
+                ::neuro_log::record!(
+                    ERROR,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                        .with_outcome(::neuro_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({ "error": e.to_string() })),
+                    "Notion channel skipped: api_key could not be resolved"
+                );
+                String::new()
+            }
+        };
         if notion_api_key.is_empty() {
             ::neuro_log::record!(
                 WARN,
@@ -9060,8 +9390,8 @@ fn collect_configured_channels(
             channel: Arc::new(RedditChannel::new(
                 alias.clone(),
                 rd.client_id.clone(),
-                rd.client_secret.clone(),
-                rd.refresh_token.clone(),
+                resolve_channel_secret(&config, &rd.client_secret)?,
+                resolve_channel_secret(&config, &rd.refresh_token)?,
                 rd.username.clone(),
                 rd.subreddits.clone(),
             )),
@@ -9093,7 +9423,7 @@ fn collect_configured_channels(
             channel: Arc::new(BlueskyChannel::new(
                 alias.clone(),
                 bs.handle.clone(),
-                bs.app_password.clone(),
+                resolve_channel_secret(&config, &bs.app_password)?,
             )),
         });
     }
@@ -9183,8 +9513,54 @@ fn collect_configured_channels(
                     wh.listen_path.clone(),
                     wh.send_url.clone(),
                     wh.send_method.clone(),
-                    wh.auth_header.clone(),
-                    wh.secret.clone(),
+                    match wh.auth_header.as_deref() {
+                        Some(v) => match resolve_channel_secret(&config, v) {
+                            Ok(v) => Some(v),
+                            Err(e) => {
+                                ::neuro_log::record!(
+                                    ERROR,
+                                    ::neuro_log::Event::new(
+                                        module_path!(),
+                                        ::neuro_log::Action::Note
+                                    )
+                                    .with_outcome(::neuro_log::EventOutcome::Failure)
+                                    .with_attrs(
+                                        ::serde_json::json!({
+                                            "alias": alias.clone(),
+                                            "error": e.to_string(),
+                                        })
+                                    ),
+                                    "Webhook channel skipped: auth_header could not be resolved"
+                                );
+                                continue;
+                            }
+                        },
+                        None => None,
+                    },
+                    match wh.secret.as_deref() {
+                        Some(v) => match resolve_channel_secret(&config, v) {
+                            Ok(v) => Some(v),
+                            Err(e) => {
+                                ::neuro_log::record!(
+                                    ERROR,
+                                    ::neuro_log::Event::new(
+                                        module_path!(),
+                                        ::neuro_log::Action::Note
+                                    )
+                                    .with_outcome(::neuro_log::EventOutcome::Failure)
+                                    .with_attrs(
+                                        ::serde_json::json!({
+                                            "alias": alias.clone(),
+                                            "error": e.to_string(),
+                                        })
+                                    ),
+                                    "Webhook channel skipped: secret could not be resolved"
+                                );
+                                continue;
+                            }
+                        },
+                        None => None,
+                    },
                     wh.max_retries,
                     wh.retry_base_delay_ms,
                     wh.retry_max_delay_ms,
@@ -9247,8 +9623,14 @@ pub async fn doctor_channels(config: Config) -> Result<()> {
                 .iter()
                 .filter(|(alias, _)| active.contains(&format!("nostr.{alias}")))
                 .filter(|(_, ns)| ns.enabled)
-                .map(|(alias, ns)| (alias.clone(), ns.private_key.clone(), ns.relays.clone()))
-                .collect()
+                .map(|(alias, ns)| {
+                    (
+                        alias.clone(),
+                        resolve_channel_secret(&config, &ns.private_key),
+                        ns.relays.clone(),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
         };
         for (alias, private_key, relays) in nostr_jobs {
             let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
@@ -10032,8 +10414,14 @@ pub async fn start_channels(
                     .iter()
                     .filter(|(alias, _)| active.contains(&format!("nostr.{alias}")))
                     .filter(|(_, ns)| ns.enabled)
-                    .map(|(alias, ns)| (alias.clone(), ns.private_key.clone(), ns.relays.clone()))
-                    .collect();
+                    .map(|(alias, ns)| {
+                        (
+                            alias.clone(),
+                            resolve_channel_secret(&config, &ns.private_key),
+                            ns.relays.clone(),
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
                 for (alias, private_key, relays) in nostr_jobs {
                     let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
                         let cfg_arc = config_arc.clone();
@@ -10482,9 +10870,13 @@ pub async fn deliver_announcement(
             let peers = config.channel_external_peers("telegram", alias);
             let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
                 Arc::new(move || peers.clone());
-            let ch =
-                TelegramChannel::new(tg.bot_token.clone(), alias, peer_resolver, tg.mention_only)
-                    .with_api_base(tg.api_base_url.clone());
+            let ch = TelegramChannel::new(
+                resolve_channel_secret(config, &tg.bot_token)?,
+                alias,
+                peer_resolver,
+                tg.mention_only,
+            )
+            .with_api_base(tg.api_base_url.clone());
             neuro_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
         }
         #[cfg(not(feature = "channel-telegram"))]
@@ -10502,7 +10894,7 @@ pub async fn deliver_announcement(
             let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
                 Arc::new(move || peers.clone());
             let ch = DiscordChannel::new(
-                dc.bot_token.clone(),
+                resolve_channel_secret(config, &dc.bot_token)?,
                 dc.guild_ids.clone(),
                 alias,
                 peer_resolver,
@@ -10641,7 +11033,18 @@ pub async fn deliver_announcement(
             let peers = config.channel_external_peers("lark", alias);
             let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
                 Arc::new(move || peers.clone());
-            let ch = LarkChannel::from_config(lk, alias, peer_resolver)
+            // `from_config` reads the secrets off the struct — resolve first.
+            let mut lk_resolved = lk.clone();
+            lk_resolved.app_secret = resolve_channel_secret(&config, &lk.app_secret)?;
+            lk_resolved.encrypt_key = match lk.encrypt_key.as_deref() {
+                Some(v) => Some(resolve_channel_secret(&config, v)?),
+                None => None,
+            };
+            lk_resolved.verification_token = match lk.verification_token.as_deref() {
+                Some(v) => Some(resolve_channel_secret(&config, v)?),
+                None => None,
+            };
+            let ch = LarkChannel::from_config(&lk_resolved, alias, peer_resolver)
                 .with_workspace_dir(config.channel_workspace_dir(&format!("lark.{alias}")))
                 .with_approval_timeout_secs(lk.approval_timeout_secs)
                 .with_per_user_session(lk.per_user_session)
@@ -10666,8 +11069,14 @@ pub async fn deliver_announcement(
                 wh.listen_path.clone(),
                 wh.send_url.clone(),
                 wh.send_method.clone(),
-                wh.auth_header.clone(),
-                wh.secret.clone(),
+                match wh.auth_header.as_deref() {
+                    Some(v) => Some(resolve_channel_secret(config, v)?),
+                    None => None,
+                },
+                match wh.secret.as_deref() {
+                    Some(v) => Some(resolve_channel_secret(config, v)?),
+                    None => None,
+                },
                 wh.max_retries,
                 wh.retry_base_delay_ms,
                 wh.retry_max_delay_ms,
@@ -10696,7 +11105,15 @@ pub async fn deliver_announcement(
             let peers = config.channel_external_peers("email", alias);
             let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
                 Arc::new(move || peers.clone());
-            let ch = EmailChannel::new(em.clone(), alias.to_string(), peer_resolver);
+            // `EmailChannel::new` reads `smtp_password` / `password` off the
+            // struct — resolve them first.
+            let mut em_resolved = em.clone();
+            em_resolved.smtp_password = match em.smtp_password.as_deref() {
+                Some(v) => Some(resolve_channel_secret(config, v)?),
+                None => None,
+            };
+            em_resolved.password = resolve_channel_secret(config, &em.password)?;
+            let ch = EmailChannel::new(em_resolved, alias.to_string(), peer_resolver);
             neuro_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
         }
         #[cfg(not(feature = "channel-email"))]
@@ -22666,6 +23083,123 @@ This is an example JSON object for profile settings."#;
             Ok(channel) => assert_eq!(channel.name(), "telegram"),
             Err(e) => panic!("should succeed when telegram is configured: {e}"),
         }
+    }
+
+    /// Regression: a `bot_token` stored as `enc2:` ciphertext must be
+    /// decrypted before it reaches the channel handle.
+    ///
+    /// Before this was fixed, `build_channel_by_id` passed the raw config
+    /// value straight into `TelegramChannel::new`, so a token set through
+    /// `neuro config set` (which encrypts `#[secret]` fields) produced
+    /// `bot/enc2:…/getMe` → HTTP 404 with no hint about the cause.
+    #[cfg(feature = "channel-telegram")]
+    #[test]
+    fn build_channel_by_id_decrypts_encrypted_telegram_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = neuro_config::secrets::SecretStore::new(tmp.path(), true);
+        let plaintext_token = "123456:AAH-plaintext-bot-token";
+        let encrypted_token = store.encrypt(plaintext_token).unwrap();
+        assert!(
+            encrypted_token.starts_with("enc2:"),
+            "fixture must actually be ciphertext"
+        );
+
+        let mut config = Config {
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        config.secrets.encrypt = true;
+        config.channels.telegram.insert(
+            "default".to_string(),
+            neuro_config::schema::TelegramConfig {
+                enabled: true,
+                bot_token: encrypted_token.clone(),
+                api_base_url: neuro_config::schema::TELEGRAM_OFFICIAL_API_BASE_URL.to_string(),
+                stream_mode: neuro_config::schema::StreamMode::Off,
+                draft_update_interval_ms: 1000,
+                interrupt_on_new_message: false,
+                mention_only: false,
+                ack_reactions: None,
+                proxy_url: None,
+                approval_timeout_secs: 120,
+                excluded_tools: vec![],
+                reply_min_interval_secs: 0,
+                reply_queue_depth_max: 0,
+                ..Default::default()
+            },
+        );
+
+        // The channel must be built from the *plaintext* token. Assert via
+        // the resolver directly (the handle does not expose its token), and
+        // confirm the channel itself still constructs.
+        let config_arc = Arc::new(RwLock::new(config));
+        let resolved = {
+            let cfg = config_arc.read();
+            resolve_channel_secret(&cfg, &encrypted_token).unwrap()
+        };
+        assert_eq!(
+            resolved, plaintext_token,
+            "resolve_channel_secret must return the plaintext token"
+        );
+        assert_ne!(
+            resolved, encrypted_token,
+            "ciphertext must never survive resolution"
+        );
+
+        match build_channel_by_id(&config_arc, "telegram") {
+            Ok(channel) => assert_eq!(channel.name(), "telegram"),
+            Err(e) => panic!("should succeed with an encrypted token: {e}"),
+        }
+    }
+
+    /// `resolve_channel_secret` is idempotent: a config that already went
+    /// through `Config::load_or_init`'s decrypt pass carries plaintext, and
+    /// resolving it again must not corrupt it.
+    #[cfg(feature = "channel-telegram")]
+    #[test]
+    fn resolve_channel_secret_is_idempotent_on_plaintext() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config {
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        let resolved = resolve_channel_secret(&config, "already-plain").unwrap();
+        assert_eq!(resolved, "already-plain");
+    }
+
+    /// An empty secret resolves to an empty string rather than erroring —
+    /// "not configured" is a separate concern from "could not decrypt".
+    #[cfg(feature = "channel-telegram")]
+    #[test]
+    fn resolve_channel_secret_passes_empty_through() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config {
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        assert_eq!(resolve_channel_secret(&config, "").unwrap(), "");
+    }
+
+    /// A ciphertext that cannot be decrypted (wrong `.secret_key`) must be a
+    /// hard error, never a silent passthrough of the ciphertext into the
+    /// channel handle.
+    #[cfg(feature = "channel-telegram")]
+    #[test]
+    fn resolve_channel_secret_errors_on_undecryptable_value() {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        let store_a = neuro_config::secrets::SecretStore::new(tmp_a.path(), true);
+        let encrypted = store_a.encrypt("secret-under-key-a").unwrap();
+
+        // Config points at tmp_b, whose `.secret_key` differs.
+        let config = Config {
+            config_path: tmp_b.path().join("config.toml"),
+            ..Config::default()
+        };
+        assert!(
+            resolve_channel_secret(&config, &encrypted).is_err(),
+            "undecryptable ciphertext must error, not pass through"
+        );
     }
 
     #[cfg(feature = "channel-voice-call")]

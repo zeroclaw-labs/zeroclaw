@@ -269,24 +269,49 @@ pub fn parse_delay(input: &str) -> Result<chrono::Duration> {
     Ok(duration)
 }
 
-#[cfg(all(test, neuro_root_crate))] // Tests need root crate handle_command
+#[cfg(test)] // Tests exercise the runtime-level cron API (no root-crate CLI enums)
 mod tests {
     use super::*;
     use tempfile::TempDir;
 
     fn test_config(tmp: &TempDir) -> Config {
-        let config = Config {
+        let mut config = Config {
             data_dir: tmp.path().join("data"),
             config_path: tmp.path().join("config.toml"),
             ..Config::default()
         };
+        seed_default_agent(&mut config);
         std::fs::create_dir_all(&config.data_dir).unwrap();
         config
+    }
+
+    /// Register a `default` agent whose risk/runtime profiles resolve, so
+    /// `validate_shell_command` can look up a policy instead of bailing with
+    /// "has no resolvable risk_profile". Mirrors the seeding used by the
+    /// `cron_add`/`cron_update` tool tests.
+    fn seed_default_agent(config: &mut Config) {
+        config.risk_profiles.entry("default".into()).or_default();
+        config.runtime_profiles.entry("default".into()).or_default();
+        config
+            .providers
+            .models
+            .ensure("openrouter", "default")
+            .expect("known family");
+        config
+            .agents
+            .entry("default".into())
+            .or_insert(neuro_config::schema::AliasedAgentConfig {
+                model_provider: "openrouter.default".into(),
+                risk_profile: "default".into(),
+                runtime_profile: "default".into(),
+                ..Default::default()
+            });
     }
 
     fn make_job(config: &Config, expr: &str, tz: Option<&str>, cmd: &str) -> CronJob {
         add_shell_job(
             config,
+            "default",
             None,
             Schedule::Cron {
                 expr: expr.into(),
@@ -297,6 +322,11 @@ mod tests {
         .unwrap()
     }
 
+    /// Apply an update through the same runtime entrypoint the CLI handler
+    /// delegates to (`update_shell_job_with_approval`). The root crate's
+    /// `handle_command` only merges CLI flags into a `CronJobPatch` before
+    /// calling this; the merge logic itself is covered by the root crate's
+    /// own `src/cron/mod.rs` tests.
     fn run_update(
         config: &Config,
         id: &str,
@@ -305,17 +335,37 @@ mod tests {
         command: Option<&str>,
         name: Option<&str>,
     ) -> Result<()> {
-        handle_command(
-            crate::CronCommands::Update {
-                id: id.into(),
-                expression: expression.map(Into::into),
-                tz: tz.map(Into::into),
-                command: command.map(Into::into),
-                name: name.map(Into::into),
-                allowed_tools: vec![],
-            },
-            config,
-        )
+        if expression.is_none() && tz.is_none() && command.is_none() && name.is_none() {
+            bail!(
+                "At least one of --expression, --tz, --command, --name, or --allowed-tool must be provided"
+            );
+        }
+
+        let schedule = if expression.is_some() || tz.is_some() {
+            let existing = get_job(config, id)?;
+            let (existing_expr, existing_tz) = match &existing.schedule {
+                Schedule::Cron {
+                    expr,
+                    tz: existing_tz,
+                } => (expr.clone(), existing_tz.clone()),
+                _ => bail!("Cannot update expression/tz on a non-cron schedule"),
+            };
+            Some(Schedule::Cron {
+                expr: expression.map(Into::into).unwrap_or(existing_expr),
+                tz: tz.map(Into::into).or(existing_tz),
+            })
+        } else {
+            None
+        };
+
+        let patch = CronJobPatch {
+            schedule,
+            command: command.map(Into::into),
+            name: name.map(Into::into),
+            ..CronJobPatch::default()
+        };
+
+        update_shell_job_with_approval(config, "default", id, patch, false).map(|_| ())
     }
 
     #[test]
@@ -410,6 +460,7 @@ mod tests {
         let config = test_config(&tmp);
         let job = add_shell_job(
             &config,
+            "default",
             Some("original-name".into()),
             Schedule::Cron {
                 expr: "*/5 * * * *".into(),
@@ -478,6 +529,7 @@ mod tests {
 
         let denied = add_shell_job(
             &config,
+            "default",
             None,
             Schedule::Cron {
                 expr: "*/5 * * * *".into(),
@@ -495,6 +547,7 @@ mod tests {
 
         let approved = add_shell_job_with_approval(
             &config,
+            "default",
             None,
             Schedule::Cron {
                 expr: "*/5 * * * *".into(),
@@ -520,6 +573,7 @@ mod tests {
 
         let denied = update_shell_job_with_approval(
             &config,
+            "default",
             &job.id,
             CronJobPatch {
                 command: Some("touch cron-medium-risk-update".into()),
@@ -537,6 +591,7 @@ mod tests {
 
         let approved = update_shell_job_with_approval(
             &config,
+            "default",
             &job.id,
             CronJobPatch {
                 command: Some("touch cron-medium-risk-update".into()),
@@ -581,7 +636,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp);
 
-        let job = add_once_validated(&config, "1h", "echo one-shot", false).unwrap();
+        let job = add_once_validated(&config, "default", "1h", "echo one-shot", false).unwrap();
         assert_eq!(job.command, "echo one-shot");
         assert!(matches!(job.schedule, Schedule::At { .. }));
     }
@@ -601,7 +656,8 @@ mod tests {
             .or_default()
             .level = crate::security::AutonomyLevel::Supervised;
 
-        let result = add_once_validated(&config, "1h", "curl https://example.com", false);
+        let result =
+            add_once_validated(&config, "default", "1h", "curl https://example.com", false);
         assert!(result.is_err());
         assert!(
             result
@@ -617,7 +673,7 @@ mod tests {
         let config = test_config(&tmp);
         let at = chrono::Utc::now() + chrono::Duration::hours(1);
 
-        let job = add_once_at_validated(&config, at, "echo at-shot", false).unwrap();
+        let job = add_once_at_validated(&config, "default", at, "echo at-shot", false).unwrap();
         assert_eq!(job.command, "echo at-shot");
         assert!(matches!(job.schedule, Schedule::At { .. }));
     }
@@ -633,7 +689,7 @@ mod tests {
             .allowed_commands = vec!["echo".into(), "touch".into()];
         let at = chrono::Utc::now() + chrono::Duration::hours(1);
 
-        let denied = add_once_at_validated(&config, at, "touch at-medium", false);
+        let denied = add_once_at_validated(&config, "default", at, "touch at-medium", false);
         assert!(denied.is_err());
         assert!(
             denied
@@ -642,7 +698,7 @@ mod tests {
                 .contains("explicit approval")
         );
 
-        let approved = add_once_at_validated(&config, at, "touch at-medium", true);
+        let approved = add_once_at_validated(&config, "default", at, "touch at-medium", true);
         assert!(approved.is_ok(), "{approved:?}");
     }
 
@@ -664,6 +720,7 @@ mod tests {
         // Simulate gateway API path: add_shell_job_with_approval(approved=false)
         let result = add_shell_job_with_approval(
             &config,
+            "default",
             None,
             Schedule::Cron {
                 expr: "*/5 * * * *".into(),
@@ -714,19 +771,24 @@ mod tests {
     }
 
     #[test]
-    fn cli_agent_flag_creates_agent_job() {
+    fn agent_job_creation_persists_prompt_and_type() {
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp);
 
-        handle_command(
-            crate::CronCommands::Add {
-                expression: "*/15 * * * *".into(),
-                tz: None,
-                agent: true,
-                allowed_tools: vec![],
-                command: "Check server health: disk space, memory, CPU load".into(),
-            },
+        add_agent_job(
             &config,
+            "default",
+            None,
+            Schedule::Cron {
+                expr: "*/15 * * * *".into(),
+                tz: None,
+            },
+            "Check server health: disk space, memory, CPU load",
+            SessionTarget::Isolated,
+            None,
+            None,
+            false,
+            None,
         )
         .unwrap();
 
@@ -740,7 +802,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_agent_flag_bypasses_shell_security_validation() {
+    fn agent_job_creation_bypasses_shell_security_validation() {
         let tmp = TempDir::new().unwrap();
         let mut config = test_config(&tmp);
         config
@@ -754,18 +816,22 @@ mod tests {
             .or_default()
             .level = crate::security::AutonomyLevel::Supervised;
 
-        // Without --agent, a natural language string would be blocked by shell
-        // security policy. With --agent, it routes to agent job and skips
-        // shell validation entirely.
-        let result = handle_command(
-            crate::CronCommands::Add {
-                expression: "*/15 * * * *".into(),
-                tz: None,
-                agent: true,
-                allowed_tools: vec![],
-                command: "Check server health: disk space, memory, CPU load".into(),
-            },
+        // A natural language prompt would be blocked by shell security policy.
+        // Routing it to an agent job skips shell validation entirely.
+        let result = add_agent_job(
             &config,
+            "default",
+            None,
+            Schedule::Cron {
+                expr: "*/15 * * * *".into(),
+                tz: None,
+            },
+            "Check server health: disk space, memory, CPU load",
+            SessionTarget::Isolated,
+            None,
+            None,
+            false,
+            None,
         );
         assert!(result.is_ok());
 
@@ -775,19 +841,24 @@ mod tests {
     }
 
     #[test]
-    fn cli_agent_allowed_tools_persist() {
+    fn agent_job_allowed_tools_persist() {
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp);
 
-        handle_command(
-            crate::CronCommands::Add {
-                expression: "*/15 * * * *".into(),
-                tz: None,
-                agent: true,
-                allowed_tools: vec!["file_read".into(), "web_search".into()],
-                command: "Check server health".into(),
-            },
+        add_agent_job(
             &config,
+            "default",
+            None,
+            Schedule::Cron {
+                expr: "*/15 * * * *".into(),
+                tz: None,
+            },
+            "Check server health",
+            SessionTarget::Isolated,
+            None,
+            None,
+            false,
+            Some(vec!["file_read".into(), "web_search".into()]),
         )
         .unwrap();
 
@@ -800,11 +871,12 @@ mod tests {
     }
 
     #[test]
-    fn cli_update_agent_allowed_tools_persist() {
+    fn update_agent_allowed_tools_persist() {
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp);
         let job = add_agent_job(
             &config,
+            "default",
             Some("agent".into()),
             Schedule::Cron {
                 expr: "*/5 * * * *".into(),
@@ -819,16 +891,13 @@ mod tests {
         )
         .unwrap();
 
-        handle_command(
-            crate::CronCommands::Update {
-                id: job.id.clone(),
-                expression: None,
-                tz: None,
-                command: None,
-                name: None,
-                allowed_tools: vec!["shell".into()],
-            },
+        update_job(
             &config,
+            &job.id,
+            CronJobPatch {
+                allowed_tools: Some(vec!["shell".into()]),
+                ..CronJobPatch::default()
+            },
         )
         .unwrap();
 
@@ -837,19 +906,19 @@ mod tests {
     }
 
     #[test]
-    fn cli_without_agent_flag_defaults_to_shell_job() {
+    fn shell_job_creation_defaults_to_shell_type() {
         let tmp = TempDir::new().unwrap();
         let config = test_config(&tmp);
 
-        handle_command(
-            crate::CronCommands::Add {
-                expression: "*/5 * * * *".into(),
-                tz: None,
-                agent: false,
-                allowed_tools: vec![],
-                command: "echo ok".into(),
-            },
+        add_shell_job(
             &config,
+            "default",
+            None,
+            Schedule::Cron {
+                expr: "*/5 * * * *".into(),
+                tz: None,
+            },
+            "echo ok",
         )
         .unwrap();
 

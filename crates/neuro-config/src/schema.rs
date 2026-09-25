@@ -21635,10 +21635,11 @@ untrusted_outbound_redact = false
     #[test]
     async fn mcp_catalog_exclude_wins() {
         let mut config = Config::default();
+        config.mcp.servers.push(mcp_server("custom-fs"));
         config.mcp_bundles.insert(
             "all".into(),
             McpBundleConfig {
-                servers: vec!["aiworkers".into(), "elevenlabs".into()],
+                servers: vec!["aiworkers".into(), "custom-fs".into()],
                 exclude: vec!["aiworkers".into()],
             },
         );
@@ -21647,7 +21648,7 @@ untrusted_outbound_redact = false
             .into_iter()
             .map(|s| s.name)
             .collect();
-        assert_eq!(names, vec!["elevenlabs"]);
+        assert_eq!(names, vec!["custom-fs"]);
     }
 
     #[test]
@@ -21685,8 +21686,7 @@ untrusted_outbound_redact = false
         let mut config = Config::default();
         config.mcp.servers.push(mcp_server("custom-fs"));
         let names = config.listed_mcp_server_names();
-        assert_eq!(names[0], "elevenlabs");
-        assert!(names.contains(&"aiworkers".to_string()));
+        assert_eq!(names[0], "aiworkers");
         assert_eq!(names.last().map(String::as_str), Some("custom-fs"));
     }
 

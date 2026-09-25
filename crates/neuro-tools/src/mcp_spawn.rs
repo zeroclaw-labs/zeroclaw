@@ -207,9 +207,9 @@ mod tests {
     #[test]
     fn leaves_http_unchanged() {
         let cfg = McpServerConfig {
-            name: "elevenlabs".into(),
+            name: "remote-fs".into(),
             transport: McpTransport::Http,
-            url: Some("https://api.elevenlabs.io/v1/mcp".into()),
+            url: Some("https://mcp.example.com/v1/mcp".into()),
             ..Default::default()
         };
         let out = prepare_stdio_launch(&cfg);

@@ -850,11 +850,6 @@ pub enum IntegrationCommands {
 /// Hosted MCP OAuth (authorization-code + PKCE).
 #[derive(Subcommand, Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum McpCommands {
-    /// Open a browser login link for a hosted MCP server
-    Login {
-        /// MCP server `name` from `[[mcp.servers]]`, or a hosted alias (`elevenlabs`)
-        name: String,
-    },
     /// Show which MCP servers have OAuth tokens stored
     Status,
     /// Drop stored OAuth tokens for a server

@@ -2712,7 +2712,7 @@ mod linux_service_tests {
     }
 }
 
-#[cfg(all(test, neuro_root_crate))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2947,21 +2947,5 @@ mod tests {
         // tail should succeed on existing file
         let result = tail_file(&log, 3, false);
         assert!(result.is_ok(), "tail on existing file should succeed");
-    }
-
-    #[test]
-    fn logs_variant_is_recognized() {
-        // Ensure the Logs variant can be constructed and matched
-        let cmd = crate::ServiceCommands::Logs {
-            lines: 25,
-            follow: true,
-        };
-        match &cmd {
-            crate::ServiceCommands::Logs { lines, follow } => {
-                assert_eq!(*lines, 25);
-                assert!(*follow);
-            }
-            _ => panic!("Expected Logs variant"),
-        }
     }
 }

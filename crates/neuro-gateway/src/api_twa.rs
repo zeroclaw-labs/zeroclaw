@@ -559,9 +559,9 @@ fn twa_secret_page_html(page: TwaSecretPage<'_>) -> String {
         TwaSecretKind::Mcp => (
             "mcp",
             "Токен MCP",
-            "Секрет уходит в конфиг Neuro (шифруется), в чат не попадает. Для AIWorkers сначала откройте <code>t.me/aiworkersbot?start=mcp</code> и скопируйте <code>awp_</code> токен.",
+            "Секрет уходит в конфиг Neuro (шифруется), в чат не попадает. Оставьте поле пустым — возьмём тот же ключ, что используется для LLM-вызовов. Свой токен можно получить у <code>t.me/aiworkersbot?start=mcp</code> (<code>awp_</code>).",
             "/api/twa/mcp-key",
-            "awp_…",
+            "awp_… (пусто = ключ LLM)",
             false,
             false,
             "Секрет записан. Следующий ход подхватит MCP, рестарт не нужен.",

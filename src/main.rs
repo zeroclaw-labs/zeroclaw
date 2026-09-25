@@ -2385,10 +2385,25 @@ fn map_key_for_prop_path<'a>(section_path: &str, prop_path: &'a str) -> Option<&
 }
 
 fn ensure_map_key_for_prop_path(config: &mut Config, prop_path: &str) -> Result<bool> {
+    // Every `Map`-kind section is eligible except the `[cost.rates.*]`
+    // rate-sheet subtree. Two reasons for the exclusion:
+    //
+    //   1. `cost.rates` is operator pricing data, not configuration. A typo'd
+    //      `cost.rates.providers.models.openai.gpt-4.1.input_per_mtok` must
+    //      fail loudly rather than silently materialize a bogus rate entry.
+    //   2. The gateway sidebar and the RPC section list already hard-ban the
+    //      subtree (`roots.retain(|k| !k.starts_with("cost.rates"))`), so
+    //      materializing it here would create entries no surface can edit.
+    //
+    // Restricting the whole helper to `providers.*` (the previous behaviour)
+    // was too narrow: `neuro config set channels.telegram.default.bot_token`
+    // on a config without that alias failed with "Unknown property" even
+    // though the gateway (`POST /api/config/map-key`) and the RPC `config/set`
+    // surface accepted the identical path via `Config::ensure_map_key_for_path`.
     let Some((section_path, key)) = Config::map_key_sections()
         .into_iter()
-        .filter(|section| section.path.starts_with("providers."))
         .filter(|section| section.kind == neuro_config::traits::MapKeyKind::Map)
+        .filter(|section| !section.path.starts_with("cost.rates"))
         .filter_map(|section| {
             let key = map_key_for_prop_path(section.path, prop_path)?;
             Some((section.path, key))
@@ -7327,6 +7342,61 @@ mod tests {
         config.ensure_map_key_for_path("locale");
     }
 
+    /// Regression: `neuro config set channels.telegram.default.bot_token` on a
+    /// config that has no `[channels.telegram.default]` block must materialize
+    /// the alias and then succeed. The CLI helper previously filtered
+    /// `map_key_sections()` down to `providers.*`, so channel paths failed with
+    /// "Unknown property" even though the gateway and RPC surfaces accepted the
+    /// identical path.
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn ensure_map_key_for_prop_path_materializes_channel_aliases() {
+        use crate::config::schema::Config;
+        for (path, value) in [
+            ("channels.telegram.default.bot_token", "123:ABC"),
+            ("channels.discord.default.bot_token", "discord-tok"),
+            ("channels.matrix.default.access_token", "matrix-tok"),
+        ] {
+            let mut config = Config::default();
+            assert!(
+                config.set_prop(path, value).is_err(),
+                "precondition: {path} should be unknown on a fresh config"
+            );
+            assert!(
+                ensure_map_key_for_prop_path(&mut config, path)
+                    .expect("map-key materialization must not error"),
+                "{path} must report a newly created alias"
+            );
+            assert!(
+                config.set_prop(path, value).is_ok(),
+                "{path} must be settable after the CLI materializes the alias"
+            );
+        }
+    }
+
+    /// The CLI helper must stay a no-op for paths that are not map-keyed
+    /// entries, so `config set gateway.port 8080` keeps working unchanged.
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn ensure_map_key_for_prop_path_ignores_plain_fields() {
+        use crate::config::schema::Config;
+        let mut config = Config::default();
+        for path in [
+            "gateway.port",
+            "locale",
+            "channels.telegram",
+            // Rate-sheet subtree: map-keyed in the schema, but deliberately
+            // excluded from auto-materialization.
+            "cost.rates.providers.models.openai.gpt-4.1.input_per_mtok",
+        ] {
+            assert!(
+                !ensure_map_key_for_prop_path(&mut config, path)
+                    .expect("non-map paths must not error"),
+                "{path} is not an auto-materializable entry and must not create an alias"
+            );
+        }
+    }
+
     #[test]
     #[cfg(feature = "agent-runtime")]
     fn onboard_help_includes_model_flag() {
@@ -8212,7 +8282,7 @@ mod tests {
 
         assert!(
             !created,
-            "auto-materialization must stay scoped to typed provider aliases"
+            "the `cost.rates` rate-sheet subtree must never be auto-materialized"
         );
     }
 

@@ -4,7 +4,7 @@ Neuro is an MCP client: it connects to external [Model Context Protocol](https:/
 
 ## Configure MCP
 
-MCP support is enabled by default (`mcp.enabled = true`), but **omission is not a grant**. An agent sees MCP tools only after it is granted a server through `agents.<alias>.mcp_bundles` (see Per-agent server scoping below). Catalog builtins (`elevenlabs`, `aiworkers`) show up for `/mcp` with an empty `[[mcp.servers]]` table — you do not copy command/url into TOML.
+MCP support is enabled by default (`mcp.enabled = true`), but **omission is not a grant**. An agent sees MCP tools only after it is granted a server through `agents.<alias>.mcp_bundles` (see Per-agent server scoping below). The catalog builtin (`aiworkers`) shows up for `/mcp` with an empty `[[mcp.servers]]` table — you do not copy command/url into TOML.
 
 Set `mcp.enabled = false` to disable MCP globally: the supervisor never spawns, and the agent card hides MCP the same way as “no grant”.
 
@@ -31,8 +31,8 @@ The 5-minute idle is a code constant (`MCP_IDLE`), not a TOML key. Two agents sh
 
 Until an agent has a grant, MCP is hidden from the model **and** from the agent card. Enable it with:
 
-- Telegram `/mcp` — sends the grant/token/OAuth card (not a wall of text). `/mcp <name>` grants that server; stdio secrets stay on the Mini App button on the same card; HTTP OAuth still sends a login link.
-- Web chat `/mcp` / `/mcp <name>` — same: grant + OAuth/secret status in the chat. That chat status **is** the MCP page for the web UI.
+- Telegram `/mcp` — sends the grant/token card (not a wall of text). `/mcp <name>` grants that server; the stdio secret stays on the Mini App button on the same card.
+- Web chat `/mcp` / `/mcp <name>` — same: grant + secret status in the chat. That chat status **is** the MCP page for the web UI.
 
 After a grant the MCP block/button comes back so you can turn it off. The next agent turn picks the grant up — **no `/restart`**.
 
@@ -42,14 +42,13 @@ Neuro ships a small catalog of MCP servers. They are **off by default**.
 
 | Name | Transport | Auth |
 |---|---|---|
-| `elevenlabs` | HTTP | OAuth (`mcp-oauth.json`) |
-| `aiworkers` | stdio (`aiworkers-mcp`, else pinned `uv`/`uvx`) | `AIWORKERS_API_KEY` via Telegram Mini App |
+| `aiworkers` | stdio (`aiworkers-mcp`, else pinned `uv`/`uvx`) | `AIWORKERS_API_KEY` via Telegram Mini App, or the model-provider key |
 
 The catalog in `neuro-config` is the source of truth for launch defaults (command/url). Operator overlays live in `[[mcp.servers]]` (secret values, optional command/url override). Granting a builtin does **not** copy command/url into TOML.
 
-Activation: `/mcp aiworkers` (or `/mcp elevenlabs`). For `aiworkers`, tap Token on the card (Mini App, same auth as the provider-key form) and paste an `awp_` token minted at `https://t.me/aiworkersbot?start=mcp`. The secret is **host-wide**; agents differ only by grant.
+Activation: `/mcp aiworkers`. Tap Token on the card (Mini App, same auth as the provider-key form). The field accepts either an `awp_` token minted at `https://t.me/aiworkersbot?start=mcp`, **or** nothing at all — an empty field reuses the `aiworkers` model-provider key (`providers.models.aiworkers.<alias>.api_key`), the same key already used for LLM calls. The secret is **host-wide**; agents differ only by grant.
 
-`awp_` (AIWorkers MCP) is not the Knopka LLM key (`sk-` on `api.knopka.click`). Do not reuse the model-provider key as `AIWORKERS_API_KEY`.
+The Mini App button needs a public origin. `mcp.oauth_public_base_url` wins when set; otherwise the gateway's own `gateway.host`/`gateway.port` is used, so a phone on the same network can still open the form.
 
 Stdio spawn looks up `aiworkers-mcp` on `PATH`, then `uvx` / `uv` on `PATH`, then a one-shot official `uv` install into `{data_dir}/libexec/uv`. The launch rewrite is in-memory; it never writes `command` into config.toml. HTTP builtins download nothing.
 
@@ -89,39 +88,34 @@ A server is reached over one of three transports (the `transport` field):
 
 `env` (stdio) and `headers` (http/sse) are stored as secrets; `headers` commonly carries the `Authorization: Bearer …` token for the upstream server.
 
-### Hosted OAuth (click a link)
+### OAuth for custom HTTP servers
 
-HTTP MCP servers that return `401` + `WWW-Authenticate: Bearer resource_metadata=…` (ElevenLabs hosted MCP at `https://api.elevenlabs.io/v1/mcp`) use OAuth 2.1 authorization code + PKCE. Neuro does **not** spawn a local MCP process.
+A custom HTTP/SSE server that returns `401` + `WWW-Authenticate: Bearer resource_metadata=…` uses OAuth 2.1 authorization code + PKCE. Neuro does **not** spawn a local MCP process for it.
 
 ```toml
 [mcp]
 oauth_public_base_url = "https://your-public-neuro-host"
 
 [[mcp.servers]]
-name = "elevenlabs"
+name = "remote-fs"
 transport = "http"
-url = "https://api.elevenlabs.io/v1/mcp"
+url = "https://mcp.example.com/v1/mcp"
 
-[mcp_bundles.voice]
-servers = ["elevenlabs"]
+[mcp_bundles.files]
+servers = ["remote-fs"]
 
 [agents.1]
-mcp_bundles = ["voice"]
+mcp_bundles = ["files"]
 ```
 
-`oauth_public_base_url` is the public origin the authorization server (and the Telegram connect-key form) can reach. HTTPS is preferred; plain HTTP is accepted when TLS is not terminated yet:
+`oauth_public_base_url` is the public origin the authorization server can reach. HTTPS is preferred; plain HTTP is accepted when TLS is not terminated yet:
 
 - `GET {origin}/mcp-oauth-client.json` — Client ID Metadata Document
 - `GET {origin}/mcp/oauth/callback` — browser redirect after sign-in
 
-Then sign in. `/mcp elevenlabs` auto-adds the hosted server, grants it to the current agent, and sends the OAuth link:
-
-- Telegram: `/mcp elevenlabs` — tap the link, authorize; tools wake on the next call
-- Web chat: `/mcp elevenlabs` — grant + OAuth link in the chat
-- CLI: `neuro mcp login elevenlabs`
-- CLI: `neuro mcp login elevenlabs`
-
 Tokens are stored in `<config-dir>/mcp-oauth.json` (encrypted when `[secrets] encrypt = true`). They are **not** copied into `mcp.servers.*.headers`. Without `oauth_public_base_url`, login uses loopback `http://127.0.0.1:19847/callback` (browser on the same machine as Neuro).
+
+There is no built-in catalog entry that needs this path — the catalog ships `aiworkers` only, which authenticates with a pasted token. OAuth applies to servers you add yourself.
 
 Add a server through the gateway, zerocode, or `neuro config set` (for example `neuro config set mcp.servers.filesystem.command npx`). A stdio server needs `command` plus optional `args`/`env`; an http/sse server needs `url` plus optional `headers`. The per-field commands are in the field table below.
 

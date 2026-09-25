@@ -882,19 +882,11 @@ cli-bundle-renamed = renamed skill_bundles.{$from} → skill_bundles.{$to}
 cli-daemon-gateway-already-running = A Neuro gateway is already running on {$host}:{$port}. The daemon supervises its own gateway and will not start a second one on the same address. Stop that gateway (or point the daemon at a free port with `neuro config set gateway.port <port>`), then run the daemon again.
 cli-daemon-gateway-port-occupied = Gateway address {$host}:{$port} is already in use by another process. Free the port or point the daemon at a free port (`neuro config set gateway.port <port>`), then run the daemon again.
 
-# ── MCP OAuth CLI — neuro mcp {login,status,logout} ──
-cli-mcp-login-open-url = Open this URL to authorize MCP '{$server}':
-
-{$url}
-cli-mcp-login-waiting-loopback = Waiting for browser redirect on {$uri} (10 minutes)…
-cli-mcp-login-authorized = Authorized '{$server}'. Restart Neuro to load its tools.
-cli-mcp-login-waiting-browser = Complete sign-in in the browser. Redirect: {$uri}
-Waiting for tokens…
-cli-mcp-login-timeout = timed out waiting for MCP OAuth callback
+# ── MCP OAuth CLI — neuro mcp {status,logout} ──
 cli-mcp-status-none = No [[mcp.servers]] configured.
 cli-mcp-status-line = {$name}  [{$kind}]  {$oauth}
 cli-mcp-status-oauth-yes = oauth=yes
-cli-mcp-status-oauth-no = oauth=no (neuro mcp login {$name})
+cli-mcp-status-oauth-no = oauth=no
 cli-mcp-status-oauth-na = oauth=n/a
 cli-mcp-status-base-url = oauth_public_base_url = {$base}
 cli-mcp-status-base-url-unset = oauth_public_base_url unset (loopback login only)

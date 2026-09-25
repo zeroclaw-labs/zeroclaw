@@ -3748,30 +3748,6 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .await;
     }
 
-    async fn send_mcp_oauth_link(
-        &self,
-        chat_id: &str,
-        thread_id: Option<&str>,
-        start: &neuro_tools::mcp_oauth::McpLoginStart,
-    ) {
-        let hint = if start.uses_loopback {
-            "\n\n⚠️ Нет <code>mcp.oauth_public_base_url</code> — редирект на localhost этой машины. Для входа с телефона задай публичный HTTPS origin gateway."
-        } else {
-            "\n\nПосле входа тулы подхватятся на следующем ходе — рестарт не нужен."
-        };
-        self.send_ops_text(
-            chat_id,
-            thread_id,
-            &format!(
-                "🔗 Войди в MCP <code>{}</code>:\n\n<a href=\"{}\">Открыть вход</a>{}",
-                Self::escape_html(&start.server),
-                Self::escape_html(&start.authorize_url),
-                hint
-            ),
-        )
-        .await;
-    }
-
     async fn handle_mcp_slash(&self, arg: Option<&str>, chat_id: &str, thread_id: Option<&str>) {
         let Some(persist) = &self.persist else {
             self.send_ops_text(
@@ -3796,48 +3772,24 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 .unwrap_or_else(|| self.alias.clone());
             match neuro_runtime::ops::ensure_mcp_server(&mut config, name).await {
                 Ok(canonical) => {
-                    let uses_oauth = neuro_runtime::ops::mcp_server_uses_oauth(&config, &canonical);
-                    if uses_oauth {
-                        match neuro_runtime::ops::connect_mcp_oauth(
-                            &mut config,
-                            Some(&agent),
-                            &canonical,
-                        )
-                        .await
-                        {
-                            Ok(start) => {
-                                *persist.write() = config;
-                                self.send_mcp_oauth_link(chat_id, thread_id, &start).await;
-                            }
-                            Err(e) => {
-                                self.send_ops_text(
-                                    chat_id,
-                                    thread_id,
-                                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
-                                )
-                                .await;
-                            }
+                    match neuro_runtime::ops::set_agent_mcp_server_grant(
+                        &mut config,
+                        &agent,
+                        &canonical,
+                        true,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            *persist.write() = config;
                         }
-                    } else {
-                        match neuro_runtime::ops::set_agent_mcp_server_grant(
-                            &mut config,
-                            &agent,
-                            &canonical,
-                            true,
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                *persist.write() = config;
-                            }
-                            Err(e) => {
-                                self.send_ops_text(
-                                    chat_id,
-                                    thread_id,
-                                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
-                                )
-                                .await;
-                            }
+                        Err(e) => {
+                            self.send_ops_text(
+                                chat_id,
+                                thread_id,
+                                &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                            )
+                            .await;
                         }
                     }
                 }
@@ -5031,35 +4983,6 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 {
                     Ok(()) => {
                         *persist.write() = config;
-                        self.show_mcp_page(
-                            &chat_id,
-                            thread_id.as_deref(),
-                            message_id,
-                            &alias,
-                            user_id.as_deref(),
-                        )
-                        .await;
-                    }
-                    Err(e) => {
-                        self.send_ops_text(
-                            &chat_id,
-                            thread_id.as_deref(),
-                            &format!("⚠️ {}", Self::escape_html(&e.to_string())),
-                        )
-                        .await;
-                    }
-                }
-            }
-            AgentsAction::McpLogin { alias, server } => {
-                answer("…").await;
-                let mut config = persist.write().clone();
-                match neuro_runtime::ops::connect_mcp_oauth(&mut config, Some(&alias), &server)
-                    .await
-                {
-                    Ok(start) => {
-                        *persist.write() = config;
-                        self.send_mcp_oauth_link(&chat_id, thread_id.as_deref(), &start)
-                            .await;
                         self.show_mcp_page(
                             &chat_id,
                             thread_id.as_deref(),
@@ -11414,7 +11337,7 @@ mod tests {
                 { "command": "stat",     "description": "Статистика и расход токенов" },
                 { "command": "settings", "description": "Настройки оператора" },
                 { "command": "agents",   "description": "Агенты: выбрать/создать, профиль бота" },
-                { "command": "mcp",      "description": "MCP: статус, грант агенту, вход (ElevenLabs и др.)" },
+                { "command": "mcp",      "description": "MCP: статус, грант агенту, токен" },
                 { "command": "task",     "description": "Cron-задачи (листать стрелками)" },
                 { "command": "knopka",   "description": "Кнопки навыков" },
                 { "command": "help",     "description": "Список команд" },
@@ -11500,7 +11423,7 @@ mod tests {
                 { "command": "stat",     "description": "Статистика и расход токенов" },
                 { "command": "settings", "description": "Настройки оператора" },
                 { "command": "agents",   "description": "Агенты: выбрать/создать, профиль бота" },
-                { "command": "mcp",      "description": "MCP: статус, грант агенту, вход (ElevenLabs и др.)" },
+                { "command": "mcp",      "description": "MCP: статус, грант агенту, токен" },
                 { "command": "task",     "description": "Cron-задачи (листать стрелками)" },
                 { "command": "knopka",   "description": "Кнопки навыков" },
                 { "command": "help",     "description": "Список команд" },
@@ -11547,7 +11470,7 @@ mod tests {
                 { "command": "stat",      "description": "Статистика и расход токенов" },
                 { "command": "settings",  "description": "Настройки оператора" },
                 { "command": "agents",    "description": "Агенты: выбрать/создать, профиль бота" },
-                { "command": "mcp",       "description": "MCP: статус, грант агенту, вход (ElevenLabs и др.)" },
+                { "command": "mcp",       "description": "MCP: статус, грант агенту, токен" },
                 { "command": "task",      "description": "Cron-задачи (листать стрелками)" },
                 { "command": "knopka",    "description": "Кнопки навыков" },
                 { "command": "help",      "description": "Список команд" },

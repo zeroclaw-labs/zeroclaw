@@ -66,6 +66,56 @@ canonical source and resolve from there.
   enum + const list from one macro invocation — both come from the same
   source of truth at expansion time).
 
+## ABSOLUTE RULE — SECRETS ARE RESOLVED AT THE POINT OF USE
+
+**A `#[secret]` config field is never handed to a runtime handle raw. It is
+resolved through `SecretStore::decrypt_if_encrypted` first. Always.**
+
+`Config::load_or_init` decrypts every `#[secret]` field in place, but a
+`Config` reaches a runtime constructor by several routes — a caller-supplied
+clone (`send_channel_message`), a reload snapshot, a test fixture, a
+`from_config` helper that takes the sub-struct directly. Only some of those
+routes decrypt. Passing ciphertext into a channel/provider handle produces a
+silent auth failure with no hint about the cause: Telegram answers
+`bot/enc2:…/getMe` with HTTP 404, and the operator sees "channel not working"
+with nothing in the logs.
+
+### The one entry point
+
+```rust
+let store = SecretStore::new(neuro_dir, config.secrets.encrypt);
+let plaintext = store.decrypt_if_encrypted(&cfg.bot_token)?;
+```
+
+`decrypt_if_encrypted` is the **single source of truth** for "is this value
+ciphertext?" — it delegates to `SecretStore::is_encrypted`, which owns the
+prefix set (`enc2:`, legacy `enc:`, `op://`). Do not re-implement the prefix
+check at a call site; that is a second source of truth for the encrypted-value
+format and it will drift.
+
+`neuro_dir` and the encryption toggle come from `Config` — `config_path`'s
+parent and `config.secrets.encrypt`. Never hardcode a key path or a
+`true`/`false` toggle.
+
+### Where to resolve
+
+- **Channel construction** (`crates/neuro-channels/src/orchestrator/mod.rs`):
+  use `resolve_channel_secret(&config, raw)`. Every `TelegramChannel::new`,
+  `DiscordChannel::new`, `SlackChannel::new`, … call site goes through it.
+- **`from_config` helpers** that take a sub-struct (`LarkChannel::from_config`,
+  `LineChannel::from_config`, `MatrixChannel::new`): clone the struct, resolve
+  its `#[secret]` fields, pass the resolved copy. The channel crate has no
+  handle on `Config`, so it cannot build a `SecretStore` itself.
+- **Provider / tool / webhook secrets**: same rule — resolve before use.
+
+### What is forbidden
+
+- `Channel::new(cfg.bot_token.clone(), …)` — raw ciphertext into a handle.
+- A `decrypt_secret_value`-style helper that re-checks `is_encrypted` itself
+  instead of calling `decrypt_if_encrypted`.
+- Caching a decrypted secret in a struct field "so we don't decrypt twice".
+  Decrypt on demand; the plaintext is not state, it is a derived view.
+
 ## Commands
 
 ```bash
@@ -210,6 +260,7 @@ AI coding assistant skills live in `.claude/skills/`. Use the right one for the 
 - `.claude/skills/github-pr/SKILL.md` — Opens or updates GitHub PRs, handles validation evidence, and manages PR descriptions. Trigger: `open PR`, `update PR`, `submit for review`.
 - `.claude/skills/skill-creator/SKILL.md` — Framework for creating, testing, evaluating, and optimizing new AI skills. Trigger: `create skill`, `improve skill`, `run skill evals`.
 - `.claude/skills/squash-merge/SKILL.md` — Performs conventional squash-merges into master with preserved commit history. Trigger: `squash-merge #123`, `land #789`.
+- `.claude/skills/pub/SKILL.md` — Builds and publishes release artifacts to `api.knopka.click` via `scripts/pub.sh` (platform selection, version bump, dirty-tree guard, post-upload verification). Trigger: `/pub`, `publish`, `cut a release`, `bump and publish`.
 - `.claude/skills/neuro/SKILL.md` — Operational guide for interacting with a Neuro agent instance via CLI or API. Trigger: `check agent status`, `manage memory`, `neuro config`.
 
 ## Localization

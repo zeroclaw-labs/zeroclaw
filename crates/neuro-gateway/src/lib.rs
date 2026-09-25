@@ -1584,8 +1584,6 @@ pub async fn run_gateway(
         println!("  GET  {pfx}/ws/nodes  — WebSocket node discovery");
     }
     println!("  GET  {pfx}/health    — health check");
-    println!("  GET  {pfx}/mcp-oauth-client.json — MCP OAuth client metadata (public)");
-    println!("  GET  {pfx}/mcp/oauth/callback    — MCP OAuth browser redirect (public)");
     println!(
         "  GET  {pfx}/twa/provider-key/{{agent}} — Telegram Mini App: connect provider API key"
     );
@@ -1758,8 +1756,6 @@ pub async fn run_gateway(
         // ── Existing routes ──
         .route("/health", get(handle_health))
         .route("/metrics", get(handle_metrics))
-        .route("/mcp-oauth-client.json", get(api_mcp_oauth::handle_client_metadata))
-        .route("/mcp/oauth/callback", get(api_mcp_oauth::handle_callback))
         .route("/twa/provider-key", get(api_twa::handle_provider_key_page))
         .route("/twa/provider-key/{agent}", get(api_twa::handle_provider_key_page_agent))
         .route("/api/twa/provider-key", post(api_twa::handle_provider_key_post))
@@ -1884,10 +1880,6 @@ pub async fn run_gateway(
         .route(
             "/api/agents/{alias}/mcp",
             get(api_mcp_oauth::handle_agent_mcp_get).patch(api_mcp_oauth::handle_agent_mcp_patch),
-        )
-        .route(
-            "/api/mcp/oauth/login",
-            post(api_mcp_oauth::handle_oauth_login_start),
         )
         .route("/api/skills/bundles", get(api_skills::handle_list_bundles))
         .route(

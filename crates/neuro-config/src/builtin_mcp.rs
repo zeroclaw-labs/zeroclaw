@@ -30,7 +30,7 @@ pub enum BuiltinMcpTransport {
 /// One built-in MCP server. Names are stable IDs used in `mcp_bundles`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinMcp {
-    /// Canonical `mcp.servers` / bundle ID (`elevenlabs`, `aiworkers`).
+    /// Canonical `mcp.servers` / bundle ID (`aiworkers`).
     pub name: &'static str,
     /// Case-insensitive aliases resolved to [`Self::name`].
     pub aliases: &'static [&'static str],
@@ -47,11 +47,14 @@ pub struct BuiltinMcp {
     pub required_headers: &'static [&'static str],
     /// Operator-facing URL that mints the secret (not a token itself).
     pub login_hint_url: Option<&'static str>,
+    /// Model-provider family whose `api_key` may stand in for
+    /// [`Self::required_env`] when the operator leaves the Mini App field
+    /// empty. This is a *reference* to the provider config, not a copy of the
+    /// key: the value is resolved from `providers.models.<family>` at
+    /// use-time, so the provider entry stays the single source of truth.
+    pub env_fallback_from_provider: Option<&'static str>,
     pub display: &'static str,
 }
-
-/// Official ElevenLabs hosted MCP.
-pub const ELEVENLABS_MCP_URL: &str = "https://api.elevenlabs.io/v1/mcp";
 
 /// Telegram Mini App that shows an `awp_` token once. No token in this URL.
 pub const AIWORKERS_LOGIN_HINT_URL: &str = "https://t.me/aiworkersbot?start=mcp";
@@ -61,45 +64,35 @@ pub const AIWORKERS_LOGIN_HINT_URL: &str = "https://t.me/aiworkersbot?start=mcp"
 pub const AIWORKERS_MCP_COMMAND: &str = "aiworkers-mcp";
 
 /// Built-in catalog. Order is the order the MCP menu lists them.
-pub const BUILTIN_MCP: &[BuiltinMcp] = &[
-    BuiltinMcp {
-        name: "elevenlabs",
-        aliases: &["eleven"],
-        transport: BuiltinMcpTransport::Http,
-        url: Some(ELEVENLABS_MCP_URL),
-        command: "",
-        args: &[],
-        auth: BuiltinMcpAuth::Oauth,
-        required_env: &[],
-        required_headers: &[],
-        login_hint_url: None,
-        display: "ElevenLabs",
-    },
-    BuiltinMcp {
-        name: "aiworkers",
-        aliases: &["нейросотрудники", "knopka-mcp"],
-        transport: BuiltinMcpTransport::Stdio,
-        url: None,
-        command: AIWORKERS_MCP_COMMAND,
-        args: &[],
-        auth: BuiltinMcpAuth::Env,
-        required_env: &["AIWORKERS_API_KEY"],
-        required_headers: &[],
-        login_hint_url: Some(AIWORKERS_LOGIN_HINT_URL),
-        display: "AIWorkers",
-    },
-];
+pub const BUILTIN_MCP: &[BuiltinMcp] = &[BuiltinMcp {
+    name: "aiworkers",
+    aliases: &["нейросотрудники", "knopka-mcp"],
+    transport: BuiltinMcpTransport::Stdio,
+    url: None,
+    command: AIWORKERS_MCP_COMMAND,
+    args: &[],
+    auth: BuiltinMcpAuth::Env,
+    required_env: &["AIWORKERS_API_KEY"],
+    required_headers: &[],
+    login_hint_url: Some(AIWORKERS_LOGIN_HINT_URL),
+    env_fallback_from_provider: Some("aiworkers"),
+    display: "AIWorkers",
+}];
 
 /// Resolve a catalog entry by canonical name or alias (case-insensitive).
+///
+/// Case folding is Unicode-aware (`to_lowercase`), not ASCII-only: the
+/// `aiworkers` aliases include Cyrillic (`нейросотрудники`), and
+/// `eq_ignore_ascii_case` would leave `Нейросотрудники` unmatched.
 #[must_use]
 pub fn builtin_by_name(name: &str) -> Option<&'static BuiltinMcp> {
-    let lowered = name.trim().to_ascii_lowercase();
-    if lowered.is_empty() {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
         return None;
     }
+    let folded = trimmed.to_lowercase();
     BUILTIN_MCP.iter().find(|b| {
-        b.name.eq_ignore_ascii_case(&lowered)
-            || b.aliases.iter().any(|a| a.eq_ignore_ascii_case(&lowered))
+        b.name.to_lowercase() == folded || b.aliases.iter().any(|a| a.to_lowercase() == folded)
     })
 }
 
@@ -148,13 +141,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn elevenlabs_aliases_resolve() {
-        let spec = builtin_by_name("elevenlabs").expect("elevenlabs");
-        assert_eq!(spec.name, "elevenlabs");
-        assert_eq!(spec.url, Some(ELEVENLABS_MCP_URL));
-        assert_eq!(builtin_by_name("Eleven").unwrap().name, "elevenlabs");
-        assert_eq!(builtin_by_name("eleven").unwrap().name, "elevenlabs");
+    fn aiworkers_aliases_resolve() {
+        let spec = builtin_by_name("aiworkers").expect("aiworkers");
+        assert_eq!(spec.name, "aiworkers");
+        assert_eq!(spec.command, AIWORKERS_MCP_COMMAND);
+        assert_eq!(
+            builtin_by_name("Нейросотрудники").unwrap().name,
+            "aiworkers"
+        );
+        assert_eq!(
+            builtin_by_name("нейросотрудники").unwrap().name,
+            "aiworkers"
+        );
+        assert_eq!(builtin_by_name("Knopka-MCP").unwrap().name, "aiworkers");
         assert!(builtin_by_name("nope").is_none());
+        assert!(
+            builtin_by_name("elevenlabs").is_none(),
+            "ElevenLabs hosted MCP is not a Neuro builtin"
+        );
     }
 
     #[test]
@@ -163,13 +167,14 @@ mod tests {
         assert_eq!(spec.command, AIWORKERS_MCP_COMMAND);
         assert_eq!(spec.auth, BuiltinMcpAuth::Env);
         assert_eq!(spec.required_env, &["AIWORKERS_API_KEY"]);
+        assert_eq!(spec.env_fallback_from_provider, Some("aiworkers"));
         assert!(builtin_by_name("нейросотрудники").is_some());
     }
 
     #[test]
     fn canonical_name_passthrough_for_custom() {
         assert_eq!(canonical_mcp_name("  filesystem  "), "filesystem");
-        assert_eq!(canonical_mcp_name("Eleven"), "elevenlabs");
+        assert_eq!(canonical_mcp_name("knopka-mcp"), "aiworkers");
     }
 
     #[test]

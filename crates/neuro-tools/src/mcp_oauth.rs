@@ -19,41 +19,11 @@ use tokio::net::TcpListener;
 /// Loopback callback used when `mcp.oauth_public_base_url` is unset.
 pub const LOOPBACK_PORT: u16 = 19847;
 pub const LOOPBACK_REDIRECT: &str = "http://127.0.0.1:19847/callback";
-/// Hosted CIMD listing the loopback redirect. ElevenLabs (CIMD) fetches this URL.
+/// Hosted CIMD listing the loopback redirect, fetched by authorization servers
+/// that require a client-metadata document instead of dynamic registration.
+/// Served from `docs/mcp-oauth-client.json`; used by custom HTTP/SSE MCP servers
+/// configured under `[[mcp.servers]]`.
 pub const LOOPBACK_CLIENT_ID: &str = "https://api.knopka.click/files/neuro-mcp-oauth-client.json";
-
-/// Official ElevenLabs hosted MCP. Source of truth is the builtin catalog.
-pub use neuro_config::builtin_mcp::ELEVENLABS_MCP_URL;
-
-/// Well-known hosted (HTTP) MCP servers Neuro can attach without a prior config row.
-#[derive(Debug, Clone, Copy)]
-pub struct HostedMcp {
-    pub name: &'static str,
-    pub url: &'static str,
-}
-
-/// HTTP/OAuth builtins, derived from the catalog (no second URL table).
-pub const HOSTED_MCP: &[HostedMcp] = &[HostedMcp {
-    name: "elevenlabs",
-    url: ELEVENLABS_MCP_URL,
-}];
-
-/// Resolve a well-known hosted MCP by config name or short alias (`eleven` → `elevenlabs`).
-#[must_use]
-pub fn hosted_mcp(name: &str) -> Option<HostedMcp> {
-    let builtin = neuro_config::builtin_mcp::builtin_by_name(name)?;
-    if !matches!(
-        builtin.transport,
-        neuro_config::builtin_mcp::BuiltinMcpTransport::Http
-            | neuro_config::builtin_mcp::BuiltinMcpTransport::Sse
-    ) {
-        return None;
-    }
-    Some(HostedMcp {
-        name: builtin.name,
-        url: builtin.url?,
-    })
-}
 
 const STORE_FILENAME: &str = "mcp-oauth.json";
 const PENDING_FILENAME: &str = "mcp-oauth-pending.json";
@@ -346,17 +316,12 @@ pub fn parse_resource_metadata_url(www_authenticate: &str) -> Option<String> {
 /// Start an OAuth login for `server_name`. Caller sends `authorize_url` to the operator.
 pub async fn start_login(config: &Config, server_name: &str) -> Result<McpLoginStart> {
     let server = config.effective_mcp_server(server_name).ok_or_else(|| {
-        let hosted = HOSTED_MCP
-            .iter()
-            .map(|h| h.name)
-            .collect::<Vec<_>>()
-            .join(", ");
         anyhow::Error::msg(format!(
-            "unknown MCP server '{server_name}'. Hosted (auto): {hosted}"
+            "unknown MCP server '{server_name}'. Add it under [[mcp.servers]] first"
         ))
     })?;
     if !matches!(server.transport, McpTransport::Http | McpTransport::Sse) {
-        bail!("MCP server '{server_name}' is not http/sse; OAuth applies to hosted MCP only");
+        bail!("MCP server '{server_name}' is not http/sse; OAuth applies to http/sse servers only");
     }
     let mcp_url = server
         .url
@@ -653,11 +618,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_elevenlabs_www_authenticate() {
-        let h = r#"Bearer resource_metadata="https://api.us.elevenlabs.io/.well-known/oauth-protected-resource""#;
+    fn parses_www_authenticate_resource_metadata() {
+        let h = r#"Bearer resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource""#;
         assert_eq!(
             parse_resource_metadata_url(h).as_deref(),
-            Some("https://api.us.elevenlabs.io/.well-known/oauth-protected-resource")
+            Some("https://mcp.example.com/.well-known/oauth-protected-resource")
         );
     }
 
@@ -689,25 +654,16 @@ mod tests {
     #[test]
     fn as_metadata_url_strips_slash() {
         assert_eq!(
-            authorization_server_metadata_url("https://api.us.elevenlabs.io/"),
-            "https://api.us.elevenlabs.io/.well-known/oauth-authorization-server"
+            authorization_server_metadata_url("https://mcp.example.com/"),
+            "https://mcp.example.com/.well-known/oauth-authorization-server"
         );
     }
 
     #[test]
     fn well_known_resource_url_uses_origin() {
         assert_eq!(
-            well_known_resource_url(ELEVENLABS_MCP_URL),
-            "https://api.elevenlabs.io/.well-known/oauth-protected-resource"
+            well_known_resource_url("https://mcp.example.com/v1/mcp"),
+            "https://mcp.example.com/.well-known/oauth-protected-resource"
         );
-    }
-
-    #[test]
-    fn hosted_mcp_resolves_elevenlabs_aliases() {
-        let spec = hosted_mcp("elevenlabs").expect("elevenlabs");
-        assert_eq!(spec.name, "elevenlabs");
-        assert_eq!(spec.url, ELEVENLABS_MCP_URL);
-        assert_eq!(hosted_mcp("Eleven").unwrap().name, "elevenlabs");
-        assert!(hosted_mcp("nope").is_none());
     }
 }

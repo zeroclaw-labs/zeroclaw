@@ -1,9 +1,8 @@
-//! CLI: `neuro mcp login|status|logout` for hosted MCP OAuth.
+//! CLI: `neuro mcp status|logout` for MCP OAuth tokens.
 
 use anyhow::{Result, bail};
 use neuro_config::schema::{Config, McpTransport};
 use neuro_tools::mcp_oauth::{self, McpOAuthStore};
-use std::time::Duration;
 
 use crate::McpCommands;
 
@@ -38,78 +37,9 @@ fn mt_args(key: &str, args: &[(&str, &str)], fallback: &str) -> String {
 
 pub async fn handle_command(command: McpCommands, config: &mut Config) -> Result<()> {
     match command {
-        McpCommands::Login { name } => Box::pin(login(config, &name)).await,
         McpCommands::Status => Box::pin(status(config)).await,
         McpCommands::Logout { name } => Box::pin(logout(config, &name)).await,
     }
-}
-
-async fn login(config: &mut Config, name: &str) -> Result<()> {
-    let start = Box::pin(neuro_runtime::ops::connect_mcp_oauth(config, None, name)).await?;
-    println!(
-        "{}",
-        mt_args(
-            "cli-mcp-login-open-url",
-            &[
-                ("server", start.server.as_str()),
-                ("url", start.authorize_url.as_str())
-            ],
-            "Open this URL to authorize MCP '{$server}':\n\n{$url}\n"
-        )
-    );
-    if start.uses_loopback {
-        println!(
-            "{}",
-            mt_args(
-                "cli-mcp-login-waiting-loopback",
-                &[("uri", start.redirect_uri.as_str())],
-                "Waiting for browser redirect on {$uri} (10 minutes)…"
-            )
-        );
-        let server =
-            mcp_oauth::wait_loopback_and_complete(config, &start.state, Duration::from_mins(10))
-                .await?;
-        println!(
-            "{}",
-            mt_args(
-                "cli-mcp-login-authorized",
-                &[("server", server.as_str())],
-                "Authorized '{$server}'. Restart Neuro to load its tools."
-            )
-        );
-        return Ok(());
-    }
-    println!(
-        "{}",
-        mt_args(
-            "cli-mcp-login-waiting-browser",
-            &[("uri", start.redirect_uri.as_str())],
-            "Complete sign-in in the browser. Redirect: {$uri}\nWaiting for tokens…"
-        )
-    );
-    let store = McpOAuthStore::from_config(config);
-    let deadline = std::time::Instant::now() + Duration::from_mins(10);
-    while std::time::Instant::now() < deadline {
-        if store.has_tokens(&start.server).await {
-            println!(
-                "{}",
-                mt_args(
-                    "cli-mcp-login-authorized",
-                    &[("server", start.server.as_str())],
-                    "Authorized '{$server}'. Restart Neuro to load its tools."
-                )
-            );
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
-    bail!(
-        "{}",
-        mt(
-            "cli-mcp-login-timeout",
-            "timed out waiting for MCP OAuth callback"
-        )
-    );
 }
 
 async fn status(config: &Config) -> Result<()> {
@@ -131,11 +61,7 @@ async fn status(config: &Config) -> Result<()> {
             if store.has_tokens(&server.name).await {
                 mt("cli-mcp-status-oauth-yes", "oauth=yes")
             } else {
-                mt_args(
-                    "cli-mcp-status-oauth-no",
-                    &[("name", server.name.as_str())],
-                    "oauth=no (neuro mcp login {$name})",
-                )
+                mt("cli-mcp-status-oauth-no", "oauth=no")
             }
         } else {
             mt("cli-mcp-status-oauth-na", "oauth=n/a")

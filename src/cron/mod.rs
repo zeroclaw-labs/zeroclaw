@@ -715,4 +715,264 @@ mod tests {
         assert!(message.contains("2026-05-18T09:00:00Z"));
         assert!(message.contains("2026-05-18T09:00:00-04:00"));
     }
+
+    // --- CLI handler coverage: `handle_command` merge/validation logic ---
+    // The runtime crate tests the underlying `add_*`/`update_*` APIs; these
+    // tests cover the root-crate CLI wrapper that merges flags into a patch.
+
+    #[test]
+    fn cli_add_prompt_creates_agent_job() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+
+        handle_command(
+            crate::CronCommands::Add {
+                expression: "*/15 * * * *".into(),
+                agent_alias: "test-agent".into(),
+                tz: None,
+                prompt: true,
+                allowed_tools: vec![],
+                command: "Check server health".into(),
+            },
+            &config,
+        )
+        .unwrap();
+
+        let jobs = list_jobs(&config).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_type, JobType::Agent);
+        assert_eq!(jobs[0].prompt.as_deref(), Some("Check server health"));
+    }
+
+    #[test]
+    fn cli_add_without_prompt_creates_shell_job() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+
+        handle_command(
+            crate::CronCommands::Add {
+                expression: "*/5 * * * *".into(),
+                agent_alias: "test-agent".into(),
+                tz: None,
+                prompt: false,
+                allowed_tools: vec![],
+                command: "echo ok".into(),
+            },
+            &config,
+        )
+        .unwrap();
+
+        let jobs = list_jobs(&config).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].job_type, JobType::Shell);
+        assert_eq!(jobs[0].command, "echo ok");
+    }
+
+    #[test]
+    fn cli_add_rejects_allowed_tools_without_prompt() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+
+        let result = handle_command(
+            crate::CronCommands::Add {
+                expression: "*/5 * * * *".into(),
+                agent_alias: "test-agent".into(),
+                tz: None,
+                prompt: false,
+                allowed_tools: vec!["shell".into()],
+                command: "echo ok".into(),
+            },
+            &config,
+        );
+
+        let message = result
+            .expect_err("shell job must reject --allowed-tool")
+            .to_string();
+        assert!(message.contains("--allowed-tool is only supported with --prompt"));
+    }
+
+    fn make_cli_job(config: &Config, expr: &str, tz: Option<&str>) -> CronJob {
+        add_shell_job(
+            config,
+            "test-agent",
+            None,
+            Schedule::Cron {
+                expr: expr.into(),
+                tz: tz.map(Into::into),
+            },
+            "echo ok",
+        )
+        .unwrap()
+    }
+
+    fn cli_update(
+        config: &Config,
+        id: &str,
+        expression: Option<&str>,
+        tz: Option<&str>,
+        command: Option<&str>,
+        name: Option<&str>,
+        allowed_tools: Vec<String>,
+    ) -> Result<()> {
+        handle_command(
+            crate::CronCommands::Update {
+                id: id.into(),
+                agent_alias: "test-agent".into(),
+                expression: expression.map(Into::into),
+                tz: tz.map(Into::into),
+                command: command.map(Into::into),
+                name: name.map(Into::into),
+                allowed_tools,
+            },
+            config,
+        )
+    }
+
+    #[test]
+    fn cli_update_expression_alone_preserves_existing_tz() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = make_cli_job(&config, "*/5 * * * *", Some("America/New_York"));
+
+        cli_update(
+            &config,
+            &job.id,
+            Some("*/10 * * * *"),
+            None,
+            None,
+            None,
+            vec![],
+        )
+        .unwrap();
+
+        let updated = get_job(&config, &job.id).unwrap();
+        match updated.schedule {
+            Schedule::Cron { expr, tz } => {
+                assert_eq!(expr, "*/10 * * * *");
+                assert_eq!(tz.as_deref(), Some("America/New_York"));
+            }
+            other => panic!("expected cron schedule, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_update_tz_alone_preserves_existing_expression() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = make_cli_job(&config, "*/5 * * * *", Some("America/New_York"));
+
+        cli_update(
+            &config,
+            &job.id,
+            None,
+            Some("Europe/Berlin"),
+            None,
+            None,
+            vec![],
+        )
+        .unwrap();
+
+        let updated = get_job(&config, &job.id).unwrap();
+        match updated.schedule {
+            Schedule::Cron { expr, tz } => {
+                assert_eq!(expr, "*/5 * * * *");
+                assert_eq!(tz.as_deref(), Some("Europe/Berlin"));
+            }
+            other => panic!("expected cron schedule, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_update_no_flags_fails() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = make_cli_job(&config, "*/5 * * * *", None);
+
+        let result = cli_update(&config, &job.id, None, None, None, None, vec![]);
+
+        let message = result.expect_err("no-op update must fail").to_string();
+        assert!(message.contains("At least one of --expression"));
+    }
+
+    #[test]
+    fn cli_update_rejects_allowed_tools_on_shell_job() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = make_cli_job(&config, "*/5 * * * *", None);
+
+        let result = cli_update(
+            &config,
+            &job.id,
+            None,
+            None,
+            None,
+            None,
+            vec!["shell".into()],
+        );
+
+        let message = result
+            .expect_err("shell job must reject --allowed-tool")
+            .to_string();
+        assert!(message.contains("--allowed-tool is only supported for agent cron jobs"));
+    }
+
+    #[test]
+    fn cli_update_allowed_tools_persist_on_agent_job() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let job = add_agent_job(
+            &config,
+            "test-agent",
+            None,
+            Schedule::Cron {
+                expr: "*/5 * * * *".into(),
+                tz: None,
+            },
+            "original prompt",
+            SessionTarget::Isolated,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+
+        cli_update(
+            &config,
+            &job.id,
+            None,
+            None,
+            None,
+            None,
+            vec!["shell".into()],
+        )
+        .unwrap();
+
+        let updated = get_job(&config, &job.id).unwrap();
+        assert_eq!(updated.allowed_tools, Some(vec!["shell".into()]));
+    }
+
+    #[test]
+    fn cli_add_rejects_unknown_agent_alias() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+
+        let result = handle_command(
+            crate::CronCommands::Add {
+                expression: "*/5 * * * *".into(),
+                agent_alias: "ghost".into(),
+                tz: None,
+                prompt: false,
+                allowed_tools: vec![],
+                command: "echo ok".into(),
+            },
+            &config,
+        );
+
+        let message = result
+            .expect_err("unknown agent must be rejected")
+            .to_string();
+        assert!(message.contains("Unknown agent"));
+        assert!(list_jobs(&config).unwrap().is_empty());
+    }
 }

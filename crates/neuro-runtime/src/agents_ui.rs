@@ -51,8 +51,6 @@ pub enum AgentsAction {
         server: String,
         grant: bool,
     },
-    /// Start OAuth for one MCP server (`alias:server`).
-    McpLogin { alias: String, server: String },
     /// Grant every configured MCP server to this agent.
     McpEnable(String),
     /// Clear this agent's MCP bundles (no servers granted).
@@ -234,16 +232,6 @@ pub fn parse_agents_callback(data: &str) -> Option<AgentsAction> {
                 alias: alias.to_string(),
                 server: server.to_string(),
                 grant,
-            })
-        }
-        "mln" => {
-            let (alias, server) = arg.split_once(':')?;
-            if alias.is_empty() || server.is_empty() {
-                return None;
-            }
-            Some(AgentsAction::McpLogin {
-                alias: alias.to_string(),
-                server: server.to_string(),
             })
         }
         "persona" => match arg {
@@ -601,12 +589,6 @@ pub fn build_mcp_card(alias: &str, rows: &[McpServerRow], lang: BotUiLanguage) -
             "text": toggle.chars().take(48).collect::<String>(),
             "callback_data": cb(&format!("mtg:{alias}:{}:{grant}", row.name)),
         })];
-        if row.oauth {
-            line.push(serde_json::json!({
-                "text": l.btn_mcp_connect,
-                "callback_data": cb(&format!("mln:{alias}:{}", row.name)),
-            }));
-        }
         if let Some(url) = &row.secret_miniapp_url {
             let label = if row.has_secret {
                 l.btn_mcp_token_change
@@ -1217,7 +1199,6 @@ struct Labels {
     btn_mcp_disable: &'static str,
     btn_mcp_grant: &'static str,
     btn_mcp_revoke: &'static str,
-    btn_mcp_connect: &'static str,
     btn_mcp_token: &'static str,
     btn_mcp_token_change: &'static str,
     btn_mcp_login_hint: &'static str,
@@ -1330,14 +1311,13 @@ fn labels(lang: BotUiLanguage) -> Labels {
             mcp_secret_needed: "нужен токен",
             mcp_secret_set: "токен задан",
             mcp_hint: "Вкл/выкл — грант этому агенту. Секрет общий на хост. /mcp включает без рестарта.",
-            mcp_slash_hint: "Вкл/выкл: /mcp. HTTP OAuth: /mcp &lt;имя&gt;. Stdio: токен на карточке /mcp.",
+            mcp_slash_hint: "Вкл/выкл: /mcp. Токен: кнопка на карточке /mcp.",
             mcp_known: "Известные серверы",
             mcp_restart_hint: "",
             btn_mcp_enable: "✅ Включить MCP",
             btn_mcp_disable: "🚫 Выключить MCP",
             btn_mcp_grant: "✅",
             btn_mcp_revoke: "🚫",
-            btn_mcp_connect: "🔗 Войти",
             btn_mcp_token: "🔑 Токен",
             btn_mcp_token_change: "🔑 Сменить токен",
             btn_mcp_login_hint: "📲 Получить токен",
@@ -1447,14 +1427,13 @@ fn labels(lang: BotUiLanguage) -> Labels {
             mcp_secret_needed: "потрібен токен",
             mcp_secret_set: "токен задано",
             mcp_hint: "Вкл/викл — грант цьому агенту. Секрет спільний на хост. /mcp вмикає без рестарту.",
-            mcp_slash_hint: "Вкл/викл: /mcp. HTTP OAuth: /mcp &lt;ім'я&gt;. Stdio: токен на картці /mcp.",
+            mcp_slash_hint: "Вкл/викл: /mcp. Токен: кнопка на картці /mcp.",
             mcp_known: "Відомі сервери",
             mcp_restart_hint: "",
             btn_mcp_enable: "✅ Увімкнути MCP",
             btn_mcp_disable: "🚫 Вимкнути MCP",
             btn_mcp_grant: "✅",
             btn_mcp_revoke: "🚫",
-            btn_mcp_connect: "🔗 Увійти",
             btn_mcp_token: "🔑 Токен",
             btn_mcp_token_change: "🔑 Змінити токен",
             btn_mcp_login_hint: "📲 Отримати токен",
@@ -1564,14 +1543,13 @@ fn labels(lang: BotUiLanguage) -> Labels {
             mcp_secret_needed: "token needed",
             mcp_secret_set: "token set",
             mcp_hint: "On/off grants this agent. The secret is host-wide. /mcp enables without restart.",
-            mcp_slash_hint: "Toggle: /mcp. HTTP OAuth: /mcp &lt;name&gt;. Stdio: token on the /mcp card.",
+            mcp_slash_hint: "Toggle: /mcp. Token: button on the /mcp card.",
             mcp_known: "Known servers",
             mcp_restart_hint: "",
             btn_mcp_enable: "✅ Enable MCP",
             btn_mcp_disable: "🚫 Disable MCP",
             btn_mcp_grant: "✅",
             btn_mcp_revoke: "🚫",
-            btn_mcp_connect: "🔗 Sign in",
             btn_mcp_token: "🔑 Token",
             btn_mcp_token_change: "🔑 Change token",
             btn_mcp_login_hint: "📲 Get token",
@@ -1740,19 +1718,17 @@ mod tests {
             Some(AgentsAction::McpDisable("alpha".into()))
         );
         assert_eq!(
-            parse_agents_callback("agents:mtg:alpha:elevenlabs:on"),
+            parse_agents_callback("agents:mtg:alpha:aiworkers:on"),
             Some(AgentsAction::McpToggle {
                 alias: "alpha".into(),
-                server: "elevenlabs".into(),
+                server: "aiworkers".into(),
                 grant: true,
             })
         );
         assert_eq!(
-            parse_agents_callback("agents:mln:alpha:elevenlabs"),
-            Some(AgentsAction::McpLogin {
-                alias: "alpha".into(),
-                server: "elevenlabs".into(),
-            })
+            parse_agents_callback("agents:mln:alpha:aiworkers"),
+            None,
+            "OAuth sign-in was removed with the hosted-MCP catalog entry"
         );
         assert_eq!(
             parse_agents_callback("agents:persona:custom"),
@@ -2146,7 +2122,7 @@ mod tests {
         McpServerRow {
             name: name.into(),
             transport: if oauth { "http".into() } else { "stdio".into() },
-            url: oauth.then(|| neuro_tools::mcp_oauth::ELEVENLABS_MCP_URL.into()),
+            url: oauth.then(|| "https://mcp.example.com/v1/mcp".into()),
             granted,
             oauth,
             signed_in,
@@ -2215,27 +2191,31 @@ mod tests {
     }
 
     #[test]
-    fn mcp_card_toggles_and_connect_for_http() {
+    fn mcp_card_toggles_without_oauth_button() {
         let page = build_mcp_card(
             "n1",
-            &[mcp_row("elevenlabs", false, true, false)],
+            &[mcp_row("remote-fs", false, true, false)],
             BotUiLanguage::Ru,
         );
         let flat = page.keyboard.to_string();
         assert!(flat.contains("agents:mon:n1"));
-        assert!(flat.contains("agents:mtg:n1:elevenlabs:on"));
-        assert!(flat.contains("agents:mln:n1:elevenlabs"));
-        assert!(page.text.contains("elevenlabs"));
+        assert!(flat.contains("agents:mtg:n1:remote-fs:on"));
+        assert!(
+            !flat.contains("agents:mln:"),
+            "hosted-MCP OAuth sign-in is gone; a custom HTTP server is configured in TOML"
+        );
+        assert!(page.text.contains("remote-fs"));
         assert!(page.text.contains("нужен вход"));
     }
 
     #[test]
     fn mcp_slash_focus_shows_server_not_unknown_command() {
-        let rows = [mcp_row("elevenlabs", true, true, true)];
-        let text = format_mcp_slash(&rows, Some("elevenlabs"), BotUiLanguage::Ru);
-        assert!(text.contains("elevenlabs"));
-        assert!(text.contains("вход выполнен"));
-        assert!(text.contains(neuro_tools::mcp_oauth::ELEVENLABS_MCP_URL));
+        let mut row = mcp_row("aiworkers", true, false, false);
+        row.needs_secret = true;
+        row.has_secret = true;
+        let text = format_mcp_slash(&[row], Some("aiworkers"), BotUiLanguage::Ru);
+        assert!(text.contains("aiworkers"));
+        assert!(text.contains("токен задан"));
         assert!(!text.contains("Unknown command"));
         assert!(!text.contains("/restart"));
     }

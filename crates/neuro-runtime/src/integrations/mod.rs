@@ -160,7 +160,7 @@ pub fn show_integration_info(config: &Config, name: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, neuro_root_crate))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -177,7 +177,7 @@ mod tests {
     }
 
     #[test]
-    fn handle_command_info_is_case_insensitive_for_known_integrations() {
+    fn show_integration_info_is_case_insensitive_for_known_integrations() {
         let config = Config::default();
         let first_name = registry::all_integrations(&config)
             .first()
@@ -185,23 +185,15 @@ mod tests {
             .name
             .to_lowercase();
 
-        let result = handle_command(
-            crate::IntegrationCommands::Info { name: first_name },
-            &config,
-        );
+        let result = show_integration_info(&config, &first_name);
 
         assert!(result.is_ok());
     }
 
     #[test]
-    fn handle_command_info_returns_error_for_unknown_integration() {
+    fn show_integration_info_returns_error_for_unknown_integration() {
         let config = Config::default();
-        let result = handle_command(
-            crate::IntegrationCommands::Info {
-                name: "definitely-not-a-real-integration".into(),
-            },
-            &config,
-        );
+        let result = show_integration_info(&config, "definitely-not-a-real-integration");
 
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();

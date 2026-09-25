@@ -834,7 +834,8 @@ pub async fn set_agent_mcp_enabled(
 /// Resolve a catalog or configured MCP name without copying launch defs into TOML.
 ///
 /// Source of truth for builtins is [`neuro_config::builtin_mcp`]. Existing
-/// `[[mcp.servers]]` rows are left as-is.
+/// `[[mcp.servers]]` rows are left as-is. A name that is neither a catalog ID
+/// nor an existing row is rejected — Neuro never invents a server row.
 pub async fn ensure_mcp_server(config: &mut Config, name: &str) -> Result<String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -878,8 +879,9 @@ pub async fn ensure_mcp_server(config: &mut Config, name: &str) -> Result<String
     bail!("unknown MCP server '{trimmed}'. Known: {known}. Built-in: {hosted}");
 }
 
-/// Ensure the server exists (auto-add hosted names), grant it to `agent_alias`
-/// when given, then start OAuth. This is `/mcp elevenlabs`.
+/// Ensure the server exists (catalog name or configured row), grant it to
+/// `agent_alias` when given, then start OAuth. This is `/mcp <name>` for an
+/// HTTP/SSE server.
 pub async fn connect_mcp_oauth(
     config: &mut Config,
     agent_alias: Option<&str>,
@@ -1638,28 +1640,20 @@ fn resolve_provider_api_key(config: &Config, raw: &str) -> Result<String> {
 
 /// Fetch usage from Knopka `GET /v1/usage` (day + month).
 async fn fetch_knopka_usage(config: &Config) -> Result<Option<String>> {
-    let entry = config
+    let api_key = provider_family_api_key(config, "aiworkers")?;
+
+    let base = config
         .providers
         .models
         .iter_entries()
         .find(|(family, _, _)| *family == "aiworkers")
         .map(|(_, _, base)| base)
-        .context("no aiworkers provider configured")?;
-    let api_key = resolve_provider_api_key(
-        config,
-        entry
-            .api_key
-            .as_deref()
-            .context("aiworkers api_key missing")?,
-    )?;
-
-    let base = entry
-        .uri
-        .as_deref()
-        .map(str::trim)
+        .and_then(|entry| entry.uri.clone())
+        .map(|u| u.trim().to_string())
         .filter(|u| !u.is_empty())
-        .unwrap_or("https://api.knopka.click/v1")
-        .trim_end_matches('/');
+        .unwrap_or_else(|| "https://api.knopka.click/v1".to_string())
+        .trim_end_matches('/')
+        .to_string();
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
@@ -1673,7 +1667,6 @@ async fn fetch_knopka_usage(config: &Config) -> Result<Option<String>> {
             .with_context(|| format!("knopka GET {url}"))?;
         sections.push(format_knopka_period(period, &v));
     }
-
     Ok(Some(sections.join("\n\n")))
 }
 
@@ -2063,12 +2056,27 @@ pub struct TelegramWebAppUser {
     pub telegram_alias: String,
 }
 
-/// Public origin of this gateway (http or https). Source of truth is
-/// `mcp.oauth_public_base_url` — the same origin already used for
-/// phone-reachable OAuth and the Telegram connect-key form.
+/// Public origin of this gateway (http or https).
+///
+/// Source of truth is `mcp.oauth_public_base_url` — the same origin already
+/// used for phone-reachable OAuth. When it is unset, fall back to the gateway's
+/// own bind address so the Telegram Mini App forms still open from a phone on
+/// a host that never needed the OAuth redirect override.
 #[must_use]
 pub fn public_https_origin(config: &Config) -> Option<String> {
-    neuro_tools::mcp_oauth::oauth_public_base(config)
+    if let Some(base) = neuro_tools::mcp_oauth::oauth_public_base(config) {
+        return Some(base);
+    }
+    let host = config.gateway.host.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    Some(format!("http://{host}:{}", config.gateway.port))
 }
 
 /// Mini App URL for connecting a provider API key on `agent`.
@@ -2101,6 +2109,10 @@ pub fn provider_key_connect_url(
 }
 
 /// Mini App URL for pasting a builtin MCP env secret (e.g. `AIWORKERS_API_KEY`).
+///
+/// Falls back to the gateway's own public origin when
+/// `mcp.oauth_public_base_url` is unset, so the Mini App button is not lost on
+/// a host that never needed the OAuth redirect override.
 #[must_use]
 pub fn mcp_key_connect_url(
     config: &Config,
@@ -2239,6 +2251,12 @@ fn mcp_key_ticket_mac(
 
 /// Write the primary env secret for a builtin MCP as an overlay stub.
 /// Does not copy catalog command/url into TOML.
+///
+/// An empty `api_key` means "reuse the model-provider key": the catalog's
+/// [`neuro_config::builtin_mcp::BuiltinMcp::env_fallback_from_provider`] names
+/// the provider family, and the value is resolved from
+/// `providers.models.<family>.<alias>.api_key` at this point — the provider
+/// entry stays the single source of truth, nothing is copied.
 pub async fn connect_mcp_server_secret(
     config: &mut Config,
     server: &str,
@@ -2254,7 +2272,20 @@ pub async fn connect_mcp_server_secret(
     let Some(env_key) = builtin.required_env.first().copied() else {
         bail!("MCP '{canonical}' has no required env key");
     };
-    let key = api_key.trim();
+    let pasted = api_key.trim();
+    let key = if pasted.is_empty() {
+        let family = builtin.env_fallback_from_provider.context(format!(
+            "MCP '{canonical}' needs a token — the field cannot be left empty"
+        ))?;
+        provider_family_api_key(config, family).with_context(|| {
+            format!(
+                "no {family} model provider key to reuse — paste a token or configure \
+                 providers.models.{family}"
+            )
+        })?
+    } else {
+        pasted.to_string()
+    };
     if key.len() < 8 || key.len() > 4096 {
         bail!("api_key must be 8–4096 characters");
     }
@@ -2276,13 +2307,35 @@ pub async fn connect_mcp_server_secret(
     }
     let path = format!("mcp.servers.{canonical}.env.{env_key}");
     config
-        .set_prop_persistent(&path, key)
+        .set_prop_persistent(&path, &key)
         .with_context(|| format!("failed to store {path}"))?;
     config
         .save_dirty()
         .await
         .context("failed to persist MCP secret")?;
     Ok(canonical)
+}
+
+/// Plaintext `api_key` of the first configured provider in `family`
+/// (`providers.models.<family>.<alias>.api_key`), decrypted at rest.
+///
+/// Resolved on demand — the provider entry is the source of truth, so this is
+/// never cached into a second field.
+fn provider_family_api_key(config: &Config, family: &str) -> Result<String> {
+    let entry = config
+        .providers
+        .models
+        .iter_entries()
+        .find(|(fam, _, _)| *fam == family)
+        .map(|(_, _, base)| base)
+        .with_context(|| format!("no {family} provider configured"))?;
+    let raw = entry
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("{family} api_key is empty"))?;
+    resolve_provider_api_key(config, raw)
 }
 
 /// Whether this MCP should go through OAuth (HTTP/SSE oauth builtins and
@@ -2721,15 +2774,17 @@ fn decrypt_secret_value(config: &Config, raw: &str) -> Result<String> {
     if raw.is_empty() {
         bail!("secret is empty");
     }
-    if !neuro_config::secrets::SecretStore::is_encrypted(raw) {
-        return Ok(raw.to_string());
-    }
     let neuro_dir = config
         .config_path
         .parent()
         .context("config_path has no parent")?;
     let store = neuro_config::secrets::SecretStore::new(neuro_dir, config.secrets.encrypt);
-    store.decrypt(raw).context("failed to decrypt secret")
+    // `decrypt_if_encrypted` owns the "is this ciphertext?" decision — see
+    // its doc comment. Re-implementing the prefix check here would be a
+    // second source of truth for the encrypted-value format.
+    store
+        .decrypt_if_encrypted(raw)
+        .context("failed to decrypt secret")
 }
 
 fn parse_query_pairs(input: &str) -> Vec<(String, String)> {
@@ -3408,9 +3463,7 @@ mod tests {
 
     fn config_with_mcp_server(path: std::path::PathBuf) -> Config {
         use neuro_config::providers::{ChannelRef, ModelProviderRef};
-        use neuro_config::schema::{
-            AliasedAgentConfig, McpServerConfig, McpTransport, TelegramConfig,
-        };
+        use neuro_config::schema::{AliasedAgentConfig, McpServerConfig, TelegramConfig};
 
         let mut config = Config {
             config_path: path,
@@ -3418,9 +3471,12 @@ mod tests {
         };
         config.mcp.enabled = true;
         config.mcp.servers.push(McpServerConfig {
-            name: "elevenlabs".into(),
-            transport: McpTransport::Http,
-            url: Some(neuro_tools::mcp_oauth::ELEVENLABS_MCP_URL.into()),
+            name: "aiworkers".into(),
+            env: {
+                let mut env = std::collections::HashMap::new();
+                env.insert("AIWORKERS_API_KEY".into(), "awp_testkey99".into());
+                env
+            },
             ..Default::default()
         });
         config.channels.telegram.insert(
@@ -3450,12 +3506,12 @@ mod tests {
 
         assert!(config.mcp_servers_for_agent("alpha").is_empty());
 
-        set_agent_mcp_server_grant(&mut config, "alpha", "elevenlabs", true)
+        set_agent_mcp_server_grant(&mut config, "alpha", "aiworkers", true)
             .await
             .unwrap();
         let granted = config.mcp_servers_for_agent("alpha");
         assert_eq!(granted.len(), 1);
-        assert_eq!(granted[0].name, "elevenlabs");
+        assert_eq!(granted[0].name, "aiworkers");
         assert_eq!(
             config.agents["alpha"].mcp_bundles,
             vec!["alpha".to_string()]
@@ -3479,27 +3535,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ensure_hosted_elevenlabs_does_not_materialize_url() {
+    async fn ensure_catalog_aiworkers_does_not_materialize_launch_def() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_with_mcp_server(dir.path().join("config.toml"));
         config.mcp.servers.clear();
 
-        let name = ensure_mcp_server(&mut config, "Eleven").await.unwrap();
-        assert_eq!(name, "elevenlabs");
+        let name = ensure_mcp_server(&mut config, "Нейросотрудники")
+            .await
+            .unwrap();
+        assert_eq!(name, "aiworkers");
         assert!(
             config.mcp.servers.is_empty(),
             "catalog launch must not be copied into TOML"
         );
-        let effective = config.effective_mcp_server("elevenlabs").unwrap();
-        assert_eq!(
-            effective.url.as_deref(),
-            Some(neuro_config::builtin_mcp::ELEVENLABS_MCP_URL)
-        );
+        let effective = config.effective_mcp_server("aiworkers").unwrap();
+        assert_eq!(effective.command, "aiworkers-mcp");
 
-        set_agent_mcp_server_grant(&mut config, "alpha", "elevenlabs", true)
+        set_agent_mcp_server_grant(&mut config, "alpha", "aiworkers", true)
             .await
             .unwrap();
-        assert_eq!(config.mcp_servers_for_agent("alpha")[0].name, "elevenlabs");
+        assert_eq!(config.mcp_servers_for_agent("alpha")[0].name, "aiworkers");
+    }
+
+    #[tokio::test]
+    async fn ensure_mcp_rejects_unknown_hosted_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_mcp_server(dir.path().join("config.toml"));
+        config.mcp.servers.clear();
+        let err = ensure_mcp_server(&mut config, "elevenlabs")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown MCP server"));
     }
 
     #[tokio::test]
@@ -3543,23 +3609,82 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn connect_mcp_server_secret_reuses_provider_key_when_empty() {
+        use neuro_config::schema::{AiworkersModelProviderConfig, ModelProviderConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_mcp_server(dir.path().join("config.toml"));
+        config.mcp.servers.clear();
+        config.providers.models.aiworkers.insert(
+            "default".into(),
+            AiworkersModelProviderConfig {
+                base: ModelProviderConfig {
+                    api_key: Some("awp_from_llm_provider".into()),
+                    ..Default::default()
+                },
+            },
+        );
+
+        let name = connect_mcp_server_secret(&mut config, "aiworkers", "  ")
+            .await
+            .unwrap();
+        assert_eq!(name, "aiworkers");
+        assert_eq!(
+            config.mcp.servers[0]
+                .env
+                .get("AIWORKERS_API_KEY")
+                .map(String::as_str),
+            Some("awp_from_llm_provider"),
+            "empty input must resolve the key from providers.models.aiworkers"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_mcp_server_secret_without_provider_key_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_mcp_server(dir.path().join("config.toml"));
+        config.mcp.servers.clear();
+        let err = connect_mcp_server_secret(&mut config, "aiworkers", "")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("aiworkers"),
+            "error must name the provider family to configure: {err}"
+        );
+        assert!(config.mcp.servers.is_empty());
+    }
+
     #[test]
     fn mcp_stdio_builtin_does_not_use_oauth() {
         let dir = tempfile::tempdir().unwrap();
         let config = config_with_mcp_server(dir.path().join("config.toml"));
         assert!(!mcp_server_uses_oauth(&config, "aiworkers"));
-        assert!(mcp_server_uses_oauth(&config, "elevenlabs"));
         assert!(!mcp_server_uses_oauth(&config, "ghost-mcp"));
     }
 
+    #[test]
+    fn custom_http_server_uses_oauth() {
+        use neuro_config::schema::{McpServerConfig, McpTransport};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_mcp_server(dir.path().join("config.toml"));
+        config.mcp.servers.push(McpServerConfig {
+            name: "remote-fs".into(),
+            transport: McpTransport::Http,
+            url: Some("https://mcp.example.com/v1/mcp".into()),
+            ..Default::default()
+        });
+        assert!(mcp_server_uses_oauth(&config, "remote-fs"));
+    }
+
     #[tokio::test]
-    async fn ensure_mcp_rejects_unknown_non_hosted_name() {
+    async fn ensure_mcp_rejects_unknown_non_catalog_name() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_with_mcp_server(dir.path().join("config.toml"));
         let err = ensure_mcp_server(&mut config, "nope").await.unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("unknown MCP server"));
-        assert!(msg.contains("elevenlabs"));
+        assert!(msg.contains("aiworkers"));
     }
 
     fn sign_telegram_init_data(bot_token: &str, pairs: &[(&str, &str)]) -> String {
@@ -3695,11 +3820,39 @@ mod tests {
         assert_eq!(user.id, "6397769150");
         assert_eq!(agent, "alpha");
         assert_eq!(server, "aiworkers");
-        assert!(mcp_key_connect_url(&config, "alpha", "elevenlabs", "tg", "6397769150").is_none());
         assert!(authenticate_mcp_key_ticket(&config, "mcp1.tg.1.alpha.aiworkers.1.00").is_err());
-        let swapped = ticket.replace(".aiworkers.", ".elevenlabs.");
+        let swapped = ticket.replace(".aiworkers.", ".ghost-mcp.");
         assert_ne!(swapped, ticket);
         assert!(authenticate_mcp_key_ticket(&config, &swapped).is_err());
+    }
+
+    #[test]
+    fn mcp_key_connect_url_falls_back_to_gateway_origin() {
+        use neuro_config::multi_agent::{PeerGroupConfig, PeerUsername};
+        let mut config = config_with_two_agents(
+            std::path::PathBuf::from("/tmp/neuro-twa-mcp-origin-test.toml"),
+            "alpha",
+        );
+        config.mcp.oauth_public_base_url = None;
+        config.gateway.host = "127.0.0.1".into();
+        config.gateway.port = 42617;
+        config.peer_groups.insert(
+            "ops".into(),
+            PeerGroupConfig {
+                channel: "telegram.tg".into(),
+                external_peers: vec![PeerUsername::new("6397769150")],
+                ..Default::default()
+            },
+        );
+        let url = mcp_key_connect_url(&config, "alpha", "aiworkers", "tg", "6397769150").unwrap();
+        assert!(
+            url.starts_with("http://127.0.0.1:42617/twa/mcp-key/aiworkers"),
+            "gateway origin must stand in when oauth_public_base_url is unset: {url}"
+        );
+
+        config.mcp.oauth_public_base_url = Some("https://neuro.example.com".into());
+        let url = mcp_key_connect_url(&config, "alpha", "aiworkers", "tg", "6397769150").unwrap();
+        assert!(url.starts_with("https://neuro.example.com/twa/mcp-key/aiworkers"));
     }
 
     #[test]
