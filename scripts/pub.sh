@@ -114,8 +114,20 @@ if [[ "$BUILD_DARWIN" == "1" && "$(uname -s)" != "Darwin" ]]; then
   die "--darwin requires macOS (publish-knopka.sh builds the host triple natively)"
 fi
 
-if [[ "$BUILD_LINUX" == "1" ]] && ! command -v docker >/dev/null 2>&1; then
-  die "--linux requires Docker (publish-knopka.sh cross-compiles in rust:1.96-bookworm)"
+if [[ "$BUILD_LINUX" == "1" ]]; then
+  # publish-knopka.sh cross-compiles natively when the GNU toolchain for the
+  # target triple is on PATH, and falls back to Docker otherwise. Only fail
+  # here when neither route is available.
+  have_native=0
+  for linker in x86_64-linux-gnu-gcc aarch64-linux-gnu-gcc; do
+    command -v "$linker" >/dev/null 2>&1 && have_native=1
+  done
+  if [[ "$have_native" == "0" ]] && ! command -v docker >/dev/null 2>&1; then
+    die "--linux requires either a Linux cross toolchain on PATH or Docker
+     (publish-knopka.sh builds natively, or cross-compiles in rust:1.96-bookworm)
+     install toolchains: brew install messense/macos-cross-toolchains/x86_64-unknown-linux-gnu \\
+                                       messense/macos-cross-toolchains/aarch64-unknown-linux-gnu"
+  fi
 fi
 
 # ── Version helpers ────────────────────────────────────────────────

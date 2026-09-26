@@ -93,6 +93,35 @@ in `AGENTS.md` uses.
 **Do not use `--allow-dirty` to skip step 1.** It exists for a deliberate
 one-off (re-publishing a known-good commit), not as a shortcut around the rule.
 
+### Building Linux artifacts without Docker
+
+`publish-knopka.sh` cross-compiles each Linux triple **natively** when the
+matching GNU toolchain is on `PATH`, and falls back to the
+`rust:1.96-bookworm` container otherwise. The native path exists because a
+Docker daemon is not always available (or healthy) on the publishing host, and
+a release must not be blocked on it. Both paths produce the same triple and the
+same glibc baseline, so the artifact is interchangeable.
+
+One-time setup on macOS:
+
+```sh
+brew tap messense/macos-cross-toolchains
+brew install messense/macos-cross-toolchains/x86_64-unknown-linux-gnu \
+             messense/macos-cross-toolchains/aarch64-unknown-linux-gnu
+rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+```
+
+The linker names are wired in `.cargo/config.toml` (`x86_64-linux-gnu-gcc`,
+`aarch64-linux-gnu-gcc`), so no extra environment variables are needed. Verify
+the toolchains are visible before publishing:
+
+```sh
+command -v x86_64-linux-gnu-gcc aarch64-linux-gnu-gcc
+```
+
+If neither a toolchain nor Docker is present, `pub.sh` fails fast with the
+install command rather than producing a half-published release.
+
 ---
 
 ## Step 1: Generate CHANGELOG-next.md

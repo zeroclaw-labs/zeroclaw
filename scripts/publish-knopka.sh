@@ -69,18 +69,34 @@ add_checksum() {
 package_release_binary() {
   local triple="$1"
   local asset="neuro-${triple}.tar.gz"
-  tar -czf "$STAGING/$asset" -C "$REPO_ROOT/target/release" neuro
+  tar -czf "$STAGING/$asset" -C "$REPO_ROOT/target/$triple/release" neuro
   add_checksum "$asset"
   upload_file "$STAGING/$asset" "$asset"
 }
 
+# Cross-compile a Linux triple natively when the matching GNU toolchain is on
+# PATH; fall back to the rust:1.96-bookworm container otherwise.
+#
+# The native path exists because a Docker daemon is not always available (or
+# healthy) on the publishing host, and a release must not be blocked on it.
+# Both paths produce the same triple and the same glibc baseline, so the
+# artifact is interchangeable.
 build_linux_triple() {
   local docker_platform="$1"
   local triple="$2"
+  local linker="${triple}-gcc"
 
-  echo "==> Cross-compiling neuro $TAG ($docker_platform → $triple)..."
-  docker run --platform "$docker_platform" --rm -v "$REPO_ROOT":/src -w /src rust:1.96-bookworm \
-    bash -c 'set -euo pipefail; cargo build --release --locked -p neurolabs'
+  if command -v "$linker" >/dev/null 2>&1; then
+    echo "==> Cross-compiling neuro $TAG ($triple, native toolchain)..."
+    cargo build --release --locked -p neurolabs --target "$triple"
+  else
+    echo "==> Cross-compiling neuro $TAG ($docker_platform → $triple, Docker)..."
+    docker run --platform "$docker_platform" --rm -v "$REPO_ROOT":/src -w /src rust:1.96-bookworm \
+      bash -c 'set -euo pipefail; cargo build --release --locked -p neurolabs'
+    # The container writes to the host target dir under the host triple name.
+    mkdir -p "$REPO_ROOT/target/$triple/release"
+    cp "$REPO_ROOT/target/release/neuro" "$REPO_ROOT/target/$triple/release/neuro"
+  fi
 
   package_release_binary "$triple"
 }
