@@ -138,7 +138,10 @@ build_darwin_host() {
   triple="$(host_darwin_triple)" || die "Unsupported macOS architecture: $(uname -m)"
 
   echo "==> Building neuro $TAG ($triple, native)..."
-  cargo build --release --locked -p neurolabs
+  # Pass --target explicitly: without it cargo writes to target/release/neuro,
+  # while package_release_binary reads target/$triple/release/neuro and dies
+  # with "missing binary" even though the build succeeded.
+  cargo build --release --locked -p neurolabs --target "$triple"
   package_release_binary "$triple"
 }
 
