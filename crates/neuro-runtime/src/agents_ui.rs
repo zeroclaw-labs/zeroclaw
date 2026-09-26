@@ -351,18 +351,25 @@ pub fn build_agents_list_with(
         } else {
             a.alias.clone()
         };
-        rows.push(vec![serde_json::json!({
+        // Two buttons per agent: the name toggles which agent owns this bot,
+        // the profile button opens that agent's own profile card. Both carry
+        // the alias so the action is unambiguous regardless of the current
+        // active agent.
+        let mut row = vec![serde_json::json!({
             "text": label,
             "callback_data": cb(&format!("card:{}", a.alias)),
-        })]);
+        })];
+        if allow_activate {
+            row.push(serde_json::json!({
+                "text": l.btn_profile_row,
+                "callback_data": cb(&format!("editprofile:{}", a.alias)),
+            }));
+        }
+        rows.push(row);
     }
     rows.push(vec![serde_json::json!({
         "text": l.btn_new,
         "callback_data": cb("new"),
-    })]);
-    rows.push(vec![serde_json::json!({
-        "text": l.btn_profile,
-        "callback_data": cb("profile"),
     })]);
     rows.push(vec![serde_json::json!({
         "text": l.btn_refresh,
@@ -535,6 +542,14 @@ pub fn build_mcp_card(alias: &str, rows: &[McpServerRow], lang: BotUiLanguage) -
     } else {
         text.push('\n');
         for row in rows {
+            if row.unresolved {
+                text.push_str(&format!(
+                    "⚠️ <code>{}</code> · {}\n",
+                    html_escape(&row.name),
+                    l.mcp_unresolved
+                ));
+                continue;
+            }
             let mark = if row.granted { "✅" } else { "▫️" };
             let auth = if row.oauth {
                 if row.signed_in {
@@ -551,8 +566,9 @@ pub fn build_mcp_card(alias: &str, rows: &[McpServerRow], lang: BotUiLanguage) -
             } else {
                 l.mcp_stdio
             };
+            let ready = if row.spawn_ready { "" } else { l.mcp_not_ready };
             text.push_str(&format!(
-                "{mark} <code>{}</code> · {} · {auth}\n",
+                "{mark} <code>{}</code> · {} · {auth}{ready}\n",
                 html_escape(&row.name),
                 html_escape(&row.transport)
             ));
@@ -692,6 +708,14 @@ pub fn format_mcp_slash(rows: &[McpServerRow], focus: Option<&str>, lang: BotUiL
     }
     let mut out = format!("{}\n\n", l.mcp_title);
     for row in rows {
+        if row.unresolved {
+            out.push_str(&format!(
+                "⚠️ <code>{}</code> · {}\n",
+                html_escape(&row.name),
+                l.mcp_unresolved
+            ));
+            continue;
+        }
         let mark = if row.granted { "✅" } else { "▫️" };
         let auth = if row.oauth {
             if row.signed_in {
@@ -708,8 +732,9 @@ pub fn format_mcp_slash(rows: &[McpServerRow], focus: Option<&str>, lang: BotUiL
         } else {
             l.mcp_stdio
         };
+        let ready = if row.spawn_ready { "" } else { l.mcp_not_ready };
         out.push_str(&format!(
-            "{mark} <code>{}</code> · {} · {auth}\n",
+            "{mark} <code>{}</code> · {} · {auth}{ready}\n",
             html_escape(&row.name),
             html_escape(&row.transport)
         ));
@@ -1010,9 +1035,18 @@ pub fn created_dedicated_card(
 // ── Profile submenu ──────────────────────────────────────────────────────────
 
 /// Bot-profile submenu for the active agent.
+///
+/// `mcp_granted` mirrors the agent card: the MCP button is only offered when
+/// the agent actually holds a grant, so the profile menu never leads to an
+/// empty MCP page.
 pub fn profile_card(active_alias: &str, lang: BotUiLanguage) -> AgentsPage {
+    profile_card_with(active_alias, lang, false)
+}
+
+/// [`profile_card`] with an explicit MCP-grant flag.
+pub fn profile_card_with(active_alias: &str, lang: BotUiLanguage, mcp_granted: bool) -> AgentsPage {
     let l = labels(lang);
-    let rows = vec![
+    let mut rows = vec![
         vec![
             serde_json::json!({ "text": l.btn_profile_name, "callback_data": cb("profile:name") }),
         ],
@@ -1023,8 +1057,17 @@ pub fn profile_card(active_alias: &str, lang: BotUiLanguage) -> AgentsPage {
             serde_json::json!({ "text": l.btn_profile_short, "callback_data": cb("profile:short") }),
         ],
         vec![serde_json::json!({ "text": l.btn_profile_avatar, "callback_data": cb("avatar") })],
-        vec![serde_json::json!({ "text": l.btn_back_to_list, "callback_data": cb("list") })],
     ];
+    if mcp_granted {
+        rows.push(vec![serde_json::json!({
+            "text": l.btn_mcp,
+            "callback_data": cb(&format!("mcp:{active_alias}")),
+        })]);
+    }
+    rows.push(vec![serde_json::json!({
+        "text": l.btn_back_to_list,
+        "callback_data": cb("list"),
+    })]);
     AgentsPage {
         text: format!(
             "{}\n\n{} <b>{}</b>",
@@ -1171,6 +1214,9 @@ struct Labels {
     list_bound: &'static str,
     btn_new: &'static str,
     btn_profile: &'static str,
+    /// Compact per-agent profile button used on the `/agents` list row,
+    /// where the full «Профиль бота» label would not fit beside the name.
+    btn_profile_row: &'static str,
     btn_refresh: &'static str,
     btn_activate: &'static str,
     btn_bind: &'static str,
@@ -1195,6 +1241,10 @@ struct Labels {
     mcp_slash_hint: &'static str,
     mcp_known: &'static str,
     mcp_restart_hint: &'static str,
+    /// Row suffix for a bundle-referenced name that resolves to nothing.
+    mcp_unresolved: &'static str,
+    /// Row suffix for a stdio server whose launch prerequisites are missing.
+    mcp_not_ready: &'static str,
     btn_mcp_enable: &'static str,
     btn_mcp_disable: &'static str,
     btn_mcp_grant: &'static str,
@@ -1285,11 +1335,12 @@ fn labels(lang: BotUiLanguage) -> Labels {
         BotUiLanguage::Ru => Labels {
             list_title: "🤖 <b>Агенты</b>",
             list_empty: "Пока нет агентов. Нажмите «➕ Новый агент», чтобы создать первого.",
-            list_hint: "Нажмите на агента — в карточке: привязать бота и «по умолчанию» (имя + аватар).",
+            list_hint: "Нажмите на агента — в карточке: привязать бота и «по умолчанию» (имя + аватар). Кнопка «🪪 Профиль» справа открывает профиль этого агента.",
             list_hint_dedicated: "Это отдельный бот агента. Привязка и «по умолчанию» — в основном боте.",
             list_bound: "бот привязан",
             btn_new: "➕ Новый агент",
             btn_profile: "🪪 Профиль бота",
+            btn_profile_row: "🪪 Профиль",
             btn_refresh: "🔄 Обновить",
             btn_activate: "⭐ По умолчанию · имя + аватар",
             btn_bind: "🔗 Привязать бота",
@@ -1314,6 +1365,8 @@ fn labels(lang: BotUiLanguage) -> Labels {
             mcp_slash_hint: "Вкл/выкл: /mcp. Токен: кнопка на карточке /mcp.",
             mcp_known: "Известные серверы",
             mcp_restart_hint: "",
+            mcp_unresolved: "не найден: нет в каталоге и в [[mcp.servers]] — бандл ссылается в пустоту",
+            mcp_not_ready: " · ⚠️ не готов: нет git/uv",
             btn_mcp_enable: "✅ Включить MCP",
             btn_mcp_disable: "🚫 Выключить MCP",
             btn_mcp_grant: "✅",
@@ -1401,11 +1454,12 @@ fn labels(lang: BotUiLanguage) -> Labels {
         BotUiLanguage::Uk => Labels {
             list_title: "🤖 <b>Агенти</b>",
             list_empty: "Поки немає агентів. Натисніть «➕ Новий агент», щоб створити першого.",
-            list_hint: "Натисніть на агента — у картці: прив'язати бота і «за замовчуванням» (ім'я + аватар).",
+            list_hint: "Натисніть на агента — у картці: прив'язати бота і «за замовчуванням» (ім'я + аватар). Кнопка «🪪 Профіль» праворуч відкриває профіль цього агента.",
             list_hint_dedicated: "Це окремий бот агента. Прив'язка і «за замовчуванням» — в основному боті.",
             list_bound: "бот прив'язаний",
             btn_new: "➕ Новий агент",
             btn_profile: "🪪 Профіль бота",
+            btn_profile_row: "🪪 Профіль",
             btn_refresh: "🔄 Оновити",
             btn_activate: "⭐ За замовчуванням · ім'я + аватар",
             btn_bind: "🔗 Прив'язати бота",
@@ -1430,6 +1484,8 @@ fn labels(lang: BotUiLanguage) -> Labels {
             mcp_slash_hint: "Вкл/викл: /mcp. Токен: кнопка на картці /mcp.",
             mcp_known: "Відомі сервери",
             mcp_restart_hint: "",
+            mcp_unresolved: "не знайдено: немає в каталозі та в [[mcp.servers]] — бандл посилається в порожнечу",
+            mcp_not_ready: " · ⚠️ не готовий: немає git/uv",
             btn_mcp_enable: "✅ Увімкнути MCP",
             btn_mcp_disable: "🚫 Вимкнути MCP",
             btn_mcp_grant: "✅",
@@ -1517,11 +1573,12 @@ fn labels(lang: BotUiLanguage) -> Labels {
         BotUiLanguage::En => Labels {
             list_title: "🤖 <b>Agents</b>",
             list_empty: "No agents yet. Tap “➕ New agent” to create your first one.",
-            list_hint: "Tap an agent — bind bot and “use as default” (name + avatar) are on the card.",
+            list_hint: "Tap an agent — bind bot and “use as default” (name + avatar) are on the card. The «🪪 Profile» button on the right opens that agent's profile.",
             list_hint_dedicated: "This is the agent’s dedicated bot. Bind and “use as default” live on the operator bot.",
             list_bound: "bot bound",
             btn_new: "➕ New agent",
             btn_profile: "🪪 Bot profile",
+            btn_profile_row: "🪪 Profile",
             btn_refresh: "🔄 Refresh",
             btn_activate: "⭐ Use as default · name + avatar",
             btn_bind: "🔗 Bind bot",
@@ -1546,6 +1603,8 @@ fn labels(lang: BotUiLanguage) -> Labels {
             mcp_slash_hint: "Toggle: /mcp. Token: button on the /mcp card.",
             mcp_known: "Known servers",
             mcp_restart_hint: "",
+            mcp_unresolved: "not found: absent from the catalog and [[mcp.servers]] — the bundle points at nothing",
+            mcp_not_ready: " · ⚠️ not ready: git/uv missing",
             btn_mcp_enable: "✅ Enable MCP",
             btn_mcp_disable: "🚫 Disable MCP",
             btn_mcp_grant: "✅",
@@ -1859,11 +1918,14 @@ mod tests {
         ];
         let page = build_agents_list(&agents, BotUiLanguage::En);
         let rows = page.keyboard["inline_keyboard"].as_array().unwrap();
-        // Two agent rows + New + Profile + Refresh. Bind/default live on the card.
-        assert_eq!(rows.len(), 5);
+        // Two agent rows + New + Refresh. Bind/default live on the card; the
+        // profile button is per-agent and sits beside each name.
+        assert_eq!(rows.len(), 4);
         assert_eq!(rows[0][0]["callback_data"], "agents:card:alpha");
         assert!(rows[0][0]["text"].as_str().unwrap().starts_with("✅"));
+        assert_eq!(rows[0][1]["callback_data"], "agents:editprofile:alpha");
         assert_eq!(rows[1][0]["callback_data"], "agents:card:beta");
+        assert_eq!(rows[1][1]["callback_data"], "agents:editprofile:beta");
         assert!(!page.keyboard.to_string().contains("agents:activate:"));
         assert!(page.text.contains("bot bound"));
         assert!(page.text.contains("on the card"));
@@ -2061,7 +2123,8 @@ mod tests {
     fn empty_list_has_controls_only() {
         let page = build_agents_list(&[], BotUiLanguage::Ru);
         let rows = page.keyboard["inline_keyboard"].as_array().unwrap();
-        assert_eq!(rows.len(), 3);
+        // New + Refresh. The profile button is per-agent, so an empty list has none.
+        assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0]["callback_data"], "agents:new");
     }
 
@@ -2130,6 +2193,8 @@ mod tests {
             has_secret: false,
             login_hint_url: None,
             secret_miniapp_url: None,
+            unresolved: false,
+            spawn_ready: true,
         }
     }
 
@@ -2150,6 +2215,40 @@ mod tests {
             !page.text.contains("/restart"),
             "grant takes effect on the next turn; do not tell the operator to restart"
         );
+    }
+
+    #[test]
+    fn mcp_card_reports_unresolved_bundle_reference() {
+        let mut row = mcp_row("elevenlabs", false, false, false);
+        row.unresolved = true;
+        row.transport = "—".into();
+        let page = build_mcp_card("n1", &[row], BotUiLanguage::Ru);
+        assert!(
+            page.text.contains("elevenlabs"),
+            "the dead name must be visible, not silently dropped"
+        );
+        assert!(
+            page.text.contains("не найден"),
+            "the card must say the name resolves to nothing"
+        );
+    }
+
+    #[test]
+    fn mcp_card_flags_not_ready_stdio_server() {
+        let mut row = mcp_row("aiworkers", true, false, false);
+        row.spawn_ready = false;
+        let page = build_mcp_card("n1", &[row], BotUiLanguage::Ru);
+        assert!(
+            page.text.contains("не готов"),
+            "a stdio server missing git/uv must be flagged before the operator waits"
+        );
+    }
+
+    #[test]
+    fn mcp_card_omits_not_ready_suffix_when_spawnable() {
+        let row = mcp_row("aiworkers", true, false, false);
+        let page = build_mcp_card("n1", &[row], BotUiLanguage::Ru);
+        assert!(!page.text.contains("не готов"));
     }
 
     #[test]
@@ -2218,5 +2317,83 @@ mod tests {
         assert!(text.contains("токен задан"));
         assert!(!text.contains("Unknown command"));
         assert!(!text.contains("/restart"));
+    }
+
+    /// The `/agents` list must offer, for every agent, both the name button
+    /// (which opens the card where the bot is switched) and a per-agent
+    /// profile button. The profile button carries the alias so it opens *that*
+    /// agent's profile rather than whichever agent happens to be active.
+    #[test]
+    fn list_row_has_name_and_per_agent_profile_button() {
+        let agents = vec![
+            AgentSummary {
+                alias: "alpha".into(),
+                enabled: true,
+                active: true,
+                bound: false,
+                model_provider: "anthropic.default".into(),
+            },
+            AgentSummary {
+                alias: "beta".into(),
+                enabled: true,
+                active: false,
+                bound: false,
+                model_provider: "anthropic.default".into(),
+            },
+        ];
+        let page = build_agents_list(&agents, BotUiLanguage::En);
+        let flat = page.keyboard.to_string();
+        for alias in ["alpha", "beta"] {
+            assert!(
+                flat.contains(&format!("agents:card:{alias}")),
+                "list must keep the name button for {alias}"
+            );
+            assert!(
+                flat.contains(&format!("agents:editprofile:{alias}")),
+                "list must offer a per-agent profile button for {alias}"
+            );
+        }
+        // The old single global profile button is gone — profile is per-agent now.
+        assert!(
+            !flat.contains("\"agents:profile\""),
+            "global profile button must be replaced by per-agent buttons"
+        );
+    }
+
+    /// On a dedicated (per-agent) bot the list must not offer profile buttons:
+    /// those actions belong to the operator bot.
+    #[test]
+    fn dedicated_list_omits_per_agent_profile_button() {
+        let agents = vec![AgentSummary {
+            alias: "alpha".into(),
+            enabled: true,
+            active: true,
+            bound: true,
+            model_provider: "anthropic.default".into(),
+        }];
+        let page = build_agents_list_with(
+            &agents,
+            BotUiLanguage::En,
+            AgentsListOpts {
+                allow_activate: false,
+            },
+        );
+        let flat = page.keyboard.to_string();
+        assert!(!flat.contains("agents:editprofile:"));
+        assert!(flat.contains("agents:card:alpha"));
+    }
+
+    /// The profile card exposes MCP only when the agent actually holds a
+    /// grant, so the button never leads to an empty MCP page.
+    #[test]
+    fn profile_card_offers_mcp_only_when_granted() {
+        let without = profile_card_with("alpha", BotUiLanguage::En, false);
+        assert!(!without.keyboard.to_string().contains("agents:mcp:alpha"));
+
+        let with = profile_card_with("alpha", BotUiLanguage::En, true);
+        assert!(
+            with.keyboard.to_string().contains("agents:mcp:alpha"),
+            "granted agent must expose MCP from the profile card"
+        );
     }
 }

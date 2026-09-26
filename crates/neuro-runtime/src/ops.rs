@@ -653,10 +653,24 @@ pub struct McpServerRow {
     /// Telegram Mini App URL filled by the channel layer (ops leaves this None).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret_miniapp_url: Option<String>,
+    /// A bundle references this name but nothing resolves it — no catalog entry
+    /// and no `[[mcp.servers]]` row. The grant silently drops it (fail closed),
+    /// so the card must say so instead of showing an empty list.
+    pub unresolved: bool,
+    /// Stdio launch prerequisites are present (PATH binary, or `uv` + `git`).
+    /// `false` means the spawn would fail; the card surfaces it before the
+    /// operator waits on a broken tool call.
+    pub spawn_ready: bool,
 }
 
-/// Snapshot MCP servers (catalog ∪ configured) and this agent's grant.
-/// `signed_in` reads the OAuth token store; the rest is derived from live `Config`.
+/// Snapshot MCP servers (catalog ∪ configured ∪ bundle-referenced) and this
+/// agent's grant. `signed_in` reads the OAuth token store; the rest is derived
+/// from live `Config`.
+///
+/// A name that an agent bundle references but nothing resolves (no catalog
+/// entry, no `[[mcp.servers]]` row) is included with `unresolved: true` rather
+/// than dropped. The grant itself still fails closed — the row exists so the
+/// operator can see *why* the server is missing instead of facing an empty card.
 pub async fn mcp_server_rows(config: &Config, agent_alias: &str) -> Vec<McpServerRow> {
     use neuro_config::schema::McpTransport;
     let granted: std::collections::HashSet<String> = config
@@ -665,10 +679,42 @@ pub async fn mcp_server_rows(config: &Config, agent_alias: &str) -> Vec<McpServe
         .map(|s| s.name)
         .collect();
     let store = neuro_tools::mcp_oauth::McpOAuthStore::from_config(config);
-    let names = config.listed_mcp_server_names();
+    let mut names = config.listed_mcp_server_names();
+    // Bundle-referenced names that resolve to nothing are appended so the card
+    // can report them. `listed_mcp_server_names` only knows catalog + overlay.
+    if let Some(agent) = config.resolved_agent_config(agent_alias) {
+        for alias in &agent.mcp_bundles {
+            let Some(bundle) = config.mcp_bundles.get(alias) else {
+                continue;
+            };
+            for raw in &bundle.servers {
+                let canonical = neuro_config::builtin_mcp::canonical_mcp_name(raw);
+                if config.effective_mcp_server(&canonical).is_none()
+                    && !names.iter().any(|n| n == &canonical)
+                {
+                    names.push(canonical);
+                }
+            }
+        }
+    }
     let mut rows = Vec::with_capacity(names.len());
     for name in names {
         let Some(server) = config.effective_mcp_server(&name) else {
+            // Referenced by a bundle, resolvable by nothing: report it.
+            rows.push(McpServerRow {
+                name,
+                transport: "—".to_string(),
+                url: None,
+                granted: false,
+                oauth: false,
+                signed_in: false,
+                needs_secret: false,
+                has_secret: false,
+                login_hint_url: None,
+                secret_miniapp_url: None,
+                unresolved: true,
+                spawn_ready: false,
+            });
             continue;
         };
         let builtin = neuro_config::builtin_mcp::builtin_by_name(&server.name);
@@ -692,6 +738,8 @@ pub async fn mcp_server_rows(config: &Config, agent_alias: &str) -> Vec<McpServe
             McpTransport::Sse => "sse",
             McpTransport::Stdio => "stdio",
         };
+        let spawn_ready =
+            neuro_tools::mcp_spawn::stdio_spawn_ready_in(&server, Some(&config.data_dir));
         rows.push(McpServerRow {
             name: server.name.clone(),
             transport: transport.to_string(),
@@ -703,6 +751,8 @@ pub async fn mcp_server_rows(config: &Config, agent_alias: &str) -> Vec<McpServe
             has_secret,
             login_hint_url: builtin.and_then(|b| b.login_hint_url.map(str::to_string)),
             secret_miniapp_url: None,
+            unresolved: false,
+            spawn_ready,
         });
     }
     rows
@@ -3159,6 +3209,55 @@ mod tests {
         assert!(!snap[1].bound);
     }
 
+    /// Regression: when agents exist but every one of them is bound to a
+    /// *different* channel, the Telegram channel has no owner. `/mcp` used to
+    /// fall back to the channel alias, which is never a key in `config.agents`,
+    /// so the card silently vanished instead of reporting the problem.
+    #[test]
+    fn channel_bound_elsewhere_never_resolves_to_its_own_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_two_agents(dir.path().join("config.toml"), "alpha");
+        // `alpha` owns a different Telegram bot; `telegram.tg` is unowned.
+        config.agents.get_mut("alpha").unwrap().channels =
+            vec![neuro_config::providers::ChannelRef::from("telegram.other")];
+
+        assert_eq!(active_agent_alias(&config, Some("tg")), None);
+        // The channel alias is not an agent alias, so it must not be returned.
+        assert!(!config.agents.contains_key("tg"));
+    }
+
+    /// Regression: a disabled agent must not be picked as the channel owner, so
+    /// `/mcp` reports "no agent" instead of building a card for a dead alias.
+    #[test]
+    fn disabled_agent_is_not_the_channel_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_two_agents(dir.path().join("config.toml"), "alpha");
+        config.agents.get_mut("alpha").unwrap().enabled = false;
+        // Keep a non-empty binding on the disabled agent so the runtime-default
+        // fallback in `agent_for_channel` does not kick in.
+        config.agents.get_mut("alpha").unwrap().channels =
+            vec![neuro_config::providers::ChannelRef::from("telegram.tg")];
+
+        assert_eq!(active_agent_alias(&config, Some("tg")), None);
+    }
+
+    /// The runtime default agent is the documented fallback when no agent
+    /// declares any channel binding at all.
+    #[test]
+    fn unbound_agents_fall_back_to_runtime_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_two_agents(dir.path().join("config.toml"), "alpha");
+        for agent in config.agents.values_mut() {
+            agent.channels.clear();
+        }
+
+        assert_eq!(
+            active_agent_alias(&config, Some("tg")).as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(config.resolved_runtime_agent_alias(), Some("alpha"));
+    }
+
     #[tokio::test]
     async fn set_active_agent_moves_channel_ownership() {
         let dir = tempfile::tempdir().unwrap();
@@ -3177,6 +3276,59 @@ mod tests {
         assert!(alpha.channels.iter().all(|c| c != "telegram.tg"));
         let beta = &config.agents["beta"];
         assert!(beta.channels.iter().any(|c| c == "telegram.tg"));
+    }
+
+    /// Regression: switching the active agent must survive a disk round-trip.
+    ///
+    /// `set_active_agent` writes `agents.<alias>.channels` through
+    /// `set_prop_persistent` + `save_dirty`, which takes the *incremental*
+    /// writer path when the file already exists. The incremental writer
+    /// resolves each dotted segment against the in-memory table, so a
+    /// map-keyed segment (`agents.<alias>`) must resolve verbatim. If it
+    /// does not, the write is misclassified as a delete and the switch
+    /// silently reverts on the next daemon restart — the exact symptom
+    /// reported from the `/agents` card.
+    #[tokio::test]
+    async fn set_active_agent_survives_disk_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut config = config_with_two_agents(path.clone(), "alpha");
+
+        // Seed an on-disk file so `save_dirty` takes the incremental path
+        // instead of falling back to a full `save` (which would mask the bug).
+        config.save().await.unwrap();
+        assert!(path.exists());
+
+        set_active_agent(&mut config, "beta", Some("tg"))
+            .await
+            .unwrap();
+
+        // Re-read from disk: the switch must be durable. Parse the written
+        // TOML directly rather than going through `load_or_init`, which
+        // resolves its path from `NEURO_*` env vars and would not read this
+        // tempdir.
+        let written = std::fs::read_to_string(&path).unwrap();
+        let reloaded: Config = toml::from_str(&written)
+            .unwrap_or_else(|e| panic!("on-disk config must re-parse: {e}\n{written}"));
+        assert_eq!(
+            active_agent_alias(&reloaded, Some("tg")).as_deref(),
+            Some("beta"),
+            "active agent must survive a disk round-trip; on-disk file reads:\n{written}"
+        );
+        assert!(
+            reloaded.agents["beta"]
+                .channels
+                .iter()
+                .any(|c| c == "telegram.tg"),
+            "beta must own telegram.tg on disk; got:\n{written}"
+        );
+        assert!(
+            reloaded.agents["alpha"]
+                .channels
+                .iter()
+                .all(|c| c != "telegram.tg"),
+            "alpha must no longer own telegram.tg on disk; got:\n{written}"
+        );
     }
 
     #[test]
@@ -3532,6 +3684,48 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("unknown MCP server"));
+    }
+
+    #[tokio::test]
+    async fn mcp_server_rows_surfaces_bundle_name_that_resolves_to_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_mcp_server(dir.path().join("config.toml"));
+        // A bundle referencing a name with no catalog entry and no
+        // `[[mcp.servers]]` row: the grant drops it, the card must show it.
+        config.mcp_bundles.insert(
+            "alpha".into(),
+            neuro_config::schema::McpBundleConfig {
+                servers: vec!["elevenlabs".into()],
+                exclude: Vec::new(),
+            },
+        );
+        config.agents.get_mut("alpha").expect("alpha").mcp_bundles = vec!["alpha".into()];
+
+        assert!(
+            config.mcp_servers_for_agent("alpha").is_empty(),
+            "grant stays fail-closed"
+        );
+
+        let rows = mcp_server_rows(&config, "alpha").await;
+        let dead = rows
+            .iter()
+            .find(|r| r.name == "elevenlabs")
+            .expect("dead bundle reference must appear in the card");
+        assert!(dead.unresolved);
+        assert!(!dead.granted);
+        assert!(!dead.spawn_ready);
+    }
+
+    #[tokio::test]
+    async fn mcp_server_rows_marks_resolved_server_as_not_unresolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_mcp_server(dir.path().join("config.toml"));
+        let rows = mcp_server_rows(&config, "alpha").await;
+        let aiworkers = rows
+            .iter()
+            .find(|r| r.name == "aiworkers")
+            .expect("catalog server is always listed");
+        assert!(!aiworkers.unresolved);
     }
 
     #[tokio::test]

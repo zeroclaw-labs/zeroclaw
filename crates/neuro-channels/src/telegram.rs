@@ -3748,6 +3748,18 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .await;
     }
 
+    /// Resolve the agent that `/mcp` and the MCP card operate on.
+    ///
+    /// Source of truth is `Config` — the agent bound to this Telegram channel
+    /// (`Config::agent_for_channel`), falling back to the runtime default agent
+    /// when the channel has no explicit binding. The channel alias itself is
+    /// never a valid agent alias, so it is not used as a fallback: doing so
+    /// produced a silent no-op card (the alias is absent from `config.agents`).
+    fn resolve_mcp_agent(&self, config: &neuro_config::schema::Config) -> Option<String> {
+        neuro_runtime::ops::active_agent_alias(config, Some(self.alias.as_str()))
+            .or_else(|| config.resolved_runtime_agent_alias().map(str::to_string))
+    }
+
     async fn handle_mcp_slash(&self, arg: Option<&str>, chat_id: &str, thread_id: Option<&str>) {
         let Some(persist) = &self.persist else {
             self.send_ops_text(
@@ -3760,6 +3772,23 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         };
         let focus = arg.map(str::trim).filter(|s| !s.is_empty());
 
+        // Resolve the target agent before touching config so a missing agent is
+        // reported instead of silently swallowed.
+        let agent = {
+            let config = persist.read().clone();
+            self.resolve_mcp_agent(&config)
+        };
+        let Some(agent) = agent else {
+            self.send_ops_text(
+                chat_id,
+                thread_id,
+                "⚠️ /mcp: не найден агент для этого канала. \
+                 Создайте агента в /agents и привяжите канал, затем повторите /mcp.",
+            )
+            .await;
+            return;
+        };
+
         if let Some(name) = focus {
             self.send_ops_text(
                 chat_id,
@@ -3768,8 +3797,6 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             )
             .await;
             let mut config = persist.write().clone();
-            let agent = neuro_runtime::ops::active_agent_alias(&config, Some(self.alias.as_str()))
-                .unwrap_or_else(|| self.alias.clone());
             match neuro_runtime::ops::ensure_mcp_server(&mut config, name).await {
                 Ok(canonical) => {
                     match neuro_runtime::ops::set_agent_mcp_server_grant(
@@ -3804,11 +3831,20 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             }
         }
 
-        let config = persist.read().clone();
-        let agent = neuro_runtime::ops::active_agent_alias(&config, Some(self.alias.as_str()))
-            .unwrap_or_else(|| self.alias.clone());
-        if let Some(page) = self.mcp_card_page(&agent, Some(chat_id)).await {
-            self.send_agents_page(chat_id, thread_id, &page).await;
+        match self.mcp_card_page(&agent, Some(chat_id)).await {
+            Some(page) => self.send_agents_page(chat_id, thread_id, &page).await,
+            None => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!(
+                        "⚠️ /mcp: агент <code>{}</code> не найден в конфиге. \
+                         Откройте /agents и выберите агента, затем повторите /mcp.",
+                        Self::escape_html(&agent)
+                    ),
+                )
+                .await;
+            }
         }
     }
 
@@ -3820,6 +3856,17 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         let persist = self.persist.as_ref()?;
         let config = persist.read().clone();
         if !config.agents.contains_key(alias) {
+            ::neuro_log::record!(
+                WARN,
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                    .with_outcome(::neuro_log::EventOutcome::Unknown)
+                    .with_attrs(serde_json::json!({
+                        "error_key": "mcp_card_unknown_agent",
+                        "agent": alias,
+                        "telegram_alias": self.alias,
+                    })),
+                "MCP card requested for an agent absent from config.agents"
+            );
             return None;
         }
         let mut rows = neuro_runtime::ops::mcp_server_rows(&config, alias).await;
@@ -3861,6 +3908,16 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             return;
         }
         let Some(page) = self.mcp_card_page(alias, user_id).await else {
+            self.send_ops_text(
+                chat_id,
+                thread_id,
+                &format!(
+                    "⚠️ /mcp: агент <code>{}</code> не найден в конфиге. \
+                     Откройте /agents и выберите агента, затем повторите /mcp.",
+                    Self::escape_html(alias)
+                ),
+            )
+            .await;
             return;
         };
         self.show_agents_page(chat_id, thread_id, message_id, &page)
@@ -4815,7 +4872,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     .await;
             }
             AgentsAction::Activate(alias) => {
-                answer("…").await;
+                // Answer before the switch: `activate_agent` performs several
+                // Telegram API round-trips (name/description/avatar push), and
+                // a callback answer that arrives after ~15s is dropped, which
+                // makes the button look dead.
+                answer("OK").await;
                 self.pending_agent_wizard.lock().await.remove(&chat_id);
                 let dedicated_owner = {
                     let cfg = persist.read();
@@ -4842,8 +4903,14 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     .await;
                     return true;
                 }
-                self.activate_agent(&alias, &chat_id, thread_id.as_deref())
-                    .await;
+                self.activate_agent(
+                    &alias,
+                    &chat_id,
+                    thread_id.as_deref(),
+                    message_id,
+                    user_id.as_deref(),
+                )
+                .await;
             }
             AgentsAction::Manage(alias) => {
                 answer("OK").await;
@@ -4901,7 +4968,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     .await
                     .insert(chat_id.clone(), alias.clone());
                 answer("OK").await;
-                let page = agents_ui::profile_card(&alias, lang);
+                let mcp_granted = {
+                    let cfg = persist.read();
+                    cfg.mcp.enabled && !cfg.mcp_servers_for_agent(&alias).is_empty()
+                };
+                let page = agents_ui::profile_card_with(&alias, lang, mcp_granted);
                 self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
                     .await;
             }
@@ -5120,7 +5191,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     .lock()
                     .await
                     .insert(chat_id.clone(), active.clone());
-                let page = agents_ui::profile_card(&active, lang);
+                let mcp_granted = {
+                    let cfg = persist.read();
+                    cfg.mcp.enabled && !cfg.mcp_servers_for_agent(&active).is_empty()
+                };
+                let page = agents_ui::profile_card_with(&active, lang, mcp_granted);
                 self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
                     .await;
             }
@@ -5765,7 +5840,22 @@ Allowlist Telegram username (without '@') or numeric user ID.",
 
     /// Make `alias` the active agent: persist ownership, morph the bot profile,
     /// then restart so the orchestrator routes to it.
-    async fn activate_agent(&self, alias: &str, chat_id: &str, thread_id: Option<&str>) {
+    /// Switch which agent owns this bot, then re-render the card in place.
+    ///
+    /// The callback is answered by the caller *before* this runs: the profile
+    /// push below is several sequential Telegram API round-trips, and a
+    /// `callback_query` answer expires after ~15s — answering late makes the
+    /// button look dead. Re-rendering the same message (rather than sending a
+    /// new one) is what makes the ✅ marker and the «Активен на этом боте»
+    /// line actually change, so the operator sees the switch land.
+    async fn activate_agent(
+        &self,
+        alias: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        message_id: i64,
+        user_id: Option<&str>,
+    ) {
         let Some(persist) = &self.persist else {
             return;
         };
@@ -5807,6 +5897,14 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             &neuro_runtime::agents_ui::ack_activated(alias, lang),
         )
         .await;
+
+        // Re-render the card so the active marker reflects the new owner.
+        // `config` already carries the post-switch channel ownership.
+        let page = self
+            .build_agent_card_page(&config, alias, lang, user_id)
+            .await;
+        self.show_agents_page(chat_id, thread_id, message_id, &page)
+            .await;
 
         if already_active {
             return;
