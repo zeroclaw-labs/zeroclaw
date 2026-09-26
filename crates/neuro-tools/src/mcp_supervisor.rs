@@ -144,6 +144,9 @@ impl McpSupervisor {
             && config.name == "aiworkers"
         {
             let _ = crate::mcp_spawn::ensure_uv(&self.data_dir).await;
+            // `uv` shells out to `git` for `git+https://…` requirements; a host
+            // without it fails the build even though `uv` is present.
+            let _ = crate::mcp_spawn::ensure_git(&self.data_dir).await;
         }
 
         let server = McpServer::connect_in(config, Some(self.data_dir.as_path()))
@@ -529,7 +532,7 @@ mod tests {
         let server = mock_mcp(json!([])).await;
         let sup = Arc::new(McpSupervisor::new(Duration::MAX, PathBuf::new()));
         let cfg = http_cfg("remote", server.uri());
-        sup.register(&[cfg.clone()]).await;
+        sup.register(std::slice::from_ref(&cfg)).await;
         sup.ensure_awake("remote").await.unwrap();
 
         let mut config = Config::default();
