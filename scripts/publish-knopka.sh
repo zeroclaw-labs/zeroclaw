@@ -69,6 +69,22 @@ add_checksum() {
 package_release_binary() {
   local triple="$1"
   local asset="neuro-${triple}.tar.gz"
+  local binary="$REPO_ROOT/target/$triple/release/neuro"
+
+  [[ -f "$binary" ]] || die "missing binary for $triple: $binary"
+
+  # The binary must carry the version we are about to advertise. A stale
+  # target/ dir (an earlier build, a reused artifact) otherwise ships silently:
+  # latest.txt says v1.1.29 while the tarball inside is v1.1.28, and clients
+  # install the old build forever because the tag never advances again.
+  #
+  # The version is embedded as the release asset path `neuro/<version>`, which
+  # is what the updater builds its download URL from — so this checks the same
+  # string the client will use, not a cosmetic banner.
+  if ! strings "$binary" | grep -qF "neuro/$VERSION"; then
+    die "binary for $triple does not report version $VERSION — rebuild before publishing"
+  fi
+
   tar -czf "$STAGING/$asset" -C "$REPO_ROOT/target/$triple/release" neuro
   add_checksum "$asset"
   upload_file "$STAGING/$asset" "$asset"
@@ -144,8 +160,14 @@ chmod 755 "$STAGING/install.sh"
 
 printf '%s\n' "$TAG" >"$STAGING/latest.txt"
 
+# Build and upload every artifact BEFORE advertising the new tag.
+#
+# latest.txt is what clients read to decide whether to install, so it is the
+# commit point of the release: it must be the last thing to land. Uploading it
+# first means any build failure leaves the mirror advertising a version whose
+# tarballs do not exist — `neuro update` then downloads a 404 and the release
+# is broken for every client until someone re-publishes.
 upload_file "$STAGING/install.sh" "install.sh"
-upload_file "$STAGING/latest.txt" "latest.txt"
 
 if [[ "${BUILD_LINUX:-0}" == "1" ]]; then
   export PATH="${HOME}/.orbstack/bin:${PATH}"
@@ -160,6 +182,8 @@ if [[ "${BUILD_DARWIN:-0}" == "1" ]]; then
   build_darwin_host
   upload_file "$STAGING/SHA256SUMS" "SHA256SUMS"
 fi
+
+upload_file "$STAGING/latest.txt" "latest.txt"
 
 cat <<EOF
 
