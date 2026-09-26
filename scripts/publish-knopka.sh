@@ -81,7 +81,13 @@ package_release_binary() {
   # The version is embedded as the release asset path `neuro/<version>`, which
   # is what the updater builds its download URL from — so this checks the same
   # string the client will use, not a cosmetic banner.
-  if ! strings "$binary" | grep -qF "neuro/$VERSION"; then
+  #
+  # `grep -q` exits at the first match, which sends SIGPIPE to `strings`; under
+  # `set -o pipefail` that makes the pipeline fail even though the match was
+  # found, and the `!` below would then reject a perfectly good binary. Match
+  # against a file instead of a pipe so the exit status means what it says.
+  strings "$binary" >"$STAGING/version-probe.txt"
+  if ! grep -qF "neuro/$VERSION" "$STAGING/version-probe.txt"; then
     die "binary for $triple does not report version $VERSION — rebuild before publishing"
   fi
 
