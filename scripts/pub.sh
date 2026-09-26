@@ -16,6 +16,8 @@
 #   ./scripts/pub.sh --bump minor --all
 #   ./scripts/pub.sh --no-verify     # skip post-upload verification
 #   ./scripts/pub.sh --allow-dirty   # publish with uncommitted changes
+#   ./scripts/pub.sh --republish     # re-publish the version the mirror already
+#                                    # advertises (only to repair a broken release)
 #   ./scripts/pub.sh --dry-run       # show what would happen, build nothing
 #
 # Environment:
@@ -37,6 +39,7 @@ BUILD_DARWIN=0
 BUMP=""
 VERIFY=1
 ALLOW_DIRTY=0
+ALLOW_REPUBLISH=0
 DRY_RUN=0
 
 die() {
@@ -46,6 +49,10 @@ die() {
 
 info() {
   echo "==> $*"
+}
+
+warn() {
+  echo "warning: $*" >&2
 }
 
 usage() {
@@ -85,6 +92,10 @@ while [[ $# -gt 0 ]]; do
     ;;
   --allow-dirty)
     ALLOW_DIRTY=1
+    shift
+    ;;
+  --republish)
+    ALLOW_REPUBLISH=1
     shift
     ;;
   --dry-run)
@@ -214,15 +225,26 @@ TAG="v${VERSION}"
 if [[ "$DRY_RUN" == "0" ]]; then
   published="$(curl -fsSL --max-time "$VERIFY_TIMEOUT" "${FILES_BASE}/latest.txt" 2>/dev/null | tr -d '[:space:]' || true)"
   if [[ -n "$published" && "$published" == "$TAG" ]]; then
-    echo "error: ${FILES_BASE}/latest.txt already advertises $TAG." >&2
-    echo >&2
-    echo "Publishing it again would ship a release no client can install:" >&2
-    echo "  neuro update installs only when latest > current, and current is" >&2
-    echo "  this same version. /update would answer \"Already up to date\"." >&2
-    echo >&2
-    echo "Bump the version first:" >&2
-    echo "  ./scripts/pub.sh --bump patch" >&2
-    exit 1
+    if [[ "$ALLOW_REPUBLISH" == "1" ]]; then
+      warn "${FILES_BASE}/latest.txt already advertises $TAG — republishing anyway (--republish)."
+      warn "  This is only correct when the advertised release is broken: the tag"
+      warn "  advanced but its artifacts never landed, so clients are downloading"
+      warn "  a 404. Verify the mirror before and after."
+    else
+      echo "error: ${FILES_BASE}/latest.txt already advertises $TAG." >&2
+      echo >&2
+      echo "Publishing it again would ship a release no client can install:" >&2
+      echo "  neuro update installs only when latest > current, and current is" >&2
+      echo "  this same version. /update would answer \"Already up to date\"." >&2
+      echo >&2
+      echo "Bump the version first:" >&2
+      echo "  ./scripts/pub.sh --bump patch" >&2
+      echo >&2
+      echo "If the advertised release is broken (tag advanced, artifacts missing)," >&2
+      echo "re-publish the same version with:" >&2
+      echo "  ./scripts/pub.sh --republish --linux" >&2
+      exit 1
+    fi
   fi
 fi
 
