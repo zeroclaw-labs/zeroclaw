@@ -191,6 +191,29 @@ fi
 VERSION="${BUMPED_VERSION:-$(read_version)}"
 TAG="v${VERSION}"
 
+# Refuse to re-publish a version the mirror already advertises.
+#
+# `neuro update` installs only when the advertised tag is strictly greater than
+# the compiled-in version, so re-uploading the current tag produces a release
+# that no client will ever pick up: `/update` answers "Already up to date" while
+# the new binary sits on the mirror. Catching it here turns a silent no-op into
+# an error. Skipped in dry-run (nothing is uploaded) and when the mirror is
+# unreachable (offline publish is legitimate).
+if [[ "$DRY_RUN" == "0" ]]; then
+  published="$(curl -fsSL --max-time "$VERIFY_TIMEOUT" "${FILES_BASE}/latest.txt" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ -n "$published" && "$published" == "$TAG" ]]; then
+    echo "error: ${FILES_BASE}/latest.txt already advertises $TAG." >&2
+    echo >&2
+    echo "Publishing it again would ship a release no client can install:" >&2
+    echo "  neuro update installs only when latest > current, and current is" >&2
+    echo "  this same version. /update would answer \"Already up to date\"." >&2
+    echo >&2
+    echo "Bump the version first:" >&2
+    echo "  ./scripts/pub.sh --bump patch" >&2
+    exit 1
+  fi
+fi
+
 info "Publishing $TAG"
 info "  platforms: $([[ "$BUILD_LINUX" == "1" ]] && printf 'linux ')$([[ "$BUILD_DARWIN" == "1" ]] && printf 'darwin')"
 info "  public:    $FILES_BASE"

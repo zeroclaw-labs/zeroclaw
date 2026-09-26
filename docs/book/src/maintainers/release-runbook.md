@@ -28,6 +28,73 @@ need to do anything for those unless a job explicitly fails.
 
 ---
 
+## Rule: commit and bump the version before publishing
+
+**Never publish from an uncommitted tree, and never publish without a version
+bump.** These are two halves of the same rule and both are mandatory.
+
+### Why
+
+`neuro update` (and the Telegram `/update` command) compares two numbers:
+
+- **current** — `env!("CARGO_PKG_VERSION")`, baked into the binary at compile
+  time from `workspace.package.version` in `Cargo.toml`.
+- **latest** — the tag advertised by `latest.txt` on the release mirror.
+
+`version_is_newer` (`src/commands/update.rs`) parses both as dotted integers and
+installs only when `latest > current`. So:
+
+- **Publish without a bump** → `latest == current` → `is_newer` is false →
+  `/update` answers "Already up to date" and the new binary is never installed.
+  The release is live but unreachable.
+- **Publish from a dirty tree** → the shipped binary contains code that exists
+  in no commit. The version number then points at a tree nobody can reproduce,
+  and the next bump silently ships whatever else was lying around.
+
+`pub.sh` already enforces the dirty-tree half (`git status --porcelain` guard,
+bypassed only by `--allow-dirty`). The bump half is on you: `pub.sh` will
+happily re-publish the current version if you do not pass `--bump`.
+
+### The rule
+
+1. **Commit everything** that should ship. `git status --porcelain` must be
+   empty before publishing.
+2. **Bump the version numerically** — `major.minor.patch`, digits only. No
+   suffixes, no `-beta`, no `+build` metadata: `version_is_newer` drops any
+   component that does not parse as an integer, so a suffix makes the
+   comparison silently wrong.
+3. **Bump in exactly one place** — `workspace.package.version` in the root
+   `Cargo.toml`. Member crates inherit it via `version.workspace = true`.
+4. **Sync the derived references** — run `./scripts/release/bump-version.sh`
+   so README badges and workflow descriptions match.
+5. **Verify `latest.txt` advertises the new tag** after upload. `pub.sh` checks
+   this automatically and fails the run when it does not.
+
+### Doing it
+
+```sh
+# 1. Commit first — pub.sh refuses a dirty tree.
+git status --porcelain          # must print nothing
+git add -A && git commit -m "feat: ..."
+
+# 2. Bump + publish in one step. --bump edits Cargo.toml, refreshes
+#    Cargo.lock, then builds and uploads.
+./scripts/pub.sh --bump patch --linux
+
+# 3. Sync the derived version references and commit that too.
+./scripts/release/bump-version.sh
+git add -A && git commit -m "chore(release): sync version references"
+```
+
+`--bump` accepts `patch`, `minor`, or `major`. Bump `patch` for fixes, `minor`
+for features, `major` for breaking changes — the same tiers the stability table
+in `AGENTS.md` uses.
+
+**Do not use `--allow-dirty` to skip step 1.** It exists for a deliberate
+one-off (re-publishing a known-good commit), not as a shortcut around the rule.
+
+---
+
 ## Step 1: Generate CHANGELOG-next.md
 
 Run the `changelog-generation` skill to produce `CHANGELOG-next.md`. Its full

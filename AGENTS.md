@@ -236,6 +236,20 @@ Branch/commit/PR rules:
 - Follow `.github/pull_request_template.md` fully.
 - Never commit secrets, personal data, or real identity information (see `@docs/book/src/contributing/privacy.md`).
 
+Publishing rules (before any `./scripts/pub.sh` run):
+- **Commit first.** `pub.sh` refuses a dirty tree; do not reach for
+  `--allow-dirty` to get around it. A binary built from uncommitted code has no
+  reproducible source.
+- **Bump the version numerically** — `major.minor.patch`, digits only, in
+  `workspace.package.version` (root `Cargo.toml`). `neuro update` and Telegram
+  `/update` install only when the mirror's `latest.txt` tag is strictly greater
+  than the compiled-in `CARGO_PKG_VERSION`; publishing without a bump makes the
+  release unreachable ("Already up to date"). Suffixes like `-beta` break the
+  comparison silently.
+- **Sync derived references** with `./scripts/release/bump-version.sh` and commit
+  the result.
+- Full procedure: `@docs/book/src/maintainers/release-runbook.md`.
+
 ## Anti-Patterns
 
 - Do not add heavy dependencies for minor convenience.
