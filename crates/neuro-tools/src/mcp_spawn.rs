@@ -68,8 +68,34 @@ fn git_deb_url() -> Option<String> {
     ))
 }
 
-fn aiworkers_uvx_from() -> String {
-    format!("git+https://github.com/dimaneuron/aiworkers-mcp.git@{AIWORKERS_MCP_GIT_REV}")
+/// The git rev a spawn of `config` will actually use: the operator's
+/// `pinned_rev` override when present, else the compile-time default. The
+/// only place this is resolved — the `/mcp` card and the real `uv tool
+/// run`/`uvx` invocation both call this so they can never disagree.
+#[must_use]
+pub fn effective_aiworkers_rev(config: &McpServerConfig) -> &str {
+    config
+        .pinned_rev
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(AIWORKERS_MCP_GIT_REV)
+}
+
+fn aiworkers_uvx_from(rev: &str) -> String {
+    format!("git+https://github.com/dimaneuron/aiworkers-mcp.git@{rev}")
+}
+
+/// Whether `config` is the catalog `aiworkers` entry, not redirected to an
+/// operator-supplied binary. Only then does a "pinned git rev" mean
+/// anything — a `command` pointed at `/opt/custom/aiworkers-mcp` is managed
+/// by the operator outside of `uv`/`git`, so `pinned_rev` and the upstream
+/// version check are meaningless for it. Shared by [`prepare_stdio_launch_in`]
+/// and the `/mcp` card so both agree on when a rev applies.
+#[must_use]
+pub fn is_git_pinned_aiworkers(config: &McpServerConfig) -> bool {
+    config.name == "aiworkers"
+        && config.command.trim() == neuro_config::builtin_mcp::AIWORKERS_MCP_COMMAND
 }
 
 fn uv_binary_name() -> &'static str {
@@ -105,19 +131,17 @@ pub fn prepare_stdio_launch_in(
     if command_exists(command) {
         return config.clone();
     }
-    if config.name != "aiworkers" {
+    if !is_git_pinned_aiworkers(config) {
         return config.clone();
     }
-    if command != neuro_config::builtin_mcp::AIWORKERS_MCP_COMMAND {
-        return config.clone();
-    }
+    let rev = effective_aiworkers_rev(config);
     let Some(uv) = choose_uv(data_dir, command_exists("uvx"), command_exists("uv")) else {
         // Last resort: keep the uvx shape so the spawn error mentions uvx.
         let mut launched = config.clone();
         launched.command = "uvx".to_string();
         launched.args = vec![
             "--from".into(),
-            aiworkers_uvx_from(),
+            aiworkers_uvx_from(rev),
             neuro_config::builtin_mcp::AIWORKERS_MCP_COMMAND.into(),
         ];
         apply_git_exec_path(&mut launched, data_dir);
@@ -129,12 +153,12 @@ pub fn prepare_stdio_launch_in(
             c.command = "uvx".to_string();
             c.args = vec![
                 "--from".into(),
-                aiworkers_uvx_from(),
+                aiworkers_uvx_from(rev),
                 neuro_config::builtin_mcp::AIWORKERS_MCP_COMMAND.into(),
             ];
             c
         }
-        UvChoice::Uv(uv) => apply_uv_tool_run(config, &uv),
+        UvChoice::Uv(uv) => apply_uv_tool_run(config, &uv, rev),
     };
     apply_git_exec_path(&mut launched, data_dir);
     launched
@@ -171,14 +195,14 @@ fn choose_uv(data_dir: Option<&Path>, has_uvx: bool, has_uv: bool) -> Option<UvC
         .then(|| UvChoice::Uv(bundled.to_string_lossy().into_owned()))
 }
 
-fn apply_uv_tool_run(config: &McpServerConfig, uv: &str) -> McpServerConfig {
+fn apply_uv_tool_run(config: &McpServerConfig, uv: &str, rev: &str) -> McpServerConfig {
     let mut launched = config.clone();
     launched.command = uv.to_string();
     launched.args = vec![
         "tool".into(),
         "run".into(),
         "--from".into(),
-        aiworkers_uvx_from(),
+        aiworkers_uvx_from(rev),
         neuro_config::builtin_mcp::AIWORKERS_MCP_COMMAND.into(),
     ];
     launched
@@ -214,7 +238,7 @@ pub fn stdio_spawn_ready_in(config: &McpServerConfig, data_dir: Option<&Path>) -
     if command_exists(command) {
         return true;
     }
-    if config.name != "aiworkers" || command != neuro_config::builtin_mcp::AIWORKERS_MCP_COMMAND {
+    if !is_git_pinned_aiworkers(config) {
         return false;
     }
     // The uv path builds from `git+https://…`, so `uv` alone is not enough:
@@ -574,6 +598,68 @@ mod tests {
     }
 
     #[test]
+    fn effective_rev_defaults_to_compile_time_pin() {
+        let cfg = McpServerConfig {
+            name: "aiworkers".into(),
+            command: AIWORKERS_MCP_COMMAND.into(),
+            ..Default::default()
+        };
+        assert_eq!(effective_aiworkers_rev(&cfg), AIWORKERS_MCP_GIT_REV);
+    }
+
+    #[test]
+    fn effective_rev_respects_operator_override() {
+        let mut cfg = McpServerConfig {
+            name: "aiworkers".into(),
+            command: AIWORKERS_MCP_COMMAND.into(),
+            ..Default::default()
+        };
+        cfg.pinned_rev = Some("deadbeefcafe".into());
+        assert_eq!(effective_aiworkers_rev(&cfg), "deadbeefcafe");
+
+        // A blank override (e.g. an accidentally-persisted empty string) must
+        // not shadow the compile-time default.
+        cfg.pinned_rev = Some("   ".into());
+        assert_eq!(effective_aiworkers_rev(&cfg), AIWORKERS_MCP_GIT_REV);
+    }
+
+    #[test]
+    fn is_git_pinned_aiworkers_requires_catalog_name_and_command() {
+        let catalog = McpServerConfig {
+            name: "aiworkers".into(),
+            command: AIWORKERS_MCP_COMMAND.into(),
+            ..Default::default()
+        };
+        assert!(is_git_pinned_aiworkers(&catalog));
+
+        let renamed = McpServerConfig {
+            name: "other".into(),
+            command: AIWORKERS_MCP_COMMAND.into(),
+            ..Default::default()
+        };
+        assert!(!is_git_pinned_aiworkers(&renamed));
+
+        let custom_binary = McpServerConfig {
+            name: "aiworkers".into(),
+            command: "/opt/custom/aiworkers-mcp".into(),
+            ..Default::default()
+        };
+        assert!(!is_git_pinned_aiworkers(&custom_binary));
+    }
+
+    #[test]
+    fn apply_uv_tool_run_uses_the_resolved_rev_not_the_constant() {
+        let cfg = McpServerConfig {
+            name: "aiworkers".into(),
+            command: AIWORKERS_MCP_COMMAND.into(),
+            ..Default::default()
+        };
+        let out = apply_uv_tool_run(&cfg, "uv", "custom-rev-123");
+        assert!(out.args[3].contains("custom-rev-123"));
+        assert!(!out.args[3].contains(AIWORKERS_MCP_GIT_REV));
+    }
+
+    #[test]
     fn uvx_fallback_only_for_catalog_aiworkers_command() {
         let cfg = McpServerConfig {
             name: "aiworkers".into(),
@@ -685,7 +771,7 @@ mod tests {
             command: AIWORKERS_MCP_COMMAND.into(),
             ..Default::default()
         };
-        let out = apply_uv_tool_run(&cfg, &uv.to_string_lossy());
+        let out = apply_uv_tool_run(&cfg, &uv.to_string_lossy(), AIWORKERS_MCP_GIT_REV);
         assert_eq!(out.command, uv.to_string_lossy());
         assert_eq!(out.args[0], "tool");
         assert_eq!(out.args[1], "run");

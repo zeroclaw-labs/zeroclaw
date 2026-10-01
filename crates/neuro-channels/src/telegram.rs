@@ -743,6 +743,9 @@ pub struct TelegramChannel {
     pending_bind: Arc<tokio::sync::Mutex<std::collections::HashMap<String, PendingAgentBind>>>,
     /// Profile edits from an agent card target this alias (chat id → agent).
     pending_profile_target: Arc<tokio::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// MCP secret paste awaited in a chat (chat id → target).
+    pending_mcp_secret:
+        Arc<tokio::sync::Mutex<std::collections::HashMap<String, PendingMcpSecret>>>,
     /// Managed bot created without a pending card; waiting for an Assign tap.
     pending_unassigned: Arc<tokio::sync::Mutex<Option<PendingUnassignedBot>>>,
     /// Cached `getMe.can_manage_bots` for the operator/manager bot.
@@ -764,6 +767,14 @@ struct PendingAgentBind {
     agent: String,
     chat_id: String,
     thread_id: Option<String>,
+}
+
+/// MCP secret awaited as the next chat message after a `🔑 Токен` tap.
+struct PendingMcpSecret {
+    agent: String,
+    server: String,
+    /// Only this user's message is taken as the secret.
+    user_id: Option<String>,
 }
 
 struct PendingUnassignedBot {
@@ -838,6 +849,7 @@ impl TelegramChannel {
             pending_profile_target: Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            pending_mcp_secret: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             pending_unassigned: Arc::new(tokio::sync::Mutex::new(None)),
             can_manage_bots: Mutex::new(None),
             approval_timeout_secs: 120,
@@ -3735,7 +3747,56 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         if let Some(tid) = thread_id {
             sm = sm.in_thread(Some(tid.to_string()));
         }
-        let _ = self.send(&sm).await;
+        let Err(e) = self.send(&sm).await else {
+            return;
+        };
+        // A rejected card used to vanish silently (e.g. Telegram refusing a
+        // `web_app` button). Log it, retry with only the callback buttons, and
+        // if that still fails tell the operator instead of staying mute.
+        ::neuro_log::record!(
+            WARN,
+            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({
+                    "error": neuro_runtime::security::scrub(&e.to_string()),
+                })),
+            "Telegram rejected agents UI page"
+        );
+        let mut fallback = page.clone();
+        Self::strip_link_buttons(&mut fallback.keyboard);
+        let mut sm = SendMessage::new(Self::agents_ui_payload(&fallback), chat_id);
+        if let Some(tid) = thread_id {
+            sm = sm.in_thread(Some(tid.to_string()));
+        }
+        if let Err(e) = self.send(&sm).await {
+            self.send_ops_text(
+                chat_id,
+                thread_id,
+                &format!(
+                    "⚠️ Telegram отклонил карточку: {}",
+                    Self::escape_html(&neuro_runtime::security::scrub(&e.to_string()))
+                ),
+            )
+            .await;
+        }
+    }
+
+    /// Drop `web_app` / `url` buttons (and rows left empty) from an inline
+    /// keyboard — the buttons Telegram rejects for non-HTTPS or
+    /// chat-type-restricted links.
+    fn strip_link_buttons(keyboard: &mut serde_json::Value) {
+        let Some(rows) = keyboard
+            .get_mut("inline_keyboard")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            return;
+        };
+        for row in rows.iter_mut() {
+            if let Some(buttons) = row.as_array_mut() {
+                buttons.retain(|b| b.get("web_app").is_none() && b.get("url").is_none());
+            }
+        }
+        rows.retain(|row| row.as_array().is_some_and(|b| !b.is_empty()));
     }
 
     async fn edit_agents_page(
@@ -3848,6 +3909,83 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
     }
 
+    async fn handle_update_mcp_slash(
+        &self,
+        arg: Option<&str>,
+        chat_id: &str,
+        thread_id: Option<&str>,
+    ) {
+        let Some(persist) = &self.persist else {
+            self.send_ops_text(
+                chat_id,
+                thread_id,
+                "⚠️ /update_mcp unavailable (no live config handle).",
+            )
+            .await;
+            return;
+        };
+        let Some(name) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+            self.send_ops_text(
+                chat_id,
+                thread_id,
+                "⚠️ Usage: /update_mcp <name> (e.g. /update_mcp aiworkers).",
+            )
+            .await;
+            return;
+        };
+
+        let agent = {
+            let config = persist.read().clone();
+            self.resolve_mcp_agent(&config)
+        };
+
+        self.send_ops_text(
+            chat_id,
+            thread_id,
+            &format!(
+                "⏳ Проверяю обновления для MCP <code>{}</code>…",
+                Self::escape_html(name)
+            ),
+        )
+        .await;
+
+        let mut config = persist.write().clone();
+        match neuro_runtime::ops::update_mcp_server(&mut config, name).await {
+            Ok(outcome) => {
+                *persist.write() = config;
+                let msg = match outcome {
+                    neuro_runtime::ops::McpUpdateOutcome::AlreadyCurrent { rev } => format!(
+                        "✅ MCP <code>{}</code> уже на последней версии (<code>{}</code>).",
+                        Self::escape_html(name),
+                        Self::escape_html(&rev)
+                    ),
+                    neuro_runtime::ops::McpUpdateOutcome::Updated { from, to } => format!(
+                        "🔄 MCP <code>{}</code> обновлён: <code>{}</code> → <code>{}</code>.",
+                        Self::escape_html(name),
+                        Self::escape_html(&from),
+                        Self::escape_html(&to)
+                    ),
+                };
+                self.send_ops_text(chat_id, thread_id, &msg).await;
+            }
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                )
+                .await;
+                return;
+            }
+        }
+
+        if let Some(agent) = agent
+            && let Some(page) = self.mcp_card_page(&agent, Some(chat_id)).await
+        {
+            self.send_agents_page(chat_id, thread_id, &page).await;
+        }
+    }
+
     async fn mcp_card_page(
         &self,
         alias: &str,
@@ -3870,7 +4008,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             return None;
         }
         let mut rows = neuro_runtime::ops::mcp_server_rows(&config, alias).await;
-        if let Some(uid) = user_id {
+        // Telegram only accepts `web_app` buttons with an HTTPS URL and only in
+        // private chats (positive chat id == user id); anything else makes it
+        // reject the whole card.
+        if let Some(uid) = user_id.filter(|id| !id.starts_with('-')) {
             for row in &mut rows {
                 if row.needs_secret {
                     row.secret_miniapp_url = neuro_runtime::ops::mcp_key_connect_url(
@@ -3879,7 +4020,8 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                         &row.name,
                         &self.alias,
                         uid,
-                    );
+                    )
+                    .filter(|url| url.starts_with("https://"));
                 }
             }
         }
@@ -4181,6 +4323,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     )
                     .await;
                 let _ = message_id;
+                self.suggest_mcp_update_if_stale(chat_id, thread_id).await;
             }
             SelfUpdateOutcome::Failed { error } => {
                 if !card.failed {
@@ -4194,6 +4337,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                         &format_update_card(lang, &card),
                     )
                     .await;
+                self.suggest_mcp_update_if_stale(chat_id, thread_id).await;
             }
             SelfUpdateOutcome::Applied { from, to } => {
                 card.from = Some(from.clone());
@@ -4243,6 +4387,47 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 }
             }
         }
+    }
+
+    /// Best-effort nudge after `/update`: if the agent's `aiworkers` MCP
+    /// server is behind upstream, suggest `/update_mcp aiworkers`. Never
+    /// surfaces a fetch/network error — this is a hint, not a check the
+    /// operator asked for.
+    async fn suggest_mcp_update_if_stale(&self, chat_id: &str, thread_id: Option<&str>) {
+        let Some(persist) = &self.persist else {
+            return;
+        };
+        let config = persist.read().clone();
+        let Some(server) = config.effective_mcp_server("aiworkers") else {
+            return;
+        };
+        if !neuro_tools::mcp_spawn::is_git_pinned_aiworkers(&server) {
+            return;
+        }
+        let Ok(client) = neuro_tools::mcp_version_check::github_client() else {
+            return;
+        };
+        let Ok(latest) = neuro_tools::mcp_version_check::fetch_latest_aiworkers_rev(&client).await
+        else {
+            return;
+        };
+        let current = neuro_tools::mcp_spawn::effective_aiworkers_rev(&server);
+        if current == latest {
+            return;
+        }
+        let from = neuro_tools::mcp_version_check::short_rev(current);
+        let to = neuro_tools::mcp_version_check::short_rev(&latest);
+        self.send_ops_text(
+            chat_id,
+            thread_id,
+            &format!(
+                "💡 Доступно обновление для MCP <code>aiworkers</code> (<code>{}</code> → <code>{}</code>). \
+                 Выполните /update_mcp aiworkers.",
+                Self::escape_html(from),
+                Self::escape_html(to)
+            ),
+        )
+        .await;
     }
 
     async fn announce_pending_update(&self) {
@@ -4455,6 +4640,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             }
             "/mcp" | "/mcp_login" => {
                 self.handle_mcp_slash(parts.next(), chat_id, thread_id)
+                    .await;
+                true
+            }
+            "/update_mcp" => {
+                self.handle_update_mcp_slash(parts.next(), chat_id, thread_id)
                     .await;
                 true
             }
@@ -5073,6 +5263,71 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     }
                 }
             }
+            AgentsAction::McpKey { alias, server } => {
+                answer("OK").await;
+                self.pending_mcp_secret.lock().await.insert(
+                    chat_id.clone(),
+                    PendingMcpSecret {
+                        agent: alias,
+                        server: server.clone(),
+                        user_id: user_id.clone(),
+                    },
+                );
+                self.send_ops_text(
+                    &chat_id,
+                    thread_id.as_deref(),
+                    &format!(
+                        "🔑 Пришлите токен для MCP <code>{}</code> следующим сообщением. \
+                         Сообщение с токеном будет удалено. Отмена — любая команда, например /mcp.",
+                        Self::escape_html(&server)
+                    ),
+                )
+                .await;
+            }
+            AgentsAction::McpUpdate { alias, server } => {
+                answer("…").await;
+                let mut config = persist.write().clone();
+                match neuro_runtime::ops::update_mcp_server(&mut config, &server).await {
+                    Ok(outcome) => {
+                        *persist.write() = config;
+                        let msg = match outcome {
+                            neuro_runtime::ops::McpUpdateOutcome::AlreadyCurrent { rev } => {
+                                format!(
+                                    "✅ MCP <code>{}</code> уже на последней версии (<code>{}</code>).",
+                                    Self::escape_html(&server),
+                                    Self::escape_html(&rev)
+                                )
+                            }
+                            neuro_runtime::ops::McpUpdateOutcome::Updated { from, to } => {
+                                format!(
+                                    "🔄 MCP <code>{}</code> обновлён: <code>{}</code> → <code>{}</code>.",
+                                    Self::escape_html(&server),
+                                    Self::escape_html(&from),
+                                    Self::escape_html(&to)
+                                )
+                            }
+                        };
+                        self.send_ops_text(&chat_id, thread_id.as_deref(), &msg)
+                            .await;
+                        self.show_mcp_page(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            message_id,
+                            &alias,
+                            user_id.as_deref(),
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        self.send_ops_text(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                        )
+                        .await;
+                    }
+                }
+            }
             AgentsAction::PersonaDefault => {
                 {
                     let mut g = self.pending_agent_wizard.lock().await;
@@ -5285,6 +5540,92 @@ Allowlist Telegram username (without '@') or numeric user ID.",
 
     /// Intercept the operator's next text/photo when a `/agents` wizard is
     /// awaiting free input for this chat. Returns `true` when consumed.
+    /// Consume the next message as an MCP secret after a `🔑 Токен` tap.
+    /// Reads the raw Telegram text (not `msg.content`, which may carry a
+    /// reply/forward prefix) and deletes the message so the token does not
+    /// linger in chat history.
+    async fn handle_mcp_secret_message(
+        &self,
+        msg: &ChannelMessage,
+        update: &serde_json::Value,
+    ) -> bool {
+        let (chat_id, thread_id) = msg
+            .reply_target
+            .split_once(':')
+            .map_or((msg.reply_target.as_str(), None), |(c, t)| (c, Some(t)));
+        let mut pending_map = self.pending_mcp_secret.lock().await;
+        let Some(pending) = pending_map.get(chat_id) else {
+            return false;
+        };
+        let message = update.get("message");
+        let sender = message
+            .and_then(|m| m.get("from"))
+            .and_then(Self::json_user_id);
+        if pending.user_id.is_some() && pending.user_id != sender {
+            return false;
+        }
+        let text = message
+            .and_then(|m| m.get("text"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        // Any command cancels the paste and is handled normally.
+        if text.is_empty() || text.starts_with('/') {
+            pending_map.remove(chat_id);
+            return false;
+        }
+        let Some(pending) = pending_map.remove(chat_id) else {
+            return false;
+        };
+        drop(pending_map);
+
+        if let Some(mid) = message
+            .and_then(|m| m.get("message_id"))
+            .and_then(serde_json::Value::as_i64)
+        {
+            self.delete_telegram_message(chat_id, mid).await;
+        }
+
+        let Some(persist) = &self.persist else {
+            self.send_ops_text(chat_id, thread_id, "⚠️ No live config handle.")
+                .await;
+            return true;
+        };
+        let mut config = persist.write().clone();
+        match neuro_runtime::ops::connect_mcp_server_secret(&mut config, &pending.server, &text)
+            .await
+        {
+            Ok(server) => {
+                *persist.write() = config;
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!(
+                        "✅ Токен для MCP <code>{}</code> сохранён.",
+                        Self::escape_html(&server)
+                    ),
+                )
+                .await;
+                if let Some(page) = self.mcp_card_page(&pending.agent, Some(chat_id)).await {
+                    self.send_agents_page(chat_id, thread_id, &page).await;
+                }
+            }
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!(
+                        "⚠️ {}",
+                        Self::escape_html(&neuro_runtime::security::scrub(&e.to_string()))
+                    ),
+                )
+                .await;
+            }
+        }
+        true
+    }
+
     async fn handle_agent_wizard_message(
         &self,
         msg: &ChannelMessage,
@@ -7570,6 +7911,10 @@ Ensure only one `neuro` process is using this bot token."
                         continue;
                     };
 
+                    if self.handle_mcp_secret_message(&msg, update).await {
+                        continue;
+                    }
+
                     // `/agents` wizard input capture — consumes the next
                     // free-text/photo when a wizard is mid-flight for this chat.
                     if self.handle_agent_wizard_message(&msg, update).await {
@@ -7905,6 +8250,26 @@ Ensure only one `neuro` process is using this bot token."
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_link_buttons_keeps_only_callback_buttons() {
+        let mut kb = serde_json::json!({ "inline_keyboard": [
+            [
+                { "text": "grant", "callback_data": "agents:mtg:a:aiworkers:on" },
+                { "text": "token", "web_app": { "url": "http://127.0.0.1:42617/twa" } },
+            ],
+            [ { "text": "login", "url": "https://example.com" } ],
+            [ { "text": "back", "callback_data": "agents:card:a" } ],
+        ]});
+        TelegramChannel::strip_link_buttons(&mut kb);
+        assert_eq!(
+            kb,
+            serde_json::json!({ "inline_keyboard": [
+                [ { "text": "grant", "callback_data": "agents:mtg:a:aiworkers:on" } ],
+                [ { "text": "back", "callback_data": "agents:card:a" } ],
+            ]})
+        );
+    }
 
     #[test]
     fn scrub_masks_poll_error_url() {

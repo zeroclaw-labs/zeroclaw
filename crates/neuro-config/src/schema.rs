@@ -4840,6 +4840,13 @@ pub struct McpServerConfig {
     /// Optional per-call timeout in seconds (hard capped in validation).
     #[serde(default)]
     pub tool_timeout_secs: Option<u64>,
+    /// Operator override of a builtin's pinned git revision (currently only
+    /// meaningful for `aiworkers`, spawned via `uv tool run --from
+    /// git+…@<rev>`). `None` means "use the compile-time default pin"
+    /// (`neuro_tools::mcp_spawn::AIWORKERS_MCP_GIT_REV`). Set by
+    /// `/update_mcp`; not meant for manual editing.
+    #[serde(default)]
+    pub pinned_rev: Option<String>,
 }
 
 /// External MCP client configuration (`[mcp]` section).
@@ -4925,6 +4932,7 @@ fn mcp_server_from_builtin(builtin: &crate::builtin_mcp::BuiltinMcp) -> McpServe
         env: HashMap::new(),
         headers: HashMap::new(),
         tool_timeout_secs: None,
+        pinned_rev: None,
     }
 }
 
@@ -4959,6 +4967,9 @@ fn merge_builtin_overlay(
     }
     if overlay.tool_timeout_secs.is_some() {
         base.tool_timeout_secs = overlay.tool_timeout_secs;
+    }
+    if overlay.pinned_rev.is_some() {
+        base.pinned_rev = overlay.pinned_rev.clone();
     }
     base
 }

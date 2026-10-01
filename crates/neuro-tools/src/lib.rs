@@ -60,6 +60,7 @@ pub mod mcp_spawn;
 pub mod mcp_supervisor;
 pub mod mcp_tool;
 pub mod mcp_transport;
+pub mod mcp_version_check;
 pub mod memory_export;
 pub mod memory_forget;
 pub mod memory_purge;

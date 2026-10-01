@@ -661,6 +661,16 @@ pub struct McpServerRow {
     /// `false` means the spawn would fail; the card surfaces it before the
     /// operator waits on a broken tool call.
     pub spawn_ready: bool,
+    /// Git rev this server would actually launch at (short SHA). Only
+    /// populated for the `aiworkers` builtin today — see
+    /// `neuro_tools::mcp_spawn::effective_aiworkers_rev`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    /// Latest upstream rev (short SHA), best-effort via a cached GitHub
+    /// lookup. `None` when unknown (fetch failed, or not a git-pinned
+    /// builtin) — never treated as "no update available".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
 }
 
 /// Snapshot MCP servers (catalog ∪ configured ∪ bundle-referenced) and this
@@ -714,6 +724,8 @@ pub async fn mcp_server_rows(config: &Config, agent_alias: &str) -> Vec<McpServe
                 secret_miniapp_url: None,
                 unresolved: true,
                 spawn_ready: false,
+                installed_version: None,
+                latest_version: None,
             });
             continue;
         };
@@ -740,6 +752,7 @@ pub async fn mcp_server_rows(config: &Config, agent_alias: &str) -> Vec<McpServe
         };
         let spawn_ready =
             neuro_tools::mcp_spawn::stdio_spawn_ready_in(&server, Some(&config.data_dir));
+        let (installed_version, latest_version) = git_pinned_version_fields(&server).await;
         rows.push(McpServerRow {
             name: server.name.clone(),
             transport: transport.to_string(),
@@ -753,9 +766,33 @@ pub async fn mcp_server_rows(config: &Config, agent_alias: &str) -> Vec<McpServe
             secret_miniapp_url: None,
             unresolved: false,
             spawn_ready,
+            installed_version,
+            latest_version,
         });
     }
     rows
+}
+
+/// `(installed, latest)` short-SHA pair for the `/mcp` card, or `(None,
+/// None)` for anything that isn't the git-pinned `aiworkers` builtin. The
+/// latest-rev fetch is best-effort: a GitHub/network failure yields `None`
+/// rather than failing the whole card.
+async fn git_pinned_version_fields(
+    server: &neuro_config::schema::McpServerConfig,
+) -> (Option<String>, Option<String>) {
+    if !neuro_tools::mcp_spawn::is_git_pinned_aiworkers(server) {
+        return (None, None);
+    }
+    let installed = neuro_tools::mcp_spawn::effective_aiworkers_rev(server);
+    let installed_short = neuro_tools::mcp_version_check::short_rev(installed).to_string();
+    let latest_short = match neuro_tools::mcp_version_check::github_client() {
+        Ok(client) => neuro_tools::mcp_version_check::fetch_latest_aiworkers_rev(&client)
+            .await
+            .ok()
+            .map(|rev| neuro_tools::mcp_version_check::short_rev(&rev).to_string()),
+        Err(_) => None,
+    };
+    (Some(installed_short), latest_short)
 }
 
 fn persist_agent_mcp_bundles(config: &mut Config, alias: &str, bundles: &[String]) -> Result<()> {
@@ -927,6 +964,73 @@ pub async fn ensure_mcp_server(config: &mut Config, name: &str) -> Result<String
         bail!("unknown MCP server '{trimmed}'. Built-in: {hosted}");
     }
     bail!("unknown MCP server '{trimmed}'. Known: {known}. Built-in: {hosted}");
+}
+
+/// Result of [`update_mcp_server`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpUpdateOutcome {
+    /// The configured rev already matches upstream HEAD. Carries the short
+    /// SHA for the status message.
+    AlreadyCurrent { rev: String },
+    /// The pin was advanced. Short SHAs for the status message.
+    Updated { from: String, to: String },
+}
+
+/// Advance a git-pinned builtin MCP server (currently only `aiworkers`) to
+/// upstream's latest commit and force a reconnect.
+///
+/// The fetch here is **not** best-effort: unlike the `/mcp` card (which
+/// degrades to "unknown latest version" on failure), this is an explicit,
+/// operator-initiated action — a GitHub/network failure should be reported,
+/// not silently no-op.
+pub async fn update_mcp_server(config: &mut Config, name: &str) -> Result<McpUpdateOutcome> {
+    let canonical = neuro_config::builtin_mcp::canonical_mcp_name(name.trim());
+    if canonical.is_empty() {
+        bail!("MCP server name is empty");
+    }
+    let effective = config
+        .effective_mcp_server(&canonical)
+        .with_context(|| format!("unknown MCP server '{canonical}'"))?;
+    if !neuro_tools::mcp_spawn::is_git_pinned_aiworkers(&effective) {
+        bail!("no update mechanism configured for MCP server '{canonical}'");
+    }
+
+    let client = neuro_tools::mcp_version_check::github_client()?;
+    let latest = neuro_tools::mcp_version_check::fetch_latest_aiworkers_rev(&client)
+        .await
+        .context("failed to check the latest aiworkers-mcp revision on GitHub")?;
+    let current = neuro_tools::mcp_spawn::effective_aiworkers_rev(&effective).to_string();
+
+    if current == latest {
+        return Ok(McpUpdateOutcome::AlreadyCurrent {
+            rev: neuro_tools::mcp_version_check::short_rev(&current).to_string(),
+        });
+    }
+
+    if !config.mcp.servers.iter().any(|s| s.name == canonical) {
+        if let Err(e) = config.create_map_key("mcp.servers", &canonical) {
+            bail!("failed to create mcp.servers.{canonical}: {e}");
+        }
+        config.mark_dirty(&format!("mcp.servers.{canonical}"));
+    }
+    let path = format!("mcp.servers.{canonical}.pinned_rev");
+    config
+        .set_prop_persistent(&path, &latest)
+        .with_context(|| format!("failed to update {path}"))?;
+    config
+        .save_dirty()
+        .await
+        .context("failed to persist the updated MCP pin")?;
+
+    sync_mcp_liveness(config).await;
+    if let Some(sup) = crate::tools::process_supervisor() {
+        sup.sleep_now(&canonical).await;
+    }
+
+    Ok(McpUpdateOutcome::Updated {
+        from: neuro_tools::mcp_version_check::short_rev(&current).to_string(),
+        to: neuro_tools::mcp_version_check::short_rev(&latest).to_string(),
+    })
 }
 
 /// Ensure the server exists (catalog name or configured row), grant it to
@@ -2363,6 +2467,11 @@ pub async fn connect_mcp_server_secret(
         .save_dirty()
         .await
         .context("failed to persist MCP secret")?;
+    // Respawn so a running server picks up the new env on its next call.
+    sync_mcp_liveness(config).await;
+    if let Some(sup) = crate::tools::process_supervisor() {
+        sup.sleep_now(&canonical).await;
+    }
     Ok(canonical)
 }
 
@@ -3879,6 +3988,56 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("unknown MCP server"));
         assert!(msg.contains("aiworkers"));
+    }
+
+    #[tokio::test]
+    async fn update_mcp_server_rejects_unknown_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_mcp_server(dir.path().join("config.toml"));
+        let err = update_mcp_server(&mut config, "nope").await.unwrap_err();
+        assert!(err.to_string().contains("unknown MCP server"));
+    }
+
+    #[tokio::test]
+    async fn update_mcp_server_rejects_non_git_pinned_server() {
+        use neuro_config::schema::{McpServerConfig, McpTransport};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_mcp_server(dir.path().join("config.toml"));
+        config.mcp.servers.push(McpServerConfig {
+            name: "remote-fs".into(),
+            transport: McpTransport::Http,
+            url: Some("https://mcp.example.com/v1/mcp".into()),
+            ..Default::default()
+        });
+        let err = update_mcp_server(&mut config, "remote-fs")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no update mechanism"),
+            "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_mcp_server_rejects_aiworkers_with_custom_command_override() {
+        // An operator who already pointed `command` at their own binary is
+        // managing it outside uv/git — `pinned_rev` is meaningless there.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_mcp_server(dir.path().join("config.toml"));
+        let row = config
+            .mcp
+            .servers
+            .iter_mut()
+            .find(|s| s.name == "aiworkers")
+            .expect("config_with_mcp_server seeds an aiworkers row");
+        row.command = "/opt/custom/aiworkers-mcp".into();
+        let err = update_mcp_server(&mut config, "aiworkers")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no update mechanism"),
+            "got: {err}"
+        );
     }
 
     fn sign_telegram_init_data(bot_token: &str, pairs: &[(&str, &str)]) -> String {

@@ -1001,6 +1001,7 @@ mod tests {
             transport: McpTransport::Stdio,
             url: None,
             headers: std::collections::HashMap::default(),
+            pinned_rev: None,
         };
         let result = McpServer::connect(config).await;
         assert!(result.is_err());
@@ -1020,6 +1021,7 @@ mod tests {
             transport: McpTransport::Stdio,
             url: None,
             headers: std::collections::HashMap::default(),
+            pinned_rev: None,
         }];
         let registry = McpRegistry::connect_all(&configs)
             .await
@@ -1396,6 +1398,7 @@ done
             transport: McpTransport::Stdio,
             url: None,
             headers: std::collections::HashMap::default(),
+            pinned_rev: None,
         };
 
         let registry = McpRegistry::connect_all(&[config])

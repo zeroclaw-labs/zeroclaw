@@ -55,6 +55,12 @@ pub enum AgentsAction {
     McpEnable(String),
     /// Clear this agent's MCP bundles (no servers granted).
     McpDisable(String),
+    /// Update a git-pinned builtin MCP server to upstream's latest rev, then
+    /// re-render this agent's MCP card.
+    McpUpdate { alias: String, server: String },
+    /// Ask the operator to paste this server's secret as the next chat
+    /// message (fallback when no HTTPS Mini App origin is available).
+    McpKey { alias: String, server: String },
     /// Start the new-agent wizard.
     New,
     /// New-agent kind: own Telegram bot (bind, no activate).
@@ -232,6 +238,24 @@ pub fn parse_agents_callback(data: &str) -> Option<AgentsAction> {
                 alias: alias.to_string(),
                 server: server.to_string(),
                 grant,
+            })
+        }
+        "mup" => {
+            let mut parts = arg.splitn(2, ':');
+            let alias = parts.next().filter(|s| !s.is_empty())?;
+            let server = parts.next().filter(|s| !s.is_empty())?;
+            Some(AgentsAction::McpUpdate {
+                alias: alias.to_string(),
+                server: server.to_string(),
+            })
+        }
+        "mkey" => {
+            let mut parts = arg.splitn(2, ':');
+            let alias = parts.next().filter(|s| !s.is_empty())?;
+            let server = parts.next().filter(|s| !s.is_empty())?;
+            Some(AgentsAction::McpKey {
+                alias: alias.to_string(),
+                server: server.to_string(),
             })
         }
         "persona" => match arg {
@@ -572,6 +596,23 @@ pub fn build_mcp_card(alias: &str, rows: &[McpServerRow], lang: BotUiLanguage) -
                 html_escape(&row.name),
                 html_escape(&row.transport)
             ));
+            if let Some(installed) = &row.installed_version {
+                text.push_str(&format!(
+                    "   {}: <code>{}</code>",
+                    l.mcp_version_label,
+                    html_escape(installed)
+                ));
+                if let Some(latest) = &row.latest_version
+                    && latest != installed
+                {
+                    text.push_str(&format!(
+                        " → <code>{}</code> ({})",
+                        html_escape(latest),
+                        l.mcp_update_available
+                    ));
+                }
+                text.push('\n');
+            }
         }
         text.push('\n');
         text.push_str(l.mcp_hint);
@@ -615,17 +656,26 @@ pub fn build_mcp_card(alias: &str, rows: &[McpServerRow], lang: BotUiLanguage) -
                 "text": label,
                 "web_app": { "url": url },
             }));
-        } else if row.needs_secret
-            && let Some(hint) = &row.login_hint_url
-        {
+        } else if row.needs_secret {
+            // No HTTPS Mini App: the token is pasted into the chat instead.
+            let label = if row.has_secret {
+                l.btn_mcp_token_change
+            } else {
+                l.btn_mcp_token
+            };
             line.push(serde_json::json!({
-                "text": l.btn_mcp_login_hint,
-                "url": hint,
+                "text": label,
+                "callback_data": cb(&format!("mkey:{alias}:{}", row.name)),
+            }));
+        }
+        if row.latest_version.is_some() && row.latest_version != row.installed_version {
+            line.push(serde_json::json!({
+                "text": l.btn_mcp_update,
+                "callback_data": cb(&format!("mup:{alias}:{}", row.name)),
             }));
         }
         keyboard_rows.push(line);
         if row.needs_secret
-            && row.secret_miniapp_url.is_some()
             && let Some(hint) = &row.login_hint_url
         {
             keyboard_rows.push(vec![serde_json::json!({
@@ -1245,10 +1295,15 @@ struct Labels {
     mcp_unresolved: &'static str,
     /// Row suffix for a stdio server whose launch prerequisites are missing.
     mcp_not_ready: &'static str,
+    /// Label before the short git SHA on the version line (e.g. "Версия:").
+    mcp_version_label: &'static str,
+    /// Appended after the "installed → latest" short SHAs when they differ.
+    mcp_update_available: &'static str,
     btn_mcp_enable: &'static str,
     btn_mcp_disable: &'static str,
     btn_mcp_grant: &'static str,
     btn_mcp_revoke: &'static str,
+    btn_mcp_update: &'static str,
     btn_mcp_token: &'static str,
     btn_mcp_token_change: &'static str,
     btn_mcp_login_hint: &'static str,
@@ -1367,10 +1422,13 @@ fn labels(lang: BotUiLanguage) -> Labels {
             mcp_restart_hint: "",
             mcp_unresolved: "не найден: нет в каталоге и в [[mcp.servers]] — бандл ссылается в пустоту",
             mcp_not_ready: " · ⚠️ не готов: нет git/uv",
+            mcp_version_label: "версия",
+            mcp_update_available: "доступно обновление",
             btn_mcp_enable: "✅ Включить MCP",
             btn_mcp_disable: "🚫 Выключить MCP",
             btn_mcp_grant: "✅",
             btn_mcp_revoke: "🚫",
+            btn_mcp_update: "⬆️ Обновить",
             btn_mcp_token: "🔑 Токен",
             btn_mcp_token_change: "🔑 Сменить токен",
             btn_mcp_login_hint: "📲 Получить токен",
@@ -1486,10 +1544,13 @@ fn labels(lang: BotUiLanguage) -> Labels {
             mcp_restart_hint: "",
             mcp_unresolved: "не знайдено: немає в каталозі та в [[mcp.servers]] — бандл посилається в порожнечу",
             mcp_not_ready: " · ⚠️ не готовий: немає git/uv",
+            mcp_version_label: "версія",
+            mcp_update_available: "доступне оновлення",
             btn_mcp_enable: "✅ Увімкнути MCP",
             btn_mcp_disable: "🚫 Вимкнути MCP",
             btn_mcp_grant: "✅",
             btn_mcp_revoke: "🚫",
+            btn_mcp_update: "⬆️ Оновити",
             btn_mcp_token: "🔑 Токен",
             btn_mcp_token_change: "🔑 Змінити токен",
             btn_mcp_login_hint: "📲 Отримати токен",
@@ -1605,10 +1666,13 @@ fn labels(lang: BotUiLanguage) -> Labels {
             mcp_restart_hint: "",
             mcp_unresolved: "not found: absent from the catalog and [[mcp.servers]] — the bundle points at nothing",
             mcp_not_ready: " · ⚠️ not ready: git/uv missing",
+            mcp_version_label: "version",
+            mcp_update_available: "update available",
             btn_mcp_enable: "✅ Enable MCP",
             btn_mcp_disable: "🚫 Disable MCP",
             btn_mcp_grant: "✅",
             btn_mcp_revoke: "🚫",
+            btn_mcp_update: "⬆️ Update",
             btn_mcp_token: "🔑 Token",
             btn_mcp_token_change: "🔑 Change token",
             btn_mcp_login_hint: "📲 Get token",
@@ -2195,6 +2259,8 @@ mod tests {
             secret_miniapp_url: None,
             unresolved: false,
             spawn_ready: true,
+            installed_version: None,
+            latest_version: None,
         }
     }
 
@@ -2215,6 +2281,26 @@ mod tests {
             !page.text.contains("/restart"),
             "grant takes effect on the next turn; do not tell the operator to restart"
         );
+    }
+
+    #[test]
+    fn mcp_card_secret_falls_back_to_chat_paste_without_https_origin() {
+        let mut row = mcp_row("aiworkers", true, false, false);
+        row.needs_secret = true;
+        row.login_hint_url = Some("https://t.me/aiworkersbot?start=mcp".into());
+        let page = build_mcp_card("n1", &[row], BotUiLanguage::Ru);
+        let flat = page.keyboard.to_string();
+        assert!(!flat.contains("web_app"));
+        assert!(flat.contains("agents:mkey:n1:aiworkers"));
+        assert!(flat.contains("t.me/aiworkersbot"));
+        assert_eq!(
+            parse_agents_callback("agents:mkey:n1:aiworkers"),
+            Some(AgentsAction::McpKey {
+                alias: "n1".into(),
+                server: "aiworkers".into(),
+            })
+        );
+        assert_eq!(parse_agents_callback("agents:mkey:n1"), None);
     }
 
     #[test]
@@ -2249,6 +2335,47 @@ mod tests {
         let row = mcp_row("aiworkers", true, false, false);
         let page = build_mcp_card("n1", &[row], BotUiLanguage::Ru);
         assert!(!page.text.contains("не готов"));
+    }
+
+    #[test]
+    fn mcp_card_shows_version_without_update_button_when_current() {
+        let mut row = mcp_row("aiworkers", true, false, false);
+        row.installed_version = Some("27e0f8c".into());
+        row.latest_version = Some("27e0f8c".into());
+        let page = build_mcp_card("n1", &[row], BotUiLanguage::Ru);
+        assert!(page.text.contains("27e0f8c"));
+        assert!(
+            !page.keyboard.to_string().contains("agents:mup:"),
+            "no update button when installed already matches latest"
+        );
+    }
+
+    #[test]
+    fn mcp_card_offers_update_when_stale() {
+        let mut row = mcp_row("aiworkers", true, false, false);
+        row.installed_version = Some("27e0f8c".into());
+        row.latest_version = Some("a1b2c3d".into());
+        let page = build_mcp_card("n1", &[row], BotUiLanguage::Ru);
+        assert!(page.text.contains("27e0f8c"));
+        assert!(page.text.contains("a1b2c3d"));
+        let flat = page.keyboard.to_string();
+        assert!(
+            flat.contains("agents:mup:n1:aiworkers"),
+            "an available update must offer an /update_mcp button: {flat}"
+        );
+    }
+
+    #[test]
+    fn mcp_update_callback_parses() {
+        assert_eq!(
+            parse_agents_callback("agents:mup:n1:aiworkers"),
+            Some(AgentsAction::McpUpdate {
+                alias: "n1".into(),
+                server: "aiworkers".into(),
+            })
+        );
+        assert_eq!(parse_agents_callback("agents:mup:n1"), None);
+        assert_eq!(parse_agents_callback("agents:mup:"), None);
     }
 
     #[test]
