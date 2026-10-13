@@ -536,6 +536,7 @@ pub fn format_settings_text(settings: &OpsSettings) -> String {
          📥 {buf}: <b>{}</b>\n\
          🔧 {tools}: <b>{}</b>\n\
          🐞 {verrs}: <b>{}</b>\n\
+         💬 {proactive}: <b>{}</b>\n\
          🌐 {lang_lbl}: <b>{}</b>\n\
          🤖 {agent}: <code>{}</code>\n\
          🛡 {risk}: <code>{}</code>\n\
@@ -548,6 +549,7 @@ pub fn format_settings_text(settings: &OpsSettings) -> String {
         message_buffer_label(settings.message_buffer_secs, lang),
         on_off(settings.show_tool_calls, lang),
         on_off(settings.verbose_errors, lang),
+        on_off(settings.proactive_enabled, lang),
         language_label(lang),
         settings.agent_alias,
         settings.risk_profile,
@@ -559,6 +561,7 @@ pub fn format_settings_text(settings: &OpsSettings) -> String {
         buf = labels.msg_buffer,
         tools = labels.tool_calls,
         verrs = labels.verbose_errors,
+        proactive = labels.proactive,
         lang_lbl = labels.language,
         agent = labels.agent,
         risk = labels.risk,
@@ -574,6 +577,7 @@ struct SettingsLabels {
     msg_buffer: &'static str,
     tool_calls: &'static str,
     verbose_errors: &'static str,
+    proactive: &'static str,
     language: &'static str,
     agent: &'static str,
     risk: &'static str,
@@ -593,6 +597,7 @@ fn settings_labels(lang: BotUiLanguage) -> (&'static str, &'static str, Settings
                 msg_buffer: "Буфер сообщений",
                 tool_calls: "Вызовы инструментов",
                 verbose_errors: "Подробные ошибки",
+                proactive: "Проактивность",
                 language: "Язык",
                 agent: "Агент",
                 risk: "Риск",
@@ -610,6 +615,7 @@ fn settings_labels(lang: BotUiLanguage) -> (&'static str, &'static str, Settings
                 msg_buffer: "Буфер повідомлень",
                 tool_calls: "Виклики інструментів",
                 verbose_errors: "Детальні помилки",
+                proactive: "Проактивність",
                 language: "Мова",
                 agent: "Агент",
                 risk: "Ризик",
@@ -627,6 +633,7 @@ fn settings_labels(lang: BotUiLanguage) -> (&'static str, &'static str, Settings
                 msg_buffer: "Msg buffer",
                 tool_calls: "Tool calls",
                 verbose_errors: "Verbose errors",
+                proactive: "Proactive",
                 language: "Language",
                 agent: "Agent",
                 risk: "Risk",
@@ -678,6 +685,10 @@ pub fn settings_inline_keyboard(settings: &OpsSettings) -> serde_json::Value {
             [{
                 "text": format!("🐞 {}: {}", labels.verbose_errors, on_off(settings.verbose_errors, lang)),
                 "callback_data": "settings:verbose_errors:toggle"
+            }],
+            [{
+                "text": format!("💬 {}: {}", labels.proactive, on_off(settings.proactive_enabled, lang)),
+                "callback_data": "settings:proactive:toggle"
             }],
             [{
                 "text": format!("🌐 {}: {}", labels.language, language_label(lang)),

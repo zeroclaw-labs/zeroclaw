@@ -677,6 +677,13 @@ async fn process_due_jobs(
 
     let max_concurrent = config.scheduler.max_concurrent.max(1);
     let mut in_flight = stream::iter(jobs.into_iter().filter_map(|job| {
+        // `AfterLastMessage` jobs are polled every minute; run only once the
+        // chat has been quiet long enough, otherwise advance and release.
+        if !super::activity::idle_ready(&job, Utc::now()) {
+            let _ = skip_missed_run(config, &job, Utc::now());
+            let _ = release_job(config, &job.id);
+            return None;
+        }
         // Resolve owning agent per-job. Skip orphans with a warning so a
         // mis-configured job can't take down the scheduler loop. The job was
         // claimed in `claim_due_jobs`, so release the lock on every skip path
@@ -1073,7 +1080,9 @@ fn is_high_frequency_agent_job(job: &CronJob) -> bool {
                 .map(|(a, b)| (b - a).num_minutes() < 5)
                 .unwrap_or(false)
         }
-        Schedule::At { .. } | Schedule::AfterRestart { .. } => false,
+        Schedule::At { .. } | Schedule::AfterRestart { .. } | Schedule::AfterLastMessage { .. } => {
+            false
+        }
     }
 }
 

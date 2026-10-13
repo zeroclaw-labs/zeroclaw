@@ -199,6 +199,9 @@ impl Tool for CronAddTool {
          For delays from the last daemon restart such as '1 hour after reboot', use \
          schedule={\"kind\":\"after_restart\",\"after\":\"1h\"}. \
          For a fixed wall-clock time, use schedule={\"kind\":\"at\",\"at\":\"...Z\"}. \
+         For proactive check-ins that fire once the user has been silent for N minutes after \
+         their last message, use schedule={\"kind\":\"after_last_message\",\"idle_minutes\":60} \
+         with job_type='agent' and delivery to that chat (required). \
          To deliver output to a configured channel, set \
          delivery={\"mode\":\"announce\",\"channel\":\"discord\",\"to\":\"<channel_id_or_chat_id>\"}. \
          For webhook deliveries that must thread through the originating conversation, also set \
@@ -258,6 +261,15 @@ impl Tool for CronAddTool {
                                 "after": { "type": "string", "description": "Human duration from restart, e.g. 1h, 1d, 30m" }
                             },
                             "required": ["kind"]
+                        },
+                        {
+                            "type": "object",
+                            "description": "Fires once, idle_minutes after the last user message in the delivery chat, and re-arms on the user's next message. Requires delivery.channel and delivery.to. Use for proactive check-ins. Example: {\"kind\":\"after_last_message\",\"idle_minutes\":60}",
+                            "properties": {
+                                "kind": { "type": "string", "enum": ["after_last_message"] },
+                                "idle_minutes": { "type": "integer", "minimum": 1, "description": "Minutes of user silence before the job runs, e.g. 60" }
+                            },
+                            "required": ["kind", "idle_minutes"]
                         },
                         {
                             "type": "object",
@@ -711,6 +723,42 @@ mod tests {
         assert_eq!(jobs[0].delivery.channel.as_deref(), Some("discord"));
         assert_eq!(jobs[0].delivery.to.as_deref(), Some("1234567890"));
         assert!(jobs[0].delivery.best_effort);
+    }
+
+    #[tokio::test]
+    async fn agent_job_after_last_message_requires_and_keeps_delivery() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = test_config(&tmp).await;
+        let tool = CronAddTool::new(cfg.clone(), test_security(&cfg), TEST_AGENT);
+        let schedule = json!({ "kind": "after_last_message", "idle_minutes": 45 });
+
+        let missing = tool
+            .execute(json!({
+                "schedule": schedule,
+                "job_type": "agent",
+                "prompt": "check in"
+            }))
+            .await
+            .unwrap();
+        assert!(!missing.success, "delivery must be required");
+
+        let ok = tool
+            .execute(json!({
+                "schedule": schedule,
+                "job_type": "agent",
+                "prompt": "check in",
+                "delivery": { "mode": "announce", "channel": "telegram", "to": "42" }
+            }))
+            .await
+            .unwrap();
+        assert!(ok.success, "{:?}", ok.error);
+        let jobs = cron::list_jobs(&cfg).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            jobs[0].schedule,
+            Schedule::AfterLastMessage { idle_minutes: 45 }
+        );
+        assert!(!jobs[0].delete_after_run);
     }
 
     #[tokio::test]
@@ -1313,15 +1361,15 @@ mod tests {
         let top_required = schema["required"].as_array().expect("top-level required");
         assert!(top_required.iter().any(|v| v == "schedule"));
 
-        // schedule is a oneOf with five variants: cron, at, after,
-        // after_restart, every
+        // schedule is a oneOf with six variants: cron, at, after,
+        // after_restart, after_last_message, every
         let one_of = schema["properties"]["schedule"]["oneOf"]
             .as_array()
             .expect("schedule.oneOf must be an array");
         assert_eq!(
             one_of.len(),
-            5,
-            "expected cron, at, after, after_restart, and every variants"
+            6,
+            "expected cron, at, after, after_restart, after_last_message, and every variants"
         );
 
         let kinds: Vec<&str> = one_of
@@ -1334,6 +1382,10 @@ mod tests {
         assert!(
             kinds.contains(&"after_restart"),
             "missing after_restart variant"
+        );
+        assert!(
+            kinds.contains(&"after_last_message"),
+            "missing after_last_message variant"
         );
         assert!(kinds.contains(&"every"), "missing every variant");
 
@@ -1392,6 +1444,17 @@ mod tests {
                     assert!(
                         variant["properties"]["after"]["type"].as_str() == Some("string"),
                         "after_restart after must be typed as string"
+                    );
+                }
+                "after_last_message" => {
+                    assert!(
+                        req.contains(&"idle_minutes"),
+                        "after_last_message variant missing 'idle_minutes'"
+                    );
+                    assert_eq!(
+                        variant["properties"]["idle_minutes"]["type"].as_str(),
+                        Some("integer"),
+                        "idle_minutes must be typed as integer"
                     );
                 }
                 _ => panic!("unexpected kind: {kind}"),

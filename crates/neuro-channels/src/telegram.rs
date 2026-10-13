@@ -4494,7 +4494,29 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     return true;
                 };
                 let mut config = persist.write().clone();
-                let settings = if let Some(key) = key {
+                let settings = if key.as_deref() == Some("proactive") {
+                    let enabled = match value.as_str() {
+                        "on" | "true" | "1" => Some(true),
+                        "off" | "false" | "0" => Some(false),
+                        _ => None,
+                    };
+                    if let Err(e) = neuro_runtime::ops::set_proactive_for_telegram(
+                        &config, "", chat_id, enabled,
+                    ) {
+                        self.send_ops_text(
+                            chat_id,
+                            thread_id,
+                            &format!("⚠️ Settings error: {}", Self::escape_html(&e.to_string())),
+                        )
+                        .await;
+                        return true;
+                    }
+                    neuro_runtime::ops::settings_snapshot_for_telegram(
+                        &config,
+                        "",
+                        Some(self.alias.as_str()),
+                    )
+                } else if let Some(key) = key {
                     match neuro_runtime::ops::apply_setting_for_telegram(
                         &mut config,
                         &key,
@@ -4504,7 +4526,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     .await
                     {
                         Ok(s) => {
-                            *persist.write() = config;
+                            *persist.write() = config.clone();
                             if key == "bot_lang" {
                                 self.register_bot_commands().await;
                             }
@@ -4530,6 +4552,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                         Some(self.alias.as_str()),
                     )
                 };
+                let settings = neuro_runtime::ops::with_proactive_state(settings, &config, chat_id);
                 let payload = Self::settings_ui_payload(&settings);
                 let _ = self.send(&SendMessage::new(&payload, chat_id)).await;
                 true
@@ -4683,22 +4706,53 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         };
 
         let mut config = persist.write().clone();
-        let settings = match neuro_runtime::ops::apply_setting_for_telegram(
-            &mut config,
-            key,
-            value,
-            Some(self.alias.as_str()),
-        )
-        .await
-        {
+        let chat_id = cb
+            .get("message")
+            .and_then(|m| m.get("chat"))
+            .and_then(|c| c.get("id"))
+            .and_then(|id| {
+                id.as_i64()
+                    .map(|n| n.to_string())
+                    .or_else(|| id.as_str().map(str::to_string))
+            })
+            .unwrap_or_default();
+        let applied = if key == "proactive" {
+            let enabled = match value {
+                "on" | "true" | "1" => Some(true),
+                "off" | "false" | "0" => Some(false),
+                _ => None,
+            };
+            if chat_id.is_empty() {
+                Err(anyhow::anyhow!("no chat for proactive mode"))
+            } else {
+                neuro_runtime::ops::set_proactive_for_telegram(&config, "", &chat_id, enabled).map(
+                    |_| {
+                        neuro_runtime::ops::settings_snapshot_for_telegram(
+                            &config,
+                            "",
+                            Some(self.alias.as_str()),
+                        )
+                    },
+                )
+            }
+        } else {
+            neuro_runtime::ops::apply_setting_for_telegram(
+                &mut config,
+                key,
+                value,
+                Some(self.alias.as_str()),
+            )
+            .await
+        };
+        let settings = match applied {
             Ok(s) => {
-                if key != "refresh" {
-                    *persist.write() = config;
+                if key != "refresh" && key != "proactive" {
+                    *persist.write() = config.clone();
                 }
                 if key == "bot_lang" {
                     self.register_bot_commands().await;
                 }
-                s
+                neuro_runtime::ops::with_proactive_state(s, &config, &chat_id)
             }
             Err(e) => {
                 answer(&format!("Error: {e}")).await;

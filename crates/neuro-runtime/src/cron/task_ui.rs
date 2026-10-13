@@ -176,6 +176,9 @@ pub fn format_schedule(schedule: &Schedule) -> String {
         Schedule::At { at } => format!("at {}", at.to_rfc3339()),
         Schedule::Every { every_ms } => format!("every {}s", every_ms / 1000),
         Schedule::AfterRestart { after_seconds } => format!("after restart +{after_seconds}s"),
+        Schedule::AfterLastMessage { idle_minutes } => {
+            format!("{idle_minutes}min after last message")
+        }
     }
 }
 

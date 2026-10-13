@@ -4676,6 +4676,9 @@ async fn process_channel_message_body(
         return;
     }
 
+    // Feeds `after_last_message` cron schedules (proactive check-ins).
+    neuro_runtime::cron::activity::record_inbound(&msg.channel, &msg.reply_target);
+
     // The early ack is spawned (fire-and-forget) so it lands before the
     // enrichment/model pipeline without blocking it. The join handle is kept so
     // any early-return reconciliation can await the add before removing the 👀,

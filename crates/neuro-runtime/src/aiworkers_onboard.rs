@@ -55,7 +55,10 @@ pub fn credentials_path() -> Result<PathBuf> {
     let home = directories::UserDirs::new()
         .map(|d| d.home_dir().to_path_buf())
         .ok_or_else(|| anyhow!("cannot resolve the home directory"))?;
-    Ok(home.join(".config").join("aiworkers").join("credentials.json"))
+    Ok(home
+        .join(".config")
+        .join("aiworkers")
+        .join("credentials.json"))
 }
 
 /// Load `credentials.json`; a missing or unreadable file is an empty map.
@@ -119,6 +122,17 @@ pub fn llm_key(creds: &Map<String, Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The main (wallet root) LLM key (`knopka_ai_wallet.key`).
+pub fn wallet_key(creds: &Map<String, Value>) -> Option<String> {
+    creds
+        .get("knopka_ai_wallet")
+        .and_then(|v| v.get("key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Persist the parent token, leaving every other credentials field intact.
 pub fn store_parent_token(path: &std::path::Path, token: &str) -> Result<()> {
     let mut creds = load_credentials(path);
@@ -128,12 +142,7 @@ pub fn store_parent_token(path: &std::path::Path, token: &str) -> Result<()> {
 
 /// Persist an issued LLM key as `knopka_ai`, moving any previous one to
 /// `knopka_ai_prev` (the same convention `aiworkers-mcp` uses).
-pub fn store_llm_key(
-    path: &std::path::Path,
-    key: &str,
-    alias: &str,
-    prefix: &str,
-) -> Result<()> {
+pub fn store_llm_key(path: &std::path::Path, key: &str, alias: &str, prefix: &str) -> Result<()> {
     let mut creds = load_credentials(path);
     if let Some(prev) = creds.remove("knopka_ai") {
         creds.insert("knopka_ai_prev".into(), prev);
@@ -332,6 +341,57 @@ pub async fn issue_llm_key(
     Ok((prefix.to_string(), alias.to_string()))
 }
 
+/// Fetch the wallet's main key (`POST /api/mcp/ai-keys/wallet/key`, parent
+/// `awp_` only) and save it as `knopka_ai_wallet` — the same row
+/// `aiworkers-mcp` writes. Free, but the human must have enabled it in the
+/// Mini App (Ключи → Безопасность MCP). Does not touch `knopka_ai`.
+pub async fn fetch_wallet_key(path: &std::path::Path, parent: &str) -> Result<()> {
+    let resp = client()?
+        .post(format!("{}/api/mcp/ai-keys/wallet/key", api_base()))
+        .bearer_auth(parent)
+        .json(&serde_json::json!({ "reason": "neuro onboard" }))
+        .send()
+        .await
+        .context("wallet key request failed")?;
+    let status = resp.status();
+    let data: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let code = data.get("code").and_then(Value::as_str).unwrap_or("");
+        let msg = data.get("message").and_then(Value::as_str).unwrap_or("");
+        let hint = match code {
+            "wallet_reveal_disabled" => {
+                " — enable it in the Mini App (Ключи → Безопасность MCP) and re-run `neuro onboard`"
+            }
+            "wallet_not_bound" => " — bind a wallet in the Mini App first",
+            "wallet_key_not_provisioned" => " — open the Mini App → Ключ для ИИ",
+            _ => "",
+        };
+        bail!("wallet key refused (HTTP {status}) {code} {msg}{hint}");
+    }
+    let key = data
+        .get("key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| anyhow!("wallet key response had no key"))?;
+    let text = |name: &str| data.get(name).and_then(Value::as_str).unwrap_or("");
+    let saved_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut creds = load_credentials(path);
+    creds.insert(
+        "knopka_ai_wallet".into(),
+        serde_json::json!({
+            "key": key,
+            "prefix": text("prefix"),
+            "key_alias": text("key_alias"),
+            "eth_address": text("eth_address"),
+            "saved_at": saved_at,
+        }),
+    );
+    save_credentials(path, &creds)
+}
+
 /// What the gateway says about a key. Only non-secret fields.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KeyProfile {
@@ -440,6 +500,16 @@ mod tests {
     }
 
     #[test]
+    fn wallet_key_reads_wallet_row_only() {
+        let creds: Map<String, Value> = serde_json::from_str(
+            r#"{"knopka_ai":{"key":"child"},"knopka_ai_wallet":{"key":" root "}}"#,
+        )
+        .unwrap();
+        assert_eq!(wallet_key(&creds).as_deref(), Some("root"));
+        assert_eq!(wallet_key(&Map::new()), None);
+    }
+
+    #[test]
     fn store_llm_key_rotates_previous() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("credentials.json");
@@ -485,6 +555,9 @@ mod tests {
             "cli-onboard-open-link",
             "cli-onboard-paired",
             "cli-onboard-no-key",
+            "cli-onboard-choose-prompt",
+            "cli-onboard-choose-wallet",
+            "cli-onboard-choose-buy",
         ];
         for key in plain {
             assert!(crate::i18n::get_cli_string(key).is_some(), "missing {key}");
@@ -502,7 +575,10 @@ mod tests {
         for (key, args) in with_args {
             let out = crate::i18n::get_cli_string_with_args(key, args)
                 .unwrap_or_else(|| panic!("missing {key}"));
-            assert!(!out.contains("{$"), "{key} left a placeable unresolved: {out}");
+            assert!(
+                !out.contains("{$"),
+                "{key} left a placeable unresolved: {out}"
+            );
         }
     }
 }

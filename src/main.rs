@@ -454,6 +454,12 @@ enum Commands {
         #[command(subcommand)]
         section: Option<neuro_config::sections::Section>,
 
+        /// Offer a choice between the wallet's main key and buying a new
+        /// child key (charged to the agent balance). Without it the main
+        /// key is always used and nothing is bought.
+        #[arg(long)]
+        buy_key: bool,
+
         /// Skip interactive prompts; read from --api-key/--model-provider/--model/--memory.
         #[arg(long, hide = true)]
         quick: bool,
@@ -1129,8 +1135,8 @@ fn apply_homebrew_onboard_config_dir() {
 /// Source of truth: the parent `awp_` token and the issued LLM key live in
 /// `aiworkers-mcp`'s `credentials.json`; only the LLM key is written to the
 /// provider entry in Neuro's config (encrypted at rest by the config layer).
-async fn run_onboard_cli() -> anyhow::Result<()> {
-    use dialoguer::Confirm;
+async fn run_onboard_cli(buy_key: bool) -> anyhow::Result<()> {
+    use dialoguer::{Confirm, Select};
     use neuro_config::presets::{
         AgentIdentity, BuilderSubmission, MemoryChoice, ModelProviderChoice, SelectorChoice,
     };
@@ -1181,40 +1187,59 @@ async fn run_onboard_cli() -> anyhow::Result<()> {
         eprintln!("{}", t("cli-onboard-paired", "✓ Paired."));
     }
 
-    // 2. LLM key: reuse the saved one, or buy one after explicit confirmation.
-    let llm_key = match aw::llm_key(&creds) {
-        Some(key) => key,
-        None => {
-            let parent = aw::parent_token(&creds)
-                .ok_or_else(|| anyhow::anyhow!("pairing did not leave a parent token"))?;
-            let role = "manager";
-            let price = aw::role_price(role).await?;
-            let prompt = ta(
-                "cli-onboard-buy-key",
-                &[
-                    ("title", &price.title),
-                    ("usd", &format!("{:.2}", price.usd)),
-                ],
-                "No LLM key yet. Issue one ({title}, 1 month) for ${usd} from your agent balance?",
-            );
-            if !Confirm::new().with_prompt(prompt).default(false).interact()? {
-                anyhow::bail!(
-                    "{}",
-                    t(
-                        "cli-onboard-no-key",
-                        "No LLM key — nothing was changed. Issue one in the Mini App and re-run `neuro onboard`."
-                    )
-                );
-            }
-            let (prefix, _alias) = aw::issue_llm_key(&creds_path, &parent, role, "month").await?;
-            eprintln!(
+    // 2. LLM key. Default: the wallet's main key (not `awp_`, not a child
+    // key), saved or fetched with the parent token — never buys. With
+    // `--buy-key` the human may instead choose to issue a new child key.
+    let parent = aw::parent_token(&creds)
+        .ok_or_else(|| anyhow::anyhow!("pairing did not leave a parent token"))?;
+    let mut buy = false;
+    if buy_key {
+        let items = [
+            t("cli-onboard-choose-wallet", "Main wallet key (free)"),
+            t("cli-onboard-choose-buy", "Issue a new key (charged to the agent balance)"),
+        ];
+        buy = Select::new()
+            .with_prompt(t("cli-onboard-choose-prompt", "Which LLM key should Neuro use?"))
+            .items(&items)
+            .default(0)
+            .interact()?
+            == 1;
+    }
+    let llm_key = if buy {
+        let role = "manager";
+        let price = aw::role_price(role).await?;
+        let prompt = ta(
+            "cli-onboard-buy-key",
+            &[
+                ("title", &price.title),
+                ("usd", &format!("{:.2}", price.usd)),
+            ],
+            "No LLM key yet. Issue one ({title}, 1 month) for ${usd} from your agent balance?",
+        );
+        if !Confirm::new().with_prompt(prompt).default(false).interact()? {
+            anyhow::bail!(
                 "{}",
-                ta("cli-onboard-key-issued", &[("prefix", &prefix)], "✓ Key issued ({prefix}…).")
+                t(
+                    "cli-onboard-no-key",
+                    "No LLM key — nothing was changed. Issue one in the Mini App and re-run `neuro onboard`."
+                )
             );
-            creds = aw::load_credentials(&creds_path);
-            aw::llm_key(&creds)
-                .ok_or_else(|| anyhow::anyhow!("key was issued but not saved to credentials.json"))?
         }
+        let (prefix, _alias) = aw::issue_llm_key(&creds_path, &parent, role, "month").await?;
+        eprintln!(
+            "{}",
+            ta("cli-onboard-key-issued", &[("prefix", &prefix)], "✓ Key issued ({prefix}…).")
+        );
+        creds = aw::load_credentials(&creds_path);
+        aw::llm_key(&creds)
+            .ok_or_else(|| anyhow::anyhow!("key was issued but not saved to credentials.json"))?
+    } else if let Some(key) = aw::wallet_key(&creds) {
+        key
+    } else {
+        aw::fetch_wallet_key(&creds_path, &parent).await?;
+        creds = aw::load_credentials(&creds_path);
+        aw::wallet_key(&creds)
+            .ok_or_else(|| anyhow::anyhow!("wallet key was fetched but not saved"))?
     };
 
     // 3. Base settings from the gateway.
@@ -3476,6 +3501,7 @@ async fn main() -> Result<()> {
     #[cfg(feature = "agent-runtime")]
     if let Commands::Onboard {
         section,
+        buy_key,
         quick,
         cli: use_cli,
         tui: _,
@@ -3514,7 +3540,7 @@ async fn main() -> Result<()> {
             );
             std::process::exit(2);
         }
-        return Box::pin(run_onboard_cli()).await;
+        return Box::pin(run_onboard_cli(*buy_key)).await;
     }
 
     // All other commands need config loaded first

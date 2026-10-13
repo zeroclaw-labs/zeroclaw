@@ -102,6 +102,14 @@ pub enum Schedule {
     AfterRestart {
         after_seconds: u64,
     },
+    /// Fires once, `idle_minutes` after the last inbound user message in the
+    /// job's delivery chat (re-arms on the next user message). The scheduler
+    /// polls every minute and runs the job only when the chat has been quiet
+    /// that long — see `cron::activity`.
+    #[serde(rename = "after_last_message")]
+    AfterLastMessage {
+        idle_minutes: u64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -217,6 +225,7 @@ impl ::neuro_api::attribution::Attributable for CronJob {
             Schedule::Cron { .. } => ::neuro_api::attribution::CronKind::Cron,
             Schedule::At { .. } => ::neuro_api::attribution::CronKind::At,
             Schedule::AfterRestart { .. } => ::neuro_api::attribution::CronKind::At,
+            Schedule::AfterLastMessage { .. } => ::neuro_api::attribution::CronKind::Interval,
             Schedule::Every { .. } => ::neuro_api::attribution::CronKind::Interval,
         };
         ::neuro_api::attribution::Role::Cron(kind)

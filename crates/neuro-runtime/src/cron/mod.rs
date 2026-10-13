@@ -2,6 +2,7 @@ use crate::security::SecurityPolicy;
 use anyhow::{Result, bail};
 use neuro_config::schema::Config;
 
+pub mod activity;
 mod restart_anchor;
 mod schedule;
 mod store;

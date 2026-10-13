@@ -126,6 +126,16 @@ pub fn add_agent_job(
     let now = Utc::now();
     validate_schedule(config, &schedule, now)?;
     validate_delivery_config(delivery.as_ref())?;
+    if matches!(schedule, Schedule::AfterLastMessage { .. })
+        && !delivery
+            .as_ref()
+            .is_some_and(|d| d.channel.is_some() && d.to.is_some())
+    {
+        anyhow::bail!(
+            "after_last_message schedules need delivery.channel and delivery.to \
+             (the chat whose last user message is measured)"
+        );
+    }
     let next_run = compute_next_run(config, &schedule, now)?;
     let id = Uuid::new_v4().to_string();
     let expression = schedule_cron_expression(&schedule).unwrap_or_default();

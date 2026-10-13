@@ -77,13 +77,14 @@ fn timezone_confirmation_fields(job: &CronJob) -> TimezoneConfirmationFields {
             timezone_source: json!("runtime_local"),
             next_run_local: json!(job.next_run.with_timezone(&chrono::Local).to_rfc3339()),
         },
-        Schedule::At { .. } | Schedule::Every { .. } | Schedule::AfterRestart { .. } => {
-            TimezoneConfirmationFields {
-                schedule_timezone: Value::Null,
-                timezone_source: json!("not_applicable"),
-                next_run_local: Value::Null,
-            }
-        }
+        Schedule::At { .. }
+        | Schedule::Every { .. }
+        | Schedule::AfterRestart { .. }
+        | Schedule::AfterLastMessage { .. } => TimezoneConfirmationFields {
+            schedule_timezone: Value::Null,
+            timezone_source: json!("not_applicable"),
+            next_run_local: Value::Null,
+        },
     }
 }
 

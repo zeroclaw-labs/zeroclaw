@@ -36,6 +36,10 @@ pub struct OpsSettings {
     pub model_provider: String,
     /// `channels.telegram.<alias>.bot_ui_language` (`ru` | `en` | `uk`).
     pub bot_ui_language: BotUiLanguage,
+    /// A proactive check-in job (`after_last_message`) exists for the chat the
+    /// card is shown in. Per-chat, so the snapshot leaves it `false` and the
+    /// Telegram handler fills it via [`with_proactive_state`].
+    pub proactive_enabled: bool,
 }
 
 /// Resolve the Telegram channel alias used for operator settings.
@@ -127,7 +131,89 @@ pub fn settings_snapshot_for_telegram(
             .map(|a| a.model_provider.to_string())
             .unwrap_or_else(|| "n/a".into()),
         bot_ui_language: telegram.bot_ui_language,
+        proactive_enabled: false,
     }
+}
+
+/// Minutes of user silence before a proactive check-in (the default mode).
+pub const PROACTIVE_IDLE_MINUTES: u64 = 60;
+
+const PROACTIVE_JOB_NAME: &str = "proactive-checkin";
+
+fn proactive_prompt(idle_minutes: u64) -> String {
+    format!(
+        "The user has not written for about {idle_minutes} minutes. Look at the recent \
+         conversation. If there is a natural, useful reason to check in (an open question, an \
+         unfinished task, something you promised), send ONE short friendly message in the \
+         user's language. Otherwise reply exactly NO_REPLY."
+    )
+}
+
+fn proactive_jobs_for_chat(config: &Config, chat_id: &str) -> Vec<crate::cron::CronJob> {
+    crate::cron::list_jobs(config)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|j| {
+            matches!(j.schedule, crate::cron::Schedule::AfterLastMessage { .. })
+                && j.delivery.channel.as_deref() == Some("telegram")
+                && j.delivery.to.as_deref() == Some(chat_id)
+        })
+        .collect()
+}
+
+/// Fill `proactive_enabled` for the chat the settings card is shown in.
+pub fn with_proactive_state(
+    mut settings: OpsSettings,
+    config: &Config,
+    chat_id: &str,
+) -> OpsSettings {
+    settings.proactive_enabled = proactive_jobs_for_chat(config, chat_id)
+        .iter()
+        .any(|j| j.enabled);
+    settings
+}
+
+/// Turn proactive check-ins on/off (`None` toggles) for a Telegram chat by
+/// adding/removing an `after_last_message` cron job that delivers to it.
+/// Returns the new state. Idempotent: enabling twice keeps a single job.
+pub fn set_proactive_for_telegram(
+    config: &Config,
+    agent_alias: &str,
+    chat_id: &str,
+    enabled: Option<bool>,
+) -> Result<bool> {
+    let existing = proactive_jobs_for_chat(config, chat_id);
+    let next = enabled.unwrap_or(existing.is_empty());
+    if !next {
+        for job in &existing {
+            crate::cron::remove_job(config, &job.id)?;
+        }
+        return Ok(false);
+    }
+    if existing.is_empty() {
+        let (alias, _) = resolve_agent(config, agent_alias);
+        crate::cron::add_agent_job(
+            config,
+            &alias,
+            Some(PROACTIVE_JOB_NAME.to_string()),
+            crate::cron::Schedule::AfterLastMessage {
+                idle_minutes: PROACTIVE_IDLE_MINUTES,
+            },
+            &proactive_prompt(PROACTIVE_IDLE_MINUTES),
+            crate::cron::SessionTarget::Main,
+            None,
+            Some(crate::cron::DeliveryConfig {
+                mode: "announce".into(),
+                channel: Some("telegram".into()),
+                to: Some(chat_id.to_string()),
+                thread_id: None,
+                best_effort: true,
+            }),
+            false,
+            None,
+        )?;
+    }
+    Ok(true)
 }
 
 fn resolve_agent<'a>(
@@ -3138,6 +3224,38 @@ mod tests {
                 version: "1.1.19".into()
             }
         );
+    }
+
+    #[test]
+    fn proactive_toggle_adds_and_removes_single_job_per_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.data_dir = dir.path().join("data");
+        config.config_path = dir.path().join("config.toml");
+
+        assert!(
+            !with_proactive_state(settings_snapshot(&config, ""), &config, "7").proactive_enabled
+        );
+        assert!(set_proactive_for_telegram(&config, "n1", "7", Some(true)).unwrap());
+        assert!(set_proactive_for_telegram(&config, "n1", "7", Some(true)).unwrap());
+        let jobs = crate::cron::list_jobs(&config).unwrap();
+        assert_eq!(jobs.len(), 1, "enabling twice keeps one job");
+        assert_eq!(
+            jobs[0].schedule,
+            crate::cron::Schedule::AfterLastMessage {
+                idle_minutes: PROACTIVE_IDLE_MINUTES
+            }
+        );
+        assert!(
+            with_proactive_state(settings_snapshot(&config, ""), &config, "7").proactive_enabled
+        );
+        assert!(
+            !with_proactive_state(settings_snapshot(&config, ""), &config, "8").proactive_enabled
+        );
+
+        // `None` toggles: on -> off.
+        assert!(!set_proactive_for_telegram(&config, "n1", "7", None).unwrap());
+        assert!(crate::cron::list_jobs(&config).unwrap().is_empty());
     }
 
     #[test]

@@ -50,6 +50,11 @@ pub fn next_run_for_schedule(schedule: &Schedule, from: DateTime<Utc>) -> Result
                 "after_restart schedules require compute_next_run(config, ...) with a restart anchor"
             )
         }
+        Schedule::AfterLastMessage { .. } => {
+            // Poll once a minute; the scheduler gate decides whether the chat
+            // has actually been quiet long enough (`cron::activity`).
+            Ok(from + ChronoDuration::seconds(60))
+        }
         Schedule::Every { every_ms } => {
             if *every_ms == 0 {
                 anyhow::bail!("Invalid schedule: every_ms must be > 0");
@@ -94,6 +99,12 @@ pub fn validate_schedule(config: &Config, schedule: &Schedule, now: DateTime<Utc
         Schedule::Every { every_ms } => {
             if *every_ms == 0 {
                 anyhow::bail!("Invalid schedule: every_ms must be > 0");
+            }
+            Ok(())
+        }
+        Schedule::AfterLastMessage { idle_minutes } => {
+            if *idle_minutes == 0 {
+                anyhow::bail!("Invalid schedule: idle_minutes must be > 0");
             }
             Ok(())
         }
