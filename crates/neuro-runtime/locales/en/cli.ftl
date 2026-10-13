@@ -610,7 +610,16 @@ cli-no-channels-compiled = {"  "}No channel types are compiled into this binary.
 cli-quickstart-complete = Quickstart complete. Created agent `{$alias}`.
 cli-next-steps = Next steps:
 cli-agent-not-created = Your agent was not created — and nothing on disk was changed.
-cli-onboard-deprecated = `neuro onboard` is deprecated — use `neuro quickstart`.
+cli-onboard-needs-tty = Onboarding is interactive and needs a terminal. For scripted setup use `neuro config set <path>=<value>`.
+cli-onboard-pairing = Pairing with AIWorkers…
+cli-onboard-open-link = Open this link in Telegram and tap Confirm in the Mini App:
+cli-onboard-code = Code: {$code} (expires in {$secs}s). Waiting for confirmation…
+cli-onboard-paired = ✓ Paired.
+cli-onboard-buy-key = No LLM key yet. Issue one ({$title}, 1 month) for ${$usd} from your agent balance?
+cli-onboard-no-key = No LLM key — nothing was changed. Issue one in the Mini App and re-run `neuro onboard`.
+cli-onboard-key-issued = ✓ Key issued ({$prefix}…).
+cli-onboard-profile = Model: {$model} ({$count} available) · budget {$budget}
+cli-onboard-complete = Onboarding complete. Created agent `{$alias}` on AIWorkers.
 cli-otp-initialized = Initialized OTP secret for Neuro.
 cli-otp-enrollment-uri = Enrollment URI: {$uri}
 cli-otp-received = {"  "}✓ OTP received

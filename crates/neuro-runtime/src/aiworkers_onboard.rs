@@ -474,4 +474,35 @@ mod tests {
         assert_eq!(profile.default_model().as_deref(), Some("deepseek-chat"));
         assert_eq!(KeyProfile::default().default_model(), None);
     }
+
+    /// `neuro onboard` prints these through Fluent, which ignores fallbacks:
+    /// a key missing from `cli.ftl` shows up as a raw `{key}` in the terminal.
+    #[test]
+    fn onboard_cli_strings_resolve() {
+        let plain = [
+            "cli-onboard-needs-tty",
+            "cli-onboard-pairing",
+            "cli-onboard-open-link",
+            "cli-onboard-paired",
+            "cli-onboard-no-key",
+        ];
+        for key in plain {
+            assert!(crate::i18n::get_cli_string(key).is_some(), "missing {key}");
+        }
+        let with_args: [(&str, &[(&str, &str)]); 5] = [
+            ("cli-onboard-code", &[("code", "ABCD"), ("secs", "600")]),
+            ("cli-onboard-buy-key", &[("title", "T"), ("usd", "50.00")]),
+            ("cli-onboard-key-issued", &[("prefix", "sk-ab")]),
+            (
+                "cli-onboard-profile",
+                &[("model", "auto"), ("count", "4"), ("budget", "$30.00")],
+            ),
+            ("cli-onboard-complete", &[("alias", "aiworkers")]),
+        ];
+        for (key, args) in with_args {
+            let out = crate::i18n::get_cli_string_with_args(key, args)
+                .unwrap_or_else(|| panic!("missing {key}"));
+            assert!(!out.contains("{$"), "{key} left a placeable unresolved: {out}");
+        }
+    }
 }
