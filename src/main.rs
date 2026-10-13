@@ -445,7 +445,10 @@ enum Commands {
         agent: Option<String>,
     },
 
-    /// Deprecated. Use `neuro quickstart`. Any flags error.
+    /// Pair this machine with AIWorkers and create a ready agent: confirms a
+    /// device code in Telegram, takes the LLM key and model from the gateway,
+    /// and wires the `aiworkers` provider and MCP. Legacy flags error — use
+    /// `neuro quickstart` for the manual, section-by-section path.
     Onboard {
         /// Configure a specific section only. Omit to run the full flow.
         #[command(subcommand)]
@@ -1118,6 +1121,221 @@ fn apply_homebrew_onboard_config_dir() {
             unsafe { std::env::set_var(name, value) };
         },
     );
+}
+
+/// `neuro onboard` — pair with AIWorkers, then create one working agent whose
+/// provider is `aiworkers` and which is granted the `aiworkers` MCP.
+///
+/// Source of truth: the parent `awp_` token and the issued LLM key live in
+/// `aiworkers-mcp`'s `credentials.json`; only the LLM key is written to the
+/// provider entry in Neuro's config (encrypted at rest by the config layer).
+async fn run_onboard_cli() -> anyhow::Result<()> {
+    use dialoguer::Confirm;
+    use neuro_config::presets::{
+        AgentIdentity, BuilderSubmission, MemoryChoice, ModelProviderChoice, SelectorChoice,
+    };
+    use neuro_runtime::aiworkers_onboard as aw;
+    use neuro_runtime::quickstart::{Surface, apply_with_surface};
+    use std::io::IsTerminal;
+
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        anyhow::bail!(
+            "{}",
+            t(
+                "cli-onboard-needs-tty",
+                "Onboarding is interactive and needs a terminal. For scripted setup use \
+                 `neuro config set <path>=<value>`."
+            )
+        );
+    }
+
+    let creds_path = aw::credentials_path()?;
+    let mut creds = aw::load_credentials(&creds_path);
+
+    // 1. Pair (skipped when this machine already holds a parent token).
+    if aw::parent_token(&creds).is_none() {
+        eprintln!("{}", t("cli-onboard-pairing", "Pairing with AIWorkers…"));
+        aw::pair(&creds_path, |login| {
+            eprintln!(
+                "{}",
+                t(
+                    "cli-onboard-open-link",
+                    "Open this link in Telegram and tap Confirm in the Mini App:"
+                )
+            );
+            eprintln!("  {}", login.verify_url);
+            eprintln!(
+                "{}",
+                ta(
+                    "cli-onboard-code",
+                    &[
+                        ("code", &login.user_code),
+                        ("secs", &login.expires_in.to_string()),
+                    ],
+                    "Code: {code} (expires in {secs}s). Waiting for confirmation…"
+                )
+            );
+        })
+        .await?;
+        creds = aw::load_credentials(&creds_path);
+        eprintln!("{}", t("cli-onboard-paired", "✓ Paired."));
+    }
+
+    // 2. LLM key: reuse the saved one, or buy one after explicit confirmation.
+    let llm_key = match aw::llm_key(&creds) {
+        Some(key) => key,
+        None => {
+            let parent = aw::parent_token(&creds)
+                .ok_or_else(|| anyhow::anyhow!("pairing did not leave a parent token"))?;
+            let role = "manager";
+            let price = aw::role_price(role).await?;
+            let prompt = ta(
+                "cli-onboard-buy-key",
+                &[
+                    ("title", &price.title),
+                    ("usd", &format!("{:.2}", price.usd)),
+                ],
+                "No LLM key yet. Issue one ({title}, 1 month) for ${usd} from your agent balance?",
+            );
+            if !Confirm::new().with_prompt(prompt).default(false).interact()? {
+                anyhow::bail!(
+                    "{}",
+                    t(
+                        "cli-onboard-no-key",
+                        "No LLM key — nothing was changed. Issue one in the Mini App and re-run `neuro onboard`."
+                    )
+                );
+            }
+            let (prefix, _alias) = aw::issue_llm_key(&creds_path, &parent, role, "month").await?;
+            eprintln!(
+                "{}",
+                ta("cli-onboard-key-issued", &[("prefix", &prefix)], "✓ Key issued ({prefix}…).")
+            );
+            creds = aw::load_credentials(&creds_path);
+            aw::llm_key(&creds)
+                .ok_or_else(|| anyhow::anyhow!("key was issued but not saved to credentials.json"))?
+        }
+    };
+
+    // 3. Base settings from the gateway.
+    let profile = aw::key_profile(&llm_key).await?;
+    let model = profile.default_model().ok_or_else(|| {
+        anyhow::anyhow!("the gateway reports no models available for this key")
+    })?;
+    eprintln!(
+        "{}",
+        ta(
+            "cli-onboard-profile",
+            &[
+                ("model", &model),
+                ("count", &profile.models.len().to_string()),
+                (
+                    "budget",
+                    &profile
+                        .max_budget
+                        .map_or_else(|| "—".to_string(), |b| format!("${b:.2}"))
+                ),
+            ],
+            "Model: {model} ({count} available) · budget {budget}"
+        )
+    );
+
+    // 4. Provider + agent through the shared quickstart apply path.
+    let mut cfg = Box::pin(crate::config::schema::Config::load_or_init()).await?;
+    const PROVIDER: &str = "aiworkers";
+    let provider_alias = "default";
+    let provider_ref = format!("{PROVIDER}.{provider_alias}");
+    let model_provider = if cfg
+        .get_prop(&format!("providers.models.{PROVIDER}.{provider_alias}.model"))
+        .is_ok()
+    {
+        // Re-onboarding: keep the entry, refresh its key and model.
+        let prefix = format!("providers.models.{provider_ref}");
+        cfg.set_prop_persistent(&format!("{prefix}.api_key"), &llm_key)?;
+        cfg.set_prop_persistent(&format!("{prefix}.model"), &model)?;
+        SelectorChoice::Existing(provider_ref.clone())
+    } else {
+        SelectorChoice::Fresh(ModelProviderChoice {
+            provider_type: PROVIDER.to_string(),
+            alias: provider_alias.to_string(),
+            model: model.clone(),
+            fields: std::collections::HashMap::from([("api_key".to_string(), llm_key.clone())]),
+        })
+    };
+    let agent_name = (1..)
+        .map(|n| {
+            if n == 1 {
+                PROVIDER.to_string()
+            } else {
+                format!("{PROVIDER}-{n}")
+            }
+        })
+        .find(|name| !cfg.agents.contains_key(name))
+        .expect("unbounded range yields a free name");
+    let submission = BuilderSubmission {
+        model_provider,
+        risk_profile: SelectorChoice::Fresh("balanced".to_string()),
+        runtime_profile: SelectorChoice::Fresh("unbounded".to_string()),
+        memory: SelectorChoice::Fresh(MemoryChoice::Sqlite),
+        channels: Vec::new(),
+        peer_groups: Vec::new(),
+        agent: AgentIdentity {
+            name: agent_name.clone(),
+            system_prompt: String::new(),
+            personality_file: None,
+            personality_files: Vec::new(),
+        },
+    };
+
+    match Box::pin(apply_with_surface(submission, &mut cfg, Surface::Cli)).await {
+        Ok(applied) => {
+            neuro_runtime::ops::set_agent_mcp_access(
+                &mut cfg,
+                &applied.alias,
+                &[PROVIDER.to_string()],
+            )
+            .await?;
+            println!();
+            println!(
+                "{}",
+                ta(
+                    "cli-onboard-complete",
+                    &[("alias", &applied.alias)],
+                    "Onboarding complete. Created agent `{alias}` on AIWorkers."
+                )
+            );
+            println!();
+            println!("{}", t("cli-next-steps", "Next steps:"));
+            println!(
+                "{}",
+                qta(
+                    "cli-quickstart-next-agent-command",
+                    &[("alias", &applied.alias)]
+                )
+            );
+            Ok(())
+        }
+        Err(errs) => {
+            eprintln!();
+            eprintln!(
+                "{}",
+                t(
+                    "cli-agent-not-created",
+                    "Your agent was not created — and nothing on disk was changed."
+                )
+            );
+            for e in &errs {
+                eprintln!("  • {}: {}", quickstart_step_label(e.step), e.message);
+            }
+            anyhow::bail!(
+                "{}",
+                qta(
+                    "cli-quickstart-could-not-finish",
+                    &[("count", &errs.len().to_string())],
+                )
+            )
+        }
+    }
 }
 
 /// `neuro quickstart` CLI entry — checklist UX, not a wizard.
@@ -3296,14 +3514,7 @@ async fn main() -> Result<()> {
             );
             std::process::exit(2);
         }
-        eprintln!(
-            "{}",
-            t(
-                "cli-onboard-deprecated",
-                "`neuro onboard` is deprecated — use `neuro quickstart`."
-            )
-        );
-        return Ok(());
+        return Box::pin(run_onboard_cli()).await;
     }
 
     // All other commands need config loaded first

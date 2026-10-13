@@ -1,0 +1,477 @@
+//! AIWorkers pairing for `neuro onboard`.
+//!
+//! The device-code flow, the `credentials.json` layout and the endpoints are
+//! owned by `aiworkers-mcp`; this module speaks the same wire protocol so the
+//! two stay interchangeable. `credentials.json` is the single store for the
+//! parent `awp_` token and the `knopka_ai` LLM key — Neuro never copies the
+//! parent token into its own config, only the LLM key lands in the provider
+//! entry (which the builtin `aiworkers` MCP already resolves from).
+//!
+//! Secrets never leave this module in log or error text.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+const DEFAULT_API_BASE: &str = "https://ai.knopka.click";
+const DEFAULT_LLM_BASE: &str = "https://api.knopka.click";
+const DEFAULT_VERIFY_URL: &str = "https://t.me/aiworkersbot?start=mcplogin_{user_code}";
+
+/// Models tried in order when picking the default for a fresh agent. The
+/// first one the key is allowed to use wins; otherwise the key's first model.
+const PREFERRED_MODELS: &[&str] = &["auto", "chat", "fast"];
+
+fn env_or(name: &str, default: &str) -> String {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn api_base() -> String {
+    std::env::var("AIWORKERS_API_BASE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .unwrap_or_else(|| env_or("SURVEY_API_BASE", DEFAULT_API_BASE))
+}
+
+fn llm_base() -> String {
+    env_or("AIWORKERS_KNOPKA_AI_BASE", DEFAULT_LLM_BASE)
+}
+
+/// Same resolution order as `aiworkers-mcp`: `AIWORKERS_CREDENTIALS`, then
+/// `~/.config/aiworkers/credentials.json`.
+pub fn credentials_path() -> Result<PathBuf> {
+    if let Ok(raw) = std::env::var("AIWORKERS_CREDENTIALS")
+        && !raw.trim().is_empty()
+    {
+        return Ok(PathBuf::from(raw.trim()));
+    }
+    let home = directories::UserDirs::new()
+        .map(|d| d.home_dir().to_path_buf())
+        .ok_or_else(|| anyhow!("cannot resolve the home directory"))?;
+    Ok(home.join(".config").join("aiworkers").join("credentials.json"))
+}
+
+/// Load `credentials.json`; a missing or unreadable file is an empty map.
+pub fn load_credentials(path: &std::path::Path) -> Map<String, Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| match v {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn save_credentials(path: &std::path::Path, creds: &Map<String, Value>) -> Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow!("credentials path has no parent directory"))?;
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).ok();
+    }
+    let body = serde_json::to_string_pretty(&Value::Object(creds.clone()))? + "\n";
+    // Write-then-rename so a crash never leaves a truncated credentials file.
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// The parent `awp_` token, if paired.
+pub fn parent_token(creds: &Map<String, Value>) -> Option<String> {
+    creds
+        .get("parent")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// The default LLM key (`knopka_ai.key`).
+pub fn llm_key(creds: &Map<String, Value>) -> Option<String> {
+    creds
+        .get("knopka_ai")
+        .and_then(|v| v.get("key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Persist the parent token, leaving every other credentials field intact.
+pub fn store_parent_token(path: &std::path::Path, token: &str) -> Result<()> {
+    let mut creds = load_credentials(path);
+    creds.insert("parent".into(), Value::String(token.to_string()));
+    save_credentials(path, &creds)
+}
+
+/// Persist an issued LLM key as `knopka_ai`, moving any previous one to
+/// `knopka_ai_prev` (the same convention `aiworkers-mcp` uses).
+pub fn store_llm_key(
+    path: &std::path::Path,
+    key: &str,
+    alias: &str,
+    prefix: &str,
+) -> Result<()> {
+    let mut creds = load_credentials(path);
+    if let Some(prev) = creds.remove("knopka_ai") {
+        creds.insert("knopka_ai_prev".into(), prev);
+    }
+    creds.insert(
+        "knopka_ai".into(),
+        serde_json::json!({ "key": key, "prefix": prefix, "key_alias": alias }),
+    );
+    save_credentials(path, &creds)
+}
+
+fn client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("failed to build HTTP client")
+}
+
+/// A started device-code login.
+#[derive(Debug, Clone)]
+pub struct DeviceLogin {
+    pub device_code: String,
+    pub user_code: String,
+    pub expires_in: u64,
+    /// Telegram link the human opens to confirm. Contains the short user code
+    /// only — never a token.
+    pub verify_url: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PairStatus {
+    Pending,
+    Confirmed { parent_token: String },
+    Failed(String),
+}
+
+#[derive(Deserialize)]
+struct DeviceStartBody {
+    #[serde(default)]
+    device_code: String,
+    #[serde(default)]
+    user_code: String,
+    #[serde(default)]
+    expires_in: Option<u64>,
+}
+
+pub async fn device_start() -> Result<DeviceLogin> {
+    let resp = client()?
+        .post(format!("{}/api/mcp/identity/device/start", api_base()))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .context("pairing request failed")?;
+    if !resp.status().is_success() {
+        bail!("pairing is unavailable (HTTP {})", resp.status());
+    }
+    let body: DeviceStartBody = resp.json().await.context("unexpected pairing response")?;
+    if body.device_code.is_empty() || body.user_code.is_empty() {
+        bail!("pairing returned no codes");
+    }
+    let template = env_or("AIWORKERS_LOGIN_VERIFY_URL", DEFAULT_VERIFY_URL);
+    Ok(DeviceLogin {
+        verify_url: template.replace("{user_code}", &body.user_code),
+        device_code: body.device_code,
+        user_code: body.user_code,
+        expires_in: body.expires_in.unwrap_or(600),
+    })
+}
+
+pub async fn device_poll(device_code: &str) -> Result<PairStatus> {
+    let resp = client()?
+        .post(format!("{}/api/mcp/identity/device/poll", api_base()))
+        .json(&serde_json::json!({ "device_code": device_code }))
+        .send()
+        .await
+        .context("pairing poll failed")?;
+    let data: Value = resp.json().await.context("unexpected poll response")?;
+    Ok(parse_poll(&data))
+}
+
+fn parse_poll(data: &Value) -> PairStatus {
+    match data.get("status").and_then(Value::as_str) {
+        Some("pending") => PairStatus::Pending,
+        Some("confirmed") => {
+            let token = data
+                .get("parent_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if token.is_empty() {
+                PairStatus::Failed("confirmed but no token was returned".into())
+            } else {
+                PairStatus::Confirmed {
+                    parent_token: token.to_string(),
+                }
+            }
+        }
+        Some(other) => PairStatus::Failed(other.to_string()),
+        None => PairStatus::Failed("unexpected response".into()),
+    }
+}
+
+/// Run pairing to completion: `on_start` shows the link and code, then this
+/// polls until the human confirms or the code expires. The parent token is
+/// written to `credentials.json` and never returned.
+pub async fn pair(path: &std::path::Path, on_start: impl FnOnce(&DeviceLogin)) -> Result<()> {
+    let login = device_start().await?;
+    on_start(&login);
+    let deadline = std::time::Instant::now() + Duration::from_secs(login.expires_in);
+    let mut failures = 0u8;
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        match device_poll(&login.device_code).await {
+            Ok(PairStatus::Pending) => failures = 0,
+            Ok(PairStatus::Confirmed { parent_token }) => {
+                return store_parent_token(path, &parent_token);
+            }
+            Ok(PairStatus::Failed(why)) => bail!("pairing {why}"),
+            Err(err) => {
+                failures += 1;
+                if failures >= 5 {
+                    return Err(err.context("pairing poll failed repeatedly"));
+                }
+            }
+        }
+    }
+    bail!("pairing code expired — run `neuro onboard` again")
+}
+
+/// Role price preview for the issue-confirmation prompt.
+#[derive(Debug, Clone)]
+pub struct RolePrice {
+    pub role: String,
+    pub title: String,
+    pub usd: f64,
+}
+
+/// Fetch the public role catalog and return the price of `role`.
+pub async fn role_price(role: &str) -> Result<RolePrice> {
+    let data: Value = client()?
+        .get(format!("{}/key/roles", llm_base()))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let entry = data
+        .get("roles")
+        .and_then(|r| r.get(role))
+        .ok_or_else(|| anyhow!("role `{role}` is not offered"))?;
+    Ok(RolePrice {
+        role: role.to_string(),
+        title: entry
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(role)
+            .to_string(),
+        usd: entry
+            .get("default_salary_budget")
+            .and_then(Value::as_f64)
+            .unwrap_or_default(),
+    })
+}
+
+/// Buy and store an LLM key. **Charges the agent balance** — callers must have
+/// confirmed with the human first. Returns `(prefix, alias)`.
+pub async fn issue_llm_key(
+    path: &std::path::Path,
+    parent: &str,
+    role: &str,
+    period: &str,
+) -> Result<(String, String)> {
+    let resp = client()?
+        .post(format!("{}/api/mcp/ai-keys/issue", api_base()))
+        .bearer_auth(parent)
+        .json(&serde_json::json!({ "role": role, "period": period }))
+        .send()
+        .await
+        .context("key issue request failed")?;
+    let status = resp.status();
+    let data: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let code = data.get("code").and_then(Value::as_str).unwrap_or("");
+        let msg = data.get("message").and_then(Value::as_str).unwrap_or("");
+        bail!("key issue refused (HTTP {status}) {code} {msg}");
+    }
+    let key = data
+        .get("key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| anyhow!("key issue returned no key"))?;
+    let alias = data.get("key_alias").and_then(Value::as_str).unwrap_or("");
+    let prefix = data.get("prefix").and_then(Value::as_str).unwrap_or("");
+    store_llm_key(path, key, alias, prefix)?;
+    Ok((prefix.to_string(), alias.to_string()))
+}
+
+/// What the gateway says about a key. Only non-secret fields.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KeyProfile {
+    pub models: Vec<String>,
+    pub max_budget: Option<f64>,
+    pub spend: Option<f64>,
+    pub rpm_limit: Option<u64>,
+    pub tpm_limit: Option<u64>,
+}
+
+impl KeyProfile {
+    /// Default model for a fresh agent.
+    pub fn default_model(&self) -> Option<String> {
+        PREFERRED_MODELS
+            .iter()
+            .find(|m| self.models.iter().any(|x| x == *m))
+            .map(|m| (*m).to_string())
+            .or_else(|| self.models.first().cloned())
+    }
+}
+
+fn parse_key_info(data: &Value) -> KeyProfile {
+    let info = data.get("info").unwrap_or(data);
+    KeyProfile {
+        models: info
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        max_budget: info.get("max_budget").and_then(Value::as_f64),
+        spend: info.get("spend").and_then(Value::as_f64),
+        rpm_limit: info.get("rpm_limit").and_then(Value::as_u64),
+        tpm_limit: info.get("tpm_limit").and_then(Value::as_u64),
+    }
+}
+
+/// `GET /key/info` for the given LLM key.
+pub async fn key_profile(llm_key: &str) -> Result<KeyProfile> {
+    let resp = client()?
+        .get(format!("{}/key/info", llm_base()))
+        .bearer_auth(llm_key)
+        .send()
+        .await
+        .context("key info request failed")?;
+    if !resp.status().is_success() {
+        bail!(
+            "the gateway rejected the key (HTTP {}); re-run `neuro onboard` after issuing a new one",
+            resp.status()
+        );
+    }
+    Ok(parse_key_info(&resp.json().await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_parses_each_state() {
+        assert_eq!(
+            parse_poll(&serde_json::json!({"status": "pending"})),
+            PairStatus::Pending
+        );
+        assert_eq!(
+            parse_poll(&serde_json::json!({"status": "confirmed", "parent_token": " awp_x "})),
+            PairStatus::Confirmed {
+                parent_token: "awp_x".into()
+            }
+        );
+        assert!(matches!(
+            parse_poll(&serde_json::json!({"status": "confirmed"})),
+            PairStatus::Failed(_)
+        ));
+        assert!(matches!(
+            parse_poll(&serde_json::json!({"status": "expired"})),
+            PairStatus::Failed(_)
+        ));
+        assert!(matches!(parse_poll(&Value::Null), PairStatus::Failed(_)));
+    }
+
+    #[test]
+    fn store_parent_token_keeps_other_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        std::fs::write(
+            &path,
+            r#"{"keys":{"surveys":{"token":"t"}},"knopka_ai":{"key":"k"}}"#,
+        )
+        .unwrap();
+        store_parent_token(&path, "awp_new").unwrap();
+        let creds = load_credentials(&path);
+        assert_eq!(parent_token(&creds).as_deref(), Some("awp_new"));
+        assert_eq!(llm_key(&creds).as_deref(), Some("k"));
+        assert!(creds.get("keys").is_some());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn store_llm_key_rotates_previous() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        store_llm_key(&path, "old", "a", "p").unwrap();
+        store_llm_key(&path, "new", "b", "q").unwrap();
+        let creds = load_credentials(&path);
+        assert_eq!(llm_key(&creds).as_deref(), Some("new"));
+        assert_eq!(creds["knopka_ai_prev"]["key"], "old");
+    }
+
+    #[test]
+    fn key_info_picks_preferred_model() {
+        let profile = parse_key_info(&serde_json::json!({
+            "info": {
+                "models": ["gpt-4o-mini", "chat", "auto"],
+                "max_budget": 30.0,
+                "spend": 1.5,
+                "rpm_limit": null
+            }
+        }));
+        assert_eq!(profile.default_model().as_deref(), Some("auto"));
+        assert_eq!(profile.max_budget, Some(30.0));
+        assert_eq!(profile.rpm_limit, None);
+    }
+
+    #[test]
+    fn default_model_falls_back_to_first() {
+        let profile = KeyProfile {
+            models: vec!["deepseek-chat".into()],
+            ..KeyProfile::default()
+        };
+        assert_eq!(profile.default_model().as_deref(), Some("deepseek-chat"));
+        assert_eq!(KeyProfile::default().default_model(), None);
+    }
+}

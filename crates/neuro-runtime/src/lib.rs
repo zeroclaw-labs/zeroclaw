@@ -5,6 +5,7 @@
 )]
 //! Agent runtime — orchestration, security, observability, cron, SOP, skills, hardware, and more.
 
+pub mod aiworkers_onboard;
 pub mod cli_input;
 pub mod identity;
 pub mod migration;
