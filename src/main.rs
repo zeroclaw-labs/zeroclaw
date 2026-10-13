@@ -1295,7 +1295,7 @@ async fn run_onboard_cli(buy_key: bool) -> anyhow::Result<()> {
             if n == 1 {
                 PROVIDER.to_string()
             } else {
-                format!("{PROVIDER}-{n}")
+                format!("{PROVIDER}_{n}")
             }
         })
         .find(|name| !cfg.agents.contains_key(name))

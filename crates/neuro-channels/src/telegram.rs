@@ -2252,6 +2252,34 @@ impl TelegramChannel {
             .await;
     }
 
+    async fn delete_agent(&self, agent: &str, chat_id: &str, thread_id: Option<&str>) {
+        let lang = self.resolve_ui_language();
+        let Some(persist) = &self.persist else {
+            return;
+        };
+        let mut config = persist.write().clone();
+        match neuro_runtime::ops::delete_agent_for_telegram(&mut config, agent).await {
+            Ok(()) => {
+                *persist.write() = config;
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &neuro_runtime::agents_ui::ack_deleted(agent, lang),
+                )
+                .await;
+                self.restart_after_ops(chat_id, thread_id).await;
+            }
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                )
+                .await;
+            }
+        }
+    }
+
     async fn unbind_dedicated(&self, agent: &str, chat_id: &str, thread_id: Option<&str>) {
         let lang = self.resolve_ui_language();
         let Some(persist) = &self.persist else {
@@ -5169,6 +5197,20 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             AgentsAction::Manage(alias) => {
                 answer("OK").await;
                 self.show_manage_card(&chat_id, thread_id.as_deref(), message_id, &alias)
+                    .await;
+            }
+            AgentsAction::Delete(alias) => {
+                answer("OK").await;
+                let page = neuro_runtime::agents_ui::build_delete_confirm_card(
+                    &alias,
+                    self.resolve_ui_language(),
+                );
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::DeleteConfirm(alias) => {
+                answer("…").await;
+                self.delete_agent(&alias, &chat_id, thread_id.as_deref())
                     .await;
             }
             AgentsAction::Unbind(alias) => {

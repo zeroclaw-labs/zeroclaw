@@ -201,6 +201,44 @@ fn choose_model(candidates: &[String], current: &str, value: &str, what: &str) -
         })
 }
 
+/// Delete an agent: config cascade (refused on hard refs such as a sole-owner
+/// channel or an enabled heartbeat), its cron jobs, and its workspace (moved
+/// to `<data_dir>/agents/_deleted/`). Memory rows are kept.
+pub async fn delete_agent_for_telegram(config: &mut Config, alias: &str) -> Result<()> {
+    use neuro_config::alias_refs::{self, AliasKind, CascadePolicy};
+    if alias_refs::is_reserved_agent_alias(alias) {
+        bail!("the `default` agent is reserved and cannot be deleted");
+    }
+    let workspace = config.agent_workspace_dir(alias);
+    let report = alias_refs::delete_with_cascade(
+        config,
+        &AliasKind::Agent,
+        alias,
+        CascadePolicy::RefuseOnHard,
+    )
+    .map_err(|e| anyhow::anyhow!("cannot delete agent `{alias}`: {e}"))?;
+    for path in report.dirty_paths() {
+        config.mark_dirty(&path);
+    }
+    config
+        .save_dirty()
+        .await
+        .context("failed to persist agent deletion")?;
+    let _ = crate::cron::remove_jobs_by_agent(config, alias);
+    if workspace.exists() {
+        let ts = chrono::Utc::now().format("%Y%m%d%H%M%S");
+        let archive = config
+            .data_dir
+            .join("agents")
+            .join("_deleted")
+            .join(format!("{alias}-{ts}"));
+        if tokio::fs::create_dir_all(&archive).await.is_ok() {
+            let _ = tokio::fs::rename(&workspace, archive.join("workspace")).await;
+        }
+    }
+    Ok(())
+}
+
 /// Minutes of user silence before a proactive check-in (the default mode).
 pub const PROACTIVE_IDLE_MINUTES: u64 = 60;
 

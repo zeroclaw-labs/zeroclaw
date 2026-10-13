@@ -33,6 +33,10 @@ pub enum AgentsAction {
     Manage(String),
     /// Unbind the dedicated Telegram bot from this agent.
     Unbind(String),
+    /// Ask for confirmation before deleting this agent.
+    Delete(String),
+    /// Delete this agent (config cascade, cron jobs, workspace archived).
+    DeleteConfirm(String),
     /// Restrict the dedicated bot to its owner (`setManagedBotAccessSettings`).
     RestrictAccess(String),
     /// Open the dedicated bot to everyone.
@@ -217,6 +221,8 @@ pub fn parse_agents_callback(data: &str) -> Option<AgentsAction> {
         "activate" if !arg.is_empty() => Some(AgentsAction::Activate(arg.to_string())),
         "manage" if !arg.is_empty() => Some(AgentsAction::Manage(arg.to_string())),
         "unbind" if !arg.is_empty() => Some(AgentsAction::Unbind(arg.to_string())),
+        "delete" if !arg.is_empty() => Some(AgentsAction::Delete(arg.to_string())),
+        "delok" if !arg.is_empty() => Some(AgentsAction::DeleteConfirm(arg.to_string())),
         "restrict" if !arg.is_empty() => Some(AgentsAction::RestrictAccess(arg.to_string())),
         "unrestrict" if !arg.is_empty() => Some(AgentsAction::UnrestrictAccess(arg.to_string())),
         "rotate" if !arg.is_empty() => Some(AgentsAction::RotateToken(arg.to_string())),
@@ -533,6 +539,12 @@ pub fn build_agent_card(view: &AgentCardView, lang: BotUiLanguage) -> AgentsPage
         "text": l.btn_profile,
         "callback_data": cb(&format!("editprofile:{}", view.alias)),
     })]);
+    if !neuro_config::alias_refs::is_reserved_agent_alias(&view.alias) {
+        rows.push(vec![serde_json::json!({
+            "text": l.btn_delete,
+            "callback_data": cb(&format!("delete:{}", view.alias)),
+        })]);
+    }
     rows.push(vec![serde_json::json!({
         "text": l.btn_back_to_list,
         "callback_data": cb("list"),
@@ -542,6 +554,22 @@ pub fn build_agent_card(view: &AgentCardView, lang: BotUiLanguage) -> AgentsPage
         text,
         keyboard: serde_json::json!({ "inline_keyboard": rows }),
     }
+}
+
+/// Confirmation page before an agent is deleted.
+pub fn build_delete_confirm_card(alias: &str, lang: BotUiLanguage) -> AgentsPage {
+    let l = labels(lang);
+    AgentsPage {
+        text: format!("{} <b>{}</b>", l.delete_confirm, html_escape(alias)),
+        keyboard: serde_json::json!({ "inline_keyboard": [
+            [{ "text": l.btn_delete_confirm, "callback_data": cb(&format!("delok:{alias}")) }],
+            [{ "text": l.btn_back_to_card, "callback_data": cb(&format!("card:{alias}")) }],
+        ]}),
+    }
+}
+
+pub fn ack_deleted(name: &str, lang: BotUiLanguage) -> String {
+    format!("{} <b>{}</b>", labels(lang).ack_deleted, html_escape(name))
 }
 
 /// Per-agent MCP grant / connect page.
@@ -1277,6 +1305,10 @@ struct Labels {
     btn_unrestrict: &'static str,
     btn_rotate: &'static str,
     btn_back_to_card: &'static str,
+    btn_delete: &'static str,
+    btn_delete_confirm: &'static str,
+    delete_confirm: &'static str,
+    ack_deleted: &'static str,
     btn_mcp: &'static str,
     mcp_title: &'static str,
     mcp_empty: &'static str,
@@ -1406,6 +1438,10 @@ fn labels(lang: BotUiLanguage) -> Labels {
             btn_unrestrict: "🔓 Открыть всем",
             btn_rotate: "🔄 Сменить токен",
             btn_back_to_card: "◀️ К агенту",
+            btn_delete: "🗑 Удалить агента",
+            btn_delete_confirm: "🗑 Да, удалить",
+            delete_confirm: "Удалить агента? Конфиг и задачи будут удалены, рабочая папка уйдёт в архив.",
+            ack_deleted: "✅ Агент удалён:",
             btn_mcp: "🔌 MCP",
             mcp_title: "🔌 <b>MCP</b>",
             mcp_empty: "Нет MCP-серверов (каталог пуст и в конфиге ничего нет).",
@@ -1528,6 +1564,10 @@ fn labels(lang: BotUiLanguage) -> Labels {
             btn_unrestrict: "🔓 Відкрити всім",
             btn_rotate: "🔄 Змінити токен",
             btn_back_to_card: "◀️ До агента",
+            btn_delete: "🗑 Видалити агента",
+            btn_delete_confirm: "🗑 Так, видалити",
+            delete_confirm: "Видалити агента? Конфіг і завдання буде видалено, робочу папку архівовано.",
+            ack_deleted: "✅ Агента видалено:",
             btn_mcp: "🔌 MCP",
             mcp_title: "🔌 <b>MCP</b>",
             mcp_empty: "Немає MCP-серверів (каталог порожній і в конфігу нічого немає).",
@@ -1650,6 +1690,10 @@ fn labels(lang: BotUiLanguage) -> Labels {
             btn_unrestrict: "🔓 Open to everyone",
             btn_rotate: "🔄 Rotate token",
             btn_back_to_card: "◀️ Back to agent",
+            btn_delete: "🗑 Delete agent",
+            btn_delete_confirm: "🗑 Yes, delete",
+            delete_confirm: "Delete this agent? Its config and cron jobs are removed; the workspace is archived.",
+            ack_deleted: "✅ Agent deleted:",
             btn_mcp: "🔌 MCP",
             mcp_title: "🔌 <b>MCP</b>",
             mcp_empty: "No MCP servers (empty catalog and nothing in config).",
@@ -1778,6 +1822,14 @@ mod tests {
         assert_eq!(
             parse_agents_callback("agents:kind:interactive"),
             Some(AgentsAction::KindInteractive)
+        );
+        assert_eq!(
+            parse_agents_callback("agents:delete:alpha"),
+            Some(AgentsAction::Delete("alpha".into()))
+        );
+        assert_eq!(
+            parse_agents_callback("agents:delok:alpha"),
+            Some(AgentsAction::DeleteConfirm("alpha".into()))
         );
         assert_eq!(parse_agents_callback("agents:kind:bogus"), None);
         assert_eq!(
