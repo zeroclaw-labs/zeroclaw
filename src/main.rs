@@ -1323,6 +1323,7 @@ async fn run_onboard_cli(buy_key: bool) -> anyhow::Result<()> {
                 &[PROVIDER.to_string()],
             )
             .await?;
+            onboard_telegram_bot(&mut cfg, &applied.alias, &llm_key, &parent).await;
             println!();
             println!(
                 "{}",
@@ -1362,6 +1363,109 @@ async fn run_onboard_cli(buy_key: bool) -> anyhow::Result<()> {
                     &[("count", &errs.len().to_string())],
                 )
             )
+        }
+    }
+}
+
+/// Onboarding tail: create a Telegram bot through the AIWorkers gateway, bind
+/// it to the agent with the human authorized, then (re)start the daemon so
+/// the channel is live. Best effort — a failure here never undoes the agent.
+async fn onboard_telegram_bot(
+    cfg: &mut crate::config::schema::Config,
+    agent: &str,
+    llm_key: &str,
+    parent: &str,
+) {
+    use neuro_runtime::aiworkers_onboard as aw;
+    use neuro_runtime::service;
+
+    let Ok(true) = dialoguer::Confirm::new()
+        .with_prompt(t(
+            "cli-onboard-bot-prompt",
+            "Create a Telegram bot for this agent through AIWorkers MCP (limit: 3 per day)?",
+        ))
+        .default(true)
+        .interact()
+    else {
+        return;
+    };
+
+    let nonce: String = uuid::Uuid::new_v4().simple().to_string().chars().take(4).collect();
+    let created = match aw::create_bot(llm_key, agent, &aw::bot_username(agent, &nonce)).await {
+        Ok(bot) => bot,
+        Err(err) => {
+            eprintln!(
+                "{}",
+                ta(
+                    "cli-onboard-bot-failed",
+                    &[("error", &err.to_string())],
+                    "Telegram bot was not created: {error}."
+                )
+            );
+            return;
+        }
+    };
+
+    let peer = aw::operator_telegram_id(parent).await.ok().flatten();
+    if peer.is_none() {
+        eprintln!(
+            "{}",
+            t(
+                "cli-onboard-bot-no-operator",
+                "Could not read your Telegram id — authorize yourself with `neuro channel bind-telegram <id>`."
+            )
+        );
+    }
+    if let Err(err) =
+        neuro_runtime::ops::attach_onboard_telegram(cfg, agent, &created.token, peer.as_deref())
+            .await
+    {
+        eprintln!(
+            "{}",
+            ta(
+                "cli-onboard-bot-failed",
+                &[("error", &err.to_string())],
+                "Telegram bot was not created: {error}."
+            )
+        );
+        return;
+    }
+    eprintln!(
+        "{}",
+        ta(
+            "cli-onboard-bot-created",
+            &[("username", &created.username)],
+            "✓ Telegram bot @{username} created, token saved to config."
+        )
+    );
+
+    let init = service::InitSystem::Auto;
+    let (action, result) = if service::is_running(cfg) {
+        ("restarted", service::restart(cfg, init))
+    } else {
+        (
+            "started",
+            service::install(cfg, init, false).and_then(|()| service::start(cfg, init)),
+        )
+    };
+    match result {
+        Ok(()) => eprintln!(
+            "{}",
+            ta(
+                "cli-onboard-service-ready",
+                &[("action", action)],
+                "✓ Neuro daemon {action}."
+            )
+        ),
+        Err(err) => {
+            eprintln!("{err:#}");
+            eprintln!(
+                "{}",
+                t(
+                    "cli-onboard-service-failed",
+                    "Could not start the daemon automatically. Run `neuro service install` and `neuro service start`."
+                )
+            );
         }
     }
 }

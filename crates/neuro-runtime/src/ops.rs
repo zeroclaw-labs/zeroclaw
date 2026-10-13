@@ -1361,6 +1361,39 @@ pub async fn bind_dedicated_telegram(
     Ok(tg_alias)
 }
 
+/// Onboarding: bind a freshly created bot to `agent_alias` as its Telegram
+/// channel and authorize `peer` (the human's Telegram id) on it, in one save.
+/// Returns the channel alias. The peer lands in the channel's own
+/// `peer_groups.telegram_<alias>.external_peers` — never in `operator_peers`,
+/// which would grant host shell access.
+pub async fn attach_onboard_telegram(
+    config: &mut Config,
+    agent_alias: &str,
+    bot_token: &str,
+    peer: Option<&str>,
+) -> Result<String> {
+    use neuro_config::multi_agent::PeerUsername;
+
+    let tg_alias = bind_dedicated_telegram(config, agent_alias, "", bot_token).await?;
+    if let Some(peer) = peer
+        .map(|p| p.trim().trim_start_matches('@'))
+        .filter(|p| !p.is_empty())
+    {
+        let group_name = format!("telegram_{tg_alias}");
+        if let Some(group) = config.peer_groups.get_mut(&group_name)
+            && !group.external_peers.iter().any(|p| p.as_str() == peer)
+        {
+            group.external_peers.push(PeerUsername::new(peer));
+            config.mark_dirty(&format!("peer_groups.{group_name}"));
+            config
+                .save_dirty()
+                .await
+                .context("failed to persist authorized telegram peer")?;
+        }
+    }
+    Ok(tg_alias)
+}
+
 fn copy_operator_peer_group(config: &mut Config, operator_telegram: &str, tg_alias: &str) {
     use neuro_config::multi_agent::PeerGroupConfig;
     use neuro_config::providers::ChannelRef;
@@ -3912,6 +3945,30 @@ mod tests {
         let agent = &config.agents["1"];
         assert!(agent.channels.iter().any(|c| c == "telegram.1"));
         assert!(agent.channels.iter().any(|c| c == "telegram.1_bot"));
+    }
+
+    #[tokio::test]
+    async fn onboard_telegram_binds_channel_and_authorizes_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_two_agents(dir.path().join("config.toml"), "alpha");
+
+        let alias = attach_onboard_telegram(&mut config, "beta", "123:ABC", Some("6397769150"))
+            .await
+            .unwrap();
+
+        assert_eq!(alias, "beta");
+        assert!(config.channels.telegram["beta"].enabled);
+        assert_eq!(config.channels.telegram["beta"].bot_token, "123:ABC");
+        assert!(
+            config.agents["beta"]
+                .channels
+                .iter()
+                .any(|c| c == "telegram.beta")
+        );
+        let group = &config.peer_groups["telegram_beta"];
+        assert_eq!(group.external_peers.len(), 1);
+        assert_eq!(group.external_peers[0].as_str(), "6397769150");
+        assert!(group.operator_peers.is_empty(), "must not grant host shell");
     }
 
     #[tokio::test]

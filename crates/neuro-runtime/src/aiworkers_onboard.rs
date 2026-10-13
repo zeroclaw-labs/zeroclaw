@@ -462,6 +462,114 @@ pub fn apply_media_defaults(
     Ok(())
 }
 
+/// A bot made through the gateway's `/tg/bots/create`. The token is a secret:
+/// callers store it in config and never print it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CreatedBot {
+    pub token: String,
+    pub username: String,
+}
+
+impl std::fmt::Debug for CreatedBot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatedBot")
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Telegram username for a fresh bot: `neuro_<agent>_<nonce>_bot`, latin
+/// lowercase/digits/`_`, at most 32 chars, always ending in `bot`.
+pub fn bot_username(agent: &str, nonce: &str) -> String {
+    let slug: String = agent
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let slug = slug.trim_matches('_');
+    let tail = format!("_{nonce}_bot");
+    let head = "neuro_";
+    let room = 32usize.saturating_sub(head.len() + tail.len());
+    let slug: String = slug.chars().take(room).collect();
+    format!("{head}{slug}{tail}")
+}
+
+fn parse_created_bot(data: &Value) -> Result<CreatedBot> {
+    let text = |name: &str| {
+        data.get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+    };
+    let token = text("token");
+    if token.is_empty() || !token.contains(':') {
+        bail!("bot creation returned no token");
+    }
+    let username = text("username").trim_start_matches('@');
+    if username.is_empty() {
+        bail!("bot creation returned no username");
+    }
+    Ok(CreatedBot {
+        token: token.to_string(),
+        username: username.to_string(),
+    })
+}
+
+/// Create a bot through the gateway (`POST /tg/bots/create`, LLM key). The
+/// server picks a userbot account and enforces 3 bots/day and 1/hour per key.
+pub async fn create_bot(llm_key: &str, bot_name: &str, bot_username: &str) -> Result<CreatedBot> {
+    let resp = reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .build()
+        .context("failed to build HTTP client")?
+        .post(format!("{}/tg/bots/create", llm_base()))
+        .bearer_auth(llm_key)
+        .json(&serde_json::json!({ "bot_name": bot_name, "bot_username": bot_username }))
+        .send()
+        .await
+        .context("bot creation request failed")?;
+    let status = resp.status();
+    let data: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let why = ["error", "message", "detail"]
+            .iter()
+            .find_map(|k| data.get(*k).and_then(Value::as_str))
+            .unwrap_or("");
+        bail!("bot creation refused (HTTP {status}) {why}");
+    }
+    parse_created_bot(&data)
+}
+
+/// The human's own Telegram user id (`creator_id` from `whoami`), used to
+/// authorize them on the new bot. `None` when the response has none.
+pub async fn operator_telegram_id(parent: &str) -> Result<Option<String>> {
+    let data: Value = client()?
+        .get(format!("{}/api/mcp/whoami", api_base()))
+        .bearer_auth(parent)
+        .send()
+        .await
+        .context("whoami request failed")?
+        .error_for_status()
+        .context("whoami was refused")?
+        .json()
+        .await
+        .context("unexpected whoami response")?;
+    Ok(parse_creator_id(&data))
+}
+
+fn parse_creator_id(data: &Value) -> Option<String> {
+    match data.get("creator_id")? {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    }
+}
+
 /// What the gateway says about a key. Only non-secret fields.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KeyProfile {
@@ -621,6 +729,45 @@ mod tests {
     }
 
     #[test]
+    fn bot_username_is_valid_and_bounded() {
+        let u = bot_username("aiworkers", "a1b2");
+        assert_eq!(u, "neuro_aiworkers_a1b2_bot");
+        let long = bot_username("Very Long Agent Name With Spaces!!", "a1b2");
+        assert!(long.len() <= 32, "{long}");
+        assert!(long.ends_with("_a1b2_bot"));
+        assert!(
+            long.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        );
+    }
+
+    #[test]
+    fn created_bot_parsing() {
+        let bot = parse_created_bot(&serde_json::json!({
+            "status": "ok", "token": " 1:AA ", "username": "@x_bot", "account": "+1"
+        }))
+        .unwrap();
+        assert_eq!(bot.token, "1:AA");
+        assert_eq!(bot.username, "x_bot");
+        assert!(!format!("{bot:?}").contains("AA"));
+        assert!(parse_created_bot(&serde_json::json!({"username": "x_bot"})).is_err());
+        assert!(parse_created_bot(&serde_json::json!({"token": "1:A"})).is_err());
+    }
+
+    #[test]
+    fn creator_id_accepts_number_or_string() {
+        assert_eq!(
+            parse_creator_id(&serde_json::json!({"creator_id": 6397769150u64})).as_deref(),
+            Some("6397769150")
+        );
+        assert_eq!(
+            parse_creator_id(&serde_json::json!({"creator_id": " 42 "})).as_deref(),
+            Some("42")
+        );
+        assert_eq!(parse_creator_id(&serde_json::json!({})), None);
+    }
+
+    #[test]
     fn store_llm_key_rotates_previous() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("credentials.json");
@@ -669,11 +816,17 @@ mod tests {
             "cli-onboard-choose-prompt",
             "cli-onboard-choose-wallet",
             "cli-onboard-choose-buy",
+            "cli-onboard-bot-prompt",
+            "cli-onboard-bot-no-operator",
+            "cli-onboard-service-failed",
         ];
         for key in plain {
             assert!(crate::i18n::get_cli_string(key).is_some(), "missing {key}");
         }
-        let with_args: [(&str, &[(&str, &str)]); 5] = [
+        let with_args: [(&str, &[(&str, &str)]); 8] = [
+            ("cli-onboard-bot-created", &[("username", "x_bot")]),
+            ("cli-onboard-bot-failed", &[("error", "boom")]),
+            ("cli-onboard-service-ready", &[("action", "restarted")]),
             ("cli-onboard-code", &[("code", "ABCD"), ("secs", "600")]),
             ("cli-onboard-buy-key", &[("title", "T"), ("usd", "50.00")]),
             ("cli-onboard-key-issued", &[("prefix", "sk-ab")]),
