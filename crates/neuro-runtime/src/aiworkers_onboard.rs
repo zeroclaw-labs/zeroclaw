@@ -392,6 +392,76 @@ pub async fn fetch_wallet_key(path: &std::path::Path, parent: &str) -> Result<()
     save_credentials(path, &creds)
 }
 
+/// Mini App entry point where the human enables models / manages the key.
+pub const MINI_APP_URL: &str = "https://t.me/aiworkersbot";
+
+/// Speech-to-text models served by the gateway (not listed in `/v1/models`).
+pub const VOICE_MODELS: &[&str] = &["whisper-large-v3-turbo", "whisper-large-v3"];
+
+/// Gateway Whisper-compatible transcription endpoint.
+pub const TRANSCRIPTION_URL: &str = "https://api.knopka.click/v1/audio/transcriptions";
+
+/// Image models are the ones whose id says so; the rest are chat models.
+pub fn is_image_model(id: &str) -> bool {
+    id.to_ascii_lowercase().contains("image")
+}
+
+pub fn chat_models(models: &[String]) -> Vec<String> {
+    models
+        .iter()
+        .filter(|m| !is_image_model(m))
+        .cloned()
+        .collect()
+}
+
+pub fn image_models(models: &[String]) -> Vec<String> {
+    models
+        .iter()
+        .filter(|m| is_image_model(m))
+        .cloned()
+        .collect()
+}
+
+/// Next entry after `current` (wrapping); the first one when `current` is
+/// not in the list.
+pub fn next_in_cycle(list: &[String], current: &str) -> Option<String> {
+    let idx = list.iter().position(|m| m == current);
+    list.get(idx.map_or(0, |i| (i + 1) % list.len())).cloned()
+}
+
+/// Point voice transcription and image generation at the gateway, using the
+/// onboarded key. Only fills what is unset (or already points at the gateway),
+/// so a user's own Groq / fal.ai setup is left alone.
+pub fn apply_media_defaults(
+    cfg: &mut neuro_config::schema::Config,
+    provider_ref: &str,
+    key: &str,
+    models: &[String],
+) -> Result<()> {
+    if cfg.image_gen.model_provider.is_empty()
+        && let Some(model) = image_models(models).into_iter().next()
+    {
+        cfg.set_prop_persistent("image_gen.enabled", "true")?;
+        cfg.set_prop_persistent("image_gen.model_provider", provider_ref)?;
+        cfg.set_prop_persistent("image_gen.default_model", &model)?;
+    }
+    let stt_unset = cfg
+        .transcription
+        .api_key
+        .as_deref()
+        .is_none_or(str::is_empty);
+    let stt_on_gateway = cfg.transcription.api_url.contains("knopka.click");
+    if stt_unset || stt_on_gateway {
+        cfg.set_prop_persistent("transcription.enabled", "true")?;
+        cfg.set_prop_persistent("transcription.api_url", TRANSCRIPTION_URL)?;
+        cfg.set_prop_persistent("transcription.api_key", key)?;
+        if stt_unset {
+            cfg.set_prop_persistent("transcription.model", VOICE_MODELS[0])?;
+        }
+    }
+    Ok(())
+}
+
 /// What the gateway says about a key. Only non-secret fields.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KeyProfile {
@@ -507,6 +577,47 @@ mod tests {
         .unwrap();
         assert_eq!(wallet_key(&creds).as_deref(), Some("root"));
         assert_eq!(wallet_key(&Map::new()), None);
+    }
+
+    #[test]
+    fn cycle_and_model_kinds() {
+        let m: Vec<String> = ["auto", "chat", "nanobanana-image"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(chat_models(&m), vec!["auto", "chat"]);
+        assert_eq!(image_models(&m), vec!["nanobanana-image"]);
+        assert_eq!(
+            next_in_cycle(&chat_models(&m), "auto").as_deref(),
+            Some("chat")
+        );
+        assert_eq!(
+            next_in_cycle(&chat_models(&m), "chat").as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            next_in_cycle(&chat_models(&m), "zzz").as_deref(),
+            Some("auto")
+        );
+        assert_eq!(next_in_cycle(&[], "x"), None);
+    }
+
+    #[test]
+    fn media_defaults_fill_unset_and_keep_foreign_setup() {
+        let models = vec!["auto".to_string(), "nanobanana-image".to_string()];
+        let mut cfg = neuro_config::schema::Config::default();
+        apply_media_defaults(&mut cfg, "aiworkers.default", "k", &models).unwrap();
+        assert!(cfg.image_gen.enabled);
+        assert_eq!(cfg.image_gen.default_model, "nanobanana-image");
+        assert!(cfg.transcription.enabled);
+        assert_eq!(cfg.transcription.api_url, TRANSCRIPTION_URL);
+        assert_eq!(cfg.transcription.api_key.as_deref(), Some("k"));
+
+        // Own Groq key stays untouched.
+        let mut own = neuro_config::schema::Config::default();
+        own.transcription.api_key = Some("groq-own".into());
+        apply_media_defaults(&mut own, "aiworkers.default", "k", &models).unwrap();
+        assert_eq!(own.transcription.api_key.as_deref(), Some("groq-own"));
     }
 
     #[test]

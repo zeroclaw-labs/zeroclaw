@@ -1267,6 +1267,9 @@ async fn run_onboard_cli(buy_key: bool) -> anyhow::Result<()> {
 
     // 4. Provider + agent through the shared quickstart apply path.
     let mut cfg = Box::pin(crate::config::schema::Config::load_or_init()).await?;
+    // Voice transcription and image generation default to the same gateway.
+    aw::apply_media_defaults(&mut cfg, "aiworkers.default", &llm_key, &profile.models)?;
+    cfg.save_dirty().await?;
     const PROVIDER: &str = "aiworkers";
     let provider_alias = "default";
     let provider_ref = format!("{PROVIDER}.{provider_alias}");

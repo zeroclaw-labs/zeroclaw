@@ -4755,7 +4755,17 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 neuro_runtime::ops::with_proactive_state(s, &config, &chat_id)
             }
             Err(e) => {
-                answer(&format!("Error: {e}")).await;
+                // Alert text is capped at 200 chars; the full reason (e.g. the
+                // Mini App link to enable a model) goes to the chat.
+                answer("⚠️").await;
+                if !chat_id.is_empty() {
+                    self.send_ops_text(
+                        &chat_id,
+                        None,
+                        &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                    )
+                    .await;
+                }
                 return true;
             }
         };

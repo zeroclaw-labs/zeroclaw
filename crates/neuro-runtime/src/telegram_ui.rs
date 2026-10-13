@@ -537,6 +537,9 @@ pub fn format_settings_text(settings: &OpsSettings) -> String {
          🔧 {tools}: <b>{}</b>\n\
          🐞 {verrs}: <b>{}</b>\n\
          💬 {proactive}: <b>{}</b>\n\
+         🧩 {m_chat}: <code>{}</code>\n\
+         🖼 {m_image}: <code>{}</code>\n\
+         🎤 {m_voice}: <code>{}</code>\n\
          🌐 {lang_lbl}: <b>{}</b>\n\
          🤖 {agent}: <code>{}</code>\n\
          🛡 {risk}: <code>{}</code>\n\
@@ -550,6 +553,9 @@ pub fn format_settings_text(settings: &OpsSettings) -> String {
         on_off(settings.show_tool_calls, lang),
         on_off(settings.verbose_errors, lang),
         on_off(settings.proactive_enabled, lang),
+        settings.chat_model,
+        settings.image_model,
+        settings.voice_model,
         language_label(lang),
         settings.agent_alias,
         settings.risk_profile,
@@ -562,6 +568,9 @@ pub fn format_settings_text(settings: &OpsSettings) -> String {
         tools = labels.tool_calls,
         verrs = labels.verbose_errors,
         proactive = labels.proactive,
+        m_chat = labels.model_chat,
+        m_image = labels.model_image,
+        m_voice = labels.model_voice,
         lang_lbl = labels.language,
         agent = labels.agent,
         risk = labels.risk,
@@ -578,6 +587,9 @@ struct SettingsLabels {
     tool_calls: &'static str,
     verbose_errors: &'static str,
     proactive: &'static str,
+    model_chat: &'static str,
+    model_image: &'static str,
+    model_voice: &'static str,
     language: &'static str,
     agent: &'static str,
     risk: &'static str,
@@ -598,6 +610,9 @@ fn settings_labels(lang: BotUiLanguage) -> (&'static str, &'static str, Settings
                 tool_calls: "Вызовы инструментов",
                 verbose_errors: "Подробные ошибки",
                 proactive: "Проактивность",
+                model_chat: "Модель чата",
+                model_image: "Модель фото",
+                model_voice: "Модель голоса",
                 language: "Язык",
                 agent: "Агент",
                 risk: "Риск",
@@ -616,6 +631,9 @@ fn settings_labels(lang: BotUiLanguage) -> (&'static str, &'static str, Settings
                 tool_calls: "Виклики інструментів",
                 verbose_errors: "Детальні помилки",
                 proactive: "Проактивність",
+                model_chat: "Модель чату",
+                model_image: "Модель фото",
+                model_voice: "Модель голосу",
                 language: "Мова",
                 agent: "Агент",
                 risk: "Ризик",
@@ -634,6 +652,9 @@ fn settings_labels(lang: BotUiLanguage) -> (&'static str, &'static str, Settings
                 tool_calls: "Tool calls",
                 verbose_errors: "Verbose errors",
                 proactive: "Proactive",
+                model_chat: "Chat model",
+                model_image: "Image model",
+                model_voice: "Voice model",
                 language: "Language",
                 agent: "Agent",
                 risk: "Risk",
@@ -689,6 +710,18 @@ pub fn settings_inline_keyboard(settings: &OpsSettings) -> serde_json::Value {
             [{
                 "text": format!("💬 {}: {}", labels.proactive, on_off(settings.proactive_enabled, lang)),
                 "callback_data": "settings:proactive:toggle"
+            }],
+            [{
+                "text": format!("🧩 {}: {}", labels.model_chat, settings.chat_model),
+                "callback_data": "settings:model_chat:toggle"
+            }],
+            [{
+                "text": format!("🖼 {}: {}", labels.model_image, settings.image_model),
+                "callback_data": "settings:model_image:toggle"
+            }],
+            [{
+                "text": format!("🎤 {}: {}", labels.model_voice, settings.voice_model),
+                "callback_data": "settings:model_voice:toggle"
             }],
             [{
                 "text": format!("🌐 {}: {}", labels.language, language_label(lang)),

@@ -40,6 +40,12 @@ pub struct OpsSettings {
     /// card is shown in. Per-chat, so the snapshot leaves it `false` and the
     /// Telegram handler fills it via [`with_proactive_state`].
     pub proactive_enabled: bool,
+    /// Model of the active agent's provider (chat), `n/a` when unknown.
+    pub chat_model: String,
+    /// `[image_gen].default_model`.
+    pub image_model: String,
+    /// `[transcription].model`.
+    pub voice_model: String,
 }
 
 /// Resolve the Telegram channel alias used for operator settings.
@@ -107,6 +113,7 @@ pub fn settings_snapshot_for_telegram(
     telegram_alias: Option<&str>,
 ) -> OpsSettings {
     let (alias, agent) = resolve_agent(config, agent_alias);
+    let alias_for_models = alias.clone();
     let (telegram_alias, telegram) = telegram_entry(config, telegram_alias).unwrap_or_else(|| {
         (
             "n/a".into(),
@@ -132,7 +139,66 @@ pub fn settings_snapshot_for_telegram(
             .unwrap_or_else(|| "n/a".into()),
         bot_ui_language: telegram.bot_ui_language,
         proactive_enabled: false,
+        chat_model: agent_chat_model(config, &alias_for_models).unwrap_or_else(|| "n/a".into()),
+        image_model: config.image_gen.default_model.clone(),
+        voice_model: config.transcription.model.clone(),
     }
+}
+
+fn agent_chat_model(config: &Config, agent_alias: &str) -> Option<String> {
+    config
+        .resolved_model_provider_for_agent(agent_alias)
+        .and_then(|(_, _, entry)| entry.model.clone())
+}
+
+/// Active agent's `aiworkers` provider: `(type, alias, api_key, chat model)`.
+fn aiworkers_provider(config: &Config) -> Result<(String, String, String, String)> {
+    let (agent, _) = resolve_agent(config, "");
+    let (ty, al, entry) = config
+        .resolved_model_provider_for_agent(&agent)
+        .context("the active agent has no model provider")?;
+    if ty != "aiworkers" {
+        bail!("model choice works with the aiworkers provider (the agent uses `{ty}`)");
+    }
+    let key = entry
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .context("the aiworkers provider has no api_key")?
+        .to_string();
+    Ok((
+        ty.to_string(),
+        al.to_string(),
+        key,
+        entry.model.clone().unwrap_or_default(),
+    ))
+}
+
+/// Pick the next/requested model from `candidates`; a model the key cannot
+/// use points the human to the Mini App to enable it.
+fn choose_model(candidates: &[String], current: &str, value: &str, what: &str) -> Result<String> {
+    use crate::aiworkers_onboard as aw;
+    if value == "toggle" {
+        return aw::next_in_cycle(candidates, current).with_context(|| {
+            format!(
+                "no {what} models are enabled for your key — enable them in the Mini App: {}",
+                aw::MINI_APP_URL
+            )
+        });
+    }
+    candidates
+        .iter()
+        .find(|m| m.eq_ignore_ascii_case(value))
+        .cloned()
+        .with_context(|| {
+            format!(
+                "{what} model '{value}' is not enabled for your key. Available: {}. \
+                 Enable more in the Mini App: {}",
+                candidates.join(", "),
+                aw::MINI_APP_URL
+            )
+        })
 }
 
 /// Minutes of user silence before a proactive check-in (the default mode).
@@ -346,6 +412,30 @@ pub async fn apply_setting_for_telegram(
             };
             entry.bot_ui_language = next;
             config.mark_dirty(&format!("channels.telegram.{alias}.bot_ui_language"));
+        }
+        "model_chat" | "model_image" => {
+            use crate::aiworkers_onboard as aw;
+            let (ty, al, api_key, chat_now) = aiworkers_provider(config)?;
+            let models = aw::key_profile(&api_key).await?.models;
+            if key == "model_chat" {
+                let next = choose_model(&aw::chat_models(&models), &chat_now, value, "chat")?;
+                config.set_prop_persistent(&format!("providers.models.{ty}.{al}.model"), &next)?;
+            } else {
+                let current = config.image_gen.default_model.clone();
+                let next = choose_model(&aw::image_models(&models), &current, value, "image")?;
+                config.set_prop_persistent("image_gen.enabled", "true")?;
+                config.set_prop_persistent("image_gen.model_provider", &format!("{ty}.{al}"))?;
+                config.set_prop_persistent("image_gen.default_model", &next)?;
+            }
+        }
+        "model_voice" => {
+            let list: Vec<String> = crate::aiworkers_onboard::VOICE_MODELS
+                .iter()
+                .map(|m| (*m).to_string())
+                .collect();
+            let current = config.transcription.model.clone();
+            let next = choose_model(&list, &current, value, "voice")?;
+            config.set_prop_persistent("transcription.model", &next)?;
         }
         "refresh" => {}
         other => bail!("unknown settings key '{other}'"),
@@ -3224,6 +3314,27 @@ mod tests {
                 version: "1.1.19".into()
             }
         );
+    }
+
+    #[test]
+    fn choose_model_cycles_and_points_to_mini_app_when_not_enabled() {
+        let list = vec!["auto".to_string(), "chat".to_string()];
+        assert_eq!(
+            choose_model(&list, "auto", "toggle", "chat").unwrap(),
+            "chat"
+        );
+        assert_eq!(choose_model(&list, "chat", "AUTO", "chat").unwrap(), "auto");
+        let err = choose_model(&list, "auto", "gpt-9", "chat")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("not enabled") && err.contains("t.me/aiworkersbot"),
+            "{err}"
+        );
+        let err = choose_model(&[], "x", "toggle", "image")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("t.me/aiworkersbot"), "{err}");
     }
 
     #[test]
