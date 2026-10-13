@@ -15,6 +15,47 @@ use anyhow::Result;
 use neuro_runtime::i18n::get_required_cli_string;
 use neuro_runtime::i18n::get_required_cli_string_with_args;
 
+/// Print `@username` + `t.me` link for every enabled Telegram channel, asking
+/// Telegram (`getMe`) with the live token — nothing is stored. Unreachable or
+/// rejected bots are skipped silently; this is a convenience listing.
+pub async fn print_telegram_links(config: &Config) {
+    let Ok(http) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    else {
+        return;
+    };
+    let mut aliases: Vec<_> = config
+        .channels
+        .telegram
+        .iter()
+        .filter(|(_, tg)| tg.enabled && !tg.bot_token.is_empty())
+        .collect();
+    aliases.sort_by(|a, b| a.0.cmp(b.0));
+    for (alias, tg) in aliases {
+        let url = format!(
+            "{}/bot{}/getMe",
+            tg.api_base_url.trim_end_matches('/'),
+            tg.bot_token
+        );
+        let Ok(resp) = http.get(url).send().await else {
+            continue;
+        };
+        let Ok(body) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        if let Some(username) = body["result"]["username"].as_str() {
+            println!(
+                "{}",
+                get_required_cli_string_with_args(
+                    "cli-channels-telegram-link",
+                    &[("alias", alias), ("username", username)]
+                )
+            );
+        }
+    }
+}
+
 pub async fn handle_command(command: crate::ChannelCommands, config: &Config) -> Result<()> {
     match command {
         crate::ChannelCommands::Start => {
@@ -33,6 +74,7 @@ pub async fn handle_command(command: crate::ChannelCommands, config: &Config) ->
                     entry.name
                 );
             }
+            print_telegram_links(config).await;
             let uncompiled =
                 neuro_channels::listing::configured_uncompiled_channels(&config.channels);
             if !uncompiled.is_empty() {

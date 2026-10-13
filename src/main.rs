@@ -1435,7 +1435,7 @@ async fn onboard_telegram_bot(
         ta(
             "cli-onboard-bot-created",
             &[("username", &created.username)],
-            "✓ Telegram bot @{username} created, token saved to config."
+            "✓ Telegram bot @{username} created: https://t.me/{username} — token saved to config."
         )
     );
 
@@ -4812,6 +4812,7 @@ async fn main() -> Result<()> {
                     }
                 );
             }
+            channels::print_telegram_links(&config).await;
             let uncompiled =
                 neuro_channels::listing::configured_uncompiled_channels(&config.channels);
             if !uncompiled.is_empty() {

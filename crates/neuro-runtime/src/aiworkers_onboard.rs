@@ -823,8 +823,9 @@ mod tests {
         for key in plain {
             assert!(crate::i18n::get_cli_string(key).is_some(), "missing {key}");
         }
-        let with_args: [(&str, &[(&str, &str)]); 8] = [
+        let with_args: [(&str, &[(&str, &str)]); 9] = [
             ("cli-onboard-bot-created", &[("username", "x_bot")]),
+            ("cli-channels-telegram-link", &[("alias", "a"), ("username", "x_bot")]),
             ("cli-onboard-bot-failed", &[("error", "boom")]),
             ("cli-onboard-service-ready", &[("action", "restarted")]),
             ("cli-onboard-code", &[("code", "ABCD"), ("secs", "600")]),
