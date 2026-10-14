@@ -1856,6 +1856,72 @@ impl TelegramChannel {
             .await;
     }
 
+    /// Profile «Write» / «Connect bot» row for `agent`, resolved live: the
+    /// agent's dedicated bot, else the operator bot when the agent is active
+    /// on it, else an invitation to connect one.
+    async fn profile_bot_row(
+        &self,
+        config: &neuro_config::schema::Config,
+        agent: &str,
+    ) -> neuro_runtime::agents_ui::ProfileBot {
+        use neuro_runtime::agents_ui::ProfileBot;
+        if let Some(token) = neuro_runtime::ops::dedicated_telegram_token(config, agent, &self.alias)
+            && let Ok((_, username)) = self.get_me_for_token(&token).await
+            && !username.is_empty()
+        {
+            return ProfileBot::Write(format!("https://t.me/{username}"));
+        }
+        let active = neuro_runtime::ops::active_agent_alias(config, Some(self.alias.as_str()));
+        if active.as_deref() == Some(agent)
+            && let Some(username) = self.get_bot_username().await
+            && !username.is_empty()
+        {
+            return ProfileBot::Write(format!("https://t.me/{username}"));
+        }
+        ProfileBot::Connect
+    }
+
+    /// LLM key that can call the AIWorkers gateway, if this host is onboarded.
+    fn gateway_llm_key() -> Option<String> {
+        use neuro_runtime::aiworkers_onboard as aw;
+        let creds = aw::load_credentials(&aw::credentials_path().ok()?);
+        aw::llm_key(&creds).or_else(|| aw::wallet_key(&creds))
+    }
+
+    /// Create a bot through `api.knopka.click` and bind it to `agent`.
+    async fn connect_bot_via_gateway(&self, agent: &str, chat_id: &str, thread_id: Option<&str>) {
+        use neuro_runtime::aiworkers_onboard as aw;
+        let Some(key) = Self::gateway_llm_key() else {
+            self.send_ops_text(chat_id, thread_id, "⚠️ AIWorkers key is not configured on this host.")
+                .await;
+            return;
+        };
+        let nonce: String = uuid::Uuid::new_v4().simple().to_string().chars().take(4).collect();
+        match aw::create_bot(&key, agent, &aw::bot_username(agent, &nonce)).await {
+            Ok(bot) => {
+                if !self
+                    .finish_dedicated_bind(agent, &bot.token, &bot.username, chat_id, thread_id)
+                    .await
+                {
+                    self.send_ops_text(
+                        chat_id,
+                        thread_id,
+                        &format!("⚠️ Bot @{} was created but could not be bound.", bot.username),
+                    )
+                    .await;
+                }
+            }
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                )
+                .await;
+            }
+        }
+    }
+
     async fn build_agent_card_page(
         &self,
         config: &neuro_config::schema::Config,
@@ -5094,6 +5160,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         let lang = self.resolve_ui_language();
         let user_id = Self::callback_from_id(cb);
 
+        let from_list = matches!(action, AgentsAction::Pick(_));
         match action {
             AgentsAction::List => {
                 answer("OK").await;
@@ -5153,7 +5220,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
                     .await;
             }
-            AgentsAction::Activate(alias) => {
+            AgentsAction::Activate(alias) | AgentsAction::Pick(alias) => {
                 // Answer before the switch: `activate_agent` performs several
                 // Telegram API round-trips (name/description/avatar push), and
                 // a callback answer that arrives after ~15s is dropped, which
@@ -5191,6 +5258,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     thread_id.as_deref(),
                     message_id,
                     user_id.as_deref(),
+                    from_list,
                 )
                 .await;
             }
@@ -5268,8 +5336,54 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     let cfg = persist.read();
                     cfg.mcp.enabled && !cfg.mcp_servers_for_agent(&alias).is_empty()
                 };
-                let page = agents_ui::profile_card_with(&alias, lang, mcp_granted);
+                let bot_row = {
+                    let cfg = persist.read().clone();
+                    self.profile_bot_row(&cfg, &alias).await
+                };
+                let page = agents_ui::profile_card_for(&alias, lang, mcp_granted, &bot_row);
                 self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::Connect(alias) => {
+                answer("OK").await;
+                let (dedicated, display, suggested) = {
+                    let cfg = persist.read();
+                    (
+                        neuro_runtime::ops::is_dedicated_telegram_channel(&cfg, &self.alias),
+                        neuro_runtime::ops::agent_display_name(&cfg, &alias),
+                        neuro_runtime::ops::suggested_bot_username(&alias),
+                    )
+                };
+                let manager = self.get_bot_username().await.unwrap_or_default();
+                let newbot_url = (!dedicated && !manager.is_empty()).then(|| {
+                    neuro_runtime::ops::managed_bot_creation_url(&manager, &suggested, &display)
+                });
+                let page = agents_ui::connect_bot_card(
+                    &alias,
+                    newbot_url.as_deref(),
+                    Self::gateway_llm_key().is_some(),
+                    lang,
+                );
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::BotToken(alias) => {
+                self.pending_profile_target
+                    .lock()
+                    .await
+                    .insert(chat_id.clone(), alias.clone());
+                self.pending_agent_wizard.lock().await.insert(
+                    chat_id.clone(),
+                    AgentWizard::profile_edit_for(WizardStep::AwaitBotToken, alias),
+                );
+                answer("OK").await;
+                let page = agents_ui::prompt_bot_token(lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::BotGateway(alias) => {
+                answer("…").await;
+                self.connect_bot_via_gateway(&alias, &chat_id, thread_id.as_deref())
                     .await;
             }
             AgentsAction::Mcp(alias) => {
@@ -5556,7 +5670,11 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     let cfg = persist.read();
                     cfg.mcp.enabled && !cfg.mcp_servers_for_agent(&active).is_empty()
                 };
-                let page = agents_ui::profile_card_with(&active, lang, mcp_granted);
+                let bot_row = {
+                    let cfg = persist.read().clone();
+                    self.profile_bot_row(&cfg, &active).await
+                };
+                let page = agents_ui::profile_card_for(&active, lang, mcp_granted, &bot_row);
                 self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
                     .await;
             }
@@ -5881,6 +5999,38 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 self.pending_agent_wizard.lock().await.remove(chat_id);
                 self.generate_and_apply_avatar(chat_id, thread_id, text)
                     .await;
+            }
+            WizardStep::AwaitBotToken => {
+                let target = self
+                    .pending_agent_wizard
+                    .lock()
+                    .await
+                    .remove(chat_id)
+                    .map(|w| w.draft.target_alias)
+                    .unwrap_or_default();
+                let token = text.trim();
+                match self.get_me_for_token(token).await {
+                    Ok((_, username)) if !target.is_empty() => {
+                        if !self
+                            .finish_dedicated_bind(&target, token, &username, chat_id, thread_id)
+                            .await
+                        {
+                            self.offer_unassigned_bot(&username, token.to_string(), chat_id, thread_id)
+                                .await;
+                        }
+                    }
+                    Ok(_) => {
+                        self.send_ops_text(chat_id, thread_id, "⚠️ No target agent").await;
+                    }
+                    Err(e) => {
+                        self.send_ops_text(
+                            chat_id,
+                            thread_id,
+                            &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                        )
+                        .await;
+                    }
+                }
             }
             _ => {}
         }
@@ -6302,6 +6452,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         thread_id: Option<&str>,
         message_id: i64,
         user_id: Option<&str>,
+        from_list: bool,
     ) {
         let Some(persist) = &self.persist else {
             return;
@@ -6345,11 +6496,20 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         )
         .await;
 
-        // Re-render the card so the active marker reflects the new owner.
-        // `config` already carries the post-switch channel ownership.
-        let page = self
-            .build_agent_card_page(&config, alias, lang, user_id)
-            .await;
+        // Re-render the originating view so the active marker reflects the new
+        // owner. `config` already carries the post-switch channel ownership.
+        let page = if from_list {
+            self.agents_list_page().await
+        } else {
+            None
+        };
+        let page = match page {
+            Some(page) => page,
+            None => {
+                self.build_agent_card_page(&config, alias, lang, user_id)
+                    .await
+            }
+        };
         self.show_agents_page(chat_id, thread_id, message_id, &page)
             .await;
 
@@ -11906,7 +12066,6 @@ mod tests {
                 { "command": "stat",     "description": "Статистика и расход токенов" },
                 { "command": "settings", "description": "Настройки оператора" },
                 { "command": "agents",   "description": "Агенты: выбрать/создать, профиль бота" },
-                { "command": "mcp",      "description": "MCP: статус, грант агенту, токен" },
                 { "command": "task",     "description": "Cron-задачи (листать стрелками)" },
                 { "command": "knopka",   "description": "Кнопки навыков" },
                 { "command": "help",     "description": "Список команд" },
@@ -11992,7 +12151,6 @@ mod tests {
                 { "command": "stat",     "description": "Статистика и расход токенов" },
                 { "command": "settings", "description": "Настройки оператора" },
                 { "command": "agents",   "description": "Агенты: выбрать/создать, профиль бота" },
-                { "command": "mcp",      "description": "MCP: статус, грант агенту, токен" },
                 { "command": "task",     "description": "Cron-задачи (листать стрелками)" },
                 { "command": "knopka",   "description": "Кнопки навыков" },
                 { "command": "help",     "description": "Список команд" },
@@ -12039,7 +12197,6 @@ mod tests {
                 { "command": "stat",      "description": "Статистика и расход токенов" },
                 { "command": "settings",  "description": "Настройки оператора" },
                 { "command": "agents",    "description": "Агенты: выбрать/создать, профиль бота" },
-                { "command": "mcp",       "description": "MCP: статус, грант агенту, токен" },
                 { "command": "task",      "description": "Cron-задачи (листать стрелками)" },
                 { "command": "knopka",    "description": "Кнопки навыков" },
                 { "command": "help",      "description": "Список команд" },

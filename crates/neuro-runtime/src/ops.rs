@@ -3972,6 +3972,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn active_agent_follows_selection_with_self_named_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_two_agents(dir.path().join("config.toml"), "beta");
+        // Onboard layout: the only channel is named after the agent that owns it.
+        config.channels.telegram.clear();
+        config.channels.telegram.insert(
+            "beta".into(),
+            neuro_config::schema::TelegramConfig {
+                enabled: true,
+                bot_token: "tok".into(),
+                ..Default::default()
+            },
+        );
+        config.agents.get_mut("beta").unwrap().channels = vec!["telegram.beta".into()];
+
+        assert_eq!(
+            active_agent_alias(&config, Some("beta")).as_deref(),
+            Some("beta")
+        );
+        set_active_agent(&mut config, "alpha", Some("beta"))
+            .await
+            .unwrap();
+        assert_eq!(
+            active_agent_alias(&config, Some("beta")).as_deref(),
+            Some("alpha")
+        );
+        let snap = agents_snapshot(&config, Some("beta"));
+        assert!(snap.iter().find(|a| a.alias == "alpha").unwrap().active);
+        assert!(!snap.iter().find(|a| a.alias == "beta").unwrap().active);
+    }
+
+    #[tokio::test]
     async fn set_active_agent_keeps_dedicated_ref() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_with_two_agents(dir.path().join("config.toml"), "alpha");
