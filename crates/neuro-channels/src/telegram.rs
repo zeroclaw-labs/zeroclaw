@@ -4206,11 +4206,22 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         let lang = neuro_runtime::telegram_ui::resolve_language(&config, Some(self.alias.as_str()));
         let agents = neuro_runtime::ops::agents_snapshot(&config, Some(self.alias.as_str()));
         let dedicated = neuro_runtime::ops::is_dedicated_telegram_channel(&config, &self.alias);
+        let mut write_urls = std::collections::HashMap::new();
+        for a in agents.iter().filter(|a| a.bound) {
+            if let Some(token) =
+                neuro_runtime::ops::dedicated_telegram_token(&config, &a.alias, &self.alias)
+                && let Ok((_, username)) = self.get_me_for_token(&token).await
+                && !username.is_empty()
+            {
+                write_urls.insert(a.alias.clone(), format!("https://t.me/{username}"));
+            }
+        }
         Some(neuro_runtime::agents_ui::build_agents_list_with(
             &agents,
             lang,
             neuro_runtime::agents_ui::AgentsListOpts {
                 allow_activate: !dedicated,
+                write_urls,
             },
         ))
     }
@@ -5327,6 +5338,21 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 // makes the button look dead.
                 answer("OK").await;
                 self.pending_agent_wizard.lock().await.remove(&chat_id);
+                // An agent with its own bot is never switched to; show its
+                // profile (which carries the «Write» link) instead.
+                let has_own_bot = {
+                    let cfg = persist.read();
+                    !self.is_dedicated_self(&cfg)
+                        && neuro_runtime::ops::dedicated_telegram_alias(&cfg, &alias, &self.alias)
+                            .is_some()
+                };
+                if has_own_bot {
+                    if let Some(page) = self.build_profile_page(&alias, user_id.as_deref()).await {
+                        self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                            .await;
+                    }
+                    return true;
+                }
                 let dedicated_owner = {
                     let cfg = persist.read();
                     self.is_dedicated_self(&cfg).then(|| {

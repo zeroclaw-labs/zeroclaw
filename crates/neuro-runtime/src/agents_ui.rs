@@ -334,12 +334,16 @@ fn html_escape(s: &str) -> String {
 pub struct AgentsListOpts {
     /// False on a dedicated (per-agent) bot — those actions live on the operator.
     pub allow_activate: bool,
+    /// `t.me` link per agent that owns its own bot. Such agents are reached by
+    /// writing to that bot, not by switching the operator bot to them.
+    pub write_urls: std::collections::HashMap<String, String>,
 }
 
 impl Default for AgentsListOpts {
     fn default() -> Self {
         Self {
             allow_activate: true,
+            write_urls: std::collections::HashMap::new(),
         }
     }
 }
@@ -403,10 +407,24 @@ pub fn build_agents_list_with(
         // With activation allowed the name itself selects the agent (the ✅
         // moves); everything else lives behind «🪪 Profile».
         let name_action = if allow_activate { "pick" } else { "card" };
-        let mut row = vec![serde_json::json!({
-            "text": label,
-            "callback_data": cb(&format!("{name_action}:{}", a.alias)),
-        })];
+        let mut row = if allow_activate && a.bound {
+            // The agent has its own bot: no switching, write to it directly.
+            match opts.write_urls.get(&a.alias) {
+                Some(url) => vec![serde_json::json!({
+                    "text": format!("✉️ {label}"),
+                    "url": url,
+                })],
+                None => vec![serde_json::json!({
+                    "text": label,
+                    "callback_data": cb(&format!("editprofile:{}", a.alias)),
+                })],
+            }
+        } else {
+            vec![serde_json::json!({
+                "text": label,
+                "callback_data": cb(&format!("{name_action}:{}", a.alias)),
+            })]
+        };
         // Profile is offered on every bot, including dedicated ones.
         row.push(serde_json::json!({
             "text": l.btn_profile_row,
@@ -2056,6 +2074,28 @@ mod tests {
     }
 
     #[test]
+    fn agent_with_own_bot_links_to_dm_instead_of_switching() {
+        let mk = |alias: &str, bound: bool| AgentSummary {
+            alias: alias.into(),
+            enabled: true,
+            active: false,
+            bound,
+            model_provider: "p.default".into(),
+        };
+        let agents = [mk("plain", false), mk("owned", true), mk("nolink", true)];
+        let mut opts = AgentsListOpts::default();
+        opts.write_urls
+            .insert("owned".into(), "https://t.me/owned_bot".into());
+        let page = build_agents_list_with(&agents, BotUiLanguage::En, opts);
+        let rows = &page.keyboard["inline_keyboard"];
+        assert_eq!(rows[0][0]["callback_data"], "agents:pick:plain");
+        assert_eq!(rows[1][0]["url"], "https://t.me/owned_bot");
+        assert!(rows[1][0].get("callback_data").is_none());
+        assert_eq!(rows[2][0]["callback_data"], "agents:editprofile:nolink");
+        assert!(!page.keyboard.to_string().contains("agents:pick:owned"));
+    }
+
+    #[test]
     fn dedicated_bot_list_still_has_profile_button() {
         let agents = [AgentSummary {
             alias: "n1".into(),
@@ -2069,6 +2109,7 @@ mod tests {
             BotUiLanguage::En,
             AgentsListOpts {
                 allow_activate: false,
+                ..AgentsListOpts::default()
             },
         );
         assert!(page.keyboard.to_string().contains("agents:editprofile:n1"));
@@ -2347,7 +2388,8 @@ mod tests {
         // Two agent rows + New + Refresh. Bind/default live on the card; the
         // profile button is per-agent and sits beside each name.
         assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0][0]["callback_data"], "agents:pick:alpha");
+        // alpha owns a bot (no link resolved here): opens its profile, no switch.
+        assert_eq!(rows[0][0]["callback_data"], "agents:editprofile:alpha");
         assert!(rows[0][0]["text"].as_str().unwrap().starts_with("✅"));
         assert_eq!(rows[0][1]["callback_data"], "agents:editprofile:alpha");
         assert_eq!(rows[0].as_array().unwrap().len(), 2, "no ⚙️ button");
@@ -2372,6 +2414,7 @@ mod tests {
             BotUiLanguage::Ru,
             AgentsListOpts {
                 allow_activate: true,
+                ..AgentsListOpts::default()
             },
         );
         let flat = page.keyboard.to_string();
@@ -2396,6 +2439,7 @@ mod tests {
             BotUiLanguage::Ru,
             AgentsListOpts {
                 allow_activate: false,
+                ..AgentsListOpts::default()
             },
         );
         let flat = page.keyboard.to_string();
@@ -2866,6 +2910,7 @@ mod tests {
             BotUiLanguage::En,
             AgentsListOpts {
                 allow_activate: false,
+                ..AgentsListOpts::default()
             },
         );
         let flat = page.keyboard.to_string();
