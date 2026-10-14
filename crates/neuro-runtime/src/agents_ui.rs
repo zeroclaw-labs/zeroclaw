@@ -407,12 +407,11 @@ pub fn build_agents_list_with(
             "text": label,
             "callback_data": cb(&format!("{name_action}:{}", a.alias)),
         })];
-        if allow_activate {
-            row.push(serde_json::json!({
-                "text": l.btn_profile_row,
-                "callback_data": cb(&format!("editprofile:{}", a.alias)),
-            }));
-        }
+        // Profile is offered on every bot, including dedicated ones.
+        row.push(serde_json::json!({
+            "text": l.btn_profile_row,
+            "callback_data": cb(&format!("editprofile:{}", a.alias)),
+        }));
         rows.push(row);
     }
     rows.push(vec![serde_json::json!({
@@ -2057,6 +2056,25 @@ mod tests {
     }
 
     #[test]
+    fn dedicated_bot_list_still_has_profile_button() {
+        let agents = [AgentSummary {
+            alias: "n1".into(),
+            enabled: true,
+            active: true,
+            bound: false,
+            model_provider: String::new(),
+        }];
+        let page = build_agents_list_with(
+            &agents,
+            BotUiLanguage::En,
+            AgentsListOpts {
+                allow_activate: false,
+            },
+        );
+        assert!(page.keyboard.to_string().contains("agents:editprofile:n1"));
+    }
+
+    #[test]
     fn profile_card_offers_write_or_connect() {
         let url = "https://t.me/x_bot".to_string();
         let page = profile_card_for(
@@ -2832,10 +2850,10 @@ mod tests {
         );
     }
 
-    /// On a dedicated (per-agent) bot the list must not offer profile buttons:
-    /// those actions belong to the operator bot.
+    /// A dedicated (per-agent) bot still offers the profile button — Write /
+    /// Connect bot, key, MCP and delete all live there now.
     #[test]
-    fn dedicated_list_omits_per_agent_profile_button() {
+    fn dedicated_list_keeps_profile_button_and_card_name() {
         let agents = vec![AgentSummary {
             alias: "alpha".into(),
             enabled: true,
@@ -2851,7 +2869,7 @@ mod tests {
             },
         );
         let flat = page.keyboard.to_string();
-        assert!(!flat.contains("agents:editprofile:"));
+        assert!(flat.contains("agents:editprofile:alpha"));
         assert!(flat.contains("agents:card:alpha"));
     }
 

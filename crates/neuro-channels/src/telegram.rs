@@ -4270,6 +4270,44 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         text: &str,
         keyboard: &serde_json::Value,
     ) {
+        let Err(first) = self.try_edit_ui_page(chat_id, message_id, text, keyboard).await else {
+            return;
+        };
+        ::neuro_log::record!(
+            WARN,
+            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"error": first})),
+            "editMessageText rejected; retrying without url/web_app buttons"
+        );
+        // Telegram rejects the whole edit when one button is invalid (bad
+        // web_app URL, non-private chat). Keep the page usable: drop the
+        // buttons that need URL validation and retry, then fall back to a
+        // fresh message so a tap never ends in silence.
+        let plain = Self::strip_url_buttons(keyboard);
+        if self
+            .try_edit_ui_page(chat_id, message_id, text, &plain)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        let payload = Self::agents_ui_payload(&neuro_runtime::agents_ui::AgentsPage {
+            text: text.to_string(),
+            keyboard: plain,
+        });
+        let _ = self.send(&SendMessage::new(&payload, chat_id)).await;
+    }
+
+    /// One `editMessageText` attempt. `Ok` also covers "message is not
+    /// modified" (the page is already what we wanted).
+    async fn try_edit_ui_page(
+        &self,
+        chat_id: &str,
+        message_id: i64,
+        text: &str,
+        keyboard: &serde_json::Value,
+    ) -> Result<(), String> {
         let body = serde_json::json!({
             "chat_id": chat_id,
             "message_id": message_id,
@@ -4277,12 +4315,48 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             "parse_mode": "HTML",
             "reply_markup": keyboard,
         });
-        let _ = self
+        let resp = self
             .http_client()
             .post(self.api_url("editMessageText"))
             .json(&body)
             .send()
-            .await;
+            .await
+            .map_err(|e| e.to_string())?;
+        let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        if data.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+            return Ok(());
+        }
+        let desc = data
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("editMessageText failed");
+        if desc.contains("message is not modified") {
+            Ok(())
+        } else {
+            Err(desc.to_string())
+        }
+    }
+
+    /// Copy of an inline keyboard without `url` / `web_app` buttons (empty rows dropped).
+    fn strip_url_buttons(keyboard: &serde_json::Value) -> serde_json::Value {
+        let rows: Vec<serde_json::Value> = keyboard
+            .get("inline_keyboard")
+            .and_then(serde_json::Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        let kept: Vec<serde_json::Value> = row
+                            .as_array()?
+                            .iter()
+                            .filter(|b| b.get("url").is_none() && b.get("web_app").is_none())
+                            .cloned()
+                            .collect();
+                        (!kept.is_empty()).then(|| serde_json::Value::Array(kept))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        serde_json::json!({ "inline_keyboard": rows })
     }
 
     async fn send_knopka_page(
@@ -12069,6 +12143,123 @@ mod tests {
         let photo_content = "[IMAGE:/tmp/photo.jpg]".to_string();
         let content = TelegramChannel::prepend_forward_attribution(&attr, photo_content);
         assert_eq!(content, "[Forwarded from @bob] [IMAGE:/tmp/photo.jpg]");
+    }
+
+    #[tokio::test]
+    async fn edit_retries_without_web_app_when_telegram_rejects_it() {
+        use wiremock::matchers::{body_string_contains, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/editMessageText$"))
+            .and(body_string_contains("web_app"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "ok": false, "error_code": 400,
+                "description": "Bad Request: BUTTON_URL_INVALID"
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/editMessageText$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "ok": true, "result": true })),
+            )
+            .mount(&server)
+            .await;
+
+        let ch = TelegramChannel::new("tok".into(), "tg", Arc::new(|| vec!["*".into()]), false)
+            .with_api_base(server.uri());
+        let kb = serde_json::json!({ "inline_keyboard": [
+            [{ "text": "key", "web_app": { "url": "https://x.example/t" } }],
+            [{ "text": "ok", "callback_data": "agents:list" }],
+        ]});
+        ch.edit_ui_page("42", 7, "profile", &kb).await;
+
+        let reqs = server.received_requests().await.unwrap();
+        assert_eq!(reqs.len(), 2, "one rejected edit, one retry");
+        let retry = String::from_utf8_lossy(&reqs[1].body).to_string();
+        assert!(!retry.contains("web_app") && retry.contains("agents:list"));
+    }
+
+    #[test]
+    fn profile_button_edits_message_with_profile_page() {
+        // The callback router is one very large async fn; debug builds need
+        // more than the default 2 MiB test-thread stack to poll it.
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(profile_button_edits_message_inner());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn profile_button_edits_message_inner() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/(answerCallbackQuery|editMessageText)$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "ok": true, "result": true })),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/bot[^/]+/getMe$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": { "id": 1, "username": "main_bot", "can_manage_bots": true }
+            })))
+            .mount(&server)
+            .await;
+
+        let mut config = neuro_config::schema::Config::default();
+        config.channels.telegram.insert(
+            "tg".into(),
+            neuro_config::schema::TelegramConfig {
+                enabled: true,
+                bot_token: "tok".into(),
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "alpha".into(),
+            neuro_config::schema::AliasedAgentConfig {
+                enabled: true,
+                channels: vec!["telegram.tg".into()],
+                ..Default::default()
+            },
+        );
+        let ch = TelegramChannel::new("tok".into(), "tg", Arc::new(|| vec!["*".into()]), false)
+            .with_api_base(server.uri())
+            .with_persistence(Arc::new(parking_lot::RwLock::new(config)));
+
+        let cb = serde_json::json!({
+            "id": "1",
+            "from": { "id": 42 },
+            "message": { "message_id": 7, "chat": { "id": 42 } },
+            "data": "agents:editprofile:alpha"
+        });
+        assert!(ch.handle_agents_callback(&cb, "1", "agents:editprofile:alpha").await);
+
+        let reqs = server.received_requests().await.unwrap();
+        let edit = reqs
+            .iter()
+            .find(|r| r.url.path().ends_with("/editMessageText"))
+            .expect("profile click must edit the message");
+        let body: serde_json::Value = serde_json::from_slice(&edit.body).unwrap();
+        assert!(body["text"].as_str().unwrap().contains("alpha"));
+        assert!(body["reply_markup"].to_string().contains("t.me/main_bot"));
     }
 
     #[tokio::test]
