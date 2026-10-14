@@ -1856,6 +1856,32 @@ impl TelegramChannel {
             .await;
     }
 
+    /// Profile page for `agent`: bot row, MCP, and the actions that used to sit
+    /// on the agent card (manage bot, API key, delete).
+    async fn build_profile_page(
+        &self,
+        agent: &str,
+        user_id: Option<&str>,
+    ) -> Option<neuro_runtime::agents_ui::AgentsPage> {
+        let persist = self.persist.as_ref()?;
+        let cfg = persist.read().clone();
+        let lang = self.resolve_ui_language();
+        let mcp_granted = cfg.mcp.enabled && !cfg.mcp_servers_for_agent(agent).is_empty();
+        let bot_row = self.profile_bot_row(&cfg, agent).await;
+        let extras = neuro_runtime::agents_ui::ProfileExtras {
+            key_miniapp_url: user_id.and_then(|uid| {
+                neuro_runtime::ops::provider_key_connect_url(&cfg, agent, &self.alias, uid)
+            }),
+            has_provider_key: neuro_runtime::ops::agent_provider_has_key(&cfg, agent),
+            manageable: neuro_runtime::ops::dedicated_telegram_token(&cfg, agent, &self.alias)
+                .is_some(),
+            deletable: !neuro_config::alias_refs::is_reserved_agent_alias(agent),
+        };
+        Some(neuro_runtime::agents_ui::profile_card_for(
+            agent, lang, mcp_granted, &bot_row, &extras,
+        ))
+    }
+
     /// Profile «Write» / «Connect bot» row for `agent`, resolved live: the
     /// agent's dedicated bot, else the operator bot when the agent is active
     /// on it, else an invitation to connect one.
@@ -5332,15 +5358,12 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     .await
                     .insert(chat_id.clone(), alias.clone());
                 answer("OK").await;
-                let mcp_granted = {
-                    let cfg = persist.read();
-                    cfg.mcp.enabled && !cfg.mcp_servers_for_agent(&alias).is_empty()
+                let Some(page) = self
+                    .build_profile_page(&alias, user_id.as_deref())
+                    .await
+                else {
+                    return true;
                 };
-                let bot_row = {
-                    let cfg = persist.read().clone();
-                    self.profile_bot_row(&cfg, &alias).await
-                };
-                let page = agents_ui::profile_card_for(&alias, lang, mcp_granted, &bot_row);
                 self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
                     .await;
             }
@@ -5666,15 +5689,12 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     .lock()
                     .await
                     .insert(chat_id.clone(), active.clone());
-                let mcp_granted = {
-                    let cfg = persist.read();
-                    cfg.mcp.enabled && !cfg.mcp_servers_for_agent(&active).is_empty()
+                let Some(page) = self
+                    .build_profile_page(&active, user_id.as_deref())
+                    .await
+                else {
+                    return true;
                 };
-                let bot_row = {
-                    let cfg = persist.read().clone();
-                    self.profile_bot_row(&cfg, &active).await
-                };
-                let page = agents_ui::profile_card_for(&active, lang, mcp_granted, &bot_row);
                 self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
                     .await;
             }
@@ -6411,9 +6431,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     } else {
                         None
                     };
-                    let page = neuro_runtime::agents_ui::created_dedicated_card(
+                    let page = neuro_runtime::agents_ui::created_dedicated_card_with(
                         &name,
                         bind_url.as_deref(),
+                        Self::gateway_llm_key().is_some(),
                         lang,
                     );
                     self.show_agents_page(chat_id, thread_id, message_id, &page)

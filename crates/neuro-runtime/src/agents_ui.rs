@@ -401,17 +401,13 @@ pub fn build_agents_list_with(
         // the alias so the action is unambiguous regardless of the current
         // active agent.
         // With activation allowed the name itself selects the agent (the ✅
-        // moves); the card stays one tap away on «⚙️».
+        // moves); everything else lives behind «🪪 Profile».
         let name_action = if allow_activate { "pick" } else { "card" };
         let mut row = vec![serde_json::json!({
             "text": label,
             "callback_data": cb(&format!("{name_action}:{}", a.alias)),
         })];
         if allow_activate {
-            row.push(serde_json::json!({
-                "text": "⚙️",
-                "callback_data": cb(&format!("card:{}", a.alias)),
-            }));
             row.push(serde_json::json!({
                 "text": l.btn_profile_row,
                 "callback_data": cb(&format!("editprofile:{}", a.alias)),
@@ -585,7 +581,7 @@ pub fn build_delete_confirm_card(alias: &str, lang: BotUiLanguage) -> AgentsPage
         text: format!("{} <b>{}</b>", l.delete_confirm, html_escape(alias)),
         keyboard: serde_json::json!({ "inline_keyboard": [
             [{ "text": l.btn_delete_confirm, "callback_data": cb(&format!("delok:{alias}")) }],
-            [{ "text": l.btn_back_to_card, "callback_data": cb(&format!("card:{alias}")) }],
+            [{ "text": l.btn_back_to_card, "callback_data": cb(&format!("editprofile:{alias}")) }],
         ]}),
     }
 }
@@ -736,7 +732,7 @@ pub fn build_mcp_card(alias: &str, rows: &[McpServerRow], lang: BotUiLanguage) -
     }
     keyboard_rows.push(vec![serde_json::json!({
         "text": l.btn_back_to_card,
-        "callback_data": cb(&format!("card:{alias}")),
+        "callback_data": cb(&format!("editprofile:{alias}")),
     })]);
 
     AgentsPage {
@@ -887,7 +883,7 @@ pub fn build_manage_card(
     })]);
     rows.push(vec![serde_json::json!({
         "text": l.btn_back_to_card,
-        "callback_data": cb(&format!("card:{alias}")),
+        "callback_data": cb(&format!("editprofile:{alias}")),
     })]);
     AgentsPage {
         text: format!(
@@ -1108,7 +1104,19 @@ pub fn created_dedicated_card(
     bind_url: Option<&str>,
     lang: BotUiLanguage,
 ) -> AgentsPage {
+    created_dedicated_card_with(name, bind_url, false, lang)
+}
+
+/// [`created_dedicated_card`] plus the other ways to attach a bot: own token
+/// and (when `gateway`) creation through AIWorkers.
+pub fn created_dedicated_card_with(
+    name: &str,
+    bind_url: Option<&str>,
+    gateway: bool,
+    lang: BotUiLanguage,
+) -> AgentsPage {
     let l = labels(lang);
+    let c = connect_texts(lang);
     let mut text = format!("{} <b>{}</b>\n", l.created, html_escape(name));
     let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
     if let Some(url) = bind_url {
@@ -1121,6 +1129,16 @@ pub fn created_dedicated_card(
     } else {
         text.push('\n');
         text.push_str(l.need_bot_management);
+    }
+    rows.push(vec![serde_json::json!({
+        "text": c.own_token,
+        "callback_data": cb(&format!("bottoken:{name}")),
+    })]);
+    if gateway {
+        rows.push(vec![serde_json::json!({
+            "text": c.gateway,
+            "callback_data": cb(&format!("botgw:{name}")),
+        })]);
     }
     rows.push(vec![serde_json::json!({
         "text": l.btn_back_to_list,
@@ -1145,7 +1163,25 @@ pub fn profile_card(active_alias: &str, lang: BotUiLanguage) -> AgentsPage {
 
 /// [`profile_card`] with an explicit MCP-grant flag.
 pub fn profile_card_with(active_alias: &str, lang: BotUiLanguage, mcp_granted: bool) -> AgentsPage {
-    profile_card_for(active_alias, lang, mcp_granted, &ProfileBot::Hidden)
+    profile_card_for(
+        active_alias,
+        lang,
+        mcp_granted,
+        &ProfileBot::Hidden,
+        &ProfileExtras::default(),
+    )
+}
+
+/// Former agent-card actions that now live on the profile page.
+#[derive(Debug, Clone, Default)]
+pub struct ProfileExtras {
+    /// Mini App URL for the provider API key; `None` hides the button.
+    pub key_miniapp_url: Option<String>,
+    pub has_provider_key: bool,
+    /// The agent owns a dedicated bot: offer the manage submenu.
+    pub manageable: bool,
+    /// Offer deletion (the agent is not a reserved alias).
+    pub deletable: bool,
 }
 
 /// What the profile card offers for reaching the agent's own Telegram bot.
@@ -1207,6 +1243,7 @@ pub fn profile_card_for(
     lang: BotUiLanguage,
     mcp_granted: bool,
     bot: &ProfileBot,
+    extras: &ProfileExtras,
 ) -> AgentsPage {
     let l = labels(lang);
     let c = connect_texts(lang);
@@ -1233,10 +1270,32 @@ pub fn profile_card_for(
         ],
         vec![serde_json::json!({ "text": l.btn_profile_avatar, "callback_data": cb("avatar") })],
     ]);
+    if extras.manageable {
+        rows.push(vec![serde_json::json!({
+            "text": l.btn_manage,
+            "callback_data": cb(&format!("manage:{active_alias}")),
+        })]);
+    }
+    if let Some(url) = &extras.key_miniapp_url {
+        let label = if extras.has_provider_key {
+            l.btn_key_change
+        } else {
+            l.btn_key_connect
+        };
+        rows.push(vec![
+            serde_json::json!({ "text": label, "web_app": { "url": url } }),
+        ]);
+    }
     if mcp_granted {
         rows.push(vec![serde_json::json!({
             "text": l.btn_mcp,
             "callback_data": cb(&format!("mcp:{active_alias}")),
+        })]);
+    }
+    if extras.deletable {
+        rows.push(vec![serde_json::json!({
+            "text": l.btn_delete,
+            "callback_data": cb(&format!("delete:{active_alias}")),
         })]);
     }
     rows.push(vec![serde_json::json!({
@@ -1556,7 +1615,7 @@ fn labels(lang: BotUiLanguage) -> Labels {
         BotUiLanguage::Ru => Labels {
             list_title: "🤖 <b>Агенты</b>",
             list_empty: "Пока нет агентов. Нажмите «➕ Новый агент», чтобы создать первого.",
-            list_hint: "Нажмите на имя — агент станет активным (✅). «⚙️» — в карточке: привязать бота, «по умолчанию» (имя + аватар). «🪪 Профиль» — профиль этого агента.",
+            list_hint: "Нажмите на имя — агент станет активным (✅). «🪪 Профиль» — бот, ключ, MCP, имя и аватар, удаление этого агента.",
             list_hint_dedicated: "Это отдельный бот агента. Привязка и «по умолчанию» — в основном боте.",
             list_bound: "бот привязан",
             btn_new: "➕ Новый агент",
@@ -1682,7 +1741,7 @@ fn labels(lang: BotUiLanguage) -> Labels {
         BotUiLanguage::Uk => Labels {
             list_title: "🤖 <b>Агенти</b>",
             list_empty: "Поки немає агентів. Натисніть «➕ Новий агент», щоб створити першого.",
-            list_hint: "Натисніть на ім'я — агент стане активним (✅). «⚙️» — у картці: прив'язати бота, «за замовчуванням» (ім'я + аватар). «🪪 Профіль» — профіль цього агента.",
+            list_hint: "Натисніть на ім'я — агент стане активним (✅). «🪪 Профіль» — бот, ключ, MCP, ім'я та аватар, видалення цього агента.",
             list_hint_dedicated: "Це окремий бот агента. Прив'язка і «за замовчуванням» — в основному боті.",
             list_bound: "бот прив'язаний",
             btn_new: "➕ Новий агент",
@@ -1808,7 +1867,7 @@ fn labels(lang: BotUiLanguage) -> Labels {
         BotUiLanguage::En => Labels {
             list_title: "🤖 <b>Agents</b>",
             list_empty: "No agents yet. Tap “➕ New agent” to create your first one.",
-            list_hint: "Tap a name to make that agent active (✅). «⚙️» opens the card: bind bot and “use as default” (name + avatar) are on the card. «🪪 Profile» opens that agent's profile.",
+            list_hint: "Tap a name to make that agent active (✅). «🪪 Profile» — bot, key, MCP, name and avatar, delete this agent.",
             list_hint_dedicated: "This is the agent’s dedicated bot. Bind and “use as default” live on the operator bot.",
             list_bound: "bot bound",
             btn_new: "➕ New agent",
@@ -1948,11 +2007,53 @@ mod tests {
         let page = build_agents_list_with(&agents, BotUiLanguage::En, AgentsListOpts::default());
         let row = &page.keyboard["inline_keyboard"][0];
         assert_eq!(row[0]["callback_data"], "agents:pick:alpha");
-        assert_eq!(row[1]["callback_data"], "agents:card:alpha");
+        assert_eq!(row[1]["callback_data"], "agents:editprofile:alpha");
         assert_eq!(
             parse_agents_callback("agents:pick:alpha"),
             Some(AgentsAction::Pick("alpha".into()))
         );
+    }
+
+    #[test]
+    fn created_dedicated_card_lists_every_way_to_attach_a_bot() {
+        let page = created_dedicated_card_with(
+            "tester",
+            Some("https://t.me/newbot/m/s"),
+            true,
+            BotUiLanguage::Ru,
+        );
+        let flat = page.keyboard.to_string();
+        assert!(flat.contains("t.me/newbot"));
+        assert!(flat.contains("agents:bottoken:tester"));
+        assert!(flat.contains("agents:botgw:tester"));
+        let no_gw = created_dedicated_card_with("tester", None, false, BotUiLanguage::Ru)
+            .keyboard
+            .to_string();
+        assert!(no_gw.contains("agents:bottoken:tester") && !no_gw.contains("botgw"));
+    }
+
+    #[test]
+    fn profile_hosts_former_card_actions_and_mcp_goes_back_to_profile() {
+        let extras = ProfileExtras {
+            key_miniapp_url: Some("https://x.example/twa".into()),
+            has_provider_key: false,
+            manageable: true,
+            deletable: true,
+        };
+        let page = profile_card_for("a", BotUiLanguage::En, true, &ProfileBot::Connect, &extras);
+        let flat = page.keyboard.to_string();
+        for needle in [
+            "agents:manage:a",
+            "web_app",
+            "agents:mcp:a",
+            "agents:delete:a",
+        ] {
+            assert!(flat.contains(needle), "missing {needle}");
+        }
+        let mcp = build_mcp_card("a", &[], BotUiLanguage::Ru)
+            .keyboard
+            .to_string();
+        assert!(mcp.contains("agents:editprofile:a") && !mcp.contains("agents:card:a"));
     }
 
     #[test]
@@ -1963,9 +2064,16 @@ mod tests {
             BotUiLanguage::En,
             false,
             &ProfileBot::Write(url.clone()),
+            &ProfileExtras::default(),
         );
         assert_eq!(page.keyboard["inline_keyboard"][0][0]["url"], url.as_str());
-        let page = profile_card_for("a", BotUiLanguage::En, false, &ProfileBot::Connect);
+        let page = profile_card_for(
+            "a",
+            BotUiLanguage::En,
+            false,
+            &ProfileBot::Connect,
+            &ProfileExtras::default(),
+        );
         assert_eq!(
             page.keyboard["inline_keyboard"][0][0]["callback_data"],
             "agents:connect:a"
@@ -2223,13 +2331,13 @@ mod tests {
         assert_eq!(rows.len(), 4);
         assert_eq!(rows[0][0]["callback_data"], "agents:pick:alpha");
         assert!(rows[0][0]["text"].as_str().unwrap().starts_with("✅"));
-        assert_eq!(rows[0][1]["callback_data"], "agents:card:alpha");
-        assert_eq!(rows[0][2]["callback_data"], "agents:editprofile:alpha");
+        assert_eq!(rows[0][1]["callback_data"], "agents:editprofile:alpha");
+        assert_eq!(rows[0].as_array().unwrap().len(), 2, "no ⚙️ button");
         assert_eq!(rows[1][0]["callback_data"], "agents:pick:beta");
-        assert_eq!(rows[1][2]["callback_data"], "agents:editprofile:beta");
+        assert_eq!(rows[1][1]["callback_data"], "agents:editprofile:beta");
         assert!(!page.keyboard.to_string().contains("agents:activate:"));
         assert!(page.text.contains("bot bound"));
-        assert!(page.text.contains("on the card"));
+        assert!(page.text.contains("Profile"));
     }
 
     #[test]
@@ -2253,7 +2361,7 @@ mod tests {
         assert!(!flat.contains("agents:activate:n1"));
         assert!(!flat.contains("⭐ По умолчанию"));
         assert!(!flat.contains("🔗 Привязать бота"));
-        assert!(page.text.contains("карточке"));
+        assert!(page.text.contains("Профиль"));
     }
 
     #[test]
@@ -2415,7 +2523,7 @@ mod tests {
         assert!(flat.contains("agents:restrict:n1"));
         assert!(flat.contains("agents:rotate:n1"));
         assert!(flat.contains("agents:unbind:n1"));
-        assert!(flat.contains("agents:card:n1"));
+        assert!(flat.contains("agents:editprofile:n1"));
         let locked = build_manage_card("n1", Some("n1bot"), true, BotUiLanguage::En);
         assert!(locked.keyboard.to_string().contains("agents:unrestrict:n1"));
     }
@@ -2709,7 +2817,7 @@ mod tests {
         let flat = page.keyboard.to_string();
         for alias in ["alpha", "beta"] {
             assert!(
-                flat.contains(&format!("agents:card:{alias}")),
+                flat.contains(&format!("agents:pick:{alias}")),
                 "list must keep the name button for {alias}"
             );
             assert!(
