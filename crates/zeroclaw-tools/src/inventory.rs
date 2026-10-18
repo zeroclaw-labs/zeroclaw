@@ -83,6 +83,7 @@ impl BuiltinToolCompilation {
                     OptInTool::ClaudeCode => cfg!(feature = "tool-claude-code"),
                     OptInTool::ClaudeCodeRunner => cfg!(feature = "tool-claude-code-runner"),
                     OptInTool::CodexCli => cfg!(feature = "tool-codex-cli"),
+                    OptInTool::AgyCli => cfg!(feature = "tool-agy-cli"),
                     OptInTool::OpenCodeCli => cfg!(feature = "tool-opencode-cli"),
                     // Web search has no owner feature beyond its own: `compiled()`
                     // already carries `tools-external`.
@@ -374,6 +375,11 @@ pub const BUILTIN_TOOLS: &[BuiltinToolSpec] = &[
         name: "codex_cli",
         tier: ToolTier::Host,
         compilation: BuiltinToolCompilation::OptIn(OptInTool::CodexCli),
+    },
+    BuiltinToolSpec {
+        name: "agy_cli",
+        tier: ToolTier::Host,
+        compilation: BuiltinToolCompilation::OptIn(OptInTool::AgyCli),
     },
     BuiltinToolSpec {
         name: "opencode_cli",

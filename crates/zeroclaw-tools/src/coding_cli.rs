@@ -17,6 +17,7 @@ use tokio::process::Command;
     test,
     feature = "tool-claude-code",
     feature = "tool-codex-cli",
+    feature = "tool-agy-cli",
     feature = "tool-opencode-cli"
 ))]
 const SAFE_ENV_VARS: &[&str] = &[
@@ -30,6 +31,7 @@ const SAFE_ENV_VARS: &[&str] = &[
     test,
     feature = "tool-claude-code",
     feature = "tool-codex-cli",
+    feature = "tool-agy-cli",
     feature = "tool-opencode-cli"
 ))]
 const SAFE_ENV_VARS: &[&str] = &[
@@ -254,6 +256,7 @@ pub fn add_safe_env(command: &mut CodingCliCommand, safe_vars: &[&str], passthro
 #[cfg(any(
     feature = "tool-claude-code",
     feature = "tool-codex-cli",
+    feature = "tool-agy-cli",
     feature = "tool-opencode-cli"
 ))]
 pub(crate) fn add_coding_cli_env(command: &mut CodingCliCommand, passthrough: &[String]) {
@@ -365,6 +368,7 @@ mod tests {
     #[cfg(any(
         feature = "tool-claude-code",
         feature = "tool-codex-cli",
+        feature = "tool-agy-cli",
         feature = "tool-opencode-cli"
     ))]
     #[cfg(target_os = "windows")]
@@ -475,14 +479,16 @@ mod tests {
         );
     }
 
-    /// The adapter tests need all three coding-CLI tools compiled in.
+    /// The adapter tests need all four coding-CLI tools compiled in.
     #[cfg(all(
         feature = "tool-claude-code",
         feature = "tool-codex-cli",
+        feature = "tool-agy-cli",
         feature = "tool-opencode-cli"
     ))]
     mod adapters {
         use super::*;
+        use crate::agy_cli::AgyCliTool;
         use crate::claude_code::ClaudeCodeTool;
         use crate::codex_cli::CodexCliTool;
         use crate::opencode_cli::OpenCodeCliTool;
@@ -490,7 +496,9 @@ mod tests {
         use zeroclaw_api::tool::Tool;
         use zeroclaw_config::autonomy::AutonomyLevel;
         use zeroclaw_config::policy::SecurityPolicy;
-        use zeroclaw_config::schema::{ClaudeCodeConfig, CodexCliConfig, OpenCodeCliConfig};
+        use zeroclaw_config::schema::{
+            AgyCliConfig, ClaudeCodeConfig, CodexCliConfig, OpenCodeCliConfig,
+        };
 
         #[derive(Default)]
         struct RecordingExecutor {
@@ -547,6 +555,14 @@ mod tests {
                     },
                     recorder.clone(),
                 )),
+                Box::new(AgyCliTool::new_with_executor(
+                    security.clone(),
+                    AgyCliConfig {
+                        env_passthrough: passthrough.clone(),
+                        ..AgyCliConfig::default()
+                    },
+                    recorder.clone(),
+                )),
                 Box::new(OpenCodeCliTool::new_with_executor(
                     security,
                     OpenCodeCliConfig {
@@ -573,7 +589,9 @@ mod tests {
                     .iter()
                     .map(|command| command.program.clone())
                     .collect::<Vec<_>>(),
-                ["claude", "codex", "opencode"].map(OsString::from).to_vec()
+                ["claude", "codex", "agy", "opencode"]
+                    .map(OsString::from)
+                    .to_vec()
             );
 
             // Compare names only so assertion failures cannot expose host paths.

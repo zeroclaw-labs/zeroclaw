@@ -8804,6 +8804,7 @@ const MATRIX_OPTIONAL_SAFE_TOOL_ARGUMENTS: &[(&[&str], &[&str])] = &[
             "claude_code",
             "claude_code_runner",
             "codex_cli",
+            "agy_cli",
             "opencode_cli",
         ],
         &[],
