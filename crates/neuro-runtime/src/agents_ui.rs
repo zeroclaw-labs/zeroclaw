@@ -96,6 +96,20 @@ pub enum AgentsAction {
     KeyNew(String),
     /// Set the model on the agent's pinned provider entry (sent next).
     KeyModelSet(String),
+    /// Buy menu: roles and plans to issue an AIWorkers key from.
+    KeyBuyMenu(String),
+    /// Price confirmation for `offer` (`r.<role>` | `p.<plan id>`) / `period`.
+    KeyBuyConfirm {
+        alias: String,
+        offer: String,
+        period: String,
+    },
+    /// Issue the key (charged to the agent balance) and pin it to the agent.
+    KeyBuy {
+        alias: String,
+        offer: String,
+        period: String,
+    },
     /// Start the new-agent wizard.
     New,
     /// New-agent kind: own Telegram bot (bind, no activate).
@@ -338,6 +352,26 @@ pub fn parse_agents_callback(data: &str) -> Option<AgentsAction> {
         "km" if !arg.is_empty() => Some(AgentsAction::KeyModel(arg.to_string())),
         "kmk" if !arg.is_empty() => Some(AgentsAction::KeyNew(arg.to_string())),
         "kmm" if !arg.is_empty() => Some(AgentsAction::KeyModelSet(arg.to_string())),
+        "kms" if !arg.is_empty() => Some(AgentsAction::KeyBuyMenu(arg.to_string())),
+        "kmc" | "kmb" => {
+            let mut parts = arg.splitn(3, ':');
+            let alias = parts.next().filter(|s| !s.is_empty())?.to_string();
+            let offer = parts.next().filter(|s| !s.is_empty())?.to_string();
+            let period = parts.next().filter(|s| !s.is_empty())?.to_string();
+            Some(if kind == "kmc" {
+                AgentsAction::KeyBuyConfirm {
+                    alias,
+                    offer,
+                    period,
+                }
+            } else {
+                AgentsAction::KeyBuy {
+                    alias,
+                    offer,
+                    period,
+                }
+            })
+        }
         "kmp" => {
             let (alias, reference) = arg.split_once(':')?;
             if alias.is_empty() || reference.is_empty() {
@@ -1488,6 +1522,18 @@ struct ConfigTexts {
     ack_key_saved: &'static str,
     ack_pinned: &'static str,
     back: &'static str,
+    btn_buy: &'static str,
+    buy_title: &'static str,
+    buy_pick: &'static str,
+    buy_confirm: &'static str,
+    buy_price_unknown: &'static str,
+    btn_buy_confirm: &'static str,
+    role_manager: &'static str,
+    week: &'static str,
+    month: &'static str,
+    per_month: &'static str,
+    buying: &'static str,
+    ack_bought: &'static str,
 }
 
 fn config_texts(lang: BotUiLanguage) -> ConfigTexts {
@@ -1519,6 +1565,18 @@ fn config_texts(lang: BotUiLanguage) -> ConfigTexts {
             ack_key_saved: "✅ Ключ сохранён и закреплён за агентом.",
             ack_pinned: "✅ Ключ закреплён за агентом.",
             back: "◀️ К профилю",
+            btn_buy: "🛒 Новый ключ AIWorkers",
+            buy_title: "🛒 <b>Новый ключ AIWorkers</b>",
+            buy_pick: "Выберите тариф. Ключ спишется с баланса агента и сразу закрепится за этим агентом.",
+            buy_confirm: "Купить ключ и привязать к агенту?",
+            buy_price_unknown: "цена по тарифу AIWorkers",
+            btn_buy_confirm: "✅ Купить и привязать",
+            role_manager: "Менеджер",
+            week: "неделя",
+            month: "месяц",
+            per_month: "мес",
+            buying: "Покупаю ключ…",
+            ack_bought: "✅ Ключ куплен и закреплён за агентом.",
         },
         BotUiLanguage::Uk => ConfigTexts {
             btn_config: "⚙️ Конфіг",
@@ -1547,6 +1605,18 @@ fn config_texts(lang: BotUiLanguage) -> ConfigTexts {
             ack_key_saved: "✅ Ключ збережено і закріплено за агентом.",
             ack_pinned: "✅ Ключ закріплено за агентом.",
             back: "◀️ До профілю",
+            btn_buy: "🛒 Новий ключ AIWorkers",
+            buy_title: "🛒 <b>Новий ключ AIWorkers</b>",
+            buy_pick: "Оберіть тариф. Ключ спишеться з балансу агента і одразу закріпиться за цим агентом.",
+            buy_confirm: "Купити ключ і прив'язати до агента?",
+            buy_price_unknown: "ціна за тарифом AIWorkers",
+            btn_buy_confirm: "✅ Купити і прив'язати",
+            role_manager: "Менеджер",
+            week: "тиждень",
+            month: "місяць",
+            per_month: "міс",
+            buying: "Купую ключ…",
+            ack_bought: "✅ Ключ куплено і закріплено за агентом.",
         },
         BotUiLanguage::En => ConfigTexts {
             btn_config: "⚙️ Config",
@@ -1575,6 +1645,18 @@ fn config_texts(lang: BotUiLanguage) -> ConfigTexts {
             ack_key_saved: "✅ Key saved and pinned to the agent.",
             ack_pinned: "✅ Key pinned to the agent.",
             back: "◀️ Back to profile",
+            btn_buy: "🛒 New AIWorkers key",
+            buy_title: "🛒 <b>New AIWorkers key</b>",
+            buy_pick: "Pick a plan. It is charged to the agent balance and pinned to this agent right away.",
+            buy_confirm: "Buy the key and attach it to the agent?",
+            buy_price_unknown: "priced by the AIWorkers tariff",
+            btn_buy_confirm: "✅ Buy & attach",
+            role_manager: "Manager",
+            week: "week",
+            month: "month",
+            per_month: "mo",
+            buying: "Buying the key…",
+            ack_bought: "✅ Key bought and pinned to the agent.",
         },
     }
 }
@@ -1801,6 +1883,10 @@ pub fn keymodel_card(
         })]);
     }
     rows.push(vec![serde_json::json!({
+        "text": k.btn_buy,
+        "callback_data": cb(&format!("kms:{alias}")),
+    })]);
+    rows.push(vec![serde_json::json!({
         "text": k.btn_new_key,
         "callback_data": cb(&format!("kmk:{alias}")),
     })]);
@@ -1816,6 +1902,100 @@ pub fn keymodel_card(
         text,
         keyboard: serde_json::json!({ "inline_keyboard": rows }),
     }
+}
+
+fn period_label(k: &ConfigTexts, period: &str) -> &'static str {
+    match period {
+        "week" => k.week,
+        _ => k.month,
+    }
+}
+
+/// Buy menu: the plain manager role plus the catalog's subscription plans.
+pub fn keybuy_menu_card(
+    alias: &str,
+    plans: &[crate::aiworkers_onboard::PlanOffer],
+    lang: BotUiLanguage,
+) -> AgentsPage {
+    let k = config_texts(lang);
+    let mut rows: Vec<Vec<serde_json::Value>> = vec![
+        ["week", "month"]
+            .iter()
+            .map(|period| {
+                serde_json::json!({
+                    "text": format!("{} · {}", k.role_manager, period_label(&k, period)),
+                    "callback_data": cb(&format!("kmc:{alias}:r.manager:{period}")),
+                })
+            })
+            .collect(),
+    ];
+    for plan in plans.iter().take(12) {
+        let data = cb(&format!("kmc:{alias}:p.{}:month", plan.id));
+        if data.len() > CALLBACK_MAX_BYTES {
+            continue;
+        }
+        let Some(price) = plan.month else { continue };
+        rows.push(vec![serde_json::json!({
+            "text": truncate_chars(
+                &format!("{} · ${price:.2}/{}", plan.label, k.per_month),
+                56
+            ),
+            "callback_data": data,
+        })]);
+    }
+    rows.push(vec![serde_json::json!({
+        "text": k.back,
+        "callback_data": cb(&format!("km:{alias}")),
+    })]);
+    AgentsPage {
+        text: format!(
+            "{} <b>{}</b>\n\n{}",
+            k.buy_title,
+            html_escape(alias),
+            k.buy_pick
+        ),
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+/// Price confirmation before any money moves.
+pub fn keybuy_confirm_card(
+    alias: &str,
+    title: &str,
+    offer: &str,
+    period: &str,
+    price: Option<f64>,
+    lang: BotUiLanguage,
+) -> AgentsPage {
+    let k = config_texts(lang);
+    let price = price.map_or_else(|| k.buy_price_unknown.to_string(), |p| format!("${p:.2}"));
+    AgentsPage {
+        text: format!(
+            "{} <b>{}</b>\n\n<b>{}</b> · {} · {}\n\n{}",
+            k.buy_title,
+            html_escape(alias),
+            html_escape(title),
+            period_label(&k, period),
+            price,
+            k.buy_confirm
+        ),
+        keyboard: serde_json::json!({ "inline_keyboard": [
+            [{ "text": k.btn_buy_confirm, "callback_data": cb(&format!("kmb:{alias}:{offer}:{period}")) }],
+            [{ "text": k.back, "callback_data": cb(&format!("kms:{alias}")) }],
+        ] }),
+    }
+}
+
+pub fn ack_key_buying(lang: BotUiLanguage) -> String {
+    config_texts(lang).buying.to_string()
+}
+
+pub fn ack_key_bought(lang: BotUiLanguage) -> String {
+    config_texts(lang).ack_bought.to_string()
+}
+
+pub fn manager_title(lang: BotUiLanguage) -> &'static str {
+    config_texts(lang).role_manager
 }
 
 pub fn prompt_provider_key(alias: &str, lang: BotUiLanguage) -> AgentsPage {

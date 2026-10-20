@@ -44,8 +44,32 @@ pub fn sanitize_skill_slug(raw: &str) -> String {
     }
 }
 
-/// Load skills authored under `workspace/skills/` (user workspace only).
+/// Skills every workspace starts with: `(directory, SKILL.md)`. The first one
+/// teaches the agent to author further skills and doubles as their template.
+const DEFAULT_SKILLS: &[(&str, &str)] = &[(
+    "create-skill",
+    include_str!("knopka_defaults/create-skill.md"),
+)];
+
+/// Write the default skills into `workspace/skills/` when their `SKILL.md` is
+/// missing. Existing files are never touched, so user edits survive.
+pub fn ensure_default_skills(workspace_dir: &Path) {
+    for (dir, body) in DEFAULT_SKILLS {
+        let skill_dir = workspace_dir.join("skills").join(dir);
+        let manifest = skill_dir.join("SKILL.md");
+        if manifest.exists() {
+            continue;
+        }
+        if std::fs::create_dir_all(&skill_dir).is_ok() {
+            let _ = std::fs::write(&manifest, body);
+        }
+    }
+}
+
+/// Load skills authored under `workspace/skills/` (user workspace only),
+/// seeding the default skills first.
 pub fn load_user_workspace_skills(workspace_dir: &Path, allow_scripts: bool) -> Vec<Skill> {
+    ensure_default_skills(workspace_dir);
     let skills_dir = workspace_dir.join("skills");
     load_skills_from_directory(&skills_dir, allow_scripts).0
 }
@@ -336,5 +360,26 @@ mod tests {
         let rows = page.keyboard["inline_keyboard"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][0]["callback_data"], "knopka:help");
+    }
+
+    #[test]
+    fn default_create_skill_is_seeded_once_and_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = load_user_workspace_skills(dir.path(), false);
+        let found = find_skill_by_slug(&skills, "create_skill").expect("default skill");
+        assert!(found.description.contains("Create a new skill"));
+
+        let manifest = dir.path().join("skills/create-skill/SKILL.md");
+        std::fs::write(
+            &manifest,
+            "---\nname: create-skill\ndescription: custom\n---\n# x\n",
+        )
+        .unwrap();
+        ensure_default_skills(dir.path());
+        assert!(
+            std::fs::read_to_string(&manifest)
+                .unwrap()
+                .contains("custom")
+        );
     }
 }

@@ -1856,6 +1856,165 @@ impl TelegramChannel {
             .await;
     }
 
+    /// Replace an approval prompt with its original text plus the verdict and
+    /// no keyboard. Falls back to just removing the keyboard when the text edit
+    /// is rejected.
+    async fn finalize_approval_message(&self, cb: &serde_json::Value, verdict: &str) {
+        let Some(message) = cb.get("message") else {
+            return;
+        };
+        let Some(chat_id) = message
+            .get("chat")
+            .and_then(|c| c.get("id"))
+            .and_then(serde_json::Value::as_i64)
+        else {
+            return;
+        };
+        let Some(message_id) = message
+            .get("message_id")
+            .and_then(serde_json::Value::as_i64)
+        else {
+            return;
+        };
+        let who = cb
+            .get("from")
+            .and_then(|f| {
+                f.get("username")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|u| format!("@{u}"))
+                    .or_else(|| {
+                        f.get("first_name")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_string)
+                    })
+            })
+            .map(|w| format!(" — {w}"))
+            .unwrap_or_default();
+        let original = message
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("🔧 Tool approval required");
+        // The prompt ends with the "Tap a button below:" call to action, which
+        // is stale once a choice is made.
+        let original = original
+            .trim_end()
+            .trim_end_matches("Tap a button below:")
+            .trim_end();
+        let edit = serde_json::json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": format!("{original}\n\n{verdict}{who}"),
+            "reply_markup": { "inline_keyboard": [] },
+        });
+        let ok = matches!(
+            self.http_client()
+                .post(self.api_url("editMessageText"))
+                .json(&edit)
+                .send()
+                .await,
+            Ok(r) if r.status().is_success()
+        );
+        if !ok {
+            let _ = self
+                .http_client()
+                .post(self.api_url("editMessageReplyMarkup"))
+                .json(&serde_json::json!({
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "reply_markup": { "inline_keyboard": [] },
+                }))
+                .send()
+                .await;
+        }
+    }
+
+    /// Issue an AIWorkers key (charged to the agent balance — the operator
+    /// confirmed the price on the previous card) and pin it to `agent` as an
+    /// entry of its own, leaving the host's main key untouched.
+    async fn buy_and_pin_key(
+        &self,
+        agent: &str,
+        offer: &str,
+        period: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+    ) {
+        use neuro_runtime::aiworkers_onboard as aw;
+        let lang = self.resolve_ui_language();
+        let fail = |text: String| async move {
+            self.send_ops_text(
+                chat_id,
+                thread_id,
+                &format!("⚠️ {}", Self::escape_html(&text)),
+            )
+            .await;
+        };
+        let Some(persist) = self.persist.as_ref() else {
+            return;
+        };
+        if !matches!(period, "week" | "month") {
+            return fail("Unsupported period".into()).await;
+        }
+        let Some(parent) = aw::credentials_path()
+            .ok()
+            .map(|p| aw::load_credentials(&p))
+            .and_then(|c| aw::parent_token(&c))
+        else {
+            return fail("AIWorkers is not paired on this host — run `neuro onboard`.".into())
+                .await;
+        };
+        let (role, plan) = if let Some(plan_id) = offer.strip_prefix("p.") {
+            let plans = aw::plan_catalog().await.unwrap_or_default();
+            match plans.into_iter().find(|p| p.id == plan_id) {
+                Some(p) => (p.role, p.id),
+                None => return fail("Plan not found".into()).await,
+            }
+        } else if let Some(role) = offer.strip_prefix("r.") {
+            (role.to_string(), String::new())
+        } else {
+            return fail("Unknown offer".into()).await;
+        };
+        let issued = match aw::issue_key(&parent, &role, &plan, period).await {
+            Ok(k) => k,
+            Err(e) => {
+                return fail(neuro_runtime::security::scrub(&format!("{e:#}"))).await;
+            }
+        };
+        let model = aw::key_profile(&issued.key)
+            .await
+            .ok()
+            .and_then(|p| p.default_model());
+        let mut config = persist.write().clone();
+        match neuro_runtime::ops::connect_provider_api_key(
+            &mut config,
+            agent,
+            Some(neuro_runtime::ops::DEFAULT_TWA_PROVIDER_FAMILY),
+            Some(agent),
+            &issued.key,
+            model.as_deref(),
+        )
+        .await
+        {
+            Ok(_) => {
+                *persist.write() = config;
+                self.send_ops_text(chat_id, thread_id, &neuro_runtime::agents_ui::ack_key_bought(lang))
+                    .await;
+                self.show_keymodel_page(chat_id, thread_id, 0, agent).await;
+            }
+            Err(e) => {
+                // The gateway shows the key once, so say exactly which one was
+                // bought instead of silently losing it.
+                fail(format!(
+                    "Key {}… ({}) was issued but could not be pinned: {}. Find it in the AIWorkers Mini App.",
+                    issued.prefix,
+                    issued.alias,
+                    neuro_runtime::security::scrub(&format!("{e:#}"))
+                ))
+                .await;
+            }
+        }
+    }
+
     /// Render the Config tab for `agent`, fields resolved live from config.
     async fn show_config_page(
         &self,
@@ -5762,6 +5921,60 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
                     .await;
             }
+            AgentsAction::KeyBuyMenu(alias) => {
+                answer("OK").await;
+                let plans = neuro_runtime::aiworkers_onboard::plan_catalog()
+                    .await
+                    .unwrap_or_default();
+                let page = agents_ui::keybuy_menu_card(&alias, &plans, lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::KeyBuyConfirm {
+                alias,
+                offer,
+                period,
+            } => {
+                answer("OK").await;
+                let (title, price) = if let Some(plan_id) = offer.strip_prefix("p.") {
+                    let plans = neuro_runtime::aiworkers_onboard::plan_catalog()
+                        .await
+                        .unwrap_or_default();
+                    let Some(plan) = plans.into_iter().find(|p| p.id == plan_id) else {
+                        self.send_ops_text(&chat_id, thread_id.as_deref(), "⚠️ Plan not found")
+                            .await;
+                        return true;
+                    };
+                    let price = plan.price(&period);
+                    (plan.label, price)
+                } else {
+                    (agents_ui::manager_title(lang).to_string(), None)
+                };
+                let page =
+                    agents_ui::keybuy_confirm_card(&alias, &title, &offer, &period, price, lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::KeyBuy {
+                alias,
+                offer,
+                period,
+            } => {
+                answer("…").await;
+                // Drop the confirm keyboard first so a double tap cannot buy twice.
+                self.show_agents_page(
+                    &chat_id,
+                    thread_id.as_deref(),
+                    message_id,
+                    &neuro_runtime::agents_ui::AgentsPage {
+                        text: agents_ui::ack_key_buying(lang),
+                        keyboard: serde_json::json!({ "inline_keyboard": [] }),
+                    },
+                )
+                .await;
+                self.buy_and_pin_key(&alias, &offer, &period, &chat_id, thread_id.as_deref())
+                    .await;
+            }
             AgentsAction::McpEnable(alias) => {
                 answer("…").await;
                 let mut config = persist.write().clone();
@@ -8596,12 +8809,25 @@ Ensure only one `neuro` process is using this bot token."
                                 }
                             };
 
+                            let mut delivered = false;
                             if let Some(resp) = response
                                 && let Some(sender) =
                                     self.pending_approvals.lock().await.remove(approval_id)
                             {
                                 let _ = sender.send(resp);
+                                delivered = true;
                             }
+
+                            // Drop the buttons and record which choice was made,
+                            // so the prompt never looks undecided after a tap.
+                            let verdict = match (action, delivered) {
+                                (_, false) => "⌛ Already handled or expired",
+                                ("approve", _) => "✅ Approved",
+                                ("always", _) => "✅✅ Always approved",
+                                ("deny", _) => "❌ Denied",
+                                _ => "⚠️ Unknown action",
+                            };
+                            self.finalize_approval_message(cb, verdict).await;
 
                             // Answer the callback query to dismiss the spinner.
                             let answer_text = match action {

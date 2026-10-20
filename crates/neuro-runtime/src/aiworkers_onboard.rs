@@ -307,18 +307,27 @@ pub async fn role_price(role: &str) -> Result<RolePrice> {
     })
 }
 
-/// Buy and store an LLM key. **Charges the agent balance** — callers must have
-/// confirmed with the human first. Returns `(prefix, alias)`.
-pub async fn issue_llm_key(
-    path: &std::path::Path,
-    parent: &str,
-    role: &str,
-    period: &str,
-) -> Result<(String, String)> {
+/// A freshly issued child key. `key` is shown by the gateway once.
+#[derive(Debug, Clone)]
+pub struct IssuedKey {
+    pub key: String,
+    pub prefix: String,
+    pub alias: String,
+}
+
+/// Buy an LLM key **without** touching `credentials.json` (so it can be pinned
+/// to one agent). **Charges the agent balance** — callers must have confirmed
+/// with the human first. `plan` is required for subscription roles and empty
+/// for plain ones.
+pub async fn issue_key(parent: &str, role: &str, plan: &str, period: &str) -> Result<IssuedKey> {
+    let mut body = serde_json::json!({ "role": role, "period": period });
+    if !plan.is_empty() {
+        body["plan"] = Value::String(plan.to_string());
+    }
     let resp = client()?
         .post(format!("{}/api/mcp/ai-keys/issue", api_base()))
         .bearer_auth(parent)
-        .json(&serde_json::json!({ "role": role, "period": period }))
+        .json(&body)
         .send()
         .await
         .context("key issue request failed")?;
@@ -329,16 +338,93 @@ pub async fn issue_llm_key(
         let msg = data.get("message").and_then(Value::as_str).unwrap_or("");
         bail!("key issue refused (HTTP {status}) {code} {msg}");
     }
-    let key = data
-        .get("key")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .ok_or_else(|| anyhow!("key issue returned no key"))?;
-    let alias = data.get("key_alias").and_then(Value::as_str).unwrap_or("");
-    let prefix = data.get("prefix").and_then(Value::as_str).unwrap_or("");
-    store_llm_key(path, key, alias, prefix)?;
-    Ok((prefix.to_string(), alias.to_string()))
+    let text = |name: &str| data.get(name).and_then(Value::as_str).unwrap_or("");
+    let key = text("key").trim();
+    if key.is_empty() {
+        bail!("key issue returned no key");
+    }
+    Ok(IssuedKey {
+        key: key.to_string(),
+        prefix: text("prefix").to_string(),
+        alias: text("key_alias").to_string(),
+    })
+}
+
+/// Buy and store an LLM key as the host's main key. **Charges the agent
+/// balance** — callers must have confirmed with the human first. Returns
+/// `(prefix, alias)`.
+pub async fn issue_llm_key(
+    path: &std::path::Path,
+    parent: &str,
+    role: &str,
+    period: &str,
+) -> Result<(String, String)> {
+    let issued = issue_key(parent, role, "", period).await?;
+    store_llm_key(path, &issued.key, &issued.alias, &issued.prefix)?;
+    Ok((issued.prefix, issued.alias))
+}
+
+/// One purchasable subscription plan from the public catalog.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanOffer {
+    pub id: String,
+    pub role: String,
+    pub label: String,
+    pub week: Option<f64>,
+    pub month: Option<f64>,
+}
+
+impl PlanOffer {
+    /// Price for `period` (`week` | `month`), if the catalog has one.
+    #[must_use]
+    pub fn price(&self, period: &str) -> Option<f64> {
+        match period {
+            "week" => self.week,
+            "month" => self.month,
+            _ => None,
+        }
+    }
+}
+
+fn parse_plans(data: &Value) -> Vec<PlanOffer> {
+    data.get("plans")
+        .and_then(Value::as_array)
+        .map(|plans| {
+            plans
+                .iter()
+                .filter_map(|p| {
+                    let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("");
+                    let id = text("id");
+                    let role = text("role");
+                    if id.is_empty() || role.is_empty() {
+                        return None;
+                    }
+                    let price = |k: &str| {
+                        p.get("prices").and_then(|x| x.get(k)).and_then(Value::as_f64)
+                    };
+                    Some(PlanOffer {
+                        id: id.to_string(),
+                        role: role.to_string(),
+                        label: format!("{} {}", text("provider"), text("plan")).trim().to_string(),
+                        week: price("week"),
+                        month: price("month"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Fetch the public plan catalog (`GET /key/roles`).
+pub async fn plan_catalog() -> Result<Vec<PlanOffer>> {
+    let data: Value = client()?
+        .get(format!("{}/key/roles", llm_base()))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(parse_plans(&data))
 }
 
 /// Fetch the wallet's main key (`POST /api/mcp/ai-keys/wallet/key`, parent
@@ -845,5 +931,18 @@ mod tests {
                 "{key} left a placeable unresolved: {out}"
             );
         }
+    }
+
+    #[test]
+    fn plans_parse_from_catalog() {
+        let plans = parse_plans(&serde_json::json!({"plans": [
+            {"id": "chatgpt-go", "provider": "OpenAI", "role": "chatgpt", "plan": "Go",
+             "prices": {"week": 2.33, "month": 8.0}},
+            {"id": "", "role": "x"}
+        ]}));
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].label, "OpenAI Go");
+        assert_eq!(plans[0].price("month"), Some(8.0));
+        assert_eq!(plans[0].price("year"), None);
     }
 }
