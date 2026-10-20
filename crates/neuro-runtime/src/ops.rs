@@ -3019,8 +3019,7 @@ pub async fn connect_provider_api_key(
 /// One editable `agents.<alias>.<field>` value for the profile «Config» tab.
 #[derive(Debug, Clone)]
 pub struct AgentConfigField {
-    /// Field name relative to `agents.<alias>.` (as `prop_fields`, may be
-    /// one nested level such as `memory.backend`).
+    /// Field name relative to `agents.<alias>.` (one of `AGENT_CONFIG_BASICS`).
     pub field: String,
     /// Current value for display; `<unset>`-style when absent.
     pub display: String,
@@ -3030,7 +3029,21 @@ pub struct AgentConfigField {
     pub description: String,
 }
 
-/// Scalar, non-secret fields of `agents.<agent>`, resolved live from the
+/// The everyday `agents.<alias>.*` fields the Config tab exposes. Channels,
+/// model providers, delegation, workspace, identity and A2A stay out of the
+/// chat UI (providers live under «Key & model», policy under «Security»).
+const AGENT_CONFIG_BASICS: &[&str] = &[
+    "enabled",
+    "skill_bundles",
+    "knowledge_bundles",
+    "mcp_bundles",
+    "cron_jobs",
+    "tts_provider",
+    "transcription_provider",
+    "memory.backend",
+];
+
+/// Basic, non-secret fields of `agents.<agent>`, resolved live from the
 /// config (nothing cached). Unset optional fields are included so the operator
 /// can add values, not only edit existing ones.
 #[must_use]
@@ -3043,7 +3056,7 @@ pub fn agent_config_fields(config: &Config, agent: &str) -> Vec<AgentConfigField
         .filter(|f| !f.is_secret && !f.derived_from_secret)
         .filter_map(|f| {
             let field = f.name.strip_prefix(&prefix)?;
-            if field.is_empty() {
+            if !AGENT_CONFIG_BASICS.contains(&field) {
                 return None;
             }
             if !matches!(
@@ -3098,6 +3111,258 @@ pub async fn set_agent_config_value(
         .context("failed to persist agent config")?;
     *config = next;
     Ok(())
+}
+
+// ── Agent security (risk profile) ────────────────────────────────────────────
+
+/// Boolean policy switches on the agent's risk profile: `(callback key, field)`.
+pub const SECURITY_BOOLS: &[(&str, &str)] = &[
+    ("ws", "workspace_only"),
+    ("med", "require_approval_for_medium_risk"),
+    ("hi", "block_high_risk_commands"),
+];
+
+/// Editable policy lists on the risk profile: `(callback key, field)`.
+/// `allowed_commands` is the shell allowlist; the others narrow or gate it
+/// (`excluded_tools` blocks tools, `forbidden_paths` blocks paths,
+/// `always_ask` forces approval, `auto_approve` skips it).
+pub const SECURITY_LISTS: &[(&str, &str)] = &[
+    ("cmd", "allowed_commands"),
+    ("path", "forbidden_paths"),
+    ("tool", "excluded_tools"),
+    ("ask", "always_ask"),
+    ("auto", "auto_approve"),
+];
+
+fn security_bool_field(key: &str) -> Option<&'static str> {
+    SECURITY_BOOLS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, f)| *f)
+}
+
+fn security_list_field(key: &str) -> Option<&'static str> {
+    SECURITY_LISTS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, f)| *f)
+}
+
+/// Autonomy levels as written in config, least to most permissive.
+#[must_use]
+pub fn autonomy_levels() -> Vec<String> {
+    use neuro_config::autonomy::AutonomyLevel;
+    [
+        AutonomyLevel::ReadOnly,
+        AutonomyLevel::Supervised,
+        AutonomyLevel::Full,
+    ]
+    .iter()
+    .filter_map(|l| serde_json::to_value(l).ok())
+    .filter_map(|v| v.as_str().map(str::to_string))
+    .collect()
+}
+
+/// Name of the risk profile the agent resolves to (`default` when unset).
+#[must_use]
+pub fn agent_risk_profile(config: &Config, agent: &str) -> String {
+    config
+        .agents
+        .get(agent)
+        .map(|a| a.risk_profile.to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string())
+}
+
+/// Live snapshot of the agent's policy for the «Security» page.
+#[derive(Debug, Clone)]
+pub struct SecurityView {
+    pub profile: String,
+    /// Other agents that resolve to the same profile (edits affect them too).
+    pub shared_with: Vec<String>,
+    pub level: String,
+    /// `(callback key, field, value)` per boolean switch.
+    pub bools: Vec<(&'static str, &'static str, bool)>,
+    /// `(callback key, field, item count)` per list.
+    pub list_counts: Vec<(&'static str, &'static str, usize)>,
+}
+
+fn risk_profile_or_default(
+    config: &Config,
+    profile: &str,
+) -> neuro_config::schema::RiskProfileConfig {
+    config
+        .risk_profiles
+        .get(profile)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn security_list_items(p: &neuro_config::schema::RiskProfileConfig, field: &str) -> Vec<String> {
+    match field {
+        "allowed_commands" => p.allowed_commands.clone(),
+        "forbidden_paths" => p.forbidden_paths.clone(),
+        "excluded_tools" => p.excluded_tools.clone(),
+        "always_ask" => p.always_ask.clone(),
+        "auto_approve" => p.auto_approve.clone(),
+        _ => Vec::new(),
+    }
+}
+
+#[must_use]
+pub fn security_view(config: &Config, agent: &str) -> SecurityView {
+    let profile = agent_risk_profile(config, agent);
+    let p = risk_profile_or_default(config, &profile);
+    let mut shared_with: Vec<String> = config
+        .agents
+        .keys()
+        .filter(|name| name.as_str() != agent && agent_risk_profile(config, name) == profile)
+        .cloned()
+        .collect();
+    shared_with.sort();
+    let bool_value = |field: &str| match field {
+        "workspace_only" => p.workspace_only,
+        "require_approval_for_medium_risk" => p.require_approval_for_medium_risk,
+        _ => p.block_high_risk_commands,
+    };
+    SecurityView {
+        level: serde_json::to_value(p.level)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default(),
+        bools: SECURITY_BOOLS
+            .iter()
+            .map(|(k, f)| (*k, *f, bool_value(f)))
+            .collect(),
+        list_counts: SECURITY_LISTS
+            .iter()
+            .map(|(k, f)| (*k, *f, security_list_items(&p, f).len()))
+            .collect(),
+        profile,
+        shared_with,
+    }
+}
+
+/// Items of the policy list behind callback key `key`.
+pub fn security_list(config: &Config, agent: &str, key: &str) -> Result<Vec<String>> {
+    let field = security_list_field(key).context("unknown policy list")?;
+    let profile = agent_risk_profile(config, agent);
+    Ok(security_list_items(
+        &risk_profile_or_default(config, &profile),
+        field,
+    ))
+}
+
+/// Whether applying `value` to switch `key` lowers protection (the UI asks for
+/// a second tap first). `key == "level"` takes a level name.
+#[must_use]
+pub fn security_change_is_risky(key: &str, value: &str) -> bool {
+    match key {
+        "level" => value == "full",
+        "ws" | "med" | "hi" => value == "false",
+        _ => false,
+    }
+}
+
+/// Write one `risk_profiles.<profile>.<field>`, validate, persist, commit.
+async fn set_risk_profile_prop(
+    config: &mut Config,
+    agent: &str,
+    field: &str,
+    value: &str,
+) -> Result<()> {
+    if !config.agents.contains_key(agent) {
+        bail!("agent '{agent}' does not exist");
+    }
+    let profile = agent_risk_profile(config, agent);
+    let mut next = config.clone();
+    if !next.risk_profiles.contains_key(&profile) {
+        neuro_config::alias_refs::create_map_key_checked(&mut next, "risk_profiles", &profile)
+            .map_err(|e| anyhow::Error::msg(e.to_string()))?;
+    }
+    next.set_prop_persistent(&format!("risk_profiles.{profile}.{field}"), value)
+        .with_context(|| format!("invalid value for '{field}'"))?;
+    next.validate().context("config would be invalid")?;
+    next.save_dirty()
+        .await
+        .context("failed to persist security settings")?;
+    *config = next;
+    Ok(())
+}
+
+/// Set the autonomy level (`key == "level"`) or one boolean switch.
+pub async fn set_security_value(
+    config: &mut Config,
+    agent: &str,
+    key: &str,
+    value: &str,
+) -> Result<()> {
+    if key == "level" {
+        if !autonomy_levels().iter().any(|l| l == value) {
+            bail!("unknown autonomy level '{value}'");
+        }
+        return set_risk_profile_prop(config, agent, "level", value).await;
+    }
+    let field = security_bool_field(key).context("unknown security switch")?;
+    if value != "true" && value != "false" {
+        bail!("value must be true or false");
+    }
+    set_risk_profile_prop(config, agent, field, value).await
+}
+
+fn clean_policy_item(raw: &str) -> Option<String> {
+    let item = raw.trim();
+    (!item.is_empty() && item.len() <= 200 && !item.contains(char::is_whitespace))
+        .then(|| item.to_string())
+}
+
+/// Append comma- or newline-separated items to a policy list (duplicates are
+/// skipped). Returns how many were added.
+pub async fn security_list_add(
+    config: &mut Config,
+    agent: &str,
+    key: &str,
+    raw: &str,
+) -> Result<usize> {
+    let field = security_list_field(key).context("unknown policy list")?;
+    let mut items = security_list(config, agent, key)?;
+    let before = items.len();
+    for piece in raw.split([',', '\n']) {
+        if piece.trim().is_empty() {
+            continue;
+        }
+        let Some(item) = clean_policy_item(piece) else {
+            bail!(
+                "'{}' is not a valid entry (no spaces, ≤200 chars)",
+                piece.trim()
+            );
+        };
+        if !items.contains(&item) {
+            items.push(item);
+        }
+    }
+    let added = items.len() - before;
+    if added > 0 {
+        set_risk_profile_prop(config, agent, field, &items.join(",")).await?;
+    }
+    Ok(added)
+}
+
+/// Remove the item at `idx` from a policy list; returns the removed item.
+pub async fn security_list_remove(
+    config: &mut Config,
+    agent: &str,
+    key: &str,
+    idx: usize,
+) -> Result<String> {
+    let field = security_list_field(key).context("unknown policy list")?;
+    let mut items = security_list(config, agent, key)?;
+    if idx >= items.len() {
+        bail!("that entry no longer exists");
+    }
+    let removed = items.remove(idx);
+    set_risk_profile_prop(config, agent, field, &items.join(",")).await?;
+    Ok(removed)
 }
 
 /// A provider entry that holds an API key, for the «Key & model» picker.
@@ -4832,6 +5097,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_security_edits_risk_profile_lists_and_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.data_dir = dir.path().join("data");
+        config.config_path = dir.path().join("config.toml");
+        neuro_config::alias_refs::create_map_key_checked(&mut config, "agents", "bob").unwrap();
+        connect_provider_api_key(
+            &mut config,
+            "bob",
+            Some("aiworkers"),
+            Some("bob"),
+            "sk-test-12345678",
+            Some("m1"),
+        )
+        .await
+        .unwrap();
+
+        neuro_config::alias_refs::create_map_key_checked(&mut config, "risk_profiles", "default")
+            .unwrap();
+        config
+            .set_prop_persistent("agents.bob.risk_profile", "default")
+            .unwrap();
+
+        let view = security_view(&config, "bob");
+        assert_eq!(view.profile, "default");
+        assert_eq!(view.level, "supervised");
+
+        let before = security_list(&config, "bob", "cmd").unwrap().len();
+        assert_eq!(
+            security_list_add(&mut config, "bob", "cmd", "zzcmd, zzcmd2")
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            security_list_add(&mut config, "bob", "cmd", "zzcmd")
+                .await
+                .unwrap(),
+            0
+        );
+        let list = security_list(&config, "bob", "cmd").unwrap();
+        assert_eq!(list.len(), before + 2);
+        let idx = list.iter().position(|c| c == "zzcmd").unwrap();
+        assert_eq!(
+            security_list_remove(&mut config, "bob", "cmd", idx)
+                .await
+                .unwrap(),
+            "zzcmd"
+        );
+        assert!(
+            security_list_add(&mut config, "bob", "cmd", "has space")
+                .await
+                .is_err()
+        );
+
+        set_security_value(&mut config, "bob", "level", "full")
+            .await
+            .unwrap();
+        set_security_value(&mut config, "bob", "ws", "false")
+            .await
+            .unwrap();
+        let view = security_view(&config, "bob");
+        assert_eq!(view.level, "full");
+        assert!(view.bools.iter().any(|(k, _, v)| *k == "ws" && !*v));
+        assert!(
+            set_security_value(&mut config, "bob", "level", "root")
+                .await
+                .is_err()
+        );
+        assert!(security_change_is_risky("level", "full"));
+        assert!(!security_change_is_risky("ws", "true"));
+    }
+
+    #[tokio::test]
     async fn agent_config_tab_lists_edits_and_pins() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
@@ -4842,14 +5181,10 @@ mod tests {
         let fields = agent_config_fields(&config, "bob");
         assert!(fields.iter().any(|f| f.field == "enabled"), "{fields:?}");
         assert!(
-            fields.iter().any(|f| f.field == "model_provider"),
-            "{:?}",
-            config
-                .prop_fields()
-                .into_iter()
-                .filter(|f| f.name.starts_with("agents.bob."))
-                .map(|f| (f.name, f.kind))
-                .collect::<Vec<_>>()
+            !fields
+                .iter()
+                .any(|f| f.field == "model_provider" || f.field == "channels"),
+            "advanced fields stay hidden"
         );
         assert!(
             set_agent_config_value(&mut config, "bob", "nope", "x")

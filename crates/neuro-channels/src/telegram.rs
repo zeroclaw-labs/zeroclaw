@@ -1997,8 +1997,12 @@ impl TelegramChannel {
         {
             Ok(_) => {
                 *persist.write() = config;
-                self.send_ops_text(chat_id, thread_id, &neuro_runtime::agents_ui::ack_key_bought(lang))
-                    .await;
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &neuro_runtime::agents_ui::ack_key_bought(lang),
+                )
+                .await;
                 self.show_keymodel_page(chat_id, thread_id, 0, agent).await;
             }
             Err(e) => {
@@ -2010,6 +2014,76 @@ impl TelegramChannel {
                     issued.alias,
                     neuro_runtime::security::scrub(&format!("{e:#}"))
                 ))
+                .await;
+            }
+        }
+    }
+
+    /// Render the Security page, policy resolved live from the risk profile.
+    async fn show_security_page(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        message_id: i64,
+        agent: &str,
+    ) {
+        let Some(persist) = self.persist.as_ref() else {
+            return;
+        };
+        let lang = self.resolve_ui_language();
+        let view = neuro_runtime::ops::security_view(&persist.read(), agent);
+        let page = neuro_runtime::agents_ui::security_card(agent, &view, lang);
+        self.show_agents_page(chat_id, thread_id, message_id, &page)
+            .await;
+    }
+
+    async fn show_security_list(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        message_id: i64,
+        agent: &str,
+        key: &str,
+        page: usize,
+    ) {
+        let Some(persist) = self.persist.as_ref() else {
+            return;
+        };
+        let lang = self.resolve_ui_language();
+        let Ok(items) = neuro_runtime::ops::security_list(&persist.read(), agent, key) else {
+            return;
+        };
+        let page = neuro_runtime::agents_ui::security_list_card(agent, key, &items, page, lang);
+        self.show_agents_page(chat_id, thread_id, message_id, &page)
+            .await;
+    }
+
+    /// Persist a level / switch change, then re-render the Security page.
+    async fn apply_security_value(
+        &self,
+        agent: &str,
+        key: &str,
+        value: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        message_id: i64,
+    ) {
+        let Some(persist) = self.persist.as_ref() else {
+            return;
+        };
+        let mut config = persist.write().clone();
+        match neuro_runtime::ops::set_security_value(&mut config, agent, key, value).await {
+            Ok(()) => {
+                *persist.write() = config;
+                self.show_security_page(chat_id, thread_id, message_id, agent)
+                    .await;
+            }
+            Err(e) => {
+                self.send_ops_text(
+                    chat_id,
+                    thread_id,
+                    &format!("⚠️ {}", Self::escape_html(&format!("{e:#}"))),
+                )
                 .await;
             }
         }
@@ -5975,6 +6049,137 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 self.buy_and_pin_key(&alias, &offer, &period, &chat_id, thread_id.as_deref())
                     .await;
             }
+            AgentsAction::SecurityMenu(alias) => {
+                answer("OK").await;
+                self.pending_agent_wizard.lock().await.remove(&chat_id);
+                self.pending_profile_target
+                    .lock()
+                    .await
+                    .insert(chat_id.clone(), alias.clone());
+                self.show_security_page(&chat_id, thread_id.as_deref(), message_id, &alias)
+                    .await;
+            }
+            AgentsAction::SecurityLevelMenu(alias) => {
+                answer("OK").await;
+                let current = neuro_runtime::ops::security_view(&persist.read(), &alias).level;
+                let page = agents_ui::security_level_card(&alias, &current, lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::SecurityToggle { alias, key } => {
+                answer("OK").await;
+                let current = neuro_runtime::ops::security_view(&persist.read(), &alias)
+                    .bools
+                    .into_iter()
+                    .find(|(k, _, _)| *k == key)
+                    .map(|(_, _, on)| on);
+                let Some(current) = current else {
+                    return true;
+                };
+                let value = if current { "false" } else { "true" };
+                if neuro_runtime::ops::security_change_is_risky(&key, value) {
+                    let page = agents_ui::security_confirm_card(&alias, &key, value, lang);
+                    self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                        .await;
+                } else {
+                    self.apply_security_value(
+                        &alias,
+                        &key,
+                        value,
+                        &chat_id,
+                        thread_id.as_deref(),
+                        message_id,
+                    )
+                    .await;
+                }
+            }
+            AgentsAction::SecuritySet { alias, key, value } => {
+                answer("…").await;
+                // Lowering protection goes through the confirmation card.
+                if neuro_runtime::ops::security_change_is_risky(&key, &value) {
+                    let page = agents_ui::security_confirm_card(&alias, &key, &value, lang);
+                    self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                        .await;
+                } else {
+                    self.apply_security_value(
+                        &alias,
+                        &key,
+                        &value,
+                        &chat_id,
+                        thread_id.as_deref(),
+                        message_id,
+                    )
+                    .await;
+                }
+            }
+            AgentsAction::SecurityApply { alias, key, value } => {
+                answer("…").await;
+                self.apply_security_value(
+                    &alias,
+                    &key,
+                    &value,
+                    &chat_id,
+                    thread_id.as_deref(),
+                    message_id,
+                )
+                .await;
+            }
+            AgentsAction::SecurityList { alias, key, page } => {
+                answer("OK").await;
+                self.pending_agent_wizard.lock().await.remove(&chat_id);
+                self.show_security_list(
+                    &chat_id,
+                    thread_id.as_deref(),
+                    message_id,
+                    &alias,
+                    &key,
+                    page,
+                )
+                .await;
+            }
+            AgentsAction::SecurityRemove { alias, key, idx } => {
+                answer("…").await;
+                let mut config = persist.write().clone();
+                match neuro_runtime::ops::security_list_remove(&mut config, &alias, &key, idx).await
+                {
+                    Ok(removed) => {
+                        *persist.write() = config;
+                        self.send_ops_text(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            &agents_ui::ack_security_removed(&removed, lang),
+                        )
+                        .await;
+                        self.show_security_list(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            message_id,
+                            &alias,
+                            &key,
+                            idx / 8,
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        self.send_ops_text(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            &format!("⚠️ {}", Self::escape_html(&format!("{e:#}"))),
+                        )
+                        .await;
+                    }
+                }
+            }
+            AgentsAction::SecurityAdd { alias, key } => {
+                answer("OK").await;
+                self.pending_agent_wizard.lock().await.insert(
+                    chat_id.clone(),
+                    AgentWizard::config_edit(WizardStep::AwaitSecurityAdd, &alias, &key),
+                );
+                let page = agents_ui::security_add_prompt(&alias, &key, lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
             AgentsAction::McpEnable(alias) => {
                 answer("…").await;
                 let mut config = persist.write().clone();
@@ -6674,6 +6879,41 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                                 .await;
                             }
                         }
+                    }
+                }
+            }
+            WizardStep::AwaitSecurityAdd => {
+                let Some(wizard) = self.pending_agent_wizard.lock().await.remove(chat_id) else {
+                    return;
+                };
+                let (agent, key) = (wizard.draft.target_alias, wizard.draft.config_field);
+                let Some(persist) = self.persist.as_ref() else {
+                    return;
+                };
+                let mut config = persist.write().clone();
+                match neuro_runtime::ops::security_list_add(&mut config, &agent, &key, text).await {
+                    Ok(added) => {
+                        *persist.write() = config;
+                        self.send_ops_text(
+                            chat_id,
+                            thread_id,
+                            &agents_ui::ack_security_added(added, lang),
+                        )
+                        .await;
+                        let items =
+                            neuro_runtime::ops::security_list(&persist.read(), &agent, &key);
+                        if let Ok(items) = items {
+                            let page = agents_ui::security_list_card(&agent, &key, &items, 0, lang);
+                            self.send_agents_page(chat_id, thread_id, &page).await;
+                        }
+                    }
+                    Err(e) => {
+                        self.send_ops_text(
+                            chat_id,
+                            thread_id,
+                            &format!("⚠️ {}", Self::escape_html(&format!("{e:#}"))),
+                        )
+                        .await;
                     }
                 }
             }

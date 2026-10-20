@@ -110,6 +110,38 @@ pub enum AgentsAction {
         offer: String,
         period: String,
     },
+    /// Profile → «Security»: autonomy level, switches and policy lists.
+    SecurityMenu(String),
+    /// Flip one security switch (`ws` | `med` | `hi`); risky flips ask first.
+    SecurityToggle { alias: String, key: String },
+    /// Apply a security value (`level` or a switch) after any confirmation.
+    SecuritySet {
+        alias: String,
+        key: String,
+        value: String,
+    },
+    /// Apply a security value the operator already confirmed.
+    SecurityApply {
+        alias: String,
+        key: String,
+        value: String,
+    },
+    /// Pick the autonomy level.
+    SecurityLevelMenu(String),
+    /// Page `page` of a policy list (`cmd` | `path` | `tool` | `ask` | `auto`).
+    SecurityList {
+        alias: String,
+        key: String,
+        page: usize,
+    },
+    /// Remove the `idx`-th entry of a policy list.
+    SecurityRemove {
+        alias: String,
+        key: String,
+        idx: usize,
+    },
+    /// Add entries to a policy list (sent next, comma-separated).
+    SecurityAdd { alias: String, key: String },
     /// Start the new-agent wizard.
     New,
     /// New-agent kind: own Telegram bot (bind, no activate).
@@ -178,6 +210,8 @@ pub enum WizardStep {
     AwaitProviderKey,
     /// Key & model: the model id for the pinned provider entry.
     AwaitProviderModel,
+    /// Security: entries for the policy list named by `draft.config_field`.
+    AwaitSecurityAdd,
 }
 
 impl WizardStep {
@@ -198,6 +232,7 @@ impl WizardStep {
                 | WizardStep::AwaitConfigAdd
                 | WizardStep::AwaitProviderKey
                 | WizardStep::AwaitProviderModel
+                | WizardStep::AwaitSecurityAdd
         )
     }
 
@@ -352,6 +387,46 @@ pub fn parse_agents_callback(data: &str) -> Option<AgentsAction> {
         "km" if !arg.is_empty() => Some(AgentsAction::KeyModel(arg.to_string())),
         "kmk" if !arg.is_empty() => Some(AgentsAction::KeyNew(arg.to_string())),
         "kmm" if !arg.is_empty() => Some(AgentsAction::KeyModelSet(arg.to_string())),
+        "sec" if !arg.is_empty() => Some(AgentsAction::SecurityMenu(arg.to_string())),
+        "secv" if !arg.is_empty() => Some(AgentsAction::SecurityLevelMenu(arg.to_string())),
+        "secb" | "seca" => {
+            let (alias, key) = arg.split_once(':')?;
+            if alias.is_empty() || key.is_empty() {
+                return None;
+            }
+            let (alias, key) = (alias.to_string(), key.to_string());
+            Some(if kind == "secb" {
+                AgentsAction::SecurityToggle { alias, key }
+            } else {
+                AgentsAction::SecurityAdd { alias, key }
+            })
+        }
+        "secy" | "secz" => {
+            let mut parts = arg.splitn(3, ':');
+            let alias = parts.next().filter(|s| !s.is_empty())?.to_string();
+            let key = parts.next().filter(|s| !s.is_empty())?.to_string();
+            let value = parts.next().filter(|s| !s.is_empty())?.to_string();
+            Some(if kind == "secy" {
+                AgentsAction::SecuritySet { alias, key, value }
+            } else {
+                AgentsAction::SecurityApply { alias, key, value }
+            })
+        }
+        "secl" | "secr" => {
+            let mut parts = arg.splitn(3, ':');
+            let alias = parts.next().filter(|s| !s.is_empty())?.to_string();
+            let key = parts.next().filter(|s| !s.is_empty())?.to_string();
+            let n: usize = parts.next()?.parse().ok()?;
+            Some(if kind == "secl" {
+                AgentsAction::SecurityList {
+                    alias,
+                    key,
+                    page: n,
+                }
+            } else {
+                AgentsAction::SecurityRemove { alias, key, idx: n }
+            })
+        }
         "kms" if !arg.is_empty() => Some(AgentsAction::KeyBuyMenu(arg.to_string())),
         "kmc" | "kmb" => {
             let mut parts = arg.splitn(3, ':');
@@ -1462,6 +1537,10 @@ pub fn profile_card_for(
             "callback_data": cb(&format!("km:{active_alias}")),
         }),
     ]);
+    rows.push(vec![serde_json::json!({
+        "text": security_texts(lang).btn,
+        "callback_data": cb(&format!("sec:{active_alias}")),
+    })]);
     if mcp_granted {
         rows.push(vec![serde_json::json!({
             "text": l.btn_mcp,
@@ -1902,6 +1981,384 @@ pub fn keymodel_card(
         text,
         keyboard: serde_json::json!({ "inline_keyboard": rows }),
     }
+}
+
+// ── Security page (risk profile) ─────────────────────────────────────────────
+
+const SECURITY_PAGE_SIZE: usize = 8;
+
+struct SecurityTexts {
+    btn: &'static str,
+    title: &'static str,
+    profile: &'static str,
+    shared: &'static str,
+    level: &'static str,
+    level_pick: &'static str,
+    on: &'static str,
+    off: &'static str,
+    /// `(key, label)` for `ws` / `med` / `hi`.
+    switches: [(&'static str, &'static str); 3],
+    /// `(key, label)` for `cmd` / `path` / `tool` / `ask` / `auto`.
+    lists: [(&'static str, &'static str); 5],
+    list_hint: &'static str,
+    list_empty: &'static str,
+    btn_add: &'static str,
+    add_prompt: &'static str,
+    confirm: &'static str,
+    btn_confirm: &'static str,
+    back: &'static str,
+    back_security: &'static str,
+    /// `(level, description)`.
+    levels: [(&'static str, &'static str); 3],
+    added: &'static str,
+    removed: &'static str,
+    saved: &'static str,
+}
+
+fn security_texts(lang: BotUiLanguage) -> SecurityTexts {
+    match lang {
+        BotUiLanguage::Ru => SecurityTexts {
+            btn: "🛡 Безопасность",
+            title: "🛡 <b>Безопасность агента</b>",
+            profile: "Профиль риска",
+            shared: "Профиль общий с агентами",
+            level: "Уровень доступа",
+            level_pick: "Выберите уровень доступа:",
+            on: "вкл",
+            off: "выкл",
+            switches: [
+                ("ws", "Только папка воркспейса"),
+                ("med", "Подтверждать средний риск"),
+                ("hi", "Блок опасных команд"),
+            ],
+            lists: [
+                ("cmd", "✅ Разрешённые команды"),
+                ("path", "⛔ Запрещённые пути"),
+                ("tool", "⛔ Заблокированные инструменты"),
+                ("ask", "❓ Всегда спрашивать"),
+                ("auto", "⚡ Без подтверждения"),
+            ],
+            list_hint: "Нажмите на пункт, чтобы удалить его.",
+            list_empty: "Список пуст.",
+            btn_add: "➕ Добавить",
+            add_prompt: "Пришлите записи следующим сообщением через запятую или с новой строки (без пробелов внутри записи).",
+            confirm: "Это снижает защиту. Применить?",
+            btn_confirm: "⚠️ Да, применить",
+            back: "◀️ К профилю",
+            back_security: "◀️ К безопасности",
+            levels: [
+                ("readonly", "только чтение"),
+                ("supervised", "с подтверждениями"),
+                ("full", "полная автономия"),
+            ],
+            added: "✅ Добавлено:",
+            removed: "🗑 Удалено:",
+            saved: "✅ Сохранено.",
+        },
+        BotUiLanguage::Uk => SecurityTexts {
+            btn: "🛡 Безпека",
+            title: "🛡 <b>Безпека агента</b>",
+            profile: "Профіль ризику",
+            shared: "Профіль спільний з агентами",
+            level: "Рівень доступу",
+            level_pick: "Оберіть рівень доступу:",
+            on: "увімк",
+            off: "вимк",
+            switches: [
+                ("ws", "Лише папка воркспейсу"),
+                ("med", "Підтверджувати середній ризик"),
+                ("hi", "Блок небезпечних команд"),
+            ],
+            lists: [
+                ("cmd", "✅ Дозволені команди"),
+                ("path", "⛔ Заборонені шляхи"),
+                ("tool", "⛔ Заблоковані інструменти"),
+                ("ask", "❓ Завжди питати"),
+                ("auto", "⚡ Без підтвердження"),
+            ],
+            list_hint: "Натисніть на пункт, щоб видалити його.",
+            list_empty: "Список порожній.",
+            btn_add: "➕ Додати",
+            add_prompt: "Надішліть записи наступним повідомленням через кому або з нового рядка (без пробілів усередині запису).",
+            confirm: "Це знижує захист. Застосувати?",
+            btn_confirm: "⚠️ Так, застосувати",
+            back: "◀️ До профілю",
+            back_security: "◀️ До безпеки",
+            levels: [
+                ("readonly", "лише читання"),
+                ("supervised", "з підтвердженнями"),
+                ("full", "повна автономія"),
+            ],
+            added: "✅ Додано:",
+            removed: "🗑 Видалено:",
+            saved: "✅ Збережено.",
+        },
+        BotUiLanguage::En => SecurityTexts {
+            btn: "🛡 Security",
+            title: "🛡 <b>Agent security</b>",
+            profile: "Risk profile",
+            shared: "Profile shared with agents",
+            level: "Access level",
+            level_pick: "Pick the access level:",
+            on: "on",
+            off: "off",
+            switches: [
+                ("ws", "Workspace folder only"),
+                ("med", "Approve medium risk"),
+                ("hi", "Block high-risk commands"),
+            ],
+            lists: [
+                ("cmd", "✅ Allowed commands"),
+                ("path", "⛔ Forbidden paths"),
+                ("tool", "⛔ Blocked tools"),
+                ("ask", "❓ Always ask"),
+                ("auto", "⚡ No approval needed"),
+            ],
+            list_hint: "Tap an entry to remove it.",
+            list_empty: "The list is empty.",
+            btn_add: "➕ Add",
+            add_prompt: "Send the entries as your next message, comma- or newline-separated (no spaces inside an entry).",
+            confirm: "This lowers protection. Apply?",
+            btn_confirm: "⚠️ Yes, apply",
+            back: "◀️ Back to profile",
+            back_security: "◀️ Back to security",
+            levels: [
+                ("readonly", "read-only"),
+                ("supervised", "with approvals"),
+                ("full", "full autonomy"),
+            ],
+            added: "✅ Added:",
+            removed: "🗑 Removed:",
+            saved: "✅ Saved.",
+        },
+    }
+}
+
+fn level_label(t: &SecurityTexts, level: &str) -> String {
+    t.levels
+        .iter()
+        .find(|(l, _)| *l == level)
+        .map_or_else(|| level.to_string(), |(l, d)| format!("{l} — {d}"))
+}
+
+/// Security page: level, switches and the policy lists with their sizes.
+pub fn security_card(
+    alias: &str,
+    view: &crate::ops::SecurityView,
+    lang: BotUiLanguage,
+) -> AgentsPage {
+    let t = security_texts(lang);
+    let mut text = format!(
+        "{} <b>{}</b>\n\n{}: <code>{}</code>",
+        t.title,
+        html_escape(alias),
+        t.profile,
+        html_escape(&view.profile)
+    );
+    if !view.shared_with.is_empty() {
+        text.push_str(&format!(
+            "\n⚠️ {}: {}",
+            t.shared,
+            html_escape(&view.shared_with.join(", "))
+        ));
+    }
+    let mut rows: Vec<Vec<serde_json::Value>> = vec![vec![serde_json::json!({
+        "text": format!("{}: {}", t.level, view.level),
+        "callback_data": cb(&format!("secv:{alias}")),
+    })]];
+    for (key, _field, on) in &view.bools {
+        let label = t
+            .switches
+            .iter()
+            .find(|(k, _)| k == key)
+            .map_or(*key, |(_, l)| *l);
+        rows.push(vec![serde_json::json!({
+            "text": format!("{} {label}: {}", if *on { "🟢" } else { "⚪" }, if *on { t.on } else { t.off }),
+            "callback_data": cb(&format!("secb:{alias}:{key}")),
+        })]);
+    }
+    for (key, _field, count) in &view.list_counts {
+        let label = t
+            .lists
+            .iter()
+            .find(|(k, _)| k == key)
+            .map_or(*key, |(_, l)| *l);
+        rows.push(vec![serde_json::json!({
+            "text": format!("{label} ({count})"),
+            "callback_data": cb(&format!("secl:{alias}:{key}:0")),
+        })]);
+    }
+    rows.push(vec![serde_json::json!({
+        "text": t.back,
+        "callback_data": cb(&format!("editprofile:{alias}")),
+    })]);
+    AgentsPage {
+        text,
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+/// Autonomy level picker.
+pub fn security_level_card(alias: &str, current: &str, lang: BotUiLanguage) -> AgentsPage {
+    let t = security_texts(lang);
+    let mut rows: Vec<Vec<serde_json::Value>> = t
+        .levels
+        .iter()
+        .map(|(level, _)| {
+            let mark = if *level == current { "✅" } else { "▫️" };
+            vec![serde_json::json!({
+                "text": format!("{mark} {}", level_label(&t, level)),
+                "callback_data": cb(&format!("secy:{alias}:level:{level}")),
+            })]
+        })
+        .collect();
+    rows.push(vec![serde_json::json!({
+        "text": t.back_security,
+        "callback_data": cb(&format!("sec:{alias}")),
+    })]);
+    AgentsPage {
+        text: format!(
+            "{} <b>{}</b>\n\n{}",
+            t.title,
+            html_escape(alias),
+            t.level_pick
+        ),
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+/// Second tap before a change that lowers protection.
+pub fn security_confirm_card(
+    alias: &str,
+    key: &str,
+    value: &str,
+    lang: BotUiLanguage,
+) -> AgentsPage {
+    let t = security_texts(lang);
+    let what = if key == "level" {
+        format!(
+            "{}: <b>{}</b>",
+            t.level,
+            html_escape(&level_label(&t, value))
+        )
+    } else {
+        let label = t
+            .switches
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map_or(key, |(_, l)| *l);
+        format!(
+            "{}: <b>{}</b>",
+            html_escape(label),
+            if value == "true" { t.on } else { t.off }
+        )
+    };
+    AgentsPage {
+        text: format!(
+            "{} <b>{}</b>\n\n{what}\n\n{}",
+            t.title,
+            html_escape(alias),
+            t.confirm
+        ),
+        keyboard: serde_json::json!({ "inline_keyboard": [
+            [{ "text": t.btn_confirm, "callback_data": cb(&format!("secz:{alias}:{key}:{value}")) }],
+            [{ "text": t.back_security, "callback_data": cb(&format!("sec:{alias}")) }],
+        ] }),
+    }
+}
+
+/// One page of a policy list; tapping an entry removes it.
+pub fn security_list_card(
+    alias: &str,
+    key: &str,
+    items: &[String],
+    page: usize,
+    lang: BotUiLanguage,
+) -> AgentsPage {
+    let t = security_texts(lang);
+    let label = t
+        .lists
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map_or(key, |(_, l)| *l);
+    let pages = items.len().div_ceil(SECURITY_PAGE_SIZE).max(1);
+    let page = page.min(pages - 1);
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    for (idx, item) in items
+        .iter()
+        .enumerate()
+        .skip(page * SECURITY_PAGE_SIZE)
+        .take(SECURITY_PAGE_SIZE)
+    {
+        rows.push(vec![serde_json::json!({
+            "text": truncate_chars(&format!("🗑 {item}"), 48),
+            "callback_data": cb(&format!("secr:{alias}:{key}:{idx}")),
+        })]);
+    }
+    if pages > 1 {
+        let mut nav = Vec::new();
+        if page > 0 {
+            nav.push(serde_json::json!({
+                "text": "◀️",
+                "callback_data": cb(&format!("secl:{alias}:{key}:{}", page - 1)),
+            }));
+        }
+        if page + 1 < pages {
+            nav.push(serde_json::json!({
+                "text": "▶️",
+                "callback_data": cb(&format!("secl:{alias}:{key}:{}", page + 1)),
+            }));
+        }
+        rows.push(nav);
+    }
+    rows.push(vec![serde_json::json!({
+        "text": t.btn_add,
+        "callback_data": cb(&format!("seca:{alias}:{key}")),
+    })]);
+    rows.push(vec![serde_json::json!({
+        "text": t.back_security,
+        "callback_data": cb(&format!("sec:{alias}")),
+    })]);
+    let hint = if items.is_empty() {
+        t.list_empty
+    } else {
+        t.list_hint
+    };
+    AgentsPage {
+        text: format!(
+            "{label} <b>{}</b> ({}/{})\n\n{hint}",
+            html_escape(alias),
+            page + 1,
+            pages
+        ),
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+pub fn security_add_prompt(alias: &str, key: &str, lang: BotUiLanguage) -> AgentsPage {
+    let t = security_texts(lang);
+    AgentsPage {
+        text: t.add_prompt.to_string(),
+        keyboard: serde_json::json!({ "inline_keyboard": [
+            [{ "text": t.back_security, "callback_data": cb(&format!("secl:{alias}:{key}:0")) }],
+        ] }),
+    }
+}
+
+pub fn ack_security_added(count: usize, lang: BotUiLanguage) -> String {
+    format!("{} {count}", security_texts(lang).added)
+}
+
+pub fn ack_security_removed(item: &str, lang: BotUiLanguage) -> String {
+    format!(
+        "{} <code>{}</code>",
+        security_texts(lang).removed,
+        html_escape(item)
+    )
+}
+
+pub fn ack_security_saved(lang: BotUiLanguage) -> String {
+    security_texts(lang).saved.to_string()
 }
 
 fn period_label(k: &ConfigTexts, period: &str) -> &'static str {
@@ -3642,6 +4099,53 @@ mod tests {
             with.keyboard.to_string().contains("agents:mcp:alpha"),
             "granted agent must expose MCP from the profile card"
         );
+    }
+
+    #[test]
+    fn security_callbacks_parse_and_confirm_card_applies_directly() {
+        assert_eq!(
+            parse_agents_callback("agents:secl:a:cmd:2"),
+            Some(AgentsAction::SecurityList {
+                alias: "a".into(),
+                key: "cmd".into(),
+                page: 2
+            })
+        );
+        assert_eq!(
+            parse_agents_callback("agents:secr:a:cmd:5"),
+            Some(AgentsAction::SecurityRemove {
+                alias: "a".into(),
+                key: "cmd".into(),
+                idx: 5
+            })
+        );
+        assert_eq!(
+            parse_agents_callback("agents:secy:a:level:full"),
+            Some(AgentsAction::SecuritySet {
+                alias: "a".into(),
+                key: "level".into(),
+                value: "full".into()
+            })
+        );
+        assert_eq!(
+            parse_agents_callback("agents:secz:a:ws:false"),
+            Some(AgentsAction::SecurityApply {
+                alias: "a".into(),
+                key: "ws".into(),
+                value: "false".into()
+            })
+        );
+        let confirm = security_confirm_card("a", "ws", "false", BotUiLanguage::En);
+        assert!(
+            confirm
+                .keyboard
+                .to_string()
+                .contains("agents:secz:a:ws:false")
+        );
+        let flat = profile_card_with("a", BotUiLanguage::En, false)
+            .keyboard
+            .to_string();
+        assert!(flat.contains("agents:sec:a"));
     }
 
     #[test]
