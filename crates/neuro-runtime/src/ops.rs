@@ -3014,6 +3014,198 @@ pub async fn connect_provider_api_key(
     Ok(dotted)
 }
 
+// ── Agent config tab ─────────────────────────────────────────────────────────
+
+/// One editable `agents.<alias>.<field>` value for the profile «Config» tab.
+#[derive(Debug, Clone)]
+pub struct AgentConfigField {
+    /// Field name relative to `agents.<alias>.` (as `prop_fields`, may be
+    /// one nested level such as `memory.backend`).
+    pub field: String,
+    /// Current value for display; `<unset>`-style when absent.
+    pub display: String,
+    pub kind: neuro_config::traits::PropKind,
+    /// Valid variants for enum fields, empty otherwise.
+    pub variants: Vec<String>,
+    pub description: String,
+}
+
+/// Scalar, non-secret fields of `agents.<agent>`, resolved live from the
+/// config (nothing cached). Unset optional fields are included so the operator
+/// can add values, not only edit existing ones.
+#[must_use]
+pub fn agent_config_fields(config: &Config, agent: &str) -> Vec<AgentConfigField> {
+    use neuro_config::traits::PropKind;
+    let prefix = format!("agents.{agent}.");
+    let mut out: Vec<AgentConfigField> = config
+        .prop_fields()
+        .into_iter()
+        .filter(|f| !f.is_secret && !f.derived_from_secret)
+        .filter_map(|f| {
+            let field = f.name.strip_prefix(&prefix)?;
+            if field.is_empty() {
+                return None;
+            }
+            if !matches!(
+                f.kind,
+                PropKind::String
+                    | PropKind::Bool
+                    | PropKind::Integer
+                    | PropKind::Float
+                    | PropKind::Enum
+                    | PropKind::AliasRef
+                    | PropKind::StringArray
+            ) {
+                return None;
+            }
+            Some(AgentConfigField {
+                field: field.to_string(),
+                display: f.display_value.clone(),
+                kind: f.kind,
+                variants: f.enum_variants.map(|v| v()).unwrap_or_default(),
+                description: f.description.to_string(),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.field.cmp(&b.field));
+    out
+}
+
+/// Set `agents.<agent>.<field>` (empty value unsets an optional field),
+/// validate the whole config, persist, and only then commit to `config`.
+pub async fn set_agent_config_value(
+    config: &mut Config,
+    agent: &str,
+    field: &str,
+    value: &str,
+) -> Result<()> {
+    if !config.agents.contains_key(agent) {
+        bail!("agent '{agent}' does not exist");
+    }
+    let field = field.trim().replace('-', "_");
+    if !agent_config_fields(config, agent)
+        .iter()
+        .any(|f| f.field == field)
+    {
+        bail!("unknown or non-editable agent field '{field}'");
+    }
+    let mut next = config.clone();
+    next.set_prop_persistent(&format!("agents.{agent}.{field}"), value.trim())
+        .with_context(|| format!("invalid value for '{field}'"))?;
+    next.validate().context("config would be invalid")?;
+    next.save_dirty()
+        .await
+        .context("failed to persist agent config")?;
+    *config = next;
+    Ok(())
+}
+
+/// A provider entry that holds an API key, for the «Key & model» picker.
+#[derive(Debug, Clone)]
+pub struct KeyedProvider {
+    /// Dotted `family.alias` reference.
+    pub reference: String,
+    pub model: String,
+    /// Other agents whose `model_provider` points at the same entry.
+    pub shared_with: Vec<String>,
+}
+
+/// Every provider entry with a stored key, sorted by reference.
+#[must_use]
+pub fn keyed_providers(config: &Config, agent: &str) -> Vec<KeyedProvider> {
+    let mut out: Vec<KeyedProvider> = config
+        .providers
+        .models
+        .iter_entries()
+        .filter(|(_, _, base)| {
+            base.api_key
+                .as_deref()
+                .is_some_and(|k| !k.trim().is_empty())
+        })
+        .map(|(family, alias, base)| {
+            let reference = format!("{family}.{alias}");
+            let mut shared_with: Vec<String> = config
+                .agents
+                .iter()
+                .filter(|(name, a)| {
+                    name.as_str() != agent && a.model_provider.as_str() == reference
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            shared_with.sort();
+            KeyedProvider {
+                reference,
+                model: base.model.clone().unwrap_or_default(),
+                shared_with,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.reference.cmp(&b.reference));
+    out
+}
+
+/// Dotted provider ref the agent resolves to (default when unset).
+#[must_use]
+pub fn agent_provider_ref(config: &Config, agent: &str) -> String {
+    config
+        .agents
+        .get(agent)
+        .map(|a| a.model_provider.to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{DEFAULT_TWA_PROVIDER_FAMILY}.{DEFAULT_TWA_PROVIDER_ALIAS}"))
+}
+
+/// Pin `agent` to an existing keyed provider entry (`family.alias`).
+pub async fn pin_agent_provider(config: &mut Config, agent: &str, reference: &str) -> Result<()> {
+    if !config.agents.contains_key(agent) {
+        bail!("agent '{agent}' does not exist");
+    }
+    let (family, alias) = reference
+        .split_once('.')
+        .context("provider ref must look like <family>.<alias>")?;
+    let has_key = config
+        .providers
+        .models
+        .find(family, alias)
+        .and_then(|b| b.api_key.as_deref())
+        .is_some_and(|k| !k.trim().is_empty());
+    if !has_key {
+        bail!("provider '{reference}' has no API key");
+    }
+    config.set_prop_persistent(&format!("agents.{agent}.model_provider"), reference)?;
+    config
+        .save_dirty()
+        .await
+        .context("failed to persist provider pin")?;
+    Ok(())
+}
+
+/// Set the model id on the provider entry the agent currently resolves to.
+/// Returns the dotted ref that was edited.
+pub async fn set_agent_provider_model(
+    config: &mut Config,
+    agent: &str,
+    model: &str,
+) -> Result<String> {
+    let reference = agent_provider_ref(config, agent);
+    let (family, alias) = reference
+        .split_once('.')
+        .context("agent provider ref is malformed")?;
+    if config.providers.models.find(family, alias).is_none() {
+        bail!("provider '{reference}' is not configured");
+    }
+    let model = model.trim();
+    if model.is_empty() || model.len() > 200 || model.contains(char::is_whitespace) {
+        bail!("model id must be 1–200 characters without spaces");
+    }
+    config.set_prop_persistent(&format!("providers.models.{family}.{alias}.model"), model)?;
+    config
+        .save_dirty()
+        .await
+        .context("failed to persist model")?;
+    Ok(reference)
+}
+
 /// Verify Telegram Mini App `initData` against a bot token (HMAC-SHA256).
 ///
 /// Algorithm: <https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app>
@@ -4637,5 +4829,58 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("unknown model provider family"));
+    }
+
+    #[tokio::test]
+    async fn agent_config_tab_lists_edits_and_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.data_dir = dir.path().join("data");
+        config.config_path = dir.path().join("config.toml");
+        neuro_config::alias_refs::create_map_key_checked(&mut config, "agents", "bob").unwrap();
+
+        let fields = agent_config_fields(&config, "bob");
+        assert!(fields.iter().any(|f| f.field == "enabled"), "{fields:?}");
+        assert!(
+            fields.iter().any(|f| f.field == "model_provider"),
+            "{:?}",
+            config
+                .prop_fields()
+                .into_iter()
+                .filter(|f| f.name.starts_with("agents.bob."))
+                .map(|f| (f.name, f.kind))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            set_agent_config_value(&mut config, "bob", "nope", "x")
+                .await
+                .is_err()
+        );
+        connect_provider_api_key(
+            &mut config,
+            "bob",
+            Some("aiworkers"),
+            Some("bob"),
+            "sk-test-12345678",
+            Some("m1"),
+        )
+        .await
+        .unwrap();
+        set_agent_config_value(&mut config, "bob", "enabled", "false")
+            .await
+            .unwrap();
+        assert!(!config.agents["bob"].enabled);
+
+        assert_eq!(agent_provider_ref(&config, "bob"), "aiworkers.bob");
+        let reference = set_agent_provider_model(&mut config, "bob", "m2")
+            .await
+            .unwrap();
+        assert_eq!(reference, "aiworkers.bob");
+        assert_eq!(keyed_providers(&config, "bob")[0].model, "m2");
+        assert!(
+            pin_agent_provider(&mut config, "bob", "aiworkers.missing")
+                .await
+                .is_err()
+        );
     }
 }

@@ -74,6 +74,28 @@ pub enum AgentsAction {
     /// Ask the operator to paste this server's secret as the next chat
     /// message (fallback when no HTTPS Mini App origin is available).
     McpKey { alias: String, server: String },
+    /// Profile → «Config»: page `n` of the agent's editable fields.
+    ConfigTab { alias: String, page: usize },
+    /// Open one config field for editing (toggle / variant list / text prompt).
+    ConfigEdit { alias: String, field: String },
+    /// Flip a boolean config field.
+    ConfigToggle { alias: String, field: String },
+    /// Pick the `idx`-th variant of an enum config field.
+    ConfigVariant {
+        alias: String,
+        field: String,
+        idx: usize,
+    },
+    /// Add a value: the operator sends `field value` next.
+    ConfigAdd(String),
+    /// Profile → «Key & model» page.
+    KeyModel(String),
+    /// Pin the agent to an existing keyed provider entry.
+    KeyPin { alias: String, reference: String },
+    /// Store a key of its own for this agent (the key is sent next).
+    KeyNew(String),
+    /// Set the model on the agent's pinned provider entry (sent next).
+    KeyModelSet(String),
     /// Start the new-agent wizard.
     New,
     /// New-agent kind: own Telegram bot (bind, no activate).
@@ -134,6 +156,14 @@ pub enum WizardStep {
     AwaitAvatar,
     AwaitAvatarPrompt,
     AwaitBotToken,
+    /// Config tab: the new value for `draft.config_field`.
+    AwaitConfigValue,
+    /// Config tab: `field value` for a field the operator names.
+    AwaitConfigAdd,
+    /// Key & model: an API key of the agent's own.
+    AwaitProviderKey,
+    /// Key & model: the model id for the pinned provider entry.
+    AwaitProviderModel,
 }
 
 impl WizardStep {
@@ -150,6 +180,10 @@ impl WizardStep {
                 | WizardStep::AwaitProfileShort
                 | WizardStep::AwaitAvatarPrompt
                 | WizardStep::AwaitBotToken
+                | WizardStep::AwaitConfigValue
+                | WizardStep::AwaitConfigAdd
+                | WizardStep::AwaitProviderKey
+                | WizardStep::AwaitProviderModel
         )
     }
 
@@ -176,6 +210,8 @@ pub struct NewAgentDraft {
     /// Agent alias that profile edits apply to. Empty = the operator-bot
     /// active agent (list-footer profile flow).
     pub target_alias: String,
+    /// Config tab: the field being edited (in-progress wizard state only).
+    pub config_field: String,
 }
 
 /// Live wizard state stored per chat while onboarding an agent or editing the
@@ -215,6 +251,25 @@ impl AgentWizard {
     }
 }
 
+impl AgentWizard {
+    /// Config / key-and-model wizard awaiting a single value for `field`.
+    #[must_use]
+    pub fn config_edit(
+        step: WizardStep,
+        target_alias: impl Into<String>,
+        field: impl Into<String>,
+    ) -> Self {
+        Self {
+            step,
+            draft: NewAgentDraft {
+                target_alias: target_alias.into(),
+                config_field: field.into(),
+                ..NewAgentDraft::default()
+            },
+        }
+    }
+}
+
 /// Parse an `agents:*` callback into an [`AgentsAction`].
 pub fn parse_agents_callback(data: &str) -> Option<AgentsAction> {
     let rest = data.strip_prefix(CALLBACK_PREFIX)?;
@@ -244,6 +299,55 @@ pub fn parse_agents_callback(data: &str) -> Option<AgentsAction> {
         "assign" if !arg.is_empty() => Some(AgentsAction::Assign(arg.to_string())),
         "editprofile" if !arg.is_empty() => Some(AgentsAction::ProfileFor(arg.to_string())),
         "mcp" if !arg.is_empty() => Some(AgentsAction::Mcp(arg.to_string())),
+        "cfg" if !arg.is_empty() => Some(AgentsAction::ConfigTab {
+            alias: arg.to_string(),
+            page: 0,
+        }),
+        "cfgp" => {
+            let (alias, page) = arg.split_once(':')?;
+            (!alias.is_empty()).then_some(())?;
+            Some(AgentsAction::ConfigTab {
+                alias: alias.to_string(),
+                page: page.parse().ok()?,
+            })
+        }
+        "cfge" | "cfgt" => {
+            let (alias, field) = arg.split_once(':')?;
+            if alias.is_empty() || field.is_empty() {
+                return None;
+            }
+            let (alias, field) = (alias.to_string(), field.to_string());
+            Some(if kind == "cfge" {
+                AgentsAction::ConfigEdit { alias, field }
+            } else {
+                AgentsAction::ConfigToggle { alias, field }
+            })
+        }
+        "cfgv" => {
+            let mut parts = arg.splitn(3, ':');
+            let alias = parts.next().filter(|s| !s.is_empty())?;
+            let field = parts.next().filter(|s| !s.is_empty())?;
+            let idx = parts.next()?.parse().ok()?;
+            Some(AgentsAction::ConfigVariant {
+                alias: alias.to_string(),
+                field: field.to_string(),
+                idx,
+            })
+        }
+        "cfga" if !arg.is_empty() => Some(AgentsAction::ConfigAdd(arg.to_string())),
+        "km" if !arg.is_empty() => Some(AgentsAction::KeyModel(arg.to_string())),
+        "kmk" if !arg.is_empty() => Some(AgentsAction::KeyNew(arg.to_string())),
+        "kmm" if !arg.is_empty() => Some(AgentsAction::KeyModelSet(arg.to_string())),
+        "kmp" => {
+            let (alias, reference) = arg.split_once(':')?;
+            if alias.is_empty() || reference.is_empty() {
+                return None;
+            }
+            Some(AgentsAction::KeyPin {
+                alias: alias.to_string(),
+                reference: reference.to_string(),
+            })
+        }
         "mon" if !arg.is_empty() => Some(AgentsAction::McpEnable(arg.to_string())),
         "moff" if !arg.is_empty() => Some(AgentsAction::McpDisable(arg.to_string())),
         "mtg" => {
@@ -1313,6 +1417,17 @@ pub fn profile_card_for(
             serde_json::json!({ "text": label, "web_app": { "url": url } }),
         ]);
     }
+    let k = config_texts(lang);
+    rows.push(vec![
+        serde_json::json!({
+            "text": k.btn_config,
+            "callback_data": cb(&format!("cfg:{active_alias}")),
+        }),
+        serde_json::json!({
+            "text": k.btn_keymodel,
+            "callback_data": cb(&format!("km:{active_alias}")),
+        }),
+    ]);
     if mcp_granted {
         rows.push(vec![serde_json::json!({
             "text": l.btn_mcp,
@@ -1337,6 +1452,401 @@ pub fn profile_card_for(
             html_escape(active_alias)
         ),
         keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+// ── Config tab + Key & model ─────────────────────────────────────────────────
+
+const CONFIG_PAGE_SIZE: usize = 10;
+/// Telegram rejects `callback_data` longer than this many bytes.
+const CALLBACK_MAX_BYTES: usize = 64;
+
+struct ConfigTexts {
+    btn_config: &'static str,
+    btn_keymodel: &'static str,
+    config_title: &'static str,
+    config_hint: &'static str,
+    btn_add: &'static str,
+    btn_prev: &'static str,
+    btn_next: &'static str,
+    edit_prompt: &'static str,
+    add_prompt: &'static str,
+    pick_variant: &'static str,
+    km_title: &'static str,
+    km_provider: &'static str,
+    km_model: &'static str,
+    km_key: &'static str,
+    km_key_yes: &'static str,
+    km_key_no: &'static str,
+    km_pin_hint: &'static str,
+    km_shared: &'static str,
+    btn_new_key: &'static str,
+    btn_set_model: &'static str,
+    prompt_key: &'static str,
+    prompt_model: &'static str,
+    ack_saved: &'static str,
+    ack_key_saved: &'static str,
+    ack_pinned: &'static str,
+    back: &'static str,
+}
+
+fn config_texts(lang: BotUiLanguage) -> ConfigTexts {
+    match lang {
+        BotUiLanguage::Ru => ConfigTexts {
+            btn_config: "⚙️ Конфиг",
+            btn_keymodel: "🔑 Ключ и модель",
+            config_title: "⚙️ <b>Конфиг агента</b>",
+            config_hint: "Нажмите на поле, чтобы изменить значение.",
+            btn_add: "➕ Добавить значение",
+            btn_prev: "◀️",
+            btn_next: "▶️",
+            edit_prompt: "Пришлите новое значение следующим сообщением. «-» — сбросить. Списки — через запятую.",
+            add_prompt: "Пришлите <code>поле значение</code> следующим сообщением, например <code>risk-profile default</code>.",
+            pick_variant: "Выберите значение:",
+            km_title: "🔑 <b>Ключ и модель</b>",
+            km_provider: "Провайдер",
+            km_model: "Модель",
+            km_key: "Ключ",
+            km_key_yes: "есть ✅",
+            km_key_no: "нет ⚠️",
+            km_pin_hint: "Закрепить ключ за агентом:",
+            km_shared: "общий с",
+            btn_new_key: "🆕 Свой ключ для агента",
+            btn_set_model: "✏️ Изменить модель",
+            prompt_key: "Пришлите API-ключ следующим сообщением — оно будет удалено. Ключ сохранится отдельной записью только для этого агента.",
+            prompt_model: "Пришлите ID модели следующим сообщением.",
+            ack_saved: "✅ Сохранено.",
+            ack_key_saved: "✅ Ключ сохранён и закреплён за агентом.",
+            ack_pinned: "✅ Ключ закреплён за агентом.",
+            back: "◀️ К профилю",
+        },
+        BotUiLanguage::Uk => ConfigTexts {
+            btn_config: "⚙️ Конфіг",
+            btn_keymodel: "🔑 Ключ і модель",
+            config_title: "⚙️ <b>Конфіг агента</b>",
+            config_hint: "Натисніть на поле, щоб змінити значення.",
+            btn_add: "➕ Додати значення",
+            btn_prev: "◀️",
+            btn_next: "▶️",
+            edit_prompt: "Надішліть нове значення наступним повідомленням. «-» — скинути. Списки — через кому.",
+            add_prompt: "Надішліть <code>поле значення</code> наступним повідомленням, наприклад <code>risk-profile default</code>.",
+            pick_variant: "Оберіть значення:",
+            km_title: "🔑 <b>Ключ і модель</b>",
+            km_provider: "Провайдер",
+            km_model: "Модель",
+            km_key: "Ключ",
+            km_key_yes: "є ✅",
+            km_key_no: "немає ⚠️",
+            km_pin_hint: "Закріпити ключ за агентом:",
+            km_shared: "спільний з",
+            btn_new_key: "🆕 Власний ключ для агента",
+            btn_set_model: "✏️ Змінити модель",
+            prompt_key: "Надішліть API-ключ наступним повідомленням — його буде видалено. Ключ збережеться окремим записом лише для цього агента.",
+            prompt_model: "Надішліть ID моделі наступним повідомленням.",
+            ack_saved: "✅ Збережено.",
+            ack_key_saved: "✅ Ключ збережено і закріплено за агентом.",
+            ack_pinned: "✅ Ключ закріплено за агентом.",
+            back: "◀️ До профілю",
+        },
+        BotUiLanguage::En => ConfigTexts {
+            btn_config: "⚙️ Config",
+            btn_keymodel: "🔑 Key & model",
+            config_title: "⚙️ <b>Agent config</b>",
+            config_hint: "Tap a field to change its value.",
+            btn_add: "➕ Add value",
+            btn_prev: "◀️",
+            btn_next: "▶️",
+            edit_prompt: "Send the new value as your next message. “-” clears it. Lists are comma-separated.",
+            add_prompt: "Send <code>field value</code> as your next message, e.g. <code>risk-profile default</code>.",
+            pick_variant: "Pick a value:",
+            km_title: "🔑 <b>Key & model</b>",
+            km_provider: "Provider",
+            km_model: "Model",
+            km_key: "Key",
+            km_key_yes: "set ✅",
+            km_key_no: "missing ⚠️",
+            km_pin_hint: "Pin a key to this agent:",
+            km_shared: "shared with",
+            btn_new_key: "🆕 Own key for this agent",
+            btn_set_model: "✏️ Change model",
+            prompt_key: "Send the API key as your next message — it will be deleted. It is stored as its own entry used only by this agent.",
+            prompt_model: "Send the model id as your next message.",
+            ack_saved: "✅ Saved.",
+            ack_key_saved: "✅ Key saved and pinned to the agent.",
+            ack_pinned: "✅ Key pinned to the agent.",
+            back: "◀️ Back to profile",
+        },
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Config tab: page `page` of the agent's editable fields.
+pub fn config_card(
+    alias: &str,
+    fields: &[crate::ops::AgentConfigField],
+    page: usize,
+    lang: BotUiLanguage,
+) -> AgentsPage {
+    let k = config_texts(lang);
+    let pages = fields.len().div_ceil(CONFIG_PAGE_SIZE).max(1);
+    let page = page.min(pages - 1);
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    for f in fields
+        .iter()
+        .skip(page * CONFIG_PAGE_SIZE)
+        .take(CONFIG_PAGE_SIZE)
+    {
+        let data = if f.kind == neuro_config::traits::PropKind::Bool {
+            cb(&format!("cfgt:{alias}:{}", f.field))
+        } else {
+            cb(&format!("cfge:{alias}:{}", f.field))
+        };
+        if data.len() > CALLBACK_MAX_BYTES {
+            continue;
+        }
+        rows.push(vec![serde_json::json!({
+            "text": truncate_chars(&format!("{} = {}", f.field, f.display), 48),
+            "callback_data": data,
+        })]);
+    }
+    if pages > 1 {
+        let mut nav = Vec::new();
+        if page > 0 {
+            nav.push(serde_json::json!({
+                "text": k.btn_prev,
+                "callback_data": cb(&format!("cfgp:{alias}:{}", page - 1)),
+            }));
+        }
+        if page + 1 < pages {
+            nav.push(serde_json::json!({
+                "text": k.btn_next,
+                "callback_data": cb(&format!("cfgp:{alias}:{}", page + 1)),
+            }));
+        }
+        rows.push(nav);
+    }
+    rows.push(vec![serde_json::json!({
+        "text": k.btn_add,
+        "callback_data": cb(&format!("cfga:{alias}")),
+    })]);
+    rows.push(vec![serde_json::json!({
+        "text": k.back,
+        "callback_data": cb(&format!("editprofile:{alias}")),
+    })]);
+    AgentsPage {
+        text: format!(
+            "{} <b>{}</b> ({}/{})\n\n{}",
+            k.config_title,
+            html_escape(alias),
+            page + 1,
+            pages,
+            k.config_hint
+        ),
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+/// Prompt shown when a text/number/list config field is opened.
+pub fn config_edit_prompt(
+    alias: &str,
+    field: &crate::ops::AgentConfigField,
+    lang: BotUiLanguage,
+) -> AgentsPage {
+    let k = config_texts(lang);
+    let mut text = format!(
+        "{} <b>{}</b>\n<code>{}</code> = <code>{}</code>",
+        k.config_title,
+        html_escape(alias),
+        html_escape(&field.field),
+        html_escape(&field.display),
+    );
+    if !field.description.is_empty() {
+        text.push_str(&format!(
+            "\n\n{}",
+            html_escape(&truncate_chars(&field.description, 400))
+        ));
+    }
+    text.push_str(&format!("\n\n{}", k.edit_prompt));
+    AgentsPage {
+        text,
+        keyboard: serde_json::json!({ "inline_keyboard": [
+            [{ "text": k.back, "callback_data": cb(&format!("cfg:{alias}")) }],
+        ] }),
+    }
+}
+
+/// Variant picker for an enum config field.
+pub fn config_variant_card(
+    alias: &str,
+    field: &crate::ops::AgentConfigField,
+    lang: BotUiLanguage,
+) -> AgentsPage {
+    let k = config_texts(lang);
+    let mut rows: Vec<Vec<serde_json::Value>> = field
+        .variants
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            vec![serde_json::json!({
+                "text": v,
+                "callback_data": cb(&format!("cfgv:{alias}:{}:{i}", field.field)),
+            })]
+        })
+        .collect();
+    rows.push(vec![serde_json::json!({
+        "text": k.back,
+        "callback_data": cb(&format!("cfg:{alias}")),
+    })]);
+    AgentsPage {
+        text: format!(
+            "{} <b>{}</b>\n<code>{}</code> = <code>{}</code>\n\n{}",
+            k.config_title,
+            html_escape(alias),
+            html_escape(&field.field),
+            html_escape(&field.display),
+            k.pick_variant
+        ),
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+pub fn config_add_prompt(alias: &str, lang: BotUiLanguage) -> AgentsPage {
+    let k = config_texts(lang);
+    AgentsPage {
+        text: format!(
+            "{} <b>{}</b>\n\n{}",
+            k.config_title,
+            html_escape(alias),
+            k.add_prompt
+        ),
+        keyboard: serde_json::json!({ "inline_keyboard": [
+            [{ "text": k.back, "callback_data": cb(&format!("cfg:{alias}")) }],
+        ] }),
+    }
+}
+
+pub fn ack_config_saved(lang: BotUiLanguage) -> String {
+    config_texts(lang).ack_saved.to_string()
+}
+
+pub fn ack_key_saved(lang: BotUiLanguage) -> String {
+    config_texts(lang).ack_key_saved.to_string()
+}
+
+pub fn ack_key_pinned(lang: BotUiLanguage) -> String {
+    config_texts(lang).ack_pinned.to_string()
+}
+
+/// «Key & model» page: current pin plus the keyed entries to pin instead.
+pub fn keymodel_card(
+    alias: &str,
+    current_ref: &str,
+    current_model: &str,
+    current_has_key: bool,
+    providers: &[crate::ops::KeyedProvider],
+    lang: BotUiLanguage,
+) -> AgentsPage {
+    let k = config_texts(lang);
+    let mut text = format!(
+        "{} <b>{}</b>\n\n{}: <code>{}</code>\n{}: <code>{}</code>\n{}: {}",
+        k.km_title,
+        html_escape(alias),
+        k.km_provider,
+        html_escape(current_ref),
+        k.km_model,
+        html_escape(if current_model.is_empty() {
+            "—"
+        } else {
+            current_model
+        }),
+        k.km_key,
+        if current_has_key {
+            k.km_key_yes
+        } else {
+            k.km_key_no
+        },
+    );
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    if !providers.is_empty() {
+        text.push_str(&format!("\n\n{}", k.km_pin_hint));
+    }
+    for p in providers {
+        let data = cb(&format!("kmp:{alias}:{}", p.reference));
+        if data.len() > CALLBACK_MAX_BYTES {
+            continue;
+        }
+        let mark = if p.reference == current_ref {
+            "✅"
+        } else {
+            "▫️"
+        };
+        let mut label = format!("{mark} {}", p.reference);
+        if !p.model.is_empty() {
+            label.push_str(&format!(" · {}", p.model));
+        }
+        if !p.shared_with.is_empty() {
+            label.push_str(&format!(" ({} {})", k.km_shared, p.shared_with.len()));
+        }
+        rows.push(vec![serde_json::json!({
+            "text": truncate_chars(&label, 56),
+            "callback_data": data,
+        })]);
+    }
+    rows.push(vec![serde_json::json!({
+        "text": k.btn_new_key,
+        "callback_data": cb(&format!("kmk:{alias}")),
+    })]);
+    rows.push(vec![serde_json::json!({
+        "text": k.btn_set_model,
+        "callback_data": cb(&format!("kmm:{alias}")),
+    })]);
+    rows.push(vec![serde_json::json!({
+        "text": k.back,
+        "callback_data": cb(&format!("editprofile:{alias}")),
+    })]);
+    AgentsPage {
+        text,
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+pub fn prompt_provider_key(alias: &str, lang: BotUiLanguage) -> AgentsPage {
+    let k = config_texts(lang);
+    AgentsPage {
+        text: k.prompt_key.to_string(),
+        keyboard: serde_json::json!({ "inline_keyboard": [
+            [{ "text": k.back, "callback_data": cb(&format!("km:{alias}")) }],
+        ] }),
+    }
+}
+
+pub fn prompt_provider_model(
+    alias: &str,
+    shared_with: &[String],
+    lang: BotUiLanguage,
+) -> AgentsPage {
+    let k = config_texts(lang);
+    let mut text = k.prompt_model.to_string();
+    if !shared_with.is_empty() {
+        text.push_str(&format!(
+            "\n\n⚠️ {} {}",
+            k.km_shared,
+            html_escape(&shared_with.join(", "))
+        ));
+    }
+    AgentsPage {
+        text,
+        keyboard: serde_json::json!({ "inline_keyboard": [
+            [{ "text": k.back, "callback_data": cb(&format!("km:{alias}")) }],
+        ] }),
     }
 }
 
@@ -2952,5 +3462,34 @@ mod tests {
             with.keyboard.to_string().contains("agents:mcp:alpha"),
             "granted agent must expose MCP from the profile card"
         );
+    }
+
+    #[test]
+    fn config_and_keymodel_callbacks_roundtrip() {
+        assert_eq!(
+            parse_agents_callback("agents:cfgp:a:2"),
+            Some(AgentsAction::ConfigTab {
+                alias: "a".into(),
+                page: 2
+            })
+        );
+        assert_eq!(
+            parse_agents_callback("agents:cfgv:a:risk-profile:1"),
+            Some(AgentsAction::ConfigVariant {
+                alias: "a".into(),
+                field: "risk-profile".into(),
+                idx: 1
+            })
+        );
+        assert_eq!(
+            parse_agents_callback("agents:kmp:a:aiworkers.a"),
+            Some(AgentsAction::KeyPin {
+                alias: "a".into(),
+                reference: "aiworkers.a".into()
+            })
+        );
+        let page = profile_card_with("a", BotUiLanguage::En, false);
+        let flat = page.keyboard.to_string();
+        assert!(flat.contains("agents:cfg:a") && flat.contains("agents:km:a"));
     }
 }
