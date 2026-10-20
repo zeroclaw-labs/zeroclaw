@@ -1644,13 +1644,31 @@ pub async fn create_agent(
     agents_md: Option<&str>,
     telegram_alias: Option<&str>,
 ) -> Result<String> {
-    let name = name.trim();
-    if name.is_empty() {
+    let display_name = name.trim();
+    if display_name.is_empty() {
         bail!("agent name is required");
     }
-    if config.agents.contains_key(name) {
-        bail!("agent '{name}' already exists");
+    // Free-form names ("Маркетолог ИвАнна") become a valid alias automatically.
+    let base = if neuro_config::helpers::validate_alias_key(display_name).is_ok() {
+        display_name.to_string()
+    } else {
+        neuro_config::helpers::slugify_alias(display_name)
+            .with_context(|| format!("cannot derive an agent id from '{display_name}'"))?
+    };
+    let mut name_owned = base.clone();
+    if base != display_name {
+        let mut n = 2;
+        while config.agents.contains_key(&name_owned) {
+            let suffix = format!("_{n}");
+            let mut stem = base.clone();
+            stem.truncate(63 - suffix.len());
+            name_owned = format!("{}{suffix}", stem.trim_end_matches('_'));
+            n += 1;
+        }
+    } else if config.agents.contains_key(name_owned.as_str()) {
+        bail!("agent '{name_owned}' already exists");
     }
+    let name = name_owned.as_str();
 
     let template_alias =
         active_agent_alias(config, telegram_alias).or_else(|| config.agents.keys().next().cloned());

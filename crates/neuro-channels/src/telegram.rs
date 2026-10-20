@@ -1902,7 +1902,7 @@ impl TelegramChannel {
             && let Some(username) = self.get_bot_username().await
             && !username.is_empty()
         {
-            return ProfileBot::Write(format!("https://t.me/{username}"));
+            return ProfileBot::WriteShared(format!("https://t.me/{username}"));
         }
         ProfileBot::Connect
     }

@@ -682,6 +682,49 @@ pub fn validate_alias_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Turn a free-form display name (any case, spaces, Cyrillic, punctuation)
+/// into a string that passes [`validate_alias_key`].
+///
+/// Cyrillic is transliterated, other non-ASCII characters and separators
+/// collapse into a single `_`, leading/trailing separators are trimmed and the
+/// result is cut to 63 chars. Returns `None` when nothing usable remains.
+#[must_use]
+pub fn slugify_alias(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut pending_sep = false;
+    for ch in raw.trim().chars().flat_map(char::to_lowercase) {
+        let tr: &str = match ch {
+            'а' => "a", 'б' => "b", 'в' => "v", 'г' | 'ґ' => "g", 'д' => "d",
+            'е' | 'э' | 'є' => "e", 'ё' => "yo", 'ж' => "zh", 'з' => "z",
+            'и' | 'і' => "i", 'ї' => "yi", 'й' | 'ы' => "y", 'к' => "k",
+            'л' => "l", 'м' => "m", 'н' => "n", 'о' => "o", 'п' => "p",
+            'р' => "r", 'с' => "s", 'т' => "t", 'у' => "u", 'ф' => "f",
+            'х' => "h", 'ц' => "ts", 'ч' => "ch", 'ш' => "sh", 'щ' => "sch",
+            'ъ' | 'ь' => "", 'ю' => "yu", 'я' => "ya",
+            _ => "",
+        };
+        let mut buf = [0u8; 4];
+        let piece: &str = if !tr.is_empty() {
+            tr
+        } else if ch.is_ascii_alphanumeric() {
+            ch.encode_utf8(&mut buf)
+        } else if matches!(ch, 'ъ' | 'ь') {
+            continue;
+        } else {
+            pending_sep = true;
+            continue;
+        };
+        if pending_sep && !out.is_empty() {
+            out.push('_');
+        }
+        pending_sep = false;
+        out.push_str(piece);
+    }
+    out.truncate(63);
+    let out = out.trim_end_matches('_').to_string();
+    validate_alias_key(&out).ok().map(|()| out)
+}
+
 /// Resolve a CLI-typed config path to its canonical form.
 ///
 /// Field segments derived from the schema are kebab-case; aliases are
@@ -999,6 +1042,17 @@ mod tests {
         // inside an alias is unambiguous.
         assert!(validate_alias_key("prod_v2").is_ok());
         assert!(validate_alias_key("staging_api").is_ok());
+    }
+
+    #[test]
+    fn slugify_alias_makes_valid_keys() {
+        assert_eq!(
+            slugify_alias("Маркетолог ИвАнна").as_deref(),
+            Some("marketolog_ivanna")
+        );
+        assert_eq!(slugify_alias("  My Bot!! ").as_deref(), Some("my_bot"));
+        assert_eq!(slugify_alias("___").as_deref(), None);
+        assert_eq!(slugify_alias("").as_deref(), None);
     }
 
     #[test]

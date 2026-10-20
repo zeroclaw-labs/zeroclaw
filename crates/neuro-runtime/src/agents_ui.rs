@@ -1208,6 +1208,9 @@ pub enum ProfileBot {
     Hidden,
     /// The agent's bot link: «✉️ Write» opens it.
     Write(String),
+    /// The agent is on the shared bot: «✉️ Write» opens it, and «🤖 Connect
+    /// bot» lets the agent get a bot of its own.
+    WriteShared(String),
     /// No bot yet: «🤖 Connect bot» opens the connect menu.
     Connect,
 }
@@ -1270,6 +1273,13 @@ pub fn profile_card_for(
         ProfileBot::Write(url) => {
             rows.push(vec![serde_json::json!({ "text": c.write, "url": url })]);
         }
+        ProfileBot::WriteShared(url) => rows.push(vec![
+            serde_json::json!({ "text": c.write, "url": url }),
+            serde_json::json!({
+                "text": c.connect,
+                "callback_data": cb(&format!("connect:{active_alias}")),
+            }),
+        ]),
         ProfileBot::Connect => rows.push(vec![serde_json::json!({
             "text": c.connect,
             "callback_data": cb(&format!("connect:{active_alias}")),
@@ -2135,6 +2145,18 @@ mod tests {
         );
         assert_eq!(
             page.keyboard["inline_keyboard"][0][0]["callback_data"],
+            "agents:connect:a"
+        );
+        let page = profile_card_for(
+            "a",
+            BotUiLanguage::En,
+            false,
+            &ProfileBot::WriteShared(url.clone()),
+            &ProfileExtras::default(),
+        );
+        assert_eq!(page.keyboard["inline_keyboard"][0][0]["url"], url.as_str());
+        assert_eq!(
+            page.keyboard["inline_keyboard"][0][1]["callback_data"],
             "agents:connect:a"
         );
         let menu = connect_bot_card(
