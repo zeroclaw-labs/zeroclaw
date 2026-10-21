@@ -300,6 +300,14 @@ impl SessionAccessPolicy for IngressAuthority {
 impl PermissionResolver for IngressAuthority {
     fn tool_authority_evidence(
         &self,
+        stream: &SessionStreamId,
+        name: &str,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.current()?;
+        self.base.tool_authority_evidence(stream, name)
+    }
+    fn authorize_context(
+        &self,
         stream: &SessionId,
         name: &str,
     ) -> Result<serde_json::Value, SessionError> {
@@ -474,6 +482,14 @@ impl SessionAccessPolicy for GatewayAuthority {
 }
 impl PermissionResolver for GatewayAuthority {
     fn tool_authority_evidence(
+        &self,
+        stream: &SessionStreamId,
+        name: &str,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.current()?;
+        self.base.tool_authority_evidence(stream, name)
+    }
+    fn authorize_context(
         &self,
         stream: &SessionId,
         name: &str,
@@ -770,7 +786,7 @@ pub(crate) mod tests {
             .pairing
             .authenticate_and_hash("fixture-bearer")
             .expect("authenticate");
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         let gateway = authority(&state, stream.clone(), "web", Some(&subject)).expect("authority");
         let ingress = IngressAuthority {
             base: gateway.clone(),
@@ -815,7 +831,7 @@ pub(crate) mod tests {
         }
         assert!(
             gateway
-                .tool_authority_evidence(&SessionId::new(), "shell")
+                .tool_authority_evidence(&SessionStreamId::new(), "shell")
                 .is_err()
         );
         assert!(state.pairing.revoke_token_hash(&subject));

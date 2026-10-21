@@ -66,7 +66,7 @@ impl SessionAccessPolicy for PeerAuthority {
 impl PermissionResolver for PeerAuthority {
     fn tool_authority_evidence(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         name: &str,
     ) -> Result<serde_json::Value, SessionError> {
         self.current()?;
@@ -196,10 +196,10 @@ mod tests {
         );
         let live = crate::LiveConfigAuthority::new(config.clone());
         let capability = live.execution_capability();
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         let peer = PeerAuthority {
             base: Arc::new(crate::live_config_authority::AgentHistoryAuthority {
-                admission: capability.admit("recipient").expect("admission").into(),
+                admission: capability.admit("recipient").expect("admission"),
                 actor: EventActor::System {
                     component: "peer_inbox".into(),
                 },
@@ -235,7 +235,7 @@ mod tests {
             serde_json::json!(["shell"])
         );
         assert!(
-            peer.tool_authority_evidence(&SessionId::new(), "shell")
+            peer.tool_authority_evidence(&SessionStreamId::new(), "shell")
                 .is_err()
         );
         config.peer_groups.clear();
