@@ -121,6 +121,7 @@ static RUNTIME_PROXY_CLIENT_CACHE: OnceLock<RwLock<HashMap<String, RuntimeProxyC
 
 struct RuntimeProxyCachedClient {
     generation: u64,
+    // Pooled connection tasks belong to the runtime that constructed this client.
     runtime_id: tokio::runtime::Id,
     client: reqwest::Client,
 }
@@ -12439,8 +12440,6 @@ fn runtime_proxy_cached_client(cache_key: &str) -> Option<reqwest::Client> {
 }
 
 fn set_runtime_proxy_cached_client(cache_key: String, generation: u64, client: reqwest::Client) {
-    // A pooled client's dispatcher belongs to the Tokio runtime that first
-    // uses it. Never hand that client to another runtime after its owner exits.
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -42717,6 +42716,96 @@ api_token = "tok"
 
     fn runtime_proxy_cache_contains(cache_key: &str) -> bool {
         runtime_proxy_cached_client(cache_key).is_some()
+    }
+
+    #[test]
+    async fn runtime_proxy_client_cache_is_bound_to_request_runtime() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let _env_guard = env_override_lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("HTTP fixture listener");
+        let url = format!(
+            "http://{}/",
+            listener.local_addr().expect("fixture address")
+        );
+        let server = zeroclaw_spawn::spawn!(async move {
+            let mut connection_id = 0;
+            loop {
+                let (socket, _) = listener.accept().await.expect("HTTP fixture connection");
+                let body = connection_id.to_string();
+                connection_id += 1;
+                zeroclaw_spawn::spawn!(async move {
+                    let mut socket = BufReader::new(socket);
+                    let mut line = String::new();
+                    loop {
+                        loop {
+                            line.clear();
+                            if socket.read_line(&mut line).await.expect("request header") == 0 {
+                                return;
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if socket
+                            .get_mut()
+                            .write_all(response.as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let outcome = tokio::task::spawn_blocking(move || {
+            let new_runtime = || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .expect("request runtime")
+            };
+            let first = new_runtime();
+            let second = new_runtime();
+            let service_key = format!("model_provider.runtime_scope.{}", uuid::Uuid::new_v4());
+            let request = |runtime: &tokio::runtime::Runtime| {
+                runtime.block_on(async {
+                    build_runtime_proxy_client_with_timeouts(&service_key, 5, 5)
+                        .get(&url)
+                        .send()
+                        .await
+                        .expect("request must use a live runtime")
+                        .text()
+                        .await
+                        .expect("connection identity")
+                })
+            };
+            assert_eq!(request(&first), "0");
+            assert_eq!(request(&first), "0", "same-runtime pooling must remain");
+            assert_eq!(
+                request(&second),
+                "1",
+                "another runtime cannot borrow the first runtime's connection"
+            );
+            drop(first);
+            assert_eq!(
+                request(&second),
+                "1",
+                "the second runtime's pool must survive the first runtime's shutdown"
+            );
+        })
+        .await;
+        server.abort();
+        assert!(server.await.expect_err("fixture is stopped").is_cancelled());
+        outcome.expect("cross-runtime requests must succeed");
     }
 
     #[test]

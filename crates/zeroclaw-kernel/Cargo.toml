@@ -3,21 +3,28 @@ name = "zeroclaw-kernel"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Core execution policy and state for ZeroClaw."
 repository.workspace = true
 homepage.workspace = true
 publish = true
+description = "Session coordination and execution ports for ZeroClaw"
 
 [dependencies]
+zeroclaw-api.workspace = true
+zeroclaw-tool-call-parser.workspace = true
 zeroclaw-config.workspace = true
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+zeroclaw-log.workspace = true
+zeroclaw-spawn.workspace = true
+tokio-util = { version = "0.7", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 parking_lot = "0.12"
-serde = { version = "1.0", default-features = false, features = ["derive"] }
-serde_json = { version = "1.0", default-features = false, features = ["std"] }
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+serde_json = "1.0"
+tokio = { version = "1.50", default-features = false, features = ["rt", "sync", "time", "macros"] }
+async-trait = "0.1"
+anyhow = "1.0"
+futures-util = {version = "0.3", default-features = false, features = ["std"]}
 
 [dev-dependencies]
-zeroclaw-api.workspace = true
-
-[lints.clippy]
-allow_attributes = "deny"
-allow_attributes_without_reason = "deny"
+zeroclaw-infra.workspace = true
+tempfile = "3.26"

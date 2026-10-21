@@ -108,6 +108,427 @@ rpc_type! {
     }
 }
 
+rpc_type! {
+    #[derive(PartialEq, Eq)]
+    pub enum ChatMode {
+        Chat,
+        Acp,
+    }
+}
+
+rpc_type! {
+    pub struct SessionNewResult {
+        pub session_id: String,
+        pub agent_alias: String,
+        pub message_count: usize,
+        pub workspace_dir: String,
+    }
+}
+
+rpc_type! {
+    pub struct SessionCloseResult {
+        pub session_id: String,
+        pub closed: bool,
+    }
+}
+
+rpc_type! {
+    pub struct SessionKillParams {
+        pub session_id: String,
+    }
+}
+
+rpc_type! {
+    pub struct SessionKillResult {
+        pub session_id: String,
+        pub killed: bool,
+    }
+}
+
+rpc_type! {
+    pub struct SessionPromptParams {
+        pub session_id: String,
+        pub prompt: String,
+        /// Optional client-local turn identity echoed by `TurnComplete`.
+        /// Older clients omit this field and retain session-scoped behavior.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub client_turn_generation: Option<u64>,
+        /// Inline file attachments. Processed identically to `file/attach`
+        /// entries — markers are appended to the prompt before the turn runs.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub attachments: Vec<FileEntry>,
+    }
+}
+
+rpc_type! {
+    pub struct SessionPromptResult {
+        pub session_id: String,
+        pub stop_reason: String,
+        pub content: String,
+    }
+}
+
+rpc_type! {
+    pub struct SessionConfigureParams {
+        pub session_id: String,
+        #[serde(default)]
+        pub overrides: SessionOverrides,
+    }
+}
+
+rpc_type! {
+    pub struct SessionConfigureResult {
+        pub session_id: String,
+        pub overrides: SessionOverrides,
+    }
+}
+
+rpc_type! {
+    pub struct SessionCancelResult {
+        pub session_id: String,
+        pub cancelled: bool,
+    }
+}
+
+rpc_type! {
+    /// `session/steer` params: a message folded into the session's running
+    /// turn as its own user turn before the next model round.
+    pub struct SessionSteerParams {
+        pub session_id: String,
+        pub content: String,
+    }
+}
+
+rpc_type! {
+    pub struct SessionSteerResult {
+        pub session_id: String,
+        pub accepted: bool,
+    }
+}
+
+rpc_type! {
+    /// `session/append` params: an assistant message written to the session
+    /// transcript without running a turn.
+    pub struct SessionAppendParams {
+        pub session_id: String,
+        pub content: String,
+    }
+}
+
+rpc_type! {
+    pub struct SessionAppendResult {
+        pub session_id: String,
+        /// Persisted transcript length after the append.
+        pub message_count: usize,
+    }
+}
+
+rpc_type! {
+    pub struct SessionRenameParams {
+        pub session_id: String,
+        pub name: String,
+    }
+}
+
+rpc_type! {
+    pub struct SessionRenameResult {
+        pub session_id: String,
+        pub name: String,
+    }
+}
+
+rpc_type! {
+    /// `session/run-once` params: create a session, run one prompt, and
+    /// close the session, in one call. The turn streams `session/update`
+    /// notifications like `session/prompt`; the response carries the final
+    /// result.
+    pub struct SessionRunOnceParams {
+        pub agent_alias: String,
+        pub prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub cwd: Option<String>,
+        /// Caller-chosen id for the transient session. A fresh id is minted
+        /// when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub exclude_memory: Option<bool>,
+    }
+}
+
+rpc_type! {
+    pub struct SessionRunOnceResult {
+        pub session_id: String,
+        pub stop_reason: String,
+        pub content: String,
+        /// Turn usage totals, as carried on the terminal `TurnComplete`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub usage: Option<TurnUsageTotals>,
+    }
+}
+
+rpc_type! {
+    pub struct SessionGitBranchResult {
+        pub session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub hash: Option<String>,
+    }
+}
+
+rpc_type! {
+    pub struct SessionListParams {
+        /// Full-text search query. When present, only sessions whose message
+        /// content matches (via FTS5) are returned.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub limit: Option<usize>,
+        /// When true, only sessions with a turn in flight are returned: an
+        /// RPC session with a live turn, or a gateway/channel session whose
+        /// durable state is `running`. Absent or false lists every session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub running: Option<bool>,
+    }
+}
+
+rpc_type! {
+    pub struct SessionListResult {
+        pub sessions: Vec<SessionEntry>,
+    }
+}
+
+rpc_type! {
+    pub struct SessionEntry {
+        pub session_id: String,
+        pub session_key: String,
+        pub created_at: String,
+        pub last_activity: String,
+        pub message_count: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub agent_alias: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub channel_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+    }
+}
+
+rpc_type! {
+    pub struct SessionMessagesResult {
+        pub session_id: String,
+        pub messages: Vec<MessageEntry>,
+        /// Total projected entries for this session. Lets the TUI know how
+        /// many pages remain before it reaches the head.
+        #[serde(default)]
+        pub total: usize,
+        /// Index of the first entry in `messages` relative to the
+        /// full projected history. Pair with `total` to compute
+        /// "page N of M" / "load older" affordances.
+        #[serde(default)]
+        pub start: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub next_cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub has_older: Option<bool>,
+    }
+}
+
+rpc_type! {
+    pub struct SessionMessagesParams {
+        pub session_id: String,
+        #[serde(default)]
+        pub limit: Option<usize>,
+        #[serde(default)]
+        pub before_index: Option<usize>,
+        /// Presence of this field opts into bounded ACP cursor pagination.
+        /// `null` requests the newest page; a string continues a walk.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub cursor: Option<String>,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageEntryKind {
+    #[default]
+    Message,
+    ToolCall,
+    ToolResult,
+}
+
+rpc_type! {
+    pub struct MessageEntry {
+        #[serde(default,skip_serializing_if="Option::is_none")]
+        pub message_id: Option<String>,
+        #[serde(default,skip_serializing_if="Vec::is_empty")]
+        pub file_ids: Vec<String>,
+        #[serde(default,skip_serializing_if="Vec::is_empty")]
+        pub unavailable_parts: Vec<zeroclaw_api::session_events::UnavailableContentPart>,
+        pub role: String,
+        pub content: String,
+        #[serde(default)]
+        pub kind: MessageEntryKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tool_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tool_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tool_input: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub tool_output: Option<String>,
+    }
+}
+
+rpc_type! {
+    pub struct SessionStateResult {
+        pub session_id: String,
+        pub state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub turn_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub turn_started_at: Option<String>,
+        /// Authoritative live-session TodoWrite plan. Older/persisted
+        /// sessions omit this field because they have no runtime plan owner.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub plan: Option<Vec<zeroclaw_api::plan::PlanEntry>>,
+    }
+}
+
+rpc_type! {
+    pub struct SessionDeleteResult {
+        pub session_id: String,
+        pub deleted: bool,
+        /// Native deletion closes the session; content erasure is a separate command.
+        #[serde(default)]
+        pub history_retained: bool,
+    }
+}
+
+// ══════════════════════════════════════════════════════════════════════
+// ── Memory ───────────────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════════════════
+
+rpc_type! {
+    /// Params for `memory/list`. Consolidates gateway `MemoryQuery` (list mode).
+    pub struct MemoryListParams {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub category: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub agent: Option<String>,
+        /// Memory plane: `"private"` (the caller's own; the default for every
+        /// authenticated principal) or `"shared"` (honoured only for callers
+        /// with the admin bypass, audited).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub plane: Option<String>,
+    }
+}
+
+rpc_type! {
+    pub struct MemoryListResult {
+        pub entries: Vec<MemoryEntry>,
+        pub count: usize,
+    }
+}
+
+rpc_type! {
+    /// Params for `memory/search`. Consolidates gateway `MemoryQuery` (search mode).
+    pub struct MemorySearchParams {
+        pub query: String,
+        #[serde(default = "default_search_limit")]
+        pub limit: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub since: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub until: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub agent: Option<String>,
+        /// Memory plane; see `MemoryListParams::plane`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub plane: Option<String>,
+    }
+}
+
+fn default_search_limit() -> usize {
+    10
+}
+
+rpc_type! {
+    pub struct MemorySearchResult {
+        pub entries: Vec<MemoryEntry>,
+        pub count: usize,
+    }
+}
+
+rpc_type! {
+    /// `memory/get` params — fetch one entry's full content by key.
+    pub struct MemoryGetParams {
+        pub key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub agent: Option<String>,
+        /// Memory plane; see `MemoryListParams::plane`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub plane: Option<String>,
+    }
+}
+
+rpc_type! {
+    /// `memory/get` result. `entry` carries the full content
+    /// the Memory pane only renders inside the detail modal —
+    /// list rows store preview-only data.
+    pub struct MemoryGetResult {
+        pub entry: Option<MemoryEntry>,
+    }
+}
+
+rpc_type! {
+    /// Params for `memory/store`. Consolidates gateway `MemoryStoreBody`.
+    pub struct MemoryStoreParams {
+        pub key: String,
+        pub content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub category: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub agent: Option<String>,
+        /// Memory plane; see `MemoryListParams::plane`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub plane: Option<String>,
+    }
+}
+
+rpc_type! {
+    pub struct MemoryStoreResult {
+        pub key: String,
+        pub stored: bool,
+    }
+}
+
+rpc_type! {
+    /// Params for `memory/delete`. Consolidates gateway `MemoryDeleteQuery`.
+    pub struct MemoryDeleteParams {
+        pub key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub agent: Option<String>,
+        /// Memory plane; see `MemoryListParams::plane`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub plane: Option<String>,
+    }
+}
+
+rpc_type! {
+    pub struct MemoryDeleteResult {
+        pub key: String,
+        pub deleted: bool,
+    }
+}
+
 // ══════════════════════════════════════════════════════════════════════
 // ── Cron ─────────────────────────────────────────────────────────────
 // ══════════════════════════════════════════════════════════════════════

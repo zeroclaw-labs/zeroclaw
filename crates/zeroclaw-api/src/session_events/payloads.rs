@@ -7,15 +7,7 @@ pub struct StoredPayload {
     pub reference: StoredPayloadRef,
     pub body: Option<Vec<u8>>,
 }
-
-mod codecs;
-
-/// Registered content codecs shared by backend projections and graph validation.
-pub fn content_leaf_codecs() -> impl Iterator<Item = &'static str> {
-    codecs::content_leaf_names()
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PayloadDisposition {
     Present,
@@ -47,26 +39,105 @@ pub fn disposition(history: &[SessionEvent], id: &PayloadId) -> PayloadDispositi
 /// message/response identities remain immutable. Unknown codecs block graph
 /// mutation while remaining readable.
 pub fn content_leaf(codec: &str) -> bool {
-    matches!(codecs::lookup(codec), Some(codecs::Codec::ContentLeaf))
+    matches!(
+        codec,
+        "session.text/v1"
+            | "session.conversation/v1"
+            | "session.reasoning/v1"
+            | "session.bytes/v1"
+            | "session.error-detail/v1"
+            | "session.locator/v1"
+            | "session.tool-arguments/v1"
+            | "session.tool-result/v1"
+    )
+}
+fn validate_structure(payload: &StoredPayload, bytes: &[u8]) -> Result<(), AppendError> {
+    fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, AppendError> {
+        serde_json::from_slice(bytes).map_err(|error| {
+            AppendError::InvalidReference(format!("invalid structural payload: {error}"))
+        })
+    }
+    match payload.reference.codec.as_str() {
+        "session.content/v1" => {
+            let content: ContentPayload = decode(bytes)?;
+            MessageId::parse(content.message_id.as_str())?;
+            for part in content.parts {
+                if let RecordedContentPart::File { file_id } = part
+                    && file_id.is_empty()
+                {
+                    return Err(AppendError::InvalidReference("empty FileId".into()));
+                }
+            }
+        }
+        "session.response/v1" => {
+            let _: ProviderResponsePayload = decode(bytes)?;
+        }
+        "session.provider-observation/v1" => {
+            let _: ProviderObservationPayload = decode(bytes)?;
+        }
+        "session.tool-observation/v1" => {
+            let _: ToolObservationPayload = decode(bytes)?;
+        }
+        "session.diagnostic/v1" => {
+            let _: ProviderDiagnostic = decode(bytes)?;
+        }
+        "session.approval-resolution/v1" => {
+            let _: ApprovalResolution = decode(bytes)?;
+        }
+        "session.approval-reply/v1" => {
+            let reply: ApprovalReplyPayload = decode(bytes)?;
+            if reply.replacement_ref.as_ref().is_some_and(|reference| {
+                reply.decision != ApprovalReplyDecision::Replace
+                    || reference.codec != "session.text/v1"
+            }) {
+                return Err(AppendError::InvalidReference(
+                    "invalid approval replacement reference".into(),
+                ));
+            }
+        }
+        "session.turn-completion/v1" => {
+            let _: TurnCompletion = decode(bytes)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 pub fn nested_refs(payload: &StoredPayload) -> Result<Vec<StoredPayloadRef>, AppendError> {
-    let validator = match codecs::lookup(&payload.reference.codec) {
-        Some(codecs::Codec::ContentLeaf) => return Ok(Vec::new()),
-        Some(codecs::Codec::Structure(validator)) => validator,
-        None => {
-            return Err(AppendError::UnresolvedReachability(
-                payload.reference.codec.clone(),
-            ));
-        }
-    };
+    if content_leaf(&payload.reference.codec) {
+        return Ok(Vec::new());
+    }
+    if !matches!(
+        payload.reference.codec.as_str(),
+        "session.content/v1"
+            | "session.response/v1"
+            | "session.provider-observation/v1"
+            | "session.tool-observation/v1"
+            | "session.diagnostic/v1"
+            | "session.approval-resolution/v1"
+            | "session.approval-reply/v1"
+            | "session.turn-completion/v1"
+            | "session.request/v1"
+            | "session.context/v1"
+            | "session.file-registration/v1"
+            | "session.ingress/v1"
+            | "session.execution-binding/v1"
+            | "session.authority/v1"
+            | "session.route/v1"
+            | "session.transform/v1"
+            | "session.control/v1"
+            | "session.evidence/v1"
+            | "session.tool-call/v1"
+    ) {
+        return Err(AppendError::UnresolvedReachability(
+            payload.reference.codec.clone(),
+        ));
+    }
     let bytes = payload
         .body
         .as_ref()
         .ok_or_else(|| AppendError::Corrupt("structural payload body missing".to_owned()))?;
-    if let Some(validate) = validator {
-        validate(bytes)?;
-    }
+    validate_structure(payload, bytes)?;
     let value: Value =
         serde_json::from_slice(bytes).map_err(|error| AppendError::Corrupt(error.to_string()))?;
     refs_in_value(&value)
@@ -251,11 +322,14 @@ pub fn erasure_scope(
                 &mut HashSet::new(),
             )
         }) {
-            references.push((event.stream_id, event.event_id.clone()));
+            references.push((event.stream_id.clone(), event.event_id.clone()));
         }
     }
     references.sort();
-    let mut scopes: Vec<_> = references.iter().map(|(stream, _)| *stream).collect();
+    let mut scopes: Vec<_> = references
+        .iter()
+        .map(|(stream, _)| stream.clone())
+        .collect();
     scopes.dedup();
     Ok((scopes, Digest::from_bytes(&canonical_json(&references)?)))
 }
@@ -292,13 +366,23 @@ impl PayloadDelta {
     }
 }
 impl PayloadIndex {
+    pub fn from_history(
+        history: &[SessionEvent],
+        existing: &[StoredPayload],
+    ) -> Result<Self, AppendError> {
+        Self::from_index(
+            &super::rules::HistoryIndex::from_history(history)?,
+            history,
+            existing,
+        )
+    }
+
     /// Reuse the semantic index rather than duplicating the full event history
     /// and its lifecycle validation during cold reconstruction.
     pub fn from_index(
         facts: &super::rules::HistoryIndex,
         history: &[SessionEvent],
         existing: &[StoredPayload],
-        body_length: &dyn Fn(&PayloadId) -> Result<Option<u64>, AppendError>,
     ) -> Result<Self, AppendError> {
         let mut index = Self::default();
         index.records.extend(
@@ -306,7 +390,7 @@ impl PayloadIndex {
                 .iter()
                 .map(|row| (row.reference.payload_id.clone(), row.clone())),
         );
-        index.observe(history, facts, body_length)?;
+        index.observe(history, facts)?;
         Ok(index)
     }
     pub fn commit(&mut self, delta: PayloadDelta) {
@@ -333,23 +417,21 @@ impl PayloadIndex {
         events: &[SessionEvent],
         records: Vec<StoredPayload>,
         history: &super::rules::HistoryIndex,
-        body_length: &dyn Fn(&PayloadId) -> Result<Option<u64>, AppendError>,
     ) -> Result<(), AppendError> {
         self.records.extend(
             records
                 .into_iter()
                 .map(|row| (row.reference.payload_id.clone(), row)),
         );
-        self.observe(events, history, body_length)
+        self.observe(events, history)
     }
     fn observe(
         &mut self,
         events: &[SessionEvent],
         history: &super::rules::HistoryIndex,
-        body_length: &dyn Fn(&PayloadId) -> Result<Option<u64>, AppendError>,
     ) -> Result<(), AppendError> {
         self.provider_observations
-            .observe_committed(events, &self.records, body_length)?;
+            .observe_committed(events, &self.records)?;
         for event in events {
             match &event.body.data {
                 EventData::UserContentRecorded { content_ref, .. }
@@ -366,7 +448,7 @@ impl PayloadIndex {
                 }
                 EventData::ApprovalRequested { request_id, .. } => {
                     self.approvals.insert(
-                        (event.stream_id, request_id.clone()),
+                        (event.stream_id.clone(), request_id.clone()),
                         ApprovalState {
                             requested: event.event_id.clone(),
                             resolved: false,
@@ -377,7 +459,7 @@ impl PayloadIndex {
                 EventData::ApprovalResolved { request_id, .. } => {
                     if let Some(state) = self
                         .approvals
-                        .get_mut(&(event.stream_id, request_id.clone()))
+                        .get_mut(&(event.stream_id.clone(), request_id.clone()))
                     {
                         state.resolved = true;
                     }
@@ -385,7 +467,7 @@ impl PayloadIndex {
                 EventData::ApprovalInvalidated { request_id, .. } => {
                     if let Some(state) = self
                         .approvals
-                        .get_mut(&(event.stream_id, request_id.clone()))
+                        .get_mut(&(event.stream_id.clone(), request_id.clone()))
                     {
                         state.invalidated = true;
                     }
@@ -575,7 +657,7 @@ impl PayloadIndex {
                 }
                 EventData::ApprovalRequested { request_id, .. } => {
                     approvals.insert(
-                        (event.stream_id, request_id.clone()),
+                        (event.stream_id.clone(), request_id.clone()),
                         ApprovalState {
                             requested: event.event_id.clone(),
                             resolved: false,
@@ -584,12 +666,16 @@ impl PayloadIndex {
                     );
                 }
                 EventData::ApprovalResolved { request_id, .. } => {
-                    if let Some(value) = approvals.get_mut(&(event.stream_id, request_id.clone())) {
+                    if let Some(value) =
+                        approvals.get_mut(&(event.stream_id.clone(), request_id.clone()))
+                    {
                         value.resolved = true;
                     }
                 }
                 EventData::ApprovalInvalidated { request_id, .. } => {
-                    if let Some(value) = approvals.get_mut(&(event.stream_id, request_id.clone())) {
+                    if let Some(value) =
+                        approvals.get_mut(&(event.stream_id.clone(), request_id.clone()))
+                    {
                         value.invalidated = true;
                     }
                 }
@@ -677,6 +763,16 @@ impl PayloadIndex {
         })
     }
 }
+/// Compatibility facade over the same incremental payload validator.
+pub fn validate_payload_batch(
+    history: &[SessionEvent],
+    existing: &[StoredPayload],
+    request: &AppendRequest,
+) -> Result<Vec<PayloadId>, AppendError> {
+    let facts = super::rules::HistoryIndex::from_history(history)?;
+    let index = PayloadIndex::from_index(&facts, history, existing)?;
+    Ok(index.plan(&facts, request)?.deleting)
+}
 fn validate_semantic_payloads(
     index: &super::rules::HistoryIndex,
     history: &super::index::OverlayMap<'_, EventId, SessionEvent>,
@@ -743,30 +839,34 @@ fn validate_semantic_payloads(
     }
     let invalid = |reason: &str| AppendError::InvalidReference(reason.into());
     match &event.body.data {
-        EventData::SessionMetadataChanged { field, .. }
-            if matches!(field.as_str(), "owner_principal_id" | "principal_id") =>
-        {
-            return Err(invalid("session owner is fixed by the root event"));
-        }
         EventData::SessionMetadataChanged {
             field,
             new_value_ref,
-        } if field == "creation_source" => {
-            let source: String = decode(payloads, new_value_ref, "session.authority/v1")?;
-            if source.is_empty() || source.len() > 128 {
-                return Err(invalid("invalid session creation source"));
+        } if field == "family_key" => {
+            let family: String = decode(payloads, new_value_ref, "session.authority/v1")?;
+            if family.is_empty() || family.len() > 512 {
+                return Err(invalid("invalid family identity"));
             }
-            if !history.values().any(|prior| {
+            let root = history.values().find(|prior| {
                 prior.stream_id == event.stream_id && prior.body.kind() == EventKind::SessionStarted
-            }) {
-                return Err(invalid("session creation source requires a root stream"));
+            });
+            if root.is_none() || history.values().any(|prior| prior.event_id != event.event_id
+                && prior.stream_id == event.stream_id
+                && matches!(&prior.body.data, EventData::SessionMetadataChanged { field, .. } if field == "family_key")) {
+                return Err(invalid("family identity requires an unbound root stream"));
             }
-            if history.values().any(|prior| {
-                prior.event_id != event.event_id
-                    && prior.stream_id == event.stream_id
-                    && matches!(&prior.body.data, EventData::SessionMetadataChanged { field, .. } if field == "creation_source")
+            for prior in history.values().filter(|prior| {
+                prior.event_id != event.event_id && prior.stream_id != event.stream_id
             }) {
-                return Err(invalid("session creation source is immutable"));
+                if let EventData::SessionMetadataChanged {
+                    field,
+                    new_value_ref,
+                } = &prior.body.data
+                    && field == "family_key"
+                    && decode::<String>(payloads, new_value_ref, "session.authority/v1")? == family
+                {
+                    return Err(invalid("family identity already belongs to another root"));
+                }
             }
         }
         EventData::UserContentRecorded { content_ref, .. }
@@ -1056,7 +1156,7 @@ fn validate_semantic_payloads(
                 || event.invocation_id != requested.invocation_id
                 || !matches!(expected_target_ref, TargetRef::Invocation { invocation_id } if Some(invocation_id) == event.invocation_id.as_ref())
                 || approvals
-                    .get(&(event.stream_id, request_id.clone()))
+                    .get(&(event.stream_id.clone(), request_id.clone()))
                     .is_none_or(|state| {
                         state.requested != requested.event_id || state.resolved || state.invalidated
                     })
@@ -1079,20 +1179,9 @@ fn validate_semantic_payloads(
                 | ApprovalResolution::Denied {
                     verification_evidence_ref,
                     ..
-                }
-                | ApprovalResolution::ChannelUnsupported {
-                    verification_evidence_ref,
-                    ..
                 } => verification_evidence_ref,
             };
             let evidence: Value = decode(payloads, evidence_ref, "session.evidence/v1")?;
-            if matches!(resolution, ApprovalResolution::ChannelUnsupported { .. })
-                && (evidence["source"] != "unsupported_backchannel"
-                    || evidence["operator_reply_available"] != false
-                    || event.causation_id.is_some())
-            {
-                return Err(invalid("invalid unsupported channel resolution"));
-            }
             if evidence["operator_reply_available"] == false
                 && (approved || event.causation_id.is_some())
             {
@@ -1122,7 +1211,7 @@ fn validate_semantic_payloads(
                 ));
             }
             if approvals
-                .get(&(event.stream_id, request_id.clone()))
+                .get(&(event.stream_id.clone(), request_id.clone()))
                 .is_none_or(|state| state.resolved || state.invalidated)
             {
                 return Err(invalid("approval request absent or already resolved"));
@@ -1138,7 +1227,7 @@ fn validate_semantic_payloads(
                     decode(payloads, control_ref, "session.approval-reply/v1")?;
                 validate_replacement(&reply_payload, payloads)?;
                 let approval = approvals
-                    .get(&(event.stream_id, request_id.clone()))
+                    .get(&(event.stream_id.clone(), request_id.clone()))
                     .ok_or_else(|| invalid("approval request absent"))?;
                 if reply.stream_id != event.stream_id
                     || reply.branch_id != event.branch_id
@@ -1162,7 +1251,6 @@ fn validate_semantic_payloads(
         EventData::ToolEffectStarted {
             policy_event_id,
             confirmation_event_id: Some(confirmation),
-            execution_ref,
             ..
         } => {
             let resolved = history
@@ -1177,30 +1265,14 @@ fn validate_semantic_payloads(
             };
             let resolution: ApprovalResolution =
                 decode(payloads, resolution_ref, "session.approval-resolution/v1")?;
-            if let ApprovalResolution::ChannelUnsupported {
+            let ApprovalResolution::Approved {
                 confirmation_id, ..
-            } = &resolution
-            {
-                let action: Value = decode(payloads, execution_ref, "session.tool-call/v1")?;
-                if action["name"] != "shell" || confirmation_id != request_id {
-                    return Err(invalid(
-                        "unsupported channel fallback is restricted to shell",
-                    ));
-                }
-            }
-            let confirmation_id = match resolution {
-                ApprovalResolution::Approved {
-                    confirmation_id, ..
-                }
-                | ApprovalResolution::ChannelUnsupported {
-                    confirmation_id, ..
-                } => confirmation_id,
-                ApprovalResolution::Denied { .. } => {
-                    return Err(invalid("denied approval cannot be consumed"));
-                }
+            } = resolution
+            else {
+                return Err(invalid("denied approval cannot be consumed"));
             };
             let approval = approvals
-                .get(&(event.stream_id, request_id.clone()))
+                .get(&(event.stream_id.clone(), request_id.clone()))
                 .ok_or_else(|| invalid("approval request absent"))?;
             let approved_request = history
                 .get(&approval.requested)
@@ -1297,6 +1369,31 @@ fn validate_semantic_payloads(
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod approval_reply_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_replacement_reply_remains_readable_without_fabricating_content() {
+        let payload = PayloadRecord::json(
+            "session.approval-reply/v1",
+            &serde_json::json!({"decision":"replace"}),
+        )
+        .expect("legacy reply");
+        let reply: ApprovalReplyPayload = serde_json::from_slice(&payload.body).expect("old codec");
+        assert_eq!(reply.decision, ApprovalReplyDecision::Replace);
+        assert_eq!(reply.replacement_ref, None);
+        assert!(
+            nested_refs(&StoredPayload {
+                reference: StoredPayloadRef::from(&payload),
+                body: Some(payload.body),
+            })
+            .expect("historical graph retains its original skeleton")
+            .is_empty()
+        );
+    }
 }
 
 #[cfg(test)]

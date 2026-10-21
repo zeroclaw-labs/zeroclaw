@@ -31,12 +31,12 @@ pub fn order_provider_segments<T>(
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum BlockKey {
     Protocol(ProviderContentPosition),
-    Indexed(usize),
+    Legacy(usize),
 }
 type ComponentKey = (InvocationId, BlockKey, String);
 
 #[derive(Clone)]
-struct IndexedBlock {
+struct LegacyBlock {
     descriptor: StoredPayloadRef,
     finalized: bool,
 }
@@ -49,16 +49,16 @@ struct Segment {
 
 #[derive(Default)]
 pub(super) struct ObservationIndex {
-    components: HashMap<ComponentKey, Option<u64>>,
+    components: HashMap<ComponentKey, u64>,
     segments: HashMap<(InvocationId, usize), Segment>,
     lengths: HashMap<InvocationId, usize>,
-    indexed_blocks: HashMap<(InvocationId, usize), IndexedBlock>,
+    legacy: HashMap<(InvocationId, usize), LegacyBlock>,
 }
 pub(super) struct ObservationDelta {
-    components: HashMap<ComponentKey, Option<u64>>,
+    components: HashMap<ComponentKey, u64>,
     segments: HashMap<(InvocationId, usize), Segment>,
     lengths: HashMap<InvocationId, usize>,
-    indexed_blocks: HashMap<(InvocationId, usize), IndexedBlock>,
+    legacy: HashMap<(InvocationId, usize), LegacyBlock>,
 }
 
 fn decode<T: serde::de::DeserializeOwned>(
@@ -82,46 +82,13 @@ fn decode<T: serde::de::DeserializeOwned>(
     .map_err(|error| AppendError::InvalidReference(error.to_string()))
 }
 
-fn payload_len(
-    payloads: &OverlayMap<'_, PayloadId, StoredPayload>,
-    reference: &StoredPayloadRef,
-    body_length: &dyn Fn(&PayloadId) -> Result<Option<u64>, AppendError>,
-) -> Result<Option<u64>, AppendError> {
-    let row = payloads
-        .get(&reference.payload_id)
-        .ok_or_else(|| AppendError::InvalidReference("provider payload missing".into()))?;
-    let length = row
-        .body
-        .as_ref()
-        .map(|body| {
-            u64::try_from(body.len())
-                .map_err(|_| AppendError::InvalidReference("provider payload is too large".into()))
-        })
-        .transpose()?;
-    match length {
-        Some(length) => Ok(Some(length)),
-        None => body_length(&reference.payload_id),
-    }
-}
-
-fn component_end(offset: u64, length: Option<u64>) -> Result<Option<u64>, AppendError> {
-    length
-        .map(|length| {
-            offset.checked_add(length).ok_or_else(|| {
-                AppendError::InvalidReference("provider component offset overflow".into())
-            })
-        })
-        .transpose()
-}
-
 impl ObservationIndex {
     pub(super) fn observe_committed(
         &mut self,
         events: &[SessionEvent],
         payloads: &HashMap<PayloadId, StoredPayload>,
-        body_length: &dyn Fn(&PayloadId) -> Result<Option<u64>, AppendError>,
     ) -> Result<(), AppendError> {
-        let delta = self.plan_inner(events, &OverlayMap::new(payloads), false, body_length)?;
+        let delta = self.plan_inner(events, &OverlayMap::new(payloads), false)?;
         self.commit(delta);
         Ok(())
     }
@@ -129,26 +96,25 @@ impl ObservationIndex {
         self.components.extend(delta.components);
         self.segments.extend(delta.segments);
         self.lengths.extend(delta.lengths);
-        self.indexed_blocks.extend(delta.indexed_blocks);
+        self.legacy.extend(delta.legacy);
     }
     pub(super) fn plan(
         &self,
         events: &[SessionEvent],
         payloads: &OverlayMap<'_, PayloadId, StoredPayload>,
     ) -> Result<ObservationDelta, AppendError> {
-        self.plan_inner(events, payloads, true, &|_| Ok(None))
+        self.plan_inner(events, payloads, true)
     }
     fn plan_inner(
         &self,
         events: &[SessionEvent],
         payloads: &OverlayMap<'_, PayloadId, StoredPayload>,
         strict: bool,
-        body_length: &dyn Fn(&PayloadId) -> Result<Option<u64>, AppendError>,
     ) -> Result<ObservationDelta, AppendError> {
         let mut components = OverlayMap::new(&self.components);
         let mut segments = OverlayMap::new(&self.segments);
         let mut lengths = OverlayMap::new(&self.lengths);
-        let mut indexed_blocks = OverlayMap::new(&self.indexed_blocks);
+        let mut legacy = OverlayMap::new(&self.legacy);
         for event in events {
             let Some(invocation) = &event.invocation_id else {
                 continue;
@@ -179,21 +145,17 @@ impl ObservationIndex {
                                 BlockKey::Protocol(position.clone()),
                                 declared,
                             );
-                            let expected = components.get(&key).copied().unwrap_or(Some(0));
-                            if strict && expected.is_none() {
-                                return Err(AppendError::InvalidReference(
-                                    "provider component bytes unavailable".into(),
-                                ));
-                            }
-                            if expected.is_some_and(|expected| byte_offset != expected) {
+                            let expected = components.get(&key).copied().unwrap_or(0);
+                            if byte_offset != expected {
                                 return Err(AppendError::InvalidTransition(
                                     "provider component gap or overlap".into(),
                                 ));
                             }
-                            let end = component_end(
-                                byte_offset,
-                                payload_len(payloads, bytes, body_length)?,
-                            )?;
+                            let end = expected.checked_add(bytes.byte_len).ok_or_else(|| {
+                                AppendError::InvalidReference(
+                                    "provider component offset overflow".into(),
+                                )
+                            })?;
                             components.insert(key, end);
                             (Some(position), segment_ref)
                         }
@@ -202,16 +164,16 @@ impl ObservationIndex {
                             descriptor_ref,
                         } => {
                             let key = (invocation.clone(), block_index);
-                            if strict && indexed_blocks.get(&key).is_some() {
+                            if strict && legacy.get(&key).is_some() {
                                 return Err(AppendError::InvalidTransition(
                                     "provider block already opened".into(),
                                 ));
                             }
                             let _: ResponseBlock =
                                 decode(payloads, &descriptor_ref, "session.evidence/v1")?;
-                            indexed_blocks.insert(
+                            legacy.insert(
                                 key,
-                                IndexedBlock {
+                                LegacyBlock {
                                     descriptor: descriptor_ref,
                                     finalized: false,
                                 },
@@ -225,7 +187,7 @@ impl ObservationIndex {
                             bytes_ref,
                         } => {
                             let key = (invocation.clone(), block_index);
-                            let Some(open) = indexed_blocks.get(&key) else {
+                            let Some(open) = legacy.get(&key) else {
                                 if strict {
                                     return Err(AppendError::InvalidTransition(
                                         "provider bytes require opened block".into(),
@@ -252,23 +214,19 @@ impl ObservationIndex {
                                 ));
                             }
                             let component_key =
-                                (invocation.clone(), BlockKey::Indexed(block_index), declared);
-                            let expected =
-                                components.get(&component_key).copied().unwrap_or(Some(0));
-                            if strict && expected.is_none() {
-                                return Err(AppendError::InvalidReference(
-                                    "provider component bytes unavailable".into(),
-                                ));
-                            }
-                            if strict && expected.is_some_and(|expected| byte_offset != expected) {
+                                (invocation.clone(), BlockKey::Legacy(block_index), declared);
+                            let expected = components.get(&component_key).copied().unwrap_or(0);
+                            if strict && byte_offset != expected {
                                 return Err(AppendError::InvalidTransition(
                                     "provider component gap or overlap".into(),
                                 ));
                             }
-                            let end = component_end(
-                                byte_offset,
-                                payload_len(payloads, &bytes_ref, body_length)?,
-                            )?;
+                            let end =
+                                byte_offset.checked_add(bytes_ref.byte_len).ok_or_else(|| {
+                                    AppendError::InvalidReference(
+                                        "provider component offset overflow".into(),
+                                    )
+                                })?;
                             components.insert(component_key, end);
                             continue;
                         }
@@ -277,7 +235,7 @@ impl ObservationIndex {
                             finalized_block_ref,
                         } => {
                             let key = (invocation.clone(), block_index);
-                            if let Some(open) = indexed_blocks.get_mut(&key) {
+                            if let Some(open) = legacy.get_mut(&key) {
                                 if strict
                                     && (open.finalized || open.descriptor != finalized_block_ref)
                                 {
@@ -299,12 +257,12 @@ impl ObservationIndex {
                                     && components
                                         .get(&(
                                             invocation.clone(),
-                                            BlockKey::Indexed(block_index),
+                                            BlockKey::Legacy(block_index),
                                             kind.into(),
                                         ))
                                         .copied()
-                                        .unwrap_or(Some(0))
-                                        != payload_len(payloads, bytes, body_length)?
+                                        .unwrap_or(0)
+                                        != bytes.byte_len
                                 {
                                     return Err(AppendError::InvalidTransition(
                                         "provider finalized component is incomplete".into(),
@@ -350,7 +308,7 @@ impl ObservationIndex {
             };
             if strict
                 && matches!(event.body.data, EventData::ProviderAttemptCompleted { .. })
-                && indexed_blocks
+                && legacy
                     .iter()
                     .any(|((owner, _), block)| owner == invocation && !block.finalized)
             {
@@ -371,7 +329,8 @@ impl ObservationIndex {
                         })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                order_provider_segments(&mut ordered, |segment| segment.position.as_ref());
+                let sorted =
+                    order_provider_segments(&mut ordered, |segment| segment.position.as_ref());
                 let positioned = ordered.iter().any(|segment| segment.position.is_some());
                 let expected: Vec<ResponseBlock> = ordered
                     .iter()
@@ -380,6 +339,23 @@ impl ObservationIndex {
                 if (positioned && response.blocks != expected)
                     || (!positioned && !response.blocks.starts_with(&expected))
                 {
+                    // Older writers sorted mixed coordinate shapes. Preserve
+                    // those committed facts without admitting new such output.
+                    if !strict
+                        && !sorted
+                        && ordered.iter().all(|segment| segment.position.is_some())
+                    {
+                        ordered.sort_by(|left, right| left.position.cmp(&right.position));
+                        let legacy_expected: Vec<ResponseBlock> = ordered
+                            .iter()
+                            .map(|segment| {
+                                decode(payloads, &segment.reference, "session.evidence/v1")
+                            })
+                            .collect::<Result<_, _>>()?;
+                        if response.blocks == legacy_expected {
+                            continue;
+                        }
+                    }
                     return Err(AppendError::InvalidReference(
                         "provider response order or segment references mismatch".into(),
                     ));
@@ -390,7 +366,7 @@ impl ObservationIndex {
             components: components.into_changes(),
             segments: segments.into_changes(),
             lengths: lengths.into_changes(),
-            indexed_blocks: indexed_blocks.into_changes(),
+            legacy: legacy.into_changes(),
         })
     }
 }

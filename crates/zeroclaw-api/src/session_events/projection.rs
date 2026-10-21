@@ -94,8 +94,8 @@ impl HistoryProjection {
         }
         // Stage only keys touched by this page. Copying the entire accumulated
         // projection on every page made bounded replay quadratic in history size.
-        let mut next = Self::empty(self.source_cursor.stream_id);
-        next.source_cursor = self.source_cursor;
+        let mut next = Self::empty(self.source_cursor.stream_id.clone());
+        next.source_cursor = self.source_cursor.clone();
         for event in page
             .events
             .iter()
@@ -164,7 +164,7 @@ impl HistoryProjection {
             } => self
                 .content
                 .retain(|item| !target_event_ids.contains(&item.event_id)),
-            EventData::Unknown { .. } => self.unknown_event_ids.push(event.event_id.clone()),
+            EventData::Unknown => self.unknown_event_ids.push(event.event_id.clone()),
             _ => {}
         }
     }

@@ -238,26 +238,10 @@ pub struct ContextSnapshot {
     pub history_has_trim_breadcrumb: Option<bool>,
 }
 
-pub type ContextSummaryFuture<'a> =
-    Pin<Box<dyn Future<Output = anyhow::Result<String>> + Send + 'a>>;
-
-/// Invoked once under the foreground lane with the kernel-assembled summary
-/// conversation. The executor converts messages and calls the model; context
-/// retention, prompt policy and summary validation remain kernel-owned.
-pub type ContextSummaryExecutor<'a> = Box<
-    dyn FnOnce(Vec<crate::model_provider::ConversationMessage>) -> ContextSummaryFuture<'a>
-        + Send
-        + 'a,
->;
-
 /// Host-owned metadata observed during execution. This cannot change session
 /// identity, ownership or permissions.
 #[derive(Clone, Debug)]
 pub enum SessionMetadataObservation {
-    /// The workspace already authorized by the entrance for this session.
-    Workspace {
-        directory: String,
-    },
     ContextUsage {
         input_tokens: Option<u64>,
     },
@@ -347,11 +331,12 @@ pub fn current_provider_admission() -> Option<Arc<dyn ProviderAdmissionPort>> {
     ADMISSION.try_with(Arc::clone).ok()
 }
 
-/// The provider call identity and the action after schema recovery and host
-/// hooks/defaults are distinct observations. Neither is an authorization grant.
+/// The original proposal and the action after host hooks/defaults are distinct
+/// observations. Neither is an authorization grant.
 #[derive(Clone, Debug)]
 pub struct ToolPreparationIntent {
     pub proposed_name: String,
+    pub proposed_arguments: Value,
     pub provider_call_id: Option<String>,
     pub name: String,
     pub arguments: Value,
@@ -554,9 +539,68 @@ pub struct DeliveryIntent {
     pub completion_boundary: String,
 }
 
-/// Maintenance of the provider-facing working context.
 #[async_trait::async_trait]
-pub trait SessionContextPort: Send + Sync {
+pub trait SessionExecutionPort: Send + Sync {
+    fn history_reader(&self) -> Option<Arc<dyn super::views::SessionHistoryReadPort>> {
+        None
+    }
+    /// Inputs requeued after verified owner loss, ordered by their original
+    /// acceptance. The host supplies the currently resolved provider route and
+    /// rebuilds the engine from each returned input before admitting new work.
+    /// Legally erased inputs are cancelled under current write authority.
+    async fn pending_inputs(
+        &self,
+        _provider_ref: String,
+        _model: String,
+    ) -> anyhow::Result<Vec<EngineTurnInput>> {
+        Ok(Vec::new())
+    }
+    /// Settle a verified, effect-free recovered input that the host cannot
+    /// readmit. Requires current session write authority; never stops live work.
+    async fn reject_pending_input(&self, _turn_id: &str, _reason_key: &str) -> anyhow::Result<()> {
+        anyhow::bail!("session_pending_rejection_unsupported")
+    }
+    /// Register bytes under the identity already allocated by the file owner.
+    /// This observes an admitted rendition; it does not grant file access.
+    async fn fork_branch(
+        &self,
+        _branch: BranchId,
+        _cursor: EventCursor,
+    ) -> anyhow::Result<Arc<dyn SessionExecutionPort>> {
+        anyhow::bail!("session_branch_control_unsupported")
+    }
+    async fn hide_content(&self, _target: EventId, _reason_key: &str) -> anyhow::Result<()> {
+        anyhow::bail!("session_content_control_unsupported")
+    }
+    async fn replace_content(&self, _target: EventId, _replacement: EventId) -> anyhow::Result<()> {
+        anyhow::bail!("session_content_control_unsupported")
+    }
+    async fn record_file(&self, _file: EngineFileInput, _operation: &str) -> anyhow::Result<()> {
+        anyhow::bail!("session_file_capture_unsupported")
+    }
+    async fn request_elicitation(
+        &self,
+        _request_id: &str,
+        _prompt: &str,
+        _response_schema: &Value,
+        _expires_at: Timestamp,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("session_elicitation_capture_unsupported")
+    }
+    async fn resolve_elicitation(
+        &self,
+        _request_id: &str,
+        _resolution: &Value,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("session_elicitation_capture_unsupported")
+    }
+    async fn deliver(
+        &self,
+        _intent: DeliveryIntent,
+        _send: DeliveryFuture<'_>,
+    ) -> anyhow::Result<Value> {
+        anyhow::bail!("session_delivery_capture_unsupported")
+    }
     /// Admit input that updates context without starting an engine or effect,
     /// such as an observed group message. Retry preserves the original message.
     async fn record_context_input(
@@ -567,66 +611,21 @@ pub trait SessionContextPort: Send + Sync {
     ) -> anyhow::Result<MessageId> {
         anyhow::bail!("session_context_input_capture_unsupported")
     }
-    async fn restore_model_override(&self) -> anyhow::Result<Option<ModelOverrideSelection>> {
-        Ok(None)
-    }
-    /// A native reader restores the committed context. None means that this
-    /// embedding has no persisted context; corruption must propagate as Err.
-    async fn restore_context(&self) -> anyhow::Result<Option<ContextSnapshot>> {
-        Ok(None)
-    }
-    /// Freeze input under the foreground lane, capture one maintenance provider
-    /// call, and return the committed projection before releasing the lane.
-    async fn summarize_context(
-        &self,
-        _purpose: ProviderPurpose,
-        _summary: ContextSummaryExecutor<'_>,
-    ) -> anyhow::Result<ContextSnapshot> {
-        anyhow::bail!("session_summary_capture_unsupported")
-    }
-    /// Clear/restore replaces a derived context through a recorded transform.
-    async fn replace_context(
-        &self,
-        _context: ContextSnapshot,
-        _reason_key: &str,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("session_context_replacement_unsupported")
-    }
-}
-
-/// Session lifecycle, branches, metadata and content commands.
-#[async_trait::async_trait]
-pub trait SessionControlPort: Send + Sync {
-    /// Create a new branch at a frozen point in this session.
-    async fn fork_branch(
-        &self,
-        _branch: BranchId,
-        _cursor: EventCursor,
-    ) -> anyhow::Result<Arc<dyn SessionExecutionPort>> {
-        anyhow::bail!("session_branch_control_unsupported")
-    }
-    /// Select an existing branch after opening its session. The branch origin
-    /// and current access are resolved from canonical events, including after
-    /// process restart. This does not create a new branch or copy its history.
-    async fn resume_branch(
-        &self,
-        _branch: BranchId,
-    ) -> anyhow::Result<Arc<dyn SessionExecutionPort>> {
-        anyhow::bail!("session_branch_control_unsupported")
-    }
-    async fn branches(&self) -> anyhow::Result<Vec<BranchId>> {
-        anyhow::bail!("session_branch_control_unsupported")
-    }
-    async fn hide_content(&self, _target: EventId, _reason_key: &str) -> anyhow::Result<()> {
-        anyhow::bail!("session_content_control_unsupported")
-    }
-    async fn replace_content(&self, _target: EventId, _replacement: EventId) -> anyhow::Result<()> {
-        anyhow::bail!("session_content_control_unsupported")
-    }
-    /// Host control evidence, preserved as observed. This never grants
+    /// Host control evidence, classified before commit. This never grants
     /// permission or authorizes an external effect.
     async fn record_control(&self, _value: Value) -> anyhow::Result<()> {
         anyhow::bail!("session_control_capture_unsupported")
+    }
+    /// Record an authenticated transport's approval reply that was rejected
+    /// before it could affect the approval state. This is audit-only and never
+    /// grants or consumes an approval.
+    async fn record_approval_reply_rejected(
+        &self,
+        _request_id: Option<String>,
+        _classification: String,
+        _evidence: Value,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("session_approval_rejection_capture_unsupported")
     }
     /// Close execution while preserving historical facts. Payload erasure is
     /// a separately authorized operation, not implied by closing.
@@ -657,66 +656,30 @@ pub trait SessionControlPort: Send + Sync {
     ) -> anyhow::Result<()> {
         anyhow::bail!("session_cancellation_command_unsupported")
     }
-}
-
-/// Turn admission and observations. Native execution also exposes context and control capabilities.
-#[async_trait::async_trait]
-pub trait SessionExecutionPort: SessionContextPort + SessionControlPort {
-    fn history_reader(&self) -> Option<Arc<dyn super::views::SessionHistoryReadPort>> {
-        None
+    async fn restore_model_override(&self) -> anyhow::Result<Option<ModelOverrideSelection>> {
+        Ok(None)
     }
-    /// Inputs requeued after verified owner loss, ordered by their original
-    /// acceptance. The host supplies the currently resolved provider route and
-    /// rebuilds the engine from each returned input before admitting new work.
-    /// Legally erased inputs are cancelled under current write authority.
-    async fn pending_inputs(
+    /// A native reader restores the committed context. None means that this
+    /// embedding has no persisted context; corruption must propagate as Err.
+    async fn restore_context(&self) -> anyhow::Result<Option<ContextSnapshot>> {
+        Ok(None)
+    }
+    /// Capture a real maintenance provider call and install its derived summary.
+    async fn summarize_context(
         &self,
-        _provider_ref: String,
-        _model: String,
-    ) -> anyhow::Result<Vec<EngineTurnInput>> {
-        Ok(Vec::new())
+        _kept: ContextSnapshot,
+        _purpose: ProviderPurpose,
+        _summary: EngineTurnFuture<'_>,
+    ) -> anyhow::Result<String> {
+        anyhow::bail!("session_summary_capture_unsupported")
     }
-    /// Settle a verified, effect-free recovered input that the host cannot
-    /// readmit. Requires current session write authority; never stops live work.
-    async fn reject_pending_input(&self, _turn_id: &str, _reason_key: &str) -> anyhow::Result<()> {
-        anyhow::bail!("session_pending_rejection_unsupported")
-    }
-    async fn record_file(&self, _file: EngineFileInput, _operation: &str) -> anyhow::Result<()> {
-        anyhow::bail!("session_file_capture_unsupported")
-    }
-    async fn request_elicitation(
+    /// Clear/restore replaces a derived context through a recorded transform.
+    async fn replace_context(
         &self,
-        _request_id: &str,
-        _prompt: &str,
-        _response_schema: &Value,
-        _expires_at: Timestamp,
+        _context: ContextSnapshot,
+        _reason_key: &str,
     ) -> anyhow::Result<()> {
-        anyhow::bail!("session_elicitation_capture_unsupported")
-    }
-    async fn resolve_elicitation(
-        &self,
-        _request_id: &str,
-        _resolution: &Value,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("session_elicitation_capture_unsupported")
-    }
-    async fn deliver(
-        &self,
-        _intent: DeliveryIntent,
-        _send: DeliveryFuture<'_>,
-    ) -> anyhow::Result<Value> {
-        anyhow::bail!("session_delivery_capture_unsupported")
-    }
-    /// Record an authenticated transport's approval reply that was rejected
-    /// before it could affect the approval state. This is audit-only and never
-    /// grants or consumes an approval.
-    async fn record_approval_reply_rejected(
-        &self,
-        _request_id: Option<String>,
-        _classification: String,
-        _evidence: Value,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("session_approval_rejection_capture_unsupported")
+        anyhow::bail!("session_context_replacement_unsupported")
     }
     /// Own admission and terminal recording around the one existing engine
     /// future. A duplicate command must return its projection without polling

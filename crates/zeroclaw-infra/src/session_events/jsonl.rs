@@ -11,6 +11,8 @@ use zeroclaw_api::session_events::canonical_json;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct FileRef {
     id: EventId,
+    digest: Digest,
+    byte_len: u64,
 }
 #[derive(Serialize, Deserialize)]
 struct Root {
@@ -32,6 +34,8 @@ struct Commit {
 struct PayloadMeta {
     payload_id: PayloadId,
     codec: String,
+    digest: Digest,
+    byte_len: u64,
 }
 // Raw event bytes remain canonical in verified immutable segments. Retain
 // coordinates instead of a second in-memory copy of every serialized row.
@@ -40,7 +44,7 @@ struct RawSpan {
     offset: usize,
     len: usize,
 }
-type Row = (RawSpan, EventId);
+type Row = (RawSpan, EventId, Digest);
 #[derive(Default)]
 struct Snapshot {
     initialized: bool,
@@ -72,12 +76,250 @@ pub struct JsonlEventStore {
     index: Mutex<Snapshot>,
 }
 impl JsonlEventStore {
-    pub fn open(data_dir: &Path) -> Result<Self, AppendError> {
-        if !cfg!(unix) {
-            return Err(AppendError::StorageUnavailable(
-                "JSONL directory durability is unsupported on this platform; use SQLite".into(),
+    pub(super) fn root_streams(&self) -> Result<Vec<SessionStreamId>, AppendError> {
+        let _guard = self.lock()?;
+        let snapshot = self.snapshot()?;
+        let mut result = Vec::new();
+        for rows in snapshot.rows.values() {
+            if let Some((_, id, _)) = rows.first() {
+                let event = snapshot
+                    .history
+                    .get_event(id)
+                    .ok_or_else(|| AppendError::Corrupt("family root absent".into()))?;
+                self.verify_events(&snapshot, std::iter::once(event))?;
+                if matches!(
+                    event.body.data,
+                    zeroclaw_api::session_events::EventData::SessionStarted { .. }
+                ) {
+                    result.push(event.stream_id.clone());
+                }
+            }
+        }
+        Ok(result)
+    }
+    pub(super) fn export_native(
+        &self,
+        root: Option<&SessionStreamId>,
+    ) -> Result<super::migration::NativeImage, AppendError> {
+        use super::migration::*;
+        let _guard = self.lock()?;
+        let snapshot = self.snapshot()?;
+        let mut chain = Vec::new();
+        let mut tip = snapshot.tip.clone();
+        while let Some(reference) = tip {
+            let commit: Commit = decode(&self.read_file("commits", &reference, "json")?)?;
+            let raw = self
+                .read_file("segments", &commit.segment, "jsonl")?
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect();
+            chain.push(NativeBatch {
+                stream: commit.stream_id,
+                key: commit.idempotency_key,
+                commitment: commit.commitment,
+                raw,
+            });
+            tip = commit.previous;
+        }
+        chain.reverse();
+        let mut payloads = Vec::new();
+        for meta in snapshot.payloads.values() {
+            let body = if zeroclaw_api::session_events::payloads::content_leaf(&meta.codec) {
+                None
+            } else {
+                match filesystem::read(&self.payload_path(&meta.payload_id)?) {
+                    Ok(body) => Some(body),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            && snapshot.erased.contains_key(&meta.payload_id) =>
+                    {
+                        None
+                    }
+                    Err(error) => return Err(AppendError::Corrupt(error.to_string())),
+                }
+            };
+            payloads.push(NativePayload {
+                reference: zeroclaw_api::session_events::StoredPayloadRef {
+                    payload_id: meta.payload_id.clone(),
+                    codec: meta.codec.clone(),
+                    body_digest: meta.digest.clone(),
+                    byte_len: meta.byte_len,
+                },
+                body,
+            });
+        }
+        let mut selected = select_family(
+            NativeImage {
+                batches: chain,
+                payloads,
+            },
+            root,
+        )?;
+        for payload in &mut selected.payloads {
+            if zeroclaw_api::session_events::payloads::content_leaf(&payload.reference.codec) {
+                payload.body =
+                    match filesystem::read(&self.payload_path(&payload.reference.payload_id)?) {
+                        Ok(body) => Some(body),
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::NotFound
+                                && snapshot.erased.contains_key(&payload.reference.payload_id) =>
+                        {
+                            None
+                        }
+                        Err(error) => return Err(AppendError::Corrupt(error.to_string())),
+                    };
+            }
+        }
+        selected.validate()?;
+        Ok(selected)
+    }
+
+    pub(super) fn import_native(
+        &self,
+        image: &super::migration::NativeImage,
+    ) -> Result<(), AppendError> {
+        image.validate()?;
+        let _guard = self.lock()?;
+        let snapshot = self.snapshot()?;
+        let mut tip = snapshot.tip.clone();
+        let mut payloads = Vec::new();
+        for payload in &image.payloads {
+            let r = &payload.reference;
+            if let Some(existing) = snapshot.payloads.get(r.payload_id.as_str()) {
+                if existing.codec != r.codec
+                    || existing.digest != r.body_digest
+                    || existing.byte_len != r.byte_len
+                {
+                    return Err(AppendError::Corrupt(
+                        "migration target payload conflict".into(),
+                    ));
+                }
+                let existing_body = match filesystem::read(&self.payload_path(&r.payload_id)?) {
+                    Ok(body) => Some(body),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(storage(error)),
+                };
+                if existing_body != payload.body {
+                    return Err(AppendError::Corrupt(
+                        "migration target payload bytes differ".into(),
+                    ));
+                }
+                continue;
+            }
+            if let Some(body) = &payload.body {
+                let path = self.payload_path(&r.payload_id)?;
+                let tmp = self.path("staging", &EventId::new(), "tmp")?;
+                write_synced(&tmp, body)?;
+                fs::rename(tmp, path).map_err(storage)?;
+            }
+            payloads.push(PayloadMeta {
+                payload_id: r.payload_id.clone(),
+                codec: r.codec.clone(),
+                digest: r.body_digest.clone(),
+                byte_len: r.byte_len,
+            });
+        }
+        sync_directory(&self.root.join("payloads"))?;
+        let mut expected = BTreeMap::new();
+        for batch in &image.batches {
+            let first = parse_event(
+                batch
+                    .raw
+                    .first()
+                    .ok_or_else(|| AppendError::Corrupt("empty migration batch".into()))?,
+            )
+            .map_err(|error| AppendError::Corrupt(error.to_string()))?;
+            let last = parse_event(
+                batch
+                    .raw
+                    .last()
+                    .ok_or_else(|| AppendError::Corrupt("empty migration batch".into()))?,
+            )
+            .map_err(|error| AppendError::Corrupt(error.to_string()))?;
+            expected.insert(batch.stream.clone(), last.sequence);
+            if let Some((commitment, receipt)) = snapshot
+                .receipts
+                .get(&(batch.stream.to_string(), batch.key.clone()))
+            {
+                if *commitment != batch.commitment
+                    || receipt.first.sequence != first.sequence
+                    || receipt.last.sequence != last.sequence
+                {
+                    return Err(AppendError::Corrupt(
+                        "migration target receipt differs".into(),
+                    ));
+                }
+                for raw in &batch.raw {
+                    let event = parse_event(raw)
+                        .map_err(|error| AppendError::Corrupt(error.to_string()))?;
+                    let (_, _, segment, _) =
+                        snapshot.positions.get(&event.event_id).ok_or_else(|| {
+                            AppendError::Corrupt("migration target event missing".into())
+                        })?;
+                    let stored = self.read_file("segments", segment, "jsonl")?;
+                    if !stored.split(|byte| *byte == b'\n').any(|line| line == raw) {
+                        return Err(AppendError::Corrupt(
+                            "migration target raw event differs".into(),
+                        ));
+                    }
+                }
+                continue;
+            }
+            if snapshot
+                .rows
+                .get(batch.stream.as_str())
+                .is_some_and(|rows| rows.len() as u64 >= first.sequence)
+            {
+                return Err(AppendError::Corrupt(
+                    "migration target overlaps unverified events".into(),
+                ));
+            }
+            let mut raw = Vec::new();
+            for event in &batch.raw {
+                raw.extend(event);
+                raw.push(b'\n');
+            }
+            if raw.len() > MAX_PAGE_BYTES {
+                return Err(AppendError::Corrupt("migration segment too large".into()));
+            }
+            let segment = self.write_file("segments", "jsonl", &raw)?;
+            let commit = Commit {
+                previous: tip,
+                segment,
+                stream_id: batch.stream.clone(),
+                idempotency_key: batch.key.clone(),
+                commitment: batch.commitment.clone(),
+                first: first.sequence,
+                last: last.sequence,
+                payloads: std::mem::take(&mut payloads),
+            };
+            tip = Some(self.write_file("commits", "json", &canonical_json(&commit)?)?);
+        }
+        for (stream, sequence) in expected {
+            if snapshot
+                .rows
+                .get(stream.as_str())
+                .is_some_and(|rows| rows.len() as u64 > sequence)
+            {
+                return Err(AppendError::Corrupt(
+                    "migration target has additional events".into(),
+                ));
+            }
+        }
+        if !payloads.is_empty() {
+            return Err(AppendError::Corrupt(
+                "migration has payloads without new batches".into(),
             ));
         }
+        // All family batches appear through one root publication, never a
+        // partly imported family. A crash leaves only unreachable orphans.
+        self.publish_root(&Root { version: 1, tip })?;
+        drop(snapshot);
+        drop(self.snapshot()?);
+        Ok(())
+    }
+    pub fn open(data_dir: &Path) -> Result<Self, AppendError> {
         let root = data_dir.join("sessions/session-events-jsonl");
         filesystem::directory(&data_dir.join("sessions"))?;
         filesystem::directory(&root)?;
@@ -106,35 +348,8 @@ impl JsonlEventStore {
                 tip: None,
             })?;
         }
-        let snapshot = store.snapshot()?;
-        store.reclaim_unreachable(&snapshot)?;
-        drop(snapshot);
+        drop(store.snapshot()?);
         Ok(store)
-    }
-
-    fn reclaim_unreachable(&self, snapshot: &Snapshot) -> Result<(), AppendError> {
-        let mut retained = HashSet::new();
-        for (_, _, segment, commit) in snapshot.positions.values() {
-            retained.insert(self.path("segments", &segment.id, "jsonl")?);
-            retained.insert(self.path("commits", &commit.id, "json")?);
-        }
-        for payload in snapshot.payloads.values() {
-            retained.insert(self.payload_path(&payload.payload_id)?);
-        }
-        for directory in ["commits", "segments", "payloads", "staging"] {
-            let mut changed = false;
-            for entry in fs::read_dir(self.root.join(directory)).map_err(storage)? {
-                let path = entry.map_err(storage)?.path();
-                if !retained.contains(&path) {
-                    fs::remove_file(path).map_err(storage)?;
-                    changed = true;
-                }
-            }
-            if changed {
-                sync_directory(&self.root.join(directory))?;
-            }
-        }
-        Ok(())
     }
     fn root_path(&self) -> PathBuf {
         self.root.join("commit-manifest.json")
@@ -158,14 +373,28 @@ impl JsonlEventStore {
         reference: &FileRef,
         extension: &str,
     ) -> Result<Vec<u8>, AppendError> {
+        let limit = reference
+            .byte_len
+            .checked_add(1)
+            .ok_or_else(|| AppendError::Corrupt("committed file size overflow".into()))?;
+        if reference.byte_len > MAX_PAGE_BYTES as u64 {
+            return Err(AppendError::Corrupt(
+                "committed file exceeds size limit".into(),
+            ));
+        }
         let mut raw = Vec::new();
         filesystem::reader(&self.path(directory, &reference.id, extension)?)
-            .and_then(|mut file| file.read_to_end(&mut raw))
+            .and_then(|file| file.take(limit).read_to_end(&mut raw))
             .map_err(|error| {
                 AppendError::Corrupt(format!(
                     "committed {directory} file missing or unreadable: {error}"
                 ))
             })?;
+        if raw.len() as u64 != reference.byte_len || Digest::from_bytes(&raw) != reference.digest {
+            return Err(AppendError::Corrupt(format!(
+                "invalid {directory} file digest"
+            )));
+        }
         Ok(raw)
     }
     fn write_file(
@@ -180,7 +409,11 @@ impl JsonlEventStore {
         write_synced(&temporary, bytes)?;
         fs::rename(&temporary, target).map_err(storage)?;
         sync_directory(&self.root.join(directory))?;
-        Ok(FileRef { id })
+        Ok(FileRef {
+            id,
+            digest: Digest::from_bytes(bytes),
+            byte_len: bytes.len() as u64,
+        })
     }
     fn publish_root(&self, root: &Root) -> Result<(), AppendError> {
         let tmp = self.path("staging", &EventId::new(), "tmp")?;
@@ -227,11 +460,9 @@ impl JsonlEventStore {
             commits.push((reference, commit));
         }
         if snapshot.initialized && next != snapshot.tip {
-            // Temporary-session reclamation publishes a replacement commit
-            // root. Rebuild the disposable coordinates from that canonical
-            // root rather than treating a valid compaction as corruption.
-            *snapshot = Snapshot::default();
-            return self.refresh_snapshot(snapshot);
+            return Err(AppendError::Corrupt(
+                "commit manifest regressed or changed lineage".into(),
+            ));
         }
         for (commit_reference, commit) in commits.into_iter().rev() {
             let raw = self.read_file("segments", &commit.segment, "jsonl")?;
@@ -263,12 +494,16 @@ impl JsonlEventStore {
             {
                 let event =
                     parse_event(line).map_err(|error| AppendError::Corrupt(error.to_string()))?;
+                let previous = rows
+                    .last()
+                    .map_or_else(Digest::zero, |(_, _, hash)| hash.clone());
                 if event.stream_id != commit.stream_id
                     || event.sequence
                         != commit
                             .first
                             .checked_add(event_ids.len() as u64)
                             .ok_or_else(|| AppendError::Corrupt("sequence overflow".into()))?
+                    || event.previous_hash != previous
                     || snapshot.positions.contains_key(&event.event_id)
                 {
                     return Err(AppendError::Corrupt(
@@ -315,6 +550,7 @@ impl JsonlEventStore {
                         commit_reference.clone(),
                     ),
                 );
+                let hash = hash_raw(&previous, line);
                 event_ids.push(event.event_id.clone());
                 committed_events.push(event.clone());
                 rows.push((
@@ -323,9 +559,10 @@ impl JsonlEventStore {
                         len: line.len(),
                     },
                     event.event_id,
+                    hash,
                 ));
             }
-            let Some((_, _)) = rows.last() else {
+            let Some((_, _, hash)) = rows.last() else {
                 return Err(AppendError::Corrupt("empty segment".to_owned()));
             };
             if event_ids.is_empty() || rows.len() as u64 != commit.last {
@@ -333,14 +570,15 @@ impl JsonlEventStore {
             }
             let receipt = AppendReceipt {
                 first: EventCursor {
-                    stream_id: commit.stream_id,
+                    stream_id: commit.stream_id.clone(),
                     sequence: commit.first,
                 },
                 last: EventCursor {
-                    stream_id: commit.stream_id,
+                    stream_id: commit.stream_id.clone(),
                     sequence: commit.last,
                 },
                 event_ids,
+                head_hash: hash.clone(),
             };
             if snapshot
                 .receipts
@@ -360,21 +598,40 @@ impl JsonlEventStore {
                 let body = if zeroclaw_api::session_events::payloads::content_leaf(&payload.codec) {
                     None
                 } else {
-                    let mut file = filesystem::reader(&self.payload_path(&payload.payload_id)?)
+                    let file = filesystem::reader(&self.payload_path(&payload.payload_id)?)
                         .map_err(storage)?;
+                    if payload.byte_len > MAX_PAGE_BYTES as u64 {
+                        return Err(AppendError::Corrupt(
+                            "structural payload exceeds size limit".into(),
+                        ));
+                    }
                     let mut bytes = Vec::new();
-                    file.read_to_end(&mut bytes).map_err(storage)?;
+                    file.take(payload.byte_len + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(storage)?;
+                    if bytes.len() as u64 != payload.byte_len
+                        || Digest::from_bytes(&bytes) != payload.digest
+                    {
+                        return Err(AppendError::Corrupt(
+                            "structural payload integrity failure".into(),
+                        ));
+                    }
                     Some(bytes)
                 };
                 committed_payloads.push(zeroclaw_api::session_events::payloads::StoredPayload {
                     reference: zeroclaw_api::session_events::StoredPayloadRef {
                         payload_id: payload.payload_id.clone(),
                         codec: payload.codec.clone(),
+                        body_digest: payload.digest.clone(),
+                        byte_len: payload.byte_len,
                     },
                     body,
                 });
                 if let Some(old) = snapshot.payloads.get(payload.payload_id.as_str()) {
-                    if old.codec != payload.codec {
+                    if old.codec != payload.codec
+                        || old.digest != payload.digest
+                        || old.byte_len != payload.byte_len
+                    {
                         return Err(AppendError::Corrupt(
                             "conflicting committed payload".to_owned(),
                         ));
@@ -386,21 +643,10 @@ impl JsonlEventStore {
                 }
             }
             snapshot.history.extend_committed(&committed_events)?;
-            let erased = &snapshot.erased;
             snapshot.payload_index.extend_committed(
                 &committed_events,
                 committed_payloads,
                 &snapshot.history,
-                &|id| match filesystem::reader(&self.payload_path(id)?) {
-                    Ok(file) => Ok(Some(file.metadata().map_err(storage)?.len())),
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::NotFound
-                            && erased.contains_key(id) =>
-                    {
-                        Ok(None)
-                    }
-                    Err(error) => Err(storage(error)),
-                },
             )?;
         }
         snapshot.tip = target_tip;
@@ -426,7 +672,10 @@ impl JsonlEventStore {
         Ok(())
     }
 }
-fn unknown(error: impl std::fmt::Display) -> AppendError {
+pub(super) fn storage(error: std::io::Error) -> AppendError {
+    AppendError::StorageUnavailable(error.to_string())
+}
+fn unknown(error: std::io::Error) -> AppendError {
     AppendError::CommitOutcomeUnknown(error.to_string())
 }
 fn decode<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, AppendError> {
@@ -471,10 +720,10 @@ impl SessionEventStore for JsonlEventStore {
         let snapshot = self.snapshot().map_err(as_read)?;
         let event = snapshot
             .rows
-            .get(&stream.to_string())
+            .get(stream.as_str())
             .into_iter()
             .flat_map(|rows| rows.iter().rev())
-            .filter_map(|(_, id)| snapshot.history.get_event(id))
+            .filter_map(|(_, id, _)| snapshot.history.get_event(id))
             .find(|event| {
                 event.branch_id.as_ref() == Some(branch)
                     && turn.is_none_or(|turn| event.turn_id.as_ref() == Some(turn))
@@ -509,13 +758,16 @@ impl SessionEventStore for JsonlEventStore {
             self.verify_events(&snapshot, request.events.iter())?;
             return Ok(receipt.clone());
         }
-        let rows = snapshot.rows.get(&request.stream_id.to_string());
+        let rows = snapshot.rows.get(request.stream_id.as_str());
         self.verify_events(
             &snapshot,
             rows.and_then(|rows| rows.last())
-                .and_then(|(_, id)| snapshot.history.get_event(id)),
+                .and_then(|(_, id, _)| snapshot.history.get_event(id)),
         )?;
         let sequence = rows.map_or(0, |rows| rows.len() as u64);
+        let mut hash = rows
+            .and_then(|rows| rows.last())
+            .map_or_else(Digest::zero, |(_, _, hash)| hash.clone());
         if sequence != request.expected_head.sequence {
             return Err(AppendError::HeadConflict {
                 expected: request.expected_head.sequence,
@@ -546,8 +798,10 @@ impl SessionEventStore for JsonlEventStore {
                 .checked_add(offset as u64)
                 .ok_or_else(|| AppendError::Corrupt("sequence overflow".to_owned()))?;
             event.committed_at = timestamp;
+            event.previous_hash = hash.clone();
             let bytes = event.canonical_bytes()?;
             committed_event_bytes(payload_bytes + raw.len(), bytes.len())?;
+            hash = hash_raw(&hash, &bytes);
             raw.extend_from_slice(&bytes);
             raw.push(b'\n');
             event_ids.push(event.event_id);
@@ -555,7 +809,10 @@ impl SessionEventStore for JsonlEventStore {
         let mut payloads = Vec::new();
         for payload in &request.payloads {
             if let Some(existing) = snapshot.payloads.get(payload.payload_id.as_str()) {
-                if existing.codec != payload.codec {
+                if existing.codec != payload.codec
+                    || existing.digest != payload.body_digest
+                    || existing.byte_len != payload.byte_len
+                {
                     return Err(
                         ContractError::PayloadConflict(payload.payload_id.to_string()).into(),
                     );
@@ -578,6 +835,8 @@ impl SessionEventStore for JsonlEventStore {
             payloads.push(PayloadMeta {
                 payload_id: payload.payload_id.clone(),
                 codec: payload.codec.clone(),
+                digest: payload.body_digest.clone(),
+                byte_len: payload.byte_len,
             });
         }
         let segment = self.write_file("segments", "jsonl", &raw)?;
@@ -589,7 +848,7 @@ impl SessionEventStore for JsonlEventStore {
         let commit = Commit {
             previous: snapshot.tip.clone(),
             segment,
-            stream_id: request.stream_id,
+            stream_id: request.stream_id.clone(),
             idempotency_key: request.idempotency_key,
             commitment,
             first,
@@ -618,7 +877,7 @@ impl SessionEventStore for JsonlEventStore {
         super::crash_tests::crash_boundary("jsonl_root_published");
         Ok(AppendReceipt {
             first: EventCursor {
-                stream_id: request.stream_id,
+                stream_id: request.stream_id.clone(),
                 sequence: first,
             },
             last: EventCursor {
@@ -626,6 +885,7 @@ impl SessionEventStore for JsonlEventStore {
                 sequence: last,
             },
             event_ids,
+            head_hash: hash,
         })
     }
     fn read_page(
@@ -634,14 +894,15 @@ impl SessionEventStore for JsonlEventStore {
         after: &EventCursor,
         through: Option<&EventCursor>,
         max_events: usize,
+        max_bytes: usize,
     ) -> Result<EventPage, ReadError> {
-        validate_page_limits(max_events)?;
+        validate_page_limits(max_events, max_bytes)?;
         let _guard = self.lock().map_err(as_read)?;
         let snapshot = self.snapshot().map_err(as_read)?;
-        let rows = snapshot.rows.get(&stream_id.to_string());
+        let rows = snapshot.rows.get(stream_id.as_str());
         let sequence = rows.map_or(0, |rows| rows.len() as u64);
         let through = through.cloned().unwrap_or(EventCursor {
-            stream_id: *stream_id,
+            stream_id: stream_id.clone(),
             sequence,
         });
         if after.stream_id != *stream_id
@@ -665,13 +926,13 @@ impl SessionEventStore for JsonlEventStore {
             &snapshot,
             selected
                 .iter()
-                .filter_map(|(_, id)| snapshot.history.get_event(id)),
+                .filter_map(|(_, id, _)| snapshot.history.get_event(id)),
         )
         .map_err(as_read)?;
         let has_more = selected.len() > max_events;
         let mut segments = BTreeMap::new();
         let mut materialized = Vec::with_capacity(selected.len());
-        for (span, id) in selected {
+        for (span, id, hash) in selected {
             let event = snapshot
                 .history
                 .get_event(&id)
@@ -697,14 +958,27 @@ impl SessionEventStore for JsonlEventStore {
                 .and_then(|raw| raw.get(span.offset..end))
                 .ok_or_else(|| ReadError::Corrupt("event span outside committed segment".into()))?
                 .to_vec();
-            materialized.push((bytes, event));
+            materialized.push((bytes, event, hash));
         }
+        let anchor_row = rows.and_then(|rows| {
+            usize::try_from(after.sequence.checked_sub(1)?)
+                .ok()
+                .and_then(|position| rows.get(position))
+        });
+        self.verify_events(
+            &snapshot,
+            anchor_row.and_then(|(_, id, _)| snapshot.history.get_event(id)),
+        )
+        .map_err(as_read)?;
+        let anchor = anchor_row.map_or_else(Digest::zero, |(_, _, hash)| hash.clone());
         event_page(
-            *stream_id,
-            *after,
+            stream_id.clone(),
+            after.clone(),
             through,
             materialized,
+            anchor,
             max_events,
+            max_bytes,
             has_more,
         )
     }
@@ -715,16 +989,16 @@ impl SessionEventStore for JsonlEventStore {
             &snapshot,
             snapshot
                 .rows
-                .get(&stream_id.to_string())
+                .get(stream_id.as_str())
                 .and_then(|rows| rows.last())
-                .and_then(|(_, id)| snapshot.history.get_event(id)),
+                .and_then(|(_, id, _)| snapshot.history.get_event(id)),
         )
         .map_err(as_read)?;
         Ok(EventCursor {
-            stream_id: *stream_id,
+            stream_id: stream_id.clone(),
             sequence: snapshot
                 .rows
-                .get(&stream_id.to_string())
+                .get(stream_id.as_str())
                 .map_or(0, |rows| rows.len() as u64),
         })
     }
@@ -752,7 +1026,7 @@ impl SessionEventStore for JsonlEventStore {
                             .get(stream)
                             .and_then(|rows| rows.get(*position))
                     })
-                    .filter_map(|(_, id)| snapshot.history.get_event(id)),
+                    .filter_map(|(_, id, _)| snapshot.history.get_event(id)),
             )
             .map_err(as_read)?;
         }
@@ -769,7 +1043,7 @@ impl SessionEventStore for JsonlEventStore {
             .rows
             .values()
             .flatten()
-            .filter_map(|(_, id)| snapshot.history.get_event(id).cloned())
+            .filter_map(|(_, id, _)| snapshot.history.get_event(id).cloned())
             .collect();
         let mut payloads = Vec::new();
         for meta in snapshot.payloads.values() {
@@ -782,6 +1056,8 @@ impl SessionEventStore for JsonlEventStore {
                 reference: zeroclaw_api::session_events::StoredPayloadRef {
                     payload_id: meta.payload_id.clone(),
                     codec: meta.codec.clone(),
+                    body_digest: meta.digest.clone(),
+                    byte_len: meta.byte_len,
                 },
                 body,
             });
@@ -789,7 +1065,14 @@ impl SessionEventStore for JsonlEventStore {
         zeroclaw_api::session_events::payloads::erasure_scope(&history, &payloads, targets)
     }
 
-    fn read_payload(&self, payload_id: &PayloadId) -> Result<PayloadRead, ReadError> {
+    fn read_payload_bounded(
+        &self,
+        payload_id: &PayloadId,
+        max_bytes: usize,
+    ) -> Result<PayloadRead, ReadError> {
+        if max_bytes == 0 || max_bytes > MAX_PAGE_BYTES {
+            return Err(ReadError::TooLarge);
+        }
         let _guard = self.lock().map_err(as_read)?;
         let snapshot = self.snapshot().map_err(as_read)?;
         let meta = snapshot
@@ -807,21 +1090,31 @@ impl SessionEventStore for JsonlEventStore {
             PayloadDisposition::Redacted => return Ok(PayloadRead::Redacted),
             PayloadDisposition::Present => {}
         }
-        let mut file = filesystem::reader(&self.payload_path(payload_id).map_err(as_read)?)
-            .map_err(|error| {
+        if meta.byte_len > max_bytes as u64 {
+            return Err(ReadError::TooLarge);
+        }
+        let file = filesystem::reader(&self.payload_path(payload_id).map_err(as_read)?).map_err(
+            |error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     ReadError::PayloadMissing(payload_id.to_string())
                 } else {
                     ReadError::StorageUnavailable(error.to_string())
                 }
-            })?;
+            },
+        )?;
         let mut body = Vec::new();
-        file.read_to_end(&mut body)
+        file.take(max_bytes as u64 + 1)
+            .read_to_end(&mut body)
             .map_err(|error| ReadError::StorageUnavailable(error.to_string()))?;
+        if body.len() > max_bytes {
+            return Err(ReadError::TooLarge);
+        }
         let record = PayloadRecord {
             payload_id: payload_id.clone(),
             codec: meta.codec.clone(),
             body,
+            body_digest: meta.digest.clone(),
+            byte_len: meta.byte_len,
         };
         record
             .validate()

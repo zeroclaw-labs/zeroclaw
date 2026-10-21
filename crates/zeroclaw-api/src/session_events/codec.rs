@@ -7,12 +7,16 @@ use std::marker::PhantomData;
 pub struct StoredPayloadRef {
     pub payload_id: PayloadId,
     pub codec: String,
+    pub body_digest: Digest,
+    pub byte_len: u64,
 }
 impl From<&PayloadRecord> for StoredPayloadRef {
     fn from(record: &PayloadRecord) -> Self {
         Self {
             payload_id: record.payload_id.clone(),
             codec: record.codec.clone(),
+            body_digest: record.body_digest.clone(),
+            byte_len: record.byte_len,
         }
     }
 }
@@ -46,7 +50,7 @@ pub enum RangeDisposition {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TargetRef {
-    Stream { stream_id: SessionStreamId },
+    Session { stream_id: SessionStreamId },
     Branch { branch_id: BranchId },
     Turn { turn_id: TurnId },
     Invocation { invocation_id: InvocationId },
@@ -114,31 +118,19 @@ pub enum ChildExecutionMode {
 }
 
 // Named enum fields are public as part of the variant; no independent kind can
-// be paired with another body's fields. The envelope's `stream_id` owns
-// ordering. A root creates logical session membership; derived agents inherit
-// it through the canonical parent invocation, without a parallel identity map.
+// be paired with another body's fields.
 macro_rules! event_data {
     ($($name:ident { $($field:ident : $type:ty),* $(,)? }),* $(,)?) => {
-        /// Supported semantic event tags, generated from the body declaration.
-        /// Unknown tags retain their raw type and fields in `EventBody`.
-        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        pub enum EventKind {
-            $( $name, )*
-            /// Read-only view of a future type, never accepted for a write.
-            #[serde(other)]
-            Unknown,
-        }
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
         #[serde(tag="kind", content="fields", rename_all="snake_case")]
-        pub enum EventData { $( $name { $( $field : $type ),* }, )* #[serde(skip)] Unknown { raw_body: Value } }
+        pub enum EventData { $( $name { $( $field : $type ),* }, )* #[serde(other)] Unknown }
         impl EventData {
-            pub fn kind(&self) -> EventKind { match self { $(Self::$name { .. } => EventKind::$name,)* Self::Unknown { .. } => EventKind::Unknown } }
+            pub fn kind(&self) -> EventKind { match self { $(Self::$name { .. } => EventKind::$name,)* Self::Unknown => EventKind::Unknown } }
         }
     }
 }
 event_data! {
-    SessionStarted { session_id: SessionId, owning_agent: String, capture_mode: CaptureMode, owner_principal_id: Option<crate::principal::PrincipalId> },
+    SessionStarted { session_id: SessionId, owning_agent: String, capture_mode: CaptureMode },
     SessionMetadataChanged { field: String, new_value_ref: StoredPayloadRef },
     BranchCreated { parent_branch_id: BranchId, parent_cursor: EventCursor },
     TurnAccepted { input_ref: StoredPayloadRef, ingress_ref: StoredPayloadRef, reply_route_ref: Option<StoredPayloadRef> },
@@ -182,7 +174,7 @@ event_data! {
     DeliveryCompleted { started_event_id: EventId, verified_receipt_ref: StoredPayloadRef },
     DeliveryFailed { started_event_id: EventId, error_ref: StoredPayloadRef },
     ChildInvocationRequested { relation: String, execution_mode: ChildExecutionMode, target_agent_ref: StoredPayloadRef, input_projection_ref: StoredPayloadRef, policy_evidence_ref: StoredPayloadRef, task_id: Option<String> },
-    DerivedSessionStarted { execution_turn_id: Option<TurnId>, owner_principal_id: Option<crate::principal::PrincipalId> },
+    DerivedSessionStarted { execution_turn_id: Option<TurnId> },
     ChildInvocationCompleted { child_terminal_cursor: EventCursor, consumed_result_ref: Option<StoredPayloadRef> },
     ChildInvocationRejected { requested_event_id: EventId, reason_key: String, policy_evidence_ref: Option<StoredPayloadRef> },
     ChildCancellationRequested { requested_event_id: EventId, reason_key: String, target_scope_ref: TargetRef },
@@ -206,7 +198,6 @@ pub struct ChildTerminalEvidence {
 
 /// Read-side state derived from the current erasure chain, never persisted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct UnavailableContentPart {
     pub part_index: usize,
     pub disposition: super::payloads::PayloadDisposition,
@@ -214,11 +205,6 @@ pub struct UnavailableContentPart {
 
 impl EventData {
     pub fn stored_refs(&self) -> Result<Vec<StoredPayloadRef>, ContractError> {
-        if matches!(self, Self::Unknown { .. }) {
-            // Unknown events are retained for readers. Their semantics cannot
-            // authorize writes or erasure; migration follows the raw envelope.
-            return Ok(Vec::new());
-        }
         fn collect(value: &Value, out: &mut Vec<StoredPayloadRef>) -> Result<(), ContractError> {
             match value {
                 Value::Object(object) if object.contains_key("payload_id") => {
@@ -315,7 +301,6 @@ pub enum ResponseBlock {
     },
     Other {
         type_name: String,
-        /// Historical wire name; content is retained unchanged, without credential filtering.
         classified_body_ref: StoredPayloadRef,
     },
 }
@@ -506,11 +491,6 @@ pub enum ProtocolEvidence {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ApprovalResolution {
-    /// No prompt was available; execution remains subject to shell policy.
-    ChannelUnsupported {
-        confirmation_id: String,
-        verification_evidence_ref: StoredPayloadRef,
-    },
     Approved {
         confirmation_id: String,
         validity: String,

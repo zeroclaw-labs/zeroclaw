@@ -125,7 +125,12 @@ impl HistoryIndex {
             committed
                 .iter()
                 .filter(|event| event.sequence > 0)
-                .map(|event| ((event.stream_id, event.sequence), event.event_id.clone())),
+                .map(|event| {
+                    (
+                        (event.stream_id.clone(), event.sequence),
+                        event.event_id.clone(),
+                    )
+                }),
         );
         self.transforms.extend(delta.transforms);
         self.elicitations.extend(delta.elicitations);
@@ -175,10 +180,8 @@ impl HistoryIndex {
         let mut reconciled = OverlaySet::new(&self.reconciled);
         let mut streams = OverlaySet::new(&self.streams);
         let mut closed = OverlaySet::new(&self.closed);
-        // The call path owns the trust distinction. An append must not become
-        // trusted replay merely because its caller supplied committed coordinates.
-        let incoming = !batch_events.is_empty();
         for event in events {
+            let incoming = event.sequence == 0;
             if incoming {
                 event.validate_for_append()?;
                 if prior.contains_key(&event.event_id) {
@@ -454,7 +457,7 @@ impl HistoryIndex {
                     }
                     EventData::FileAttached { file_id, .. }
                     | EventData::FileUsed { file_id, .. }
-                        if !files.contains(&(event.stream_id, file_id.clone())) =>
+                        if !files.contains(&(event.stream_id.clone(), file_id.clone())) =>
                     {
                         return Err(reference(
                             "file use requires registered FileId in session scope",
@@ -476,7 +479,7 @@ impl HistoryIndex {
                     {
                         return Err(invalid("invalid elicitation request"));
                     }
-                    let key = (event.stream_id, request_id.clone());
+                    let key = (event.stream_id.clone(), request_id.clone());
                     if elicitations.contains_key(&key) {
                         return Err(invalid("elicitation request identity already exists"));
                     }
@@ -484,7 +487,7 @@ impl HistoryIndex {
                 }
                 EventData::ElicitationResolved { request_id, .. } => {
                     let state = elicitations
-                        .get_mut(&(event.stream_id, request_id.clone()))
+                        .get_mut(&(event.stream_id.clone(), request_id.clone()))
                         .ok_or_else(|| invalid("elicitation resolution has no request"))?;
                     if state.1 || state.0 != event.branch_id {
                         return Err(invalid(
@@ -496,10 +499,10 @@ impl HistoryIndex {
                 _ => {}
             }
             if let EventData::FileRegistered { file_id, .. } = &event.body.data {
-                if incoming && files.contains(&(event.stream_id, file_id.clone())) {
+                if incoming && files.contains(&(event.stream_id.clone(), file_id.clone())) {
                     return Err(invalid("file identity already registered"));
                 }
-                files.insert((event.stream_id, file_id.clone()));
+                files.insert((event.stream_id.clone(), file_id.clone()));
             }
             match &event.body.kind() {
                 EventKind::SessionStarted | EventKind::DerivedSessionStarted => {
@@ -509,13 +512,12 @@ impl HistoryIndex {
                     if incoming && event.body.kind() == EventKind::DerivedSessionStarted {
                         let EventData::DerivedSessionStarted {
                             execution_turn_id: Some(turn),
-                            ..
                         } = &event.body.data
                         else {
                             return Err(reference("child derivation requires execution binding"));
                         };
                         TurnId::parse(turn.as_str())?;
-                        if turns.contains_key(turn) || child_derivations.values().filter_map(|id| prior.get(id)).any(|item| matches!(&item.body.data, EventData::DerivedSessionStarted { execution_turn_id: Some(bound) , .. } if bound == turn)) {
+                        if turns.contains_key(turn) || child_derivations.values().filter_map(|id| prior.get(id)).any(|item| matches!(&item.body.data, EventData::DerivedSessionStarted { execution_turn_id: Some(bound) } if bound == turn)) {
                             return Err(invalid("child execution identity already bound"));
                         }
                         let parent = event
@@ -526,37 +528,16 @@ impl HistoryIndex {
                         if parent.body.kind() != EventKind::ChildInvocationRequested {
                             return Err(reference("invalid child origin"));
                         }
-                        let owner = prior.values().find_map(|entry| {
-                            if entry.stream_id != parent.stream_id {
-                                return None;
-                            }
-                            match &entry.body.data {
-                                EventData::SessionStarted {
-                                    owner_principal_id, ..
-                                }
-                                | EventData::DerivedSessionStarted {
-                                    owner_principal_id, ..
-                                } => Some(owner_principal_id),
-                                _ => None,
-                            }
-                        });
-                        if let EventData::DerivedSessionStarted {
-                            owner_principal_id, ..
-                        } = &event.body.data
-                            && owner != Some(owner_principal_id)
-                        {
-                            return Err(reference("child owner differs from parent"));
-                        }
                         if child_derivations.contains_key(&parent.event_id) {
                             return Err(invalid("parent request already created a child"));
                         }
                     }
-                    streams.insert(event.stream_id);
+                    streams.insert(event.stream_id.clone());
                     if let Some(branch) = &event.branch_id {
                         if incoming && branches.contains_key(branch) {
                             return Err(invalid("branch identity already exists"));
                         }
-                        branches.insert(branch.clone(), event.stream_id);
+                        branches.insert(branch.clone(), event.stream_id.clone());
                     }
                 }
                 EventKind::BranchCreated => {
@@ -564,7 +545,7 @@ impl HistoryIndex {
                         if incoming && branches.contains_key(branch) {
                             return Err(invalid("branch already exists"));
                         }
-                        branches.insert(branch.clone(), event.stream_id);
+                        branches.insert(branch.clone(), event.stream_id.clone());
                     }
                 }
                 EventKind::TurnAccepted => {
@@ -576,14 +557,14 @@ impl HistoryIndex {
                             .branch_id
                             .clone()
                             .ok_or_else(|| reference("accepted turn missing branch"))?;
-                        if incoming && child_derivations.values().filter_map(|id| prior.get(id)).any(|item| matches!(&item.body.data, EventData::DerivedSessionStarted { execution_turn_id: Some(bound) , .. } if bound == turn)
+                        if incoming && child_derivations.values().filter_map(|id| prior.get(id)).any(|item| matches!(&item.body.data, EventData::DerivedSessionStarted { execution_turn_id: Some(bound) } if bound == turn)
                             && (item.stream_id != event.stream_id || item.branch_id.as_ref() != Some(&branch))) {
                             return Err(reference("child execution is bound to another stream or branch"));
                         }
                         turns.insert(
                             turn.clone(),
                             TurnState {
-                                stream: event.stream_id,
+                                stream: event.stream_id.clone(),
                                 branch,
                                 started: false,
                                 terminal: false,
@@ -730,7 +711,7 @@ impl HistoryIndex {
                         invocation_scopes.insert(
                             id.clone(),
                             (
-                                event.stream_id,
+                                event.stream_id.clone(),
                                 event.branch_id.clone(),
                                 event.turn_id.clone(),
                                 background,
@@ -818,9 +799,8 @@ impl HistoryIndex {
                         transforms.insert(id.clone(), true);
                     }
                 }
-                EventKind::SessionClosed if !matches!(&event.body.data, EventData::SessionClosed { reason_key } if reason_key == "session_ttl_expired") =>
-                {
-                    closed.insert(event.stream_id);
+                EventKind::SessionClosed => {
+                    closed.insert(event.stream_id.clone());
                 }
                 _ => {}
             }
@@ -866,7 +846,10 @@ impl HistoryIndex {
                 child_derivations.insert(id.clone(), event.event_id.clone());
             }
             if event.sequence > 0 {
-                by_cursor.insert((event.stream_id, event.sequence), event.event_id.clone());
+                by_cursor.insert(
+                    (event.stream_id.clone(), event.sequence),
+                    event.event_id.clone(),
+                );
             }
             if !prior.contains_key(&event.event_id) {
                 prior.insert(event.event_id.clone(), event.clone());
@@ -1238,7 +1221,7 @@ fn validate_coordinates(
             }
             if parent_cursor.sequence > 0 {
                 let item = by_cursor
-                    .get(&(parent_cursor.stream_id, parent_cursor.sequence))
+                    .get(&(parent_cursor.stream_id.clone(), parent_cursor.sequence))
                     .and_then(|id| prior.get(id))
                     .ok_or_else(|| reference("branch cursor missing"))?;
                 let lineage = super::lineage::frozen_lineage(
@@ -1257,7 +1240,7 @@ fn validate_coordinates(
             for range in source_ranges {
                 if range.from_seq == 0
                     || range.from_seq > range.to_seq
-                    || !by_cursor.contains_key(&(range.stream_id, range.to_seq))
+                    || !by_cursor.contains_key(&(range.stream_id.clone(), range.to_seq))
                 {
                     return Err(reference("context range is not a frozen committed prefix"));
                 }
@@ -1269,7 +1252,8 @@ fn validate_coordinates(
             ..
         } => {
             if through_cursor.stream_id != event.stream_id
-                || !by_cursor.contains_key(&(through_cursor.stream_id, through_cursor.sequence))
+                || !by_cursor
+                    .contains_key(&(through_cursor.stream_id.clone(), through_cursor.sequence))
             {
                 return Err(reference("recovery cursor is not a committed prefix"));
             }
@@ -1331,7 +1315,7 @@ fn validate_coordinates(
                 .ok_or_else(|| reference("child request missing"))?;
             let terminal = by_cursor
                 .get(&(
-                    child_terminal_cursor.stream_id,
+                    child_terminal_cursor.stream_id.clone(),
                     child_terminal_cursor.sequence,
                 ))
                 .and_then(|id| prior.get(id))
@@ -1354,7 +1338,6 @@ pub(super) fn validate_child_terminal(
 ) -> Result<(), AppendError> {
     let EventData::DerivedSessionStarted {
         execution_turn_id: Some(execution_turn_id),
-        ..
     } = &derived.body.data
     else {
         return Err(reference("invalid child derivation"));
@@ -1370,5 +1353,14 @@ pub(super) fn validate_child_terminal(
     {
         return Err(reference("child terminal does not match bound execution"));
     }
+    Ok(())
+}
+
+/// Compatibility facade over the single incremental validator.
+pub fn validate_history_batch(
+    history: &[SessionEvent],
+    request: &AppendRequest,
+) -> Result<(), AppendError> {
+    HistoryIndex::from_history(history)?.plan(request)?;
     Ok(())
 }

@@ -14006,12 +14006,14 @@ dependencies = [
  "zeroclaw-gateway",
  "zeroclaw-hardware",
  "zeroclaw-infra",
+ "zeroclaw-kernel",
  "zeroclaw-log",
  "zeroclaw-macros",
  "zeroclaw-memory",
  "zeroclaw-plugins",
  "zeroclaw-providers",
  "zeroclaw-runtime",
+ "zeroclaw-session-host",
  "zeroclaw-spawn",
  "zeroclaw-tls",
  "zeroclaw-tool-call-parser",
@@ -14150,10 +14152,12 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-config",
  "zeroclaw-infra",
+ "zeroclaw-kernel",
  "zeroclaw-log",
  "zeroclaw-memory",
  "zeroclaw-providers",
  "zeroclaw-runtime",
+ "zeroclaw-session-host",
  "zeroclaw-spawn",
  "zeroclaw-tool-call-parser",
  "zeroclaw-tools",
@@ -14312,6 +14316,7 @@ dependencies = [
  "zeroclaw-channels",
  "zeroclaw-config",
  "zeroclaw-infra",
+ "zeroclaw-kernel",
  "zeroclaw-log",
  "zeroclaw-memory",
  "zeroclaw-plugins",
@@ -14319,6 +14324,7 @@ dependencies = [
  "zeroclaw-rpc-client",
  "zeroclaw-rpc-proto",
  "zeroclaw-runtime",
+ "zeroclaw-session-host",
  "zeroclaw-spawn",
  "zeroclaw-tls",
  "zeroclaw-tools",
@@ -14372,14 +14378,25 @@ dependencies = [
 
 [[package]]
 name = "zeroclaw-kernel"
-version = "0.9.0"
+version = "0.8.6"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "chrono",
+ "futures-util",
  "parking_lot",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
  "zeroclaw-api",
  "zeroclaw-config",
+ "zeroclaw-infra",
+ "zeroclaw-log",
+ "zeroclaw-spawn",
+ "zeroclaw-tool-call-parser",
 ]
 
 [[package]]
@@ -14548,6 +14565,7 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-config",
  "zeroclaw-infra",
+ "zeroclaw-kernel",
  "zeroclaw-log",
  "zeroclaw-spawn",
 ]
@@ -14668,7 +14686,7 @@ dependencies = [
  "zeroclaw-plugins",
  "zeroclaw-providers",
  "zeroclaw-relay-proto",
- "zeroclaw-rpc-proto",
+ "zeroclaw-session-host",
  "zeroclaw-sop-graph",
  "zeroclaw-spawn",
  "zeroclaw-tls",
@@ -14676,6 +14694,21 @@ dependencies = [
  "zeroclaw-tools",
  "zeroize",
  "zerorelay",
+]
+
+[[package]]
+name = "zeroclaw-session-host"
+version = "0.8.6"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroclaw-api",
+ "zeroclaw-config",
+ "zeroclaw-infra",
+ "zeroclaw-kernel",
 ]
 
 [[package]]

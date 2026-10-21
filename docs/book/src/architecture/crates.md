@@ -6,14 +6,18 @@ The workspace is split into layers. Edge crates talk to the outside world; core 
 
 ### `zeroclaw-kernel`
 
-Core execution policy extracted from the transitional runtime crate. The
-`approval` module owns approval requirements, session allowlists, decision
-records, and bounded argument summaries. It depends on configuration types;
-it does not depend on runtime, storage implementations, or transport adapters.
+The session execution owner, durable effect admission, authorized history
+queries and recovery. It accepts API execution ports and has no dependency on
+runtime, provider or channel implementations. The first extracted tool cohort
+also owns approval gating and tool execution contracts. See
+[Append-only session events](./session-events.md).
 
-The runtime approval bridge preserves the existing entry points. Terminal
-input and Fluent prompt rendering stay in that bridge, while policy and
-mutable decision state have a single owner in the kernel.
+### `zeroclaw-session-host`
+
+Reusable application composition for native session families. It binds the
+installation format manifest, legacy import and one kernel coordinator per family.
+Gateway, ACP and the main application share this implementation. It depends
+on API, config, infrastructure and kernel, and constructs no providers or tools.
 
 ### `zeroclaw-runtime`
 
@@ -51,6 +55,7 @@ The kernel ABI. Defines the core public traits, including:
 - `Tool`: agent-callable capabilities
 - `Memory`: conversation storage and retrieval
 - `Observer`: typed metrics/observability sink
+- `session_events`: typed history, payload references, codecs and pure validators
 
 The runtime depends only on these traits, not on concrete implementations. This is what makes provider/channel/tool additions a matter of implementing a trait rather than patching the core.
 

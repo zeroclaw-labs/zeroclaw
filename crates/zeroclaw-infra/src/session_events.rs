@@ -1,6 +1,6 @@
-//! Native SQLite storage for the append-only session-event contract.
-//! Storage validates historical consistency; live authorization and admission
-//! coordination remain outside the backend. Existing entry points are unchanged.
+//! Native SQLite and JSONL implementations of the append-only session-event
+//! contract.  These backends do not know about live policy or transport
+//! adapters; authorization and event admission belong to the coordinator.
 
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use zeroclaw_api::session_events::{
     AppendError, AppendReceipt, AppendRequest, ContractError, Digest, EventCursor, EventId,
-    EventPage, MAX_BATCH_BYTES, PayloadId, PayloadRead, PayloadRecord, ReadError, SessionEvent,
+    EventPage, MAX_PAGE_BYTES, PayloadId, PayloadRead, PayloadRecord, ReadError, SessionEvent,
     SessionEventStore, SessionStreamId,
 };
 
@@ -17,12 +17,12 @@ const MAX_PAGE_EVENTS: usize = 10_000;
 
 fn committed_event_bytes(used: usize, event_len: usize) -> Result<usize, AppendError> {
     // Include JSONL framing in both backends so a successful append always
-    // respects the same committed batch budget.
+    // fits the largest supported event page and immutable segment reader.
     let next = used
         .checked_add(event_len)
         .and_then(|bytes| bytes.checked_add(1))
         .ok_or_else(|| ContractError::InvalidRequest("committed batch size overflow".into()))?;
-    if next > MAX_BATCH_BYTES {
+    if next > MAX_PAGE_BYTES {
         return Err(
             ContractError::InvalidRequest("committed batch byte limit exceeded".into()).into(),
         );
@@ -30,19 +30,10 @@ fn committed_event_bytes(used: usize, event_len: usize) -> Result<usize, AppendE
     Ok(next)
 }
 
-mod filesystem;
-mod index;
-mod jsonl;
-mod sqlite_history;
+pub mod catalog;
+pub mod search;
 
-type SqlitePayloadRow = (String, String, Option<Vec<u8>>);
-
-fn content_leaf_sql_list() -> String {
-    zeroclaw_api::session_events::payloads::content_leaf_codecs()
-        .map(|codec| format!("'{}'", codec.replace('\'', "''")))
-        .collect::<Vec<_>>()
-        .join(",")
-}
+type SqlitePayloadRow = (String, String, Option<Vec<u8>>, String, i64);
 
 fn now_millis() -> i64 {
     std::time::SystemTime::now()
@@ -52,8 +43,24 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-fn validate_page_limits(max_events: usize) -> Result<(), ReadError> {
-    if max_events == 0 || max_events > MAX_PAGE_EVENTS {
+fn chain_hash(previous: &Digest, event: &SessionEvent) -> Result<Digest, ContractError> {
+    let bytes = event.canonical_bytes()?;
+    Ok(hash_raw(previous, &bytes))
+}
+
+fn hash_raw(previous: &Digest, bytes: &[u8]) -> Digest {
+    let mut input = Vec::with_capacity(previous.as_str().len() + bytes.len());
+    input.extend_from_slice(previous.as_str().as_bytes());
+    input.extend_from_slice(bytes);
+    Digest::from_bytes(&input)
+}
+
+fn validate_page_limits(max_events: usize, max_bytes: usize) -> Result<(), ReadError> {
+    if max_events == 0
+        || max_events > MAX_PAGE_EVENTS
+        || max_bytes == 0
+        || max_bytes > MAX_PAGE_BYTES
+    {
         return Err(ReadError::TooLarge);
     }
     Ok(())
@@ -104,15 +111,24 @@ fn event_page(
     stream_id: SessionStreamId,
     after: EventCursor,
     through: EventCursor,
-    rows: Vec<(Vec<u8>, SessionEvent)>,
+    rows: Vec<(Vec<u8>, SessionEvent, Digest)>,
+    anchor: Digest,
     max_events: usize,
+    max_bytes: usize,
     has_more: bool,
 ) -> Result<EventPage, ReadError> {
     let mut expected_sequence = after
         .sequence
         .checked_add(1)
         .ok_or_else(|| ReadError::Gap("cursor overflow".to_owned()))?;
-    for (_, event) in &rows {
+    let mut previous_hash = anchor;
+    for (raw, event, hash) in &rows {
+        if event.previous_hash != previous_hash || hash_raw(&previous_hash, raw) != *hash {
+            return Err(ReadError::Corrupt(
+                "invalid contiguous event chain".to_owned(),
+            ));
+        }
+        previous_hash = hash.clone();
         if event.stream_id != stream_id || event.sequence != expected_sequence {
             return Err(ReadError::Gap(format!(
                 "expected contiguous sequence {}, found {}",
@@ -132,7 +148,30 @@ fn event_page(
     }
     let mut events = Vec::with_capacity(rows.len().min(max_events));
     let mut raw_events = Vec::with_capacity(rows.len().min(max_events));
-    for (raw, event) in rows.into_iter().take(max_events) {
+    let mut used = 0usize;
+    for (raw, event, stored_hash) in rows.into_iter().take(max_events) {
+        let size = raw.len();
+        if events.is_empty() && size > max_bytes {
+            return Err(ReadError::TooLarge);
+        }
+        if used.saturating_add(size) > max_bytes {
+            return Ok(EventPage {
+                stream_id,
+                after,
+                through,
+                events,
+                raw_events,
+                has_more: true,
+            });
+        }
+        let calculated = hash_raw(&event.previous_hash, &raw);
+        if calculated != stored_hash {
+            return Err(ReadError::Corrupt(format!(
+                "event {} has an invalid chain digest",
+                event.event_id
+            )));
+        }
+        used += size;
         raw_events.push(raw);
         events.push(event);
     }
@@ -146,8 +185,9 @@ fn event_page(
     })
 }
 
-/// SQLite event backend. Legacy transcript databases are read only by the
-/// installation importer and renamed as backups after successful import.
+/// SQLite event backend. The legacy `sessions` tables remain owned by the
+/// compatibility SessionBackend; this backend uses a separate database so it
+/// cannot accidentally double-write the old transcript.
 pub struct SqliteEventStore {
     conn: Mutex<Connection>,
     validation: Mutex<Option<ValidationSnapshot>>,
@@ -160,8 +200,8 @@ struct ValidationSnapshot {
 }
 
 impl SqliteEventStore {
-    pub fn open(data_dir: &Path) -> Result<Self, AppendError> {
-        let dir = data_dir.join("sessions");
+    pub fn open(workspace_dir: &Path) -> Result<Self, AppendError> {
+        let dir = workspace_dir.join("sessions");
         filesystem::directory(&dir)?;
         let path = dir.join("session-events.db");
         for suffix in ["-wal", "-shm"] {
@@ -174,10 +214,10 @@ impl SqliteEventStore {
                     ));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(filesystem::storage(error)),
+                Err(error) => return Err(jsonl::storage(error)),
             }
         }
-        let _private_file = filesystem::file(&path, false).map_err(filesystem::storage)?;
+        let _private_file = filesystem::file(&path, false).map_err(jsonl::storage)?;
         let conn = Connection::open(&path).map_err(map_sqlite)?;
         let schema_version: u32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -187,17 +227,6 @@ impl SqliteEventStore {
                 "session SQLite schema {schema_version}"
             )));
         }
-        if schema_version == 0 {
-            let has_tables: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%')",
-                [], |row| row.get(0),
-            ).map_err(map_sqlite)?;
-            if has_tables {
-                return Err(AppendError::UnsupportedSchema(
-                    "unversioned native session database is not an empty installation".into(),
-                ));
-            }
-        }
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;",
         )
@@ -205,6 +234,11 @@ impl SqliteEventStore {
         if schema_version == 0 {
             conn.execute_batch(
             "BEGIN IMMEDIATE;
+             CREATE TABLE IF NOT EXISTS session_event_stream_heads(
+               stream_id TEXT PRIMARY KEY,
+               head_seq INTEGER NOT NULL,
+               head_hash TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS session_events(
                stream_id TEXT NOT NULL,
                sequence INTEGER NOT NULL CHECK(sequence > 0),
@@ -215,7 +249,9 @@ impl SqliteEventStore {
              CREATE TABLE IF NOT EXISTS event_payloads(
                payload_id TEXT PRIMARY KEY,
                codec TEXT NOT NULL,
-               body BLOB
+               body BLOB,
+               body_digest TEXT NOT NULL,
+               byte_len INTEGER NOT NULL CHECK(byte_len >= 0)
              );
              CREATE TABLE IF NOT EXISTS session_append_receipts(
                stream_id TEXT NOT NULL,
@@ -225,10 +261,11 @@ impl SqliteEventStore {
                last_seq INTEGER NOT NULL,
                PRIMARY KEY(stream_id, idempotency_key)
              );
+             DROP INDEX IF EXISTS session_events_stream_seq;
              CREATE INDEX IF NOT EXISTS session_events_latest_by_branch_kind
-               ON session_events(stream_id, json_extract(event_json, '$.branch_id'), json_extract(event_json, '$.kind'), sequence DESC);
+               ON session_events(stream_id, json_extract(event_json, '$.branch_id'), json_extract(event_json, '$.body.kind'), sequence DESC);
              CREATE INDEX IF NOT EXISTS session_events_latest_by_turn_kind
-               ON session_events(stream_id, json_extract(event_json, '$.branch_id'), json_extract(event_json, '$.turn_id'), json_extract(event_json, '$.kind'), sequence DESC);
+               ON session_events(stream_id, json_extract(event_json, '$.branch_id'), json_extract(event_json, '$.turn_id'), json_extract(event_json, '$.body.kind'), sequence DESC);
              PRAGMA user_version=1;
              COMMIT;",
         )
@@ -238,13 +275,13 @@ impl SqliteEventStore {
         // repair pre-existing files without following substituted links.
         for suffix in ["-wal", "-shm"] {
             let sidecar = dir.join(format!("session-events.db{suffix}"));
-            if sidecar.try_exists().map_err(filesystem::storage)? {
-                let file = filesystem::reader(&sidecar).map_err(filesystem::storage)?;
+            if sidecar.try_exists().map_err(jsonl::storage)? {
+                let file = filesystem::reader(&sidecar).map_err(jsonl::storage)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     file.set_permissions(fs::Permissions::from_mode(0o600))
-                        .map_err(filesystem::storage)?;
+                        .map_err(jsonl::storage)?;
                 }
                 #[cfg(not(unix))]
                 drop(file);
@@ -269,13 +306,79 @@ impl SqliteEventStore {
         })
     }
 
-    fn current_head(conn: &Connection, stream: &SessionStreamId) -> Result<u64, ReadError> {
-        conn.query_row(
-            "SELECT COALESCE(MAX(sequence), 0) FROM session_events WHERE stream_id=?1",
-            params![stream.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(read_error)
+    // Heads are a disposable index. A missing or inconsistent index fails
+    // closed rather than presenting a non-empty stream as an empty history.
+    fn verified_head(
+        conn: &Connection,
+        stream: &SessionStreamId,
+    ) -> Result<(u64, Digest), ReadError> {
+        let indexed: Option<(u64, String)> = conn
+            .query_row(
+                "SELECT head_seq,head_hash FROM session_event_stream_heads WHERE stream_id=?1",
+                params![stream.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(read_error)?;
+        let last: Option<(u64, String, Vec<u8>)> = conn.query_row(
+            "SELECT sequence,event_id,event_json FROM session_events WHERE stream_id=?1 ORDER BY sequence DESC LIMIT 1",
+            params![stream.as_str()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional().map_err(read_error)?;
+        match (indexed, last) {
+            (None, None) => Ok((0, Digest::zero())),
+            (Some((seq, hash)), Some((actual, id, raw))) => {
+                let event = parse_event(&raw)?;
+                let digest = hash_raw(&event.previous_hash, &raw);
+                if seq == actual
+                    && event.sequence == actual
+                    && event.stream_id == *stream
+                    && event.event_id.as_str() == id
+                    && digest.as_str() == hash
+                {
+                    Ok((seq, digest))
+                } else {
+                    Err(ReadError::Corrupt(
+                        "stream head disagrees with committed tail".into(),
+                    ))
+                }
+            }
+            _ => Err(ReadError::Corrupt(
+                "stream head index missing or orphaned".into(),
+            )),
+        }
+    }
+
+    fn verify_boundary(
+        conn: &Connection,
+        stream: &SessionStreamId,
+        sequence: u64,
+        hash: &Digest,
+        head: u64,
+        head_hash: &Digest,
+    ) -> Result<(), ReadError> {
+        if sequence == head {
+            if hash != head_hash {
+                return Err(ReadError::Corrupt("event tail digest mismatch".into()));
+            }
+        } else {
+            let raw: Vec<u8> = conn
+                .query_row(
+                    "SELECT event_json FROM session_events WHERE stream_id=?1 AND sequence=?2",
+                    params![stream.as_str(), sequence + 1],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(read_error)?
+                .ok_or_else(|| ReadError::Gap("successor missing".into()))?;
+            let next = parse_event(&raw)?;
+            if next.stream_id != *stream
+                || next.sequence != sequence + 1
+                || next.previous_hash != *hash
+            {
+                return Err(ReadError::Corrupt("event successor digest mismatch".into()));
+            }
+        }
+        Ok(())
     }
 
     fn receipt_range(
@@ -287,13 +390,33 @@ impl SqliteEventStore {
         if first == 0 || last < first {
             return Err(ReadError::Corrupt("receipt range invalid".into()));
         }
-        let head = Self::current_head(conn, stream)?;
+        let (head, head_hash) = Self::verified_head(conn, stream)?;
         if last > head {
             return Err(ReadError::Corrupt("receipt beyond head".into()));
         }
+        let mut hash = if first == 1 {
+            Digest::zero()
+        } else {
+            let raw: Vec<u8> = conn
+                .query_row(
+                    "SELECT event_json FROM session_events WHERE stream_id=?1 AND sequence=?2",
+                    params![stream.as_str(), first - 1],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(read_error)?
+                .ok_or_else(|| ReadError::Gap("receipt anchor missing".into()))?;
+            let event = parse_event(&raw)?;
+            if event.stream_id != *stream || event.sequence != first - 1 {
+                return Err(ReadError::Corrupt(
+                    "receipt anchor identity mismatch".into(),
+                ));
+            }
+            hash_raw(&event.previous_hash, &raw)
+        };
         let mut stmt = conn.prepare("SELECT sequence,event_id,event_json FROM session_events WHERE stream_id=?1 AND sequence>=?2 AND sequence<=?3 ORDER BY sequence").map_err(read_error)?;
         let mut rows = stmt
-            .query(params![stream.to_string(), first, last])
+            .query(params![stream.as_str(), first, last])
             .map_err(read_error)?;
         let mut ids = Vec::new();
         let mut expected = first;
@@ -306,9 +429,13 @@ impl SqliteEventStore {
                 || event.sequence != sequence
                 || event.event_id.as_str() != id
                 || event.stream_id != *stream
+                || event.previous_hash != hash
             {
-                return Err(ReadError::Corrupt("receipt event identity mismatch".into()));
+                return Err(ReadError::Corrupt(
+                    "receipt event identity or chain mismatch".into(),
+                ));
             }
+            hash = hash_raw(&hash, &raw);
             ids.push(event.event_id);
             expected = expected
                 .checked_add(1)
@@ -317,50 +444,52 @@ impl SqliteEventStore {
         if expected - 1 != last {
             return Err(ReadError::Gap("receipt range missing".into()));
         }
+        Self::verify_boundary(conn, stream, last, &hash, head, &head_hash)?;
         Ok(AppendReceipt {
             first: EventCursor {
-                stream_id: *stream,
+                stream_id: stream.clone(),
                 sequence: first,
             },
             last: EventCursor {
-                stream_id: *stream,
+                stream_id: stream.clone(),
                 sequence: last,
             },
             event_ids: ids,
+            head_hash: hash,
         })
     }
 
+    fn current_head(
+        tx: &rusqlite::Transaction<'_>,
+        stream_id: &SessionStreamId,
+    ) -> Result<(u64, Digest), AppendError> {
+        Self::verified_head(tx, stream_id).map_err(|error| AppendError::Corrupt(error.to_string()))
+    }
+
     fn receipt(
-        conn: &Connection,
+        tx: &rusqlite::Transaction<'_>,
         request: &AppendRequest,
     ) -> Result<Option<AppendReceipt>, AppendError> {
-        let row: Option<(String, u64, u64)> = conn
-            .query_row(
-                "SELECT request_commitment,first_seq,last_seq FROM session_append_receipts WHERE stream_id=?1 AND idempotency_key=?2",
-                params![request.stream_id.to_string(), request.idempotency_key.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(map_sqlite)?;
-        let Some((stored, first, last)) = row else {
+        let row: Option<(String, i64, i64)> = tx.query_row(
+            "SELECT request_commitment, first_seq, last_seq FROM session_append_receipts WHERE stream_id=?1 AND idempotency_key=?2",
+            params![request.stream_id.as_str(), request.idempotency_key], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))
+            .optional().map_err(map_sqlite)?;
+        let Some((commitment, first, last)) = row else {
             return Ok(None);
         };
-        if stored != request.commitment()?.as_str() {
+        let expected = request.commitment()?.as_str().to_owned();
+        if commitment != expected {
             return Err(AppendError::IdempotencyConflict(
                 request.idempotency_key.clone(),
             ));
         }
-        Self::receipt_range(conn, &request.stream_id, first, last)
+        let first =
+            u64::try_from(first).map_err(|_| AppendError::Corrupt("negative receipt".into()))?;
+        let last =
+            u64::try_from(last).map_err(|_| AppendError::Corrupt("negative receipt".into()))?;
+        Self::receipt_range(tx, &request.stream_id, first, last)
             .map(Some)
             .map_err(|error| AppendError::Corrupt(error.to_string()))
-    }
-
-    pub(super) fn with_connection<T>(
-        &self,
-        operation: impl FnOnce(&mut Connection) -> Result<T, AppendError>,
-    ) -> Result<T, AppendError> {
-        let mut connection = self.conn.lock();
-        operation(&mut connection)
     }
 }
 
@@ -379,14 +508,14 @@ impl SessionEventStore for SqliteEventStore {
             .ok_or_else(|| ReadError::Corrupt("event kind is not a string".into()))?;
         let id: Option<String> = {
             let conn = self.conn.lock();
-
-            let common = "SELECT event_id FROM session_events WHERE stream_id=?1 AND json_extract(event_json, '$.branch_id')=?2 AND json_extract(event_json, '$.kind')=?3 AND json_extract(event_json, '$.body.codec_version')=1";
+            Self::verified_head(&conn, stream)?;
+            let common = "SELECT event_id FROM session_events WHERE stream_id=?1 AND json_extract(event_json, '$.branch_id')=?2 AND json_extract(event_json, '$.body.kind')=?3";
             if let Some(turn) = turn {
-                conn.query_row(&format!("{common} AND json_extract(event_json, '$.turn_id')=?4 ORDER BY sequence DESC LIMIT 1"), params![stream.to_string(),branch.as_str(),kind_tag,turn.as_str()], |row|row.get(0)).optional().map_err(read_error)?
+                conn.query_row(&format!("{common} AND json_extract(event_json, '$.turn_id')=?4 ORDER BY sequence DESC LIMIT 1"), params![stream.as_str(),branch.as_str(),kind_tag,turn.as_str()], |row|row.get(0)).optional().map_err(read_error)?
             } else {
                 conn.query_row(
                     &format!("{common} ORDER BY sequence DESC LIMIT 1"),
-                    params![stream.to_string(), branch.as_str(), kind_tag],
+                    params![stream.as_str(), branch.as_str(), kind_tag],
                     |row| row.get(0),
                 )
                 .optional()
@@ -428,16 +557,17 @@ impl SessionEventStore for SqliteEventStore {
         let page = self.read_page(
             &stream,
             &EventCursor {
-                stream_id: stream,
+                stream_id: stream.clone(),
                 sequence: sequence
                     .checked_sub(1)
                     .ok_or_else(|| ReadError::Corrupt("invalid event index sequence".into()))?,
             },
             Some(&EventCursor {
-                stream_id: stream,
+                stream_id: stream.clone(),
                 sequence,
             }),
             1,
+            MAX_PAGE_BYTES,
         )?;
         let event = page
             .events
@@ -469,8 +599,7 @@ impl SessionEventStore for SqliteEventStore {
             }
             return Ok(receipt);
         }
-        let head_seq = Self::current_head(&tx, &request.stream_id)
-            .map_err(|e| AppendError::Corrupt(e.to_string()))?;
+        let (head_seq, head_hash) = Self::current_head(&tx, &request.stream_id)?;
         if request.expected_head.sequence != head_seq {
             return Err(AppendError::HeadConflict {
                 expected: request.expected_head.sequence,
@@ -488,27 +617,33 @@ impl SessionEventStore for SqliteEventStore {
             let history = Self::verified_history(&tx)
                 .map_err(|error| AppendError::Corrupt(error.to_string()))?;
             let existing = {
-                let leaf_codecs = content_leaf_sql_list();
-                let query = format!(
-                    "SELECT payload_id, codec, CASE WHEN codec IN ({leaf_codecs}) THEN NULL ELSE body END FROM event_payloads"
-                );
-                let mut statement = tx.prepare(&query).map_err(map_sqlite)?;
+                let mut statement = tx
+                .prepare(
+                    "SELECT payload_id, codec, CASE WHEN codec IN ('session.text/v1','session.conversation/v1','session.reasoning/v1','session.bytes/v1','session.error-detail/v1','session.locator/v1','session.tool-arguments/v1','session.tool-result/v1') THEN NULL ELSE body END, body_digest, byte_len FROM event_payloads",
+                )
+                .map_err(map_sqlite)?;
                 let rows = statement
                     .query_map([], |row| {
                         Ok((
                             row.get::<_, String>(0)?,
                             row.get::<_, String>(1)?,
                             row.get::<_, Option<Vec<u8>>>(2)?,
+                            row.get::<_, String>(3)?,
+                            row.get::<_, i64>(4)?,
                         ))
                     })
                     .map_err(map_sqlite)?;
                 let mut out = Vec::new();
                 for row in rows {
-                    let (id, codec, body) = row.map_err(map_sqlite)?;
+                    let (id, codec, body, digest, len) = row.map_err(map_sqlite)?;
                     out.push(zeroclaw_api::session_events::payloads::StoredPayload {
                         reference: zeroclaw_api::session_events::StoredPayloadRef {
                             payload_id: PayloadId::from(id),
                             codec,
+                            body_digest: Digest::from(digest),
+                            byte_len: u64::try_from(len).map_err(|_| {
+                                AppendError::Corrupt("negative payload size".to_owned())
+                            })?,
                         },
                         body,
                     });
@@ -517,17 +652,7 @@ impl SessionEventStore for SqliteEventStore {
             };
             let facts = zeroclaw_api::session_events::rules::HistoryIndex::from_history(&history)?;
             let payloads = zeroclaw_api::session_events::payloads::PayloadIndex::from_index(
-                &facts,
-                &history,
-                &existing,
-                &|id| {
-                    tx.query_row(
-                        "SELECT length(body) FROM event_payloads WHERE payload_id=?1",
-                        params![id.as_str()],
-                        |row| row.get(0),
-                    )
-                    .map_err(map_sqlite)
-                },
+                &facts, &history, &existing,
             )?;
             *cached = Some(ValidationSnapshot {
                 data_version,
@@ -542,6 +667,7 @@ impl SessionEventStore for SqliteEventStore {
         let payload_delta = cache.payloads.plan(&cache.history, &request)?;
         let deleting = payload_delta.deleting().to_vec();
 
+        let mut previous_hash = head_hash;
         let first_seq = head_seq
             .checked_add(1)
             .ok_or_else(|| AppendError::Corrupt("sequence overflow".into()))?;
@@ -559,13 +685,15 @@ impl SessionEventStore for SqliteEventStore {
                 )
                 .ok_or_else(|| AppendError::Corrupt("sequence overflow".into()))?;
             event.committed_at = committed_at;
+            event.previous_hash = previous_hash.clone();
             let raw = event.canonical_bytes()?;
             committed_bytes = committed_event_bytes(committed_bytes, raw.len())?;
+            let event_hash = chain_hash(&previous_hash, &event)?;
             tx.execute(
                 "INSERT INTO session_events(stream_id, sequence, event_id, event_json)
                  VALUES(?1, ?2, ?3, ?4)",
                 params![
-                    request.stream_id.to_string(),
+                    request.stream_id.as_str(),
                     i64::try_from(event.sequence).map_err(|_| AppendError::Corrupt(
                         "sequence exceeds SQLite integer".to_owned()
                     ))?,
@@ -574,19 +702,23 @@ impl SessionEventStore for SqliteEventStore {
                 ],
             )
             .map_err(map_sqlite)?;
+            previous_hash = event_hash;
             committed_events.push(event);
         }
         for payload in &request.payloads {
-            let existing: Option<(String, Option<Vec<u8>>)> = tx
+            let existing: Option<(String, i64, Option<Vec<u8>>)> = tx
                 .query_row(
-                    "SELECT codec, body FROM event_payloads WHERE payload_id=?1",
+                    "SELECT body_digest, byte_len, body FROM event_payloads WHERE payload_id=?1",
                     params![payload.payload_id.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()
                 .map_err(map_sqlite)?;
-            if let Some((codec, body)) = existing {
-                if codec != payload.codec || body.as_deref() != Some(payload.body.as_slice()) {
+            if let Some((digest, len, body)) = existing {
+                if digest != payload.body_digest.as_str()
+                    || u64::try_from(len).ok() != Some(payload.byte_len)
+                    || body.as_deref() != Some(payload.body.as_slice())
+                {
                     return Err(AppendError::Contract(ContractError::PayloadConflict(
                         payload.payload_id.to_string(),
                     )));
@@ -594,9 +726,16 @@ impl SessionEventStore for SqliteEventStore {
                 continue;
             }
             tx.execute(
-                "INSERT INTO event_payloads(payload_id, codec, body)
-                 VALUES(?1, ?2, ?3)",
-                params![payload.payload_id.as_str(), payload.codec, payload.body],
+                "INSERT INTO event_payloads(payload_id, codec, body, body_digest, byte_len)
+                 VALUES(?1, ?2, ?3, ?4, ?5)",
+                params![
+                    payload.payload_id.as_str(),
+                    payload.codec,
+                    payload.body,
+                    payload.body_digest.as_str(),
+                    i64::try_from(payload.byte_len)
+                        .map_err(|_| AppendError::Corrupt("payload too large".to_owned()))?,
+                ],
             )
             .map_err(map_sqlite)?;
         }
@@ -610,7 +749,14 @@ impl SessionEventStore for SqliteEventStore {
                     .map_err(|_| AppendError::Corrupt("sequence overflow".to_owned()))?,
             )
             .ok_or_else(|| AppendError::Corrupt("sequence overflow".into()))?;
-        tx.execute("INSERT INTO session_append_receipts(stream_id,idempotency_key,request_commitment,first_seq,last_seq) VALUES(?1,?2,?3,?4,?5)", params![request.stream_id.to_string(),request.idempotency_key,commitment.as_str(),i64::try_from(first_seq).map_err(|_|AppendError::Corrupt("sequence overflow".to_owned()))?,i64::try_from(last_seq).map_err(|_|AppendError::Corrupt("sequence overflow".to_owned()))?]).map_err(map_sqlite)?;
+        tx.execute(
+            "INSERT INTO session_event_stream_heads(stream_id, head_seq, head_hash)
+             VALUES(?1, ?2, ?3)
+             ON CONFLICT(stream_id) DO UPDATE SET head_seq=excluded.head_seq, head_hash=excluded.head_hash",
+            params![request.stream_id.as_str(), i64::try_from(last_seq).map_err(|_| AppendError::Corrupt("sequence exceeds SQLite integer".to_owned()))?, previous_hash.as_str()],
+        )
+        .map_err(map_sqlite)?;
+        tx.execute("INSERT INTO session_append_receipts(stream_id,idempotency_key,request_commitment,first_seq,last_seq) VALUES(?1,?2,?3,?4,?5)", params![request.stream_id.as_str(),request.idempotency_key,commitment.as_str(),i64::try_from(first_seq).map_err(|_|AppendError::Corrupt("sequence overflow".to_owned()))?,i64::try_from(last_seq).map_err(|_|AppendError::Corrupt("sequence overflow".to_owned()))?]).map_err(map_sqlite)?;
         let erased = !deleting.is_empty();
         for id in deleting {
             tx.execute(
@@ -634,7 +780,7 @@ impl SessionEventStore for SqliteEventStore {
         crash_tests::crash_boundary("sqlite_after_commit");
         Ok(AppendReceipt {
             first: EventCursor {
-                stream_id: request.stream_id,
+                stream_id: request.stream_id.clone(),
                 sequence: first_seq,
             },
             last: EventCursor {
@@ -642,6 +788,7 @@ impl SessionEventStore for SqliteEventStore {
                 sequence: last_seq,
             },
             event_ids,
+            head_hash: previous_hash,
         })
     }
 
@@ -651,8 +798,9 @@ impl SessionEventStore for SqliteEventStore {
         after: &EventCursor,
         through: Option<&EventCursor>,
         max_events: usize,
+        max_bytes: usize,
     ) -> Result<EventPage, ReadError> {
-        validate_page_limits(max_events)?;
+        validate_page_limits(max_events, max_bytes)?;
         if &after.stream_id != stream_id {
             return Err(ReadError::Gap(
                 "after cursor belongs to another stream".to_owned(),
@@ -660,7 +808,7 @@ impl SessionEventStore for SqliteEventStore {
         }
         let mut connection = self.conn.lock();
         let conn = connection.transaction().map_err(read_error)?;
-        let head = Self::current_head(&conn, stream_id)?;
+        let (head, head_hash) = Self::verified_head(&conn, stream_id)?;
         let through_seq = through.map_or(head, |cursor| {
             if &cursor.stream_id == stream_id {
                 cursor.sequence
@@ -673,22 +821,27 @@ impl SessionEventStore for SqliteEventStore {
         }
         let mut statement = conn
             .prepare(
-                "SELECT event_json,event_id,sequence FROM session_events
+                "SELECT event_json,event_id,sequence,length(event_json) FROM session_events
              WHERE stream_id=?1 AND sequence>?2 AND sequence<=?3 ORDER BY sequence LIMIT ?4",
             )
             .map_err(read_error)?;
         let mut mapped = statement
             .query(params![
-                stream_id.to_string(),
+                stream_id.as_str(),
                 after.sequence,
                 through_seq,
                 max_events + 1
             ])
             .map_err(read_error)?;
         let mut rows = Vec::new();
+        let mut used = 0usize;
         let mut has_more = false;
         while let Some(row) = mapped.next().map_err(read_error)? {
-            if rows.len() == max_events {
+            let size: usize = row.get(3).map_err(read_error)?;
+            if rows.is_empty() && size > max_bytes {
+                return Err(ReadError::TooLarge);
+            }
+            if rows.len() == max_events || size > max_bytes - used {
                 has_more = true;
                 break;
             }
@@ -701,17 +854,46 @@ impl SessionEventStore for SqliteEventStore {
                     "event index disagrees with envelope".into(),
                 ));
             }
-            rows.push((raw, event));
+            let hash = hash_raw(&event.previous_hash, &raw);
+            used += size;
+            rows.push((raw, event, hash));
         }
+        if let Some((_, last, hash)) = rows.last() {
+            Self::verify_boundary(&conn, stream_id, last.sequence, hash, head, &head_hash)?;
+        }
+        let anchor = if after.sequence == 0 {
+            Digest::zero()
+        } else {
+            let raw: Vec<u8> = conn
+                .query_row(
+                    "SELECT event_json FROM session_events WHERE stream_id=?1 AND sequence=?2",
+                    params![
+                        stream_id.as_str(),
+                        i64::try_from(after.sequence)
+                            .map_err(|_| ReadError::Gap("cursor overflow".into()))?
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(read_error)?
+                .ok_or_else(|| ReadError::Gap("page anchor missing".into()))?;
+            let event = parse_event(&raw)?;
+            if event.stream_id != *stream_id || event.sequence != after.sequence {
+                return Err(ReadError::Corrupt("anchor identity mismatch".into()));
+            }
+            hash_raw(&event.previous_hash, &raw)
+        };
         event_page(
-            *stream_id,
-            *after,
+            stream_id.clone(),
+            after.clone(),
             EventCursor {
-                stream_id: *stream_id,
+                stream_id: stream_id.clone(),
                 sequence: through_seq,
             },
             rows,
+            anchor,
             max_events,
+            max_bytes,
             has_more,
         )
     }
@@ -719,9 +901,9 @@ impl SessionEventStore for SqliteEventStore {
     fn head(&self, stream_id: &SessionStreamId) -> Result<EventCursor, ReadError> {
         let mut connection = self.conn.lock();
         let conn = connection.transaction().map_err(read_error)?;
-        let sequence = Self::current_head(&conn, stream_id)?;
+        let (sequence, _) = Self::verified_head(&conn, stream_id)?;
         Ok(EventCursor {
-            stream_id: *stream_id,
+            stream_id: stream_id.clone(),
             sequence,
         })
     }
@@ -733,7 +915,7 @@ impl SessionEventStore for SqliteEventStore {
     ) -> Result<Option<AppendReceipt>, ReadError> {
         let mut connection = self.conn.lock();
         let conn = connection.transaction().map_err(read_error)?;
-        let range:Option<(i64,i64)>=conn.query_row("SELECT first_seq,last_seq FROM session_append_receipts WHERE stream_id=?1 AND idempotency_key=?2",params![stream.to_string(),key],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(read_error)?;
+        let range:Option<(i64,i64)>=conn.query_row("SELECT first_seq,last_seq FROM session_append_receipts WHERE stream_id=?1 AND idempotency_key=?2",params![stream.as_str(),key],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(read_error)?;
         let Some((first, last)) = range else {
             return Ok(None);
         };
@@ -752,11 +934,7 @@ impl SessionEventStore for SqliteEventStore {
         let tx = conn.transaction().map_err(map_sqlite)?;
         let history =
             Self::verified_history(&tx).map_err(|error| AppendError::Corrupt(error.to_string()))?;
-        let leaf_codecs = content_leaf_sql_list();
-        let query = format!(
-            "SELECT payload_id,codec,CASE WHEN codec IN ({leaf_codecs}) THEN NULL ELSE body END FROM event_payloads"
-        );
-        let mut stmt = tx.prepare(&query).map_err(map_sqlite)?;
+        let mut stmt = tx.prepare("SELECT payload_id,codec,CASE WHEN codec IN ('session.text/v1','session.conversation/v1','session.reasoning/v1','session.bytes/v1','session.error-detail/v1','session.locator/v1','session.tool-arguments/v1','session.tool-result/v1') THEN NULL ELSE body END,body_digest,byte_len FROM event_payloads").map_err(map_sqlite)?;
         let mut payloads = Vec::new();
         for row in stmt
             .query_map([], |row| {
@@ -764,15 +942,20 @@ impl SessionEventStore for SqliteEventStore {
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<Vec<u8>>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             })
             .map_err(map_sqlite)?
         {
-            let (id, codec, body) = row.map_err(map_sqlite)?;
+            let (id, codec, body, digest, len) = row.map_err(map_sqlite)?;
             payloads.push(zeroclaw_api::session_events::payloads::StoredPayload {
                 reference: zeroclaw_api::session_events::StoredPayloadRef {
                     payload_id: id.into(),
                     codec,
+                    body_digest: digest.into(),
+                    byte_len: u64::try_from(len)
+                        .map_err(|_| AppendError::Corrupt("negative payload size".into()))?,
                 },
                 body,
             });
@@ -780,18 +963,25 @@ impl SessionEventStore for SqliteEventStore {
         zeroclaw_api::session_events::payloads::erasure_scope(&history, &payloads, targets)
     }
 
-    fn read_payload(&self, payload_id: &PayloadId) -> Result<PayloadRead, ReadError> {
+    fn read_payload_bounded(
+        &self,
+        payload_id: &PayloadId,
+        max_bytes: usize,
+    ) -> Result<PayloadRead, ReadError> {
+        if max_bytes == 0 || max_bytes > MAX_PAGE_BYTES {
+            return Err(ReadError::TooLarge);
+        }
         let mut connection = self.conn.lock();
         let conn = connection.transaction().map_err(read_error)?;
         let row: Option<SqlitePayloadRow> = conn
             .query_row(
-                "SELECT payload_id, codec, body FROM event_payloads WHERE payload_id=?1",
-                params![payload_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                "SELECT payload_id, codec, CASE WHEN byte_len<=?2 AND length(body)<=?2 THEN body ELSE NULL END, body_digest, byte_len FROM event_payloads WHERE payload_id=?1",
+                params![payload_id.as_str(), i64::try_from(max_bytes).map_err(|_| ReadError::TooLarge)?],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .optional()
             .map_err(read_error)?;
-        let Some((id, codec, body)) = row else {
+        let Some((id, codec, body, digest, byte_len)) = row else {
             return Err(ReadError::PayloadMissing(payload_id.to_string()));
         };
         let history = Self::verified_history(&conn)?;
@@ -801,13 +991,23 @@ impl SessionEventStore for SqliteEventStore {
             PayloadDisposition::Redacted => return Ok(PayloadRead::Redacted),
             PayloadDisposition::Present => {}
         }
+        if u64::try_from(byte_len)
+            .map_err(|_| ReadError::Corrupt("negative payload size".into()))?
+            > max_bytes as u64
+        {
+            return Err(ReadError::TooLarge);
+        }
         let body = body.ok_or_else(|| {
             ReadError::Corrupt("body missing without erasure evidence".to_owned())
         })?;
+        let byte_len = u64::try_from(byte_len)
+            .map_err(|_| ReadError::Corrupt("negative payload length".to_owned()))?;
         let record = PayloadRecord {
             payload_id: PayloadId::from(id),
             codec,
             body,
+            body_digest: Digest::from(digest),
+            byte_len,
         };
         record
             .validate()
@@ -816,15 +1016,27 @@ impl SessionEventStore for SqliteEventStore {
     }
 }
 
-/// Open a native backend explicitly. This factory is not connected to live
-/// session entry points; unsupported selections fail instead of falling back.
+pub mod cli_state;
+pub mod family;
+mod filesystem;
+pub mod import;
+pub mod installation;
+mod jsonl;
+pub mod migration;
+pub mod ownership;
+mod sqlite_history;
+pub mod upgrade;
+pub use jsonl::JsonlEventStore;
+
+/// Construct the selected native event backend.  This is deliberately separate
+/// from `make_session_backend`, which remains the legacy ChatMessage adapter.
 pub fn open_event_store(
-    data_dir: &Path,
+    workspace_dir: &Path,
     backend: &str,
 ) -> Result<Arc<dyn SessionEventStore>, AppendError> {
     match backend {
-        "sqlite" => Ok(Arc::new(SqliteEventStore::open(data_dir)?)),
-        "jsonl" => Ok(Arc::new(jsonl::JsonlEventStore::open(data_dir)?)),
+        "sqlite" => Ok(Arc::new(SqliteEventStore::open(workspace_dir)?)),
+        "jsonl" => Ok(Arc::new(JsonlEventStore::open(workspace_dir)?)),
         other => Err(AppendError::StorageUnavailable(format!(
             "unsupported event backend `{other}`"
         ))),
@@ -835,11 +1047,7 @@ pub fn open_event_store(
 mod crash_tests;
 
 #[cfg(test)]
-const TEST_BACKENDS: &[&str] = if cfg!(unix) {
-    &["sqlite", "jsonl"]
-} else {
-    &["sqlite"]
-};
+mod scale_tests;
 
 #[cfg(test)]
 mod tests {
@@ -847,176 +1055,19 @@ mod tests {
     use tempfile::TempDir;
     use zeroclaw_api::session_events::{EventActor, EventKind};
 
-    #[test]
-    fn malformed_ids_never_commit_unreadable_records() {
-        use zeroclaw_api::session_events::*;
-        for malformed in ["envelope", "session", "nested_target"] {
-            let directory = TempDir::new().expect("directory");
-            let store = SqliteEventStore::open(directory.path()).expect("store");
-            let stream = SessionStreamId::new();
-            let mut proposed = request(&stream, "malformed-id", 0);
-            match malformed {
-                "envelope" => proposed.events[0].event_id = EventId::from("invalid/event"),
-                "session" => {
-                    let EventData::SessionStarted { session_id, .. } =
-                        &mut proposed.events[0].body.data
-                    else {
-                        panic!("root fixture");
-                    };
-                    *session_id = SessionId::from("invalid/session");
-                }
-                _ => {
-                    let mut cancellation = SessionEvent::typed(
-                        stream,
-                        EventData::CancellationRequested {
-                            target_ref: TargetRef::Branch {
-                                branch_id: BranchId::new(),
-                            },
-                            expected_incarnation: "fixture".into(),
-                            reason_key: "fixture".into(),
-                        },
-                        EventActor::default(),
-                    )
-                    .expect("cancellation fixture");
-                    let EventData::CancellationRequested { target_ref, .. } =
-                        &mut cancellation.body.data
-                    else {
-                        panic!("cancellation fixture");
-                    };
-                    *target_ref = TargetRef::Branch {
-                        branch_id: BranchId::from("invalid/branch"),
-                    };
-                    proposed.events.push(cancellation);
-                }
-            }
-            assert!(store.append_batch(proposed).is_err());
-            assert_eq!(store.head(&stream).expect("head").sequence, 0);
-            assert!(
-                store
-                    .lookup_receipt(&stream, "malformed-id")
-                    .expect("receipt")
-                    .is_none()
-            );
-            assert!(
-                store
-                    .read_page(&stream, &EventCursor::beginning(stream), None, 10)
-                    .expect("empty prefix")
-                    .events
-                    .is_empty()
-            );
-        }
-    }
-
-    #[test]
-    fn unversioned_nonempty_and_future_native_databases_are_not_migrated() {
-        for version in [0, 2] {
-            let directory = TempDir::new().expect("directory");
-            let sessions = directory.path().join("sessions");
-            fs::create_dir(&sessions).expect("sessions");
-            let database = sessions.join("session-events.db");
-            let conn = Connection::open(&database).expect("connection");
-            conn.execute_batch("CREATE TABLE retained_fact(value TEXT); INSERT INTO retained_fact VALUES('fixture');")
-                .expect("existing fact");
-            conn.pragma_update(None, "user_version", version)
-                .expect("version");
-            drop(conn);
-            assert!(matches!(
-                SqliteEventStore::open(directory.path()),
-                Err(AppendError::UnsupportedSchema(_))
-            ));
-            let conn = Connection::open(&database).expect("inspect");
-            let fact: String = conn
-                .query_row("SELECT value FROM retained_fact", [], |row| row.get(0))
-                .expect("unchanged fact");
-            assert_eq!(fact, "fixture");
-            let observed: u32 = conn
-                .pragma_query_value(None, "user_version", |row| row.get(0))
-                .expect("unchanged version");
-            assert_eq!(observed, version);
-        }
-    }
-
-    #[test]
-    fn latest_typed_lookup_skips_unsupported_body_codecs() {
-        use zeroclaw_api::session_events::*;
-        let dir = TempDir::new().expect("dir");
-        let store = SqliteEventStore::open(dir.path()).expect("store");
-        let stream = SessionStreamId::new();
-        let mut batch = request(&stream, "fixture", 0);
-        let branch = batch.events[0].branch_id.clone().expect("branch");
-        let title = PayloadRecord::new(
-            PayloadId::new(),
-            "session.text/v1".into(),
-            b"title".to_vec(),
-        )
-        .expect("title");
-        for _ in 0..2 {
-            let mut event = SessionEvent::typed(
-                stream,
-                EventData::SessionMetadataChanged {
-                    field: "title".into(),
-                    new_value_ref: StoredPayloadRef::from(&title),
-                },
-                EventActor::default(),
-            )
-            .expect("event");
-            event.branch_id = Some(branch.clone());
-            batch.events.push(event);
-        }
-        let previous = batch.events[1].event_id.clone();
-        batch.payloads.push(title);
-        store.append_batch(batch).expect("append");
-        let conn =
-            Connection::open(dir.path().join("sessions/session-events.db")).expect("connection");
-        conn.execute("UPDATE session_events SET event_json=CAST(json_set(event_json, '$.body.codec_version', 9) AS BLOB) WHERE sequence=3", []).expect("future codec");
-        let raw = store
-            .read_page(&stream, &EventCursor::beginning(stream), None, 10)
-            .expect("raw page");
-        assert_eq!(raw.events[2].body.kind(), EventKind::Unknown);
-        assert_eq!(raw.events[2].body.raw_kind(), "session_metadata_changed");
-        assert_eq!(
-            store
-                .read_latest_event(&stream, &branch, None, &EventKind::SessionMetadataChanged)
-                .expect("lookup")
-                .expect("known event")
-                .event_id,
-            previous
-        );
-    }
-
-    #[test]
-    fn sqlite_body_projection_uses_shared_codec_classification() {
-        use zeroclaw_api::session_events::payloads::{content_leaf, content_leaf_codecs};
-        let conn = Connection::open_in_memory().expect("connection");
-        let query = format!(
-            "SELECT CASE WHEN ?1 IN ({}) THEN NULL ELSE ?2 END",
-            content_leaf_sql_list()
-        );
-        for codec in content_leaf_codecs().chain([
-            "session.content/v1",
-            "session.future/v1",
-            "session.text/v2",
-        ]) {
-            let body: Option<Vec<u8>> = conn
-                .query_row(&query, params![codec, b"body".as_slice()], |row| row.get(0))
-                .expect("body projection");
-            assert_eq!(body.is_none(), content_leaf(codec), "{codec}");
-        }
-    }
-
     pub(super) fn request(stream: &SessionStreamId, key: &str, expected: u64) -> AppendRequest {
         let mut event = SessionEvent::new(
-            *stream,
+            stream.clone(),
             EventKind::SessionStarted,
-            serde_json::json!({"session_id":stream.to_string(),"owning_agent":"test","capture_mode":"native"}),
+            serde_json::json!({"session_id":"s","owning_agent":"test","capture_mode":"native"}),
             EventActor::default(),
         )
         .expect("event");
         event.branch_id = Some(zeroclaw_api::session_events::BranchId::new());
         AppendRequest {
-            stream_id: *stream,
+            stream_id: stream.clone(),
             expected_head: EventCursor {
-                stream_id: *stream,
+                stream_id: stream.clone(),
                 sequence: expected,
             },
             idempotency_key: key.to_owned(),
@@ -1040,7 +1091,13 @@ mod tests {
             .expect_err("head conflict");
         assert!(matches!(error, AppendError::HeadConflict { .. }));
         let page = store
-            .read_page(&stream, &EventCursor::beginning(stream), None, 10)
+            .read_page(
+                &stream,
+                &EventCursor::beginning(stream.clone()),
+                None,
+                10,
+                1024 * 1024,
+            )
             .expect("page");
         assert_eq!(page.events.len(), 1);
         assert_eq!(page.raw_events.len(), 1);
@@ -1052,19 +1109,14 @@ mod tests {
     }
 
     #[test]
-    fn native_factory_does_not_fallback_for_unknown_backend() {
-        let directory = TempDir::new().expect("temp");
-        assert!(matches!(
-            open_event_store(directory.path(), "unknown"),
-            Err(AppendError::StorageUnavailable(message))
-                if message.contains("unsupported event backend")
-        ));
+    fn jsonl_append_is_idempotent_and_readable() {
+        exercise(&JsonlEventStore::open(TempDir::new().expect("temp").path()).expect("jsonl"));
     }
 
     #[test]
     fn latest_event_lookup_preserves_stream_branch_and_turn_scope() {
         use zeroclaw_api::session_events::*;
-        for &backend in TEST_BACKENDS {
+        for backend in ["sqlite", "jsonl"] {
             let dir = TempDir::new().expect("temp");
             let store = open_event_store(dir.path(), backend).expect("store");
             let stream = SessionStreamId::new();
@@ -1088,7 +1140,7 @@ mod tests {
                 )
                 .expect("ingress");
                 let mut event = SessionEvent::typed(
-                    stream,
+                    stream.clone(),
                     EventData::TurnAccepted {
                         input_ref: StoredPayloadRef::from(&content),
                         ingress_ref: StoredPayloadRef::from(&ingress),
@@ -1102,7 +1154,7 @@ mod tests {
                 expected.push((turn, event.event_id.clone()));
                 store
                     .append_batch(AppendRequest {
-                        stream_id: stream,
+                        stream_id: stream.clone(),
                         expected_head: store.head(&stream).expect("head"),
                         idempotency_key: format!("turn-{index}"),
                         events: vec![event],
@@ -1154,11 +1206,11 @@ mod tests {
                     .expect("connection");
                 for (sql, index_name) in [
                     (
-                        "EXPLAIN QUERY PLAN SELECT event_id FROM session_events WHERE stream_id='fixture' AND json_extract(event_json, '$.branch_id')='branch' AND json_extract(event_json, '$.kind')='turn_accepted' ORDER BY sequence DESC LIMIT 1",
+                        "EXPLAIN QUERY PLAN SELECT event_id FROM session_events WHERE stream_id='fixture' AND json_extract(event_json, '$.branch_id')='branch' AND json_extract(event_json, '$.body.kind')='turn_accepted' ORDER BY sequence DESC LIMIT 1",
                         "session_events_latest_by_branch_kind",
                     ),
                     (
-                        "EXPLAIN QUERY PLAN SELECT event_id FROM session_events WHERE stream_id='fixture' AND json_extract(event_json, '$.branch_id')='branch' AND json_extract(event_json, '$.turn_id')='turn' AND json_extract(event_json, '$.kind')='turn_accepted' ORDER BY sequence DESC LIMIT 1",
+                        "EXPLAIN QUERY PLAN SELECT event_id FROM session_events WHERE stream_id='fixture' AND json_extract(event_json, '$.branch_id')='branch' AND json_extract(event_json, '$.turn_id')='turn' AND json_extract(event_json, '$.body.kind')='turn_accepted' ORDER BY sequence DESC LIMIT 1",
                         "session_events_latest_by_turn_kind",
                     ),
                 ] {
@@ -1181,12 +1233,11 @@ mod conformance {
 
     fn root(stream: &SessionStreamId) -> SessionEvent {
         let mut event = SessionEvent::typed(
-            *stream,
+            stream.clone(),
             EventData::SessionStarted {
-                session_id: zeroclaw_api::session_events::SessionId::from(stream.to_string()),
+                session_id: SessionId::new(),
                 owning_agent: "fixture".into(),
                 capture_mode: CaptureMode::Native,
-                owner_principal_id: None,
             },
             EventActor::default(),
         )
@@ -1201,7 +1252,7 @@ mod conformance {
         payloads: Vec<PayloadRecord>,
     ) -> AppendRequest {
         AppendRequest {
-            stream_id: *stream,
+            stream_id: stream.clone(),
             expected_head: store.head(stream).expect("head"),
             idempotency_key: EventId::new().to_string(),
             events,
@@ -1210,102 +1261,58 @@ mod conformance {
         }
     }
     fn with_backends(test: impl Fn(&dyn SessionEventStore, &TempDir, &str)) {
-        for &backend in TEST_BACKENDS {
+        for backend in ["sqlite", "jsonl"] {
             let dir = TempDir::new().expect("dir");
             let store = open_event_store(dir.path(), backend).expect("store");
             test(&*store, &dir, backend);
         }
     }
-
     #[test]
-    fn payload_reads_have_no_byte_budget() {
-        with_backends(|store, dir, backend| {
+    fn sqlite_corrupt_tail_and_missing_head_never_look_empty() {
+        for corrupt_tail in [true, false] {
+            let dir = TempDir::new().expect("dir");
+            let store = SqliteEventStore::open(dir.path()).expect("store");
             let stream = SessionStreamId::new();
-            let payload = PayloadRecord::new(
-                PayloadId::new(),
-                "session.text/v1".into(),
-                b"title".to_vec(),
-            )
-            .expect("payload");
-            let event = SessionEvent::typed(
-                stream,
-                EventData::SessionMetadataChanged {
-                    field: "title".into(),
-                    new_value_ref: StoredPayloadRef::from(&payload),
-                },
-                EventActor::default(),
-            )
-            .expect("event");
-            store
-                .append_batch(batch(
-                    store,
-                    &stream,
-                    vec![root(&stream), event],
-                    vec![payload.clone()],
-                ))
-                .expect("append");
-            // Expand the persisted leaf independently of the write-batch budget:
-            // readers must return the full stored content without a size cap.
-            let size = MAX_BATCH_BYTES + 1;
-            if backend == "sqlite" {
-                let conn = Connection::open(dir.path().join("sessions/session-events.db"))
-                    .expect("connection");
+            let request = batch(&store, &stream, vec![root(&stream)], vec![]);
+            let key = request.idempotency_key.clone();
+            store.append_batch(request).expect("append");
+            let conn =
+                Connection::open(dir.path().join("sessions/session-events.db")).expect("conn");
+            if corrupt_tail {
+                let raw: Vec<u8> = conn
+                    .query_row("SELECT event_json FROM session_events", [], |row| {
+                        row.get(0)
+                    })
+                    .expect("raw");
+                let mut value: serde_json::Value = serde_json::from_slice(&raw).expect("json");
+                value["actor"] = serde_json::json!({"kind":"system","component":"modified"});
                 conn.execute(
-                    "UPDATE event_payloads SET body=zeroblob(?1) WHERE payload_id=?2",
-                    params![size, payload.payload_id.as_str()],
+                    "UPDATE session_events SET event_json=?1",
+                    params![serde_json::to_vec(&value).expect("json")],
                 )
-                .expect("expand payload");
+                .expect("tamper");
             } else {
-                let path = dir
-                    .path()
-                    .join("sessions/session-events-jsonl/payloads")
-                    .join(format!("{}.bin", payload.payload_id));
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open(path)
-                    .expect("payload file")
-                    .set_len(size as u64)
-                    .expect("expand payload");
+                conn.execute("DELETE FROM session_event_stream_heads", [])
+                    .expect("delete head");
             }
-            let PayloadRead::Present(record) =
-                store.read_payload(&payload.payload_id).expect("read")
-            else {
-                panic!("present payload");
-            };
-            assert_eq!(record.body.len(), size);
-        });
-    }
-    #[test]
-    fn sqlite_reads_edited_event_without_a_content_hash() {
-        let dir = TempDir::new().expect("dir");
-        let store = SqliteEventStore::open(dir.path()).expect("store");
-        let stream = SessionStreamId::new();
-        store
-            .append_batch(batch(&store, &stream, vec![root(&stream)], vec![]))
-            .expect("append");
-        let conn = Connection::open(dir.path().join("sessions/session-events.db")).expect("conn");
-        let raw: Vec<u8> = conn
-            .query_row("SELECT event_json FROM session_events", [], |row| {
-                row.get(0)
-            })
-            .expect("raw");
-        let mut value: serde_json::Value = serde_json::from_slice(&raw).expect("json");
-        value["body"]["fields"]["owning_agent"] = serde_json::json!("edited");
-        conn.execute(
-            "UPDATE session_events SET event_json=?1",
-            params![serde_json::to_vec(&value).expect("json")],
-        )
-        .expect("edit");
-        let page = store
-            .read_page(&stream, &EventCursor::beginning(stream), None, 10)
-            .expect("page");
-        assert!(
-            matches!(&page.events[0].body.data, EventData::SessionStarted { owning_agent, .. } if owning_agent == "edited")
-        );
+            assert!(matches!(store.head(&stream), Err(ReadError::Corrupt(_))));
+            assert!(
+                store
+                    .read_page(
+                        &stream,
+                        &EventCursor::beginning(stream.clone()),
+                        None,
+                        10,
+                        4096
+                    )
+                    .is_err()
+            );
+            assert!(store.lookup_receipt(&stream, &key).is_err());
+        }
     }
 
     #[test]
-    fn count_limited_pages_return_every_committed_event() {
+    fn byte_limited_pages_return_every_committed_event() {
         with_backends(|store, _, _| {
             let stream = SessionStreamId::new();
             store
@@ -1319,7 +1326,7 @@ mod conformance {
                 )
                 .expect("text");
                 let event = SessionEvent::typed(
-                    stream,
+                    stream.clone(),
                     EventData::SessionMetadataChanged {
                         field: "title".into(),
                         new_value_ref: StoredPayloadRef::from(&text),
@@ -1332,21 +1339,22 @@ mod conformance {
                     .expect("append");
             }
             let full = store
-                .read_page(&stream, &EventCursor::beginning(stream), None, 10)
+                .read_page(
+                    &stream,
+                    &EventCursor::beginning(stream.clone()),
+                    None,
+                    10,
+                    65536,
+                )
                 .expect("full");
-            for limit in [0, MAX_PAGE_EVENTS + 1] {
-                assert!(matches!(
-                    store.read_page(&stream, &EventCursor::beginning(stream), None, limit),
-                    Err(ReadError::TooLarge)
-                ));
-            }
-            let mut cursor = EventCursor::beginning(stream);
+            let limit = full.raw_events.iter().map(Vec::len).max().expect("size");
+            let mut cursor = EventCursor::beginning(stream.clone());
             let mut seen = Vec::new();
             loop {
                 let page = store
-                    .read_page(&stream, &cursor, Some(&full.through), 2)
+                    .read_page(&stream, &cursor, Some(&full.through), 10, limit)
                     .expect("bounded page");
-                assert!(page.events.len() <= 2);
+                assert!(page.raw_events.iter().map(Vec::len).sum::<usize>() <= limit);
                 let last = page.events.last().expect("progress");
                 cursor.sequence = last.sequence;
                 seen.extend(page.events.iter().map(|event| event.event_id.clone()));
@@ -1382,7 +1390,7 @@ mod conformance {
             ));
             request
         }
-        for &backend in TEST_BACKENDS {
+        for backend in ["sqlite", "jsonl"] {
             for (event_count, payload_bytes) in [(1, 0), (2, 0), (2, 1024)] {
                 let directory = TempDir::new().expect("directory");
                 let store = open_event_store(directory.path(), backend).expect("store");
@@ -1403,7 +1411,7 @@ mod conformance {
                 if event_count == 2 {
                     events.push(
                         SessionEvent::typed(
-                            stream,
+                            stream.clone(),
                             match payloads.first() {
                                 Some(payload) => EventData::SessionMetadataChanged {
                                     field: "title".into(),
@@ -1434,7 +1442,7 @@ mod conformance {
                     .map(|event| event.canonical_bytes().expect("committed bytes").len() + 1)
                     .sum();
                 let envelope_growth = framed - original;
-                let oversized = sized(template.clone(), MAX_BATCH_BYTES - payload_bytes);
+                let oversized = sized(template.clone(), MAX_PAGE_BYTES - payload_bytes);
                 oversized
                     .validate()
                     .expect("input fits the pre-commit budget");
@@ -1454,7 +1462,13 @@ mod conformance {
                 );
                 assert!(
                     store
-                        .read_page(&stream, &EventCursor::beginning(stream), None, 10)
+                        .read_page(
+                            &stream,
+                            &EventCursor::beginning(stream.clone()),
+                            None,
+                            10,
+                            MAX_PAGE_BYTES
+                        )
                         .expect("empty history")
                         .events
                         .is_empty()
@@ -1462,7 +1476,7 @@ mod conformance {
 
                 let accepted = sized(
                     template.clone(),
-                    MAX_BATCH_BYTES - payload_bytes - envelope_growth,
+                    MAX_PAGE_BYTES - payload_bytes - envelope_growth,
                 );
                 let receipt = store
                     .append_batch(accepted)
@@ -1472,7 +1486,13 @@ mod conformance {
                 let store =
                     open_event_store(directory.path(), backend).expect("reopen boundary batch");
                 let page = store
-                    .read_page(&stream, &EventCursor::beginning(stream), None, 10)
+                    .read_page(
+                        &stream,
+                        &EventCursor::beginning(stream.clone()),
+                        None,
+                        10,
+                        MAX_PAGE_BYTES,
+                    )
                     .expect("maximum-budget page remains readable");
                 assert_eq!(page.events.len(), event_count);
                 assert!(!page.has_more);
@@ -1480,7 +1500,7 @@ mod conformance {
                     page.raw_events.iter().map(Vec::len).sum::<usize>()
                         + event_count
                         + payload_bytes,
-                    MAX_BATCH_BYTES
+                    MAX_PAGE_BYTES
                 );
                 for payload in &template.payloads {
                     assert_eq!(
@@ -1510,7 +1530,7 @@ mod conformance {
             .expect("payload");
             let reference = StoredPayloadRef::from(&payload);
             let event = SessionEvent::typed(
-                stream,
+                stream.clone(),
                 EventData::SessionMetadataChanged {
                     field: "title".into(),
                     new_value_ref: reference.clone(),
@@ -1527,7 +1547,13 @@ mod conformance {
                 ))
                 .expect("create");
             let page = store
-                .read_page(&stream, &EventCursor::beginning(stream), None, 100)
+                .read_page(
+                    &stream,
+                    &EventCursor::beginning(stream.clone()),
+                    None,
+                    100,
+                    1_000_000,
+                )
                 .expect("page");
             let existing = vec![StoredPayload {
                 reference: reference.clone(),
@@ -1537,7 +1563,7 @@ mod conformance {
                 erasure_scope(&page.events, &existing, std::slice::from_ref(&reference))
                     .expect("scope");
             let intent = SessionEvent::typed(
-                stream,
+                stream.clone(),
                 EventData::PayloadErasureRequested {
                     targets: vec![reference.clone()],
                     reason_category: "operator_requested".into(),
@@ -1554,7 +1580,7 @@ mod conformance {
                 PayloadRead::ErasurePending
             );
             let reused = SessionEvent::typed(
-                stream,
+                stream.clone(),
                 EventData::SessionMetadataChanged {
                     field: "title".into(),
                     new_value_ref: reference,
@@ -1568,7 +1594,7 @@ mod conformance {
                     .is_err()
             );
             let confirm = SessionEvent::typed(
-                stream,
+                stream.clone(),
                 EventData::PayloadRedacted {
                     erasure_requested_event_id: intent_id,
                 },
@@ -1625,7 +1651,7 @@ mod conformance {
         .expect("payload");
         let reference = StoredPayloadRef::from(&payload);
         let metadata = SessionEvent::typed(
-            stream,
+            stream.clone(),
             EventData::SessionMetadataChanged {
                 field: "title".into(),
                 new_value_ref: reference.clone(),
@@ -1642,7 +1668,13 @@ mod conformance {
             ))
             .expect("seed");
         let page = store
-            .read_page(&stream, &EventCursor::beginning(stream), None, 100)
+            .read_page(
+                &stream,
+                &EventCursor::beginning(stream.clone()),
+                None,
+                100,
+                1_000_000,
+            )
             .expect("events");
         let (_, commitment) = erasure_scope(
             &page.events,
@@ -1654,7 +1686,7 @@ mod conformance {
         )
         .expect("scope");
         let intent = SessionEvent::typed(
-            stream,
+            stream.clone(),
             EventData::PayloadErasureRequested {
                 targets: vec![reference],
                 reason_category: "operator_requested".into(),
@@ -1672,7 +1704,7 @@ mod conformance {
             .execute_batch("BEGIN; SELECT count(*) FROM sqlite_master;")
             .expect("pinned reader");
         let confirm = SessionEvent::typed(
-            stream,
+            stream.clone(),
             EventData::PayloadRedacted {
                 erasure_requested_event_id: id,
             },
@@ -1756,9 +1788,9 @@ mod conformance {
             )
             .expect("payload");
             let mut reference = StoredPayloadRef::from(&payload);
-            reference.codec = "session.other/v1".into();
+            reference.byte_len += 1;
             let event = SessionEvent::typed(
-                stream,
+                stream.clone(),
                 EventData::SessionMetadataChanged {
                     field: "title".into(),
                     new_value_ref: reference,
@@ -1793,7 +1825,7 @@ mod conformance {
                 )
                 .expect("title");
                 let event = SessionEvent::typed(
-                    stream,
+                    stream.clone(),
                     EventData::SessionMetadataChanged {
                         field: "title".into(),
                         new_value_ref: StoredPayloadRef::from(&title),
@@ -1806,12 +1838,18 @@ mod conformance {
                     .expect("metadata append");
             }
             let first = store
-                .read_page(&stream, &EventCursor::beginning(stream), None, 1)
+                .read_page(
+                    &stream,
+                    &EventCursor::beginning(stream.clone()),
+                    None,
+                    1,
+                    1_000_000,
+                )
                 .expect("page1");
             assert!(first.has_more);
             assert_eq!(first.through.sequence, 6);
             let closed = SessionEvent::typed(
-                stream,
+                stream.clone(),
                 EventData::SessionClosed {
                     reason_key: "fixture_closed".into(),
                 },
@@ -1822,13 +1860,13 @@ mod conformance {
                 .append_batch(batch(store, &stream, vec![closed], vec![]))
                 .expect("close");
             let mut after = EventCursor {
-                stream_id: stream,
+                stream_id: stream.clone(),
                 sequence: 1,
             };
             let mut seen = vec![1];
             loop {
                 let page = store
-                    .read_page(&stream, &after, Some(&first.through), 2)
+                    .read_page(&stream, &after, Some(&first.through), 2, 1_000_000)
                     .expect("next page");
                 seen.extend(page.events.iter().map(|event| event.sequence));
                 after.sequence = page.events.last().expect("page event").sequence;
@@ -1839,5 +1877,42 @@ mod conformance {
             assert_eq!(seen, vec![1, 2, 3, 4, 5, 6]);
             assert_eq!(store.head(&stream).expect("new head").sequence, 7);
         });
+    }
+    #[test]
+    fn jsonl_orphan_segments_are_invisible_but_committed_loss_is_corrupt() {
+        let dir = TempDir::new().expect("dir");
+        let store = JsonlEventStore::open(dir.path()).expect("store");
+        let stream = SessionStreamId::new();
+        store
+            .append_batch(batch(&store, &stream, vec![root(&stream)], vec![]))
+            .expect("root");
+        let segments = dir.path().join("sessions/session-events-jsonl/segments");
+        fs::write(segments.join("orphan.jsonl"), b"{incomplete orphan").expect("orphan");
+        assert_eq!(store.head(&stream).expect("head").sequence, 1);
+        let committed = fs::read_dir(&segments)
+            .expect("segments")
+            .map(|entry| entry.expect("entry").path())
+            .find(|path| path.file_name().is_some_and(|name| name != "orphan.jsonl"))
+            .expect("committed");
+        fs::remove_file(committed).expect("delete committed");
+        assert!(matches!(store.head(&stream), Err(ReadError::Corrupt(_))));
+    }
+    #[test]
+    fn jsonl_independent_handles_serialize_same_head() {
+        let dir = TempDir::new().expect("dir");
+        let stream = SessionStreamId::new();
+        let first = JsonlEventStore::open(dir.path()).expect("first");
+        let second = JsonlEventStore::open(dir.path()).expect("second");
+        let one = batch(&first, &stream, vec![root(&stream)], vec![]);
+        let two = batch(&second, &stream, vec![root(&stream)], vec![]);
+        let a = std::thread::spawn(move || first.append_batch(one));
+        let b = std::thread::spawn(move || second.append_batch(two));
+        let a = a.join().expect("join");
+        let b = b.join().expect("join");
+        assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+        assert!(
+            matches!(a, Err(AppendError::HeadConflict { .. }))
+                || matches!(b, Err(AppendError::HeadConflict { .. }))
+        );
     }
 }

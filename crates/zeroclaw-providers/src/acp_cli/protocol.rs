@@ -21,6 +21,7 @@ use zeroclaw_api::jsonrpc::{
     ACP_PROTOCOL_VERSION, JSONRPC_VERSION, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
     error_codes::METHOD_NOT_FOUND, field,
 };
+use zeroclaw_api::model_provider::{ProviderOutputBlock, StreamChunk, StreamEvent};
 
 /// Maximum size of one newline-delimited JSON-RPC frame.
 ///
@@ -103,8 +104,18 @@ impl AcpPromptContent {
 }
 
 #[derive(Debug, Error)]
-pub(crate) enum AcpError {
-    #[error("ACP transport failed while writing {phase}")]
+pub(super) enum AcpError {
+    #[error("Grok ACP request timed out")]
+    Timeout {
+        #[source]
+        source: crate::traits::StreamError,
+    },
+    #[error("Grok ACP session capture failed")]
+    Capture {
+        #[source]
+        source: anyhow::Error,
+    },
+    #[error("Grok ACP transport failed while writing {phase}")]
     Write { phase: &'static str },
     #[error("ACP transport failed while reading {phase}")]
     Read { phase: &'static str },
@@ -122,11 +133,10 @@ pub(crate) enum AcpError {
     InvalidJson { phase: &'static str },
     /// Remote JSON-RPC error. Public text stays phase-stable; only a sanitized
     /// integer JSON-RPC code is retained when present (never child free-text).
-    #[error("ACP returned an error during {phase}{code}")]
+    #[error("Grok ACP returned an error during {phase}{code}", code = public_remote_error_code(.failure))]
     Remote {
         phase: &'static str,
-        /// Empty, or `" (code N)"` for an integer JSON-RPC error code only.
-        code: &'static str,
+        failure: Box<crate::dispatch::ProviderProtocolFailure>,
     },
     #[error("ACP {phase} response was incomplete")]
     Incomplete { phase: &'static str },
@@ -147,137 +157,73 @@ pub(crate) enum AcpError {
 }
 
 impl AcpError {
-    pub(crate) fn error_key(&self) -> &'static str {
+    pub(super) fn protocol_failure(&self) -> Option<&crate::dispatch::ProviderProtocolFailure> {
         match self {
-            Self::Write { .. } => "acp_write_failed",
-            Self::Read { .. } => "acp_read_failed",
-            Self::Closed { .. } => "acp_closed",
-            Self::FrameLimit { .. } => "acp_frame_limit",
-            Self::OutboundFrameLimit { .. } => "acp_outbound_frame_limit",
-            Self::StdoutLimit { .. } => "acp_stdout_limit",
-            Self::AssistantLimit { .. } => "acp_assistant_limit",
-            Self::InvalidJson { .. } => "acp_invalid_json",
-            Self::Remote { .. } => "acp_remote_error",
-            Self::Incomplete { .. } => "acp_incomplete_response",
-            Self::NoAuthenticationMethod => "acp_auth_unavailable",
-            Self::ProtocolVersion => "acp_protocol_version",
-            Self::EmptyOutput => "acp_empty_output",
-            Self::StopReason => "acp_stop_reason",
-            Self::Encode => "acp_encode_failed",
-            Self::SessionPolicy { .. } => "acp_session_policy",
+            Self::Remote { failure, .. } => Some(failure),
+            _ => None,
+        }
+    }
+
+    pub(super) fn error_key(&self) -> &'static str {
+        match self {
+            Self::Timeout { .. } => "grok_cli_timeout",
+            Self::Capture { .. } => "grok_cli_capture_failed",
+            Self::Write { .. } => "grok_cli_acp_write_failed",
+            Self::Read { .. } => "grok_cli_acp_read_failed",
+            Self::Closed { .. } => "grok_cli_acp_closed",
+            Self::FrameLimit { .. } => "grok_cli_acp_frame_limit",
+            Self::OutboundFrameLimit { .. } => "grok_cli_acp_outbound_frame_limit",
+            Self::StdoutLimit { .. } => "grok_cli_acp_stdout_limit",
+            Self::AssistantLimit { .. } => "grok_cli_acp_assistant_limit",
+            Self::InvalidJson { .. } => "grok_cli_acp_invalid_json",
+            Self::Remote { .. } => "grok_cli_acp_remote_error",
+            Self::Incomplete { .. } => "grok_cli_acp_incomplete_response",
+            Self::NoAuthenticationMethod => "grok_cli_acp_auth_unavailable",
+            Self::ProtocolVersion => "grok_cli_acp_protocol_version",
+            Self::EmptyOutput => "grok_cli_acp_empty_output",
+            Self::StopReason => "grok_cli_acp_stop_reason",
+            Self::Encode => "grok_cli_acp_encode_failed",
         }
     }
 }
 
-/// Provider identity used to label public ACP errors and stable log keys.
-///
-/// `label` prefixes public error text (for example `"Grok"` yields
-/// `"Grok ACP ..."`); `key_prefix` prefixes stable error keys (for example
-/// `"grok_cli"` yields `"grok_cli_acp_..."`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AcpCliFlavor {
-    pub(crate) label: &'static str,
-    pub(crate) key_prefix: &'static str,
+tokio::task_local! {
+    static REQUEST_DEADLINE: tokio::time::Instant;
 }
 
-impl AcpCliFlavor {
-    /// Stable log key for a provider-scoped event suffix.
-    pub(crate) fn error_key(self, suffix: &str) -> String {
-        format!("{}_{}", self.key_prefix, suffix)
+pub(super) async fn scope_deadline<F: std::future::Future>(
+    duration: std::time::Duration,
+    future: F,
+) -> F::Output {
+    REQUEST_DEADLINE
+        .scope(tokio::time::Instant::now() + duration, future)
+        .await
+}
+
+async fn deadline_io<F: std::future::Future>(future: F) -> Result<F::Output, AcpError> {
+    let Ok(deadline) = REQUEST_DEADLINE.try_with(|deadline| *deadline) else {
+        return Ok(future.await);
+    };
+    let elapsed = || AcpError::Timeout {
+        source: crate::traits::StreamError::ResponseTimeout("grok_acp deadline elapsed".into()),
+    };
+    // A completed checkpoint may consume the remaining time. Check before
+    // polling another read/write, even if that I/O is immediately ready.
+    if tokio::time::Instant::now() >= deadline {
+        return Err(elapsed());
     }
-}
-
-/// An [`AcpError`] carrying the provider label for public display.
-#[derive(Debug, Error)]
-#[error("{} {error}", flavor.label)]
-pub(crate) struct LabeledAcpError {
-    pub(crate) flavor: AcpCliFlavor,
-    #[source]
-    pub(crate) error: AcpError,
-}
-
-impl LabeledAcpError {
-    pub(crate) fn error_key(&self) -> String {
-        self.flavor.error_key(self.error.error_key())
-    }
-}
-
-/// Provider check applied to the `session/new` result before any prompt is
-/// sent. Must return [`AcpError::SessionPolicy`] to refuse the session.
-pub(crate) type SessionCheck<'a> = &'a (dyn Fn(&Value) -> Result<(), AcpError> + Send + Sync);
-
-/// Inputs for one bounded ACP prompt against an already-spawned child.
-pub(crate) struct OneshotPrompt<'a> {
-    pub(crate) prompt: &'a [AcpPromptContent],
-    pub(crate) cwd: &'a Path,
-    pub(crate) permission_policy: AcpPermissionPolicy,
-    pub(crate) max_stdout_bytes: usize,
-    /// Optional `_meta` object sent with `session/new`.
-    pub(crate) session_meta: Option<&'a Value>,
-    /// Optional model selected with `session/set_model` after `session/new`.
-    pub(crate) model: Option<&'a str>,
-    /// Optional policy check on the `session/new` result.
-    pub(crate) session_check: Option<SessionCheck<'a>>,
-    /// Text an agent puts at the start of a message chunk to report a failed
-    /// turn in band. When a chunk begins with it (after leading whitespace),
-    /// the reply starts there and any partial answer before it is dropped, so
-    /// the provider classifies the failure instead of returning a truncated
-    /// answer. The marker may span chunks; it is matched only at a chunk start.
-    pub(crate) failure_marker: Option<&'a str>,
-}
-
-/// Agent message text for the current turn plus the byte offset where each
-/// `agent_message_chunk` began, so a failure marker is recognized only at a
-/// chunk boundary and never inside the model's own text.
-#[derive(Debug, Default)]
-struct AssistantOutput {
-    text: String,
-    chunk_starts: Vec<usize>,
-}
-
-impl AssistantOutput {
-    fn clear(&mut self) {
-        self.text.clear();
-        self.chunk_starts.clear();
-    }
-
-    fn push_chunk(&mut self, chunk: &str) -> Result<(), AcpError> {
-        let next_len =
-            self.text
-                .len()
-                .checked_add(chunk.len())
-                .ok_or(AcpError::AssistantLimit {
-                    limit: MAX_ACP_ASSISTANT_BYTES,
-                })?;
-        if next_len > MAX_ACP_ASSISTANT_BYTES {
-            return Err(AcpError::AssistantLimit {
-                limit: MAX_ACP_ASSISTANT_BYTES,
-            });
-        }
-        self.chunk_starts.push(self.text.len());
-        self.text.push_str(chunk);
-        Ok(())
-    }
-
-    /// The trimmed reply, starting at the first chunk that opens with
-    /// `failure_marker` when one is declared and present.
-    fn reply(&self, failure_marker: Option<&str>) -> &str {
-        let failure_start = failure_marker.and_then(|marker| {
-            self.chunk_starts
-                .iter()
-                .copied()
-                .find(|&start| self.text[start..].trim_start().starts_with(marker))
-        });
-        self.text[failure_start.unwrap_or(0)..].trim()
-    }
+    tokio::time::timeout_at(deadline, future)
+        .await
+        .map_err(|_| elapsed())
 }
 
 /// Map a small set of well-known integer JSON-RPC codes to fixed public
 /// suffixes. Unknown or non-integer codes stay empty so hostile strings never
 /// escape into provider errors.
-fn remote_error(phase: &'static str, message: &Value) -> AcpError {
-    let code = message
-        .pointer("/error/code")
+fn public_remote_error_code(failure: &crate::dispatch::ProviderProtocolFailure) -> &'static str {
+    failure
+        .error()
+        .get("code")
         .and_then(Value::as_i64)
         .and_then(|code| match code {
             -32700 => Some(" (code -32700)"),
@@ -287,8 +233,16 @@ fn remote_error(phase: &'static str, message: &Value) -> AcpError {
             -32603 => Some(" (code -32603)"),
             _ => None,
         })
-        .unwrap_or("");
-    AcpError::Remote { phase, code }
+        .unwrap_or("")
+}
+
+fn remote_error(phase: &'static str, message: &Value) -> AcpError {
+    AcpError::Remote {
+        phase,
+        failure: Box::new(crate::dispatch::ProviderProtocolFailure::new(json!({
+            "error": message.get("error"),
+        }))),
+    }
 }
 
 /// Exact request/response ID equality for this client.
@@ -456,6 +410,11 @@ where
         Some(session_id.as_str()),
     )
     .await?;
+    observe(&StreamEvent::ProtocolMetadata(json!({
+        "kind":"finish", "protocol":"grok_acp",
+        "stop_reason":prompt_result.get("stopReason").or_else(|| prompt_result.get("stop_reason")),
+    })))
+    .await?;
     reject_failed_stop_reason(&prompt_result)?;
 
     settle_trailing_output(
@@ -514,10 +473,8 @@ where
 
     async fn read_frame(&mut self, phase: &'static str) -> Result<Option<Vec<u8>>, AcpError> {
         loop {
-            let available = self
-                .inner
-                .fill_buf()
-                .await
+            let available = deadline_io(self.inner.fill_buf())
+                .await?
                 .map_err(|_| AcpError::Read { phase })?;
             if available.is_empty() {
                 return if self.pending_frame.is_empty() {
@@ -599,6 +556,7 @@ where
 
         if message.get(field::METHOD).is_some() && message.get(field::ID).is_some() {
             if session_matches(&message, session_id) {
+                observe_session_message(&message, session_id).await?;
                 discard_non_final_output(&message, assistant);
                 handle_server_request(stdin, &message, permission_policy).await?;
             } else {
@@ -610,6 +568,7 @@ where
         }
         if message.get(field::METHOD).is_some() && message.get(field::ID).is_none() {
             if session_matches(&message, session_id) {
+                observe_session_message(&message, session_id).await?;
                 discard_non_final_output(&message, assistant);
                 append_agent_message_chunk(&message, assistant)?;
             }
@@ -713,11 +672,12 @@ where
 
     let mut encoded = writer.bytes;
     encoded.push(b'\n');
-    stdin
-        .write_all(&encoded)
-        .await
+    deadline_io(stdin.write_all(&encoded))
+        .await?
         .map_err(|_| AcpError::Write { phase })?;
-    stdin.flush().await.map_err(|_| AcpError::Write { phase })
+    deadline_io(stdin.flush())
+        .await?
+        .map_err(|_| AcpError::Write { phase })
 }
 
 async fn handle_server_request<W>(
@@ -736,13 +696,26 @@ where
 
     if method == "session/request_permission" || method.ends_with("/session/request_permission") {
         let outcome = permission_outcome(message, permission_policy);
+        observe(&StreamEvent::ProtocolMetadata(json!({
+            "kind":"provider_permission_response",
+            "protocol":"grok_acp",
+            "request_id": id,
+            "phase":"selected",
+            "outcome": outcome,
+        })))
+        .await?;
         let response = JsonRpcResponse {
             jsonrpc: JSONRPC_VERSION,
             result: Some(json!({ "outcome": outcome })),
             error: None,
             id,
         };
-        return write_line(stdin, &response, "permission response").await;
+        write_line(stdin, &response, "permission response").await?;
+        return observe(&StreamEvent::ProtocolMetadata(json!({
+            "kind":"provider_permission_response", "protocol":"grok_acp",
+            "request_id":response.id, "phase":"sent", "response":response.result,
+        })))
+        .await;
     }
 
     let response = JsonRpcResponse {
@@ -829,6 +802,7 @@ where
                 quiet_intervals = 0;
                 if message.get(field::METHOD).is_some() && message.get(field::ID).is_some() {
                     if session_matches(&message, session_id) {
+                        observe_session_message(&message, session_id).await?;
                         discard_non_final_output(&message, assistant);
                         handle_server_request(stdin, &message, permission_policy).await?;
                     } else {
@@ -837,6 +811,7 @@ where
                 } else if message.get(field::METHOD).is_some()
                     && session_matches(&message, session_id)
                 {
+                    observe_session_message(&message, session_id).await?;
                     discard_non_final_output(&message, assistant);
                     append_agent_message_chunk(&message, assistant)?;
                 }
@@ -856,7 +831,79 @@ fn append_agent_message_chunk(
     assistant.push_chunk(chunk)
 }
 
-/// Agents can emit user-visible progress as `agent_message_chunk` before it
+async fn observe(event: &StreamEvent) -> Result<(), AcpError> {
+    crate::dispatch::capture::observe_adapter_event(event)
+        .await
+        .map_err(|source| AcpError::Capture { source })
+}
+
+/// Capture at the wire boundary before display projection or a permission reply.
+/// Native provider tool work is evidence, never a local tool execution intent.
+async fn observe_session_message(
+    message: &Value,
+    session_id: Option<&str>,
+) -> Result<(), AcpError> {
+    if session_id.is_none() {
+        return Ok(());
+    }
+    if is_permission_request(message) {
+        return observe(&StreamEvent::ProtocolMetadata(json!({
+            "kind":"provider_permission_request",
+            "protocol":"grok_acp",
+            "request_id":message.get(field::ID),
+            "request":message.get("params"),
+        })))
+        .await;
+    }
+    let Some(method) = message.get(field::METHOD).and_then(Value::as_str) else {
+        return Ok(());
+    };
+    if method != "session/update" && !method.ends_with("/session/update") {
+        return Ok(());
+    }
+    let Some(update) = message.pointer("/params/update") else {
+        return Ok(());
+    };
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    if matches!(kind, "agent_message_chunk" | "agent_thought_chunk")
+        && let Some(content) = update.get("content")
+    {
+        if kind == "agent_thought_chunk" {
+            if content.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = content.get("text").and_then(Value::as_str)
+            {
+                return observe(&StreamEvent::TextDelta(StreamChunk::reasoning(text))).await;
+            }
+            return observe(&StreamEvent::ProtocolMetadata(json!({
+                "kind":"partial_content","protocol":"grok_acp",
+                "type_name":"grok_acp.agent_thought_chunk","component":"reasoning",
+                "content":content,
+            })))
+            .await;
+        }
+        return observe(&StreamEvent::OutputBlock(crate::output::content_block(
+            content,
+        )))
+        .await;
+    }
+    if kind.starts_with("tool_") {
+        return observe(&StreamEvent::ProtocolMetadata(json!({
+            "kind":"provider_tool_activity","protocol":"grok_acp",
+            "provider_call_id":update.get("toolCallId"),"activity":update,
+        })))
+        .await;
+    }
+    observe(&StreamEvent::OutputBlock(ProviderOutputBlock::Other {
+        type_name: format!("grok_acp.{kind}"),
+        content: update.clone(),
+    }))
+    .await
+}
+
+/// Grok can emit user-visible progress as `agent_message_chunk` before it
 /// starts a plan or tool call. That text is not the completed answer for a
 /// one-shot provider. Keep only the latest message segment after a non-final
 /// ACP update; classify by protocol event, never by the model's wording.
@@ -1087,6 +1134,9 @@ mod tests {
         assert!(!display.contains("EVIL_STRING"));
         assert!(!display.contains("leak me"));
         assert!(display.contains("session/prompt"));
+        let full = format!("{:#}", anyhow::Error::new(hostile_code));
+        assert!(!full.contains("EVIL_STRING"));
+        assert!(!full.contains("leak me"));
 
         let known_code = remote_error(
             "initialize",

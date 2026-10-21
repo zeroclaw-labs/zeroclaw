@@ -83,14 +83,18 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::process::Command;
 
-/// Public error label and stable log-key prefix for this provider.
-const FLAVOR: AcpCliFlavor = AcpCliFlavor {
-    label: "Grok",
-    key_prefix: "grok_cli",
-};
+// Keep classified protocol details available to capture without exposing child
+// free text through public error formatting, including the full source chain.
+pub(crate) fn protocol_failure<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a crate::dispatch::ProviderProtocolFailure> {
+    error.downcast_ref::<acp::AcpError>()?.protocol_failure()
+}
 
-/// Provider family name used in configuration errors.
-const FAMILY: &str = "grok_cli";
+#[cfg(windows)]
+use process_wrap::tokio::{ChildWrapper, CommandWrap, JobObject, KillOnDrop};
+#[cfg(not(windows))]
+use tokio::process::Child;
 
 /// Default `grok` binary name (resolved via `PATH`).
 const DEFAULT_GROK_CLI_BINARY: &str = "grok";
@@ -634,29 +638,60 @@ impl GrokCliModelProvider {
                     self.binary_path.display()
                 )))
             }
-            Err(AcpSubprocessError::Pipe(stream)) => Err(anyhow::Error::msg(format!(
-                "Failed to open Grok ACP {stream}"
-            ))),
-            Err(AcpSubprocessError::Reap) => {
-                log_acp_failure(FLAVOR, "reap", "grok_cli_reap_failed", outcome.stderr);
+        };
+
+        let mut process_tree = ProcessTreeGuard::new(child.id());
+        let Some(mut stdin) = take_child_stdin(&mut child) else {
+            return Err(anyhow::Error::msg("Failed to open Grok ACP stdin"));
+        };
+        let Some(stdout) = take_child_stdout(&mut child) else {
+            return Err(anyhow::Error::msg("Failed to open Grok ACP stdout"));
+        };
+        let Some(stderr) = take_child_stderr(&mut child) else {
+            return Err(anyhow::Error::msg("Failed to open Grok ACP stderr"));
+        };
+        let stderr_drain = StderrDrain::start(stderr);
+
+        let request_result = acp::scope_deadline(
+            self.timeout,
+            acp::run_oneshot_prompt(
+                &mut stdin,
+                stdout,
+                &prompt,
+                &self.working_directory,
+                xai_api_key_available,
+                permission_policy,
+                self.max_acp_stdout_bytes,
+            ),
+        )
+        .await;
+
+        // Closing stdin tells a cooperative ACP server it can stop. We still
+        // terminate the complete tree because a completed turn may have left
+        // tool descendants running.
+        let _ = timeout(STDIN_SHUTDOWN_TIMEOUT, stdin.shutdown()).await;
+        drop(stdin);
+        let reaped = terminate_child_tree(&mut child, &mut process_tree).await;
+        let stderr_summary = stderr_drain.finish().await;
+
+        match request_result {
+            Ok(text) if reaped => Ok(text),
+            Ok(_) => {
+                log_acp_failure("reap", "grok_cli_reap_failed", stderr_summary);
                 Err(anyhow::Error::msg(
                     "Grok Build CLI ACP process could not be reaped after completion",
                 ))
             }
-            Err(AcpSubprocessError::Protocol(error)) => {
-                let error = LabeledAcpError {
-                    flavor: FLAVOR,
-                    error,
-                };
-                log_acp_failure(FLAVOR, "protocol", &error.error_key(), outcome.stderr);
-                Err(anyhow::Error::new(error))
-            }
-            Err(AcpSubprocessError::Timeout) => {
-                log_acp_failure(FLAVOR, "timeout", "grok_cli_timeout", outcome.stderr);
-                Err(anyhow::Error::msg(format!(
+            Err(error @ acp::AcpError::Timeout { .. }) => {
+                log_acp_failure("timeout", "grok_cli_timeout", stderr_summary);
+                Err(anyhow::Error::new(error).context(format!(
                     "Grok Build CLI ACP request timed out after {}s",
                     self.timeout.as_secs()
                 )))
+            }
+            Err(error) => {
+                log_acp_failure("protocol", error.error_key(), stderr_summary);
+                Err(anyhow::Error::new(error))
             }
         }
     }
@@ -821,13 +856,18 @@ impl ModelProvider for GrokCliModelProvider {
         let text = self
             .chat_with_history(request.messages, model, temperature)
             .await?;
-        Ok(ChatResponse {
+        let response = ChatResponse {
+            output_blocks: Vec::new(),
             text: Some(text),
             tool_calls: Vec::new(),
             // ACP one-shot path does not surface reliable token accounting.
             usage: None,
             reasoning_content: None,
-        })
+        };
+        // ACP frames were captured while reading. Mark this projection as
+        // observed so dispatch does not append the final display text again.
+        crate::dispatch::capture::observe_adapter_response(&response, true).await?;
+        Ok(response)
     }
 }
 

@@ -8,18 +8,19 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-pub mod catalog;
 pub mod capture;
+pub mod catalog;
 pub mod codec;
 pub mod context_read;
 mod index;
 pub mod lineage;
-pub mod management;
 pub mod payloads;
+pub mod privacy;
 pub mod projection;
 mod provider_observation;
 pub mod rules;
 pub mod search;
+pub mod transcript;
 pub mod views;
 pub use codec::*;
 pub use provider_observation::order_provider_segments;
@@ -29,15 +30,9 @@ use uuid::Uuid;
 
 macro_rules! opaque_id {
     ($name:ident) => {
-        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+        #[serde(transparent)]
         pub struct $name(String);
-
-        impl Serialize for $name {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                validate_id(&self.0).map_err(serde::ser::Error::custom)?;
-                self.0.serialize(serializer)
-            }
-        }
 
         impl $name {
             #[must_use]
@@ -91,73 +86,7 @@ macro_rules! opaque_id {
 }
 
 opaque_id!(SessionId);
-
-/// One root or derived agent stream, independently ordered within a logical
-/// session. This retains the published UUID wire identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
-#[serde(transparent)]
-pub struct SessionStreamId(pub Uuid);
-
-impl SessionStreamId {
-    #[must_use]
-    pub fn new() -> Self {
-        Self(Uuid::new_v4())
-    }
-
-    pub fn parse(value: impl AsRef<str>) -> Result<Self, ContractError> {
-        Uuid::parse_str(value.as_ref())
-            .map(Self)
-            .map_err(|error| ContractError::InvalidRequest(error.to_string()))
-    }
-
-    /// Resolve the root stream of a logical session without a second mutable
-    /// identity registry. UUID session IDs keep their value; other opaque
-    /// session IDs use a domain-separated UUID derived from the canonical ID.
-    pub fn for_session(session: &SessionId) -> Result<Self, ContractError> {
-        validate_id(session.as_str())?;
-        Ok(Self::from(session.as_str()))
-    }
-
-    /// Internal construction from a canonical session ID or generated child
-    /// key. Wire deserialization accepts UUID values only.
-    pub fn from_key(value: impl Into<String>) -> Result<Self, ContractError> {
-        Self::for_session(&SessionId::parse(value)?)
-    }
-}
-
-impl Default for SessionStreamId {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl fmt::Display for SessionStreamId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(formatter)
-    }
-}
-
-impl From<&str> for SessionStreamId {
-    fn from(value: &str) -> Self {
-        if let Ok(uuid) = Uuid::parse_str(value) {
-            return Self(uuid);
-        }
-        let digest = Sha256::digest(format!("zeroclaw/root-stream/v1\0{value}"));
-        let mut bytes = [0u8; 16];
-        bytes.copy_from_slice(&digest[..16]);
-        bytes[6] = (bytes[6] & 0x0f) | 0x80;
-        bytes[8] = (bytes[8] & 0x3f) | 0x80;
-        Self(Uuid::from_bytes(bytes))
-    }
-}
-
-impl From<String> for SessionStreamId {
-    fn from(value: String) -> Self {
-        Self::from(value.as_str())
-    }
-}
-
+opaque_id!(SessionStreamId);
 opaque_id!(BranchId);
 opaque_id!(TurnId);
 opaque_id!(InvocationId);
@@ -165,27 +94,14 @@ opaque_id!(EventId);
 opaque_id!(MessageId);
 opaque_id!(PayloadId);
 
-/// Maximum native append-batch byte budget. Reads have no byte budget.
-pub const MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum native append-batch and event-page byte budget.
+pub const MAX_PAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// A stream-local durable cursor. Sequence zero denotes the empty prefix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventCursor {
     pub stream_id: SessionStreamId,
     pub sequence: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[non_exhaustive]
-pub enum CursorError {
-    #[error("expected session stream {expected}, received {received}")]
-    WrongStream {
-        expected: SessionStreamId,
-        received: SessionStreamId,
-    },
-    #[error("event sequence {received} does not follow {previous}")]
-    Discontinuous { previous: u64, received: u64 },
 }
 
 impl EventCursor {
@@ -196,28 +112,9 @@ impl EventCursor {
             sequence: 0,
         }
     }
-
-    /// Accept exactly the next committed event in this stream. A rejected
-    /// position leaves the last consumed prefix unchanged.
-    pub fn advance(&mut self, next: Self) -> Result<(), CursorError> {
-        if self.stream_id != next.stream_id {
-            return Err(CursorError::WrongStream {
-                expected: self.stream_id,
-                received: next.stream_id,
-            });
-        }
-        if self.sequence.checked_add(1) != Some(next.sequence) {
-            return Err(CursorError::Discontinuous {
-                previous: self.sequence,
-                received: next.sequence,
-            });
-        }
-        *self = next;
-        Ok(())
-    }
 }
 
-/// Hex encoded SHA-256 value used for request commitments and migration identity.
+/// Hex encoded SHA-256 digest used for chain and payload integrity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Digest(String);
@@ -255,29 +152,6 @@ impl Default for Digest {
 /// a date/time implementation.
 pub type Timestamp = i64;
 
-/// Non-secret, historical attribution for one authenticated operation.
-/// Credential lifetime and effective grants remain live entrance authority.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthenticationObservation {
-    pub actor_kind: crate::principal::ActorKind,
-    pub auth_method: crate::principal::AuthMethod,
-    pub auth_provider_alias: Option<String>,
-    pub trust_domain: String,
-    pub mfa_verified: bool,
-}
-
-impl From<&crate::principal::Principal> for AuthenticationObservation {
-    fn from(principal: &crate::principal::Principal) -> Self {
-        Self {
-            actor_kind: principal.actor,
-            auth_method: principal.auth_method,
-            auth_provider_alias: principal.provider_alias.clone(),
-            trust_domain: principal.trust_domain.clone(),
-            mfa_verified: principal.mfa_verified,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum EventActor {
@@ -301,6 +175,76 @@ impl Default for EventActor {
             component: "unknown".to_owned(),
         }
     }
+}
+
+/// Supported semantic event tags.  The payload is validated as a typed object
+/// by the coordinator; keeping the tag separate lets readers skip a future tag
+/// without losing its raw canonical bytes in either backend.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    SessionStarted,
+    SessionMetadataChanged,
+    BranchCreated,
+    TurnAccepted,
+    ControlInputRecorded,
+    CancellationRequested,
+    ElicitationRequested,
+    ElicitationResolved,
+    IngressDecisionRecorded,
+    TurnStarted,
+    UserContentRecorded,
+    FileRegistered,
+    FileAttached,
+    FileUsed,
+    ContextTransformStarted,
+    ContextTransformFailed,
+    ContextTransformCancelled,
+    ContextProjectionCreated,
+    ProviderRequestPrepared,
+    ProviderAttemptStarted,
+    ProviderResponseProgressObserved,
+    ProviderAttemptCompleted,
+    ProviderAttemptFailed,
+    ToolCallProposed,
+    PolicyDecisionRecorded,
+    ApprovalRequested,
+    ApprovalResolved,
+    ApprovalConsumed,
+    ApprovalInvalidated,
+    ApprovalReplyRejected,
+    ToolEffectStarted,
+    ToolEffectProgressObserved,
+    ToolEffectCompleted,
+    ToolEffectFailed,
+    InvocationOutcomeUnknown,
+    InvocationCancelled,
+    RecoveryObserved,
+    OutcomeReconciled,
+    AuthorityRevisionObserved,
+    SessionModelOverrideChanged,
+    DeliveryStarted,
+    DeliveryCompleted,
+    DeliveryFailed,
+    ChildInvocationRequested,
+    DerivedSessionStarted,
+    ChildInvocationCompleted,
+    ChildInvocationRejected,
+    ChildCancellationRequested,
+    ChildResultConsumed,
+    AssistantContentRecorded,
+    TurnCommitted,
+    TurnCancelled,
+    TurnOutcomeUnknown,
+    ContentSuperseded,
+    PayloadErasureRequested,
+    PayloadRedacted,
+    LegacyHistoryImported,
+    SessionClosed,
+    #[serde(other)]
+    /// A decoded view of an unknown tag.  The backend retains the original
+    /// line/envelope bytes; this variant is never accepted for a write.
+    Unknown,
 }
 
 impl EventKind {
@@ -341,28 +285,11 @@ impl EventKind {
 /// Versioned, object-shaped event payload.  Concrete coordinators construct
 /// these objects from their typed command/event variants; the store never
 /// accepts arbitrary event tags or mutates fields.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct EventBody {
     pub codec_version: u32,
+    #[serde(flatten)]
     pub data: EventData,
-}
-impl Serialize for EventBody {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if let EventData::Unknown { raw_body, .. } = &self.data {
-            return raw_body.serialize(serializer);
-        }
-        #[derive(Serialize)]
-        struct Wire<'a> {
-            codec_version: u32,
-            #[serde(flatten)]
-            data: &'a EventData,
-        }
-        Wire {
-            codec_version: self.codec_version,
-            data: &self.data,
-        }
-        .serialize(serializer)
-    }
 }
 impl<'de> Deserialize<'de> for EventBody {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -385,7 +312,7 @@ impl<'de> Deserialize<'de> for EventBody {
         let data = if version == 1 && !kind.is_unknown() {
             serde_json::from_value(value).map_err(serde::de::Error::custom)?
         } else {
-            EventData::Unknown { raw_body: value }
+            EventData::Unknown
         };
         Ok(Self {
             codec_version: version,
@@ -397,24 +324,7 @@ impl EventBody {
     pub fn kind(&self) -> EventKind {
         self.data.kind()
     }
-    /// Exact event type, including types this binary cannot interpret.
-    pub fn raw_kind(&self) -> String {
-        match &self.data {
-            EventData::Unknown { raw_body } => raw_body
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_owned(),
-            _ => serde_json::to_value(self.kind())
-                .ok()
-                .and_then(|value| value.as_str().map(str::to_owned))
-                .unwrap_or_else(|| "unknown".to_owned()),
-        }
-    }
     pub fn fields(&self) -> Value {
-        if let EventData::Unknown { raw_body, .. } = &self.data {
-            return raw_body.get("fields").cloned().unwrap_or(Value::Null);
-        }
         serde_json::to_value(&self.data)
             .ok()
             .and_then(|value| value.get("fields").cloned())
@@ -433,7 +343,7 @@ impl EventBody {
         }
         for reference in self.data.stored_refs()? {
             validate_id(reference.payload_id.as_str())?;
-            if reference.codec.is_empty() {
+            if reference.codec.is_empty() || !valid_digest(&reference.body_digest) {
                 return Err(ContractError::InvalidPayload(
                     "invalid stored payload reference".to_owned(),
                 ));
@@ -443,9 +353,9 @@ impl EventBody {
     }
 }
 
-/// Canonical event envelope. `sequence` and `committed_at` are assigned by the
-/// backend and must be zero/empty on an append request.
-#[derive(Clone, Debug, PartialEq)]
+/// Canonical event envelope.  `sequence`, `committed_at`, and `previous_hash`
+/// are assigned by the backend and must be zero/empty on an append request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionEvent {
     pub schema_version: u32,
     pub event_id: EventId,
@@ -458,96 +368,8 @@ pub struct SessionEvent {
     pub occurred_at: Timestamp,
     pub committed_at: Timestamp,
     pub actor: EventActor,
+    pub previous_hash: Digest,
     pub body: EventBody,
-}
-
-// EventData owns the type. The wire envelope exposes it without persisting a
-// second independently mutable field beside the semantic body.
-impl Serialize for SessionEvent {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut body = serde_json::to_value(&self.body).map_err(serde::ser::Error::custom)?;
-        let kind = body
-            .as_object_mut()
-            .and_then(|body| body.remove("kind"))
-            .ok_or_else(|| serde::ser::Error::custom("event body kind missing"))?;
-        #[derive(Serialize)]
-        struct Wire<'a> {
-            schema_version: u32,
-            event_id: &'a EventId,
-            stream_id: &'a SessionStreamId,
-            sequence: u64,
-            branch_id: &'a Option<BranchId>,
-            turn_id: &'a Option<TurnId>,
-            causation_id: &'a Option<EventId>,
-            invocation_id: &'a Option<InvocationId>,
-            occurred_at: Timestamp,
-            committed_at: Timestamp,
-            actor: &'a EventActor,
-            kind: Value,
-            body: Value,
-        }
-        Wire {
-            schema_version: self.schema_version,
-            event_id: &self.event_id,
-            stream_id: &self.stream_id,
-            sequence: self.sequence,
-            branch_id: &self.branch_id,
-            turn_id: &self.turn_id,
-            causation_id: &self.causation_id,
-            invocation_id: &self.invocation_id,
-            occurred_at: self.occurred_at,
-            committed_at: self.committed_at,
-            actor: &self.actor,
-            kind,
-            body,
-        }
-        .serialize(serializer)
-    }
-}
-impl<'de> Deserialize<'de> for SessionEvent {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Wire {
-            schema_version: u32,
-            event_id: EventId,
-            stream_id: SessionStreamId,
-            sequence: u64,
-            branch_id: Option<BranchId>,
-            turn_id: Option<TurnId>,
-            causation_id: Option<EventId>,
-            invocation_id: Option<InvocationId>,
-            occurred_at: Timestamp,
-            committed_at: Timestamp,
-            actor: EventActor,
-            kind: String,
-            body: Value,
-        }
-        let mut wire = Wire::deserialize(deserializer)?;
-        let body = wire
-            .body
-            .as_object_mut()
-            .ok_or_else(|| serde::de::Error::custom("event body is not an object"))?;
-        if body.contains_key("kind") {
-            return Err(serde::de::Error::custom(
-                "event type must occur only in the envelope",
-            ));
-        }
-        body.insert("kind".into(), Value::String(wire.kind));
-        Ok(Self {
-            schema_version: wire.schema_version,
-            event_id: wire.event_id,
-            stream_id: wire.stream_id,
-            sequence: wire.sequence,
-            branch_id: wire.branch_id,
-            turn_id: wire.turn_id,
-            causation_id: wire.causation_id,
-            invocation_id: wire.invocation_id,
-            occurred_at: wire.occurred_at,
-            committed_at: wire.committed_at,
-            actor: wire.actor,
-            body: serde_json::from_value(wire.body).map_err(serde::de::Error::custom)?,
-        })
-    }
 }
 
 impl SessionEvent {
@@ -557,7 +379,11 @@ impl SessionEvent {
         if self.schema_version != 1 {
             return Err(ContractError::UnsupportedSchema(self.schema_version));
         }
-        if self.sequence == 0 || self.committed_at <= 0 || self.occurred_at < 0 {
+        if self.sequence == 0
+            || self.committed_at <= 0
+            || self.occurred_at < 0
+            || !valid_digest(&self.previous_hash)
+        {
             return Err(ContractError::InvalidEnvelope(
                 "invalid committed envelope".into(),
             ));
@@ -589,6 +415,7 @@ impl SessionEvent {
             occurred_at: now_millis(),
             committed_at: 0,
             actor,
+            previous_hash: Digest::zero(),
             body: EventBody {
                 codec_version: 1,
                 data,
@@ -616,6 +443,7 @@ impl SessionEvent {
             occurred_at: now_millis(),
             committed_at: 0,
             actor,
+            previous_hash: Digest::zero(),
             body: EventBody {
                 codec_version: 1,
                 data: serde_json::from_value(serde_json::json!({"kind": kind, "fields": fields}))
@@ -633,15 +461,13 @@ impl SessionEvent {
         if self.schema_version != 1 {
             return Err(ContractError::UnsupportedSchema(self.schema_version));
         }
-        if self.sequence != 0 || self.committed_at != 0 {
+        if self.sequence != 0 || self.committed_at != 0 || self.previous_hash != Digest::zero() {
             return Err(ContractError::InvalidEnvelope(
-                "backend-owned sequence or commit time was supplied".to_owned(),
+                "backend-owned sequence, commit time, or chain hash was supplied".to_owned(),
             ));
         }
         validate_id(self.event_id.as_str())?;
-        if let EventData::SessionStarted { session_id, .. } = &self.body.data {
-            validate_id(session_id.as_str())?;
-        }
+        validate_id(self.stream_id.as_str())?;
         for id in [
             self.branch_id.as_ref().map(BranchId::as_str),
             self.turn_id.as_ref().map(TurnId::as_str),
@@ -678,9 +504,9 @@ impl SessionEvent {
                 "invalid actor attribution".into(),
             ));
         }
-        if self.event_id.as_str().is_empty() {
+        if self.event_id.as_str().is_empty() || self.stream_id.as_str().is_empty() {
             return Err(ContractError::InvalidEnvelope(
-                "event_id is required".to_owned(),
+                "event_id and stream_id are required".to_owned(),
             ));
         }
         if self.body.kind().requires_invocation() && self.invocation_id.is_none() {
@@ -692,7 +518,7 @@ impl SessionEvent {
         self.body.validate()
     }
 
-    /// Canonical bytes used for request commitments and export.  The
+    /// Canonical bytes used for request commitments and chain hashing.  The
     /// serde struct field order is fixed by this source type and is covered by
     /// backend conformance fixtures.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, ContractError> {
@@ -705,6 +531,8 @@ pub struct PayloadRecord {
     pub payload_id: PayloadId,
     pub codec: String,
     pub body: Vec<u8>,
+    pub body_digest: Digest,
+    pub byte_len: u64,
 }
 
 impl PayloadRecord {
@@ -715,10 +543,14 @@ impl PayloadRecord {
         if codec.trim().is_empty() {
             return Err(ContractError::InvalidPayload("codec is empty".to_owned()));
         }
+        let byte_len = u64::try_from(body.len())
+            .map_err(|_| ContractError::InvalidPayload("payload is too large".to_owned()))?;
         Ok(Self {
             payload_id,
             codec,
+            body_digest: Digest::from_bytes(&body),
             body,
+            byte_len,
         })
     }
 
@@ -726,6 +558,11 @@ impl PayloadRecord {
         validate_id(self.payload_id.as_str())?;
         if self.codec.trim().is_empty() {
             return Err(ContractError::InvalidPayload("codec is empty".to_owned()));
+        }
+        let actual_len = u64::try_from(self.body.len())
+            .map_err(|_| ContractError::InvalidPayload("payload is too large".to_owned()))?;
+        if actual_len != self.byte_len || Digest::from_bytes(&self.body) != self.body_digest {
+            return Err(ContractError::PayloadConflict(self.payload_id.to_string()));
         }
         Ok(())
     }
@@ -765,7 +602,7 @@ impl AppendRequest {
                 .checked_add(payload.body.len())
                 .ok_or_else(|| ContractError::InvalidRequest("batch size overflow".to_owned()))?;
         }
-        if bytes > MAX_BATCH_BYTES {
+        if bytes > MAX_PAGE_BYTES {
             return Err(ContractError::InvalidRequest(
                 "batch byte limit exceeded".to_owned(),
             ));
@@ -812,8 +649,9 @@ impl AppendRequest {
     }
 
     pub fn commitment(&self) -> Result<Digest, ContractError> {
-        // Bind retry bytes directly without storing a content digest in each
-        // payload or reference. Hash binary bodies as bytes, not JSON arrays.
+        // Validate bytes against their digest before binding only metadata.
+        // Serializing binary bodies as JSON number arrays would materialize
+        // one serde Value per byte and defeat bounded payload memory.
         #[derive(Serialize)]
         struct Commitment<'a> {
             stream_id: &'a SessionStreamId,
@@ -825,22 +663,15 @@ impl AppendRequest {
         for event in &mut events {
             event.sequence = 0;
             event.committed_at = 0;
+            event.previous_hash = Digest::zero();
         }
         self.validate_events(&events)?;
-        let mut hash = Sha256::new();
-        hash.update(canonical_json(&Commitment {
+        Ok(Digest::from_bytes(&canonical_json(&Commitment {
             stream_id: &self.stream_id,
             idempotency_key: &self.idempotency_key,
             events,
             payloads: self.payloads.iter().map(StoredPayloadRef::from).collect(),
-        })?);
-        for payload in &self.payloads {
-            // Frame each body so different payload boundaries cannot share
-            // the same concatenated bytes. Length is derived, never stored.
-            hash.update((payload.body.len() as u64).to_le_bytes());
-            hash.update(&payload.body);
-        }
-        Ok(Digest::from(hex_encode(&hash.finalize())))
+        })?))
     }
 }
 
@@ -849,6 +680,7 @@ pub struct AppendReceipt {
     pub first: EventCursor,
     pub last: EventCursor,
     pub event_ids: Vec<EventId>,
+    pub head_hash: Digest,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -940,42 +772,6 @@ pub enum ReadError {
 /// the same receipt for a retry with the same commitment.
 pub trait SessionEventStore: Send + Sync {
     fn append_batch(&self, request: AppendRequest) -> Result<AppendReceipt, AppendError>;
-    /// Resolve logical membership from immutable stream origins. A derived
-    /// agent shares its parent's logical session but has its own ordering.
-    /// This lookup does not authorize access to either stream.
-    fn session_id(&self, stream: &SessionStreamId) -> Result<SessionId, ReadError> {
-        let mut current = *stream;
-        let mut seen = std::collections::HashSet::new();
-        loop {
-            if !seen.insert(current) {
-                return Err(ReadError::Corrupt("cyclic stream membership".into()));
-            }
-            let page = self.read_page(&current, &EventCursor::beginning(current), None, 1)?;
-            let origin = page
-                .events
-                .first()
-                .ok_or_else(|| ReadError::Gap("stream origin missing".into()))?;
-            match &origin.body.data {
-                EventData::SessionStarted { session_id, .. } => return Ok(session_id.clone()),
-                EventData::DerivedSessionStarted { .. } => {
-                    let cause = origin
-                        .causation_id
-                        .as_ref()
-                        .ok_or_else(|| ReadError::Corrupt("derived stream cause missing".into()))?;
-                    let parent = self
-                        .read_event(cause)?
-                        .ok_or_else(|| ReadError::Gap("derived stream parent missing".into()))?;
-                    if !matches!(parent.body.data, EventData::ChildInvocationRequested { .. }) {
-                        return Err(ReadError::Corrupt(
-                            "derived stream parent is not a child invocation".into(),
-                        ));
-                    }
-                    current = parent.stream_id;
-                }
-                _ => return Err(ReadError::Corrupt("invalid stream origin".into())),
-            }
-        }
-    }
     /// Resolve immutable event relationships from their canonical source.
     /// This internal lookup does not authorize a viewer or expose a writer.
     fn read_event(&self, event_id: &EventId) -> Result<Option<SessionEvent>, ReadError>;
@@ -991,11 +787,35 @@ pub trait SessionEventStore: Send + Sync {
         let mut through = self.head(stream)?;
         while through.sequence > 0 {
             let after = EventCursor {
-                stream_id: *stream,
+                stream_id: stream.clone(),
                 sequence: through.sequence.saturating_sub(256),
             };
-            let page = self.read_page(stream, &after, Some(&through), 256)?;
-            if let Some(event) = page.events.into_iter().rev().find(|event| {
+            let page = self.read_page(stream, &after, Some(&through), 256, MAX_PAGE_BYTES)?;
+            if page.has_more {
+                // A byte-bounded page may not reach the requested upper bound.
+                // Continue forward inside this window before searching backward.
+                let mut cursor = after.clone();
+                let mut latest = None;
+                loop {
+                    let page =
+                        self.read_page(stream, &cursor, Some(&through), 256, MAX_PAGE_BYTES)?;
+                    for event in page.events {
+                        cursor.sequence = event.sequence;
+                        if event.branch_id.as_ref() == Some(branch)
+                            && turn.is_none_or(|turn| event.turn_id.as_ref() == Some(turn))
+                            && event.body.kind() == *kind
+                        {
+                            latest = Some(event);
+                        }
+                    }
+                    if !page.has_more {
+                        break;
+                    }
+                }
+                if latest.is_some() {
+                    return Ok(latest);
+                }
+            } else if let Some(event) = page.events.into_iter().rev().find(|event| {
                 event.branch_id.as_ref() == Some(branch)
                     && turn.is_none_or(|turn| event.turn_id.as_ref() == Some(turn))
                     && event.body.kind() == *kind
@@ -1012,6 +832,7 @@ pub trait SessionEventStore: Send + Sync {
         after: &EventCursor,
         through: Option<&EventCursor>,
         max_events: usize,
+        max_bytes: usize,
     ) -> Result<EventPage, ReadError>;
     fn head(&self, stream_id: &SessionStreamId) -> Result<EventCursor, ReadError>;
     fn lookup_receipt(
@@ -1019,7 +840,16 @@ pub trait SessionEventStore: Send + Sync {
         stream: &SessionStreamId,
         key: &str,
     ) -> Result<Option<AppendReceipt>, ReadError>;
-    fn read_payload(&self, payload_id: &PayloadId) -> Result<PayloadRead, ReadError>;
+    fn read_payload(&self, payload_id: &PayloadId) -> Result<PayloadRead, ReadError> {
+        self.read_payload_bounded(payload_id, MAX_PAGE_BYTES)
+    }
+    /// Bound allocation before reading bytes. Latest erasure facts override any
+    /// historic cursor; this internal port never grants viewer access by ID.
+    fn read_payload_bounded(
+        &self,
+        payload_id: &PayloadId,
+        max_bytes: usize,
+    ) -> Result<PayloadRead, ReadError>;
     /// Freeze all scopes reaching the leaves under the backend snapshot lock.
     fn erasure_scope(
         &self,
@@ -1027,12 +857,19 @@ pub trait SessionEventStore: Send + Sync {
     ) -> Result<(Vec<SessionStreamId>, Digest), AppendError>;
 }
 
+fn valid_digest(digest: &Digest) -> bool {
+    digest.as_str().len() == 64
+        && digest
+            .as_str()
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
 fn validate_id(value: &str) -> Result<(), ContractError> {
     if value.is_empty()
         || value.len() > 256
         || !value
-            .chars()
-            .all(|character| character.is_alphanumeric() || matches!(character, '-' | '_' | '.'))
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
         || matches!(value, "." | "..")
     {
         return Err(ContractError::InvalidRequest(
@@ -1090,160 +927,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn root_stream_resolution_is_stable_without_changing_logical_identity() {
-        let session_id = SessionId::from("conversation-abc");
-        let root = SessionStreamId::for_session(&session_id).expect("root stream");
-        assert_eq!(
-            root,
-            SessionStreamId::from_key("conversation-abc").expect("same root")
-        );
-        assert_eq!(session_id.as_str(), "conversation-abc");
-        assert_eq!(
-            SessionStreamId::parse(root.to_string()).expect("UUID"),
-            root
-        );
-        assert_ne!(
-            root,
-            SessionStreamId::from_key("conversation-other").expect("other root")
-        );
-    }
-
-    #[test]
-    fn authentication_observation_contains_attribution_without_credential_state() {
-        use crate::principal::{AuthMethod, AuthenticatedIdentity, Principal};
-        let identity = AuthenticatedIdentity::shared_operator(AuthMethod::SharedOperator)
-            .with_provider_alias("test-provider")
-            .with_mfa_verified(true)
-            .with_expires_at(123)
-            .with_revalidate_by(100)
-            .with_claims(serde_json::Map::from_iter([(
-                "private_claim".into(),
-                serde_json::json!("test"),
-            )]));
-        let value = serde_json::to_value(AuthenticationObservation::from(
-            &Principal::from_identity(&identity),
-        ))
-        .unwrap();
-        assert_eq!(value["auth_provider_alias"], "test-provider");
-        assert_eq!(value["mfa_verified"], true);
-        assert_eq!(value.as_object().unwrap().len(), 5);
-        for excluded in [
-            "claims",
-            "expires_at",
-            "revalidate_by",
-            "grants",
-            "token",
-            "id",
-        ] {
-            assert!(value.get(excluded).is_none());
-        }
-    }
-
-    #[test]
-    fn oidc_audit_uses_canonical_subjects_independently_of_provider_aliases() {
-        use crate::principal::{
-            ActorKind, AuthMethod, AuthenticatedIdentity, IdentitySubject, Principal,
-        };
-        for subject in [
-            IdentitySubject::Oidc {
-                issuer: "https://issuer.invalid".into(),
-                subject: "test-subject".into(),
-            },
-            IdentitySubject::Service {
-                issuer: "https://issuer.invalid".into(),
-                client_id: "test-client".into(),
-            },
-        ] {
-            let identity = AuthenticatedIdentity::new(subject.clone(), AuthMethod::Oidc)
-                .with_provider_alias("before");
-            let principal = Principal::from_identity(&identity);
-            let renamed = Principal::from_identity(&identity.with_provider_alias("after"));
-            assert_eq!(principal.id, renamed.id);
-            assert_eq!(principal.id, subject.principal_id());
-            let observation = AuthenticationObservation::from(&renamed);
-            assert_eq!(observation.auth_provider_alias.as_deref(), Some("after"));
-            assert_eq!(observation.trust_domain, "https://issuer.invalid");
-            assert_eq!(observation.auth_method, AuthMethod::Oidc);
-            assert_eq!(
-                observation.actor_kind,
-                if matches!(subject, IdentitySubject::Service { .. }) {
-                    ActorKind::Service
-                } else {
-                    ActorKind::Human
-                }
-            );
-            let bytes = serde_json::to_vec(&observation).unwrap();
-            assert_eq!(
-                serde_json::from_slice::<AuthenticationObservation>(&bytes).unwrap(),
-                observation
-            );
-        }
-    }
-
-    #[test]
-    fn event_kind_is_in_the_outer_envelope() {
-        let stream = SessionStreamId::new();
-        let event = SessionEvent::typed(
-            stream,
-            EventData::SessionStarted {
-                session_id: SessionId::from(stream.to_string()),
-                owning_agent: "fixture".into(),
-                capture_mode: CaptureMode::Native,
-                owner_principal_id: None,
-            },
-            EventActor::default(),
-        )
-        .expect("event");
-        let value = serde_json::to_value(&event).expect("envelope");
-        assert_eq!(value["kind"], "session_started");
-        assert!(value["body"].get("kind").is_none());
-        assert_eq!(
-            serde_json::from_value::<SessionEvent>(value.clone()).expect("round trip"),
-            event
-        );
-        let mut future = value.clone();
-        future["kind"] = serde_json::json!("future_observation");
-        future["body"]["codec_version"] = serde_json::json!(9);
-        future["body"]["extension"] = serde_json::json!({"preserve": true});
-        let decoded: SessionEvent = serde_json::from_value(future.clone()).expect("future event");
-        assert_eq!(decoded.body.raw_kind(), "future_observation");
-        assert_eq!(serde_json::to_value(decoded).expect("round trip"), future);
-        let mut duplicate = value;
-        duplicate["body"]["kind"] = serde_json::json!("session_closed");
-        assert!(serde_json::from_value::<SessionEvent>(duplicate).is_err());
-    }
-
-    #[test]
-    fn unknown_types_and_codecs_keep_their_original_body() {
-        for (kind, codec_version) in [("future_observation", 1), ("session_started", 9)] {
-            let body = serde_json::json!({
-                "codec_version": codec_version, "kind": kind,
-                "fields": {"opaque": [1, 2, 3]}, "extension": {"future": true}
-            });
-            let decoded: EventBody = serde_json::from_value(body.clone()).expect("future body");
-            assert_eq!(decoded.kind(), EventKind::Unknown);
-            assert_eq!(decoded.raw_kind(), kind);
-            assert_eq!(decoded.fields()["opaque"], serde_json::json!([1, 2, 3]));
-            assert_eq!(serde_json::to_value(&decoded).expect("round trip"), body);
-            assert!(
-                decoded.validate().is_err(),
-                "unknown bodies remain read-only"
-            );
-        }
-    }
-
-    #[test]
-    fn payload_body_is_validated() {
+    fn payload_digest_and_length_are_derived() {
         let payload = PayloadRecord::new(PayloadId::new(), "text".to_owned(), b"hello".to_vec())
             .expect("valid payload");
-        assert_eq!(payload.body, b"hello");
-        payload.validate().expect("valid payload");
-        let record = serde_json::to_value(&payload).expect("record");
-        let reference = serde_json::to_value(StoredPayloadRef::from(&payload)).expect("reference");
-        for value in [record, reference] {
-            assert!(value.get("body_digest").is_none());
-            assert!(value.get("byte_len").is_none());
-        }
+        assert_eq!(payload.byte_len, 5);
+        payload.validate().expect("digest is valid");
     }
 
     #[test]
@@ -1260,24 +948,23 @@ mod tests {
     }
 
     #[test]
-    fn request_commitment_binds_payload_metadata() {
+    fn request_commitment_binds_verified_payload_metadata_and_rejects_forged_bytes() {
         let stream = SessionStreamId::new();
         let payload =
             PayloadRecord::new(PayloadId::new(), "session.bytes/v1".into(), vec![1; 1024])
                 .expect("payload");
         let event = SessionEvent::typed(
-            stream,
+            stream.clone(),
             EventData::SessionStarted {
-                session_id: SessionId::from(stream.to_string()),
+                session_id: SessionId::new(),
                 owning_agent: "fixture".into(),
                 capture_mode: CaptureMode::Native,
-                owner_principal_id: None,
             },
             EventActor::default(),
         )
         .expect("root");
         let request = AppendRequest {
-            stream_id: stream,
+            stream_id: stream.clone(),
             expected_head: EventCursor::beginning(stream),
             idempotency_key: "fixture".into(),
             events: vec![event],
@@ -1287,21 +974,10 @@ mod tests {
         let original = request.commitment().expect("commitment");
         let mut forged = request.clone();
         forged.payloads[0].body[0] = 2;
-        assert_ne!(original, forged.commitment().expect("changed bytes"));
-        let mut split = request.clone();
-        split.payloads = vec![
-            PayloadRecord::new(PayloadId::new(), "session.bytes/v1".into(), b"ab".to_vec())
-                .expect("first"),
-            PayloadRecord::new(PayloadId::new(), "session.bytes/v1".into(), b"c".to_vec())
-                .expect("second"),
-        ];
-        let mut shifted = split.clone();
-        shifted.payloads[0].body = b"a".to_vec();
-        shifted.payloads[1].body = b"bc".to_vec();
-        assert_ne!(
-            split.commitment().expect("split"),
-            shifted.commitment().expect("shifted")
-        );
+        assert!(matches!(
+            forged.commitment(),
+            Err(ContractError::PayloadConflict(_))
+        ));
         let mut changed = request.clone();
         changed.payloads[0] = PayloadRecord::new(
             changed.payloads[0].payload_id.clone(),
@@ -1319,14 +995,14 @@ mod tests {
     fn request_commitment_excludes_backend_fields() {
         let stream = SessionStreamId::new();
         let mut event = SessionEvent::new(
-            stream,
+            stream.clone(),
             EventKind::SessionStarted,
-            serde_json::json!({"session_id":stream.to_string(),"owning_agent":"test","capture_mode":"native"}),
+            serde_json::json!({"session_id":"s","owning_agent":"test","capture_mode":"native"}),
             EventActor::default(),
         )
         .expect("event");
         let request = AppendRequest {
-            stream_id: stream,
+            stream_id: stream.clone(),
             expected_head: EventCursor::beginning(stream),
             idempotency_key: "input-1".to_owned(),
             events: vec![event.clone()],
@@ -1336,83 +1012,11 @@ mod tests {
         let first = request.commitment().expect("commitment");
         event.sequence = 99;
         event.committed_at = 42;
+        event.previous_hash = Digest::from_bytes(b"different");
         let changed = AppendRequest {
             events: vec![event],
             ..request
         };
         assert_eq!(first, changed.commitment().expect("commitment"));
-    }
-}
-
-#[cfg(test)]
-mod published_cursor_tests {
-    use super::*;
-
-    #[test]
-    fn cursor_round_trips_with_the_stream_and_advances_one_event() {
-        let stream_id = SessionStreamId(Uuid::from_u128(1));
-        let mut cursor = EventCursor::beginning(stream_id);
-        cursor
-            .advance(EventCursor {
-                stream_id,
-                sequence: 1,
-            })
-            .unwrap();
-        let wire =
-            serde_json::json!({"stream_id":"00000000-0000-0000-0000-000000000001","sequence":1});
-        assert_eq!(serde_json::to_value(cursor).unwrap(), wire);
-        assert_eq!(serde_json::from_value::<EventCursor>(wire).unwrap(), cursor);
-    }
-
-    #[test]
-    fn a_gap_duplicate_wrong_stream_or_wraparound_preserves_the_cursor() {
-        let stream_id = SessionStreamId(Uuid::from_u128(1));
-        let original = EventCursor {
-            stream_id,
-            sequence: 2,
-        };
-        for sequence in [0, 1, 2, 4] {
-            let mut cursor = original;
-            assert_eq!(
-                cursor.advance(EventCursor {
-                    stream_id,
-                    sequence
-                }),
-                Err(CursorError::Discontinuous {
-                    previous: 2,
-                    received: sequence
-                })
-            );
-            assert_eq!(cursor, original);
-        }
-        let mut cursor = original;
-        assert_eq!(
-            cursor.advance(EventCursor {
-                stream_id: SessionStreamId(Uuid::from_u128(2)),
-                sequence: 3
-            }),
-            Err(CursorError::WrongStream {
-                expected: stream_id,
-                received: SessionStreamId(Uuid::from_u128(2)),
-            })
-        );
-        assert_eq!(cursor, original);
-        let mut last = EventCursor {
-            stream_id,
-            sequence: u64::MAX - 1,
-        };
-        last.advance(EventCursor {
-            stream_id,
-            sequence: u64::MAX,
-        })
-        .unwrap();
-        assert!(last.advance(EventCursor::beginning(stream_id)).is_err());
-        assert_eq!(last.sequence, u64::MAX);
-    }
-
-    #[test]
-    fn rejects_malformed_stream_identity_on_the_wire() {
-        let wire = serde_json::json!({"stream_id":"invalid","sequence":1});
-        assert!(serde_json::from_value::<EventCursor>(wire).is_err());
     }
 }
