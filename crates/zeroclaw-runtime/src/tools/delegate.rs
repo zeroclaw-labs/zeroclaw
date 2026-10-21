@@ -1648,17 +1648,12 @@ impl DelegateTool {
         credential: Option<&str>,
     ) -> anyhow::Result<(Box<dyn ModelProvider>, String, String)> {
         if let Some(config) = config.or(self.root_config.as_deref()) {
-            let binding = self.target_binding();
-            let (provider, provider_name, model_name, _resolver) =
-                crate::agent::agent::build_session_model_provider_with_capabilities(
-                    &binding.capabilities,
-                    config,
-                    agent_name,
-                    model_provider,
-                    None,
-                    binding.principal.as_ref(),
-                )?;
-            return Ok((provider, provider_name, model_name));
+            let binding = zeroclaw_providers::factory::build_session_model_provider(
+                config,
+                model_provider,
+                None,
+            )?;
+            return Ok((binding.provider, binding.provider_ref, binding.model));
         }
         // A delegate bound to supplied capabilities resolves targets only
         // through them, and that needs the root config. Refuse rather than

@@ -92,7 +92,7 @@ impl SessionCoordinator {
     ) -> Result<(), SessionError> {
         let owner = self.clone();
         self.blocking(move || {
-            let stream = control.session_id.clone();
+            let stream = control.stream_id.clone();
             let branch = control
                 .branch_id
                 .clone()
@@ -127,7 +127,7 @@ impl SessionCoordinator {
                 ModelChangeDisposition::Rejected { reason_key, diagnostic } => {
                     let evidence=PayloadRecord::json("session.error-detail/v1", &serde_json::json!({
                         "error_key":reason_key,
-                        "detail":diagnostic.as_deref().map(str::to_owned),
+                        "detail":diagnostic.as_deref().map(privacy::classify_text),
                         "detail_unavailable_reason":if diagnostic.is_none(){Some("host_diagnostic_unavailable")}else{None},
                     })).map_err(AppendError::from)?;
                     let reference=StoredPayloadRef::from(&evidence);
@@ -155,7 +155,7 @@ impl SessionCoordinator {
                 events.push(revision);
             }
             let request = AppendRequest {
-                session_id: stream.clone(),
+                stream_id: stream.clone(),
                 expected_head: head,
                 idempotency_key: key,
                 events,

@@ -4563,15 +4563,12 @@ pub(crate) async fn assemble_owned_execution_with_capabilities(
                 "SOP step agent '{alias}' has no resolved model provider"
             ))
         })?;
-    let (model_provider, provider_name, model, _model_route_resolver) =
-        crate::agent::agent::build_session_model_provider_with_capabilities(
-            capabilities,
-            config,
-            alias,
-            &provider_ref,
-            None,
-            principal,
-        )?;
+    let zeroclaw_providers::factory::SessionModelProvider {
+        provider: model_provider,
+        provider_ref: provider_name,
+        model,
+        ..
+    } = zeroclaw_providers::factory::build_session_model_provider(config, &provider_ref, None)?;
     // The step agent's own configured temperature — the same source the
     // headless driver reads for `crate::agent::run`.
     let temperature = config

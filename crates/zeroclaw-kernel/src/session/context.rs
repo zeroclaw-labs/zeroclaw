@@ -1,6 +1,11 @@
 //! Context transforms preserve history and install a new derived projection.
 //! Handles contain a frozen source cursor and identities, never live policy.
+use super::engine::{EngineSession, decode_context_messages};
+use super::query::{PayloadSelector, SessionAccess, SessionAccessPolicy};
 use super::*;
+use futures_util::FutureExt;
+use zeroclaw_api::session_events::capture::SessionExecutionPort;
+
 use zeroclaw_api::model_provider::ChatMessage;
 use zeroclaw_api::session_events::capture::{
     ContextSnapshot, ContextTransformIntent, ContextTransformPort, ProviderAdmissionPort,
@@ -600,41 +605,13 @@ impl EngineSession {
                     event_sequence: event.sequence,
                     reference_path: path,
                 },
+                64 * 1024 * 1024,
             )
         };
         let PayloadRead::Present(context) = read(vec![0]).await? else {
             anyhow::bail!("engine context projection has been erased");
         };
         let value: serde_json::Value = serde_json::from_slice(&context.body)?;
-        if let (Some(source_id), Some(sequence)) = (
-            value
-                .get("copy_source_session_id")
-                .and_then(serde_json::Value::as_str),
-            value
-                .get("copy_source_sequence")
-                .and_then(serde_json::Value::as_u64),
-        ) {
-            let source = SessionId::parse(source_id.to_owned())?;
-            let source_branch = value
-                .get("copy_source_branch_id")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| ReadError::Corrupt("copy source branch missing".into()))?;
-            let source_branch = BranchId::parse(source_branch.to_owned())?;
-            let owner = self.owner.clone();
-            let session = self.clone();
-            let snapshot = owner
-                .clone()
-                .blocking(move || {
-                    session.resolve_copy_context(
-                        &source,
-                        sequence,
-                        &source_branch,
-                        &mut std::collections::HashSet::new(),
-                    )
-                })
-                .await?;
-            return Ok(Some(snapshot));
-        }
         let messages = if let Some(items) = value.get("message_refs") {
             let refs: Vec<MessageRef> = serde_json::from_value(items.clone())?;
             let owner = self.owner.clone();
@@ -769,20 +746,17 @@ impl EngineSession {
             )
             .await?;
         let capture = transform.provider_capture(purpose)?;
-        let (kept, messages) = super::context_summary::prepare(source);
         let result = std::panic::AssertUnwindSafe(
             zeroclaw_api::session_events::capture::scope_provider_capture(capture, async move {
-                let text = summary(messages).await?;
-                super::context_summary::validate(&text)?;
-                Ok::<String, anyhow::Error>(text)
+                summary(source).await
             }),
         )
         .catch_unwind()
         .await
         .unwrap_or_else(|_| Err(anyhow::Error::msg("summary_executor_panic")));
         match result {
-            Ok(text) => {
-                transform.complete_summary(kept, text).await?;
+            Ok(result) => {
+                transform.complete_summary(result.kept, result.text).await?;
                 self.restore_context()
                     .await?
                     .ok_or_else(|| anyhow::Error::msg("native_context_missing"))
