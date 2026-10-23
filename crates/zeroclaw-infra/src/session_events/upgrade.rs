@@ -5,7 +5,7 @@ use super::import::{LegacyImport, LegacySnapshot, TimestampedMessage, import_sna
 use super::installation::{FormatPhase, InstallationGuard, NativeBackend};
 use super::*;
 use std::collections::BTreeSet;
-use zeroclaw_api::session_events::{BranchId, SessionId, privacy};
+use zeroclaw_api::session_events::{BranchId, SessionId};
 mod acp;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
@@ -244,10 +244,6 @@ fn import_one(
             session: stream.clone(),
             stream,
             source_kind,
-            classify: |message| zeroclaw_api::model_provider::ChatMessage {
-                role: message.role.clone(),
-                content: privacy::classify_text(&message.content),
-            },
         },
         snapshot,
     )?;

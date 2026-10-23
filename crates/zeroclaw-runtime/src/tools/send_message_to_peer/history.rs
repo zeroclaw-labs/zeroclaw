@@ -113,9 +113,6 @@ impl EngineSessionAuthority for PeerAuthority {
         self.current()?;
         self.base.maintenance_binding()
     }
-    fn classify_text(&self, text: &str) -> String {
-        self.base.classify_text(text)
-    }
     fn diagnostic(&self, error: &anyhow::Error) -> Option<String> {
         self.base.diagnostic(error)
     }
