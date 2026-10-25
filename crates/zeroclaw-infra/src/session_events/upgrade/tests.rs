@@ -1,16 +1,13 @@
 use super::*;
-use crate::session_events::upgrade::fixtures::session_backend::SessionBackend;
 
 #[test]
 fn sqlite_publication_supports_fresh_reopen_and_legacy_upgrade() {
-    use crate::session_events::upgrade::fixtures::session_backend::SessionBackend;
+    use crate::session_backend::SessionBackend;
     for legacy in [false, true] {
         let directory = tempfile::tempdir().expect("directory");
         if legacy {
-            let old = crate::session_events::upgrade::fixtures::sqlite::SqliteSessionBackend::new(
-                directory.path(),
-            )
-            .expect("legacy");
+            let old =
+                crate::session_sqlite::SqliteSessionBackend::new(directory.path()).expect("legacy");
             old.append(
                 "gw_legacy",
                 &zeroclaw_api::model_provider::ChatMessage::user("retained input"),
@@ -36,7 +33,7 @@ fn sqlite_publication_supports_fresh_reopen_and_legacy_upgrade() {
                     .is_file()
             );
             assert_eq!(
-                installation::session_ids(directory.path(), NativeBackend::Sqlite)
+                installation::families(directory.path(), NativeBackend::Sqlite)
                     .expect("families")
                     .len(),
                 1
@@ -44,10 +41,7 @@ fn sqlite_publication_supports_fresh_reopen_and_legacy_upgrade() {
         }
     }
 }
-use crate::{
-    session_events::upgrade::fixtures::session_store::SessionStore,
-    session_events::upgrade::fixtures::sqlite::SqliteSessionBackend,
-};
+use crate::{session_sqlite::SqliteSessionBackend, session_store::SessionStore};
 use zeroclaw_api::{
     model_provider::ChatMessage,
     session_events::{EventData, StoredPayloadRef},

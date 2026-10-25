@@ -1038,7 +1038,6 @@ async fn interrupted_child_is_recovered_without_replay(cli: bool) {
             source
                 .open(
                     "interrupted-family".into(),
-                    "test",
                     "fixture".into(),
                     principal.clone(),
                     Arc::new(Access),
@@ -1126,7 +1125,6 @@ async fn interrupted_child_is_recovered_without_replay(cli: bool) {
             reopened
                 .open(
                     "interrupted-family".into(),
-                    "test",
                     "fixture".into(),
                     principal,
                     Arc::new(Access),
@@ -1144,21 +1142,25 @@ async fn interrupted_child_is_recovered_without_replay(cli: bool) {
                 .await
                 .is_err()
         );
-        let family = session
-            .history_reader()
-            .expect("bound history reader")
-            .current()
-            .await
-            .expect("current session")
-            .head
-            .session_id
-            .to_string();
-        let store = zeroclaw_infra::session_events::scoped::ScopedEventStore::open(
+        let family = if cli {
+            reopened
+                .families()
+                .await
+                .expect("families")
+                .into_iter()
+                .find(|family| family.starts_with("cli:"))
+                .expect("CLI family")
+        } else {
+            "interrupted-family".to_owned()
+        };
+        let store = zeroclaw_infra::session_events::family::FamilyEventStore::open(
             directory.path(),
             &family,
         )
         .expect("store");
-        let root = SessionId::parse(family.clone()).expect("root");
+        let root = EngineSessionSource::stream_id(&reopened, &family)
+            .await
+            .expect("root");
         let parent = store
             .read_page(
                 &root,

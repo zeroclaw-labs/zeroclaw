@@ -7,370 +7,7 @@ use zeroclaw_kernel::session::{EffectIntent, PermissionResolver, SessionError};
 struct Authority(AtomicBool);
 
 #[tokio::test]
-async fn temporary_copy_restores_shared_context_hides_children_and_disappears_on_close() {
-    use zeroclaw_api::session_events::capture::{
-        ChildDispatchIntent, EngineInputPart, EngineTurnInput, current_provider_admission,
-    };
-    use zeroclaw_api::session_events::{ChildExecutionMode, context_read::CopySource};
-    use zeroclaw_infra::session_events::catalog::SessionCopy;
-    for backend in ["sqlite", "jsonl"] {
-        let directory = tempfile::tempdir().expect("directory");
-        let mut config = zeroclaw_config::schema::Config {
-            data_dir: directory.path().into(),
-            ..Default::default()
-        };
-        config.channels.session_backend = backend.into();
-        let live = zeroclaw_config::live::LiveConfig::new(config);
-        let authority = Arc::new(Authority(AtomicBool::new(true)));
-        let hub = NativeSessionHub::new(live.handle());
-        let source_port = hub
-            .open(
-                "source".into(),
-                "rpc",
-                "fixture".into(),
-                PrincipalId::shared_operator(),
-                authority.clone(),
-                ContextSnapshot {
-                    messages: vec![ConversationMessage::Chat(ChatMessage::user(
-                        "shared source history",
-                    ))],
-                    history_has_trim_breadcrumb: Some(false),
-                },
-            )
-            .await
-            .expect("source");
-        let source = CopySource {
-            cursor: source_port
-                .history_reader()
-                .expect("reader")
-                .current()
-                .await
-                .expect("summary")
-                .head,
-            branch_id: BranchId::parse("branch-source").expect("branch"),
-        };
-        let id = SessionId::parse("temporary").expect("id");
-        {
-            let catalog = SessionCatalog::open(directory.path(), &hub.stores)
-                .expect("catalog")
-                .expect("native");
-            catalog
-                .commands()
-                .create_temporary(SessionCopy {
-                    session_id: &id,
-                    source: &source,
-                    creation_source: "rpc",
-                    owning_agent: "fixture",
-                })
-                .expect("temporary copy");
-        }
-        let port = hub
-            .open(
-                id.to_string(),
-                "rpc",
-                "fixture".into(),
-                PrincipalId::shared_operator(),
-                authority,
-                ContextSnapshot {
-                    messages: vec![],
-                    history_has_trim_breadcrumb: Some(false),
-                },
-            )
-            .await
-            .expect("open temporary");
-        let context = port
-            .restore_context()
-            .await
-            .expect("restore")
-            .expect("context");
-        assert!(
-            matches!(&context.messages[0], ConversationMessage::Chat(chat) if chat.content == "shared source history")
-        );
-        port.execute(
-            EngineTurnInput {
-                execution_workspace: None,
-                turn_id: TurnId::new().to_string(),
-                agent_alias: Some("fixture".into()),
-                ingress: zeroclaw_api::ingress::IngressContext::agent_direct(),
-                reply_route: None,
-                parts: vec![EngineInputPart::Text("temporary prompt".into())],
-                provider_ref: "fixture".into(),
-                model: "fixture".into(),
-            },
-            Box::pin(async {
-                let child = current_provider_admission()
-                    .expect("admission")
-                    .begin_child(ChildDispatchIntent {
-                        relation: "delegate".into(),
-                        target_agent: "child".into(),
-                        prompt: "private child".into(),
-                        execution_mode: ChildExecutionMode::Sync,
-                        task_id: None,
-                    })
-                    .await?;
-                child
-                    .execute(Box::pin(async {
-                        let visible =
-                            zeroclaw_api::session_events::capture::current_session_execution()
-                                .expect("child execution")
-                                .history_reader()
-                                .expect("child history reader")
-                                .list(20)
-                                .await?;
-                        assert_eq!(visible.len(), 1);
-                        assert_eq!(visible[0].head.session_id.as_str(), "source");
-                        Ok("temporary child result".into())
-                    }))
-                    .await?;
-                Ok("temporary output".into())
-            }),
-        )
-        .await
-        .expect("temporary turn");
-        assert_eq!(hub.sessions().await.expect("visible sessions"), ["source"]);
-        let visible = port
-            .history_reader()
-            .expect("temporary history reader")
-            .list(20)
-            .await
-            .expect("visible history sessions");
-        assert_eq!(visible.len(), 1);
-        assert_eq!(visible[0].head.session_id.as_str(), "source");
-        let catalog = SessionCatalog::open(directory.path(), &hub.stores)
-            .expect("catalog")
-            .expect("native");
-        let events = catalog
-            .store()
-            .read_page(&id, &EventCursor::beginning(id.clone()), None, 256)
-            .expect("history")
-            .events;
-        let child = events
-            .iter()
-            .find_map(|event| match &event.body.data {
-                EventData::ChildInvocationCompleted {
-                    child_terminal_cursor,
-                    ..
-                } => Some(child_terminal_cursor.session_id.clone()),
-                _ => None,
-            })
-            .expect("child");
-        drop(catalog);
-        port.close("temporary_closed").await.expect("close");
-        assert!(port.append_assistant("late output").await.is_err());
-        let catalog = SessionCatalog::open(directory.path(), &hub.stores)
-            .expect("catalog")
-            .expect("native");
-        for id in [&id, &child] {
-            assert_eq!(catalog.store().head(id).expect("head").sequence, 0);
-        }
-        drop(catalog);
-        assert!(
-            hub.describe(id.to_string())
-                .await
-                .expect("describe")
-                .is_none()
-        );
-        let context = source_port
-            .restore_context()
-            .await
-            .expect("source retained")
-            .expect("source context");
-        assert!(
-            matches!(&context.messages[0], ConversationMessage::Chat(chat) if chat.content == "shared source history")
-        );
-    }
-}
-
-#[tokio::test]
-async fn existing_fork_resumes_after_host_restart_without_copying_history() {
-    for backend in ["sqlite", "jsonl"] {
-        let directory = tempfile::tempdir().expect("directory");
-        let mut config = zeroclaw_config::schema::Config {
-            data_dir: directory.path().into(),
-            ..Default::default()
-        };
-        config.channels.session_backend = backend.into();
-        let live = zeroclaw_config::live::LiveConfig::new(config);
-        let authority = Arc::new(Authority(AtomicBool::new(true)));
-        let hub = NativeSessionHub::new(live.handle());
-        let port = hub
-            .open(
-                "branch-session".into(),
-                "rpc",
-                "fixture".into(),
-                PrincipalId::shared_operator(),
-                authority.clone(),
-                ContextSnapshot {
-                    messages: vec![ConversationMessage::Chat(ChatMessage::user("shared input"))],
-                    history_has_trim_breadcrumb: Some(false),
-                },
-            )
-            .await
-            .expect("create");
-        let cursor = port
-            .history_reader()
-            .expect("reader")
-            .current()
-            .await
-            .expect("summary")
-            .head;
-        let branch_id = BranchId::new();
-        let branch = port
-            .fork_branch(branch_id.clone(), cursor)
-            .await
-            .expect("fork");
-        branch
-            .append_assistant("fork output")
-            .await
-            .expect("branch output");
-        port.append_assistant("default output")
-            .await
-            .expect("default output");
-        drop(branch);
-        drop(port);
-        drop(hub);
-        let hub = NativeSessionHub::new(live.handle());
-        let port = hub
-            .open(
-                "branch-session".into(),
-                "rpc",
-                "fixture".into(),
-                PrincipalId::shared_operator(),
-                authority.clone(),
-                ContextSnapshot {
-                    messages: vec![],
-                    history_has_trim_breadcrumb: Some(false),
-                },
-            )
-            .await
-            .expect("reopen");
-        assert!(
-            port.branches()
-                .await
-                .expect("branches")
-                .contains(&branch_id)
-        );
-        let fork = port.resume_branch(branch_id).await.expect("resume fork");
-        let restored = fork
-            .restore_context()
-            .await
-            .expect("restore")
-            .expect("context");
-        let text = restored
-            .messages
-            .iter()
-            .filter_map(|message| match message {
-                ConversationMessage::Chat(chat) => Some(chat.content.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(text, ["shared input", "fork output"]);
-        assert!(port.resume_branch(BranchId::new()).await.is_err());
-        authority.0.store(false, Ordering::SeqCst);
-        assert!(port.branches().await.is_err());
-        assert!(fork.restore_context().await.is_err());
-    }
-}
-
-#[tokio::test]
-async fn creation_source_is_preserved_on_reopen() {
-    for backend in ["sqlite", "jsonl"] {
-        let directory = tempfile::tempdir().expect("directory");
-        let mut config = zeroclaw_config::schema::Config {
-            data_dir: directory.path().into(),
-            ..Default::default()
-        };
-        config.channels.session_backend = backend.into();
-        let live = zeroclaw_config::live::LiveConfig::new(config);
-        let authority = Arc::new(Authority(AtomicBool::new(true)));
-        let key = "project-discussion-会话-Алиса";
-        let initial = ContextSnapshot {
-            messages: vec![ConversationMessage::Chat(ChatMessage::user(
-                "retained context",
-            ))],
-            history_has_trim_breadcrumb: Some(false),
-        };
-        let hub = NativeSessionHub::new(live.handle());
-        let port = hub
-            .open(
-                key.into(),
-                "cron",
-                "fixture".into(),
-                PrincipalId::shared_operator(),
-                authority.clone(),
-                initial,
-            )
-            .await
-            .expect("create without protocol prefix");
-        let stream = SessionId::parse(key.to_owned()).expect("stream");
-        drop(port);
-        drop(hub);
-
-        let hub = NativeSessionHub::new(live.handle());
-        let port = hub
-            .open(
-                key.into(),
-                "rpc",
-                "fixture".into(),
-                PrincipalId::shared_operator(),
-                authority,
-                ContextSnapshot {
-                    messages: vec![],
-                    history_has_trim_breadcrumb: Some(false),
-                },
-            )
-            .await
-            .expect("reopen through another entrance");
-        assert_eq!(
-            SessionId::parse(key.to_owned()).expect("same stream"),
-            stream
-        );
-        assert_eq!(
-            hub.sessions().await.expect("sessions"),
-            vec![stream.to_string()]
-        );
-        let restored = port
-            .restore_context()
-            .await
-            .expect("restore")
-            .expect("context");
-        assert!(
-            matches!(&restored.messages[0], ConversationMessage::Chat(chat) if chat.content == "retained context")
-        );
-        let catalog = SessionCatalog::open(directory.path(), &Default::default())
-            .expect("catalog")
-            .expect("native store");
-        let records = catalog.query().index_records().expect("index");
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].session_id, stream);
-        assert_eq!(records[0].creation_source.as_deref(), Some("cron"));
-        let summaries = catalog
-            .query()
-            .indexed_summaries()
-            .expect("indexed summaries");
-        assert_eq!(summaries[0].1.creation_source(), Some("cron"));
-        let store = catalog.store();
-        let head = store.head(&stream).expect("head");
-        let (event, payload) =
-            zeroclaw_infra::session_events::installation::creation_source(stream.clone(), "rpc")
-                .expect("replacement source");
-        assert!(matches!(
-            store.append_batch(AppendRequest {
-                session_id: stream.clone(),
-                expected_head: head.clone(),
-                idempotency_key: format!("replace-{}", event.event_id),
-                events: vec![event],
-                payloads: vec![payload],
-                erasure_reference_commitment: None,
-            }),
-            Err(AppendError::InvalidReference(_))
-        ));
-        assert_eq!(store.head(&stream).expect("unchanged head"), head);
-    }
-}
-
-#[tokio::test]
-async fn ttl_expiry_reopens_same_family_with_history() {
+async fn ttl_successors_are_stable_empty_and_preserve_closed_history() {
     for backend in ["sqlite", "jsonl"] {
         let directory = tempfile::tempdir().expect("directory");
         let mut config = zeroclaw_config::schema::Config {
@@ -388,7 +25,6 @@ async fn ttl_expiry_reopens_same_family_with_history() {
         let port = hub
             .open(
                 "gw_expired".into(),
-                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority.clone(),
@@ -397,39 +33,14 @@ async fn ttl_expiry_reopens_same_family_with_history() {
             .await
             .expect("old session");
         drop(port);
-        assert_eq!(
-            hub.archive_stale("test", i64::MAX).await.expect("expire"),
-            1
+        assert_eq!(hub.archive_stale("gw_", i64::MAX).await.expect("expire"), 1);
+        let (first, second) = tokio::join!(
+            hub.active_family("gw_expired"),
+            hub.active_family("gw_expired")
         );
-        let resumed = hub
-            .open(
-                "gw_expired".into(),
-                "test",
-                "fixture".into(),
-                PrincipalId::shared_operator(),
-                authority.clone(),
-                ContextSnapshot {
-                    messages: vec![],
-                    history_has_trim_breadcrumb: Some(false),
-                },
-            )
-            .await
-            .expect("resume session");
-        let restored = resumed
-            .restore_context()
-            .await
-            .expect("context")
-            .expect("history");
-        assert!(
-            matches!(&restored.messages[0], ConversationMessage::Chat(chat) if chat.content == "old history")
-        );
-        assert_eq!(
-            hub.sessions().await.expect("one logical family"),
-            vec!["gw_expired"]
-        );
-        drop(resumed);
-        drop(hub);
-        let reopened = NativeSessionHub::new(live.handle());
+        let successor = first.expect("successor");
+        assert_eq!(successor, second.expect("same successor"));
+        assert_ne!(successor, "gw_expired");
         let empty = ContextSnapshot {
             messages: vec![],
             history_has_trim_breadcrumb: Some(false),
@@ -457,7 +68,61 @@ async fn ttl_expiry_reopens_same_family_with_history() {
         let query = hub
             .query(
                 "gw_expired".into(),
-                "test",
+                PrincipalId::shared_operator(),
+                authority.clone(),
+            )
+            .await
+            .expect("history")
+            .expect("old session");
+        assert!(
+            query
+                .query
+                .summary(query.stream.clone())
+                .await
+                .expect("summary")
+                .closed
+        );
+        assert_eq!(
+            query.query.messages(query.stream).await.expect("messages")[0].text,
+            "old history"
+        );
+        let stream = EngineSessionSource::stream_id(&hub, &successor)
+            .await
+            .expect("stream");
+        let store = open_event_store(directory.path(), backend).expect("store");
+        let root = store
+            .read_page(
+                &stream,
+                &EventCursor::beginning(stream.clone()),
+                None,
+                1,
+                4 * 1024 * 1024,
+            )
+            .expect("root")
+            .events
+            .remove(0);
+        let closure = store
+            .read_event(root.causation_id.as_ref().expect("predecessor link"))
+            .expect("closure")
+            .expect("event");
+        assert!(
+            matches!(closure.body.data, EventData::SessionClosed { ref reason_key } if reason_key == "session_ttl_expired")
+        );
+        drop((one, two));
+        assert_eq!(
+            hub.archive_stale("gw_", i64::MAX)
+                .await
+                .expect("expire again"),
+            1
+        );
+        let next = hub
+            .active_family("gw_expired")
+            .await
+            .expect("second generation");
+        assert_ne!(next, successor);
+        let next_port = hub
+            .open(
+                next.clone(),
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority.clone(),
@@ -478,8 +143,7 @@ async fn ttl_expiry_reopens_same_family_with_history() {
         assert!(
             reopened
                 .open(
-                    "gw_expired".into(),
-                    "test",
+                    next,
                     "fixture".into(),
                     PrincipalId::shared_operator(),
                     authority,
@@ -488,18 +152,6 @@ async fn ttl_expiry_reopens_same_family_with_history() {
                 .await
                 .is_err()
         );
-        let ordinary = reopened
-            .open(
-                "gw_resume-project".into(),
-                "test",
-                "fixture".into(),
-                PrincipalId::shared_operator(),
-                authority.clone(),
-                empty,
-            )
-            .await
-            .expect("client chosen id is ordinary");
-        drop(ordinary);
     }
 }
 
@@ -684,7 +336,6 @@ async fn upgrade_is_read_visible_and_retention_preserves_history_and_imported_ac
         let continuation = hub
             .open(
                 successor.clone(),
-                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority.clone(),
@@ -755,14 +406,14 @@ async fn upgrade_is_read_visible_and_retention_preserves_history_and_imported_ac
             .await
             .expect("active owner");
         assert_eq!(
-            hub.archive_stale("test", i64::MAX)
+            hub.archive_stale("gw_active", i64::MAX)
                 .await
                 .expect("active owner skipped"),
             0
         );
         drop(port);
         assert_eq!(
-            hub.archive_stale("test", i64::MAX)
+            hub.archive_stale("gw_active", i64::MAX)
                 .await
                 .expect("idle owner released"),
             1

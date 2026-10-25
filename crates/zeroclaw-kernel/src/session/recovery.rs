@@ -28,9 +28,9 @@ pub trait ExecutionLossVerifier: Send + Sync {
 
 impl SessionCoordinator {
     /// Recover a whole session family without replaying any external effect.
-    pub async fn recover_session(
+    pub async fn recover_family(
         self: &Arc<Self>,
-        stream: SessionId,
+        stream: SessionStreamId,
         verifier: Arc<dyn StreamExecutionLossVerifier>,
     ) -> Result<(), SessionError> {
         let recovery_key = format!("family-owner-{}", EventId::new());
@@ -54,9 +54,13 @@ impl SessionCoordinator {
                 let limit = through.clone();
                 let page = self
                     .blocking(move || {
-                        Ok(owner
-                            .store
-                            .read_page(&scope, &cursor, limit.as_ref(), 256)?)
+                        Ok(owner.store.read_page(
+                            &scope,
+                            &cursor,
+                            limit.as_ref(),
+                            256,
+                            4 * 1024 * 1024,
+                        )?)
                     })
                     .await?;
                 through = Some(page.through.clone());
@@ -66,7 +70,7 @@ impl SessionCoordinator {
                             .invocation_id
                             .as_ref()
                             .ok_or(SessionError::InvocationMismatch)?;
-                        let child = SessionId::parse(format!("child-{invocation}"))
+                        let child = SessionStreamId::parse(format!("child-{invocation}"))
                             .map_err(AppendError::from)?;
                         let child = if self.head(&child)?.sequence == 0 {
                             self.recover_requested_child(event.clone(), Arc::clone(&verifier))
@@ -75,6 +79,11 @@ impl SessionCoordinator {
                             child
                         };
                         if self.head(&child)?.sequence > 0 && visited.insert(child.clone()) {
+                            if streams.len() >= 100_000 {
+                                return Err(SessionError::InvalidAdmission(
+                                    "session family recovery limit exceeded".into(),
+                                ));
+                            }
                             streams.push(child.clone());
                             pending.push(child);
                         }

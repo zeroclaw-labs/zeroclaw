@@ -585,12 +585,12 @@ pub(crate) async fn open(
     let Some(source) = &state.native_sessions else {
         return Ok(None);
     };
-    let authority = authority(
-        state,
-        zeroclaw_api::session_events::SessionId::parse(family.to_owned())?,
-        alias,
-        subject,
-    )?;
+    // Authenticate the original scope before resolving its continuation, then
+    // bind fresh live authority to the actual execution stream.
+    authority(state, source.stream_id(family).await?, alias, subject)?;
+    let active = source.active_family(family).await?;
+    let family = active.as_str();
+    let authority = authority(state, source.stream_id(family).await?, alias, subject)?;
     Ok(Some(
         source
             .open(
@@ -686,7 +686,6 @@ pub(crate) async fn command(
     source
         .open(
             family.into(),
-            "gateway",
             descriptor.owning_agent,
             PrincipalId::shared_operator(),
             authority,

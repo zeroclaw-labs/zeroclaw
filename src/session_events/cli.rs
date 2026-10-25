@@ -5,7 +5,7 @@ use zeroclaw_api::principal::PrincipalId;
 use zeroclaw_api::session_events::capture::{EngineTurnInput, SessionExecutionPort};
 use zeroclaw_api::session_events::{
     AppendRequest, BranchId, CaptureMode, Digest, EventActor, EventCursor, EventData, EventKind,
-    PayloadRecord, SessionEvent, SessionId, StoredPayloadRef,
+    PayloadRecord, SessionEvent, SessionId, SessionStreamId, StoredPayloadRef,
 };
 use zeroclaw_infra::session_events::installation::{
     InstallationGuard, NativeBackend, creation_source,
@@ -304,7 +304,7 @@ pub async fn open_cli_session(
     if persistent {
         session
             .owner
-            .recover_session(
+            .recover_family(
                 session.authority.stream.clone(),
                 Arc::new(CliOwnershipRecovery),
             )
