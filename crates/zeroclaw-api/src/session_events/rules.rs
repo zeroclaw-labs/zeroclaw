@@ -801,7 +801,7 @@ impl HistoryIndex {
                 }
                 EventKind::SessionClosed if !matches!(&event.body.data, EventData::SessionClosed { reason_key } if reason_key == "session_ttl_expired") =>
                 {
-                    closed.insert(event.session_id.clone());
+                    closed.insert(event.stream_id.clone());
                 }
                 _ => {}
             }
