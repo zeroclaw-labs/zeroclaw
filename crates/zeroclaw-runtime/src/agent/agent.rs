@@ -2408,8 +2408,6 @@ impl Agent {
             None,
             None,
             None,
-            None,
-            CapabilityBinding::ConfigBacked,
         )
         .await
     }
@@ -2467,42 +2465,7 @@ impl Agent {
             None,
             None,
             None,
-            None,
             execution_capability,
-            CapabilityBinding::ConfigBacked,
-        )
-        .await
-    }
-
-    pub async fn from_config_with_session_cwd_and_mcp_backchannel_and_acp_sessions(
-        config: &Config,
-        agent_alias: &str,
-        session_cwd: Option<&Path>,
-        initialize_mcp: bool,
-        exclude_memory: bool,
-        acp_delivery: bool,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
-        canvas_store: Option<tools::CanvasStore>,
-        session_repository: Arc<zeroclaw_infra::session_repository::SessionRepository>,
-    ) -> Result<Self> {
-        Self::from_config_with_session_cwd_and_mcp_approval_mode(
-            config,
-            agent_alias,
-            session_cwd,
-            initialize_mcp,
-            true,
-            exclude_memory,
-            acp_delivery,
-            None,
-            sop_engine,
-            sop_audit,
-            canvas_store,
-            Some(session_repository),
-            None,
-            None,
-            None,
-            None,
             CapabilityBinding::ConfigBacked,
         )
         .await
@@ -2562,7 +2525,6 @@ impl Agent {
             sop_engine,
             sop_audit,
             canvas_store,
-            None,
             Some(live_config),
             None,
             None,
@@ -2595,71 +2557,6 @@ impl Agent {
             sop_engine,
             sop_audit,
             canvas_store,
-        )
-        .await
-    }
-
-    pub async fn from_live_config_with_session_cwd_and_mcp_backchannel_and_acp_sessions(
-        live_config: zeroclaw_config::live::LiveConfigHandle,
-        agent_alias: &str,
-        session_cwd: Option<&Path>,
-        initialize_mcp: bool,
-        exclude_memory: bool,
-        acp_delivery: bool,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
-        canvas_store: Option<tools::CanvasStore>,
-        session_repository: Arc<zeroclaw_infra::session_repository::SessionRepository>,
-    ) -> Result<Self> {
-        Self::from_live_config_with_session_cwd_and_mcp_backchannel_and_acp_sessions_with_capability(
-            live_config,
-            agent_alias,
-            session_cwd,
-            initialize_mcp,
-            exclude_memory,
-            acp_delivery,
-            sop_engine,
-            sop_audit,
-            canvas_store,
-            session_repository,
-            None,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn from_live_config_with_session_cwd_and_mcp_backchannel_and_acp_sessions_with_capability(
-        live_config: zeroclaw_config::live::LiveConfigHandle,
-        agent_alias: &str,
-        session_cwd: Option<&Path>,
-        initialize_mcp: bool,
-        exclude_memory: bool,
-        acp_delivery: bool,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
-        canvas_store: Option<tools::CanvasStore>,
-        session_repository: Arc<zeroclaw_infra::session_repository::SessionRepository>,
-        execution_capability: Option<AgentExecutionCapability>,
-    ) -> Result<Self> {
-        let config = live_config.read().clone();
-        Self::from_config_with_session_cwd_and_mcp_approval_mode(
-            &config,
-            agent_alias,
-            session_cwd,
-            initialize_mcp,
-            true,
-            exclude_memory,
-            acp_delivery,
-            None,
-            sop_engine,
-            sop_audit,
-            canvas_store,
-            Some(session_repository),
-            Some(live_config),
-            None,
-            None,
-            execution_capability,
-            CapabilityBinding::ConfigBacked,
         )
         .await
     }
@@ -2715,7 +2612,6 @@ impl Agent {
             tui_env,
             sop_engine,
             sop_audit,
-            None,
             None,
             None,
             None,
@@ -2884,90 +2780,6 @@ impl Agent {
             sop_audit,
             principal_allowed_tools,
             None,
-            acp_session_store,
-            binding,
-        )
-        .await
-    }
-
-    /// Compose an ACP backchannel agent from its session's capability sources.
-    /// The prepared memory belongs to this agent. Delegates inherit the capability
-    /// sources and resolve their target agent's memory at admission.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn from_acp_session_with_capabilities(
-        config: &Config,
-        agent_alias: &str,
-        workspace: &Path,
-        session_memory: Arc<dyn Memory>,
-        initialize_mcp: bool,
-        exclude_memory: bool,
-        capabilities: &crate::composition::RuntimeCapabilities,
-        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
-        sop_audit: Option<Arc<SopAuditLogger>>,
-        canvas: Option<tools::CanvasStore>,
-        store: Option<Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
-        live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
-        execution: Option<AgentExecutionCapability>,
-    ) -> Result<Self> {
-        Self::build_with_capabilities(
-            config,
-            agent_alias,
-            capabilities,
-            Some(session_memory),
-            CapabilityOrigin::Adapter,
-            Some(workspace),
-            initialize_mcp,
-            true,
-            exclude_memory,
-            true,
-            None,
-            sop_engine,
-            sop_audit,
-            canvas,
-            store,
-            live_config,
-            None,
-            None,
-            execution,
-        )
-        .await
-    }
-
-    /// Build an agent whose provider, memory, observer and supplied tools come
-    /// from `capabilities` rather than from config factories.
-    ///
-    /// Otherwise the same construction as [`Agent::from_config`]: the runtime
-    /// still resolves the agent's security policy, runtime adapter, model and
-    /// tool policy from `config`. The source's vector is authoritative unless
-    /// it explicitly selects native compatibility. `principal`
-    /// reaches the provider source with every provider request this agent
-    /// makes, including a later model switch.
-    pub async fn from_config_with_capabilities(
-        config: &Config,
-        agent_alias: &str,
-        capabilities: &crate::composition::RuntimeCapabilities,
-        principal: Option<&zeroclaw_api::principal::PrincipalId>,
-    ) -> Result<Self> {
-        Self::build_with_capabilities(
-            config,
-            agent_alias,
-            capabilities,
-            None,
-            CapabilityOrigin::Supplied { principal },
-            None,
-            true,
-            false,
-            false,
-            false,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
         )
         .await
     }
@@ -2997,7 +2809,6 @@ impl Agent {
             sop_audit,
             None,
             execution_capability,
-            None,
         )
         .await
     }
@@ -3016,7 +2827,6 @@ impl Agent {
         sop_audit: Option<Arc<SopAuditLogger>>,
         principal_allowed_tools: Option<Vec<String>>,
         execution_capability: Option<AgentExecutionCapability>,
-        session_repository: Option<Arc<zeroclaw_infra::session_repository::SessionRepository>>,
     ) -> Result<Self> {
         Self::from_snapshot_with_tui_env_bound(
             config,
@@ -3080,7 +2890,6 @@ impl Agent {
                 sop_engine,
                 sop_audit,
                 None,
-                session_repository,
                 Some(live_config.clone()),
                 Some(live_config),
                 principal_allowed_tools,
@@ -3111,7 +2920,6 @@ impl Agent {
         sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
         sop_audit: Option<Arc<SopAuditLogger>>,
         canvas_store: Option<tools::CanvasStore>,
-        session_repository: Option<Arc<zeroclaw_infra::session_repository::SessionRepository>>,
         live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
         live_model_config: Option<zeroclaw_config::live::LiveConfigHandle>,
         principal_allowed_tools: Option<Vec<String>>,
@@ -3298,33 +3106,37 @@ impl Agent {
             }
             supplied => supplied,
         };
-        let acp_sessions =
-            session_repository.map(|store| tools::AcpSessionReadView::new(store, agent_alias));
+
         let tui_env = tui_env.map(Arc::new);
-        let all_tools_result = match selected_recipe {
-            Some(recipe) => recipe(crate::composition::NativeRecipeInputs {
-                request: &tool_request,
-                workspace_dir: &security.workspace_dir,
-                canvas_store,
-                is_subagent_caller: false,
-                forwarded_environment: tui_env.clone(),
-                sop_engine,
-                sop_audit,
-                live_config: live_config.clone(),
-                execution_capability,
-                acp_sessions,
-            })?,
-            None => tools::supplied_registry_base()?,
-        };
-        let crate::composition::PreparedRegistry {
-            built: all_tools_result,
-            construction,
-            supplied_tail,
-        } = capabilities.prepare_registry(
-            all_tools_result,
-            construction,
-            &tool_request,
-            origin.principal(),
+        let all_tools_result = tools::all_tools_with_runtime_context(
+            Arc::new(config.clone()),
+            &security,
+            risk_profile,
+            agent_alias,
+            runtime.clone(),
+            memory.clone(),
+            composio_key,
+            composio_entity_id,
+            &config.browser,
+            &config.http_request,
+            &config.web_fetch,
+            &security.workspace_dir,
+            &config.agents,
+            agent_model_provider.and_then(|e| e.api_key.as_deref()),
+            config,
+            canvas_store,
+            false,
+            tui_env.clone(),
+            sop_engine,
+            sop_audit,
+            // Daemon-backed constructors supply the shared handle; tools that
+            // resolve config per call (plugin tools, `send_via` authority, and
+            // the A2A outbound client) must follow reloads rather than this
+            // call's `config` snapshot. `None` here would silently pin them to
+            // startup state for the Agent's whole lifetime. One-shot callers
+            // pass `None` and keep the documented snapshot fallback.
+            live_config.clone(),
+            execution_capability,
         )?;
         let skills = if construction == crate::composition::RegistryConstruction::NativeCompat {
             crate::skills::load_skills_for_agent_from_config(config, agent_alias)
@@ -13527,13 +13339,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acp_agent_session_tools_receive_the_owned_store_view() {
+    async fn acp_agent_session_tools_require_bound_execution_authority() {
         use tempfile::TempDir;
         use zeroclaw_config::schema::{
             AliasedAgentConfig, Config, ModelProviderConfig, OpenAIModelProviderConfig,
             RiskProfileConfig,
         };
-        use zeroclaw_infra::session_repository::SessionRepository;
 
         let tmp = TempDir::new().expect("temp dir");
         let data_dir = tmp.path().join("data");
@@ -13574,25 +13385,7 @@ mod tests {
             },
         );
 
-        let store = Arc::new(SessionRepository::legacy_fixture(tmp.path()).expect("ACP store"));
-        let current = "11111111-1111-4111-8111-111111111111";
-        let previous = "22222222-2222-4222-8222-222222222222";
-        store
-            .create_session(current, "test-agent", "/current", None)
-            .unwrap();
-        store
-            .create_session(previous, "test-agent", "/previous", None)
-            .unwrap();
-        store
-            .append_turn(
-                previous,
-                &[ConversationMessage::Chat(ChatMessage::assistant(
-                    "durable previous answer",
-                ))],
-            )
-            .unwrap();
-
-        let agent = Agent::from_config_with_session_cwd_and_mcp_backchannel_and_acp_sessions(
+        let agent = Agent::from_config_with_session_cwd_and_mcp_backchannel(
             &config,
             "test-agent",
             Some(&data_dir),
@@ -13602,13 +13395,12 @@ mod tests {
             None,
             None,
             None,
-            Arc::clone(&store),
         )
         .await
         .expect("ACP agent construction");
 
         let authority = crate::live_config_authority::LiveConfigAuthority::new(config);
-        let managed = Agent::from_live_config_with_session_cwd_and_mcp_backchannel_and_acp_sessions_with_capability(
+        let managed = Agent::from_live_config_with_session_cwd_and_mcp_backchannel_with_capability(
             authority.live_handle(),
             "test-agent",
             Some(&data_dir),
@@ -13618,36 +13410,30 @@ mod tests {
             None,
             None,
             None,
-            Arc::clone(&store),
             Some(authority.execution_capability()),
         )
         .await
         .expect("managed ACP agent construction");
 
+        // An ACP construction flag is not a history access grant. Reads must
+        // be authorized by the execution-scoped standard history port.
         for agent in [&agent, &managed] {
-            zeroclaw_api::TOOL_LOOP_SESSION_KEY
-                .scope(Some(current.to_string()), async {
-                    let listed = agent
-                        .execute_tool_for_test("sessions_list", serde_json::json!({}))
+            for (name, args) in [
+                ("sessions_list", serde_json::json!({})),
+                (
+                    "sessions_history",
+                    serde_json::json!({"session_id":"previous"}),
+                ),
+                ("sessions_current", serde_json::json!({})),
+            ] {
+                assert!(
+                    agent
+                        .execute_tool_for_test(name, args)
                         .await
-                        .expect("sessions_list registered")
-                        .unwrap();
-                    assert!(listed.success);
-                    assert!(listed.output.contains(current));
-                    assert!(listed.output.contains(previous));
-
-                    let history = agent
-                        .execute_tool_for_test(
-                            "sessions_history",
-                            serde_json::json!({"session_id": previous}),
-                        )
-                        .await
-                        .expect("sessions_history registered")
-                        .unwrap();
-                    assert!(history.success);
-                    assert!(history.output.contains("durable previous answer"));
-                })
-                .await;
+                        .expect("session tool registered")
+                        .is_err()
+                );
+            }
         }
 
         let _deletion = authority
@@ -21563,7 +21349,7 @@ model_provider = "custom.only"
                 let caller = zeroclaw_spawn::spawn!(async move {
                     let result = Agent::from_snapshot_with_tui_env_with_capability(
                         &config, live, "direct", None, false, true, None, None, None,
-                        None, Some(capability), None,
+                        None, Some(capability),
                     )
                     .await;
                     drop(reservation);
@@ -22102,7 +21888,7 @@ model_provider = "custom.only"
                         "direct".into(),
                         principal.clone(),
                         Arc::new(AgentHistoryAuthority {
-                            admission: live.execution_capability().admit("direct").unwrap(),
+                            admission: live.execution_capability().admit("direct").unwrap().into(),
                             actor: EventActor::Principal {
                                 principal_id: principal.0,
                             },
@@ -22327,7 +22113,7 @@ model_provider = "custom.only"
                     "direct".into(),
                     principal.clone(),
                     Arc::new(AgentHistoryAuthority {
-                        admission: live.execution_capability().admit("direct").unwrap(),
+                        admission: live.execution_capability().admit("direct").unwrap().into(),
                         actor: EventActor::Principal {
                             principal_id: principal.0,
                         },
@@ -23195,7 +22981,7 @@ model_provider = "custom.only"
                         "direct".into(),
                         principal.clone(),
                         Arc::new(AgentHistoryAuthority {
-                            admission: live.execution_capability().admit("direct").unwrap(),
+                            admission: live.execution_capability().admit("direct").unwrap().into(),
                             actor: EventActor::Principal {
                                 principal_id: principal.0,
                             },

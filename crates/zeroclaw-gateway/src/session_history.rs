@@ -385,7 +385,7 @@ pub(crate) async fn open_ingress(
         AgentExecutionCapability::from_parts(state.config.clone(), state.agent_lifecycle.clone());
     let authority = Arc::new(IngressAuthority {
         base: Arc::new(AgentHistoryAuthority {
-            admission: capability.admit(alias)?,
+            admission: capability.admit(alias)?.into(),
             actor: EventActor::System {
                 component: component.into(),
             },
@@ -549,7 +549,8 @@ pub(crate) fn authority(
         base: Arc::new(AgentHistoryAuthority {
             admission: capability
                 .admit(alias)
-                .map_err(|error| SessionError::PermissionDenied(error.to_string()))?,
+                .map_err(|error| SessionError::PermissionDenied(error.to_string()))?
+                .into(),
             actor: EventActor::Principal {
                 principal_id: PrincipalId::shared_operator().0,
             },
@@ -713,13 +714,9 @@ pub(crate) async fn list(
         if summary.closed || (running_only && !summary.running) {
             continue;
         }
-        let descriptor = source
-            .describe(family.clone())
-            .await?
-            .ok_or_else(|| anyhow::Error::msg("native_session_family_disappeared"))?;
         let timestamp =
             |millis| chrono::DateTime::from_timestamp_millis(millis).map(|time| time.to_rfc3339());
-        sessions.push(serde_json::json!({"session_id":session_id,"title":summary.title().map(str::to_owned),"creation_source":summary.creation_source(),"agent_alias":summary.owning_agent,"channel_id":summary.channel_id().map(str::to_owned),"message_count":summary.message_count,"created_at":timestamp(summary.created_at),"last_activity":timestamp(summary.last_activity),"source_cursor":summary.head}));
+        sessions.push(serde_json::json!({"session_id":family.strip_prefix("gw_").unwrap_or(&family),"session_key":family,"name":summary.title().map(str::to_owned),"agent_alias":summary.owning_agent,"channel_id":summary.channel_id().map(str::to_owned),"message_count":summary.message_count,"created_at":timestamp(summary.created_at),"last_activity":timestamp(summary.last_activity),"source_cursor":summary.head}));
     }
     verify_history_subject(&state.pairing, subject)?;
     Ok(serde_json::json!({"sessions":sessions}))
@@ -1051,6 +1048,7 @@ pub(crate) mod tests {
             .expect("json");
             assert_eq!(value["messages"][0]["content"], "historical notice");
             assert!(value["messages"][0]["message_id"].is_string());
+            assert!(value["messages"][0]["created_at"].is_string());
             assert_eq!(
                 list(&state, None, false).await.expect("list")["sessions"][0]["title"],
                 "native title"
@@ -1195,7 +1193,7 @@ pub(crate) mod tests {
         };
         use tokio_util::sync::CancellationToken;
         for backend in ["sqlite", "jsonl"] {
-            for family in ["team_alpha", "team.alpha"] {
+            for family in ["gw_team_alpha", "gw_team.alpha"] {
                 let directory = tempfile::tempdir().expect("directory");
                 let mut config = zeroclaw_config::schema::Config {
                     data_dir: directory.path().into(),
@@ -1219,7 +1217,7 @@ pub(crate) mod tests {
                     .expect("open")
                     .expect("port");
                 port.append_assistant("original").await.expect("seed");
-                let display = family;
+                let display = family.strip_prefix("gw_").expect("display");
                 let mut rx = state.event_tx.subscribe();
                 for id in [display, family] {
                     let response = crate::api::handle_api_session_message_post(
@@ -1243,7 +1241,7 @@ pub(crate) mod tests {
                         State(state.clone()),
                         HeaderMap::new(),
                         Path(id.into()),
-                        Json(serde_json::json!({"title":"renamed"})),
+                        Json(serde_json::json!({"name":"renamed"})),
                     )
                     .await
                     .into_response();

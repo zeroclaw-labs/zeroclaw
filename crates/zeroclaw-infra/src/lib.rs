@@ -29,7 +29,13 @@ macro_rules! legacy_fixture_call {
 }
 
 use std::net::SocketAddr;
+#[cfg(any(test, feature = "test-util"))]
 use std::path::Path;
+#[cfg(any(test, feature = "test-util"))]
+use std::sync::Arc;
+
+#[cfg(any(test, feature = "test-util"))]
+use crate::session_backend::SessionBackend;
 
 pub fn effective_gateway_bind_socket_addr(host: &str, port: u16) -> SocketAddr {
     parse_gateway_bind_socket_addr(host, port)
@@ -47,35 +53,61 @@ pub fn fallback_gateway_bind_socket_addr(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
-/// Data directories whose startup recovery this process has already claimed,
-/// by resolved location, so two spellings of one directory are one claim.
-static STARTUP_RECOVERY_CLAIMED: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
-> = std::sync::LazyLock::new(Default::default);
+/// Constructs pre-upgrade fixtures only. Production opens the installation's native event store.
+#[cfg(any(test, feature = "test-util"))]
+pub fn make_session_backend(
+    workspace_dir: &Path,
+    backend: &str,
+) -> std::io::Result<Arc<dyn SessionBackend>> {
+    let guard =
+        session_events::installation::InstallationGuard::acquire(&workspace_dir.join("sessions"))
+            .map_err(std::io::Error::other)?;
+    if let Err(error) = guard.require_legacy() {
+        if error.kind() != std::io::ErrorKind::PermissionDenied {
+            return Err(error);
+        }
+        // Compatibility-only consumers cannot recreate an old SQLite file.
+        // The directory reader shares the durable native writer fence; native
+        // entrances and tools read through their authorized event query port.
+        return Ok(Arc::new(session_store::SessionStore::new(workspace_dir)?));
+    }
+    match backend {
+        "jsonl" => {
+            let store = session_store::SessionStore::new(workspace_dir)?;
+            Ok(Arc::new(store))
+        }
+        "sqlite" => Ok(Arc::new(open_sqlite_with_jsonl_import(
+            workspace_dir,
+            guard,
+        )?)),
+        other => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"other": other})),
+                "Unknown session_backend ''; falling back to sqlite. \
+                 Valid values: 'sqlite' (default), 'jsonl'."
+            );
+            Ok(Arc::new(open_sqlite_with_jsonl_import(
+                workspace_dir,
+                guard,
+            )?))
+        }
+    }
+}
 
-/// Settle the session turns a previous process left marked "running" under
-/// `data_dir`, and return how many there were.
-///
-/// The caller must hold process ownership of `data_dir` and must not have
-/// admitted a turn yet. The first time a process owns a data directory is the
-/// one moment it knows no turn is running there: whoever marked them is gone.
-/// Each such turn is recorded as "error" with its history kept, and nothing
-/// is restarted.
-///
-/// It acts once per process for a directory. Every later call returns `Ok(0)`
-/// without looking, because by then a running turn may be this process's own.
-/// That holds after a failed attempt too: the error is returned once, and the
-/// turns stay as they are until the next process start.
-///
-/// Run state lives only in the SQLite store, so that store is settled whenever
-/// it exists, whichever backend is configured now: a later reload may switch
-/// to it. It is neither created nor migrated for this.
-pub fn recover_abandoned_session_turns(data_dir: &Path) -> std::io::Result<usize> {
-    let identity = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    if !STARTUP_RECOVERY_CLAIMED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(identity)
+#[cfg(any(test, feature = "test-util"))]
+fn open_sqlite_with_jsonl_import(
+    workspace_dir: &Path,
+    guard: session_events::installation::InstallationGuard,
+) -> std::io::Result<session_sqlite::SqliteSessionBackend> {
+    let backend = session_sqlite::SqliteSessionBackend::open_locked(&guard)
+        .map_err(|e| std::io::Error::other(format!("{e:#}")))?;
+    drop(guard);
+    match backend
+        .migrate_from_jsonl(workspace_dir)
+        .map_err(|e| std::io::Error::other(format!("{e:#}")))?
     {
         return Ok(0);
     }

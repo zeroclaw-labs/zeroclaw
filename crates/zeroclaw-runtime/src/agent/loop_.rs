@@ -20697,7 +20697,11 @@ Let me check the result."#;
             let stream = zeroclaw_api::session_events::SessionId::parse(family.to_owned()).unwrap();
             let principal = zeroclaw_api::principal::PrincipalId::shared_operator();
             let authority = Arc::new(AgentHistoryAuthority {
-                admission: live.execution_capability().admit("skill-agent").unwrap(),
+                admission: live
+                    .execution_capability()
+                    .admit("skill-agent")
+                    .unwrap()
+                    .into(),
                 actor: EventActor::Principal {
                     principal_id: principal.0.clone(),
                 },
@@ -21092,7 +21096,11 @@ Let me check the result."#;
                     zeroclaw_api::session_events::SessionId::parse(family.to_owned()).unwrap();
                 let principal = zeroclaw_api::principal::PrincipalId::shared_operator();
                 let authority = Arc::new(AgentHistoryAuthority {
-                    admission: live.execution_capability().admit("skill-agent").unwrap(),
+                    admission: live
+                        .execution_capability()
+                        .admit("skill-agent")
+                        .unwrap()
+                        .into(),
                     actor: EventActor::Principal {
                         principal_id: principal.0.clone(),
                     },

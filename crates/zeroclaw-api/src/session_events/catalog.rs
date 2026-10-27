@@ -97,6 +97,7 @@ pub struct SessionReducer {
     importing: bool,
     include_context: bool,
     last_activity_sequence: u64,
+    channel_sequence: u64,
     sequence: u64,
     history: projection::HistoryProjection,
     imported_messages: usize,
@@ -113,6 +114,7 @@ impl SessionReducer {
             importing: false,
             include_context,
             last_activity_sequence: 0,
+            channel_sequence: 0,
             sequence: 0,
         }
     }
@@ -270,11 +272,50 @@ impl SessionReducer {
             .map(|(field, (sequence, reference, _))| (field.as_str(), *sequence, reference))
     }
 
+    /// Channel attribution is derived from accepted ingress, without another
+    /// persisted metadata record. Unknown transports leave existing facts intact.
+    pub fn observe_ingress(&mut self, ingress: &Value) -> Result<(), ReadError> {
+        let Some(channel) = ingress.get("transport").and_then(|v| v.get("channel")) else {
+            return Ok(());
+        };
+        let (Some(kind), Some(alias)) = (
+            channel.get("kind").and_then(Value::as_str),
+            channel.get("alias").and_then(Value::as_str),
+        ) else {
+            return Ok(());
+        };
+        let state = &mut self
+            .record
+            .as_mut()
+            .ok_or_else(|| ReadError::Corrupt("session root missing".into()))?
+            .session;
+        self.channel_sequence = self.sequence;
+        state.fields.insert(
+            "channel_id".into(),
+            Value::String(if alias.is_empty() {
+                kind.into()
+            } else {
+                format!("{kind}.{alias}")
+            }),
+        );
+        state.fields.insert(
+            "sender_id".into(),
+            ingress.get("sender").cloned().unwrap_or(Value::Null),
+        );
+        Ok(())
+    }
+
     pub fn resolve_metadata(&mut self, field: &str, value: Value) -> Result<(), ReadError> {
-        let (sequence, _, _) = self
+        let (sequence, _, imported) = self
             .metadata
             .remove(field)
             .ok_or_else(|| ReadError::Corrupt("unexpected metadata resolution".into()))?;
+        if matches!(field, "channel_id" | "sender_id")
+            && self.channel_sequence != 0
+            && (imported || sequence < self.channel_sequence)
+        {
+            return Ok(());
+        }
         let state = &mut self
             .record
             .as_mut()
@@ -410,7 +451,7 @@ mod tests {
     #[test]
     fn ingress_attribution_preserves_order_and_ignores_late_legacy_metadata() {
         for explicit_override in [false, true] {
-            let stream = SessionId::new();
+            let stream = SessionStreamId::new();
             let mut reducer = SessionReducer::new(stream.clone(), false);
             reducer.apply(&root(&stream, false), None).expect("root");
             let (old, old_value) = metadata(&stream, 2, "channel_id", serde_json::json!("old"));

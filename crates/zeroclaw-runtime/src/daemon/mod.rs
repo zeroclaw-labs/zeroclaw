@@ -830,7 +830,7 @@ pub async fn run_with_authority(
         },
         |build| build(live_config_authority.live_handle()),
     );
-    source.sessions().await?;
+    source.families().await?;
     let native_sessions = Some(source);
 
     if let Some(gateway_start) = registry.take_gateway_start() {
@@ -1030,16 +1030,6 @@ pub async fn run_with_authority(
                 }
             });
         }
-        let session_backend = open_rpc_session_backend(
-            || {
-                zeroclaw_infra::make_session_backend(
-                    &config.data_dir,
-                    &config.channels.session_backend,
-                )
-            },
-            RPC_SESSION_STORE_RETRY_DELAY,
-        )
-        .await;
 
         // Wire the memory subsystem so `memory/list` and `memory/search`
         // work over RPC transports (same pattern as the gateway).
@@ -1102,7 +1092,8 @@ pub async fn run_with_authority(
             channel_generation_control: Some(channel_generation_control.clone()),
             sessions,
             native_sessions: native_sessions.clone(),
-            session_backend,
+            #[cfg(test)]
+            session_backend: None,
             memory: rpc_memory,
             // Process-global tracker shared with the gateway and channel
             // supervisor. Without this the RPC/zerocode-TUI turn path has no
@@ -1796,53 +1787,6 @@ fn settle_exit_against_channel_retirement(
          down instead so a replacement generation cannot overlap it"
     );
     Ok(DaemonExit::Shutdown)
-}
-
-/// Pause before the RPC plane's one retry of a failed session-store open.
-const RPC_SESSION_STORE_RETRY_DELAY: Duration = Duration::from_millis(250);
-
-/// Open the RPC plane's session store, retrying once.
-///
-/// Every `session/*` RPC method refuses without the store, so a failed open
-/// is reported at ERROR instead of being dropped, and retried once in case
-/// another component was creating the same fresh database at that moment.
-async fn open_rpc_session_backend<T>(
-    mut open: impl FnMut() -> std::io::Result<T>,
-    retry_delay: Duration,
-) -> Option<T> {
-    let first = match open() {
-        Ok(backend) => return Some(backend),
-        Err(error) => error,
-    };
-    ::zeroclaw_log::record!(
-        ERROR,
-        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-            .with_attrs(::serde_json::json!({ "error": format!("{first:#}") })),
-        "RPC session store failed to open; retrying once"
-    );
-    tokio::time::sleep(retry_delay).await;
-    match open() {
-        Ok(backend) => {
-            ::zeroclaw_log::record!(
-                INFO,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Success),
-                "RPC session store opened on retry"
-            );
-            Some(backend)
-        }
-        Err(error) => {
-            ::zeroclaw_log::record!(
-                ERROR,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                    .with_attrs(::serde_json::json!({ "error": format!("{error:#}") })),
-                "RPC session store unavailable after a retry; session RPC methods will refuse until the daemon restarts"
-            );
-            None
-        }
-    }
 }
 
 fn spawn_component_supervisor<F, Fut>(
@@ -3258,72 +3202,6 @@ mod tests {
             RpcDrain::Complete
         );
         release.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn rpc_session_store_open_is_retried_once_after_a_failure() {
-        let mut calls = 0;
-        let opened = open_rpc_session_backend(
-            || {
-                calls += 1;
-                if calls == 1 {
-                    Err(std::io::Error::other("database is locked"))
-                } else {
-                    Ok(calls)
-                }
-            },
-            Duration::ZERO,
-        )
-        .await;
-        assert_eq!(opened, Some(2));
-    }
-
-    #[tokio::test]
-    async fn rpc_session_store_open_gives_up_after_one_retry() {
-        let mut calls = 0;
-        let opened: Option<()> = open_rpc_session_backend(
-            || {
-                calls += 1;
-                Err(std::io::Error::other("unable to open database file"))
-            },
-            Duration::ZERO,
-        )
-        .await;
-        assert_eq!(opened, None);
-        assert_eq!(calls, 2);
-    }
-
-    #[tokio::test]
-    async fn rpc_session_store_open_is_retried_once_after_a_failure() {
-        let mut calls = 0;
-        let opened = open_rpc_session_backend(
-            || {
-                calls += 1;
-                if calls == 1 {
-                    Err(std::io::Error::other("database is locked"))
-                } else {
-                    Ok(calls)
-                }
-            },
-            Duration::ZERO,
-        )
-        .await;
-        assert_eq!(opened, Some(2));
-    }
-
-    #[tokio::test]
-    async fn rpc_session_store_open_gives_up_after_one_retry() {
-        let mut calls = 0;
-        let opened: Option<()> = open_rpc_session_backend(
-            || {
-                calls += 1;
-                Err(std::io::Error::other("unable to open database file"))
-            },
-            Duration::ZERO,
-        )
-        .await;
-        assert_eq!(opened, None);
-        assert_eq!(calls, 2);
     }
 
     #[tokio::test]

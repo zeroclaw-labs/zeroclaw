@@ -582,28 +582,37 @@ impl AcpServer {
         config: &Config,
         agent_alias: &str,
         workspace_dir: &std::path::Path,
-        policy: AcpSessionPolicy,
-    ) -> Result<(Agent, Option<Arc<dyn Memory>>)> {
-        use zeroclaw_runtime::composition::{MemoryRequest, RuntimeCapabilities};
-        let capabilities = RuntimeCapabilities::config_backed(config);
-        let memory = capabilities
-            .memory
-            .memory(&MemoryRequest {
+        enable_mcp: bool,
+    ) -> Result<Agent> {
+        if let ConfigSource::Live(live_config) = &self.config_source {
+            let execution_capability = zeroclaw_runtime::AgentExecutionCapability::from_parts(
+                live_config.clone(),
+                self.agent_lifecycle.clone(),
+            );
+            Agent::from_live_config_with_session_cwd_and_mcp_backchannel_with_capability(
+                live_config.clone(),
+                agent_alias,
+                Some(workspace_dir),
+                enable_mcp,
+                true,
+                true,
+                self.sop_engine.clone(),
+                self.sop_audit.clone(),
+                self.canvas_store.clone(),
+                Some(execution_capability),
+            )
+            .await
+        } else {
+            Agent::from_config_with_session_cwd_and_mcp_backchannel(
                 config,
                 agent_alias,
-            })
-            .await?;
-        let consolidation_memory =
-            (!policy.exclude_memory && config.memory.auto_save && memory.name() != "none")
-                .then(|| Arc::clone(&memory));
-        let live = match &self.config_source {
-            ConfigSource::Live(handle) => Some(handle.clone()),
-            ConfigSource::Standalone(_) => None,
-        };
-        let execution = live.as_ref().map(|handle| {
-            zeroclaw_runtime::AgentExecutionCapability::from_parts(
-                handle.clone(),
-                self.agent_lifecycle.clone(),
+                Some(workspace_dir),
+                enable_mcp,
+                true,
+                true,
+                self.sop_engine.clone(),
+                self.sop_audit.clone(),
+                self.canvas_store.clone(),
             )
         });
         let agent = Agent::from_acp_session_with_capabilities(
@@ -8010,7 +8019,7 @@ mod tests {
                     Arc::new(move |alias, stream| {
                         Ok(Arc::new(
                             zeroclaw_runtime::live_config_authority::AgentHistoryAuthority {
-                                admission: capability.admit(alias)?,
+                                admission: capability.admit(alias)?.into(),
                                 actor: EventActor::Principal {
                                     principal_id:
                                         zeroclaw_api::principal::PrincipalId::shared_operator().0,
