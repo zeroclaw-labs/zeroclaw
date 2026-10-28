@@ -35469,13 +35469,7 @@ api_key = "other-key"
             .expect("store");
             let stream = source.stream_id(&family).await.expect("stream");
             let events = store
-                .read_page(
-                    &stream,
-                    &EventCursor::beginning(stream.clone()),
-                    None,
-                    256,
-                    4 * 1024 * 1024,
-                )
+                .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
                 .expect("events")
                 .events;
             assert_eq!(
@@ -35757,13 +35751,7 @@ api_key = "other-key"
                     .unwrap();
                     let stream = source.stream_id(&family).await.unwrap();
                     let events = store
-                        .read_page(
-                            &stream,
-                            &EventCursor::beginning(stream.clone()),
-                            None,
-                            256,
-                            4 * 1024 * 1024,
-                        )
+                        .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
                         .unwrap()
                         .events;
                     let rejected = events

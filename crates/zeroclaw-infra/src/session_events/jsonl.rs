@@ -280,7 +280,7 @@ impl JsonlEventStore {
                 raw.extend(event);
                 raw.push(b'\n');
             }
-            if raw.len() > MAX_PAGE_BYTES {
+            if raw.len() > MAX_BATCH_BYTES {
                 return Err(AppendError::Corrupt("migration segment too large".into()));
             }
             let segment = self.write_file("segments", "jsonl", &raw)?;
@@ -389,17 +389,12 @@ impl JsonlEventStore {
         }
         let mut raw = Vec::new();
         filesystem::reader(&self.path(directory, &reference.id, extension)?)
-            .and_then(|file| file.take(limit).read_to_end(&mut raw))
+            .and_then(|mut file| file.read_to_end(&mut raw))
             .map_err(|error| {
                 AppendError::Corrupt(format!(
                     "committed {directory} file missing or unreadable: {error}"
                 ))
             })?;
-        if raw.len() as u64 != reference.byte_len || Digest::from_bytes(&raw) != reference.digest {
-            return Err(AppendError::Corrupt(format!(
-                "invalid {directory} file digest"
-            )));
-        }
         Ok(raw)
     }
     fn write_file(
@@ -603,24 +598,10 @@ impl JsonlEventStore {
                 let body = if zeroclaw_api::session_events::payloads::content_leaf(&payload.codec) {
                     None
                 } else {
-                    let file = filesystem::reader(&self.payload_path(&payload.payload_id)?)
+                    let mut file = filesystem::reader(&self.payload_path(&payload.payload_id)?)
                         .map_err(storage)?;
-                    if payload.byte_len > MAX_PAGE_BYTES as u64 {
-                        return Err(AppendError::Corrupt(
-                            "structural payload exceeds size limit".into(),
-                        ));
-                    }
                     let mut bytes = Vec::new();
-                    file.take(payload.byte_len + 1)
-                        .read_to_end(&mut bytes)
-                        .map_err(storage)?;
-                    if bytes.len() as u64 != payload.byte_len
-                        || Digest::from_bytes(&bytes) != payload.digest
-                    {
-                        return Err(AppendError::Corrupt(
-                            "structural payload integrity failure".into(),
-                        ));
-                    }
+                    file.read_to_end(&mut bytes).map_err(storage)?;
                     Some(bytes)
                 };
                 committed_payloads.push(zeroclaw_api::session_events::payloads::StoredPayload {
@@ -899,9 +880,8 @@ impl SessionEventStore for JsonlEventStore {
         after: &EventCursor,
         through: Option<&EventCursor>,
         max_events: usize,
-        max_bytes: usize,
     ) -> Result<EventPage, ReadError> {
-        validate_page_limits(max_events, max_bytes)?;
+        validate_page_limits(max_events)?;
         let _guard = self.lock().map_err(as_read)?;
         let snapshot = self.snapshot().map_err(as_read)?;
         let rows = snapshot.rows.get(stream_id.as_str());
@@ -983,7 +963,6 @@ impl SessionEventStore for JsonlEventStore {
             materialized,
             anchor,
             max_events,
-            max_bytes,
             has_more,
         )
     }
@@ -1070,14 +1049,7 @@ impl SessionEventStore for JsonlEventStore {
         zeroclaw_api::session_events::payloads::erasure_scope(&history, &payloads, targets)
     }
 
-    fn read_payload_bounded(
-        &self,
-        payload_id: &PayloadId,
-        max_bytes: usize,
-    ) -> Result<PayloadRead, ReadError> {
-        if max_bytes == 0 || max_bytes > MAX_PAGE_BYTES {
-            return Err(ReadError::TooLarge);
-        }
+    fn read_payload(&self, payload_id: &PayloadId) -> Result<PayloadRead, ReadError> {
         let _guard = self.lock().map_err(as_read)?;
         let snapshot = self.snapshot().map_err(as_read)?;
         let meta = snapshot
@@ -1095,25 +1067,17 @@ impl SessionEventStore for JsonlEventStore {
             PayloadDisposition::Redacted => return Ok(PayloadRead::Redacted),
             PayloadDisposition::Present => {}
         }
-        if meta.byte_len > max_bytes as u64 {
-            return Err(ReadError::TooLarge);
-        }
-        let file = filesystem::reader(&self.payload_path(payload_id).map_err(as_read)?).map_err(
-            |error| {
+        let mut file = filesystem::reader(&self.payload_path(payload_id).map_err(as_read)?)
+            .map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     ReadError::PayloadMissing(payload_id.to_string())
                 } else {
                     ReadError::StorageUnavailable(error.to_string())
                 }
-            },
-        )?;
+            })?;
         let mut body = Vec::new();
-        file.take(max_bytes as u64 + 1)
-            .read_to_end(&mut body)
+        file.read_to_end(&mut body)
             .map_err(|error| ReadError::StorageUnavailable(error.to_string()))?;
-        if body.len() > max_bytes {
-            return Err(ReadError::TooLarge);
-        }
         let record = PayloadRecord {
             payload_id: payload_id.clone(),
             codec: meta.codec.clone(),
