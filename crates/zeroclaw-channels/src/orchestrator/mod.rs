@@ -37549,13 +37549,7 @@ api_key = "other-key"
                 let stream = zeroclaw_api::session_events::SessionId::parse(family.to_owned())
                     .expect("stream");
                 let events = store
-                    .read_page(
-                        &stream,
-                        &EventCursor::beginning(stream.clone()),
-                        None,
-                        256,
-                        4 * 1024 * 1024,
-                    )
+                    .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
                     .expect("events")
                     .events;
                 let count = |kind| {
@@ -37640,13 +37634,7 @@ api_key = "other-key"
                 let stream = zeroclaw_api::session_events::SessionId::parse(family.to_owned())
                     .expect("stream");
                 let events = store
-                    .read_page(
-                        &stream,
-                        &EventCursor::beginning(stream.clone()),
-                        None,
-                        256,
-                        4 * 1024 * 1024,
-                    )
+                    .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
                     .expect("events")
                     .events;
                 let count = |kind| {
