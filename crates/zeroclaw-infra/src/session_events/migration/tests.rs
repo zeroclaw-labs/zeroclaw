@@ -321,7 +321,7 @@ fn migration_preserves_future_event_bytes_and_its_explicit_payload_references() 
     let prior = parse_event(raw_root).expect("root");
     event.previous_hash = hash_raw(&prior.previous_hash, raw_root);
     let mut value = serde_json::to_value(&event).expect("json");
-    value["body"]["kind"] = serde_json::json!("future_observation");
+    value["kind"] = serde_json::json!("future_observation");
     value["body"]["fields"]["future_extension"] =
         serde_json::json!({"preserve":"opaque spacing and extension"});
     // Noncanonical formatting is deliberate: transfer must not reserialize.
