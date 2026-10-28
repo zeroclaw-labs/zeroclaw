@@ -573,7 +573,78 @@ fn acp_registration_completes_an_existing_native_root_with_exact_owner_once() {
                 "/workspace",
                 Some("owner"),
             )
-            .expect("idempotent reopen");
+            .unwrap();
+        assert_eq!(
+            page.events
+                .iter()
+                .filter(|event| matches!(
+                    event.body.data,
+                    EventData::ContextProjectionCreated { .. }
+                ))
+                .count(),
+            1
+        );
+        assert!(page.events.iter().any(|event| event.event_id == context_id));
+        let mut recovered = 0;
+        let mut history_chunks = 0;
+        let mut identities = std::collections::HashSet::new();
+        let mut context_reused = false;
+        for event in &page.events {
+            if let EventData::LegacyHistoryImported {
+                source_kind,
+                import_receipt_ref,
+                ..
+            } = &event.body.data
+                && source_kind == "legacy-acp-observations"
+            {
+                let body: serde_json::Value = serde_json::from_slice(
+                    &context_read::present(store.as_ref(), import_receipt_ref)
+                        .unwrap()
+                        .body,
+                )
+                .unwrap();
+                if body["phase"] == "context" {
+                    assert_eq!(body["items"].as_array().unwrap().len(), 2);
+                    for item in body["items"].as_array().unwrap() {
+                        let reference: StoredPayloadRef =
+                            serde_json::from_value(item["conversation_ref"].clone()).unwrap();
+                        assert!(identities.contains(&(
+                            reference.payload_id,
+                            item["item_index"].as_u64().unwrap()
+                        )));
+                    }
+                    context_reused = true;
+                    continue;
+                }
+                assert_eq!(body["phase"], "history");
+                for item in body["items"].as_array().unwrap() {
+                    let reference: StoredPayloadRef =
+                        serde_json::from_value(item["conversation_ref"].clone()).unwrap();
+                    assert!(
+                        identities
+                            .insert((reference.payload_id, item["item_index"].as_u64().unwrap()))
+                    );
+                }
+                let reference: StoredPayloadRef =
+                    serde_json::from_value(body["items"][0]["conversation_ref"].clone()).unwrap();
+                let rows: Vec<ConversationMessage> = serde_json::from_slice(
+                    &context_read::present(store.as_ref(), &reference)
+                        .unwrap()
+                        .body,
+                )
+                .unwrap();
+                assert_eq!(
+                    serde_json::to_value(&rows).unwrap(),
+                    serde_json::to_value(&old_history[recovered..recovered + rows.len()]).unwrap()
+                );
+                recovered += rows.len();
+                history_chunks += 1;
+            }
+        }
+        assert_eq!(recovered, old_history.len());
+        assert_eq!(identities.len(), old_history.len());
+        assert!(history_chunks > 1);
+        assert!(context_reused);
         assert!(!directory.path().join("sessions/acp-sessions.db").exists());
     }
 }

@@ -978,7 +978,6 @@ mod tests {
                     sequence: 1,
                 },
                 event_ids: vec![EventId::new()],
-                head_hash: Digest::zero(),
             })
         }
     }

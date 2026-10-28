@@ -405,22 +405,21 @@ Migration keeps the original event bytes and follows explicit raw references.
 SQLite stores canonical event bytes and payloads in one immediate transaction.
 Sequence and event ID columns are checked against those bytes. WAL durability,
 head comparison and immutable append receipts determine committed visibility.
-Erasure disposition and cold append admission verify the complete stored hash
-chain in the same transaction before deriving decisions. External changes
-invalidate the hot append cache; a forged middle event cannot authorize an
-append or hide content behind a fabricated erasure observation.
+Erasure disposition and cold append admission derive decisions from committed
+events in the same transaction. Recovery uses transaction boundaries, ordered
+sequences and published roots. Events and payloads have no content hash chain,
+stored digest or stored byte length; payload references contain their identity
+and codec. Manual changes outside the program are not a tamper-detection surface.
 
 Both backends apply the shared 64 MiB batch budget to payloads and the final
 committed event encoding, including assigned sequence fields and JSONL
-framing. An oversized batch publishes neither history nor a receipt.
-Reads have no byte budget or total-history count cap. Event pages retain their
-per-request limit of 1 through 10,000 events, and message/search pages retain
-their own per-page limits. Payload reads return the complete stored body.
+framing. An oversized batch publishes neither history nor a receipt. Successful
+append cannot create an event larger than the bounded reader can consume.
 
 JSONL publishes immutable batch segments and commits through an atomic root
 manifest. Files and directories are synchronized before returning a receipt.
-Staging or orphan files do not become history. A missing committed segment,
-payload or invalid digest is an error, never an empty or truncated conversation.
+Staging or orphan files do not become history. A missing committed segment or
+payload is an error, never an empty or truncated conversation.
 Disposable indexes are reconstructed from committed facts and do not own state.
 The native writer currently requires Unix directory synchronization. On other
 platforms publication fails explicitly instead of reporting an unproven durable
@@ -641,19 +640,3 @@ installation ownership lock. Operators must apply their retention policy to
 all copies and exports before claiming installation-wide content removal.
 Append request commitments identify retries, and migration commitments identify
 the transferred snapshot; neither forms a content-integrity chain.
-
-Session relationships use the same canonical identity model. A child agent gets a
-new `session_id` and starts with `DerivedSessionStarted`, causally linked to the
-parent child request. A same-session fork keeps the `session_id` and creates a
-new `branch_id` with a frozen parent cursor. A copied session gets a new
-`session_id` and stores a `copy_on_write_seed` pointing to the source session
-and immutable sequence; history is resolved from that prefix until the copy
-writes its own events. A temporary session also gets a new `session_id`, reuses a
-frozen context through the same copy-on-write seed, and is marked
-`session_kind=temporary`. It is hidden from the session list. Closing it removes
-its event stream and payloads that are no longer shared; startup cleanup removes
-temporary sessions left by a dead process. Durable sessions cannot use a
-temporary session as their source. Copies and child-agent sessions have ordinary
-session-list rows; forks are branches within one session, selected by `branch_id`.
-Existing branches can be enumerated and resumed after restart using
-`branches` and `resume_branch`, with current authorization checked on use.
