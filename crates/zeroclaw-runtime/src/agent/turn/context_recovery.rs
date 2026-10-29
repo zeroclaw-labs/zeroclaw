@@ -330,8 +330,18 @@ mod tests {
             ChatMessage::assistant("old reply"),
             ChatMessage::user(format!("{preamble}current request")),
             ChatMessage::assistant("current progress"),
-            ChatMessage::assistant(crate::agent::loop_::build_native_assistant_history("", &[call], Some("private reasoning"))),
-            ChatMessage { role: "tool".into(), content: serde_json::json!({"tool_call_id": "listing-call", "content": "/tmp/listed-image.png"}).to_string() },
+            crate::agent::loop_::build_native_assistant_history(
+                "",
+                &[call],
+                Some("private reasoning"),
+            ),
+            ChatMessage::tool_result(zeroclaw_api::model_provider::ToolResultMessage {
+                tool_call_id: "listing-call".into(),
+                tool_name: "glob_search".into(),
+                success: Some(true),
+                content: "/tmp/listed-image.png".into(),
+                attachments: Vec::new(),
+            }),
             ChatMessage::user(genuine.clone()),
         ];
         let mut injected = Some(super::super::MemoryPreamble {
@@ -372,7 +382,26 @@ mod tests {
         assert_eq!(json.matches("private recalled memory").count(), 1);
         assert!(json.contains("genuine retry text"));
         assert!(!json.contains("private reasoning"));
-        let retained = first.retained_messages;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store =
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(tmp.path())
+                .unwrap();
+        store
+            .create_session("typed-trim", "agent", "/tmp", None)
+            .unwrap();
+        store
+            .persist_retained_context_seed("typed-trim", &first.retained_messages, first.breadcrumb)
+            .unwrap();
+        drop(store);
+        let store =
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(tmp.path())
+                .unwrap();
+        let retained = store
+            .load_session("typed-trim")
+            .unwrap()
+            .unwrap()
+            .retained_context
+            .unwrap();
         assert!(retained.iter().any(|message| {
             match message {
                 zeroclaw_api::model_provider::ConversationMessage::AssistantToolCalls {

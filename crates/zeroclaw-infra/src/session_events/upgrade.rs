@@ -12,7 +12,6 @@ mod acp;
 pub mod fixtures;
 pub(crate) mod legacy_acp;
 pub(super) mod legacy_media;
-pub(crate) mod readers;
 
 pub fn upgrade_installation(
     data_dir: &Path,

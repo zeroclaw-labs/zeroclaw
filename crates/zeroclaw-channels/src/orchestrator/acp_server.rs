@@ -2547,7 +2547,7 @@ impl AcpServer {
         };
         let (prompt, native_parts) = if native.is_some() {
             match Self::prepare_prompt_history(params, &session_id) {
-                Ok(prepared) => prepared,
+                Ok((text, parts)) => (ChatMessage::user(text), parts),
                 Err(error) => {
                     self.remove_cancel_token(&session_id);
                     return Err(error);
@@ -2589,7 +2589,7 @@ impl AcpServer {
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Start).with_category(::zeroclaw_log::EventCategory::Channel)
                 .with_attrs(::serde_json::json!({
-                    "prompt_len": prompt.len(),
+                    "prompt_len": prompt.content.len(),
                 })),
             "ACP session/prompt turn starting"
         );
@@ -2744,7 +2744,7 @@ impl AcpServer {
                     // agent's own authoritative post-turn history, so the trim
                     // is reflected durably too; otherwise append the delta, so
                     // any earlier content only durable storage still
-                    // remembers (e.g. a degraded-away attachment marker) is
+                    // remembers (e.g. a degraded-away attachment reference) is
                     // preserved.
                     let _ =
                         if session.agent.history_trim_generation() != history_trim_generation_before_turn {
@@ -2869,7 +2869,7 @@ impl AcpServer {
                             // Not the full authoritative history: the
                             // pre-degrade delta this turn produced, so
                             // existing durable content (which may itself hold
-                            // an earlier degraded-away attachment marker)
+                            // an earlier degraded-away attachment reference)
                             // stays untouched.
                             Self::append_transcript(
                                 persist_store,
@@ -3515,7 +3515,7 @@ impl AcpServer {
     /// A failed turn is the run of messages ending at the durable failure
     /// sentinel and beginning at the turn-opening user prompt that started it.
     /// The opening prompt is found with the shared turn-opening predicate, so
-    /// a prompt-mode `[Tool results]` carrier between the prompt and the
+    /// a text-protocol tool-result carrier between the prompt and the
     /// failure does not cut the span short and leave the prompt's attachment
     /// in the seed. Recognition is structural (`is_failure_sentinel`), so a
     /// transcript persisted under one locale degrades correctly after a
@@ -3923,7 +3923,7 @@ impl AcpServer {
     fn materialize_history_parts(
         parts: &[zeroclaw_api::session_events::capture::EngineInputPart],
         workspace: Option<&Path>,
-    ) -> anyhow::Result<String> {
+    ) -> anyhow::Result<ChatMessage> {
         use base64::Engine as _;
         use zeroclaw_api::session_events::capture::EngineInputPart;
         let mut total = 0usize;
@@ -3946,6 +3946,7 @@ impl AcpServer {
             }
         }
         let mut text = Vec::new();
+        let mut attachments = Vec::new();
         for part in parts {
             match part {
                 EngineInputPart::Text(value) => text.push(value.clone()),
@@ -3982,13 +3983,16 @@ impl AcpServer {
                         );
                         anyhow::Error::msg(diagnostic)
                     })?;
-                    text.push(materialized.marker);
+                    attachments.push(materialized.reference);
                 }
                 EngineInputPart::Opaque { .. } => {}
             }
         }
-        anyhow::ensure!(!text.is_empty(), "ACP prompt contains no supported content");
-        Ok(text.join("\n\n"))
+        anyhow::ensure!(
+            !text.is_empty() || !attachments.is_empty(),
+            "ACP prompt contains no supported content"
+        );
+        Ok(ChatMessage::user(text.join("\n\n")).with_attachments(attachments))
     }
 
     /// Freeze the incoming parts without filesystem effects. Registration
@@ -4106,109 +4110,13 @@ impl AcpServer {
     fn materialize_prompt(
         params: &Value,
         workspace_dir: Option<&Path>,
-    ) -> std::result::Result<String, RpcError> {
-        match params.get("prompt") {
-            Some(Value::String(s)) => Ok(s.clone()),
-            Some(Value::Array(arr)) => {
-                // Stage: validate every embedded blob (decode + size cap) before
-                // writing any, so an invalid later part cannot leave earlier parts
-                // already materialized in uploads/.
-                let mut total = 0usize;
-                for part in arr {
-                    let resource = Self::prompt_resource(part);
-                    if let Some(blob) = resource
-                        .as_deref()
-                        .and_then(|res| res.get("blob"))
-                        .and_then(|v| v.as_str())
-                    {
-                        if workspace_dir.is_none() {
-                            return Err(RpcError {
-                                code: INVALID_PARAMS,
-                                message: "resource.blob requires an active session workspace"
-                                    .to_string(),
-                                data: None,
-                            });
-                        }
-                        let bytes =
-                            acp_embedded::decode_embedded_blob(blob).map_err(|e| RpcError {
-                                code: INVALID_PARAMS,
-                                message: e.0,
-                                data: None,
-                            })?;
-                        total = total.saturating_add(bytes.len());
-                        if total > 20 * 1024 * 1024 {
-                            return Err(RpcError {
-                                code: INVALID_PARAMS,
-                                message: "ACP attachments exceed request byte limit".into(),
-                                data: None,
-                            });
-                        }
-                    }
-                }
-
-                let mut joined = String::new();
-                for part in arr {
-                    let mut added = false;
-                    if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-                        if !joined.is_empty() {
-                            joined.push_str("\n\n");
-                        }
-                        joined.push_str(text);
-                        added = true;
-                    }
-                    // Support ACP resource blocks for @-notation file attachments
-                    // (clients send {"type":"resource","resource":{"uri":"...","text":"..."}})
-                    // and embedded binary context via `resource.blob` (base64).
-                    if let Some(res) = Self::prompt_resource(part) {
-                        if let Some(text) = res.get("text").and_then(|v| v.as_str()) {
-                            if added || !joined.is_empty() {
-                                joined.push_str("\n\n");
-                            }
-                            joined.push_str(text);
-                            added = true;
-                        }
-                        if let Some(blob) = res.get("blob").and_then(|v| v.as_str()) {
-                            let Some(ws) = workspace_dir else {
-                                return Err(RpcError {
-                                    code: INVALID_PARAMS,
-                                    message: "resource.blob requires an active session workspace"
-                                        .to_string(),
-                                    data: None,
-                                });
-                            };
-                            let uri = res.get("uri").and_then(|v| v.as_str());
-                            let mime = res.get("mimeType").and_then(|v| v.as_str());
-                            let materialized =
-                                acp_embedded::materialize_resource_blob(ws, uri, mime, blob)
-                                    .map_err(|e| RpcError {
-                                        code: INVALID_PARAMS,
-                                        message: e.0,
-                                        data: None,
-                                    })?;
-                            if added || !joined.is_empty() {
-                                joined.push_str("\n\n");
-                            }
-                            joined.push_str(&materialized.marker);
-                        }
-                    }
-                }
-                if joined.is_empty() {
-                    return Err(RpcError {
-                        code: INVALID_PARAMS,
-                        message: "Parameter 'prompt' array must contain at least one text part"
-                            .to_string(),
-                        data: None,
-                    });
-                }
-                Ok(joined)
-            }
-            _ => Err(RpcError {
-                code: INVALID_PARAMS,
-                message: "Missing required parameter: prompt (must be string or array of parts)"
-                    .to_string(),
-                data: None,
-            }),
-        }
+    ) -> std::result::Result<ChatMessage, RpcError> {
+        let (_, parts) = Self::prepare_prompt_history(params, "materialize")?;
+        Self::materialize_history_parts(&parts, workspace_dir).map_err(|error| RpcError {
+            code: INVALID_PARAMS,
+            message: error.to_string(),
+            data: None,
+        })
     }
 
     async fn handle_session_stop(&self, params: &Value) -> RpcResult {
@@ -5013,6 +4921,20 @@ fn history_notifications_for_message(
     msg: &ConversationMessage,
     tool_titles: &mut HashMap<String, String>,
 ) -> Vec<JsonRpcNotification> {
+    fn attachment_content(reference: &zeroclaw_api::media::AttachmentReference) -> Value {
+        let name = match reference.kind {
+            zeroclaw_api::media::AttachmentKind::Image => "image",
+            zeroclaw_api::media::AttachmentKind::Audio => "audio",
+            zeroclaw_api::media::AttachmentKind::Video => "video",
+            zeroclaw_api::media::AttachmentKind::Document => "document",
+        };
+        serde_json::json!({
+            "type": "resource_link",
+            "uri": reference.target,
+            "name": name,
+        })
+    }
+
     match msg {
         ConversationMessage::Chat(chat) => {
             // The durable failed-turn boundary projects to its localized
@@ -5039,17 +4961,34 @@ fn history_notifications_for_message(
                 "assistant" => "agent_message_chunk",
                 _ => return vec![],
             };
-            vec![JsonRpcNotification {
-                jsonrpc: "2.0",
-                method: "session/update",
-                params: serde_json::json!({
-                    "sessionId": session_id,
-                    "update": {
-                        "sessionUpdate": update_type,
-                        "content": { "type": "text", "text": &chat.content }
-                    }
-                }),
-            }]
+            let mut notifications = Vec::new();
+            if !chat.content.is_empty() {
+                notifications.push(JsonRpcNotification {
+                    jsonrpc: "2.0",
+                    method: "session/update",
+                    params: serde_json::json!({
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": update_type,
+                            "content": { "type": "text", "text": &chat.content }
+                        }
+                    }),
+                });
+            }
+            for attachment in &chat.attachments {
+                notifications.push(JsonRpcNotification {
+                    jsonrpc: "2.0",
+                    method: "session/update",
+                    params: serde_json::json!({
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": update_type,
+                            "content": attachment_content(attachment)
+                        }
+                    }),
+                });
+            }
+            notifications
         }
         ConversationMessage::AssistantToolCalls {
             text, tool_calls, ..
@@ -5105,29 +5044,29 @@ fn history_notifications_for_message(
         ConversationMessage::ToolResults(results) => results
             .iter()
             .map(|r| {
-                let mut update = serde_json::json!({
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": &r.tool_call_id,
-                    "status": "completed",
-                    "rawOutput": &r.content,
-                    "body": &r.content,
-                    "content": [{
+                let mut content = vec![serde_json::json!({
+                    "type": "content",
+                    "content": { "type": "text", "text": &r.content }
+                })];
+                content.extend(r.attachments.iter().map(|attachment| {
+                    serde_json::json!({
                         "type": "content",
-                        "content": { "type": "text", "text": &r.content }
-                    }]
-                });
-                // Restate the call's title. A completion update that omits it
-                // leaves clients that replace (rather than merge) showing the
-                // tool name in place of the command.
-                if let Some(title) = tool_titles.get(&r.tool_call_id) {
-                    update["title"] = serde_json::Value::String(title.clone());
-                }
+                        "content": attachment_content(attachment)
+                    })
+                }));
                 JsonRpcNotification {
                     jsonrpc: "2.0",
                     method: "session/update",
                     params: serde_json::json!({
                         "sessionId": session_id,
-                        "update": update
+                        "update": {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": &r.tool_call_id,
+                            "status": "completed",
+                            "rawOutput": &r.content,
+                            "body": &r.content,
+                            "content": content
+                        }
                     }),
                 }
             })
@@ -5214,6 +5153,68 @@ mod tests {
     use async_trait::async_trait;
 
     use zeroclaw_api::model_provider::ModelProvider;
+
+    /// Like `RecordingNativeProvider` but advertises vision, so historical
+    /// image markers are *retained* on the way to the provider instead of
+    /// stripped by the text-only degrade path. A request recorded here
+    /// genuinely carries whatever media the seed still contains, which makes
+    /// the failed-media regressions discriminate: a resent rejected image
+    /// shows up as a typed image attachment, a degraded one as the omission
+    /// note only.
+    struct RecordingVisionProvider {
+        requests: Arc<parking_lot::Mutex<Vec<Vec<ChatMessage>>>>,
+    }
+
+    impl zeroclaw_api::attribution::Attributable for RecordingVisionProvider {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "RecordingVisionProvider"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for RecordingVisionProvider {
+        fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
+            zeroclaw_api::model_provider::ProviderCapabilities {
+                native_tool_calling: true,
+                vision: true,
+                ..Default::default()
+            }
+        }
+
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("recovered".to_string())
+        }
+
+        async fn chat(
+            &self,
+            request: zeroclaw_api::model_provider::ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+            self.requests.lock().push(request.messages.to_vec());
+            Ok(zeroclaw_api::model_provider::ChatResponse {
+                output_blocks: Vec::new(),
+                text: Some("recovered".to_string()),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
 
     #[test]
     fn usage_event_has_no_acp_notification() {
@@ -6586,14 +6587,12 @@ mod tests {
                             if message.role != "tool" {
                                 return false;
                             }
-                            let Ok(value) = serde_json::from_str::<Value>(&message.content) else {
-                                return false;
-                            };
-                            value["tool_call_id"] == "tc-deliver"
-                                && value["content"].as_str().is_some_and(|content| {
-                                    content.contains("Delivered out.pdf")
-                                        && content.contains("attachment://deliver/")
-                                })
+                            message
+                                .tool_result
+                                .as_ref()
+                                .is_some_and(|result| result.tool_call_id == "tc-deliver")
+                                && message.content.contains("Delivered out.pdf")
+                                && message.content.contains("attachment://deliver/")
                         });
                         anyhow::ensure!(
                             correlated_result.is_some(),
@@ -6836,11 +6835,12 @@ mod tests {
 
         let requests = requests.lock();
         assert_eq!(requests.len(), 2, "one tool round plus one terminal round");
-        assert!(
-            requests[0]
+        assert!(requests[0].iter().any(|message| {
+            message
+                .attachments
                 .iter()
-                .any(|message| message.content.contains("[Document: in.pdf]"))
-        );
+                .any(|attachment| attachment.kind == zeroclaw_api::media::AttachmentKind::Document)
+        }));
         for request in requests.iter() {
             for message in request {
                 assert!(!message.content.contains(&inbound_b64));
@@ -6879,8 +6879,13 @@ mod tests {
             !dir.path().join("uploads").exists(),
             "capture has no filesystem effect"
         );
-        let text = AcpServer::materialize_prompt(&params, Some(dir.path())).unwrap();
-        assert!(text.contains(".jpg"));
+        let message = AcpServer::materialize_prompt(&params, Some(dir.path())).unwrap();
+        assert!(
+            message
+                .attachments
+                .iter()
+                .any(|attachment| attachment.target.ends_with(".jpg"))
+        );
         let files: Vec<_> = std::fs::read_dir(dir.path().join("uploads"))
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -6914,7 +6919,8 @@ mod tests {
         std::fs::remove_file(&uploads[0]).unwrap();
         let restored =
             AcpServer::materialize_history_parts(&parts, Some(directory.path())).unwrap();
-        assert_eq!(restored, expected);
+        assert_eq!(restored.content, expected.content);
+        assert_eq!(restored.attachments, expected.attachments);
         assert_eq!(std::fs::read(&uploads[0]).unwrap(), b"original bytes");
         std::fs::remove_file(&uploads[0]).unwrap();
         let mut unsupported = parts.clone();
@@ -6930,7 +6936,7 @@ mod tests {
     }
 
     #[test]
-    fn materialize_prompt_writes_blob_and_returns_marker() {
+    fn materialize_prompt_writes_blob_and_returns_attachment() {
         let dir = tempfile::tempdir().unwrap();
         let bytes = b"pdf-bytes";
         let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
@@ -6945,8 +6951,12 @@ mod tests {
             }]
         });
         let result = AcpServer::materialize_prompt(&params, Some(dir.path())).unwrap();
-        assert!(result.contains("[Document: a.pdf]"));
-        assert!(result.contains("uploads"));
+        assert_eq!(result.attachments.len(), 1);
+        assert_eq!(
+            result.attachments[0].kind,
+            zeroclaw_api::media::AttachmentKind::Document
+        );
+        assert!(result.attachments[0].target.contains("uploads"));
         let uploads = dir.path().join("uploads");
         assert!(uploads.exists());
         let written: Vec<_> = std::fs::read_dir(&uploads).unwrap().collect();
@@ -8451,6 +8461,42 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn session_load_restores_history_and_streams_notifications() {
+        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(cwd.path())
+                .unwrap(),
+        );
+
+        let reference = zeroclaw_api::media::AttachmentReference {
+            target: "/tmp/photo.png".into(),
+            kind: zeroclaw_api::media::AttachmentKind::Image,
+        };
+        for message in [
+            ConversationMessage::Chat(
+                ChatMessage::user("literal [IMAGE:/example]")
+                    .with_attachments(vec![reference.clone()]),
+            ),
+            ConversationMessage::ToolResults(vec![ToolResultMessage {
+                success: None,
+                attachments: Vec::new(),
+                tool_call_id: "toolu_read_1".to_string(),
+                content: "port = 8080".to_string(),
+                tool_name: "read_file".to_string(),
+            }]),
+        ] {
+            let notifications = history_notifications_for_message("session", &message);
+            let serialized = serde_json::to_value(&notifications).unwrap();
+            let encoded = serialized.to_string();
+            assert!(encoded.contains("literal [IMAGE:/example]"));
+            assert!(encoded.contains("resource_link"));
+            assert!(encoded.contains("/tmp/photo.png"));
+            assert!(!encoded.contains("[IMAGE:/tmp/photo.png]"));
+        }
+    }
+
     #[test]
     fn repair_incomplete_tool_calls_strips_unpaired_native_calls_only() {
         use zeroclaw_api::model_provider::{ConversationMessage, ToolCall, ToolResultMessage};
@@ -8476,6 +8522,8 @@ mod tests {
                 reasoning_content: None,
             }),
             seed_row(ConversationMessage::ToolResults(vec![ToolResultMessage {
+                success: None,
+                attachments: Vec::new(),
                 tool_call_id: "toolu_ok".to_string(),
                 content: "done".to_string(),
                 tool_name: "shell".to_string(),
@@ -8493,6 +8541,8 @@ mod tests {
         })];
         partial.push(seed_row(ConversationMessage::ToolResults(vec![
             ToolResultMessage {
+                success: None,
+                attachments: Vec::new(),
                 tool_call_id: "toolu_ok".to_string(),
                 content: "done".to_string(),
                 tool_name: "shell".to_string(),
@@ -8539,6 +8589,1877 @@ mod tests {
         assert_eq!(dropped.len(), 1);
         assert!(matches!(&dropped[0].0, ConversationMessage::Chat(c) if c.role == "user"));
         assert_eq!(dropped[0].1, 0);
+    }
+
+    #[tokio::test]
+    async fn restored_failed_turn_repairs_incomplete_tool_call_before_next_prompt() {
+        use zeroclaw_api::model_provider::{ConversationMessage, ToolCall};
+
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(cwd.path())
+                .unwrap(),
+        );
+        let session_id = "sess-failed-turn-incomplete-tool";
+        store
+            .create_session(
+                session_id,
+                "test-agent",
+                &cwd.path().to_string_lossy(),
+                None,
+            )
+            .unwrap();
+
+        // This is the durable shape left by a failure after the model emitted
+        // a native tool call but before its result existed.
+        store
+            .append_turn(
+                session_id,
+                &AcpServer::failed_turn_transcript(vec![
+                    ConversationMessage::Chat(ChatMessage::user("inspect the workspace")),
+                    ConversationMessage::AssistantToolCalls {
+                        text: None,
+                        tool_calls: vec![ToolCall {
+                            id: "toolu_incomplete".to_string(),
+                            name: "shell".to_string(),
+                            arguments: "{\"command\":\"pwd\"}".to_string(),
+                            extra_content: None,
+                        }],
+                        reasoning_content: None,
+                    },
+                ]),
+            )
+            .unwrap();
+
+        let server = Arc::new(AcpServer::new_with_store(
+            make_test_config(cwd.path()),
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+        server
+            .handle_session_load(&serde_json::json!({ "sessionId": session_id }))
+            .await
+            .expect("failed transcript must reload");
+
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let session = server
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .expect("loaded session must be active");
+        session
+            .lock()
+            .await
+            .agent
+            .set_model_provider(Box::new(RecordingNativeProvider {
+                requests: Arc::clone(&requests),
+            }));
+
+        let result = server
+            .handle_session_prompt(
+                &serde_json::json!({
+                    "sessionId": session_id,
+                    "prompt": "continue safely"
+                }),
+                &serde_json::json!(2),
+            )
+            .await
+            .expect("the next prompt must reach the provider");
+        assert_eq!(result["stopReason"], "end_turn");
+
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 1, "expected exactly one provider request");
+        assert!(
+            !requests[0]
+                .iter()
+                .any(|message| message.content.contains("toolu_incomplete")),
+            "provider request retained an unmatched tool call: {:?}",
+            requests[0]
+        );
+        assert!(
+            requests[0].iter().any(
+                |message| message.role == "user" && message.content.contains("continue safely")
+            ),
+            "provider request must include the post-reload prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_failure_persists_transcript_through_the_handler() {
+        use zeroclaw_api::model_provider::ConversationMessage;
+
+        // Drive a populated, non-retryable provider failure through the real
+        // `session/prompt` handler (not the `replace_transcript`/
+        // `failed_turn_transcript` helpers directly), so the `TerminalOutcome`
+        // routing and the production replace path are exercised: a regression in
+        // the handler match would surface here.
+        struct FailingProvider;
+        impl zeroclaw_api::attribution::Attributable for FailingProvider {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::Provider(
+                    zeroclaw_api::attribution::ProviderKind::Model(
+                        zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+            fn alias(&self) -> &str {
+                "FailingProvider"
+            }
+        }
+        #[async_trait::async_trait]
+        impl zeroclaw_api::model_provider::ModelProvider for FailingProvider {
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                anyhow::bail!("provider rejected the request")
+            }
+            async fn chat(
+                &self,
+                _request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+                anyhow::bail!("provider rejected the request")
+            }
+        }
+
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(cwd.path())
+                .unwrap(),
+        );
+        let server = Arc::new(AcpServer::new_with_store(
+            make_test_config(cwd.path()),
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+        let session_id = server
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        {
+            let session = server
+                .sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .cloned()
+                .expect("new session must be active");
+            session
+                .lock()
+                .await
+                .agent
+                .set_model_provider(Box::new(FailingProvider));
+        }
+
+        server
+            .handle_session_prompt(
+                &serde_json::json!({ "sessionId": session_id, "prompt": "summarize the repo" }),
+                &serde_json::json!(1),
+            )
+            .await
+            .expect_err("a non-retryable provider failure must surface as an RPC error");
+
+        // The failed turn's visible transcript (the user prompt) plus a trailing
+        // failure boundary must have been persisted via the production path.
+        let data = store
+            .load_session(&session_id)
+            .unwrap()
+            .expect("session record exists");
+        assert!(
+            data.messages.iter().any(|message| matches!(
+                message,
+                ConversationMessage::Chat(chat)
+                    if chat.role == "user" && chat.content.contains("summarize the repo")
+            )),
+            "failed turn must persist the user prompt: {:?}",
+            data.messages
+        );
+        assert!(
+            matches!(
+                data.messages.last(),
+                Some(ConversationMessage::Chat(chat)) if chat.content == FAILURE_TURN_SENTINEL
+            ),
+            "failed turn must end with the durable failure sentinel: {:?}",
+            data.messages
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_transcript_surfaces_persistence_failure() {
+        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
+
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(cwd.path())
+                .unwrap(),
+        );
+
+        // `replace_messages_and_breadcrumb` errors for a session with no
+        // record. `replace_transcript` must propagate that as `Err` so a
+        // failed/cancelled turn can surface the lost transcript instead of
+        // reporting a clean terminal result. Unlike the old append helper,
+        // an empty message list is not a special-cased no-op here: the
+        // decision to skip persistence when a turn produced no visible work
+        // belongs to the caller, before it builds the full-history payload.
+        let failed = AcpServer::replace_transcript(
+            Some(Arc::clone(&store)),
+            "no-such-session".to_string(),
+            vec![ConversationMessage::Chat(ChatMessage::user("hi"))],
+            false,
+        )
+        .await;
+        assert!(
+            failed.is_err(),
+            "a failed store replace must surface as Err, not a silent success"
+        );
+
+        let empty = AcpServer::replace_transcript(
+            Some(store),
+            "no-such-session".to_string(),
+            Vec::new(),
+            false,
+        )
+        .await;
+        assert!(
+            empty.is_err(),
+            "an unknown session must still surface Err even with an empty transcript"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_persistence_replaces_same_shape_trimmed_history() {
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionRepository::legacy_fixture(cwd.path()).unwrap());
+        let session_id = "same-shape-trim";
+        store
+            .create_session(
+                session_id,
+                "test-agent",
+                &cwd.path().to_string_lossy(),
+                None,
+            )
+            .unwrap();
+        let before = vec![
+            ConversationMessage::Chat(ChatMessage::user(
+                zeroclaw_runtime::agent::history::HISTORY_TRIM_BREADCRUMB_CANONICAL,
+            )),
+            ConversationMessage::Chat(ChatMessage::user("old request")),
+            ConversationMessage::Chat(ChatMessage::assistant("old answer")),
+        ];
+        store
+            .replace_messages_and_breadcrumb(session_id, &before, true)
+            .unwrap();
+        // A one-turn cap: the new prompt's turn displaces the old turn whole,
+        // leaving the breadcrumb and the new exchange.
+        let mut config = make_test_config(cwd.path());
+        config
+            .runtime_profiles
+            .get_mut("default")
+            .unwrap()
+            .max_history_messages = Some(1);
+        let server = Arc::new(AcpServer::new_with_store(
+            config,
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+        server
+            .handle_session_load(&serde_json::json!({"sessionId": session_id}))
+            .await
+            .unwrap();
+        let session = server
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .unwrap();
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        session
+            .lock()
+            .await
+            .agent
+            .set_model_provider(Box::new(RecordingNativeProvider { requests }));
+        server
+            .handle_session_prompt(
+                &serde_json::json!({"sessionId": session_id, "prompt": "new request"}),
+                &serde_json::json!(1),
+            )
+            .await
+            .unwrap();
+        let session = session.lock().await;
+        assert_eq!(session.agent.history().len(), before.len() + 1);
+        assert!(!session.agent.history().iter().any(|message| matches!(
+            message, ConversationMessage::Chat(chat) if chat.content == "old request"
+        )));
+        let stored = store.load_session(session_id).unwrap().unwrap();
+        assert!(stored.trim_breadcrumb);
+        assert!(!stored.messages.iter().any(|message| matches!(
+            message, ConversationMessage::Chat(chat) if chat.content == "old request" || chat.content == "old answer"
+        )));
+    }
+
+    #[tokio::test]
+    async fn session_load_persists_a_restore_time_trim_before_going_live() {
+        // An over-cap restored transcript trims in memory as soon as it is
+        // seeded (`seed_conversation_history_with_event`), before the
+        // session ever goes live. That retained projection and its
+        // corrected breadcrumb must already be durable at that point: if the
+        // process restarts or the client closes the session without another
+        // prompt, the next `session/load` must see the already-capped
+        // transcript, not the untrimmed rows that produced it.
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionRepository::legacy_fixture(cwd.path()).unwrap());
+        let session_id = "session-load-restore-trim";
+        store
+            .create_session(
+                session_id,
+                "test-agent",
+                &cwd.path().to_string_lossy(),
+                None,
+            )
+            .unwrap();
+        let over_cap = vec![
+            ConversationMessage::Chat(ChatMessage::user("turn one request")),
+            ConversationMessage::Chat(ChatMessage::assistant("turn one answer")),
+            ConversationMessage::Chat(ChatMessage::user("turn two request")),
+            ConversationMessage::Chat(ChatMessage::assistant("turn two answer")),
+            ConversationMessage::Chat(ChatMessage::user("turn three request")),
+            ConversationMessage::Chat(ChatMessage::assistant("turn three answer")),
+        ];
+        store
+            .replace_messages_and_breadcrumb(session_id, &over_cap, false)
+            .unwrap();
+
+        let mut config = make_test_config(cwd.path());
+        config
+            .runtime_profiles
+            .get_mut("default")
+            .unwrap()
+            .max_history_messages = Some(2);
+        let server = Arc::new(AcpServer::new_with_store(
+            config,
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+
+        server
+            .handle_session_load(&serde_json::json!({"sessionId": session_id}))
+            .await
+            .expect("session/load must succeed");
+
+        // No further prompt is issued: the durable record must already
+        // reflect the restore-time trim.
+        let stored = store
+            .load_session(session_id)
+            .unwrap()
+            .expect("session record must still exist");
+        assert!(
+            stored.trim_breadcrumb,
+            "restore-time trim must persist the corrected breadcrumb"
+        );
+        assert!(
+            stored.messages.len() < over_cap.len(),
+            "restore-time trim must persist the retained (capped) transcript, not the \
+             untrimmed rows it was seeded from: {:?}",
+            stored.messages
+        );
+        assert!(
+            !stored.messages.iter().any(|message| matches!(
+                message, ConversationMessage::Chat(chat) if chat.content == "turn one request"
+            )),
+            "the oldest trimmed turn must not survive in the durable store: {:?}",
+            stored.messages
+        );
+    }
+
+    #[tokio::test]
+    async fn session_resume_persists_a_restore_time_trim_before_going_live() {
+        // Same contract as `session_load_persists_a_restore_time_trim_before_going_live`
+        // but for `session/resume`, which seeds the agent's history the same
+        // way `session/load` does.
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionRepository::legacy_fixture(cwd.path()).unwrap());
+        let session_id = "session-resume-restore-trim";
+        store
+            .create_session(
+                session_id,
+                "test-agent",
+                &cwd.path().to_string_lossy(),
+                None,
+            )
+            .unwrap();
+        let over_cap = vec![
+            ConversationMessage::Chat(ChatMessage::user("turn one request")),
+            ConversationMessage::Chat(ChatMessage::assistant("turn one answer")),
+            ConversationMessage::Chat(ChatMessage::user("turn two request")),
+            ConversationMessage::Chat(ChatMessage::assistant("turn two answer")),
+            ConversationMessage::Chat(ChatMessage::user("turn three request")),
+            ConversationMessage::Chat(ChatMessage::assistant("turn three answer")),
+        ];
+        store
+            .replace_messages_and_breadcrumb(session_id, &over_cap, false)
+            .unwrap();
+
+        let mut config = make_test_config(cwd.path());
+        config
+            .runtime_profiles
+            .get_mut("default")
+            .unwrap()
+            .max_history_messages = Some(2);
+        let server = Arc::new(AcpServer::new_with_store(
+            config,
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+
+        server
+            .handle_session_resume(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("session/resume must succeed");
+
+        // No further prompt is issued: the durable record must already
+        // reflect the restore-time trim.
+        let stored = store
+            .load_session(session_id)
+            .unwrap()
+            .expect("session record must still exist");
+        assert!(
+            stored.trim_breadcrumb,
+            "restore-time trim must persist the corrected breadcrumb"
+        );
+        assert!(
+            stored.messages.len() < over_cap.len(),
+            "restore-time trim must persist the retained (capped) transcript, not the \
+             untrimmed rows it was seeded from: {:?}",
+            stored.messages
+        );
+        assert!(
+            !stored.messages.iter().any(|message| matches!(
+                message, ConversationMessage::Chat(chat) if chat.content == "turn one request"
+            )),
+            "the oldest trimmed turn must not survive in the durable store: {:?}",
+            stored.messages
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_transcript_does_not_resurrect_a_turn_the_agent_already_trimmed() {
+        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
+
+        // Simulate a prior terminal write that persisted an older turn, then a
+        // later terminal write for a turn during which the live agent had
+        // already dropped that older turn via history-trim. The durable
+        // transcript must end up matching the agent's authoritative
+        // post-trim history, not the union of both writes: a delta-append
+        // here would leave the discarded turn in the store for the next
+        // `session/load` to resurrect.
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(cwd.path())
+                .unwrap(),
+        );
+        let session_id = "sess-replace-not-append";
+        store
+            .create_session(
+                session_id,
+                "test-agent",
+                &cwd.path().to_string_lossy(),
+                None,
+            )
+            .unwrap();
+
+        let old_turn = vec![
+            ConversationMessage::Chat(ChatMessage::user("old request")),
+            ConversationMessage::Chat(ChatMessage::assistant("old answer")),
+        ];
+        AcpServer::replace_transcript(
+            Some(Arc::clone(&store)),
+            session_id.to_string(),
+            old_turn,
+            false,
+        )
+        .await
+        .expect("first terminal write must persist");
+
+        // The live agent trimmed the old turn before this next terminal write,
+        // so its authoritative history contains only the new turn plus the
+        // trim breadcrumb, never the old rows.
+        let post_trim_history = vec![
+            ConversationMessage::Chat(ChatMessage::assistant(
+                "[earlier conversation history was trimmed]",
+            )),
+            ConversationMessage::Chat(ChatMessage::user("new request")),
+            ConversationMessage::Chat(ChatMessage::assistant("new answer")),
+        ];
+        AcpServer::replace_transcript(
+            Some(Arc::clone(&store)),
+            session_id.to_string(),
+            post_trim_history,
+            true,
+        )
+        .await
+        .expect("second terminal write must persist the authoritative post-trim history");
+
+        let data = store
+            .load_session(session_id)
+            .unwrap()
+            .expect("session record must exist");
+
+        assert!(
+            !data
+                .messages
+                .iter()
+                .any(|m| matches!(m, ConversationMessage::Chat(chat) if chat.content.contains("old request") || chat.content.contains("old answer"))),
+            "the discarded turn must not survive as stale durable rows: {:?}",
+            data.messages
+        );
+        assert!(
+            data.messages
+                .iter()
+                .any(|m| matches!(m, ConversationMessage::Chat(chat) if chat.content.contains("new request"))),
+            "the retained turn must be present: {:?}",
+            data.messages
+        );
+        assert!(
+            data.trim_breadcrumb,
+            "the breadcrumb flag must be persisted together with the trimmed transcript"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_then_next_prompt_does_not_resend_interruption_marker() {
+        use std::sync::Arc as StdArc;
+
+        use tokio::sync::Notify;
+        use zeroclaw_api::model_provider::ChatMessage;
+
+        // A provider that parks inside `chat` so the first turn is in flight and
+        // can be cancelled mid-turn.
+        struct BarrierProvider {
+            entered: StdArc<Notify>,
+            release: StdArc<Notify>,
+        }
+        impl zeroclaw_api::attribution::Attributable for BarrierProvider {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::Provider(
+                    zeroclaw_api::attribution::ProviderKind::Model(
+                        zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+            fn alias(&self) -> &str {
+                "BarrierProvider"
+            }
+        }
+        #[async_trait]
+        impl zeroclaw_api::model_provider::ModelProvider for BarrierProvider {
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                Ok("done".to_string())
+            }
+            async fn chat(
+                &self,
+                _request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(zeroclaw_api::model_provider::ChatResponse {
+                    output_blocks: Vec::new(),
+                    text: Some("done".to_string()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                })
+            }
+        }
+
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(cwd.path())
+                .unwrap(),
+        );
+        let server = Arc::new(AcpServer::new_with_store(
+            make_test_config(cwd.path()),
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+        let session_id = server
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let entered = StdArc::new(Notify::new());
+        let release = StdArc::new(Notify::new());
+        {
+            let session = server
+                .sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .cloned()
+                .expect("new session must be active");
+            session
+                .lock()
+                .await
+                .agent
+                .set_model_provider(Box::new(BarrierProvider {
+                    entered: StdArc::clone(&entered),
+                    release: StdArc::clone(&release),
+                }));
+        }
+
+        // First turn: park it in the provider, then cancel it mid-turn.
+        let prompt_server = Arc::clone(&server);
+        let prompt_sid = session_id.clone();
+        let prompt = zeroclaw_spawn::spawn!(async move {
+            prompt_server
+                .handle_session_prompt(
+                    &serde_json::json!({ "sessionId": prompt_sid, "prompt": "first prompt" }),
+                    &serde_json::json!(1),
+                )
+                .await
+        });
+        entered.notified().await;
+        server
+            .handle_session_cancel(&serde_json::json!({ "sessionId": session_id }))
+            .await
+            .expect("cancel resolves");
+        release.notify_one();
+        prompt
+            .await
+            .unwrap()
+            .expect("a cancelled turn is a terminal outcome, not an error");
+
+        // Swap in a provider that records the request it receives.
+        let requests: Arc<parking_lot::Mutex<Vec<Vec<ChatMessage>>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        {
+            let session = server
+                .sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .cloned()
+                .expect("session must still be active after cancel");
+            session
+                .lock()
+                .await
+                .agent
+                .set_model_provider(Box::new(RecordingNativeProvider {
+                    requests: Arc::clone(&requests),
+                }));
+        }
+
+        // Second turn on the SAME active session must not resend the generic
+        // interruption marker to the provider.
+        server
+            .handle_session_prompt(
+                &serde_json::json!({ "sessionId": session_id, "prompt": "second prompt" }),
+                &serde_json::json!(2),
+            )
+            .await
+            .expect("the next prompt must reach the provider");
+
+        let marker = zeroclaw_runtime::i18n::get_required_cli_string("turn-interrupted-by-user");
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 1, "expected exactly one provider request");
+        assert!(
+            !requests[0].iter().any(|m| m.content == marker),
+            "the interruption marker must not be re-sent to the next provider: {:?}",
+            requests[0]
+        );
+        assert!(
+            requests[0]
+                .iter()
+                .any(|m| m.role == "user" && m.content.contains("first prompt")),
+            "the earlier user prompt should still be present (only the marker is stripped): {:?}",
+            requests[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn resumed_session_sanitizes_incomplete_call_and_cancellation_sentinel() {
+        use zeroclaw_api::model_provider::{ConversationMessage, ToolCall};
+
+        // `session/resume` seeds provider history without client replay, so it
+        // must apply the same typed restore sanitization as `session/load`: an
+        // incomplete native call and a cancellation sentinel restored here must
+        // not reach the next provider request.
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(cwd.path())
+                .unwrap(),
+        );
+        let session_id = "sess-resume-sanitize";
+        store
+            .create_session(
+                session_id,
+                "test-agent",
+                &cwd.path().to_string_lossy(),
+                None,
+            )
+            .unwrap();
+        // A failed turn left an unmatched native call...
+        store
+            .append_turn(
+                session_id,
+                &AcpServer::failed_turn_transcript(vec![
+                    ConversationMessage::Chat(ChatMessage::user("inspect the workspace")),
+                    ConversationMessage::AssistantToolCalls {
+                        text: None,
+                        tool_calls: vec![ToolCall {
+                            id: "toolu_incomplete".to_string(),
+                            name: "shell".to_string(),
+                            arguments: "{}".to_string(),
+                            extra_content: None,
+                        }],
+                        reasoning_content: None,
+                    },
+                ]),
+            )
+            .unwrap();
+        // ...and a later turn was client-cancelled (structured sentinel stored).
+        let interrupted =
+            zeroclaw_runtime::i18n::get_required_cli_string("turn-interrupted-by-user");
+        store
+            .append_turn(
+                session_id,
+                &AcpServer::cancelled_turn_transcript(vec![
+                    ConversationMessage::Chat(ChatMessage::user("do a thing")),
+                    ConversationMessage::Chat(ChatMessage::assistant(interrupted.clone())),
+                ]),
+            )
+            .unwrap();
+
+        let server = Arc::new(AcpServer::new_with_store(
+            make_test_config(cwd.path()),
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+        server
+            .handle_session_resume(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("session/resume must succeed");
+
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let session = server
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .expect("resumed session must be active");
+        session
+            .lock()
+            .await
+            .agent
+            .set_model_provider(Box::new(RecordingNativeProvider {
+                requests: Arc::clone(&requests),
+            }));
+
+        server
+            .handle_session_prompt(
+                &serde_json::json!({ "sessionId": session_id, "prompt": "continue" }),
+                &serde_json::json!(2),
+            )
+            .await
+            .expect("the next prompt must reach the provider");
+
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 1, "expected exactly one provider request");
+        for message in &requests[0] {
+            assert!(
+                !message.content.contains("toolu_incomplete")
+                    && !message.content.contains(&interrupted)
+                    && !message.content.contains(CANCELLATION_EVENT_TOOL_NAME),
+                "resumed provider history leaked an unmatched call / cancellation: {message:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_load_replays_incomplete_call_but_seeds_repaired_history() {
+        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage, ToolCall};
+
+        // The two projections are split: the failed turn's visible activity must
+        // survive reload for the client, while only provider-facing history
+        // drops the unsafe partial exchange. Repairing the replay source too
+        // would delete the tool call the user already saw.
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(cwd.path())
+                .unwrap(),
+        );
+        let session_id = "sess-replay-vs-seed";
+        store
+            .create_session(
+                session_id,
+                "test-agent",
+                &cwd.path().to_string_lossy(),
+                None,
+            )
+            .unwrap();
+        store
+            .append_turn(
+                session_id,
+                &AcpServer::failed_turn_transcript(vec![
+                    ConversationMessage::Chat(ChatMessage::user("inspect the workspace")),
+                    ConversationMessage::AssistantToolCalls {
+                        text: None,
+                        tool_calls: vec![ToolCall {
+                            id: "toolu_incomplete".to_string(),
+                            name: "shell".to_string(),
+                            arguments: "{}".to_string(),
+                            extra_content: None,
+                        }],
+                        reasoning_content: None,
+                    },
+                ]),
+            )
+            .unwrap();
+
+        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<String>(64);
+        let server = Arc::new(AcpServer::new_with_writer_and_store(
+            make_test_config(cwd.path()),
+            AcpServerConfig::default(),
+            writer_tx,
+            Arc::clone(&store),
+        ));
+        server
+            .handle_session_load(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("session/load must succeed");
+
+        let mut notifications = Vec::new();
+        while let Ok(msg) = writer_rx.try_recv() {
+            notifications.push(msg);
+        }
+        assert!(
+            notifications.iter().any(|n| n.contains("toolu_incomplete")),
+            "the client must still see the tool call the failed turn produced: {notifications:?}"
+        );
+
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let session = server
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .expect("loaded session must be active");
+        session
+            .lock()
+            .await
+            .agent
+            .set_model_provider(Box::new(RecordingNativeProvider {
+                requests: Arc::clone(&requests),
+            }));
+        server
+            .handle_session_prompt(
+                &serde_json::json!({ "sessionId": session_id, "prompt": "continue" }),
+                &serde_json::json!(2),
+            )
+            .await
+            .expect("the next prompt must reach the provider");
+
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 1, "expected exactly one provider request");
+        for message in &requests[0] {
+            assert!(
+                !message.content.contains("toolu_incomplete"),
+                "the provider seed must not carry the unmatched call: {message:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_load_replays_rejected_image_but_keeps_it_out_of_the_seed() {
+        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
+
+        // A turn whose image the provider rejected is now durable. If the seed
+        // keeps the marker, a vision-capable provider re-attaches that same
+        // image to every later prompt and the session stays broken.
+        let cwd = tempfile::tempdir().unwrap();
+        let image_path = cwd.path().join("rejected.png");
+        std::fs::write(&image_path, b"not really a png").unwrap();
+
+        let store = Arc::new(
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(cwd.path())
+                .unwrap(),
+        );
+        let session_id = "sess-rejected-image";
+        store
+            .create_session(
+                session_id,
+                "test-agent",
+                &cwd.path().to_string_lossy(),
+                None,
+            )
+            .unwrap();
+        store
+            .append_turn(
+                session_id,
+                &AcpServer::failed_turn_transcript(vec![ConversationMessage::Chat(
+                    ChatMessage::user("look at this").with_attachments(vec![
+                        zeroclaw_api::media::AttachmentReference {
+                            target: image_path.display().to_string(),
+                            kind: zeroclaw_api::media::AttachmentKind::Image,
+                        },
+                    ]),
+                )]),
+            )
+            .unwrap();
+
+        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<String>(64);
+        let server = Arc::new(AcpServer::new_with_writer_and_store(
+            make_test_config(cwd.path()),
+            AcpServerConfig::default(),
+            writer_tx,
+            Arc::clone(&store),
+        ));
+        server
+            .handle_session_load(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("session/load must succeed");
+
+        let mut notifications = Vec::new();
+        while let Ok(msg) = writer_rx.try_recv() {
+            notifications.push(msg);
+        }
+        assert!(
+            notifications.iter().any(|n| n.contains("rejected.png")),
+            "the client must still replay the attachment the user sent: {notifications:?}"
+        );
+
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let session = server
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .expect("loaded session must be active");
+        session
+            .lock()
+            .await
+            .agent
+            .set_model_provider(Box::new(RecordingNativeProvider {
+                requests: Arc::clone(&requests),
+            }));
+        server
+            .handle_session_prompt(
+                &serde_json::json!({ "sessionId": session_id, "prompt": "just text now" }),
+                &serde_json::json!(2),
+            )
+            .await
+            .expect("the next prompt must reach the provider");
+
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 1, "expected exactly one provider request");
+        for message in &requests[0] {
+            assert!(
+                !message.content.contains("rejected.png"),
+                "the rejected attachment must not be resent: {message:?}"
+            );
+        }
+        let omitted =
+            zeroclaw_runtime::i18n::get_required_cli_string("turn-failed-attachment-omitted");
+        assert!(
+            requests[0]
+                .iter()
+                .any(|message| message.content.contains(&omitted)),
+            "the seed should say an attachment was dropped, not silently lose it: {:?}",
+            requests[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn restored_failed_turn_is_recognized_across_locales() {
+        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
+
+        // A failed image turn is persisted through the production boundary and
+        // reloaded by a process that did not render its marker. Durable
+        // identity is the reserved sentinel, not the localized `[turn failed]`
+        // text, so recognition cannot depend on the locale: the provider seed
+        // omits the rejected attachment while the client replay keeps the
+        // attachment and renders the marker localized at projection time.
+        let cwd = tempfile::tempdir().unwrap();
+        let image_path = cwd.path().join("cross-locale.png");
+        std::fs::write(&image_path, valid_1x1_png()).unwrap();
+
+        let store = Arc::new(
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(cwd.path())
+                .unwrap(),
+        );
+        let session_id = "sess-cross-locale-failed-turn";
+        store
+            .create_session(
+                session_id,
+                "test-agent",
+                &cwd.path().to_string_lossy(),
+                None,
+            )
+            .unwrap();
+        store
+            .append_turn(
+                session_id,
+                &AcpServer::failed_turn_transcript(vec![ConversationMessage::Chat(
+                    ChatMessage::user("look at this").with_attachments(vec![
+                        zeroclaw_api::media::AttachmentReference {
+                            target: image_path.display().to_string(),
+                            kind: zeroclaw_api::media::AttachmentKind::Image,
+                        },
+                    ]),
+                )]),
+            )
+            .unwrap();
+
+        // The whole invariant: the durable boundary reads back as the
+        // sentinel, not as whichever rendering the active locale produces.
+        // Persisting the localized string instead would make a transcript
+        // saved under one locale unrecognizable after a restart under another.
+        let stored_marker = match store
+            .load_session(session_id)
+            .unwrap()
+            .expect("session record exists")
+            .messages
+            .pop()
+        {
+            Some(ConversationMessage::Chat(chat)) => chat.content,
+            other => panic!("expected a trailing chat message, got {other:?}"),
+        };
+        assert_eq!(
+            stored_marker, FAILURE_TURN_SENTINEL,
+            "the durable failure boundary must be the locale-independent sentinel"
+        );
+        assert_ne!(
+            stored_marker,
+            zeroclaw_runtime::i18n::get_required_cli_string("turn-failed"),
+            "the durable boundary must not be the active locale's rendering"
+        );
+
+        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<String>(64);
+        let server = Arc::new(AcpServer::new_with_writer_and_store(
+            make_test_config(cwd.path()),
+            AcpServerConfig::default(),
+            writer_tx,
+            Arc::clone(&store),
+        ));
+        server
+            .handle_session_load(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("session/load must succeed");
+
+        let mut notifications = Vec::new();
+        while let Ok(msg) = writer_rx.try_recv() {
+            notifications.push(msg);
+        }
+        let localized = zeroclaw_runtime::i18n::get_required_cli_string("turn-failed");
+        assert!(
+            notifications.iter().any(|n| n.contains("cross-locale.png")),
+            "the client must still replay the attachment the user sent: {notifications:?}"
+        );
+        assert!(
+            notifications.iter().any(|n| n.contains(&localized)),
+            "the client must see the failure marker localized at projection time: {notifications:?}"
+        );
+        assert!(
+            !notifications
+                .iter()
+                .any(|n| n.contains(FAILURE_TURN_SENTINEL)),
+            "the raw durable sentinel must never reach the client: {notifications:?}"
+        );
+
+        // Vision-capable: historical image markers are retained, not stripped,
+        // so the only way the request stays clean is the seed degradation.
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let session = server
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .expect("loaded session must be active");
+        session
+            .lock()
+            .await
+            .agent
+            .set_model_provider(Box::new(RecordingVisionProvider {
+                requests: Arc::clone(&requests),
+            }));
+        server
+            .handle_session_prompt(
+                &serde_json::json!({ "sessionId": session_id, "prompt": "just text now" }),
+                &serde_json::json!(2),
+            )
+            .await
+            .expect("the next prompt must reach the provider");
+
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 1, "expected exactly one provider request");
+        for message in &requests[0] {
+            assert!(
+                message
+                    .attachments
+                    .iter()
+                    .all(|attachment| !attachment.target.starts_with("data:image")),
+                "the rejected attachment must not be re-attached to the provider request: {message:?}"
+            );
+        }
+        let omitted =
+            zeroclaw_runtime::i18n::get_required_cli_string("turn-failed-attachment-omitted");
+        assert!(
+            requests[0]
+                .iter()
+                .any(|message| message.content.contains(&omitted)),
+            "the seed should say an attachment was dropped: {:?}",
+            requests[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_image_turn_degrades_media_on_the_active_session() {
+        use std::sync::Arc as StdArc;
+
+        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
+
+        // The restore path is not the only poisoned path. The failed turn is
+        // also the trailing span of the LIVE agent history, and a
+        // vision-capable provider retains historical image markers: without a
+        // live correction the same rejected attachment is re-attached to the
+        // very next prompt of the same still-active session. The first
+        // provider call rejects the image (non-retryable); the second prompt
+        // must go out without it while the durable transcript keeps it.
+        struct RejectingVisionProvider {
+            requests: Arc<parking_lot::Mutex<Vec<Vec<ChatMessage>>>>,
+            first_call_done: StdArc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl zeroclaw_api::attribution::Attributable for RejectingVisionProvider {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::Provider(
+                    zeroclaw_api::attribution::ProviderKind::Model(
+                        zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+
+            fn alias(&self) -> &str {
+                "RejectingVisionProvider"
+            }
+        }
+
+        #[async_trait]
+        impl ModelProvider for RejectingVisionProvider {
+            fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
+                zeroclaw_api::model_provider::ProviderCapabilities {
+                    native_tool_calling: true,
+                    vision: true,
+                    ..Default::default()
+                }
+            }
+
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                anyhow::bail!("provider rejected the request")
+            }
+
+            async fn chat(
+                &self,
+                request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+                self.requests.lock().push(request.messages.to_vec());
+                if !self
+                    .first_call_done
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    // A 4xx-shaped message classifies non-retryable, so the
+                    // first prompt fails after exactly one provider request.
+                    anyhow::bail!("400 Bad Request: provider rejected the request");
+                }
+                Ok(zeroclaw_api::model_provider::ChatResponse {
+                    output_blocks: Vec::new(),
+                    text: Some("recovered".to_string()),
+                    tool_calls: Vec::new(),
+                    usage: None,
+                    reasoning_content: None,
+                })
+            }
+        }
+
+        let cwd = tempfile::tempdir().unwrap();
+        let image_path = cwd.path().join("rejected-live.png");
+        std::fs::write(&image_path, valid_1x1_png()).unwrap();
+
+        let store = Arc::new(
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(cwd.path())
+                .unwrap(),
+        );
+        let server = Arc::new(AcpServer::new_with_store(
+            make_test_config(cwd.path()),
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+        let session_id = server
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        {
+            let session = server
+                .sessions
+                .lock()
+                .await
+                .get(&session_id)
+                .cloned()
+                .expect("new session must be active");
+            session
+                .lock()
+                .await
+                .agent
+                .set_model_provider(Box::new(RejectingVisionProvider {
+                    requests: Arc::clone(&requests),
+                    first_call_done: StdArc::new(std::sync::atomic::AtomicBool::new(false)),
+                }));
+        }
+
+        // Prompt 1: the image goes out and the provider rejects it.
+        server
+            .handle_session_prompt(
+                &serde_json::json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "look at this" }, { "type": "resource", "resource": { "uri": image_path.display().to_string(), "mimeType": "image/png", "blob": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, valid_1x1_png()) } }] }),
+                &serde_json::json!(1),
+            )
+            .await
+            .expect_err("the rejected image must fail the turn");
+
+        // Prompt 2, same active session: the rejected attachment must not be
+        // re-attached.
+        server
+            .handle_session_prompt(
+                &serde_json::json!({ "sessionId": session_id, "prompt": "just text now" }),
+                &serde_json::json!(2),
+            )
+            .await
+            .expect("the next prompt must reach the provider");
+
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 2, "both prompts reached the provider");
+        assert!(
+            requests[0].iter().any(|m| m
+                .attachments
+                .iter()
+                .any(|attachment| attachment.target.starts_with("data:image"))),
+            "precondition: the first request carried the image: {:?}",
+            requests[0]
+        );
+        for message in &requests[1] {
+            assert!(
+                message
+                    .attachments
+                    .iter()
+                    .all(|attachment| !attachment.target.starts_with("data:image")),
+                "the rejected attachment must not be re-attached to the next active request: {message:?}"
+            );
+            assert!(
+                !message.content.contains("rejected-live.png"),
+                "not even the marker text may survive into the next request: {message:?}"
+            );
+        }
+        let omitted =
+            zeroclaw_runtime::i18n::get_required_cli_string("turn-failed-attachment-omitted");
+        assert!(
+            requests[1]
+                .iter()
+                .any(|message| message.content.contains(&omitted)),
+            "the seed should say an attachment was dropped: {:?}",
+            requests[1]
+        );
+
+        // The client-visible durable transcript keeps the attachment.
+        let stored = store
+            .load_session(&session_id)
+            .unwrap()
+            .expect("session record exists");
+        assert!(
+            stored.messages.iter().any(
+                |m| matches!(m, ConversationMessage::Chat(chat) if !chat.attachments.is_empty())
+            ),
+            "the failed turn's transcript must keep the attachment for client replay: {:?}",
+            stored.messages
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_image_with_tool_result_carrier_degrades_media_on_both_paths() {
+        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage};
+
+        // Tool results do not open a user turn. Both the live and restored
+        // paths must reach the original image-bearing user message when
+        // degrading a failed turn's media.
+
+        // ── Phase A: restore path ────────────────────────────────────
+        let cwd = tempfile::tempdir().unwrap();
+        let image_path = cwd.path().join("carrier-rejected.png");
+        let file_bytes = valid_1x1_png();
+        std::fs::write(&image_path, &file_bytes).unwrap();
+
+        let store = Arc::new(
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(cwd.path())
+                .unwrap(),
+        );
+        let session_id = "sess-carrier-failed-turn";
+        store
+            .create_session(
+                session_id,
+                "test-agent",
+                &cwd.path().to_string_lossy(),
+                None,
+            )
+            .unwrap();
+        store
+            .append_turn(
+                session_id,
+                &AcpServer::failed_turn_transcript(vec![
+                    ConversationMessage::Chat(ChatMessage::user("look at this").with_attachments(
+                        vec![zeroclaw_api::media::AttachmentReference {
+                            target: image_path.display().to_string(),
+                            kind: zeroclaw_api::media::AttachmentKind::Image,
+                        }],
+                    )),
+                    ConversationMessage::Chat(ChatMessage::assistant("let me read that file")),
+                    ConversationMessage::ToolResults(vec![
+                        zeroclaw_api::model_provider::ToolResultMessage {
+                            tool_call_id: "read-file".into(),
+                            tool_name: "file_read".into(),
+                            content: String::from_utf8_lossy(&file_bytes).into_owned(),
+                            success: Some(true),
+                            attachments: vec![],
+                        },
+                    ]),
+                ]),
+            )
+            .unwrap();
+
+        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<String>(64);
+        let server = Arc::new(AcpServer::new_with_writer_and_store(
+            make_test_config(cwd.path()),
+            AcpServerConfig::default(),
+            writer_tx,
+            Arc::clone(&store),
+        ));
+        server
+            .handle_session_load(&serde_json::json!({
+                "sessionId": session_id,
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("session/load must succeed");
+
+        let mut notifications = Vec::new();
+        while let Ok(msg) = writer_rx.try_recv() {
+            notifications.push(msg);
+        }
+        assert!(
+            notifications
+                .iter()
+                .any(|n| n.contains("carrier-rejected.png")),
+            "the client must still replay the attachment: {notifications:?}"
+        );
+
+        let restore_requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        {
+            let session = server
+                .sessions
+                .lock()
+                .await
+                .get(session_id)
+                .cloned()
+                .expect("loaded session must be active");
+            session
+                .lock()
+                .await
+                .agent
+                .set_model_provider(Box::new(RecordingVisionProvider {
+                    requests: Arc::clone(&restore_requests),
+                }));
+        }
+        server
+            .handle_session_prompt(
+                &serde_json::json!({ "sessionId": session_id, "prompt": "just text now" }),
+                &serde_json::json!(2),
+            )
+            .await
+            .expect("the next prompt must reach the provider");
+
+        let omitted =
+            zeroclaw_runtime::i18n::get_required_cli_string("turn-failed-attachment-omitted");
+        {
+            let restore_requests = restore_requests.lock();
+            assert_eq!(restore_requests.len(), 1, "expected one provider request");
+            for message in &restore_requests[0] {
+                assert!(
+                    message
+                        .attachments
+                        .iter()
+                        .all(|attachment| !attachment.target.starts_with("data:image")),
+                    "the restored seed must not re-attach the rejected image past the tool carrier: {message:?}"
+                );
+            }
+            assert!(
+                restore_requests[0]
+                    .iter()
+                    .any(|message| message.content.contains(&omitted)),
+                "the restored seed should say an attachment was dropped: {:?}",
+                restore_requests[0]
+            );
+        }
+
+        // ── Phase B: live path through the real turn machinery ───────
+        // The provider advertises vision (no marker stripping) but no native
+        // tools (prompt mode). Round 0 requests a real auto-approved tool;
+        // round 1 fails non-retryably, leaving the carrier in the failed
+        // turn's history.
+        struct PromptToolVisionProvider {
+            requests: Arc<parking_lot::Mutex<Vec<Vec<ChatMessage>>>>,
+            calls: std::sync::atomic::AtomicUsize,
+            tool_call_response: String,
+        }
+
+        impl zeroclaw_api::attribution::Attributable for PromptToolVisionProvider {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::Provider(
+                    zeroclaw_api::attribution::ProviderKind::Model(
+                        zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+
+            fn alias(&self) -> &str {
+                "PromptToolVisionProvider"
+            }
+        }
+
+        #[async_trait]
+        impl ModelProvider for PromptToolVisionProvider {
+            fn capabilities(&self) -> zeroclaw_api::model_provider::ProviderCapabilities {
+                zeroclaw_api::model_provider::ProviderCapabilities {
+                    native_tool_calling: false,
+                    vision: true,
+                    ..Default::default()
+                }
+            }
+
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                anyhow::bail!("400 Bad Request: provider rejected the request")
+            }
+
+            async fn chat(
+                &self,
+                request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.requests.lock().push(request.messages.to_vec());
+                match call {
+                    0 => Ok(zeroclaw_api::model_provider::ChatResponse {
+                        output_blocks: Vec::new(),
+                        text: Some(self.tool_call_response.clone()),
+                        tool_calls: Vec::new(),
+                        usage: None,
+                        reasoning_content: None,
+                    }),
+                    1 => anyhow::bail!("400 Bad Request: provider rejected the request"),
+                    _ => Ok(zeroclaw_api::model_provider::ChatResponse {
+                        output_blocks: Vec::new(),
+                        text: Some("recovered".to_string()),
+                        tool_calls: Vec::new(),
+                        usage: None,
+                        reasoning_content: None,
+                    }),
+                }
+            }
+        }
+
+        let live_cwd = tempfile::tempdir().unwrap();
+        let live_image = live_cwd.path().join("carrier-live.png");
+        std::fs::write(&live_image, &file_bytes).unwrap();
+        let tool_call_response = format!(
+            "<tool_call>\n{{\"name\": \"file_read\", \"arguments\": {{\"path\": {}}}}}\n</tool_call>",
+            serde_json::to_string(&live_image.display().to_string())
+                .expect("a path string serializes to JSON")
+        );
+
+        let live_store = Arc::new(
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(live_cwd.path())
+                .unwrap(),
+        );
+        let live_server = Arc::new(AcpServer::new_with_store(
+            make_test_config(live_cwd.path()),
+            AcpServerConfig::default(),
+            Arc::clone(&live_store),
+        ));
+        let live_session = live_server
+            .handle_session_new(&serde_json::json!({
+                "cwd": live_cwd.path().to_string_lossy(),
+                "agentAlias": "test-agent"
+            }))
+            .await
+            .expect("session/new must succeed")["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let live_requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        {
+            let session = live_server
+                .sessions
+                .lock()
+                .await
+                .get(&live_session)
+                .cloned()
+                .expect("new session must be active");
+            session
+                .lock()
+                .await
+                .agent
+                .set_model_provider(Box::new(PromptToolVisionProvider {
+                    requests: Arc::clone(&live_requests),
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                    tool_call_response,
+                }));
+        }
+
+        // The image-bearing turn runs one prompt-mode tool round, then fails.
+        live_server
+            .handle_session_prompt(
+                &serde_json::json!({ "sessionId": live_session, "prompt": [{ "type": "text", "text": "look at this" }, { "type": "resource", "resource": { "uri": live_image.display().to_string(), "mimeType": "image/png", "blob": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &file_bytes) } }] }),
+                &serde_json::json!(1),
+            )
+            .await
+            .expect_err("the provider rejection must fail the turn");
+
+        // Precondition: the failed turn really produced the carrier shape, and
+        // the durable transcript still carries the attachment for the client.
+        let stored = live_store
+            .load_session(&live_session)
+            .unwrap()
+            .expect("session record exists");
+        assert!(
+            stored
+                .messages
+                .iter()
+                .any(|m| matches!(m, ConversationMessage::ToolResults(_))),
+            "precondition: the failed turn must contain structured tool results: {:?}",
+            stored.messages
+        );
+        assert!(
+            stored.messages.iter().any(
+                |m| matches!(m, ConversationMessage::Chat(chat) if !chat.attachments.is_empty())
+            ),
+            "the failed turn's transcript must keep the attachment for client replay: {:?}",
+            stored.messages
+        );
+
+        // The next active prompt must not re-attach the rejected image.
+        live_server
+            .handle_session_prompt(
+                &serde_json::json!({ "sessionId": live_session, "prompt": "just text now" }),
+                &serde_json::json!(2),
+            )
+            .await
+            .expect("the next prompt must reach the provider");
+
+        let live_requests = live_requests.lock();
+        assert_eq!(
+            live_requests.len(),
+            3,
+            "two requests for the failed turn (tool round + failure), one for the next prompt: {:?}",
+            live_requests.len()
+        );
+        assert!(
+            live_requests[0].iter().any(|m| m
+                .attachments
+                .iter()
+                .any(|attachment| attachment.target.starts_with("data:image"))),
+            "precondition: the first request carried the image"
+        );
+        for message in &live_requests[2] {
+            assert!(
+                message
+                    .attachments
+                    .iter()
+                    .all(|attachment| !attachment.target.starts_with("data:image")),
+                "the rejected image must not be re-attached past the tool carrier: {message:?}"
+            );
+        }
+        assert!(
+            live_requests[2]
+                .iter()
+                .any(|message| message.content.contains(&omitted)),
+            "the live seed should say an attachment was dropped: {:?}",
+            live_requests[2]
+        );
+    }
+
+    #[tokio::test]
+    async fn session_load_aligns_replay_with_repaired_trimmed_seed() {
+        use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage, ToolCall};
+
+        // The C1 witness, composed: an older failed turn (user prompt,
+        // unmatched native call, durable failure sentinel) followed by a newer
+        // complete turn, restored under a history cap that retains only the
+        // newer turn. Repair removes the unmatched call from the provider
+        // seed, so the seed and the stored transcript stop sharing row
+        // positions; replay must follow the seed's retained boundary back to
+        // the original stored row instead of skipping a scalar count of stored
+        // rows — which would replay the older failure sentinel and drift from
+        // the provider's retained history.
+
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(cwd.path())
+                .unwrap(),
+        );
+        let session_id = "sess-trim-repair-alignment";
+        store
+            .create_session(
+                session_id,
+                "test-agent",
+                &cwd.path().to_string_lossy(),
+                None,
+            )
+            .unwrap();
+        store
+            .append_turn(
+                session_id,
+                &AcpServer::failed_turn_transcript(vec![
+                    ConversationMessage::Chat(ChatMessage::user("older prompt before the failure")),
+                    ConversationMessage::AssistantToolCalls {
+                        text: None,
+                        tool_calls: vec![ToolCall {
+                            id: "toolu_orphan_trim".to_string(),
+                            name: "shell".to_string(),
+                            arguments: "{}".to_string(),
+                            extra_content: None,
+                        }],
+                        reasoning_content: None,
+                    },
+                ]),
+            )
+            .unwrap();
+        store
+            .append_turn(
+                session_id,
+                &[
+                    ConversationMessage::Chat(ChatMessage::user("newer complete question")),
+                    ConversationMessage::Chat(ChatMessage::assistant("newer complete answer")),
+                ],
+            )
+            .unwrap();
+
+        // The cap retains only the newer turn: after repair the seed body is
+        // [older user, older failure sentinel, newer user, newer assistant],
+        // two complete turns, and a one-turn cap drops the older one whole.
+        let mut config = make_test_config(cwd.path());
+        config
+            .runtime_profiles
+            .get_mut("default")
+            .unwrap()
+            .max_history_messages = Some(1);
+        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<String>(64);
+        let server = Arc::new(AcpServer::new_with_writer_and_store(
+            config,
+            AcpServerConfig::default(),
+            writer_tx,
+            Arc::clone(&store),
+        ));
+
+        server
+            .handle_session_load(&serde_json::json!({ "sessionId": session_id }))
+            .await
+            .expect("session/load must succeed");
+
+        let mut notifications = Vec::new();
+        while let Ok(message) = writer_rx.try_recv() {
+            notifications.push(serde_json::from_str::<serde_json::Value>(&message).unwrap());
+        }
+        let old_sentinel = zeroclaw_runtime::i18n::get_required_cli_string("turn-failed");
+        let replayed_text = |notifications: &[serde_json::Value]| {
+            notifications
+                .iter()
+                .filter_map(|n| {
+                    n["params"]["update"]["content"]["text"]
+                        .as_str()
+                        .map(ToString::to_string)
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let replayed = replayed_text(&notifications);
+        assert!(
+            replayed.contains("newer complete question")
+                && replayed.contains("newer complete answer"),
+            "client replay must start at the retained newer turn: {replayed:?}"
+        );
+        assert!(
+            !replayed.contains("older prompt before the failure")
+                && !replayed.contains(&old_sentinel),
+            "client replay must not resurrect the trimmed older failed turn: {replayed:?}"
+        );
+        assert!(
+            !replayed.contains("toolu_orphan_trim"),
+            "the unmatched call's turn was trimmed; its rows are not replayed: {replayed:?}"
+        );
+
+        // The provider seed contains exactly the retained safe turn.
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let session = server
+            .sessions
+            .lock()
+            .await
+            .get(session_id)
+            .cloned()
+            .expect("loaded session must be active");
+        session
+            .lock()
+            .await
+            .agent
+            .set_model_provider(Box::new(RecordingNativeProvider {
+                requests: Arc::clone(&requests),
+            }));
+        server
+            .handle_session_prompt(
+                &serde_json::json!({ "sessionId": session_id, "prompt": "continue from the retained turn" }),
+                &serde_json::json!(2),
+            )
+            .await
+            .expect("the next prompt must reach the provider");
+
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 1, "expected exactly one provider request");
+        let seed_text = requests[0]
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            seed_text.contains("newer complete question")
+                && seed_text.contains("newer complete answer"),
+            "the provider seed must retain the safe newer turn: {seed_text:?}"
+        );
+        assert!(
+            !seed_text.contains("older prompt before the failure")
+                && !seed_text.contains(&old_sentinel)
+                && !seed_text.contains("toolu_orphan_trim"),
+            "the provider seed must exclude the repaired, trimmed older turn: {seed_text:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_restore_does_not_leak_a_finalization_gate() {
+        // `session_gate` creates its entry on a miss and a restore must take it
+        // before the existence check, so a client that asks for session ids that
+        // do not exist could otherwise grow `session_gates` without bound.
+        let cwd = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(cwd.path())
+                .unwrap(),
+        );
+        let server = Arc::new(AcpServer::new_with_store(
+            make_test_config(cwd.path()),
+            AcpServerConfig::default(),
+            Arc::clone(&store),
+        ));
+
+        for id in ["ghost-load-1", "ghost-load-2"] {
+            server
+                .handle_session_load(&serde_json::json!({
+                    "sessionId": id,
+                    "cwd": cwd.path().to_string_lossy()
+                }))
+                .await
+                .expect_err("loading an unknown session must fail");
+        }
+        server
+            .handle_session_resume(&serde_json::json!({
+                "sessionId": "ghost-resume",
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect_err("resuming an unknown session must fail");
+
+        assert!(
+            server.session_gates.lock().unwrap().is_empty(),
+            "rejected restores left gates behind: {:?}",
+            server
+                .session_gates
+                .lock()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

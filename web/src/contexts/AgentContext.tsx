@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react';
 import type {
   ApprovalDecision,
+  AttachmentReference,
   PendingApproval,
   SessionMessagesResponse,
   SessionStateResponse,
@@ -67,6 +68,8 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'agent';
   content: string;
+  attachments?: AttachmentReference[];
+  fileIds?: string[];
   thinking?: string;
   markdown?: boolean;
   toolCall?: ToolCallInfo;
@@ -90,8 +93,7 @@ export interface ChatMessage {
 
 export interface AgentContextValue {
   messages: ChatMessage[];
-  sendMessage: (content: string) => void;
-  /** Ready to send; a per-socket conversation first waits for `session_start`. */
+  sendMessage: (content: string, attachments?: AttachmentReference[]) => void;
   connected: boolean;
   /** The gateway refused this conversation at the account's conversation limit;
    * the socket stays closed until `retryConnection`. */
@@ -244,7 +246,7 @@ export interface SessionSocket {
   connect(): void;
   disconnect(): void;
   readonly connected: boolean;
-  sendMessage(content: string): void;
+  sendMessage(content: string, attachments?: AttachmentReference[]): void;
   sendApprovalResponse(requestId: string, decision: ApprovalDecision): void;
 }
 
@@ -1404,31 +1406,10 @@ export function AgentProvider({
     };
   }, [modelInfoVersion, agentAlias]);
 
-  const sendMessage = useCallback((content: string) => {
-    if (perSocket && pendingSendRef.current !== null) return;
-    if (perSocket && !wsRef.current?.connected) {
-      // No conversation is open: this message starts one on a new socket.
-      pendingSendRef.current = content;
-      setError(null);
-      setConversationLimited(false);
-      setStartsConversationOnSend(false);
-      localMessageMutationVersionRef.current += 1;
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: generateUUID(),
-          role: 'user',
-          content,
-          timestamp: new Date(),
-          local: true,
-        },
-      ]);
-      setSocketGeneration((g) => g + 1);
-      return;
-    }
+  const sendMessage = useCallback((content: string, attachments: AttachmentReference[] = []) => {
     if (!wsRef.current?.connected) return;
     try {
-      wsRef.current.sendMessage(content);
+      wsRef.current.sendMessage(content, attachments);
 
       setTyping(true);
       foldTurnStream({ type: 'turn_start' });
@@ -1439,6 +1420,7 @@ export function AgentProvider({
           id: generateUUID(),
           role: 'user',
           content,
+          attachments,
           timestamp: new Date(),
           local: true,
         },

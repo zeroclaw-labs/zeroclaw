@@ -535,11 +535,23 @@ impl SessionQuery {
                                 ReadError::Corrupt("legacy message timestamp invalid".into())
                             })?),
                         };
+                        let attachments = entry
+                            .get("attachments")
+                            .cloned()
+                            .map(
+                                serde_json::from_value::<
+                                    Vec<zeroclaw_api::media::AttachmentReference>,
+                                >,
+                            )
+                            .transpose()
+                            .map_err(|error| ReadError::Corrupt(error.to_string()))?
+                            .unwrap_or_default();
                         imported.push((
                             event.sequence,
                             vec![0, index],
                             role.to_owned(),
                             created_at,
+                            attachments,
                         ));
                     }
                 }
@@ -567,7 +579,7 @@ impl SessionQuery {
             }
         }
         for (_, sequence, role, time) in messages {
-            imported.push((sequence, vec![0], role.into(), Some(time)));
+            imported.push((sequence, vec![0], role.into(), Some(time), Vec::new()));
         }
         let total = seeds.len() + imported.len();
         let end = before.unwrap_or(total);
@@ -584,10 +596,34 @@ impl SessionQuery {
             }
         }
         let seed_count = total - imported.len();
-        for (index, (sequence, path, role, created_at)) in imported.into_iter().enumerate() {
+        for (index, (sequence, path, role, created_at, attachments)) in
+            imported.into_iter().enumerate()
+        {
             if (start..end).contains(&(seed_count + index)) {
                 let mut message = self.message_at(&stream, sequence, path, &role).await?;
                 message.created_at = created_at;
+                message.attachments.extend(attachments);
+                if !message.files.is_empty() {
+                    // Representations belong to the original content event,
+                    // not a later use of the same file ID. Read through the
+                    // authorized payload port so erasure remains effective.
+                    let content_event_id = history
+                        .iter()
+                        .find(|event| event.sequence == sequence)
+                        .map(|event| &event.event_id);
+                    for event in &history {
+                        if let EventData::FileUsed {
+                            file_id, operation, ..
+                        } = &event.body.data
+                            && message.files.contains(file_id)
+                            && operation == "ingress_representation_captured"
+                            && event.causation_id.as_ref() == content_event_id
+                            && let Some(reference) = self.ingress_attachment(&stream, event).await?
+                        {
+                            message.attachments.push(reference);
+                        }
+                    }
+                }
                 selected.push(message);
             }
         }
@@ -612,7 +648,7 @@ impl SessionQuery {
     /// metadata. Never load raw file bytes merely to build a history row.
     async fn ingress_attachment(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         event: &SessionEvent,
     ) -> Result<Option<zeroclaw_api::media::AttachmentReference>, SessionError> {
         let EventData::FileUsed {
@@ -757,6 +793,7 @@ impl SessionQuery {
                             role: role.into(),
                             text: String::new(),
                             files: vec![],
+                            attachments: vec![],
                             unresolved_parts: vec![],
                             unavailable_parts: vec![
                                 zeroclaw_api::session_events::UnavailableContentPart {
@@ -794,6 +831,7 @@ impl SessionQuery {
                         role: chat.role.clone(),
                         text: chat.content.clone(),
                         files: vec![],
+                        attachments: chat.attachments.clone(),
                         unresolved_parts: vec![],
                         unavailable_parts: vec![],
                         content_source: None,
@@ -904,6 +942,7 @@ impl SessionQuery {
             role: role.into(),
             text,
             files,
+            attachments: Vec::new(),
             unresolved_parts,
             unavailable_parts,
             content_source: Some(PayloadSelector {

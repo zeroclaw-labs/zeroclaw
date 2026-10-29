@@ -384,8 +384,13 @@ mod tests {
 
     fn msg(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
+            tool_calls: Vec::new(),
+            tool_result: None,
+            reasoning_content: None,
             role: role.into(),
             content: content.into(),
+
+            attachments: Vec::new(),
         }
     }
 
