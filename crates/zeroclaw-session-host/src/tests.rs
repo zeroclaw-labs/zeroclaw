@@ -7,7 +7,77 @@ use zeroclaw_kernel::session::{EffectIntent, PermissionResolver, SessionError};
 struct Authority(AtomicBool);
 
 #[tokio::test]
-async fn ttl_successors_are_stable_empty_and_preserve_closed_history() {
+async fn creation_source_is_independent_of_session_key_and_preserved_on_reopen() {
+    for backend in ["sqlite", "jsonl"] {
+        let directory = tempfile::tempdir().expect("directory");
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: directory.path().into(),
+            ..Default::default()
+        };
+        config.channels.session_backend = backend.into();
+        let live = zeroclaw_config::live::LiveConfig::new(config);
+        let authority = Arc::new(Authority(AtomicBool::new(true)));
+        let key = "project-discussion";
+        let initial = ContextSnapshot {
+            messages: vec![ConversationMessage::Chat(ChatMessage::user(
+                "retained context",
+            ))],
+            history_has_trim_breadcrumb: Some(false),
+        };
+        let hub = NativeSessionHub::new(live.handle());
+        let port = hub
+            .open(
+                key.into(),
+                "cron",
+                "fixture".into(),
+                PrincipalId::shared_operator(),
+                authority.clone(),
+                initial,
+            )
+            .await
+            .expect("create without protocol prefix");
+        let stream = hub.stream_id(key).await.expect("stream");
+        drop(port);
+        drop(hub);
+
+        let hub = NativeSessionHub::new(live.handle());
+        let port = hub
+            .open(
+                key.into(),
+                "rpc",
+                "fixture".into(),
+                PrincipalId::shared_operator(),
+                authority,
+                ContextSnapshot {
+                    messages: vec![],
+                    history_has_trim_breadcrumb: Some(false),
+                },
+            )
+            .await
+            .expect("reopen through another entrance");
+        assert_eq!(hub.stream_id(key).await.expect("same stream"), stream);
+        assert_eq!(hub.sessions().await.expect("sessions"), vec![key]);
+        let restored = port
+            .restore_context()
+            .await
+            .expect("restore")
+            .expect("context");
+        assert!(
+            matches!(&restored.messages[0], ConversationMessage::Chat(chat) if chat.content == "retained context")
+        );
+        let catalog = SessionCatalog::open(directory.path(), &Default::default())
+            .expect("catalog")
+            .expect("native store");
+        let records = catalog.query().index_records().expect("index");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].stream_id, stream);
+        assert_eq!(records[0].session_key.as_deref(), Some(key));
+        assert_eq!(records[0].source.as_deref(), Some("cron"));
+    }
+}
+
+#[tokio::test]
+async fn ttl_expiry_reopens_same_family_with_history() {
     for backend in ["sqlite", "jsonl"] {
         let directory = tempfile::tempdir().expect("directory");
         let mut config = zeroclaw_config::schema::Config {
@@ -25,6 +95,7 @@ async fn ttl_successors_are_stable_empty_and_preserve_closed_history() {
         let port = hub
             .open(
                 "gw_expired".into(),
+                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority.clone(),
@@ -34,13 +105,35 @@ async fn ttl_successors_are_stable_empty_and_preserve_closed_history() {
             .expect("old session");
         drop(port);
         assert_eq!(hub.archive_stale("gw_", i64::MAX).await.expect("expire"), 1);
-        let (first, second) = tokio::join!(
-            hub.active_family("gw_expired"),
-            hub.active_family("gw_expired")
+        let resumed = hub
+            .open(
+                "gw_expired".into(),
+                "test",
+                "fixture".into(),
+                PrincipalId::shared_operator(),
+                authority.clone(),
+                ContextSnapshot {
+                    messages: vec![],
+                    history_has_trim_breadcrumb: Some(false),
+                },
+            )
+            .await
+            .expect("resume session");
+        let restored = resumed
+            .restore_context()
+            .await
+            .expect("context")
+            .expect("history");
+        assert!(
+            matches!(&restored.messages[0], ConversationMessage::Chat(chat) if chat.content == "old history")
         );
-        let successor = first.expect("successor");
-        assert_eq!(successor, second.expect("same successor"));
-        assert_ne!(successor, "gw_expired");
+        assert_eq!(
+            hub.sessions().await.expect("one logical family"),
+            vec!["gw_expired"]
+        );
+        drop(resumed);
+        drop(hub);
+        let reopened = NativeSessionHub::new(live.handle());
         let empty = ContextSnapshot {
             messages: vec![],
             history_has_trim_breadcrumb: Some(false),
@@ -68,61 +161,7 @@ async fn ttl_successors_are_stable_empty_and_preserve_closed_history() {
         let query = hub
             .query(
                 "gw_expired".into(),
-                PrincipalId::shared_operator(),
-                authority.clone(),
-            )
-            .await
-            .expect("history")
-            .expect("old session");
-        assert!(
-            query
-                .query
-                .summary(query.stream.clone())
-                .await
-                .expect("summary")
-                .closed
-        );
-        assert_eq!(
-            query.query.messages(query.stream).await.expect("messages")[0].text,
-            "old history"
-        );
-        let stream = EngineSessionSource::stream_id(&hub, &successor)
-            .await
-            .expect("stream");
-        let store = open_event_store(directory.path(), backend).expect("store");
-        let root = store
-            .read_page(
-                &stream,
-                &EventCursor::beginning(stream.clone()),
-                None,
-                1,
-                4 * 1024 * 1024,
-            )
-            .expect("root")
-            .events
-            .remove(0);
-        let closure = store
-            .read_event(root.causation_id.as_ref().expect("predecessor link"))
-            .expect("closure")
-            .expect("event");
-        assert!(
-            matches!(closure.body.data, EventData::SessionClosed { ref reason_key } if reason_key == "session_ttl_expired")
-        );
-        drop((one, two));
-        assert_eq!(
-            hub.archive_stale("gw_", i64::MAX)
-                .await
-                .expect("expire again"),
-            1
-        );
-        let next = hub
-            .active_family("gw_expired")
-            .await
-            .expect("second generation");
-        assert_ne!(next, successor);
-        let next_port = hub
-            .open(
-                next.clone(),
+                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority.clone(),
@@ -143,7 +182,8 @@ async fn ttl_successors_are_stable_empty_and_preserve_closed_history() {
         assert!(
             reopened
                 .open(
-                    next,
+                    "gw_expired".into(),
+                    "test",
                     "fixture".into(),
                     PrincipalId::shared_operator(),
                     authority,
@@ -152,6 +192,18 @@ async fn ttl_successors_are_stable_empty_and_preserve_closed_history() {
                 .await
                 .is_err()
         );
+        let ordinary = reopened
+            .open(
+                "gw_resume-project".into(),
+                "test",
+                "fixture".into(),
+                PrincipalId::shared_operator(),
+                authority.clone(),
+                empty,
+            )
+            .await
+            .expect("client chosen id is ordinary");
+        drop(ordinary);
     }
 }
 
@@ -187,7 +239,7 @@ async fn native_ready_history_queries_finish_pending_acp_migration() {
         let directory = tempfile::tempdir().expect("directory");
         let source = SessionRepository::legacy_fixture(directory.path()).expect("legacy ACP");
         source
-            .create_session("pending", "fixture", "/workspace", Some("owner"))
+            .create_session("pending", "test", "fixture", "/workspace", Some("owner"))
             .expect("legacy session");
         source
             .append_turn(
@@ -214,7 +266,7 @@ async fn native_ready_history_queries_finish_pending_acp_migration() {
         let live = zeroclaw_config::live::LiveConfig::new(config);
         let hub = NativeSessionHub::new(live.handle());
         assert_eq!(
-            hub.families().await.expect("cold history query"),
+            hub.sessions().await.expect("cold history query"),
             vec!["acp_pending".to_owned()]
         );
         let descriptor = hub
@@ -243,7 +295,7 @@ async fn stream_resolution_waits_for_installation_without_blocking_reactor() {
     };
     let live = zeroclaw_config::live::LiveConfig::new(config);
     let hub = NativeSessionHub::new(live.handle());
-    hub.families().await.expect("ready installation");
+    hub.sessions().await.expect("ready installation");
     let sessions = directory.path().join("sessions");
     let (locked_tx, locked_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -293,6 +345,7 @@ async fn waiting_for_one_family_does_not_block_another_family() {
     let first = hub
         .open(
             "first".into(),
+            "test",
             "fixture".into(),
             PrincipalId::shared_operator(),
             authority.clone(),
@@ -310,6 +363,7 @@ async fn waiting_for_one_family_does_not_block_another_family() {
     let held = slot.lock().await;
     let waiting = hub.open(
         "first".into(),
+        "test",
         "fixture".into(),
         PrincipalId::shared_operator(),
         authority.clone(),
@@ -318,7 +372,7 @@ async fn waiting_for_one_family_does_not_block_another_family() {
     tokio::pin!(waiting);
     let other = tokio::select! {
         _ = &mut waiting => panic!("same-family initialization must wait"),
-        result = tokio::time::timeout(std::time::Duration::from_secs(5), hub.open("second".into(), "fixture".into(), PrincipalId::shared_operator(), authority, initial)) => result.expect("independent family is not blocked").expect("second"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(5), hub.open("second".into(), "test", "fixture".into(), PrincipalId::shared_operator(), authority, initial)) => result.expect("independent family is not blocked").expect("second"),
     };
     drop(held);
     let resumed = waiting.await.expect("same owner reused");
@@ -330,7 +384,10 @@ async fn upgrade_is_read_visible_and_retention_preserves_history_and_imported_ac
     use zeroclaw_infra::session_backend::SessionBackend;
     for backend in ["sqlite", "jsonl"] {
         let directory = tempfile::tempdir().expect("directory");
-        let legacy = zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(directory.path())
+        let legacy =
+            zeroclaw_infra::session_events::upgrade::legacy_sqlite::SqliteSessionBackend::new(
+                directory.path(),
+            )
             .expect("legacy");
         for family in ["gw_expired", "channel_retained"] {
             legacy
@@ -350,7 +407,7 @@ async fn upgrade_is_read_visible_and_retention_preserves_history_and_imported_ac
         let live = zeroclaw_config::live::LiveConfig::new(config);
         let hub = NativeSessionHub::new(live.handle());
         assert_eq!(
-            hub.families().await.expect("upgrade and enumerate").len(),
+            hub.sessions().await.expect("upgrade and enumerate").len(),
             2
         );
         let authority = Arc::new(Authority(AtomicBool::new(true)));
@@ -388,6 +445,7 @@ async fn upgrade_is_read_visible_and_retention_preserves_history_and_imported_ac
         let continuation = hub
             .open(
                 successor.clone(),
+                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority.clone(),
@@ -446,6 +504,7 @@ async fn upgrade_is_read_visible_and_retention_preserves_history_and_imported_ac
         let port = hub
             .open(
                 "gw_active".into(),
+                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority,
@@ -483,7 +542,10 @@ async fn imported_message_identities_survive_first_context_replacement_and_reade
     use zeroclaw_infra::session_backend::SessionBackend;
     for backend in ["sqlite", "jsonl"] {
         let directory = tempfile::tempdir().expect("directory");
-        let legacy = zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(directory.path())
+        let legacy =
+            zeroclaw_infra::session_events::upgrade::legacy_sqlite::SqliteSessionBackend::new(
+                directory.path(),
+            )
             .expect("legacy");
         for index in 0..8 {
             legacy
@@ -504,6 +566,7 @@ async fn imported_message_identities_survive_first_context_replacement_and_reade
         let port = hub
             .open(
                 "imported".into(),
+                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority.clone(),
@@ -605,7 +668,7 @@ async fn drained_family_migration_preserves_derived_streams_and_receipts_in_both
         ChildDispatchIntent, EngineInputPart, EngineTurnInput, current_provider_admission,
     };
     use zeroclaw_infra::session_events::{
-        family::FamilyEventStore, migration::migrate_installation,
+        migration::migrate_installation, scoped::ScopedEventStore,
     };
     for (backend, target) in [
         ("sqlite", NativeBackend::Jsonl),
@@ -623,6 +686,7 @@ async fn drained_family_migration_preserves_derived_streams_and_receipts_in_both
         let port = hub
             .open(
                 "child-fixture".into(),
+                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority,
@@ -667,7 +731,7 @@ async fn drained_family_migration_preserves_derived_streams_and_receipts_in_both
         drop(port);
         drop(hub);
         let stream = NativeSessionHub::stream_id("child-fixture").expect("root");
-        let source = FamilyEventStore::open(directory.path(), "child-fixture").expect("source");
+        let source = ScopedEventStore::open(directory.path(), "child-fixture").expect("source");
         let parent = source
             .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
             .expect("parent");
@@ -703,7 +767,7 @@ async fn drained_family_migration_preserves_derived_streams_and_receipts_in_both
         );
         drop(source);
         migrate_installation(directory.path(), target).expect("migration");
-        let migrated = FamilyEventStore::open(directory.path(), "child-fixture").expect("target");
+        let migrated = ScopedEventStore::open(directory.path(), "child-fixture").expect("target");
         let after = migrated
             .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
             .expect("parent after");
@@ -752,7 +816,7 @@ async fn family_startup_resumes_root_and_derived_erasure_without_reexecuting_wor
     use zeroclaw_api::session_events::capture::{
         ChildDispatchIntent, EngineInputPart, EngineTurnInput, current_provider_admission,
     };
-    use zeroclaw_infra::session_events::family::FamilyEventStore;
+    use zeroclaw_infra::session_events::scoped::ScopedEventStore;
 
     for backend in ["sqlite", "jsonl"] {
         let directory = tempfile::tempdir().expect("directory");
@@ -768,6 +832,7 @@ async fn family_startup_resumes_root_and_derived_erasure_without_reexecuting_wor
         let port = hub
             .open(
                 family.into(),
+                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority.clone(),
@@ -811,7 +876,7 @@ async fn family_startup_resumes_root_and_derived_erasure_without_reexecuting_wor
         drop(port);
         drop(hub);
         let store: Arc<dyn SessionEventStore> =
-            Arc::new(FamilyEventStore::open(directory.path(), family).expect("family store"));
+            Arc::new(ScopedEventStore::open(directory.path(), family).expect("family store"));
         let root = NativeSessionHub::stream_id(family).expect("root stream");
         let before = store
             .read_page(&root, &EventCursor::beginning(root.clone()), None, 256)
@@ -894,6 +959,7 @@ async fn family_startup_resumes_root_and_derived_erasure_without_reexecuting_wor
         assert!(
             hub.open(
                 family.into(),
+                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority.clone(),
@@ -921,6 +987,7 @@ async fn family_startup_resumes_root_and_derived_erasure_without_reexecuting_wor
         let port = hub
             .open(
                 family.into(),
+                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority.clone(),
@@ -975,6 +1042,7 @@ async fn family_startup_resumes_root_and_derived_erasure_without_reexecuting_wor
         let repeated = hub
             .open(
                 family.into(),
+                "test",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
                 authority,
@@ -1033,6 +1101,7 @@ async fn host_seed_preserves_canonical_context_and_stable_public_ids_without_rea
         let port = hub
             .open(
                 "seed-fixture".into(),
+                "test",
                 "fixture".into(),
                 principal.clone(),
                 authority.clone(),
@@ -1131,7 +1200,7 @@ async fn host_seed_preserves_canonical_context_and_stable_public_ids_without_rea
                 .collect::<Vec<_>>()
         );
         let store: Arc<dyn SessionEventStore> = Arc::new(
-            zeroclaw_infra::session_events::family::FamilyEventStore::open(
+            zeroclaw_infra::session_events::scoped::ScopedEventStore::open(
                 directory.path(),
                 "seed-fixture",
             )

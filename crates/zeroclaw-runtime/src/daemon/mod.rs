@@ -821,23 +821,17 @@ pub async fn run_with_authority(
 
     // One generation-scoped history source is shared by every entrance. Its
     // physical backend connection is reusable; authorization remains per call.
-    let native_sessions = registry
-        .take_session_source()
-        .map(|build| build(live_config_authority.live_handle()));
-    let session_backend = if let Some(source) = &native_sessions {
-        source.families().await?;
-        None
-    } else {
-        Some(
-            zeroclaw_infra::make_session_backend(
-                &config.data_dir,
-                &config.channels.session_backend,
-            )
-            .map_err(|error| {
-                anyhow::Error::msg(format!("session_backend_initialization_failed: {error}"))
-            })?,
-        )
-    };
+    let source = registry.take_session_source().map_or_else(
+        || {
+            std::sync::Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                live_config_authority.live_handle(),
+            ))
+                as std::sync::Arc<dyn zeroclaw_kernel::session::engine::EngineSessionSource>
+        },
+        |build| build(live_config_authority.live_handle()),
+    );
+    source.sessions().await?;
+    let native_sessions = Some(source);
 
     if let Some(gateway_start) = registry.take_gateway_start() {
         gateway_required = true;
