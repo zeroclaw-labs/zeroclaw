@@ -35480,7 +35480,7 @@ api_key = "other-key"
                 &family,
             )
             .expect("store");
-            let stream = source.stream_id(&family).await.expect("stream");
+            let stream = source.session_id(&family).await.expect("stream");
             let events = store
                 .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
                 .expect("events")
@@ -35762,7 +35762,7 @@ api_key = "other-key"
                         &family,
                     )
                     .unwrap();
-                    let stream = source.stream_id(&family).await.unwrap();
+                    let stream = source.session_id(&family).await.unwrap();
                     let events = store
                         .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
                         .unwrap()
@@ -40384,7 +40384,7 @@ api_key = "other-key"
         use zeroclaw_api::session_events::capture::{
             ContextSnapshot, EngineTurnFuture, EngineTurnInput, SessionExecutionPort,
         };
-        use zeroclaw_api::session_events::{BranchId, ContractError, SessionStreamId};
+        use zeroclaw_api::session_events::{BranchId, ContractError, SessionId};
         use zeroclaw_kernel::session::engine::{
             EngineSessionAuthority, EngineSessionSource, SessionDescriptor, SessionReadHandle,
         };
@@ -40426,8 +40426,8 @@ api_key = "other-key"
         }
         #[async_trait::async_trait]
         impl EngineSessionSource for PendingSource {
-            async fn stream_id(&self, _: &str) -> Result<SessionStreamId, ContractError> {
-                SessionStreamId::parse("channel-recovery-fixture")
+            async fn session_id(&self, _: &str) -> Result<SessionId, ContractError> {
+                SessionId::parse("channel-recovery-fixture")
             }
             async fn describe(&self, _: String) -> anyhow::Result<Option<SessionDescriptor>> {
                 Ok(None)
@@ -40464,7 +40464,7 @@ api_key = "other-key"
                 _: ContextSnapshot,
             ) -> anyhow::Result<Arc<dyn SessionExecutionPort>> {
                 authority.authorize_context(
-                    &self.stream_id(&family).await?,
+                    &self.session_id(&family).await?,
                     &BranchId::parse("fixture-branch")?,
                 )?;
                 Ok(Arc::new(PendingPort {
@@ -40643,7 +40643,7 @@ api_key = "other-key"
                     &family,
                 )
                 .expect("published family");
-                let stream = source.stream_id(&family).await.expect("stream");
+                let stream = source.session_id(&family).await.expect("stream");
                 let events = store
                     .read_page(
                         &stream,
@@ -40734,7 +40734,7 @@ api_key = "other-key"
                     &family,
                 )
                 .expect("family");
-                let stream = source.stream_id(&family).await.expect("stream");
+                let stream = source.session_id(&family).await.expect("stream");
                 let events = store
                     .read_page(
                         &stream,

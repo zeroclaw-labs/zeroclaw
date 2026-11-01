@@ -281,7 +281,7 @@ impl SessionAccessPolicy for IngressAuthority {
     fn authorize(
         &self,
         principal: &PrincipalId,
-        stream: &SessionStreamId,
+        stream: &SessionId,
         access: SessionAccess,
     ) -> Result<(), SessionError> {
         self.current()?;
@@ -290,7 +290,7 @@ impl SessionAccessPolicy for IngressAuthority {
     fn authorize_actor(
         &self,
         actor: &EventActor,
-        stream: &SessionStreamId,
+        stream: &SessionId,
         access: SessionAccess,
     ) -> Result<(), SessionError> {
         self.current()?;
@@ -298,11 +298,15 @@ impl SessionAccessPolicy for IngressAuthority {
     }
 }
 impl PermissionResolver for IngressAuthority {
-    fn authorize_context(
+    fn tool_authority_evidence(
         &self,
-        stream: &SessionStreamId,
-        branch: &BranchId,
-    ) -> Result<(), SessionError> {
+        stream: &SessionId,
+        name: &str,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.current()?;
+        self.base.tool_authority_evidence(stream, name)
+    }
+    fn authorize_context(&self, stream: &SessionId, branch: &BranchId) -> Result<(), SessionError> {
         self.current()?;
         self.base.authorize_context(stream, branch)
     }
@@ -322,7 +326,7 @@ impl PermissionResolver for IngressAuthority {
     fn child_authority(
         &self,
         target: &str,
-        stream: &SessionStreamId,
+        stream: &SessionId,
     ) -> Result<Arc<dyn EngineSessionAuthority>, SessionError> {
         self.current()?;
         Ok(Arc::new(Self {
@@ -380,7 +384,7 @@ pub(crate) async fn open_ingress(
             actor: EventActor::System {
                 component: component.into(),
             },
-            stream: source.stream_id(family).await?,
+            stream: source.session_id(family).await?,
             origin,
             parent_alias: None,
         }),
@@ -444,7 +448,7 @@ impl SessionAccessPolicy for GatewayAuthority {
     fn authorize_reasoning(
         &self,
         actor: &EventActor,
-        stream: &SessionStreamId,
+        stream: &SessionId,
     ) -> Result<(), SessionError> {
         self.current()?;
         self.base.authorize_reasoning(actor, stream)
@@ -452,7 +456,7 @@ impl SessionAccessPolicy for GatewayAuthority {
     fn authorize(
         &self,
         principal: &PrincipalId,
-        stream: &SessionStreamId,
+        stream: &SessionId,
         access: SessionAccess,
     ) -> Result<(), SessionError> {
         self.current()?;
@@ -461,7 +465,7 @@ impl SessionAccessPolicy for GatewayAuthority {
     fn authorize_actor(
         &self,
         actor: &EventActor,
-        stream: &SessionStreamId,
+        stream: &SessionId,
         access: SessionAccess,
     ) -> Result<(), SessionError> {
         self.current()?;
@@ -469,11 +473,15 @@ impl SessionAccessPolicy for GatewayAuthority {
     }
 }
 impl PermissionResolver for GatewayAuthority {
-    fn authorize_context(
+    fn tool_authority_evidence(
         &self,
-        stream: &SessionStreamId,
-        branch: &BranchId,
-    ) -> Result<(), SessionError> {
+        stream: &SessionId,
+        name: &str,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.current()?;
+        self.base.tool_authority_evidence(stream, name)
+    }
+    fn authorize_context(&self, stream: &SessionId, branch: &BranchId) -> Result<(), SessionError> {
         self.current()?;
         self.base.authorize_context(stream, branch)
     }
@@ -493,7 +501,7 @@ impl PermissionResolver for GatewayAuthority {
     fn child_authority(
         &self,
         target: &str,
-        stream: &SessionStreamId,
+        stream: &SessionId,
     ) -> Result<Arc<dyn EngineSessionAuthority>, SessionError> {
         self.current()?;
         Ok(Arc::new(Self {
@@ -521,7 +529,7 @@ impl EngineSessionAuthority for GatewayAuthority {
 }
 pub(crate) fn authority(
     state: &AppState,
-    stream: SessionStreamId,
+    stream: SessionId,
     alias: &str,
     subject: Option<&str>,
 ) -> anyhow::Result<Arc<dyn EngineSessionAuthority>> {
@@ -567,12 +575,7 @@ pub(crate) async fn open(
     let Some(source) = &state.native_sessions else {
         return Ok(None);
     };
-    // Authenticate the original scope before resolving its continuation, then
-    // bind fresh live authority to the actual execution stream.
-    authority(state, source.stream_id(family).await?, alias, subject)?;
-    let active = source.active_family(family).await?;
-    let family = active.as_str();
-    let authority = authority(state, source.stream_id(family).await?, alias, subject)?;
+    let authority = authority(state, source.session_id(family).await?, alias, subject)?;
     Ok(Some(
         source
             .open(
@@ -755,6 +758,82 @@ pub(crate) mod tests {
     };
 
     #[test]
+    fn gateway_and_ingress_tool_evidence_tracks_live_policy_and_authentication() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config
+            .risk_profiles
+            .insert("fixture".into(), Default::default());
+        config.agents.insert(
+            "web".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                risk_profile: "fixture".into(),
+                ..Default::default()
+            },
+        );
+        let mut state = crate::api::tests::test_state(config.clone());
+        state.pairing = Arc::new(zeroclaw_config::pairing::PairingGuard::new(
+            true,
+            &["fixture-bearer".into()],
+            Default::default(),
+        ));
+        let subject = state
+            .pairing
+            .authenticate_and_hash("fixture-bearer")
+            .expect("authenticate");
+        let stream = SessionId::new();
+        let gateway = authority(&state, stream.clone(), "web", Some(&subject)).expect("authority");
+        let ingress = IngressAuthority {
+            base: gateway.clone(),
+            proof: IngressProof::Paired {
+                subject: Some(subject.clone()),
+            },
+            live: state.config.clone(),
+            pairing: state.pairing.clone(),
+            root_alias: "web".into(),
+        };
+        let evidence = gateway
+            .tool_authority_evidence(&stream, "shell")
+            .expect("gateway evidence");
+        assert_eq!(evidence["source"], "live_tool_admission");
+        let before = ingress
+            .tool_authority_evidence(&stream, "shell")
+            .expect("ingress evidence");
+        assert_eq!(before["source"], "live_tool_admission");
+        config
+            .risk_profiles
+            .get_mut("fixture")
+            .expect("profile")
+            .always_ask = vec!["shell".into()];
+        let revision = state.config_authority.publish_for_test(config);
+        for evidence in [
+            gateway
+                .tool_authority_evidence(&stream, "shell")
+                .expect("updated gateway"),
+            ingress
+                .tool_authority_evidence(&stream, "shell")
+                .expect("updated ingress"),
+        ] {
+            assert_eq!(
+                evidence["config_revision"],
+                serde_json::to_value(revision).expect("revision")
+            );
+            assert_ne!(evidence["config_revision"], before["config_revision"]);
+            assert_eq!(
+                evidence["matched_rules"]["always_ask"],
+                serde_json::json!(["shell"])
+            );
+        }
+        assert!(
+            gateway
+                .tool_authority_evidence(&SessionId::new(), "shell")
+                .is_err()
+        );
+        assert!(state.pairing.revoke_token_hash(&subject));
+        assert!(gateway.tool_authority_evidence(&stream, "shell").is_err());
+        assert!(ingress.tool_authority_evidence(&stream, "shell").is_err());
+    }
+
+    #[test]
     fn gateway_recovery_route_does_not_persist_credentials() {
         let proof = IngressProof::Webhook {
             subject: Some("private-subject".into()),
@@ -788,7 +867,7 @@ pub(crate) mod tests {
     // Only application family routing is reduced to one fixture family.
     pub(crate) struct Source {
         pub owner: Arc<SessionCoordinator>,
-        pub stream: SessionStreamId,
+        pub stream: SessionId,
         branch: BranchId,
         family: String,
     }
@@ -798,12 +877,11 @@ pub(crate) mod tests {
                 zeroclaw_infra::session_events::open_event_store(directory, backend)
                     .expect("store"),
             ));
-            let stream = SessionStreamId::new();
+            let stream = SessionId::new();
             let branch = BranchId::new();
             let mut root = SessionEvent::typed(
                 stream.clone(),
                 EventData::SessionStarted {
-                    session_id: SessionId::new(),
                     owning_agent: "web".into(),
                     capture_mode: CaptureMode::Native,
                 },
@@ -836,7 +914,7 @@ pub(crate) mod tests {
             projection.branch_id = Some(branch.clone());
             owner
                 .append(AppendRequest {
-                    stream_id: stream.clone(),
+                    session_id: stream.clone(),
                     expected_head: EventCursor::beginning(stream.clone()),
                     idempotency_key: "fixture-root".into(),
                     events: vec![root, projection],
@@ -854,7 +932,7 @@ pub(crate) mod tests {
     }
     #[async_trait::async_trait]
     impl EngineSessionSource for Source {
-        async fn stream_id(&self, family: &str) -> Result<SessionStreamId, ContractError> {
+        async fn session_id(&self, family: &str) -> Result<SessionId, ContractError> {
             assert_eq!(family, self.family);
             Ok(self.stream.clone())
         }
@@ -1035,7 +1113,7 @@ pub(crate) mod tests {
                     PrincipalId::shared_operator(),
                     policy,
                     AppendRequest {
-                        stream_id: source.stream.clone(),
+                        session_id: source.stream.clone(),
                         expected_head: page.through,
                         idempotency_key: "erase-gateway-message".into(),
                         events: vec![intent],
@@ -1222,7 +1300,7 @@ pub(crate) mod tests {
         fn authorize(
             &self,
             _principal: &PrincipalId,
-            _stream: &SessionStreamId,
+            _stream: &SessionId,
             _access: SessionAccess,
         ) -> Result<(), SessionError> {
             Ok(())

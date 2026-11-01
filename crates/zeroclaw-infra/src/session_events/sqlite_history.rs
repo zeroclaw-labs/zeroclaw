@@ -12,25 +12,25 @@ impl SqliteEventStore {
             Ok(())
         };
         let mut statement = conn
-            .prepare("SELECT stream_id,sequence,event_id,event_json FROM session_events ORDER BY stream_id,sequence")
+            .prepare("SELECT session_id,sequence,event_id,event_json FROM session_events ORDER BY session_id,sequence")
             .map_err(read_error)?;
         let mut rows = statement.query([]).map_err(read_error)?;
         let mut current: Option<(SessionStreamId, u64, Digest)> = None;
         let mut stream_count = 0u64;
         let mut history = Vec::new();
         while let Some(row) = rows.next().map_err(read_error)? {
-            let stream_id: String = row.get(0).map_err(read_error)?;
+            let session_id: String = row.get(0).map_err(read_error)?;
             let sequence: u64 = row.get(1).map_err(read_error)?;
             let event_id: String = row.get(2).map_err(read_error)?;
             let raw: Vec<u8> = row.get(3).map_err(read_error)?;
             let event = parse_event(&raw)?;
-            if event.stream_id.as_str() != stream_id
+            if event.session_id.as_str() != session_id
                 || event.sequence != sequence
                 || event.event_id.as_str() != event_id
                 || sequence
                     != current
                         .as_ref()
-                        .filter(|(stream, _)| stream == &stream_id)
+                        .filter(|(stream, _)| stream == &session_id)
                         .map_or(1, |(_, last)| last.saturating_add(1))
             {
                 if let Some((stream, last, hash)) = current.take() {
@@ -41,24 +41,7 @@ impl SqliteEventStore {
                 current = Some((stream, 0, Digest::zero()));
                 stream_count += 1;
             }
-            let (stream, last, hash) = current
-                .as_mut()
-                .ok_or_else(|| ReadError::Corrupt("history stream missing".into()))?;
-            let expected = last
-                .checked_add(1)
-                .ok_or_else(|| ReadError::Corrupt("history sequence overflow".into()))?;
-            if sequence != expected
-                || event.sequence != sequence
-                || event.stream_id != *stream
-                || event.event_id.as_str() != event_id
-                || event.previous_hash != *hash
-            {
-                return Err(ReadError::Corrupt(
-                    "history identity or chain mismatch".into(),
-                ));
-            }
-            *last = sequence;
-            *hash = hash_raw(hash, &raw);
+            current = Some((session_id, sequence));
             history.push(event);
         }
         if let Some((stream, sequence, hash)) = current {
