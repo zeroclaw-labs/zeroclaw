@@ -44,7 +44,7 @@ impl EventStorePool {
         // A session ID selects one deterministic event stream. The source
         // marker is metadata on the root event; it is never consulted for
         // routing or enumeration.
-        let session_id = SessionId::parse(family.to_owned())
+        let root_stream = super::upgrade::session_id(family)
             .map_err(|error| AppendError::InvalidReference(error.to_string()))?;
         let head = store.head(&session_id).map_err(super::upgrade::storage)?;
         if head.sequence == 0 {
