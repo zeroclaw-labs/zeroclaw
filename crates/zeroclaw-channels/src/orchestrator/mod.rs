@@ -9572,6 +9572,7 @@ async fn process_channel_message_body(
         let transcription_manager = {
             let base = zeroclaw_providers::transcription::TranscriptionManager::new(
                 &ctx.transcription_config,
+                ctx.transcription_config.default_provider.clone(),
             )
             .unwrap_or_else(|_| zeroclaw_providers::transcription::TranscriptionManager::empty());
             let m = base
