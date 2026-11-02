@@ -1,12 +1,12 @@
-//! Backend-native append-only usage and cost ledger.
+//! Backend-native append-only ledger for model usage and cost records.
 //!
-//! The ledger follows the selected session backend and keeps billing facts
-//! separate from replayable events and the session discovery projection.
+//! The ledger follows the installation's selected session backend. It is kept
+//! separate from the session index and event stream because cost rows are a
+//! billing ledger, not replayable session state.
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -19,30 +19,31 @@ pub enum Backend {
     Jsonl,
 }
 
-impl Backend {
-    pub fn parse(value: &str) -> Result<Self> {
-        match value {
-            "sqlite" => Ok(Self::Sqlite),
-            "jsonl" => Ok(Self::Jsonl),
-            _ => bail!("unsupported session backend `{value}`"),
+pub fn resolve_path(workspace_dir: &Path) -> Result<PathBuf> {
+    let sessions = workspace_dir.join("sessions");
+    let manifest = sessions.join("session-format.json");
+    let backend = if manifest.exists() {
+        let value: serde_json::Value = serde_json::from_slice(
+            &fs::read(&manifest).with_context(|| format!("read {}", manifest.display()))?,
+        )?;
+        match value.get("phase").and_then(serde_json::Value::as_str) {
+            Some("ready") => match value.get("backend").and_then(serde_json::Value::as_str) {
+                Some("sqlite") => Backend::Sqlite,
+                Some("jsonl") => Backend::Jsonl,
+                _ => bail!("session format manifest has no supported backend"),
+            },
+            Some(phase) => bail!("session format is not ready: {phase}"),
+            None => bail!("session format manifest has no phase"),
         }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct CostRecord {
-    pub id: String,
-    pub session_id: String,
-    pub agent_alias: Option<String>,
-    pub model: String,
-    pub timestamp: DateTime<Utc>,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_creation_tokens: u64,
-    pub total_tokens: u64,
-    pub cost_usd: f64,
-    pub pricing_available: bool,
+    } else {
+        // Test and first-boot fallback. Production session-host initializes the
+        // installation manifest before opening the tracker.
+        Backend::Jsonl
+    };
+    Ok(match backend {
+        Backend::Sqlite => sessions.join("session-events.db"),
+        Backend::Jsonl => sessions.join("session-events-jsonl").join(JSONL_FILE),
+    })
 }
 
 pub struct CostLedger {
@@ -50,17 +51,52 @@ pub struct CostLedger {
     backend: Backend,
 }
 
+pub enum AppendOutcome {
+    Synced,
+    AppendedButSyncFailed(anyhow::Error),
+}
+
 impl CostLedger {
-    pub fn open_for_backend(workspace_dir: &Path, backend: &str) -> Result<Self> {
-        let backend = Backend::parse(backend)?;
-        let path = match backend {
-            Backend::Sqlite => workspace_dir.join("sessions/session-events.db"),
-            Backend::Jsonl => workspace_dir
-                .join("sessions/session-events-jsonl")
-                .join(JSONL_FILE),
+    pub fn open(path: &Path) -> Result<Self> {
+        let backend = if path
+            .file_name()
+            .is_some_and(|name| name == "session-events.db")
+        {
+            Backend::Sqlite
+        } else {
+            Backend::Jsonl
         };
-        let ledger = Self { path, backend };
+        Self::open_backend(path, backend, true)
+    }
+
+    pub fn open_for_backend(
+        workspace_dir: &Path,
+        backend: crate::session_events::installation::NativeBackend,
+    ) -> Result<Self> {
+        let (path, backend) = match backend {
+            crate::session_events::installation::NativeBackend::Sqlite => (
+                workspace_dir.join("sessions/session-events.db"),
+                Backend::Sqlite,
+            ),
+            crate::session_events::installation::NativeBackend::Jsonl => (
+                workspace_dir
+                    .join("sessions/session-events-jsonl")
+                    .join(JSONL_FILE),
+                Backend::Jsonl,
+            ),
+        };
+        Self::open_backend(&path, backend, true)
+    }
+
+    fn open_backend(path: &Path, backend: Backend, migrate: bool) -> Result<Self> {
+        let ledger = Self {
+            path: path.to_path_buf(),
+            backend,
+        };
         ledger.initialize()?;
+        if migrate {
+            ledger.migrate_legacy()?;
+        }
         Ok(ledger)
     }
 
@@ -82,107 +118,246 @@ impl CostLedger {
                 }
             }
             Backend::Sqlite => {
+                let workspace = self.workspace_dir()?;
+                // This also creates the canonical event schema and applies its
+                // SQLite publication settings.
+                crate::session_events::SqliteEventStore::open(workspace)
+                    .map_err(|error| anyhow::Error::msg(error.to_string()))?;
                 let conn = Connection::open(&self.path)?;
                 conn.execute_batch(
                     "CREATE TABLE IF NOT EXISTS session_cost_records(
                        record_id TEXT PRIMARY KEY,
-                       session_id TEXT NOT NULL,
+                       tracker_session_id TEXT,
+                       conversation_id TEXT,
                        agent_alias TEXT,
-                       model TEXT NOT NULL,
-                       usage_timestamp TEXT NOT NULL,
-                       input_tokens INTEGER NOT NULL,
-                       output_tokens INTEGER NOT NULL,
-                       cache_read_tokens INTEGER NOT NULL,
-                       cache_creation_tokens INTEGER NOT NULL,
-                       total_tokens INTEGER NOT NULL,
-                       cost_usd REAL NOT NULL,
-                       pricing_available INTEGER NOT NULL
+                       task_id TEXT,
+                       model TEXT,
+                       usage_timestamp TEXT,
+                       input_tokens INTEGER,
+                       output_tokens INTEGER,
+                       cached_input_tokens INTEGER,
+                       cache_creation_input_tokens INTEGER,
+                       total_tokens INTEGER,
+                       unpriced_tokens INTEGER,
+                       cost_usd REAL,
+                       pricing_available INTEGER,
+                       record_json BLOB NOT NULL
                      );
                      CREATE INDEX IF NOT EXISTS session_cost_records_session
-                       ON session_cost_records(session_id);
+                       ON session_cost_records(conversation_id);
                      CREATE INDEX IF NOT EXISTS session_cost_records_timestamp
-                       ON session_cost_records(usage_timestamp);
-                     CREATE INDEX IF NOT EXISTS session_cost_records_model
-                       ON session_cost_records(model);",
+                       ON session_cost_records(usage_timestamp);",
                 )?;
             }
         }
         Ok(())
     }
 
-    pub fn append(&self, record: &CostRecord) -> Result<()> {
+    fn migrate_legacy(&self) -> Result<()> {
+        let workspace = self.workspace_dir()?;
+        let candidates = [
+            workspace.join("state/costs.jsonl"),
+            workspace.join(".zeroclaw/costs.db"),
+        ];
+        if self.has_records()? {
+            return Ok(());
+        }
+        for source in candidates {
+            if !source.exists() || source == self.path {
+                continue;
+            }
+            let bytes = fs::read(&source)
+                .with_context(|| format!("read legacy cost ledger {}", source.display()))?;
+            for line in bytes.split(|byte| *byte == b'\n') {
+                if !line.iter().all(u8::is_ascii_whitespace) {
+                    if self.backend == Backend::Sqlite {
+                        for value in serde_json::Deserializer::from_slice(line)
+                            .into_iter::<serde_json::Value>()
+                        {
+                            let value = value?;
+                            let raw = serde_json::to_vec(&value)?;
+                            match self.append(&raw, File::sync_all)? {
+                                AppendOutcome::Synced => {}
+                                AppendOutcome::AppendedButSyncFailed(error) => return Err(error),
+                            }
+                        }
+                    } else {
+                        match self.append(line, File::sync_all)? {
+                            AppendOutcome::Synced => {}
+                            AppendOutcome::AppendedButSyncFailed(error) => return Err(error),
+                        }
+                    }
+                }
+            }
+            archive_legacy(&source)?;
+            break;
+        }
+        Ok(())
+    }
+
+    fn has_records(&self) -> Result<bool> {
+        match self.backend {
+            Backend::Jsonl => Ok(self.path.metadata()?.len() > 0),
+            Backend::Sqlite => {
+                let conn = Connection::open(&self.path)?;
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_cost_records)",
+                    [],
+                    |row| row.get(0),
+                )?)
+            }
+        }
+    }
+
+    pub fn read_records(&self) -> Result<Vec<Vec<u8>>> {
         match self.backend {
             Backend::Jsonl => {
-                let mut file = OpenOptions::new().append(true).open(&self.path)?;
-                file.write_all(&serde_json::to_vec(record)?)?;
-                file.write_all(b"\n")?;
-                file.sync_all()?;
+                let file = File::open(&self.path)?;
+                BufReader::new(file)
+                    .lines()
+                    .map(|line| line.map(|value| value.into_bytes()).map_err(Into::into))
+                    .collect()
             }
             Backend::Sqlite => {
                 let conn = Connection::open(&self.path)?;
+                let mut statement =
+                    conn.prepare("SELECT record_json FROM session_cost_records ORDER BY rowid")?;
+                let rows = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(Into::into)
+            }
+        }
+    }
+
+    pub fn import_records(&self, records: &[Vec<u8>]) -> Result<()> {
+        let mut existing = self
+            .read_records()?
+            .into_iter()
+            .filter_map(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+            .filter_map(|value| {
+                value
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect::<HashSet<_>>();
+        for raw in records {
+            let id = serde_json::from_slice::<serde_json::Value>(raw)?
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .context("cost record has no id")?
+                .to_owned();
+            if existing.contains(&id) {
+                continue;
+            }
+            match self.append(raw, File::sync_all)? {
+                AppendOutcome::Synced => {}
+                AppendOutcome::AppendedButSyncFailed(error) => return Err(error),
+            }
+            existing.insert(id);
+        }
+        Ok(())
+    }
+
+    pub fn append(
+        &self,
+        record_json: &[u8],
+        sync_file: fn(&File) -> std::io::Result<()>,
+    ) -> Result<AppendOutcome> {
+        match self.backend {
+            Backend::Jsonl => {
+                let mut file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.path)
+                    .with_context(|| format!("open {}", self.path.display()))?;
+                file.write_all(record_json)?;
+                file.write_all(b"\n")?;
+                if let Err(error) = sync_file(&file).context("Failed to sync cost storage") {
+                    return Ok(AppendOutcome::AppendedButSyncFailed(error));
+                }
+            }
+            Backend::Sqlite => {
+                let value: serde_json::Value = serde_json::from_slice(record_json)?;
+                let record_id = value
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .context("cost record has no id")?;
+                let usage = value.get("usage").cloned().unwrap_or_default();
+                let text = |object: &serde_json::Value, key: &str| {
+                    object
+                        .get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                };
+                let integer = |object: &serde_json::Value, key: &str| {
+                    object.get(key).and_then(serde_json::Value::as_u64)
+                };
+                let cost = usage.get("cost_usd").and_then(serde_json::Value::as_f64);
+                let pricing = usage
+                    .get("pricing_available")
+                    .and_then(serde_json::Value::as_bool)
+                    .map(i64::from);
+                let conn = Connection::open(&self.path)?;
                 conn.execute(
                     "INSERT OR IGNORE INTO session_cost_records(
-                       record_id,session_id,agent_alias,model,usage_timestamp,
-                       input_tokens,output_tokens,cache_read_tokens,
-                       cache_creation_tokens,total_tokens,cost_usd,pricing_available
-                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                       record_id, tracker_session_id, conversation_id, agent_alias, task_id,
+                       model, usage_timestamp, input_tokens, output_tokens,
+                       cached_input_tokens, cache_creation_input_tokens, total_tokens,
+                       unpriced_tokens, cost_usd, pricing_available, record_json
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                     params![
-                        record.id,
-                        record.session_id,
-                        record.agent_alias,
-                        record.model,
-                        record.timestamp.to_rfc3339(),
-                        i64::try_from(record.input_tokens)?,
-                        i64::try_from(record.output_tokens)?,
-                        i64::try_from(record.cache_read_tokens)?,
-                        i64::try_from(record.cache_creation_tokens)?,
-                        i64::try_from(record.total_tokens)?,
-                        record.cost_usd,
-                        record.pricing_available,
+                        record_id,
+                        text(&value, "session_id"),
+                        text(&value, "conversation_id"),
+                        text(&value, "agent_alias"),
+                        text(&value, "task_id"),
+                        text(&usage, "model"),
+                        text(&usage, "timestamp"),
+                        integer(&usage, "input_tokens"),
+                        integer(&usage, "output_tokens"),
+                        integer(&usage, "cached_input_tokens"),
+                        integer(&usage, "cache_creation_input_tokens"),
+                        integer(&usage, "total_tokens"),
+                        integer(&usage, "unpriced_tokens"),
+                        cost,
+                        pricing,
+                        record_json,
                     ],
                 )?;
             }
         }
-        Ok(())
+        Ok(AppendOutcome::Synced)
     }
 
-    pub fn read_records(&self) -> Result<Vec<CostRecord>> {
+    fn workspace_dir(&self) -> Result<&Path> {
         match self.backend {
-            Backend::Jsonl => BufReader::new(File::open(&self.path)?)
-                .lines()
-                .map(|line| Ok(serde_json::from_str(&line?)?))
-                .collect(),
-            Backend::Sqlite => {
-                let conn = Connection::open(&self.path)?;
-                let mut statement = conn.prepare(
-                    "SELECT record_id,session_id,agent_alias,model,usage_timestamp,
-                     input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,
-                     total_tokens,cost_usd,pricing_available
-                     FROM session_cost_records ORDER BY usage_timestamp, rowid",
-                )?;
-                let rows = statement.query_map([], |row| {
-                    let timestamp: String = row.get(4)?;
-                    Ok(CostRecord {
-                        id: row.get(0)?,
-                        session_id: row.get(1)?,
-                        agent_alias: row.get(2)?,
-                        model: row.get(3)?,
-                        timestamp: DateTime::parse_from_rfc3339(&timestamp)
-                            .map(|value| value.with_timezone(&Utc))
-                            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
-                        input_tokens: u64::try_from(row.get::<_, i64>(5)?).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
-                        output_tokens: u64::try_from(row.get::<_, i64>(6)?).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
-                        cache_read_tokens: u64::try_from(row.get::<_, i64>(7)?).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
-                        cache_creation_tokens: u64::try_from(row.get::<_, i64>(8)?).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
-                        total_tokens: u64::try_from(row.get::<_, i64>(9)?).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
-                        cost_usd: row.get(10)?,
-                        pricing_available: row.get(11)?,
-                    })
-                })?;
-                rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
-            }
+            Backend::Sqlite => self
+                .path
+                .parent()
+                .and_then(Path::parent)
+                .context("session database parent missing"),
+            Backend::Jsonl => self
+                .path
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .context("cost ledger workspace missing"),
         }
     }
+}
+
+fn archive_legacy(path: &Path) -> Result<()> {
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".backup");
+    let mut candidate = PathBuf::from(&backup);
+    let mut index = 1;
+    while candidate.exists() {
+        candidate = PathBuf::from(format!("{}.{}", backup.to_string_lossy(), index));
+        index += 1;
+    }
+    fs::rename(path, candidate)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -190,40 +365,94 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn record() -> CostRecord {
-        CostRecord {
-            id: "cost-1".into(),
-            session_id: "session-1".into(),
-            agent_alias: Some("agent".into()),
-            model: "provider/model".into(),
-            timestamp: Utc::now(),
-            input_tokens: 10,
-            output_tokens: 4,
-            cache_read_tokens: 3,
-            cache_creation_tokens: 2,
-            total_tokens: 14,
-            cost_usd: 0.01,
-            pricing_available: true,
-        }
+    fn record(id: &str) -> Vec<u8> {
+        serde_json::json!({
+            "id": id,
+            "usage": {
+                "model": "test/model",
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "cached_input_tokens": 0,
+                "cache_creation_input_tokens": 0,
+                "total_tokens": 2,
+                "cost_usd": 0.1,
+                "pricing_available": true,
+                "unpriced_tokens": 0,
+                "timestamp": "2026-11-03T00:00:00Z"
+            },
+            "session_id": "tracker",
+            "conversation_id": "session"
+        })
+        .to_string()
+        .into_bytes()
     }
 
     #[test]
-    fn sqlite_ledger_is_idempotent_by_record_id() {
-        let dir = TempDir::new().expect("dir");
-        let ledger = CostLedger::open_for_backend(dir.path(), "sqlite").expect("open");
-        let value = record();
-        ledger.append(&value).expect("append");
-        ledger.append(&value).expect("retry");
-        assert_eq!(ledger.read_records().expect("read"), vec![value]);
+    fn jsonl_ledger_round_trips_and_migrates_legacy_file() {
+        let dir = TempDir::new().unwrap();
+        let legacy = dir.path().join("state/costs.jsonl");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, [record("a"), record("b")].join(&b'\n')).unwrap();
+        let path = dir.path().join("sessions/session-events-jsonl/costs.jsonl");
+        let ledger = CostLedger::open(&path).unwrap();
+        assert_eq!(ledger.read_records().unwrap().len(), 2);
+        assert!(!legacy.exists());
+        assert!(dir.path().join("state/costs.jsonl.backup").exists());
+        ledger.append(&record("c"), File::sync_all).unwrap();
+        assert_eq!(ledger.read_records().unwrap().len(), 3);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn jsonl_ledger_preserves_cache_dimensions() {
-        let dir = TempDir::new().expect("dir");
-        let ledger = CostLedger::open_for_backend(dir.path(), "jsonl").expect("open");
-        let value = record();
-        ledger.append(&value).expect("append");
-        assert_eq!(ledger.read_records().expect("read"), vec![value]);
+    fn sqlite_ledger_uses_a_separate_table() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("sessions/session-events.db");
+        let ledger = CostLedger::open(&path).unwrap();
+        ledger.append(&record("a"), File::sync_all).unwrap();
+        assert_eq!(ledger.read_records().unwrap().len(), 1);
+        let conn = Connection::open(path).unwrap();
+        let table: String = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='session_cost_records'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(table, "session_cost_records");
+    }
+
+    #[test]
+    fn imported_records_are_idempotent_across_backends() {
+        let dir = TempDir::new().unwrap();
+        let source = CostLedger::open_for_backend(
+            dir.path(),
+            crate::session_events::installation::NativeBackend::Sqlite,
+        )
+        .unwrap();
+        source.append(&record("a"), File::sync_all).unwrap();
+        let target = CostLedger::open_for_backend(
+            dir.path(),
+            crate::session_events::installation::NativeBackend::Jsonl,
+        )
+        .unwrap();
+        let records = source.read_records().unwrap();
+        target.import_records(&records).unwrap();
+        target.import_records(&records).unwrap();
+        assert_eq!(target.read_records().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sqlite_backend_migrates_legacy_jsonl_and_archives_it() {
+        let dir = TempDir::new().unwrap();
+        let legacy = dir.path().join("state/costs.jsonl");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, record("legacy")).unwrap();
+        let ledger = CostLedger::open_for_backend(
+            dir.path(),
+            crate::session_events::installation::NativeBackend::Sqlite,
+        )
+        .unwrap();
+        assert_eq!(ledger.read_records().unwrap().len(), 1);
+        assert!(!legacy.exists());
+        assert!(dir.path().join("state/costs.jsonl.backup").exists());
     }
 }
