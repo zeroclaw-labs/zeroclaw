@@ -257,6 +257,27 @@ pub struct SessionsListTool {
     acp_sessions: Option<AcpSessionReadView>,
 }
 
+fn session_not_found(session_id: &str) -> ToolResult {
+    ToolResult {
+        success: false,
+        output: ToolOutput::default(),
+        error: Some(tool_msg_with_args(
+            "tool-sessions-not-found",
+            &[("session_id", session_id)],
+        )),
+    }
+}
+
+fn history_reader()
+-> anyhow::Result<Arc<dyn zeroclaw_api::session_events::views::SessionHistoryReadPort>> {
+    zeroclaw_api::session_events::capture::current_session_execution()
+        .and_then(|execution| execution.history_reader())
+        .ok_or_else(|| anyhow::Error::msg(tool_msg("tool-sessions-native-reader-unavailable")))
+}
+
+/// Session tool backed by the current authorized execution context.
+#[derive(Default)]
+pub struct SessionsListTool;
 impl SessionsListTool {
     pub fn new(backend: Arc<dyn SessionBackend>) -> Self {
         Self {
