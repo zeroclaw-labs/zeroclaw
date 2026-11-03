@@ -35284,7 +35284,6 @@ api_key = "other-key"
             EventCursor, EventData, ModelResolution, SessionEventStore,
         };
         use zeroclaw_config::scattered_types::{CloudEscalationPolicy, EffortRoutingConfig};
-        use zeroclaw_kernel::session::engine::EngineSessionSource;
 
         struct RejectReset {
             inner: Arc<dyn SessionExecutionPort>,
@@ -35480,7 +35479,8 @@ api_key = "other-key"
                 &family,
             )
             .expect("store");
-            let stream = source.session_id(&family).await.expect("stream");
+            let stream =
+                zeroclaw_api::session_events::SessionId::parse(family.to_owned()).expect("stream");
             let events = store
                 .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
                 .expect("events")
@@ -35615,7 +35615,6 @@ api_key = "other-key"
         use zeroclaw_api::session_events::{
             EventCursor, EventData, ModelResolution, SessionEventStore,
         };
-        use zeroclaw_kernel::session::engine::EngineSessionSource;
 
         for backend in ["sqlite", "jsonl"] {
             for reject_switch in [false, true] {
@@ -35762,7 +35761,8 @@ api_key = "other-key"
                         &family,
                     )
                     .unwrap();
-                    let stream = source.session_id(&family).await.unwrap();
+                    let stream =
+                        zeroclaw_api::session_events::SessionId::parse(family.to_owned()).unwrap();
                     let events = store
                         .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
                         .unwrap()
@@ -40384,7 +40384,7 @@ api_key = "other-key"
         use zeroclaw_api::session_events::capture::{
             ContextSnapshot, EngineTurnFuture, EngineTurnInput, SessionExecutionPort,
         };
-        use zeroclaw_api::session_events::{BranchId, ContractError, SessionId};
+        use zeroclaw_api::session_events::BranchId;
         use zeroclaw_kernel::session::engine::{
             EngineSessionAuthority, EngineSessionSource, SessionDescriptor, SessionReadHandle,
         };
@@ -40426,9 +40426,6 @@ api_key = "other-key"
         }
         #[async_trait::async_trait]
         impl EngineSessionSource for PendingSource {
-            async fn session_id(&self, _: &str) -> Result<SessionId, ContractError> {
-                SessionId::parse("channel-recovery-fixture")
-            }
             async fn describe(&self, _: String) -> anyhow::Result<Option<SessionDescriptor>> {
                 Ok(None)
             }
@@ -40464,7 +40461,7 @@ api_key = "other-key"
                 _: ContextSnapshot,
             ) -> anyhow::Result<Arc<dyn SessionExecutionPort>> {
                 authority.authorize_context(
-                    &self.session_id(&family).await?,
+                    &zeroclaw_api::session_events::SessionId::parse(family.to_owned())?,
                     &BranchId::parse("fixture-branch")?,
                 )?;
                 Ok(Arc::new(PendingPort {
@@ -40580,7 +40577,6 @@ api_key = "other-key"
     #[tokio::test]
     async fn native_channel_precheck_retry_and_timeout_preserve_durable_outcomes() {
         use zeroclaw_api::session_events::{EventCursor, EventKind, SessionEventStore};
-        use zeroclaw_kernel::session::engine::EngineSessionSource;
         for backend in ["sqlite", "jsonl"] {
             for times_out in [false, true] {
                 let directory = tempfile::TempDir::new().expect("directory");
@@ -40643,7 +40639,8 @@ api_key = "other-key"
                     &family,
                 )
                 .expect("published family");
-                let stream = source.session_id(&family).await.expect("stream");
+                let stream = zeroclaw_api::session_events::SessionId::parse(family.to_owned())
+                    .expect("stream");
                 let events = store
                     .read_page(
                         &stream,
@@ -40681,7 +40678,6 @@ api_key = "other-key"
     #[tokio::test]
     async fn native_channel_draft_final_and_failed_delivery_are_distinct() {
         use zeroclaw_api::session_events::{EventCursor, EventKind, SessionEventStore};
-        use zeroclaw_kernel::session::engine::EngineSessionSource;
         for backend in ["sqlite", "jsonl"] {
             for (finalize_fails, undelivered) in [(false, false), (true, false), (true, true)] {
                 let directory = tempfile::tempdir().expect("directory");
@@ -40734,7 +40730,8 @@ api_key = "other-key"
                     &family,
                 )
                 .expect("family");
-                let stream = source.session_id(&family).await.expect("stream");
+                let stream = zeroclaw_api::session_events::SessionId::parse(family.to_owned())
+                    .expect("stream");
                 let events = store
                     .read_page(
                         &stream,
