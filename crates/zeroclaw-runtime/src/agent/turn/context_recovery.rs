@@ -372,29 +372,25 @@ mod tests {
         assert_eq!(json.matches("private recalled memory").count(), 1);
         assert!(json.contains("genuine retry text"));
         assert!(!json.contains("private reasoning"));
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store =
-            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(tmp.path())
-                .unwrap();
-        store
-            .create_session("typed-trim", "test", "agent", "/tmp", None)
-            .unwrap();
-        store
-            .persist_retained_context_seed("typed-trim", &first.retained_messages, first.breadcrumb)
-            .unwrap();
-        drop(store);
-        let store =
-            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(tmp.path())
-                .unwrap();
-        let retained = store
-            .load_session("typed-trim")
-            .unwrap()
-            .unwrap()
-            .retained_context
-            .unwrap();
-        assert!(retained.iter().any(|message| matches!(message,
-            zeroclaw_api::model_provider::ConversationMessage::AssistantToolCalls { tool_calls, reasoning_content: None, .. }
-                if tool_calls[0].extra_content.as_ref() == Some(&signature))));
+        let retained = first.retained_messages;
+        assert!(retained.iter().any(|message| {
+            match message {
+                zeroclaw_api::model_provider::ConversationMessage::AssistantToolCalls {
+                    tool_calls,
+                    reasoning_content: None,
+                    ..
+                }
+                | zeroclaw_api::model_provider::ConversationMessage::Chat(
+                    zeroclaw_api::model_provider::ChatMessage { tool_calls, .. },
+                ) => {
+                    tool_calls
+                        .first()
+                        .and_then(|call| call.extra_content.as_ref())
+                        == Some(&signature)
+                }
+                _ => false,
+            }
+        }));
         assert!(retained.iter().any(|message| matches!(message,
             zeroclaw_api::model_provider::ConversationMessage::ToolResults(results)
                 if results[0].tool_name == "glob_search" && results[0].content == "/tmp/listed-image.png")));

@@ -1865,6 +1865,16 @@ model = "vision-model"
         );
         let history = vec![
             ChatMessage::user("read the multimodal source".to_string()),
+            ChatMessage::assistant_tool_calls(
+                "",
+                vec![zeroclaw_api::model_provider::ToolCall {
+                    id: "call-test".into(),
+                    name: "shell".into(),
+                    arguments: "{}".into(),
+                    extra_content: None,
+                }],
+                None,
+            ),
             carrier,
         ];
 
@@ -1888,16 +1898,10 @@ model = "vision-model"
             prepare_messages_for_iteration(&history, &MultimodalConfig::default(), true, None)
                 .await
                 .expect("degrade preparation succeeds");
-        let parsed =
-            zeroclaw_api::tool_carrier::parse_native_tool_carrier(&prepared.messages[1].content)
-                .expect("degraded carrier still parses");
-        assert!(
-            parsed.attachments.is_empty(),
-            "the declared attachment is stripped"
-        );
+        assert!(prepared.messages[2].attachments.is_empty());
         assert_eq!(
-            parsed.text, body,
-            "the carrier body, marker syntax included, survives the degrade"
+            prepared.messages[2].content,
+            format!("{body}\n\n(media attachment omitted)")
         );
 
         // A carrier whose body only LOOKS like it carries images never

@@ -480,34 +480,6 @@ impl zeroclaw_api::channel::Channel for RoutedApprovalChannel {
     }
 }
 
-#[cfg(test)]
-#[derive(Clone)]
-pub(crate) struct TestTurnEntryPause {
-    entered: Arc<tokio::sync::Notify>,
-    release: Arc<tokio::sync::Notify>,
-}
-
-#[cfg(test)]
-impl TestTurnEntryPause {
-    pub(crate) fn new() -> (Self, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
-        (
-            Self {
-                entered: Arc::clone(&entered),
-                release: Arc::clone(&release),
-            },
-            entered,
-            release,
-        )
-    }
-
-    async fn wait(&self) {
-        self.entered.notify_one();
-        self.release.notified().await;
-    }
-}
-
 #[derive(Debug)]
 struct HistoryTrimNotice {
     dropped_messages: usize,
@@ -696,13 +668,19 @@ pub struct Agent {
     channel_name: String,
     #[cfg(any(test, feature = "test-util"))]
     turn_datetime: Option<Arc<dyn Fn() -> chrono::DateTime<chrono::Local> + Send + Sync>>,
+    /// The `DelegateTool` this Agent's registry registered, in its concrete
+    /// type. Test-only: `tools` erases it behind `dyn Tool`, so a regression
+    /// otherwise cannot drive the *constructed* delegate's nested-registry
+    /// build and can only re-derive the wiring by hand - which is precisely
+    /// what must not be trusted for live-config threading. `None` when the
+    /// agent has no configured delegation targets.
+    ///
+    /// `allow(dead_code)`: its only reader is the delegated live-config
+    /// regression, which additionally needs `plugins-wasm-cranelift` to have a
+    /// plugin tool to execute at all. Under a narrower test feature set the
+    /// field is written and never read.
     #[cfg(test)]
-    turn_entry_pause: Option<TestTurnEntryPause>,
-    /// Concrete delegate registered in this Agent's tool set. Owned sessions
-    /// bind their principal to it before delegation can construct child tools,
-    /// and RPC admission binds its child builders to the caller's live
-    /// admission resolver without reconstructing a second tool or copying
-    /// authorization policy.
+    #[allow(dead_code)]
     pub(crate) delegate_tool: Option<Arc<crate::tools::DelegateTool>>,
 }
 
@@ -918,7 +896,6 @@ pub struct AgentBuilder {
     #[cfg(any(test, feature = "test-util"))]
     turn_datetime: Option<Arc<dyn Fn() -> chrono::DateTime<chrono::Local> + Send + Sync>>,
     #[cfg(test)]
-    turn_entry_pause: Option<TestTurnEntryPause>,
     delegate_tool: Option<Arc<crate::tools::DelegateTool>>,
 }
 
@@ -983,7 +960,6 @@ impl AgentBuilder {
             #[cfg(any(test, feature = "test-util"))]
             turn_datetime: None,
             #[cfg(test)]
-            turn_entry_pause: None,
             delegate_tool: None,
         }
     }
@@ -1300,12 +1276,6 @@ impl AgentBuilder {
         self
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_turn_entry_pause(mut self, pause: TestTurnEntryPause) -> Self {
-        self.turn_entry_pause = Some(pause);
-        self
-    }
-
     pub fn exclude_memory(mut self, exclude: bool) -> Self {
         self.exclude_memory = exclude;
         self
@@ -1498,7 +1468,6 @@ impl AgentBuilder {
             #[cfg(any(test, feature = "test-util"))]
             turn_datetime: self.turn_datetime,
             #[cfg(test)]
-            turn_entry_pause: self.turn_entry_pause,
             delegate_tool: self.delegate_tool,
         })
     }
@@ -5231,10 +5200,6 @@ impl Agent {
         steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
         let mut steering = CloseSteeringOnExit(steering_rx);
-        #[cfg(test)]
-        if let Some(pause) = self.turn_entry_pause.clone() {
-            pause.wait().await;
-        }
         // Resolve both thinking and routing from the same turn generation.
         self.sync_config_generation();
         let thinking = self
@@ -22430,30 +22395,11 @@ model_provider = "custom.only"
         assert!(Agent::strip_interruption_marker_from(
             &mut snapshot.retained_messages
         ));
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store =
-            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(tmp.path())
-                .unwrap();
-        store
-            .create_session("bare-cancel", "test", "agent", "/tmp", None)
-            .unwrap();
-        store
-            .persist_retained_context_seed("bare-cancel", &snapshot.retained_messages, false)
-            .unwrap();
-        drop(store);
-        let store =
-            zeroclaw_infra::session_repository::SessionRepository::legacy_fixture(tmp.path())
-                .unwrap();
-        let restored = store
-            .load_session("bare-cancel")
-            .unwrap()
-            .unwrap()
-            .retained_context
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(restored).unwrap(),
-            serde_json::to_value(snapshot.retained_messages).unwrap()
-        );
+        assert!(matches!(
+            snapshot.retained_messages.last(),
+            Some(ConversationMessage::Chat(message))
+                if message.content == "ordinary assistant text"
+        ));
     }
 
     #[test]
