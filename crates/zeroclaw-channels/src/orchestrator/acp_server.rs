@@ -2589,9 +2589,11 @@ impl AcpServer {
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<TurnEvent>(100);
 
         let config = self.config_snapshot();
-        let cost_tracker = self.cost_tracker.clone().or_else(|| {
-            CostTracker::get_or_init_global(config.cost.clone(), &config.data_dir)
-        });
+        let cost_tracker = zeroclaw_runtime::cost::CostTracker::get_or_init_global(
+            config.cost.clone(),
+            &config.data_dir,
+            &config.channels.session_backend,
+        );
         let cost_pricing = std::sync::Arc::new(
             zeroclaw_runtime::agent::cost::build_model_provider_pricing(&config),
         );
