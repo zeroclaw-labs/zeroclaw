@@ -258,7 +258,7 @@ export interface AgentSessionRuntime {
   /** Whether the session's turn is still running on the gateway. */
   getState(sessionId: string, signal?: AbortSignal): Promise<SessionStateResponse>;
   delete(sessionId: string): Promise<{ deleted: boolean }>;
-  rename(sessionId: string, name: string): Promise<{ session_id: string; name: string }>;
+  rename(sessionId: string, name: string): Promise<{ session_id: string; title: string }>;
   mintId(): string;
 }
 

@@ -10130,9 +10130,9 @@ impl RpcDispatcher {
     async fn handle_session_rename(&self, params: &Value) -> RpcResult {
         use zeroclaw_api::session_keys::MAX_SESSION_NAME_CHARS;
         let req: SessionRenameParams = parse_params(params)?;
-        let name = req.name.trim();
+        let name = req.title.trim();
         if name.is_empty() {
-            return Err(rpc_err(INVALID_PARAMS, "session/rename requires a `name`"));
+            return Err(rpc_err(INVALID_PARAMS, "session/rename requires a `title`"));
         }
         if name.chars().count() > MAX_SESSION_NAME_CHARS {
             return Err(rpc_err(
@@ -10164,7 +10164,7 @@ impl RpcDispatcher {
                 .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
             return to_result(SessionRenameResult {
                 session_id: req.session_id.clone(),
-                name: name.into(),
+                title: name.into(),
             });
         }
         #[cfg(not(test))]
@@ -10184,7 +10184,7 @@ impl RpcDispatcher {
                 .map_err(|e| rpc_err(INTERNAL_ERROR, format!("Failed to rename session: {e}")))?;
             to_result(SessionRenameResult {
                 session_id: req.session_id.clone(),
-                name: name.to_string(),
+                title: name.to_string(),
             })
         }
     }
@@ -10415,13 +10415,14 @@ impl RpcDispatcher {
                 }
                 Some(SessionEntry {
                     session_id,
-                    session_key: meta.key,
+
                     created_at: meta.created_at.to_rfc3339(),
                     last_activity: meta.last_activity.to_rfc3339(),
                     message_count: meta.message_count,
                     agent_alias,
                     channel_id: meta.channel_id,
-                    name: meta.title,
+                    title: meta.title,
+                    creation_source: Some("rpc".to_owned()),
                 })
             })
             .collect();
@@ -10429,7 +10430,7 @@ impl RpcDispatcher {
             right
                 .last_activity
                 .cmp(&left.last_activity)
-                .then_with(|| left.session_key.cmp(&right.session_key))
+                .then_with(|| left.session_id.cmp(&right.session_id))
         });
         if let Some(limit) = req.limit {
             sessions.truncate(limit);
@@ -10542,20 +10543,21 @@ impl RpcDispatcher {
             };
             sessions.push(SessionEntry {
                 session_id,
-                session_key: family,
+
                 created_at: date(summary.created_at)?,
                 last_activity: date(summary.last_activity)?,
                 message_count: summary.message_count,
                 agent_alias: Some(descriptor.owning_agent),
                 channel_id: summary.channel_id().map(str::to_owned),
-                name: summary.title().map(str::to_owned),
+                title: summary.title().map(str::to_owned),
+                creation_source: summary.creation_source().map(str::to_owned),
             });
         }
         sessions.sort_by(|left, right| {
             right
                 .last_activity
                 .cmp(&left.last_activity)
-                .then_with(|| left.session_key.cmp(&right.session_key))
+                .then_with(|| left.session_id.cmp(&right.session_id))
         });
         if let Some(limit) = req.limit {
             sessions.truncate(limit);
@@ -10631,13 +10633,14 @@ impl RpcDispatcher {
             };
             sessions.push(SessionEntry {
                 session_id: summary.session_uuid.clone(),
-                session_key: summary.session_uuid,
+
                 created_at,
                 last_activity,
                 message_count,
                 agent_alias: Some(summary.agent_alias),
                 channel_id: None,
-                name,
+                title: name,
+                creation_source: Some("acp".to_owned()),
             });
         }
 
@@ -34933,6 +34936,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_session_commands_and_status_do_not_require_legacy_backend() {
+        for backend in ["sqlite", "jsonl"] {
+            let directory = tempfile::TempDir::new().expect("directory");
+            let mut config = make_acp_test_config(&directory);
+            config.channels.session_backend = backend.into();
+            config.memory.backend = "none".into();
+            let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
+                4, 10, 60,
+            ));
+            let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+            let mut ctx = RpcContext::minimal(config, sessions);
+            let source = Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                ctx.config.clone(),
+            ));
+            let context = Arc::get_mut(&mut ctx).expect("context");
+            context.native_sessions = Some(source);
+            context.session_backend = None;
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let mut dispatcher = RpcDispatcher::new(ctx, tx, "native-commands-fixture".into());
+            dispatcher.set_authenticated_for_test();
+            dispatcher
+                .handle_session_new_for_test(&json!({
+                    "agent_alias":"test-agent", "session_id":"native-commands",
+                }))
+                .await
+                .expect("session");
+            let append = dispatcher
+                .handle_session_append(&json!({
+                    "session_id":"native-commands", "content":"unchanged assistant content",
+                }))
+                .await
+                .expect("append without legacy backend");
+            assert_eq!(append["message_count"], 1);
+            let rename = dispatcher
+                .handle_session_rename(&json!({
+                    "session_id":"native-commands", "title":"Renamed native session",
+                }))
+                .await
+                .expect("rename without legacy backend");
+            assert_eq!(rename["title"], "Renamed native session");
+            let status = dispatcher.handle_agents_status().await.expect("status");
+            let agent = status["agents"]
+                .as_array()
+                .expect("agents")
+                .iter()
+                .find(|agent| agent["alias"] == "test-agent")
+                .expect("agent");
+            assert_eq!(agent["persisted_sessions"], 1);
+            dispatcher.ctx.sessions.remove("native-commands").await;
+            let status = dispatcher.handle_status().await.expect("persisted status");
+            assert_eq!(status["active_sessions"], 1, "{backend}: {status}");
+            let listed = dispatcher
+                .handle_session_list(&json!({"query":"unchanged assistant"}))
+                .await
+                .expect("search standard history after eviction");
+            assert_eq!(listed["sessions"][0]["session_id"], "native-commands");
+            assert_eq!(listed["sessions"][0]["title"], "Renamed native session");
+            let messages = dispatcher
+                .handle_session_messages(&json!({"session_id":"native-commands"}))
+                .await
+                .expect("read standard history after eviction");
+            assert_eq!(
+                messages["messages"][0]["content"],
+                "unchanged assistant content"
+            );
+            let state = dispatcher
+                .handle_session_state(&json!({"session_id":"native-commands"}))
+                .await
+                .expect("read standard state after eviction");
+            assert_eq!(state["state"], "idle");
+        }
+    }
+
+    #[tokio::test]
     async fn session_approve_unknown_reply_is_recorded_only_in_existing_authorized_history() {
         use zeroclaw_api::session_events::{EventCursor, EventData};
         use zeroclaw_kernel::session::engine::EngineSessionSource;
@@ -50974,7 +51051,7 @@ mod tests {
                     "session_id": &session_id,
                     "prompt": "must not run",
                     "content": "must not append or steer",
-                    "name": "must not rename",
+                    "title": "must not rename",
                     "request_id": "owner-request",
                     "decision": "allow_once",
                 },
@@ -56630,10 +56707,14 @@ mod tests {
             &mut rx,
             2,
             "session/rename",
-            json!({"session_id": sid, "name": "  Nightly run  "}),
+            json!({"session_id": sid, "title": "  Nightly run  "}),
         )
         .await;
-        assert_eq!(renamed["result"]["name"], json!("Nightly run"), "{renamed}");
+        assert_eq!(
+            renamed["result"]["title"],
+            json!("Nightly run"),
+            "{renamed}"
+        );
         let listed = rpc(&mut operator, &mut rx, 3, "session/list", json!({})).await;
         let entry = listed["result"]["sessions"]
             .as_array()
@@ -56642,13 +56723,13 @@ mod tests {
             .find(|entry| entry["session_id"] == sid)
             .unwrap_or_else(|| panic!("{listed}"))
             .clone();
-        assert_eq!(entry["name"], json!("Nightly run"), "{entry}");
+        assert_eq!(entry["title"], json!("Nightly run"), "{entry}");
 
         for (id, method, params) in [
             (
                 4,
                 "session/rename",
-                json!({"session_id": sid, "name": "   "}),
+                json!({"session_id": sid, "title": "   "}),
             ),
             (
                 5,
@@ -56668,7 +56749,7 @@ mod tests {
             &mut rx,
             6,
             "session/rename",
-            json!({"session_id": "nope", "name": "x"}),
+            json!({"session_id": "nope", "title": "x"}),
         )
         .await;
         assert_eq!(
@@ -56725,7 +56806,11 @@ mod tests {
                 "session/append",
                 json!({"session_id": sid, "content": "x"}),
             ),
-            (2, "session/rename", json!({"session_id": sid, "name": "x"})),
+            (
+                2,
+                "session/rename",
+                json!({"session_id": sid, "title": "x"}),
+            ),
             (3, "session/abort", json!({"session_id": sid})),
             (
                 4,

@@ -2373,6 +2373,14 @@ pub async fn handle_api_session_rename(
     if let Err(e) = require_auth(&state, &headers) {
         return e.into_response();
     }
+    let name = body["title"].as_str().unwrap_or("").trim();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error":"title is required"})),
+        )
+            .into_response();
+    }
 
     if state.native_sessions.is_some() {
         return crate::session_history::response(
@@ -2383,7 +2391,7 @@ pub async fn handle_api_session_rename(
                     .await?
                     .rename(name)
                     .await?;
-                Ok(serde_json::json!({"session_id":id,"name":name}))
+                Ok(serde_json::json!({"session_id":id,"title":name}))
             }
             .await,
         );
