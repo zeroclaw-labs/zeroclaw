@@ -327,6 +327,9 @@ type GatedOpPause = (
 #[cfg(test)]
 type PromptRegistrationPause = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
+#[cfg(test)]
+type RetirementCommitHook = Box<dyn FnMut(bool) + Send>;
+
 type CancelTokenEntry = (u64, Option<u64>, tokio_util::sync::CancellationToken);
 
 #[cfg(test)]
@@ -2052,6 +2055,56 @@ impl SessionStore {
             )))
         })
         .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_test_retirement_pause(&self) {
+        let Some((entered, release)) = self.test_retirement_pause.lock().unwrap().take() else {
+            return;
+        };
+        entered.notify_one();
+        release.notified().await;
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(crate) async fn wait_test_retirement_pause(&self) {}
+
+    #[cfg(test)]
+    async fn wait_test_retirement_removal_pause(&self) {
+        let Some((entered, release)) = self.test_retirement_removal_pause.lock().unwrap().take()
+        else {
+            return;
+        };
+        entered.notify_one();
+        release.notified().await;
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    async fn wait_test_retirement_removal_pause(&self) {}
+
+    #[cfg(test)]
+    pub(crate) fn set_test_retirement_removal_pause(&self) -> PromptRegistrationPause {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *self.test_retirement_removal_pause.lock().unwrap() =
+            Some((Arc::clone(&entered), Arc::clone(&release)));
+        (entered, release)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_retirement_commit_hook(&self, hook: impl FnMut(bool) + Send + 'static) {
+        *self.test_retirement_commit_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_retirement_pause(&self) -> PromptRegistrationPause {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *self.test_retirement_pause.lock().unwrap() =
+            Some((Arc::clone(&entered), Arc::clone(&release)));
+        (entered, release)
     }
 
     pub fn remove_cancel_token(&self, id: &str, generation: u64) {

@@ -6208,23 +6208,25 @@ impl RpcDispatcher {
                         let owner = effective_owner.clone();
                         tokio::task::spawn_blocking(move || -> anyhow::Result<AcpSessionNewLoad> {
                             match store_cloned.load_session_for_restore(&sid)? {
-                            zeroclaw_infra::session_repository::SessionRestore::Restorable(
-                                data,
-                            ) => Ok(AcpSessionNewLoad::Restored(data)),
-                            zeroclaw_infra::session_repository::SessionRestore::Missing => {
-                                store_cloned.create_session_with_interaction_surface(
-                                    &sid, "rpc",
-                                    &alias,
-                                    &cwd_owned,
-                                    resolved_interaction_surface.map(|surface| surface.as_str()),
-                                    owner.as_deref(),
-                                )?;
-                                Ok(AcpSessionNewLoad::Created)
+                                zeroclaw_infra::session_repository::SessionRestore::Restorable(
+                                    data,
+                                ) => Ok(AcpSessionNewLoad::Restored(data)),
+                                zeroclaw_infra::session_repository::SessionRestore::Missing => {
+                                    store_cloned.create_session_with_interaction_surface(
+                                        &sid,
+                                        "rpc",
+                                        &alias,
+                                        &cwd_owned,
+                                        resolved_interaction_surface
+                                            .map(|surface| surface.as_str()),
+                                        owner.as_deref(),
+                                    )?;
+                                    Ok(AcpSessionNewLoad::Created)
+                                }
+                                zeroclaw_infra::session_repository::SessionRestore::Killed => {
+                                    Ok(AcpSessionNewLoad::Killed)
+                                }
                             }
-                            zeroclaw_infra::session_repository::SessionRestore::Killed => {
-                                Ok(AcpSessionNewLoad::Killed)
-                            }
-                        }
                         })
                         .await
                     };
@@ -6261,7 +6263,8 @@ impl RpcDispatcher {
                                         &data.messages,
                                     )
                                 });
-                            seed_event = agent.seed_conversation_history_with_event(provider_history);
+                            seed_event =
+                                agent.seed_conversation_history_with_event(provider_history);
                             // Restore the durable TodoWrite plan into the fresh
                             // in-memory session and re-emit it so the resuming /
                             // reconnecting client's tracker repopulates without a
@@ -6323,112 +6326,31 @@ impl RpcDispatcher {
                 }
                 crate::rpc::types::ChatMode::Chat => {
                     if let Some(native) = &native_restore {
-                        if let Some(context) = native.restore_context().await.map_err(|error|rpc_err(INTERNAL_ERROR,error.to_string()))? {
-                            agent.set_history_has_trim_breadcrumb(context.history_has_trim_breadcrumb.unwrap_or(false));
+                        if let Some(context) = native
+                            .restore_context()
+                            .await
+                            .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?
+                        {
+                            agent.set_history_has_trim_breadcrumb(
+                                context.history_has_trim_breadcrumb.unwrap_or(false),
+                            );
                             message_count = context.messages.len();
-                            seed_event = agent.seed_conversation_history_with_event(context.messages);
+                            seed_event =
+                                agent.seed_conversation_history_with_event(context.messages);
                             if seed_event.is_some() {
-                                native.replace_context(zeroclaw_api::session_events::capture::ContextSnapshot {
-                                    messages:(agent.history()).to_vec(),
-                                    history_has_trim_breadcrumb:Some(agent.history_has_trim_breadcrumb()),
-                                }, "session_restore_trim").await.map_err(|error|rpc_err(INTERNAL_ERROR,error.to_string()))?;
-                            }
-                        }
-                    } else {
-                        #[cfg(test)]
-                        if let Some(ref backend) = self.ctx.session_backend {
-                        let session_key = format!("rpc_{session_id}");
-                        let _ = backend.set_session_agent_alias(&session_key, &req.agent_alias);
-                        // Fail closed: an unreadable transcript must not become
-                        // an empty history that a later turn authoritatively
-                        // persists over the existing durable session.
-                        let stored = match backend.try_load(&session_key) {
-                            Ok(stored) => stored,
-                            Err(e) => {
-                                ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(
-                                        module_path!(),
-                                        ::zeroclaw_log::Action::Note
+                                native
+                                    .replace_context(
+                                        zeroclaw_api::session_events::capture::ContextSnapshot {
+                                            messages: (agent.history()).to_vec(),
+                                            history_has_trim_breadcrumb: Some(
+                                                agent.history_has_trim_breadcrumb(),
+                                            ),
+                                        },
+                                        "session_restore_trim",
                                     )
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                    .with_attrs(::serde_json::json!({
-                                        "session_key": session_key,
-                                        "error": format!("{}", e),
-                                    })),
-                                    "Failed to load RPC session transcript; refusing to open with unverified history"
-                                );
-                                return Err(rpc_err(
-                                    INTERNAL_ERROR,
-                                    "session restore unavailable; retry the connection",
-                                ));
+                                    .await
+                                    .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
                             }
-                        };
-                        if !stored.is_empty() {
-                            // Breadcrumb provenance is the backend's own
-                            // canonical record alongside the transcript, never
-                            // inferred from message text. Set it BEFORE
-                            // seeding: seeding trims immediately if the
-                            // restored transcript is over the structured cap,
-                            // and that seed-time trim reads the agent's
-                            // current breadcrumb flag to decide whether a
-                            // leading synthetic marker counts as a real turn.
-                            match backend.get_session_trim_breadcrumb(&session_key) {
-                                Ok(opt) => {
-                                    agent.set_history_has_trim_breadcrumb(opt.unwrap_or(false));
-                                    seed_event = agent.seed_history_with_event(&stored);
-                                    message_count = stored.len();
-                                    // Seed-time trim only fires when the
-                                    // restored history exceeded the structured
-                                    // cap, so it dropped rows, not just
-                                    // relabeled them. Mirror the ACP restore
-                                    // contract: persist the retained
-                                    // projection and corrected breadcrumb
-                                    // before the session goes live, or a
-                                    // reconnect before the next prompt
-                                    // reloads the untrimmed durable prefix
-                                    // and repeats the trim, leaving the live
-                                    // agent and the durable session
-                                    // disagreeing.
-                                    if seed_event.is_some() {
-                                        let durable = zeroclaw_providers::durable_chat_messages(
-                                            agent.history(),
-                                        );
-                                        if !replace_rpc_chat_conversation_state(
-                                            backend.as_ref(),
-                                            &session_id,
-                                            &session_key,
-                                            &durable,
-                                            agent.history_has_trim_breadcrumb(),
-                                        ) {
-                                            return Err(rpc_err(
-                                                INTERNAL_ERROR,
-                                                "session restore unavailable; retry the connection",
-                                            ));
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    ::zeroclaw_log::record!(
-                                        WARN,
-                                        ::zeroclaw_log::Event::new(
-                                            module_path!(),
-                                            ::zeroclaw_log::Action::Note
-                                        )
-                                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                                        .with_attrs(::serde_json::json!({
-                                            "session_key": session_key,
-                                            "error": format!("{}", e),
-                                        })),
-                                        "Failed to read trim breadcrumb provenance for RPC restore; refusing to open with unverified history"
-                                    );
-                                    return Err(rpc_err(
-                                        INTERNAL_ERROR,
-                                        "session restore unavailable; retry the connection",
-                                    ));
-                                }
-                            }
-                        }
                         }
                     }
                 }
@@ -6437,21 +6359,33 @@ impl RpcDispatcher {
             if matches!(chat_mode, crate::rpc::types::ChatMode::Acp)
                 && let Some(port) = &native_restore
             {
-                if let Some(context) = port.restore_context().await.map_err(|error|rpc_err(INTERNAL_ERROR,error.to_string()))? {
-                    agent.set_history_has_trim_breadcrumb(context.history_has_trim_breadcrumb.unwrap_or(false));
+                if let Some(context) = port
+                    .restore_context()
+                    .await
+                    .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?
+                {
+                    agent.set_history_has_trim_breadcrumb(
+                        context.history_has_trim_breadcrumb.unwrap_or(false),
+                    );
                     message_count = context.messages.len();
                     seed_event = agent.seed_conversation_history_with_event(context.messages);
                     if seed_event.is_some() {
-                        port.replace_context(zeroclaw_api::session_events::capture::ContextSnapshot {
-                            messages: agent.history().to_vec(),
-                            history_has_trim_breadcrumb: Some(agent.history_has_trim_breadcrumb()),
-                        }, "session_restore_trim").await.map_err(|error|rpc_err(INTERNAL_ERROR,error.to_string()))?;
+                        port.replace_context(
+                            zeroclaw_api::session_events::capture::ContextSnapshot {
+                                messages: agent.history().to_vec(),
+                                history_has_trim_breadcrumb: Some(
+                                    agent.history_has_trim_breadcrumb(),
+                                ),
+                            },
+                            "session_restore_trim",
+                        )
+                        .await
+                        .map_err(|error| rpc_err(INTERNAL_ERROR, error.to_string()))?;
                     }
                 }
             } else if matches!(chat_mode, crate::rpc::types::ChatMode::Acp) {
                 self.persist_seed_trim_before_notice(&session_id, seed_event.as_ref())
-                    .await
-                    ?;
+                    .await?;
             }
             Ok::<_, JsonRpcError>((message_count, seed_event, plan))
         }
@@ -8748,40 +8682,8 @@ impl RpcDispatcher {
             });
         }
 
-        match chat_mode {
-            crate::rpc::types::ChatMode::Acp => {
-                // Native ACP turns always own a checkpoint. Their terminal
-                // projection is committed above; falling back to a wholesale
-                // transcript replacement here would erase the append-only
-                // journal frontier and resurrect trimmed data.
-            }
-            crate::rpc::types::ChatMode::Chat => {
-                // A refused turn never touched the Agent, so there is nothing
-                // of it to persist.
-                #[cfg(test)]
-                if native_session.is_none()
-                    && !matches!(outcome, Err(crate::rpc::turn::TurnError::Refused(_)))
-                    && let Some(ref backend) = self.ctx.session_backend
-                    && let Some(agent) = self.ctx.sessions.get_agent(sid).await
-                {
-                    let key = format!("rpc_{sid}");
-                    // Replace the durable transcript and breadcrumb flag with
-                    // the agent's own authoritative post-turn history, as one
-                    // state, rather than appending this turn's prompt/response
-                    // delta on top of a transcript the agent's loop may have
-                    // already trimmed underneath it.
-                    let agent = agent.lock().await;
-                    let durable = zeroclaw_providers::durable_chat_messages(agent.history());
-                    replace_rpc_chat_conversation_state(
-                        backend.as_ref(),
-                        sid,
-                        &key,
-                        &durable,
-                        agent.history_has_trim_breadcrumb(),
-                    );
-                }
-            }
-        }
+        // The turn end is the latest activity for orphan retirement.
+        self.ctx.sessions.touch(sid).await;
 
         // Report the same durable transcript count as the session picker and
         // pager. The live model context can omit or compact historical rows.
@@ -17149,48 +17051,6 @@ pub(super) async fn forward_turn_event(
     }
 }
 
-/// Replace the RPC chat session's durable transcript and breadcrumb flag
-/// with the agent's own authoritative post-turn history. A durable write
-/// failure here must not be silently swallowed: the turn is still reported
-/// to the RPC client as completed, but the durable store then disagrees
-/// with what the caller claims was persisted, so failures are logged with
-/// session context for operators to notice.
-///
-/// Returns `true` when the row was committed or there was nothing left to
-/// persist (session already deleted), and `false` when the durable write
-/// itself failed, so a restore-time caller can fail closed instead of
-/// letting the session go live against a store that still has the
-/// untrimmed prefix.
-#[cfg(test)]
-fn replace_rpc_chat_conversation_state(
-    backend: &dyn zeroclaw_infra::session_events::upgrade::fixtures::session_backend::SessionBackend,
-    session_id: &str,
-    session_key: &str,
-    durable: &[zeroclaw_providers::ChatMessage],
-    breadcrumb_present: bool,
-) -> bool {
-    // Guarded replacement, not check-then-act: a delete committing between a
-    // separate existence probe and the write would be silently undone by the
-    // replace recreating the session row/files. When deletion already won
-    // (`Ok(false)`) there is nothing left to persist, so skip quietly.
-    match backend.replace_conversation_state_if_exists(session_key, durable, breadcrumb_present) {
-        Ok(_) => true,
-        Err(e) => {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({
-                        "session_id": session_id,
-                        "error": format!("{}", e),
-                    })),
-                "Failed to persist authoritative post-turn conversation state"
-            );
-            false
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod connection_test_support {
     use super::RpcContext;
@@ -23462,8 +23322,7 @@ mod tests {
             config.risk_profiles["test-profile"].level,
             zeroclaw_config::autonomy::AutonomyLevel::Supervised
         );
-        let data_dir = config.data_dir.clone();
-        let (operator, sessions, _, _) = make_persistence_test_dispatcher(config, &data_dir);
+        let (operator, sessions) = make_native_test_dispatcher(config);
         let (mut caller, mut rx) = roster_peer(&operator.ctx, 4242).await;
         let sid = "unheld-tool";
         let response = rpc(
@@ -30595,6 +30454,60 @@ mod tests {
         assert!(agent.get("runtime_profile").is_none());
     }
 
+    fn make_native_test_dispatcher(
+        config: zeroclaw_config::schema::Config,
+    ) -> (RpcDispatcher, Arc<crate::rpc::session::SessionStore>) {
+        let data_dir = config.data_dir.clone();
+        let (mut dispatcher, sessions) = make_acp_test_dispatcher(config);
+        let ctx = Arc::get_mut(&mut dispatcher.ctx).expect("unshared fixture context");
+        ctx.session_repository = Some(Arc::new(
+            zeroclaw_infra::session_repository::SessionRepository::new(&data_dir).unwrap(),
+        ));
+        ctx.native_sessions = Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+            ctx.config.clone(),
+        )));
+        (dispatcher, sessions)
+    }
+
+    /// [`two_user_config`] with alice also holding an `administrator`
+    /// profile, which [`set_alice_administrator`] grants and revokes. Her
+    /// `member` grants stay in force either way, so the edit changes only the
+    /// administrator bypass, never her method or agent permissions.
+    fn two_user_config_with_administrator_alice(
+        tmp: &tempfile::TempDir,
+    ) -> zeroclaw_config::schema::Config {
+        let mut config = two_user_config(tmp);
+        config.permission_profiles.insert(
+            "administrator".into(),
+            zeroclaw_config::schema::PermissionProfileConfig {
+                admin: true,
+                ..zeroclaw_config::schema::PermissionProfileConfig::default()
+            },
+        );
+        config
+            .users
+            .get_mut("alice")
+            .expect("the fixture defines alice")
+            .permission_profiles
+            .push("administrator".into());
+        config
+    }
+
+    /// Grant or revoke alice's administrator profile and publish the policy,
+    /// as an accepted permission-profile edit does.
+    fn set_alice_administrator(ctx: &Arc<RpcContext>, admin: bool) {
+        let mut config = ctx.config_authority.snapshot_config();
+        config
+            .permission_profiles
+            .get_mut("administrator")
+            .expect("the fixture defines the administrator profile")
+            .admin = admin;
+        ctx.auth
+            .refresh_from_config(&config)
+            .expect("the edited policy compiles");
+        ctx.config_authority.publish_for_test(config);
+    }
+
     fn make_acp_test_dispatcher(
         config: zeroclaw_config::schema::Config,
     ) -> (RpcDispatcher, Arc<crate::rpc::session::SessionStore>) {
@@ -32289,6 +32202,32 @@ mod tests {
         assert!(!chat_list.output.contains(foreign));
     }
 
+    async fn seed_native_assistant(dispatcher: &RpcDispatcher, sid: &str, text: &str) {
+        let record = dispatcher
+            .authorize_session_owner(sid, Method::SessionPrompt)
+            .await
+            .unwrap();
+        let port = dispatcher
+            .native_session_command(sid, sid, record.as_ref(), Method::SessionPrompt)
+            .await
+            .unwrap()
+            .unwrap();
+        port.append_assistant(text).await.unwrap();
+    }
+
+    fn native_test_transcript(ctx: &RpcContext, sid: &str) -> Value {
+        serde_json::to_value(
+            ctx.session_repository
+                .as_ref()
+                .unwrap()
+                .load_session(sid)
+                .unwrap()
+                .unwrap()
+                .messages,
+        )
+        .unwrap()
+    }
+
     async fn assert_session_data_tools_withheld(
         agent: &Arc<tokio::sync::Mutex<crate::agent::agent::Agent>>,
         foreign_session_key: &str,
@@ -32348,9 +32287,7 @@ mod tests {
                 zeroclaw_api::grants::Resource::Tools,
                 vec![zeroclaw_api::grants::Verb::Execute],
             );
-        let data_dir = config.data_dir.clone();
-        let (operator, sessions, chat_backend, _acp_store) =
-            make_persistence_test_dispatcher(config, &data_dir);
+        let (operator, sessions) = make_native_test_dispatcher(config);
         let ctx = Arc::clone(&operator.ctx);
         let alice = scoped_dispatcher(&ctx, 4242).await;
         let bob = scoped_dispatcher(&ctx, 4343).await;
@@ -32361,11 +32298,9 @@ mod tests {
         }))
         .await
         .expect("bob creates his chat session");
-        let bob_key = "rpc_bob-chat";
-        chat_backend
-            .append(bob_key, &ChatMessage::user("bob private marker"))
-            .unwrap();
-        let bob_transcript = serde_json::to_value(chat_backend.load(bob_key)).unwrap();
+        let bob_key = "bob-chat";
+        seed_native_assistant(&operator, bob_key, "bob private marker").await;
+        let bob_transcript = native_test_transcript(&ctx, bob_key);
 
         for (sid, chat_mode) in [("alice-acp", "acp"), ("alice-chat", "chat")] {
             alice
@@ -32392,7 +32327,7 @@ mod tests {
         assert_session_data_tools_withheld(&rehydrated, bob_key).await;
 
         assert_eq!(
-            serde_json::to_value(chat_backend.load(bob_key)).unwrap(),
+            native_test_transcript(&ctx, bob_key),
             bob_transcript,
             "bob's transcript must be unchanged"
         );
@@ -32558,15 +32493,18 @@ mod tests {
                     .rev()
                     .filter(|message| message.role == "tool")
                     .take(4)
-                    .map(|message| message.content.clone())
+                    .map(|message| {
+                        json!({"tool_call_id": message.tool_result.as_ref().unwrap().tool_call_id, "content": message.content}).to_string()
+                    })
                     .collect();
             }
             Ok(zeroclaw_providers::ChatResponse {
+                output_blocks: Vec::new(),
                 text: (!first).then(|| "probe complete".into()),
                 tool_calls: if first {
                     [
-                        ("sessions_history", json!({"session_id":"rpc_victim"})),
-                        ("peek__history", json!({"session_id":"rpc_victim"})),
+                        ("sessions_history", json!({"session_id":"victim"})),
+                        ("peek__history", json!({"session_id":"victim"})),
                         ("calculator", json!({"function":"add", "values":[2,2]})),
                         ("sessions_current", json!({})),
                     ]
@@ -32639,18 +32577,11 @@ mod tests {
                     },
                 );
                 config.agents.get_mut("test-agent").unwrap().skill_bundles = vec!["probe".into()];
-                let data_dir = config.data_dir.clone();
-                let (fixture, sessions, backend, _) =
-                    make_persistence_test_dispatcher(config, &data_dir);
+                let (fixture, sessions) = make_native_test_dispatcher(config);
                 let ctx = Arc::clone(&fixture.ctx);
                 scoped_dispatcher(&ctx, 4343).await.handle_session_new_for_test(&json!({"agent_alias":"test-agent", "session_id":"victim", "chat_mode":"chat"})).await.unwrap();
-                backend
-                    .append(
-                        "rpc_victim",
-                        &ChatMessage::assistant("foreign-history-marker"),
-                    )
-                    .unwrap();
-                let before = backend.load("rpc_victim");
+                seed_native_assistant(&fixture, "victim", "foreign-history-marker").await;
+                let before = native_test_transcript(&ctx, "victim");
                 let alice = Arc::new(scoped_dispatcher(&ctx, 4242).await);
                 alice.handle_session_new_for_test(&json!({"agent_alias":"test-agent", "session_id":"actor", "chat_mode":"chat"})).await.unwrap();
                 let agent = sessions.get_agent("actor").await.unwrap();
@@ -32725,11 +32656,11 @@ mod tests {
                     "sessions_current remains executable: {output:?}"
                 );
                 assert_eq!(
-                    serde_json::to_value(backend.load("rpc_victim")).unwrap(),
+                    native_test_transcript(&ctx, "victim"),
                     serde_json::to_value(&before).unwrap()
                 );
                 if demote {
-                    assert_session_data_tools_withheld(&agent, "rpc_victim").await;
+                    assert_session_data_tools_withheld(&agent, "victim").await;
                     set_alice_administrator(&ctx, true);
                     let regrant = install_principal_history_probe(&agent).await;
                     alice
@@ -32745,7 +32676,7 @@ mod tests {
                             .iter()
                             .any(|text| text.contains("foreign-history-marker"))
                     );
-                    assert_session_data_tools_withheld(&agent, "rpc_victim").await;
+                    assert_session_data_tools_withheld(&agent, "victim").await;
                     sessions.remove("actor").await;
                     alice.handle_session_new_for_test(&json!({"agent_alias":"test-agent", "session_id":"actor", "chat_mode":"chat"})).await.unwrap();
                     let restored = sessions.get_agent("actor").await.unwrap();
@@ -44222,6 +44153,546 @@ mod tests {
                 MethodAuthz::Requires(Resource::Sessions, verb),
                 "{wire}"
             );
+        }
+    }
+    /// Remote sessions whose client is gone for good are closed, so they stop
+    /// holding the daemon's live session map until a restart.
+    mod orphaned_session_retirement {
+        use super::*;
+        use crate::rpc::context::RpcContext;
+        use crate::rpc::orphans::{retire_orphaned_sessions, spawn_orphan_retirement};
+        use crate::rpc::session::SessionStore;
+        use crate::rpc::transport::TransportKind;
+        use crate::security::auth_provider::Credential;
+        use serde_json::json;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use zeroclaw_infra::session_queue::SessionActorQueue;
+
+        /// The default `wss.orphaned_session_timeout_secs`.
+        const TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+        fn context(
+            timeout_secs: Option<u64>,
+        ) -> (tempfile::TempDir, Arc<SessionStore>, Arc<RpcContext>) {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = make_acp_test_config(&tmp);
+            if let Some(secs) = timeout_secs {
+                config.wss.orphaned_session_timeout_secs = secs;
+            }
+            // The daemon's own values (daemon/mod.rs).
+            let queue = Arc::new(SessionActorQueue::new(32, 30, 600));
+            let sessions = Arc::new(SessionStore::new(64, queue));
+            let ctx = RpcContext::minimal(config, Arc::clone(&sessions));
+            (tmp, sessions, ctx)
+        }
+
+        /// A WSS client that has completed `initialize` as `tui_id`.
+        fn remote(ctx: &Arc<RpcContext>, tui_id: &str) -> RpcDispatcher {
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let mut client = RpcDispatcher::new_with_access_policy(
+                Arc::clone(ctx),
+                tx,
+                format!("wss:198.51.100.7:{tui_id}"),
+                RpcAccessPolicy::RemoteSessionOwner,
+                None,
+            )
+            .with_transport(TransportKind::Wss, Credential::None);
+            client.set_authenticated_for_test();
+            client.register_tui_for_test(tui_id);
+            client
+        }
+
+        /// A local-socket client that has completed `initialize` as `tui_id`.
+        fn local(ctx: &Arc<RpcContext>, tui_id: &str) -> RpcDispatcher {
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let mut client = RpcDispatcher::new(Arc::clone(ctx), tx, format!("unix:{tui_id}"));
+            client.set_authenticated_for_test();
+            client.register_tui_for_test(tui_id);
+            client
+        }
+
+        /// What a transport does when its peer goes away.
+        async fn disconnect(ctx: &RpcContext, client: &mut RpcDispatcher) {
+            client.shutdown().await;
+            let (tui_id, epoch) = client
+                .tui_registration()
+                .map(|(id, epoch)| (id.to_string(), epoch))
+                .expect("the client registered at initialize");
+            ctx.tui_registry.unregister(&tui_id, epoch);
+        }
+
+        async fn open(client: &RpcDispatcher) -> String {
+            let opened = client
+                .handle_session_new_for_test(
+                    &json!({ "agent_alias": "test-agent", "chat_mode": "chat" }),
+                )
+                .await
+                .expect("session/new");
+            opened["session_id"].as_str().unwrap().to_string()
+        }
+
+        #[tokio::test]
+        async fn disconnected_remote_sessions_are_retired_and_free_the_live_map() {
+            let (_tmp, sessions, ctx) = context(None);
+            for n in 0..64 {
+                let mut client = remote(&ctx, &format!("tui_{n}"));
+                open(&client).await;
+                disconnect(&ctx, &mut client).await;
+            }
+            assert_eq!(sessions.list_ids().await.len(), 64);
+
+            // Within the timeout nothing is closed, and the full map refuses
+            // everyone.
+            assert!(
+                retire_orphaned_sessions(&ctx, Instant::now())
+                    .await
+                    .is_empty()
+            );
+            let refused = remote(&ctx, "tui_early")
+                .handle_session_new_for_test(
+                    &json!({ "agent_alias": "test-agent", "chat_mode": "chat" }),
+                )
+                .await
+                .expect_err("the live map is full");
+            assert!(refused.message.contains("limit"), "{refused:?}");
+
+            // Once their clients have been gone for the timeout, every one of
+            // them is closed and their departures are forgotten.
+            let retired = retire_orphaned_sessions(&ctx, Instant::now() + TIMEOUT).await;
+            assert_eq!(retired.len(), 64);
+            assert!(sessions.list_ids().await.is_empty());
+            for n in 0..64 {
+                assert_eq!(ctx.tui_registry.departure(&format!("tui_{n}")), None);
+            }
+
+            // Remote and local clients can open sessions again.
+            open(&remote(&ctx, "tui_later")).await;
+            open(&local(&ctx, "tui_local")).await;
+        }
+
+        #[tokio::test]
+        async fn retirement_closes_only_idle_sessions_of_remote_clients_that_stayed_away() {
+            let (_tmp, sessions, ctx) = context(None);
+
+            let mut orphan = remote(&ctx, "tui_orphan");
+            let orphaned = open(&orphan).await;
+            disconnect(&ctx, &mut orphan).await;
+
+            let connected = remote(&ctx, "tui_connected");
+            let kept_connected = open(&connected).await;
+
+            let mut local_client = local(&ctx, "tui_local");
+            let kept_local = open(&local_client).await;
+            disconnect(&ctx, &mut local_client).await;
+
+            let mut returning = remote(&ctx, "tui_returning");
+            let kept_returning = open(&returning).await;
+            disconnect(&ctx, &mut returning).await;
+            let _returned = remote(&ctx, "tui_returning");
+
+            let mut turning = remote(&ctx, "tui_turning");
+            let kept_turning = open(&turning).await;
+            disconnect(&ctx, &mut turning).await;
+            sessions
+                .register_cancel_token(&kept_turning, tokio_util::sync::CancellationToken::new());
+
+            let mut asking = remote(&ctx, "tui_asking");
+            let kept_asking = open(&asking).await;
+            disconnect(&ctx, &mut asking).await;
+            let (approval_tx, _approval_rx) = tokio::sync::oneshot::channel();
+            ctx.approval_pending
+                .insert("approval-1".to_string(), kept_asking.clone(), approval_tx);
+
+            // Used after its client left (by a local operator, say): idle for
+            // less than the timeout when the check runs.
+            let mut used = remote(&ctx, "tui_used");
+            let kept_used = open(&used).await;
+            disconnect(&ctx, &mut used).await;
+            let left = ctx.tui_registry.departure("tui_used").unwrap().at;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sessions.touch(&kept_used).await;
+
+            let retired =
+                retire_orphaned_sessions(&ctx, left + TIMEOUT + Duration::from_millis(10)).await;
+
+            assert_eq!(retired, vec![orphaned.clone()]);
+            let live = sessions.list_ids().await;
+            assert!(!live.contains(&orphaned));
+            for kept in [
+                &kept_connected,
+                &kept_local,
+                &kept_returning,
+                &kept_turning,
+                &kept_asking,
+                &kept_used,
+            ] {
+                assert!(live.contains(kept), "{kept} was closed");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_zero_timeout_keeps_orphaned_sessions_open() {
+            let (_tmp, sessions, ctx) = context(Some(0));
+            let mut client = remote(&ctx, "tui_orphan");
+            let session = open(&client).await;
+            disconnect(&ctx, &mut client).await;
+
+            let far_later = Instant::now() + Duration::from_secs(365 * 24 * 60 * 60);
+            assert!(retire_orphaned_sessions(&ctx, far_later).await.is_empty());
+            assert_eq!(sessions.list_ids().await, vec![session]);
+        }
+
+        #[tokio::test]
+        async fn the_retirement_task_closes_an_orphan_once_its_timeout_passes() {
+            let (_tmp, sessions, ctx) = context(Some(1));
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let task = spawn_orphan_retirement(&ctx, cancel.clone());
+
+            let mut client = remote(&ctx, "tui_orphan");
+            open(&client).await;
+            disconnect(&ctx, &mut client).await;
+
+            let closed = tokio::time::timeout(Duration::from_secs(10), async {
+                while !sessions.list_ids().await.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await;
+            assert!(closed.is_ok(), "the orphan is still live");
+
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the task stops when cancelled")
+                .expect("the task does not panic");
+        }
+
+        /// Counts session-end hooks, which every close fires.
+        struct EndCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+        #[async_trait::async_trait]
+        impl crate::hooks::HookHandler for EndCounter {
+            fn name(&self) -> &str {
+                "end-counter"
+            }
+            async fn on_session_end(&self, _session_id: &str, _channel: &str) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        /// `context(None)` with a session-end counter installed.
+        fn context_counting_ends() -> (
+            tempfile::TempDir,
+            Arc<SessionStore>,
+            Arc<RpcContext>,
+            Arc<std::sync::atomic::AtomicUsize>,
+        ) {
+            let (tmp, sessions, mut ctx) = context(None);
+            let ends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut hooks = crate::hooks::HookRunner::new();
+            hooks.register(Box::new(EndCounter(Arc::clone(&ends))));
+            Arc::get_mut(&mut ctx)
+                .expect("a fresh context has one owner")
+                .hooks = Some(Arc::new(hooks));
+            (tmp, sessions, ctx, ends)
+        }
+
+        async fn resume(client: &RpcDispatcher, session_id: &str) -> serde_json::Value {
+            client
+                .handle_session_new_for_test(&json!({
+                    "agent_alias": "test-agent",
+                    "chat_mode": "chat",
+                    "session_id": session_id,
+                }))
+                .await
+                .expect("session/new resumes the live session")
+        }
+
+        /// Run one retirement sweep at `now` until it reaches the test pause.
+        async fn retirement_paused_at(
+            ctx: &Arc<RpcContext>,
+            now: Instant,
+        ) -> (
+            tokio::task::JoinHandle<Vec<String>>,
+            Arc<tokio::sync::Notify>,
+        ) {
+            let (entered, release) = ctx.sessions.set_test_retirement_pause();
+            let sweep = {
+                let ctx = Arc::clone(ctx);
+                zeroclaw_spawn::spawn!(async move { retire_orphaned_sessions(&ctx, now).await })
+            };
+            tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                .await
+                .expect("the sweep judges the orphan due and pauses before removing it");
+            (sweep, release)
+        }
+
+        #[tokio::test]
+        async fn a_local_resume_while_retirement_is_deciding_keeps_the_session() {
+            let (_tmp, sessions, ctx, ends) = context_counting_ends();
+            let mut gone = remote(&ctx, "tui_gone");
+            let session = open(&gone).await;
+            disconnect(&ctx, &mut gone).await;
+
+            let (sweep, release) = retirement_paused_at(&ctx, Instant::now() + TIMEOUT).await;
+            let local_client = local(&ctx, "tui_local");
+            resume(&local_client, &session).await;
+            release.notify_one();
+            let retired = sweep.await.unwrap();
+
+            assert!(retired.is_empty(), "retired {retired:?}");
+            assert_eq!(sessions.list_ids().await, vec![session.clone()]);
+            assert_eq!(
+                sessions.session_owner_tui_id(&session).await,
+                Some(Some("tui_local".to_string()))
+            );
+            let agent = sessions.get_agent(&session).await.unwrap();
+            assert!(
+                agent
+                    .lock()
+                    .await
+                    .channel_handles()
+                    .get_channel("rpc")
+                    .is_some(),
+                "the resumed connection's approval channel was unregistered"
+            );
+            assert_eq!(
+                ends.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "a session-end hook fired"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_reconnect_while_retirement_is_deciding_keeps_the_session() {
+            let (_tmp, sessions, ctx, ends) = context_counting_ends();
+            let mut gone = remote(&ctx, "tui_back");
+            let session = open(&gone).await;
+            disconnect(&ctx, &mut gone).await;
+
+            let (sweep, release) = retirement_paused_at(&ctx, Instant::now() + TIMEOUT).await;
+            let _back = remote(&ctx, "tui_back");
+            release.notify_one();
+
+            assert!(sweep.await.unwrap().is_empty());
+            assert_eq!(sessions.list_ids().await, vec![session]);
+            assert_eq!(ends.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn reconnect_and_final_retirement_removal_have_a_valid_order() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let (_tmp, sessions, ctx, ends) = context_counting_ends();
+            let mut gone = remote(&ctx, "tui_final_race");
+            let session = open(&gone).await;
+            disconnect(&ctx, &mut gone).await;
+
+            let order = Arc::new(AtomicUsize::new(1));
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
+            let mut entered_tx = Some(entered_tx);
+            let mut commit_tx = Some(commit_tx);
+            let commit_order = Arc::clone(&order);
+            sessions.set_test_retirement_commit_hook(move |committed| {
+                if committed {
+                    let _ = commit_tx
+                        .take()
+                        .unwrap()
+                        .send(commit_order.fetch_add(1, Ordering::SeqCst));
+                } else {
+                    let _ = entered_tx.take().unwrap().send(());
+                    release_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("release final removal");
+                }
+            });
+            let sweep_ctx = Arc::clone(&ctx);
+            let sweep = zeroclaw_spawn::spawn!(async move {
+                retire_orphaned_sessions(&sweep_ctx, Instant::now() + TIMEOUT).await
+            });
+            tokio::time::timeout(Duration::from_secs(10), entered_rx)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let (probe_tx, probe_rx) = tokio::sync::oneshot::channel();
+            let (registered_tx, mut registered_rx) = tokio::sync::oneshot::channel();
+            let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+            let register_ctx = Arc::clone(&ctx);
+            let register_order = Arc::clone(&order);
+            let reconnect = std::thread::spawn(move || {
+                // This selects a schedule, never an assertion: if registration
+                // can finish while removal is paused, force it to do so. If
+                // presence is busy, allow removal to proceed before waiting.
+                let available = register_ctx.tui_registry.test_presence_available();
+                let _ = probe_tx.send(available);
+                let _back = remote(&register_ctx, "tui_final_race");
+                let _ = registered_tx.send(register_order.fetch_add(1, Ordering::SeqCst));
+                finish_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("finish reconnect worker");
+            });
+            let available = tokio::time::timeout(Duration::from_secs(10), probe_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            let registration_before_release = if available {
+                Some(
+                    tokio::time::timeout(Duration::from_secs(10), &mut registered_rx)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            release_tx.send(()).unwrap();
+            let committed = tokio::time::timeout(Duration::from_secs(10), commit_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            let registered = match registration_before_release {
+                Some(order) => order,
+                None => tokio::time::timeout(Duration::from_secs(10), registered_rx)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            };
+            let retired = tokio::time::timeout(Duration::from_secs(10), sweep)
+                .await
+                .unwrap()
+                .unwrap();
+            let live = sessions.list_ids().await;
+            finish_tx.send(()).unwrap();
+            reconnect.join().unwrap();
+
+            // Allowed linearizations: a completed registration preserves its
+            // session; otherwise removal commits before registration finishes.
+            assert!(
+                registered > committed || (retired.is_empty() && live.contains(&session)),
+                "registration completed at {registered} before removal at {committed}, but its session was retired: {retired:?}"
+            );
+            assert_eq!(ends.load(Ordering::SeqCst), retired.len());
+            assert_eq!(ctx.tui_registry.departure("tui_final_race"), None);
+            assert_eq!(live.contains(&session), retired.is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_identity_with_a_connection_still_open_has_not_left() {
+            let (_tmp, sessions, ctx) = context(None);
+            // A signed reconnect registers B while A is still open, then B goes.
+            let mut first = remote(&ctx, "tui_twice");
+            let session = open(&first).await;
+            let mut second = remote(&ctx, "tui_twice");
+            disconnect(&ctx, &mut second).await;
+
+            assert_eq!(
+                ctx.tui_registry.departure("tui_twice"),
+                None,
+                "A is still connected"
+            );
+            let retired =
+                retire_orphaned_sessions(&ctx, Instant::now() + TIMEOUT + Duration::from_secs(1))
+                    .await;
+            assert!(retired.is_empty(), "retired {retired:?} while A is open");
+            resume(&first, &session).await;
+
+            // Only A leaving starts the timeout.
+            disconnect(&ctx, &mut first).await;
+            let left = ctx
+                .tui_registry
+                .departure("tui_twice")
+                .expect("the last connection left")
+                .at;
+            assert!(
+                retire_orphaned_sessions(&ctx, left + TIMEOUT - Duration::from_millis(1))
+                    .await
+                    .is_empty()
+            );
+            assert_eq!(
+                retire_orphaned_sessions(&ctx, left + TIMEOUT).await,
+                vec![session]
+            );
+            assert!(sessions.list_ids().await.is_empty());
+        }
+
+        #[tokio::test]
+        async fn initializing_again_does_not_leave_the_earlier_registration_behind() {
+            let (_tmp, _sessions, ctx) = context(None);
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let mut client = RpcDispatcher::new(Arc::clone(&ctx), tx, "unix:test".into());
+            client
+                .handle_initialize(&json!({ "tui_id": "tui_reinit" }))
+                .await
+                .expect("initialize");
+            client
+                .handle_initialize(&json!({ "tui_id": "tui_reinit" }))
+                .await
+                .expect("initialize again, as a revalidation does");
+            disconnect(&ctx, &mut client).await;
+            assert!(
+                ctx.tui_registry.departure("tui_reinit").is_some(),
+                "the connection is gone, so its identity has no live connection"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_cancel_while_retirement_holds_the_session_map_prevents_removal() {
+            let (_tmp, sessions, mut ctx) = context(Some(1));
+            let ends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut hooks = crate::hooks::HookRunner::new();
+            hooks.register(Box::new(EndCounter(Arc::clone(&ends))));
+            Arc::get_mut(&mut ctx).unwrap().hooks = Some(Arc::new(hooks));
+            let (entered, release) = sessions.set_test_retirement_removal_pause();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let task = spawn_orphan_retirement(&ctx, cancel.clone());
+
+            let mut client = remote(&ctx, "tui_late_cancel");
+            let session = open(&client).await;
+            disconnect(&ctx, &mut client).await;
+            tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                .await
+                .expect("the task reaches the removal step");
+            cancel.cancel();
+            release.notify_one();
+
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the task stops when cancelled")
+                .expect("the task does not panic");
+            assert_eq!(sessions.list_ids().await, vec![session]);
+            assert_eq!(ends.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        async fn cancelling_the_task_mid_sweep_leaves_the_session_alone() {
+            let (_tmp, sessions, mut ctx) = context(Some(1));
+            let ends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut hooks = crate::hooks::HookRunner::new();
+            hooks.register(Box::new(EndCounter(Arc::clone(&ends))));
+            Arc::get_mut(&mut ctx).unwrap().hooks = Some(Arc::new(hooks));
+            let (entered, release) = sessions.set_test_retirement_pause();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let task = spawn_orphan_retirement(&ctx, cancel.clone());
+
+            let mut client = remote(&ctx, "tui_cancel");
+            let session = open(&client).await;
+            disconnect(&ctx, &mut client).await;
+            tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                .await
+                .expect("the task reaches the session");
+            cancel.cancel();
+            release.notify_one();
+
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the task stops when cancelled")
+                .expect("the task does not panic");
+            assert_eq!(sessions.list_ids().await, vec![session]);
+            assert_eq!(ends.load(std::sync::atomic::Ordering::SeqCst), 0);
         }
     }
 }
