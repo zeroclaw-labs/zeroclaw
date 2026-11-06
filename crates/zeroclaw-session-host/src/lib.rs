@@ -291,29 +291,49 @@ pub fn open_repository(
 }
 #[async_trait::async_trait]
 impl EngineSessionSource for NativeSessionHub {
-    async fn stream_id(&self, family: &str) -> Result<SessionStreamId, ContractError> {
-        let directory = self.config.read().data_dir.clone();
-        let family = family.to_owned();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<SessionStreamId> {
-            if !directory
-                .join("sessions/session-format.json")
-                .try_exists()?
-            {
-                return Ok(Self::stream_id(&family)?);
+    async fn list(
+        &self,
+        actor: EventActor,
+        policy: Arc<dyn zeroclaw_kernel::session::query::SessionAccessPolicy>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<zeroclaw_api::session_events::views::SessionSummary>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let (directory, _) = self.prepare().await?;
+        let stores = self.stores.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            use zeroclaw_kernel::session::{SessionError, query::SessionAccess};
+            let catalog = SessionCatalog::open(&directory, &stores)?
+                .ok_or_else(|| anyhow::Error::msg("native session storage is unavailable"))?;
+            let mut visible = Vec::new();
+            for (_, summary) in catalog.query().indexed_summaries()? {
+                if summary.closed {
+                    continue;
+                }
+                match policy.authorize_actor(&actor, &summary.head.session_id, SessionAccess::Read)
+                {
+                    Ok(()) => visible.push(summary),
+                    Err(SessionError::PermissionDenied(_)) => continue,
+                    Err(error) => return Err(error.into()),
+                }
             }
-            let installation = InstallationGuard::acquire(&directory.join("sessions"))?;
-            zeroclaw_infra::session_events::installation::families(
-                &directory,
-                installation.active()?.0,
-            )?
-            .remove(&family)
-            .map_or_else(|| Ok(Self::stream_id(&family)?), Ok)
+            visible.sort_by(|left, right| {
+                right
+                    .last_activity
+                    .cmp(&left.last_activity)
+                    .then_with(|| left.head.session_id.cmp(&right.head.session_id))
+            });
+            visible.truncate(limit);
+            // Revalidate immediately before disclosing the selected records.
+            for summary in &visible {
+                policy.authorize_actor(&actor, &summary.head.session_id, SessionAccess::Read)?;
+            }
+            Ok(visible)
         })
-        .await
-        .map_err(|error| ContractError::InvalidRequest(error.to_string()))?
-        .map_err(|error| ContractError::InvalidRequest(error.to_string()))
+        .await?
     }
-    async fn families(&self) -> anyhow::Result<Vec<String>> {
+    async fn sessions(&self) -> anyhow::Result<Vec<String>> {
         let (directory, _) = self.prepare().await?;
         let stores = self.stores.clone();
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
