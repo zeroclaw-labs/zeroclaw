@@ -6,8 +6,8 @@
       "reason": "Composition ports, model/tool/channel/memory traits, principal identity and observer events; this is the capability contract owner."
     },
     "zeroclaw-kernel": {
-      "owner": "crates/zeroclaw-runtime/src/approval/mod.rs",
-      "reason": "The runtime approval bridge delegates policy, temporary allowlists and decision records to their extracted kernel owner. Terminal input and Fluent rendering remain in the bridge. The kernel has no runtime, storage or edge-adapter dependency and supplies no concrete adapter construction capability."
+      "owner": "crates/zeroclaw-runtime/src/rpc/dispatch.rs",
+      "reason": "RPC and agent adapters supply live authorization and provider execution to the kernel-owned session coordinator, context transforms and model selection. Backend construction remains in application composition; this edge does not select a storage adapter."
     },
     "zeroclaw-config": {
       "owner": "crates/zeroclaw-runtime/src/live_config_authority.rs",
