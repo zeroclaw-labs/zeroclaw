@@ -66,6 +66,19 @@ const EVENT_CAPACITY: usize = 256;
 /// that cannot take those in this long is not going to.
 const CALLER_GONE_DRAIN: Duration = Duration::from_secs(2);
 
+/// How long one transport write may take before the driver stops waiting on it.
+///
+/// The live loop writes from inside its `select!` handler, so while a write is
+/// parked the driver polls nothing else: it cannot see the caller leave, and
+/// `CALLER_GONE_DRAIN` never gets a chance to bound anything. A detached task
+/// stuck there holds its connection for the life of the process, one per call
+/// on a socket that stops draining.
+///
+/// Past this the attempt ends like any send error, which reopens a live call
+/// transparently and lets a hung-up one exit. Far above a healthy frame
+/// (milliseconds, and the diag already warns at 40 ms) and far below forever.
+const WRITE_BUDGET: Duration = Duration::from_secs(5);
+
 /// A produced-on-demand transport factory: each call establishes a *fresh*
 /// connection (a new [`WsTransport`] in production; a scripted double in
 /// tests). Used by the reconnect loop; the initial connection is established
@@ -830,6 +843,34 @@ async fn send_setup<T: Transport>(
         .await
 }
 
+/// One frame, under [`WRITE_BUDGET`]. `None` means the budget expired with the
+/// write unfinished.
+///
+/// Every write in this task goes through here, and that is the point: the task
+/// is detached and never aborted, so a write that never completes parks it —
+/// and the connection — for the life of the process. While it is parked the
+/// driver also cannot see that the caller left, which is how a hung-up call
+/// used to keep its socket.
+async fn write_frame<T: Transport>(
+    transport: &mut T,
+    msg: String,
+) -> Option<Result<(), TransportError>> {
+    tokio::time::timeout(WRITE_BUDGET, transport.send_text(msg))
+        .await
+        .ok()
+}
+
+/// What the driver tells the live loop when a write ran out of budget: the same
+/// shape as a send error, so the attempt ends and the socket is dropped rather
+/// than held. On a live call that reopens transparently; on a hung-up one the
+/// task exits.
+fn write_budget_expired() -> TransportError {
+    TransportError::Send(format!(
+        "write did not complete within {}s",
+        WRITE_BUDGET.as_secs()
+    ))
+}
+
 /// Perform the byte-identical transport write for one outbound command.
 async fn write_cmd<T: Transport>(transport: &mut T, cmd: Command) -> Result<(), TransportError> {
     match cmd {
@@ -840,12 +881,12 @@ async fn write_cmd<T: Transport>(transport: &mut T, cmd: Command) -> Result<(), 
             // at a throttled/DPI'd network path rather than Gemini's own VAD.
             let msg = wire::build_realtime_input(&pcm);
             let t0 = std::time::Instant::now();
-            let r = transport.send_text(msg).await;
+            let r = write_frame(transport, msg).await;
             let ms = t0.elapsed().as_millis();
             if ms > 40 && std::env::var("KUTSU_GEMINI_DIAG").as_deref() == Ok("1") {
                 tracing::warn!(target: "gemini_diag", send_ms = ms as u64, "uplink WS send backpressure (network/DPI?)");
             }
-            r
+            r.unwrap_or_else(|| Err(write_budget_expired()))
         }
         // A control the caller has expired is skipped, not written: the
         // caller was told it is undelivered and may already have replaced it.
@@ -853,17 +894,36 @@ async fn write_cmd<T: Transport>(transport: &mut T, cmd: Command) -> Result<(), 
             if !ack.begin_write() {
                 return Ok(());
             }
-            let r = transport.send_text(wire::build_client_content(&t)).await;
-            report(outcome_of(&r), ack);
-            r
+            write_control(transport, wire::build_client_content(&t), ack).await
         }
         Command::ToolResponse(id, ack) => {
             if !ack.begin_write() {
                 return Ok(());
             }
-            let r = transport.send_text(wire::build_tool_response(&id)).await;
+            write_control(transport, wire::build_tool_response(&id), ack).await
+        }
+    }
+}
+
+/// Write one already-claimed control and report its verdict.
+///
+/// A budget that expires mid-write is `Unknown`, not `Failed`: the frame was
+/// offered to the socket and whether it landed is no longer observable — the
+/// same answer [`Expiry::InFlight`] gives, and the opposite of the claimed
+/// loss a transport refusal reports.
+async fn write_control<T: Transport>(
+    transport: &mut T,
+    msg: String,
+    ack: Ack,
+) -> Result<(), TransportError> {
+    match write_frame(transport, msg).await {
+        Some(r) => {
             report(outcome_of(&r), ack);
             r
+        }
+        None => {
+            report(ControlOutcome::Unknown, ack);
+            Err(write_budget_expired())
         }
     }
 }
@@ -1629,6 +1689,57 @@ mod tests {
             sent.iter().any(|f| f.contains("last-turn")),
             "the queued acknowledgement never reached the transport, got {} frames",
             sent.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_live_write_that_never_completes_ends_the_attempt_and_reports_unknown() {
+        // Mid-call, on a socket that stops draining. The live loop writes from
+        // inside its `select!` handler, so a parked write polls nothing else —
+        // not the caller's departure, not the drain's budget. Only the write
+        // budget releases it, and the control it was writing is unknown rather
+        // than lost: the frame was offered to the socket.
+        tokio::time::pause();
+        let mut fake = FakeTransport::stalling_writes_after(1, true);
+        fake.push_data(br#"{"setupComplete":{}}"#.to_vec());
+        let sent = fake.sent.clone();
+        // Budget the reconnection out, so "the attempt ended" is observable as
+        // a closed stream instead of a transparent reopen.
+        let mut client = cfg();
+        client.max_reconnect_attempts = Some(1);
+        let mut s = Session::connect_with_transport(client, fake, no_reconnect())
+            .await
+            .unwrap();
+
+        let receipt = s
+            .send_client_text("into a socket that stopped")
+            .await
+            .unwrap();
+        assert_eq!(
+            receipt.outcome().await.unwrap(),
+            ControlOutcome::Unknown,
+            "a write the budget cut off is unknown, not a confirmed loss"
+        );
+        assert!(
+            sent.lock()
+                .unwrap()
+                .iter()
+                .any(|f| f.contains("into a socket that stopped")),
+            "the write was attempted before the budget expired"
+        );
+
+        // And the task let go of the connection rather than sitting on the
+        // parked write for the life of the process.
+        let mut closed = false;
+        while let Some(event) = s.recv_event().await {
+            if matches!(event, Event::SessionClosed { .. }) {
+                closed = true;
+                break;
+            }
+        }
+        assert!(
+            closed,
+            "a write past its budget must end the attempt, not park the driver"
         );
     }
 
