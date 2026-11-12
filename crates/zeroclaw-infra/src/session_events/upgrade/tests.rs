@@ -41,7 +41,164 @@ fn sqlite_publication_supports_fresh_reopen_and_legacy_upgrade() {
         }
     }
 }
-use crate::{session_sqlite::SqliteSessionBackend, session_store::SessionStore};
+
+#[test]
+fn transcript_wrappers_migrate_to_public_ids_and_creation_sources() {
+    for sqlite in [false, true] {
+        for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+            let directory = tempfile::tempdir().unwrap();
+            let source = old_source(directory.path(), sqlite, 1);
+            let cases = [
+                ("gw_fixture", "fixture", "gateway"),
+                ("rpc_client", "client", "rpc"),
+                ("gw_rpc_literal", "rpc_literal", "gateway"),
+                ("unprefixed", "unprefixed", "legacy"),
+            ];
+            for (key, _, _) in cases {
+                source
+                    .rewrite_messages(key, &[ChatMessage::user(key)])
+                    .unwrap();
+            }
+            drop(source);
+
+            upgrade_installation(directory.path(), target, |_| "fixture".into()).unwrap();
+            let pool = EventStorePool::default();
+            let catalog = SessionCatalog::open(directory.path(), &pool)
+                .unwrap()
+                .unwrap();
+            let rows = catalog.query().index_records().unwrap();
+            assert_eq!(rows.len(), cases.len());
+            let store = open_event_store(directory.path(), target.name()).unwrap();
+            for (old_key, id, source) in cases {
+                let row = rows
+                    .iter()
+                    .find(|row| row.session_id.as_str() == id)
+                    .unwrap();
+                assert_eq!(row.creation_source.as_deref(), Some(source));
+                assert_eq!(row.first_user_preview.as_deref(), Some(old_key));
+                let head = store.head(&row.session_id).unwrap();
+                assert!(head.sequence > 0);
+                if old_key != id {
+                    assert_eq!(
+                        store
+                            .head(&SessionId::parse(old_key).unwrap())
+                            .unwrap()
+                            .sequence,
+                        0
+                    );
+                }
+            }
+            drop(catalog);
+            upgrade_installation(directory.path(), target, |_| "fixture".into()).unwrap();
+            let catalog = SessionCatalog::open(directory.path(), &pool)
+                .unwrap()
+                .unwrap();
+            assert_eq!(catalog.query().index_records().unwrap().len(), cases.len());
+        }
+    }
+}
+
+#[test]
+fn normalized_transcript_id_collisions_preserve_sources() {
+    for sqlite in [false, true] {
+        for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+            for keys in [["gw_shared", "rpc_shared"], ["shared", "gw_shared"]] {
+                let directory = tempfile::tempdir().unwrap();
+                let source: Box<dyn SessionBackend> = if sqlite {
+                    Box::new(SqliteSessionBackend::new(directory.path()).unwrap())
+                } else {
+                    Box::new(SessionStore::new(directory.path()).unwrap())
+                };
+                // Identical content and owner must not hide an ID collision.
+                for key in keys {
+                    source
+                        .append(key, &ChatMessage::user("same content"))
+                        .unwrap();
+                }
+                drop(source);
+                assert!(matches!(
+                    upgrade_installation(directory.path(), target, |_| "fixture".into()),
+                    Err(AppendError::Corrupt(message))
+                        if message == "frozen legacy source or import scope changed"
+                ));
+                let sessions = directory.path().join("sessions");
+                if sqlite {
+                    assert!(sessions.join("sessions.db").is_file());
+                    assert!(!sessions.join("sessions.db.backup").exists());
+                } else {
+                    for key in keys {
+                        assert!(sessions.join(format!("{key}.jsonl")).is_file());
+                        assert!(!sessions.join(format!("{key}.jsonl.backup")).exists());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_channel_metadata_supplies_the_creation_protocol() {
+    for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+        let directory = tempfile::tempdir().unwrap();
+        let source = SqliteSessionBackend::new(directory.path()).unwrap();
+        source
+            .append(
+                "telegram_bot_room_sender",
+                &ChatMessage::user("channel history"),
+            )
+            .unwrap();
+        drop(source);
+        let conn =
+            rusqlite::Connection::open(directory.path().join("sessions/sessions.db")).unwrap();
+        conn.execute(
+            "UPDATE session_metadata SET channel_id='telegram.bot' WHERE session_key='telegram_bot_room_sender'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        upgrade_installation(directory.path(), target, |_| "fixture".into()).unwrap();
+        let pool = EventStorePool::default();
+        let catalog = SessionCatalog::open(directory.path(), &pool)
+            .unwrap()
+            .unwrap();
+        let rows = catalog.query().index_records().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].creation_source.as_deref(), Some("telegram"));
+        assert_eq!(rows[0].session_id.as_str(), "telegram_bot_room_sender");
+    }
+}
+
+#[test]
+fn acp_public_ids_are_opaque_even_when_they_look_like_transcript_wrappers() {
+    for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
+        let directory = tempfile::tempdir().unwrap();
+        drop(old_source(directory.path(), true, 1));
+        let acp = super::legacy_acp::LegacyAcpStore::new(directory.path()).unwrap();
+        for id in ["gw_fixture", "rpc_client"] {
+            acp.create_session(id, "fixture", "/workspace", None)
+                .unwrap();
+        }
+        drop(acp);
+        upgrade_installation(directory.path(), target, |_| "fixture".into()).unwrap();
+        let pool = EventStorePool::default();
+        let catalog = SessionCatalog::open(directory.path(), &pool)
+            .unwrap()
+            .unwrap();
+        let rows = catalog.query().index_records().unwrap();
+        for id in ["gw_fixture", "rpc_client"] {
+            let row = rows
+                .iter()
+                .find(|row| row.session_id.as_str() == id)
+                .unwrap();
+            assert_eq!(row.creation_source.as_deref(), Some("acp"));
+        }
+        assert!(rows.iter().any(|row| row.session_id.as_str() == "fixture"));
+    }
+}
+use crate::{
+    session_events::upgrade::fixtures::session_store::SessionStore,
+    session_events::upgrade::fixtures::sqlite::SqliteSessionBackend,
+};
 use zeroclaw_api::{
     model_provider::ChatMessage,
     session_events::{EventData, StoredPayloadRef},
@@ -218,10 +375,9 @@ fn acp_sessions_migrate_metadata_typed_history_context_and_checkpoints_to_standa
     use zeroclaw_api::session_events::context_read;
     for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
         let directory = tempfile::tempdir().unwrap();
-        let old = SessionRepository::legacy_fixture(directory.path()).unwrap();
+        let old = super::legacy_acp::LegacyAcpStore::new(directory.path()).unwrap();
         old.create_session_with_interaction_surface(
             "live",
-            "acp",
             "fixture",
             "/workspace",
             Some("cli"),
@@ -252,7 +408,7 @@ fn acp_sessions_migrate_metadata_typed_history_context_and_checkpoints_to_standa
         let retained = history[128..].to_vec();
         old.persist_retained_context_seed("live", &retained, true)
             .unwrap();
-        old.set_latest_context_input_tokens("live", 123).unwrap();
+        old.set_token_count("live", 123).unwrap();
         let plan: Vec<zeroclaw_api::plan::PlanEntry> =
             serde_json::from_value(serde_json::json!([{"content":"audit","status":"in_progress"}]))
                 .unwrap();
@@ -268,7 +424,7 @@ fn acp_sessions_migrate_metadata_typed_history_context_and_checkpoints_to_standa
         old.begin_turn_checkpoint("live", "interrupted-turn", std::slice::from_ref(&pending))
             .unwrap();
         let before = old.load_session("live").unwrap().unwrap();
-        old.create_session("closed", "acp", "fixture", "/closed", None)
+        old.create_session("closed", "fixture", "/closed", None)
             .unwrap();
         old.mark_session_killed("closed").unwrap();
         upgrade_installation(directory.path(), target, |_| "fixture".into()).unwrap();
@@ -371,8 +527,10 @@ fn acp_sessions_migrate_metadata_typed_history_context_and_checkpoints_to_standa
         let head = store.head(&stream).unwrap();
         upgrade_installation(directory.path(), target, |_| "fixture".into()).unwrap();
         assert_eq!(store.head(&stream).unwrap(), head);
-        old.touch_session("live").unwrap();
-        old.set_latest_context_input_tokens("live", 456).unwrap();
+        current.touch_session("live").unwrap();
+        current
+            .set_latest_context_input_tokens("live", 456)
+            .unwrap();
         assert_eq!(
             current
                 .load_session("live")
@@ -501,8 +659,8 @@ fn acp_upgrade_resumes_metadata_history_chunks_and_archived_source() {
             "installation_archived",
         ] {
             let directory = tempfile::tempdir().unwrap();
-            let old = SessionRepository::legacy_fixture(directory.path()).unwrap();
-            old.create_session("interrupted", "acp", "fixture", "/workspace", Some("owner"))
+            let old = super::legacy_acp::LegacyAcpStore::new(directory.path()).unwrap();
+            old.create_session("interrupted", "fixture", "/workspace", Some("owner"))
                 .unwrap();
             let messages: Vec<_> = (0..130)
                 .map(|index| ConversationMessage::Chat(ChatMessage::user(format!("row {index}"))))
@@ -551,13 +709,12 @@ fn acp_upgrade_resumes_metadata_history_chunks_and_archived_source() {
 
 #[test]
 fn colliding_acp_and_transcript_ids_leave_both_sources_available() {
-    use crate::session_repository::SessionRepository;
     for target in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
         let directory = tempfile::tempdir().expect("directory");
         let old = old_source(directory.path(), true, 1);
         drop(old);
-        let acp = SessionRepository::legacy_fixture(directory.path()).expect("ACP source");
-        acp.create_session("gw_fixture", "acp", "fixture", "/workspace", None)
+        let acp = super::legacy_acp::LegacyAcpStore::new(directory.path()).expect("ACP source");
+        acp.create_session("fixture", "fixture", "/workspace", None)
             .expect("colliding source");
         drop(acp);
         assert!(matches!(
