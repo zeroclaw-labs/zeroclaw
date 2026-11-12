@@ -76,6 +76,22 @@ impl SessionRepository {
             .context("standard session storage has not been initialized")
     }
 
+    /// Run a synchronous effect while the canonical catalog holds its owner
+    /// read boundary. Metadata changes and backend cutover take the same lock.
+    pub fn with_session_owner<R>(
+        &self,
+        session_id: &str,
+        effect: impl FnOnce(Option<&str>) -> Result<R>,
+    ) -> Result<R> {
+        let view = self.view()?;
+        let record = view.required(session_id)?;
+        let owner: Option<String> = record
+            .owner_principal_id
+            .as_ref()
+            .map(|owner| owner.0.clone());
+        effect(owner.as_deref())
+    }
+
     #[cfg(any(test, feature = "test-util"))]
     pub fn legacy_fixture(data_dir: &Path) -> Result<Self> {
         let mut repository = Self::new(data_dir)?;
@@ -186,10 +202,9 @@ impl SessionRepository {
 
         let native = self.view()?;
 
-        native
+        Ok(native
             .record(session_uuid)?
-            .map(|record| view::RepositoryView::value(&record, "principal_id", None))
-            .transpose()
+            .map(|record| record.owner_principal_id.map(|owner| owner.0)))
     }
 
     pub fn session_owner_and_surface(
@@ -204,7 +219,10 @@ impl SessionRepository {
             .record(session_uuid)?
             .map(|record| {
                 Ok((
-                    view::RepositoryView::value(&record, "principal_id", None)?,
+                    record
+                        .owner_principal_id
+                        .as_ref()
+                        .map(|owner| owner.0.clone()),
                     view::RepositoryView::value(&record, "interaction_surface", None)?,
                 ))
             })
@@ -224,6 +242,11 @@ impl SessionRepository {
         let native = self.view()?;
 
         let record = native.required(session_uuid)?;
+        let owner: Option<String> = record
+            .owner_principal_id
+            .as_ref()
+            .map(|owner| owner.0.clone());
+        let _authority = authorize(owner.as_deref())?;
         let surface: Option<String> =
             view::RepositoryView::value(&record, "interaction_surface", None)?;
         if let Some(surface) = surface {
@@ -537,7 +560,14 @@ impl SessionRepository {
         );
 
         let native = self.view()?;
-
+        let Some(record) = native.record(session_uuid)? else {
+            return Ok(SessionKillTransition::Missing);
+        };
+        let owner: Option<String> = record
+            .owner_principal_id
+            .as_ref()
+            .map(|owner| owner.0.clone());
+        let _authority = authorize(owner.as_deref())?;
         native.kill(session_uuid, owner_principal_id)
     }
 

@@ -1866,6 +1866,14 @@ impl RpcHistoryAuthority {
             "config_revision":config.revision(), "auth_policy_revision":lease.policy_revision(),
             "execution_context":context, "principal_tool_ceiling":grants.as_ref().and_then(principal_tool_ceiling),
         });
+        if let Some(auth) = self.admission.dispatcher.auth.as_ref() {
+            binding["authentication"] = serde_json::to_value(
+                zeroclaw_api::session_events::AuthenticationObservation::from(&auth.principal),
+            )
+            .map_err(|error| {
+                zeroclaw_kernel::session::SessionError::InvalidAdmission(error.to_string())
+            })?;
+        }
         if let Some(input) = input {
             binding["requested_provider_ref"] = serde_json::json!(input.provider_ref);
             binding["requested_model"] = serde_json::json!(input.model);
@@ -1957,6 +1965,18 @@ impl RpcHistoryAuthority {
     }
 }
 impl zeroclaw_kernel::session::query::SessionAccessPolicy for RpcHistoryAuthority {
+    fn session_owner_scope(
+        &self,
+    ) -> Result<Option<zeroclaw_api::principal::PrincipalId>, zeroclaw_kernel::session::SessionError>
+    {
+        let lease = self.admission.dispatcher.ctx.auth.hold_authority();
+        let grants = self.current_under(&lease)?;
+        Ok(self
+            .admission
+            .dispatcher
+            .scoped_principal_id_from(grants.as_ref())
+            .map(zeroclaw_api::principal::PrincipalId))
+    }
     fn session_agent_scope(&self) -> Option<&str> {
         Some(
             self.target_agent
