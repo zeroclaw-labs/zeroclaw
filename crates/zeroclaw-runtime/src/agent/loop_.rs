@@ -450,7 +450,7 @@ fn run_approval_manager(
     } else if headless_sop_step {
         ApprovalManager::for_non_interactive(risk_profile)
     } else {
-        ApprovalManager::for_bounded_non_interactive(risk_profile)
+        ApprovalManager::for_bounded_non_interactive(risk_profile, &[])
     }
 }
 
