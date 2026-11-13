@@ -1781,6 +1781,9 @@ mod tests {
             transport: McpTransport::Stdio,
             url: None,
             headers: std::collections::HashMap::default(),
+            oauth: false,
+            oauth_client_id: None,
+            oauth_scopes: None,
             tls_ca_cert_path: None,
             max_response_bytes: None,
             ..Default::default()
@@ -1804,6 +1807,9 @@ mod tests {
             transport: McpTransport::Stdio,
             url: None,
             headers: std::collections::HashMap::default(),
+            oauth: false,
+            oauth_client_id: None,
+            oauth_scopes: None,
             tls_ca_cert_path: None,
             max_response_bytes: None,
             ..Default::default()
@@ -2789,6 +2795,9 @@ done
             transport: McpTransport::Stdio,
             url: None,
             headers: std::collections::HashMap::default(),
+            oauth: false,
+            oauth_client_id: None,
+            oauth_scopes: None,
             tls_ca_cert_path: None,
             max_response_bytes: None,
             ..Default::default()
