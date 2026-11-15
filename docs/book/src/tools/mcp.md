@@ -508,11 +508,28 @@ delegated children, and streamed dashboard/RPC sessions never do, even when
 their process owns a terminal. The declaration must also be true in fact:
 both stdin and stderr attached to a terminal. Any assembly that fails either
 test never prints a URL, never binds a callback port, and fails a first
-sign-in with an actionable "connect once from an interactive session" error
+sign-in with an actionable error naming `zeroclaw mcp signin <server>`
 instead. Note in particular that `zeroclaw daemon` started in the foreground
 of a terminal is not interactive by this rule: its turns answer channel and
 dashboard traffic, so a sign-in attempted from one of them fails fast
-instead of holding that turn up to the 5-minute wait. For the first sign-in or after a grant expires permanently, stop the daemon that owns the instance's configuration and data directory. Run `zeroclaw agent` interactively with the same configuration and an agent that uses the MCP server, complete sign-in, and exit the CLI before starting the daemon again. The daemon can use the stored grant when connecting; a foreground CLI cannot acquire the same data-directory ownership while the daemon is running.
+instead of holding that turn up to the 5-minute wait. Unlike `zeroclaw agent`,
+which takes the data-directory ownership lock and cannot run alongside a
+running daemon, `zeroclaw mcp signin <server>` does not acquire that lock and
+shares the profile store safely through its file lock.
+
+Pre-authorization for a headless deployment: run `zeroclaw mcp signin
+<server>` from any terminal that owns a TTY, before or while the daemon runs.
+Pass `--no-browser` when no local browser exists on that host. On a container
+that is `docker exec -it <container> zeroclaw mcp signin --no-browser
+<server>`, where the command's own terminal and the pasted-URL fallback make
+the flow work even when the browser cannot reach the container's callback
+port. A daemon holding no live grant picks up a fresh sign-in on its next
+connect; if the daemon already holds a live grant, restart it so the new
+sign-in replaces the in-memory copy. `zeroclaw mcp status <server>` reports
+the stored grant (issuer, client, scope, expiry) and `zeroclaw mcp signout
+<server>` removes it; both stay usable even if `secrets.encrypt = false` was
+set after signing in, so previously encrypted grants remain inspectable and
+removable without creating plaintext tokens.
 
 Token lifecycle: tokens are refreshed proactively before expiry and once per
 401; a 401 challenge that advertises a different metadata location triggers
@@ -545,12 +562,10 @@ signed-in MCP grant is written back encrypted rather than dropped into
 plaintext. The requested `oauth_scopes` are sent verbatim; the scope string the
 AS returns is stored but not subset-checked, so the AS is the authority on
 what the token can do. A rotation the running daemon performs after you signed
-the same resource in at a DIFFERENT authorization server or with a different
-client (the CLI, for example) does not overwrite that sign-in: the stored
-profile is left exactly as the newer one wrote it, and the daemon keeps its own
-rotated token in memory. A newer sign-in at the SAME authorization server under
-the same client id is a newer token set for the same party, and a rotation of
-the older grant still replaces it.
+the same resource in from another process (for example, `zeroclaw mcp signin`)
+does not overwrite that sign-in, even at the same authorization server and under
+the same `oauth_client_id`: the newer sign-in remains on disk, and the daemon
+keeps its own rotated token in memory until restart.
 
 Security posture (all enforced before any token leaves): MCP OAuth URLs must
 use `https` except on loopback; discovery and metadata documents are fetched
@@ -636,9 +651,11 @@ firewall blocking loopback listens (wait times out after 5 minutes);
 `invalid_grant` → the
 stored grant was revoked server-side; the grant is cleared and a fresh sign-in
 is requested automatically. Changing the AS URL behind a stored grant likewise
-signs the server out by design. To sign out manually, delete the server's
-`mcp:oauth@…` profile from `auth-profiles.json` in the config directory while
-ZeroClaw is stopped.
+signs the server out by design. To sign out, run `zeroclaw mcp signout
+<server>`: it removes the stored grant, but the minted tokens are not revoked,
+so they stay valid at the authorization server until they expire, and a
+running daemon keeps its in-memory copy until then, so restart the daemon to
+make the removal effective.
 
 Aliases of one URL share one grant: the stored grant is keyed by the
 canonical MCP resource URL, not by `name`, so running two `[[mcp.servers]]`
