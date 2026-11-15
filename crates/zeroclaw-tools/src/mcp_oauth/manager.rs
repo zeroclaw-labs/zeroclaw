@@ -235,6 +235,9 @@ struct Grant {
     tokens: TokenSet,
     client_id: String,
     issuer: Url,
+    /// Stable sign-in identity, preserved across token rotation. A replacement
+    /// sign-in receives a new id even if issuer and client id are unchanged.
+    grant_id: Option<String>,
     /// When this process minted the tokens it holds (`Some`, at first
     /// sign-in or a rotation commit); `None` records a copy this process did
     /// not mint - a store load or adoption cannot prove when its tokens were
@@ -335,6 +338,19 @@ impl ServerState {
     }
 }
 
+/// A status row for one OAuth MCP server, deliberately free of token
+/// material: `zeroclaw mcp status` must never print what a bearer token
+/// is, only that a grant exists and when it dies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantSummary {
+    pub client_id: String,
+    pub issuer: String,
+    pub scope: Option<String>,
+    /// RFC 3339, as the stored expiry instant.
+    pub expires_at: Option<String>,
+    pub has_refresh_token: bool,
+}
+
 /// The per-process OAuth manager. Cheap to share (`Arc`); construct once in
 /// runtime assembly and hand it to every `connect_all` path.
 pub struct McpOAuthManager {
@@ -372,6 +388,17 @@ impl McpOAuthManager {
     /// provider auth stack uses (`state_dir_from_config`, `secrets.encrypt`
     ///), so one encrypted store serves every credential in the process.
     pub fn from_config(config: &zeroclaw_config::schema::Config) -> Result<Self> {
+        Self::from_config_with_launcher(config, Arc::new(SystemBrowserLauncher))
+    }
+
+    /// Construct the shared manager from live config with a custom browser
+    /// launcher (for example `--no-browser` or tests), reusing the same
+    /// canonical `state_dir`, `secrets.encrypt`, and `security.nat64_prefixes`
+    /// policy resolution as [`Self::from_config`].
+    pub fn from_config_with_launcher(
+        config: &zeroclaw_config::schema::Config,
+        launcher: Arc<dyn BrowserLauncher>,
+    ) -> Result<Self> {
         let state_dir = zeroclaw_providers::auth::state_dir_from_config(config);
         // Parse the declared NAT64 translators once, here: a malformed entry
         // fails manager-init (the wiring logs "MCP OAuth manager could not be
@@ -381,12 +408,7 @@ impl McpOAuthManager {
             &config.security.nat64_prefixes,
             "security.nat64_prefixes",
         )?;
-        Self::with_launcher_and_nat64(
-            &state_dir,
-            config.secrets.encrypt,
-            Arc::new(SystemBrowserLauncher),
-            nat64_prefixes,
-        )
+        Self::with_launcher_and_nat64(&state_dir, config.secrets.encrypt, launcher, nat64_prefixes)
     }
 
     /// Construct the shared manager. Fails closed when encryption is off
@@ -419,6 +441,21 @@ impl McpOAuthManager {
             nat64_prefixes: Arc::new(std::sync::Mutex::new(nat64_prefixes)),
             paste_rx: Mutex::new(None),
         })
+    }
+
+    /// Admin-inspection/removal constructor for `zeroclaw mcp status|signout`.
+    /// Reading or deleting a previously encrypted grant does not write plaintext
+    /// tokens, so this remains usable even if `secrets.encrypt` was later
+    /// turned off; sign-in and refresh paths still fail closed.
+    pub fn for_admin(state_dir: &Path, encrypt_secrets: bool) -> Self {
+        Self {
+            store: McpTokenStore::open_for_admin(state_dir, encrypt_secrets),
+            launcher: Arc::new(SystemBrowserLauncher),
+            states: Mutex::new(HashMap::new()),
+            refresh: RefreshCoordinator::new(),
+            nat64_prefixes: Arc::new(std::sync::Mutex::new(Vec::new())),
+            paste_rx: Mutex::new(None),
+        }
     }
 
     /// Test/embedder seam: route pasted redirect URLs into the next
@@ -541,6 +578,7 @@ impl McpOAuthManager {
                             tokens: authorization.tokens,
                             client_id: authorization.client_id,
                             issuer: authorization.issuer,
+                            grant_id: authorization.grant_id,
                             minted_at: None,
                         });
                     }
@@ -737,6 +775,7 @@ impl McpOAuthManager {
         www_authenticate: Option<&str>,
         interactive: bool,
     ) -> Result<String> {
+        self.store.ensure_writable()?;
         let state = self.state_for(config)?;
         self.ready(&state, www_authenticate).await?;
 
@@ -762,6 +801,67 @@ impl McpOAuthManager {
             .await
     }
 
+    /// The explicit admin sign-in behind `zeroclaw mcp signin` (design
+    /// §13.2): run a FRESH browser + paste sign-in for `config` even when
+    /// a live grant already exists, replacing the stored grant on
+    /// success. Always interactive: that is the command's whole point
+    /// (pre-authorizing a headless deployment from a terminal).
+    pub async fn force_signin(
+        &self,
+        config: &McpServerConfig,
+        www_authenticate: Option<&str>,
+    ) -> Result<()> {
+        self.store.ensure_writable()?;
+        let state = self.state_for(config)?;
+        self.ready(&state, www_authenticate).await?;
+        self.refresh
+            .run_exclusive(state.canonical.resource(), async {
+                // No live-grant short-circuit on purpose: `signin` means
+                // "re-mint it now". No §12 nesting either: `authorize`
+                // never re-enters `run_exclusive`.
+                self.authorize(&state, true, true).await.map(|_| ())
+            })
+            .await
+    }
+
+    /// What `zeroclaw mcp status` prints: the stored grant's shape for
+    /// `config`, with no token material in it (see [`GrantSummary`]).
+    /// `Ok(None)` means no stored sign-in for this server's resource.
+    pub async fn stored_grant_summary(
+        &self,
+        config: &McpServerConfig,
+    ) -> Result<Option<GrantSummary>> {
+        let state = self.state_for(config)?;
+        Ok(self
+            .store
+            .load_authorization(&state.canonical)
+            .await?
+            .map(|grant| GrantSummary {
+                client_id: grant.client_id,
+                issuer: grant.issuer.as_str().to_string(),
+                scope: grant.tokens.scope.clone(),
+                expires_at: grant.tokens.expires_at.map(|at| at.to_rfc3339()),
+                has_refresh_token: grant.tokens.refresh_token.is_some(),
+            }))
+    }
+
+    /// What `zeroclaw mcp signout` does: delete the stored grant for
+    /// `config` (and the in-process copy), reporting whether one was
+    /// there. The minted tokens stay valid at the authorization server —
+    /// revocation is not part of this contract — so a RUNNING daemon may
+    /// still hold the access token in memory until it expires; restart it
+    /// (or `force_signin`) to make removal effective immediately.
+    pub async fn signout(&self, config: &McpServerConfig) -> Result<bool> {
+        let state = self.state_for(config)?;
+        self.refresh
+            .run_exclusive(state.canonical.resource(), async {
+                let removed = self.store.remove_authorization(&state.canonical).await?;
+                *state.grant.write().await = None;
+                Ok(removed)
+            })
+            .await
+    }
+
     /// React to a 401 the transport just observed. `used_token` is the
     /// bearer the failed request carried. Returns the bearer to RETRY with
     /// (safe methods only — the caller enforces the method allowlist).
@@ -776,6 +876,7 @@ impl McpOAuthManager {
         used_token: &str,
         interactive: bool,
     ) -> Result<String> {
+        self.store.ensure_writable()?;
         let state = self.state_for(config)?;
         // RFC 9728 §5.2 single-shot invalidation: a 401 challenge whose
         // (policy-usable) resource_metadata differs from the URL the
@@ -1052,7 +1153,7 @@ impl McpOAuthManager {
                 // re-discovered under another issuer since the decision;
                 // adopt or defer rather than redeem a token that is no
                 // longer ours to spend.
-                match state.grant.read().await.as_ref() {
+                let grant_id = match state.grant.read().await.as_ref() {
                     Some(grant) if grant.tokens.access_token != used_token => {
                         return Exchange::Bearer(bearer_header_value(
                             &grant.tokens.access_token,
@@ -1066,10 +1167,11 @@ impl McpOAuthManager {
                                 &discovery.auth_server.issuer,
                             ) =>
                     {
+                        let server_name = state.policy().config.name;
                         let message = format!(
                             "MCP OAuth refresh token for {} changed or its issuer drifted \
-                             before the deferred refresh ran; the stored sign-in needs \
-                             reconnecting from an interactive ZeroClaw",
+                             before the deferred refresh ran; run `zeroclaw mcp signin {server_name}` \
+                             from an interactive terminal to sign in again",
                             state.canonical.resource()
                         );
                         ::zeroclaw_log::record!(
@@ -1084,8 +1186,12 @@ impl McpOAuthManager {
                         return Exchange::NeedsSignin(anyhow::Error::msg(message));
                     }
                     None => {
-                        let message = "MCP OAuth grant was cleared before the deferred \
-                             refresh ran; the sign-in needs reconnecting from an interactive ZeroClaw";
+                        let server_name = state.policy().config.name;
+                        let message = format!(
+                            "MCP OAuth grant was cleared before the deferred refresh ran; \
+                             run `zeroclaw mcp signin {server_name}` from an interactive terminal \
+                             to sign in again"
+                        );
                         ::zeroclaw_log::record!(
                             WARN,
                             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
@@ -1093,12 +1199,12 @@ impl McpOAuthManager {
                                     "mcp_oauth": "grant-cleared",
                                     "resource": state.canonical.resource(),
                                 })),
-                            message
+                            &message
                         );
                         return Exchange::NeedsSignin(anyhow::Error::msg(message));
                     }
-                    Some(_) => {}
-                }
+                    Some(grant) => grant.grant_id.clone(),
+                };
                 match refresh_tokens(
                     &token_client,
                     &discovery.auth_server,
@@ -1122,6 +1228,7 @@ impl McpOAuthManager {
                             tokens,
                             client_id.clone(),
                             discovery.auth_server.issuer.clone(),
+                            grant_id,
                             &used_token,
                         )
                         .await;
@@ -1181,9 +1288,9 @@ impl McpOAuthManager {
                                     if interactive {
                                         Exchange::NeedsSignin(err)
                                     } else {
+                                        let server_name = state.policy().config.name;
                                         Exchange::Failed(err.context(format!(
-                                            "MCP server `{}`: the stored OAuth sign-in was rejected by the authorization server; reconnect from an interactive ZeroClaw to sign in again",
-                                            state.policy().config.name
+                                            "MCP server `{server_name}`: the stored OAuth sign-in was rejected by the authorization server; run `zeroclaw mcp signin {server_name}` from an interactive terminal to sign in again"
                                         )))
                                     }
                                 }
@@ -1251,9 +1358,9 @@ impl McpOAuthManager {
                     .await;
                 match retry {
                     Ok(bearer) => Ok(bearer),
-                    Err(err) if interactive => Err(err.context(
-                        "the stored OAuth sign-in could not be renewed; reconnect from an interactive ZeroClaw to sign in again",
-                    )),
+                    Err(err) if interactive => Err(err.context(format!(
+                        "the stored OAuth sign-in could not be renewed; run `zeroclaw mcp signin {server_name}` from an interactive terminal to sign in again"
+                    ))),
                     Err(err) => Err(err),
                 }
             }
@@ -1278,7 +1385,7 @@ impl McpOAuthManager {
             // single-flight lock; tell the caller to retry rather than
             // spending another token now.
             Join::Detached => Err(anyhow::Error::msg(format!(
-                "MCP server `{server_name}`: the sign-in refresh outlived this call's deadline and keeps running in the background; retry the call - it reuses the refreshed sign-in once it lands, or reports the sign-in that must be started from an interactive ZeroClaw if the exchange could not be saved",
+                "MCP server `{server_name}`: the sign-in refresh outlived this call's deadline and keeps running in the background; retry the call - it reuses the refreshed sign-in once it lands, or reports that `zeroclaw mcp signin {server_name}` must be run from an interactive terminal if the exchange could not be saved",
             ))),
         }
     }
@@ -1429,6 +1536,7 @@ impl McpOAuthManager {
             tokens: authorization.tokens,
             client_id: authorization.client_id,
             issuer: authorization.issuer,
+            grant_id: authorization.grant_id,
             minted_at: None,
         });
         true
@@ -1469,11 +1577,13 @@ impl McpOAuthManager {
         tokens: TokenSet,
         client_id: String,
         issuer: reqwest::Url,
+        expected_grant_id: Option<String>,
         carried_access: &str,
     ) -> String {
         let mut live = state.grant.write().await;
         if let Some(current) = live.as_ref()
-            && current.tokens.access_token != carried_access
+            && (current.tokens.access_token != carried_access
+                || current.grant_id.as_deref() != expected_grant_id.as_deref())
         {
             // This rotation came from a grant that is no longer the
             // live one: a newer sign-in or another rotation took the
@@ -1482,8 +1592,8 @@ impl McpOAuthManager {
             // early, and the first 200 to land owns the slot). This
             // rotation is not ours to install over the holder's
             // credential; the disk copy is guarded by the store's own
-            // ownership rule, not by this branch. A token whose refresh
-            // lineage just lost is not the bearer to hand a request.
+            // ownership rule, not by this branch. A grant whose identity or
+            // refresh lineage just lost is not the bearer to hand a request.
             let current_access = current.tokens.access_token.clone();
             drop(live);
             ::zeroclaw_log::record!(
@@ -1520,6 +1630,7 @@ impl McpOAuthManager {
             tokens,
             client_id,
             issuer,
+            grant_id: expected_grant_id.clone(),
             minted_at: Some(std::time::Instant::now()),
         });
         drop(live);
@@ -1529,15 +1640,16 @@ impl McpOAuthManager {
                 store_copy,
                 &minted_by_client_id,
                 &minted_by_issuer,
+                expected_grant_id.as_deref(),
+                carried_access,
             )
             .await
         {
             // Another sign-in replaced this resource's stored profile while
-            // our token round-trip was in flight. Its `issuer` and
-            // `client_id` are not ours to rewrite, and pairing them with
-            // tokens they never minted would send a foreign refresh token to
-            // the wrong endpoint after a restart; our rotation stays live for
-            // this process, and the replacement is what a restart uses.
+            // our token round-trip was in flight. Its grant identity is not
+            // the one this exchange refreshed, so it is not ours to rewrite
+            // even when issuer and client id are unchanged; our rotation stays
+            // live for this process, and the replacement is what a restart uses.
             Ok(false) => {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -1741,7 +1853,7 @@ impl McpOAuthManager {
                         &grant.issuer,
                         &discovery.auth_server.issuer,
                     ))
-                .then(|| grant.tokens.access_token.clone())
+                .then(|| (grant.tokens.access_token.clone(), grant.grant_id.clone()))
             });
             drop(live);
             // A live copy that stopped being the grant this section decided
@@ -1749,7 +1861,7 @@ impl McpOAuthManager {
             // not redeem a refresh token it no longer owns, and it owns no
             // spent token either, so the `?` below skips both the request and
             // any retirement.
-            let carried_access = carried?;
+            let (carried_access, carried_grant_id) = carried?;
             match refresh_tokens(
                 &token_client,
                 &discovery.auth_server,
@@ -1766,6 +1878,7 @@ impl McpOAuthManager {
                         tokens,
                         client_id.clone(),
                         discovery.auth_server.issuer.clone(),
+                        carried_grant_id,
                         &carried_access,
                     )
                     .await,
@@ -2141,8 +2254,9 @@ impl McpOAuthManager {
         .await
         .with_context(|| format!("MCP server `{}`: token exchange failed", policy.config.name))?;
 
-        self.store
-            .save_authorization(
+        let grant_id = self
+            .store
+            .save_authorization_with_id(
                 &state.canonical,
                 &client_id,
                 &discovery.auth_server.issuer,
@@ -2154,6 +2268,7 @@ impl McpOAuthManager {
             tokens,
             client_id: client_id.clone(),
             issuer: discovery.auth_server.issuer.clone(),
+            grant_id: Some(grant_id),
             minted_at: Some(std::time::Instant::now()),
         });
         Ok(bearer_header_value(&access))
@@ -2163,7 +2278,7 @@ impl McpOAuthManager {
 /// Returned before binding a callback listener when this caller cannot sign in.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "MCP server `{server}` requires an OAuth sign-in that must be started from an interactive session (the background runtime never opens a browser); connect once from an interactive ZeroClaw to authorize this server"
+    "MCP server `{server}` requires an OAuth sign-in that must be started from an interactive session (the background runtime never opens a browser); run `zeroclaw mcp signin {server}` from an interactive terminal to authorize this server"
 )]
 pub(crate) struct InteractiveAuthorizationRequired {
     server: String,
@@ -2298,6 +2413,28 @@ mod tests {
         assert!(
             err.to_string().contains("security.nat64_prefixes"),
             "got: {err}"
+        );
+
+        struct NoopLauncher;
+        impl BrowserLauncher for NoopLauncher {
+            fn launch(&self, _url: &Url) -> Result<()> {
+                Ok(())
+            }
+        }
+        let err = McpOAuthManager::from_config_with_launcher(&config, Arc::new(NoopLauncher))
+            .expect_err("custom-launcher constructor must also reject malformed NAT64 prefixes");
+        assert!(
+            err.to_string().contains("security.nat64_prefixes"),
+            "got: {err}"
+        );
+
+        config.security.nat64_prefixes = vec!["64:ff9b::/96".to_string()];
+        let manager = McpOAuthManager::from_config_with_launcher(&config, Arc::new(NoopLauncher))
+            .expect("valid NAT64 prefix succeeds");
+        assert_eq!(
+            manager.current_nat64_prefixes().len(),
+            1,
+            "custom-launcher constructor must retain configured NAT64 prefixes"
         );
     }
 
@@ -2677,7 +2814,7 @@ mod tests {
             .await
             .expect_err("discovery now succeeds; background mode still needs a sign-in");
         assert!(
-            err.to_string().contains("interactive session"),
+            err.to_string().contains("zeroclaw mcp signin"),
             "second attempt must be past discovery, got: {err}"
         );
 
@@ -2998,6 +3135,7 @@ mod tests {
             },
             client_id: "cid".to_string(),
             issuer: Url::parse(&stub.as_.uri()).expect("issuer"),
+            grant_id: None,
             minted_at: aged_mint(),
         });
         ready.await.expect("ready");
@@ -3032,7 +3170,7 @@ mod tests {
         .expect("re-authorizing after grant death must not hang");
         let err = result.expect_err("background mode cannot sign in");
         assert!(
-            err.to_string().contains("interactive session"),
+            err.to_string().contains("zeroclaw mcp signin"),
             "got: {err}"
         );
     }
@@ -3188,7 +3326,7 @@ mod tests {
         .expect("no deadlock")
         .expect_err("issuer drift resolves to sign-in, and background cannot sign in");
         assert!(
-            err.to_string().contains("interactive session"),
+            err.to_string().contains("zeroclaw mcp signin"),
             "got: {err}"
         );
         let sent = far.received_requests().await.unwrap_or_default();
@@ -3244,7 +3382,7 @@ mod tests {
             .await
             .expect_err("no grant yet");
         assert!(
-            err.to_string().contains("interactive session"),
+            err.to_string().contains("zeroclaw mcp signin"),
             "got: {err}"
         );
 
@@ -3797,6 +3935,326 @@ mod tests {
             .await
             .expect("browser callback still completes the flow");
         assert_eq!(bearer, "Bearer at-1");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn force_signin_replaces_a_live_grant_and_survives_headless() {
+        // Design §13.2: `zeroclaw mcp signin` re-mints on purpose (a live
+        // grant must NOT short-circuit it the way `bearer_for` does), and
+        // the replacement is what a later background process loads.
+        let stub = stub(
+            Some(serde_json::json!({"client_id": "dyn-cid"})),
+            vec![
+                (
+                    200,
+                    serde_json::json!({"access_token": "at-1", "refresh_token": "rt-1", "expires_in": 3600, "token_type": "Bearer"}),
+                ),
+                (
+                    200,
+                    serde_json::json!({"access_token": "at-2", "refresh_token": "rt-2", "expires_in": 3600, "token_type": "Bearer"}),
+                ),
+            ],
+        )
+        .await;
+        let launcher = Arc::new(AutoCallbackLauncher {
+            code: "the-code",
+            fail: false,
+            launches: AtomicUsize::new(0),
+        });
+        let manager = manager_with(&stub, launcher.clone());
+        let first = manager
+            .bearer_for(&stub.store, None, true)
+            .await
+            .expect("first sign-in");
+        assert_eq!(first, "Bearer at-1");
+        assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+
+        manager
+            .force_signin(&stub.store, None)
+            .await
+            .expect("explicit signin");
+        // The second browser leg really ran: force_signin did not ride the
+        // live grant, it re-opened the flow.
+        assert_eq!(launcher.launches.load(Ordering::SeqCst), 2);
+        let canonical = CanonicalResource::from_configured(
+            &Url::parse(&format!("{}/mcp", stub.mcp.uri())).expect("url"),
+        )
+        .expect("canonical");
+        let loaded = manager
+            .store
+            .load_authorization(&canonical)
+            .await
+            .expect("load")
+            .expect("still stored");
+        assert_eq!(loaded.tokens.access_token, "at-2");
+
+        // A fresh manager (the headless daemon's stand-in) uses the
+        // replacement with no browser involvement at all.
+        struct Never;
+        impl BrowserLauncher for Never {
+            fn launch(&self, _url: &Url) -> Result<()> {
+                unreachable!("a stored live grant must not open a browser")
+            }
+        }
+        let headless =
+            McpOAuthManager::with_launcher(stub.tmp.path(), true, Arc::new(Never)).expect("m");
+        let bearer = headless
+            .bearer_for(&stub.store, None, false)
+            .await
+            .expect("background reuse of the admin sign-in");
+        assert_eq!(bearer, "Bearer at-2");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn summary_describes_the_grant_without_token_material() {
+        let stub = stub(
+            Some(serde_json::json!({"client_id": "dyn-cid"})),
+            vec![(
+                200,
+                serde_json::json!({"access_token": "at-1", "refresh_token": "rt-1", "expires_in": 3600, "scope": "mcp:tools", "token_type": "Bearer"}),
+            )],
+        )
+        .await;
+        let manager = manager_with(
+            &stub,
+            Arc::new(AutoCallbackLauncher {
+                code: "the-code",
+                fail: false,
+                launches: AtomicUsize::new(0),
+            }),
+        );
+        assert!(
+            manager
+                .stored_grant_summary(&stub.store)
+                .await
+                .expect("none")
+                .is_none(),
+            "no grant before the first sign-in"
+        );
+        // `status` is a pure store read: no discovery, no DCR, no token
+        // call, no callback port - nothing reached the wire yet.
+        assert!(stub.as_.received_requests().await.expect("as").is_empty());
+        assert!(stub.mcp.received_requests().await.expect("mcp").is_empty());
+        manager
+            .bearer_for(&stub.store, None, true)
+            .await
+            .expect("interactive flow");
+        let summary = manager
+            .stored_grant_summary(&stub.store)
+            .await
+            .expect("summary")
+            .expect("grant present");
+        assert_eq!(summary.client_id, "dyn-cid");
+        assert_eq!(summary.scope.as_deref(), Some("mcp:tools"));
+        assert!(summary.has_refresh_token);
+        assert!(
+            summary.expires_at.is_some(),
+            "expiry is part of the status row"
+        );
+        assert!(
+            summary.issuer.starts_with("http"),
+            "issuer: {}",
+            summary.issuer
+        );
+        let rendered = format!("{summary:?}");
+        assert!(
+            !rendered.contains("at-1") && !rendered.contains("rt-1"),
+            "the status view must never carry token material: {rendered}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn signout_removes_the_grant_and_reports_what_it_found() {
+        let stub = stub(
+            Some(serde_json::json!({"client_id": "dyn-cid"})),
+            paste_stub_tokens(),
+        )
+        .await;
+        let manager = manager_with(
+            &stub,
+            Arc::new(AutoCallbackLauncher {
+                code: "the-code",
+                fail: false,
+                launches: AtomicUsize::new(0),
+            }),
+        );
+        manager
+            .bearer_for(&stub.store, None, true)
+            .await
+            .expect("interactive flow");
+        assert!(
+            manager
+                .stored_grant_summary(&stub.store)
+                .await
+                .expect("some")
+                .is_some()
+        );
+
+        assert!(
+            manager.signout(&stub.store).await.expect("signout"),
+            "first removal"
+        );
+        assert!(
+            manager
+                .stored_grant_summary(&stub.store)
+                .await
+                .expect("gone")
+                .is_none()
+        );
+        assert!(
+            !manager.signout(&stub.store).await.expect("second signout"),
+            "idempotent"
+        );
+
+        // After signout the background posture is locked out again: no
+        // grant, no browser, actionable error pointing at the admin CLI.
+        struct Never;
+        impl BrowserLauncher for Never {
+            fn launch(&self, _url: &Url) -> Result<()> {
+                unreachable!("background must not open a browser")
+            }
+        }
+        let headless =
+            McpOAuthManager::with_launcher(stub.tmp.path(), true, Arc::new(Never)).expect("m");
+        let err = headless
+            .bearer_for(&stub.store, None, false)
+            .await
+            .expect_err("signout must lock background out");
+        assert!(
+            err.is::<InteractiveAuthorizationRequired>(),
+            "background refusal must stay typed so mcp_client surfaces it directly: {err}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("interactive"), "got: {msg}");
+        assert!(
+            msg.contains("zeroclaw mcp signin mgr-test"),
+            "the background error must name the admin command: {msg}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn admin_status_and_signout_work_with_encryption_disabled_while_signin_refuses() {
+        let stub = stub(
+            Some(serde_json::json!({"client_id": "dyn-cid"})),
+            paste_stub_tokens(),
+        )
+        .await;
+        let encrypted = manager_with(
+            &stub,
+            Arc::new(AutoCallbackLauncher {
+                code: "the-code",
+                fail: false,
+                launches: AtomicUsize::new(0),
+            }),
+        );
+        encrypted
+            .bearer_for(&stub.store, None, true)
+            .await
+            .expect("initial encrypted sign-in");
+
+        let admin = McpOAuthManager::for_admin(stub.tmp.path(), false);
+        let summary = admin
+            .stored_grant_summary(&stub.store)
+            .await
+            .expect("status succeeds with secrets.encrypt = false")
+            .expect("grant present");
+        assert_eq!(summary.client_id, "dyn-cid");
+
+        let err = admin
+            .force_signin(&stub.store, None)
+            .await
+            .expect_err("admin handle must refuse new sign-in while encryption is off");
+        assert!(err.to_string().contains("secrets.encrypt = true"));
+
+        assert!(
+            admin
+                .signout(&stub.store)
+                .await
+                .expect("signout succeeds with secrets.encrypt = false")
+        );
+        assert!(
+            admin
+                .stored_grant_summary(&stub.store)
+                .await
+                .expect("status after signout")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_commit_does_not_overwrite_a_replacement_with_the_same_client_and_issuer() {
+        let stub = stub(None, vec![]).await;
+        let manager = manager_with(&stub, Arc::new(NeverLaunch));
+        let canonical = CanonicalResource::from_configured(
+            &Url::parse(stub.store.url.as_deref().expect("url")).expect("canonical"),
+        )
+        .expect("canonical");
+        let issuer = Url::parse(&stub.as_.uri()).expect("issuer");
+        let make_tokens = |access: &str| TokenSet {
+            dpop_private_key_pkcs8: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            access_token: access.to_string(),
+            refresh_token: Some(format!("rt-{access}")),
+            id_token: None,
+            expires_at: None,
+            token_type: Some("Bearer".to_string()),
+            scope: None,
+        };
+        let grant_a = manager
+            .store
+            .save_authorization_with_id(
+                &canonical,
+                "static-cid",
+                &issuer,
+                make_tokens("at-account-a"),
+            )
+            .await
+            .expect("seed account A");
+        let state = manager.state_for(&stub.store).expect("state");
+        *state.grant.write().await = Some(Grant {
+            tokens: make_tokens("at-account-a"),
+            client_id: "static-cid".to_string(),
+            issuer: issuer.clone(),
+            grant_id: Some(grant_a.clone()),
+            minted_at: aged_mint(),
+        });
+
+        // The interactive command replaces the stored grant while the daemon's
+        // refresh is in flight, without changing issuer or oauth_client_id.
+        let grant_b = manager
+            .store
+            .save_authorization_with_id(
+                &canonical,
+                "static-cid",
+                &issuer,
+                make_tokens("at-account-b"),
+            )
+            .await
+            .expect("operator signs in as account B");
+        assert_ne!(grant_a.as_str(), grant_b.as_str());
+
+        let access = McpOAuthManager::commit_refreshed_tokens(
+            &manager.store,
+            &state,
+            make_tokens("at-account-a2"),
+            "static-cid".to_string(),
+            issuer,
+            Some(grant_a),
+            "at-account-a",
+        )
+        .await;
+        assert_eq!(access, "at-account-a2");
+        let stored = manager
+            .store
+            .load_authorization(&canonical)
+            .await
+            .expect("load")
+            .expect("replacement grant present");
+        assert_eq!(
+            stored.tokens.access_token, "at-account-b",
+            "the displaced daemon rotation must not overwrite the newer sign-in"
+        );
     }
 
     fn urlencoded(s: &str) -> String {
@@ -4359,7 +4817,7 @@ mod tests {
             .expect_err("a dead grant must not hand out an expired bearer");
         let text = err.to_string();
         assert!(
-            text.contains("interactive ZeroClaw") || text.contains("sign in again"),
+            text.contains("zeroclaw mcp signin") || text.contains("sign in again"),
             "expected an actionable reauthorization error, got: {text}"
         );
         let state = manager.state_for(&stub.store).expect("state");
@@ -4428,7 +4886,7 @@ mod tests {
             .await
             .expect_err("a terminally rejected grant must not hand out the carried bearer");
         assert!(
-            err.to_string().contains("interactive ZeroClaw"),
+            err.to_string().contains("zeroclaw mcp signin"),
             "the call must land in the sign-in decision, got: {err}"
         );
 
@@ -4574,6 +5032,7 @@ mod tests {
                 tokens: replacement,
                 client_id: "cid".to_string(),
                 issuer,
+                grant_id: None,
                 minted_at: aged_mint(),
             });
             tokio::time::Instant::now()
@@ -4752,6 +5211,7 @@ mod tests {
                 tokens: replacement,
                 client_id: "cid".to_string(),
                 issuer,
+                grant_id: None,
                 minted_at: aged_mint(),
             });
             tokio::time::Instant::now()
@@ -6013,6 +6473,7 @@ mod tests {
             },
             client_id: "cid".to_string(),
             issuer: Url::parse("https://auth.example").expect("u"),
+            grant_id: None,
             minted_at: None,
         };
         let shown = format!("{grant:?}");
@@ -6152,6 +6613,7 @@ mod tests {
                 tokens,
                 client_id: "cid".to_string(),
                 issuer: issuer_a.clone(),
+                grant_id: None,
                 minted_at: aged_mint(),
             });
         };
@@ -6287,6 +6749,7 @@ mod tests {
             },
             client_id: "cid".to_string(),
             issuer: issuer_a.clone(),
+            grant_id: None,
             minted_at: aged_mint(),
         });
         manager
@@ -6362,6 +6825,7 @@ mod tests {
             },
             client_id: "cid".to_string(),
             issuer: issuer_a.clone(),
+            grant_id: None,
             minted_at: aged_mint(),
         });
 
