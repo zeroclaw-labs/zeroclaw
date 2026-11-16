@@ -42,6 +42,14 @@
           - "src/channels/**"
           - "crates/neuro-channels/src/**"
 
+"channel:core":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/mod.rs"
+          - "crates/neuro-api/src/channel.rs"
+          - "crates/neuro-channels/src/lib.rs"
+          - "crates/neuro-channels/src/orchestrator/**"
+
 "channel:acp":
   - changed-files:
       - any-glob-to-any-file:
@@ -112,6 +120,12 @@
       - any-glob-to-any-file:
           - "src/channels/lark.rs"
           - "crates/neuro-channels/src/lark.rs"
+
+"channel:line":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/neuro-channels/src/line.rs"
+          - "docs/book/src/channels/line.md"
 
 "channel:linq":
   - changed-files:
@@ -280,6 +294,18 @@
           - "src/memory/**"
           - "crates/neuro-memory/src/**"
 
+"memory:backend":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/memory/cli.rs"
+          - "crates/neuro-memory/src/backend.rs"
+          - "crates/neuro-memory/src/lucid.rs"
+          - "crates/neuro-memory/src/markdown.rs"
+          - "crates/neuro-memory/src/none.rs"
+          - "crates/neuro-memory/src/postgres.rs"
+          - "crates/neuro-memory/src/qdrant.rs"
+          - "crates/neuro-memory/src/sqlite.rs"
+
 "security":
   - changed-files:
       - any-glob-to-any-file:
@@ -296,11 +322,17 @@
       - any-glob-to-any-file:
           - "crates/neuro-runtime/src/security/docker.rs"
 
+"security:leak-detector":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/neuro-runtime/src/security/leak_detector.rs"
+
 "security:pairing":
   - changed-files:
       - any-glob-to-any-file:
           - "crates/neuro-runtime/src/security/pairing.rs"
           - "crates/neuro-gateway/src/api_pairing.rs"
+          - "apps/tauri/src/commands/pairing.rs"
           - "web/src/pages/Pairing.tsx"
 
 "security:policy":
@@ -315,6 +347,11 @@
       - any-glob-to-any-file:
           - "crates/neuro-runtime/src/security/secrets.rs"
           - "crates/neuro-config/src/secrets.rs"
+
+"security:traits":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/neuro-runtime/src/security/traits.rs"
 
 "runtime":
   - changed-files:
@@ -423,6 +460,11 @@
   - changed-files:
       - any-glob-to-any-file:
           - "crates/neuro-providers/src/reliable.rs"
+
+"provider:router":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/neuro-providers/src/router.rs"
 
 "provider:telnyx":
   - changed-files:

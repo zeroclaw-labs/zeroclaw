@@ -1,7 +1,7 @@
 use super::cron_common::cron_job_output;
 use crate::cron;
 use async_trait::async_trait;
-use neuro_api::tool::{Tool, ToolResult};
+use neuro_api::tool::{Tool, ToolOutput, ToolResult};
 use neuro_config::schema::Config;
 use serde_json::json;
 use std::sync::Arc;
@@ -38,7 +38,7 @@ impl Tool for CronListTool {
         if !self.config.scheduler.enabled {
             return Ok(ToolResult {
                 success: false,
-                output: String::new(),
+                output: ToolOutput::default(),
                 error: Some("cron is disabled by config (scheduler.enabled=false)".to_string()),
             });
         }
@@ -51,12 +51,13 @@ impl Tool for CronListTool {
                         .iter()
                         .map(cron_job_output)
                         .collect::<serde_json::Result<Vec<_>>>()?,
-                )?,
+                )?
+                .into(),
                 error: None,
             }),
             Err(e) => Ok(ToolResult {
                 success: false,
-                output: String::new(),
+                output: ToolOutput::default(),
                 error: Some(e.to_string()),
             }),
         }

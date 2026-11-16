@@ -1,11 +1,10 @@
 //! Cloud pattern library for recommending cloud-native architectural patterns.
-//!
 //! Provides a built-in set of cloud migration and modernization patterns,
 //! with pattern matching against workload descriptions.
 
 use crate::util_helpers::truncate_with_ellipsis;
 use async_trait::async_trait;
-use neuro_api::tool::{Tool, ToolResult};
+use neuro_api::tool::{Tool, ToolOutput, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -106,7 +105,7 @@ impl Tool for CloudPatternsTool {
 
                 Ok(ToolResult {
                     success: true,
-                    output: serde_json::to_string_pretty(&output)?,
+                    output: serde_json::to_string_pretty(&output)?.into(),
                     error: None,
                 })
             }
@@ -114,7 +113,7 @@ impl Tool for CloudPatternsTool {
                 if workload.trim().is_empty() {
                     return Ok(ToolResult {
                         success: false,
-                        output: String::new(),
+                        output: ToolOutput::default(),
                         error: Some("'workload' parameter is required for 'match' action".into()),
                     });
                 }
@@ -129,13 +128,13 @@ impl Tool for CloudPatternsTool {
 
                 Ok(ToolResult {
                     success: true,
-                    output: serde_json::to_string_pretty(&output)?,
+                    output: serde_json::to_string_pretty(&output)?.into(),
                     error: None,
                 })
             }
             _ => Ok(ToolResult {
                 success: false,
-                output: String::new(),
+                output: ToolOutput::default(),
                 error: Some(format!("Unknown action '{}'. Valid: match, list", action)),
             }),
         }

@@ -1,9 +1,4 @@
 //! Policy types parsed from the runtime's observability config.
-//!
-//! `neuro-log` defines its own minimal [`LogConfig`] shape so it does
-//! not depend on `neuro-config`. Callers convert the full
-//! `neuro_config::schema::ObservabilityConfig` into a [`LogConfig`]
-//! before calling [`crate::init_from_config`].
 
 use std::path::{Path, PathBuf};
 

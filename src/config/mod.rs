@@ -41,7 +41,7 @@ pub use schema::{
 };
 
 pub use schema::ModelProviderConfig;
-// Per-family model model_provider configs (typed split — #6273). Re-exported here
+// Per-family model model_provider configs (typed split — Re-exported here
 // so tests + downstream binary callers can construct typed family entries
 // without reaching into `neuro_config::schema` directly.
 pub use schema::{
@@ -108,6 +108,7 @@ mod tests {
             reply_queue_depth_max: 0,
             echo_voice_transcript: true,
             bot_ui_language: BotUiLanguage::default(),
+            debounce_ms: None,
         };
 
         let discord = DiscordConfig {
@@ -155,7 +156,8 @@ mod tests {
         let nextcloud_talk = NextcloudTalkConfig {
             enabled: true,
             base_url: "https://cloud.example.com".into(),
-            app_token: "app-token".into(),
+            app_token: None,
+            bot_token: None,
             webhook_secret: None,
             proxy_url: None,
             bot_name: None,

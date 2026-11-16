@@ -570,6 +570,7 @@ mod tests {
             delete_after_run: false,
             allowed_tools: None,
             uses_memory: true,
+            shell_output_format: Default::default(),
             source: "test".into(),
             created_at: chrono::Utc::now(),
             next_run: chrono::Utc::now(),

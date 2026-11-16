@@ -16,7 +16,7 @@ flowchart TB
         CH["neuro-channels<br/>30+ messaging integrations"]
         GW["neuro-gateway<br/>REST · WebSocket · dashboard"]
         PR["neuro-providers<br/>LLM clients · retry · routing"]
-        TL["neuro-tools<br/>browser · HTTP · PDF · hardware"]
+        TL["neuro-tools<br/>browser · HTTP · hardware"]
     end
 
     subgraph Core["Core"]
@@ -47,10 +47,10 @@ flowchart TB
 | `neuro-providers` | All LLM client impls (Anthropic, OpenAI, Ollama, …) plus the hint-based router and same-provider retry wrapper |
 | `neuro-channels` | 30+ messaging integrations (Discord, Slack, Telegram, Matrix, email, voice, …) |
 | `neuro-gateway` | HTTP / WebSocket gateway, web dashboard, webhook ingress |
-| `neuro-tools` | Callable tool implementations the agent invokes (browser, HTTP, PDF, hardware probes) |
+| `neuro-tools` | Callable tool implementations the agent invokes (browser, HTTP, hardware probes) |
 | `neuro-tool-call-parser` | Model-side tool-call syntax parsing and normalisation |
 | `neuro-memory` | Conversation memory, embeddings, vector retrieval |
-| `neuro-plugins` | Dynamic plugin loading |
+| `neuro-plugins` | Sandboxed WASM plugin host (WIT component model) |
 | `neuro-hardware` | Hardware abstraction layer (GPIO, I2C, SPI, USB) |
 | `neuro-infra` | Process-level support: SQLite session backend, debouncers, stall watchdog |
 | `neuro-log` | The single log-emission surface: JSONL schema, attribution, `record!`/`scope!` macros, `/api/logs` reader, `Observer` bridge |
@@ -88,9 +88,9 @@ sequenceDiagram
 
 Full detail: [Request lifecycle](./request-lifecycle.md).
 
-## Extension points
+## Core traits
 
-Trait-based extension contracts live in `neuro-api`. For built-in providers, channels, tools, memory backends, and peripherals, start with [First-party extensions](../developing/first-party-extensions.md); the bullets below point to the closest adjacent docs.
+Trait contracts live in `neuro-api`; the trait definitions in `crates/neuro-api/src/` are the source of truth for built-in providers, channels, tools, memory backends, and peripherals. For capabilities that should live outside the core binary, start with the [plugin guides](../plugins/index.md). The bullets below point to the closest adjacent docs.
 
 - **`ModelProvider`**: use `custom` or an existing provider family for OpenAI-compatible endpoints; implement this trait when adding a new provider family, auth model, capability declaration, or wire protocol. See [Custom providers](../providers/custom.md).
 - **`Channel`**: implement for a new messaging platform. Inbound and outbound are separate hooks. See [Channels overview](../channels/overview.md).

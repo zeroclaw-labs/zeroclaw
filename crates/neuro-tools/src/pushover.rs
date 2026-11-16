@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use neuro_api::tool::{Tool, ToolResult};
+use neuro_api::tool::{Tool, ToolOutput, ToolResult};
 use neuro_config::policy::SecurityPolicy;
 use serde_json::json;
 use std::path::PathBuf;
@@ -142,7 +142,7 @@ impl Tool for PushoverTool {
         if !self.security.can_act() {
             return Ok(ToolResult {
                 success: false,
-                output: String::new(),
+                output: ToolOutput::default(),
                 error: Some("Action blocked: autonomy is read-only".into()),
             });
         }
@@ -150,7 +150,7 @@ impl Tool for PushoverTool {
         if !self.security.record_action() {
             return Ok(ToolResult {
                 success: false,
-                output: String::new(),
+                output: ToolOutput::default(),
                 error: Some("Action blocked: rate limit exceeded".into()),
             });
         }
@@ -179,7 +179,7 @@ impl Tool for PushoverTool {
             Some(value) => {
                 return Ok(ToolResult {
                     success: false,
-                    output: String::new(),
+                    output: ToolOutput::default(),
                     error: Some(format!(
                         "Invalid 'priority': {value}. Expected integer in range -2..=2"
                     )),
@@ -222,7 +222,7 @@ impl Tool for PushoverTool {
         if !status.is_success() {
             return Ok(ToolResult {
                 success: false,
-                output: body,
+                output: body.into(),
                 error: Some(format!("Pushover API returned status {}", status)),
             });
         }
@@ -237,13 +237,14 @@ impl Tool for PushoverTool {
                 output: format!(
                     "Pushover notification sent successfully. Response: {}",
                     body
-                ),
+                )
+                .into(),
                 error: None,
             })
         } else {
             Ok(ToolResult {
                 success: false,
-                output: body,
+                output: body.into(),
                 error: Some("Pushover API returned an application-level error".into()),
             })
         }

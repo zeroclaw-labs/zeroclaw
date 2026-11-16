@@ -12,29 +12,18 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScoutSource {
     GitHub,
-    ClawHub,
     HuggingFace,
 }
 
 impl std::str::FromStr for ScoutSource {
-    type Err = std::convert::Infallible;
+    type Err = String;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        Ok(match s.to_lowercase().as_str() {
-            "github" => Self::GitHub,
-            "clawhub" => Self::ClawHub,
-            "huggingface" | "hf" => Self::HuggingFace,
-            _ => {
-                ::neuro_log::record!(
-                    WARN,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_outcome(::neuro_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"source": s})),
-                    "Unknown scout source, defaulting to GitHub"
-                );
-                Self::GitHub
-            }
-        })
+        match s.to_lowercase().as_str() {
+            "github" => Ok(Self::GitHub),
+            "huggingface" | "hf" => Ok(Self::HuggingFace),
+            _ => Err(format!("unknown scout source: {s}")),
+        }
     }
 }
 
@@ -249,10 +238,6 @@ mod tests {
             ScoutSource::GitHub
         );
         assert_eq!(
-            "clawhub".parse::<ScoutSource>().unwrap(),
-            ScoutSource::ClawHub
-        );
-        assert_eq!(
             "huggingface".parse::<ScoutSource>().unwrap(),
             ScoutSource::HuggingFace
         );
@@ -260,11 +245,7 @@ mod tests {
             "hf".parse::<ScoutSource>().unwrap(),
             ScoutSource::HuggingFace
         );
-        // unknown falls back to GitHub
-        assert_eq!(
-            "unknown".parse::<ScoutSource>().unwrap(),
-            ScoutSource::GitHub
-        );
+        assert!("unknown".parse::<ScoutSource>().is_err());
     }
 
     #[test]

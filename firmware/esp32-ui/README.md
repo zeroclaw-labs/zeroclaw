@@ -103,4 +103,4 @@ MIT - See root `LICENSE`
 
 - [Slint ESP32 Documentation](https://slint.dev/esp32)
 - [ESP-IDF Rust Book](https://esp-rs.github.io/book/)
-- [Neuro Hardware Design](../../docs/hardware/hardware-peripherals-design.md)
+- [Neuro Hardware Design](../../docs/book/src/hardware/hardware-peripherals-design.md)

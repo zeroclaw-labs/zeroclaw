@@ -1,7 +1,7 @@
 use anyhow::Context;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use neuro_api::tool::{Tool, ToolResult, with_ephemeral_workspace_warning};
+use neuro_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::policy::ToolOperation;
 use neuro_config::providers::ModelProviders;
@@ -176,7 +176,7 @@ impl ImageGenTool {
             _ => {
                 return Ok(ToolResult {
                     success: false,
-                    output: String::new(),
+                    output: ToolOutput::default(),
                     error: Some("Missing required parameter: 'prompt'".into()),
                 });
             }
@@ -202,14 +202,14 @@ impl ImageGenTool {
                 if let Err(msg) = validate_openai_model(model) {
                     return Ok(ToolResult {
                         success: false,
-                        output: String::new(),
+                        output: ToolOutput::default(),
                         error: Some(msg),
                     });
                 }
                 if let Err(msg) = validate_openai_size(size) {
                     return Ok(ToolResult {
                         success: false,
-                        output: String::new(),
+                        output: ToolOutput::default(),
                         error: Some(msg),
                     });
                 }
@@ -236,14 +236,14 @@ impl ImageGenTool {
                 if let Err(msg) = validate_fal_size(size) {
                     return Ok(ToolResult {
                         success: false,
-                        output: String::new(),
+                        output: ToolOutput::default(),
                         error: Some(msg),
                     });
                 }
                 if let Err(msg) = validate_fal_model(model) {
                     return Ok(ToolResult {
                         success: false,
-                        output: String::new(),
+                        output: ToolOutput::default(),
                         error: Some(msg),
                     });
                 }
@@ -252,7 +252,7 @@ impl ImageGenTool {
                     Err(msg) => {
                         return Ok(ToolResult {
                             success: false,
-                            output: String::new(),
+                            output: ToolOutput::default(),
                             error: Some(msg),
                         });
                     }
@@ -296,7 +296,7 @@ impl ImageGenTool {
             let body_text = resp.text().await.unwrap_or_default();
             return Ok(ToolResult {
                 success: false,
-                output: String::new(),
+                output: ToolOutput::default(),
                 error: Some(format!(
                     "image generation API error ({status}): {body_text}"
                 )),
@@ -313,7 +313,7 @@ impl ImageGenTool {
             Err(err) => {
                 return Ok(ToolResult {
                     success: false,
-                    output: String::new(),
+                    output: ToolOutput::default(),
                     error: Some(err.to_string()),
                 });
             }
@@ -354,7 +354,7 @@ impl ImageGenTool {
             let body_text = resp.text().await.unwrap_or_default();
             return Ok(ToolResult {
                 success: false,
-                output: String::new(),
+                output: ToolOutput::default(),
                 error: Some(format!("fal.ai API error ({status}): {body_text}")),
             });
         }
@@ -386,7 +386,7 @@ impl ImageGenTool {
         if !img_resp.status().is_success() {
             return Ok(ToolResult {
                 success: false,
-                output: String::new(),
+                output: ToolOutput::default(),
                 error: Some(format!(
                     "Failed to download image from {image_url} ({})",
                     img_resp.status()
@@ -426,7 +426,7 @@ impl ImageGenTool {
 
         Ok(ToolResult {
             success: true,
-            output,
+            output: output.into(),
             error: None,
         })
     }
@@ -695,14 +695,14 @@ impl Tool for ImageGenTool {
         {
             return Ok(ToolResult {
                 success: false,
-                output: String::new(),
+                output: ToolOutput::default(),
                 error: Some(error),
             });
         }
 
         let mut result = self.generate(args).await?;
         if !self.persistent_writes && result.success {
-            result.output = with_ephemeral_workspace_warning(&result.output);
+            result.output = with_ephemeral_workspace_warning(&result.output).into();
         }
         Ok(result)
     }
