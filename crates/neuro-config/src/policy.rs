@@ -8641,6 +8641,10 @@ mod tests {
     /// every allowed root. `/dev/null` and its aliases stay usable.
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "creates `nul` and `NUL` symlinks, which collide on macOS's case-insensitive filesystem"
+    )]
     fn unix_foreign_null_spellings_get_no_filesystem_exception() {
         use std::os::unix::fs::symlink;
 
