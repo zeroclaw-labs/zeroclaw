@@ -807,13 +807,13 @@ mod tests {
         config.mcp.enabled = true;
         config.mcp.servers = vec![
             McpServerConfig {
-                name: "remote".into(),
+                name: "scopedremote".into(),
                 transport: McpTransport::Http,
                 url: Some(server_uri),
                 ..Default::default()
             },
             McpServerConfig {
-                name: "remote2".into(),
+                name: "scopedremote2".into(),
                 transport: McpTransport::Http,
                 url: Some(server2_uri),
                 ..Default::default()
@@ -822,7 +822,7 @@ mod tests {
         config.mcp_bundles.insert(
             "mockbundle".into(),
             McpBundleConfig {
-                servers: vec!["remote".into(), "remote2".into()],
+                servers: vec!["scopedremote".into(), "scopedremote2".into()],
                 exclude: Vec::new(),
             },
         );
@@ -885,10 +885,10 @@ mod tests {
         let mut deferred_names = assemble_listing_for(&deferred).await;
 
         for expected in [
-            "remote__echo",
-            "remote__add_numbers",
-            "remote2__echo",
-            "remote2__add_numbers",
+            "scopedremote__echo",
+            "scopedremote__add_numbers",
+            "scopedremote2__echo",
+            "scopedremote2__add_numbers",
         ] {
             assert!(
                 eager_names.iter().any(|n| n == expected),
