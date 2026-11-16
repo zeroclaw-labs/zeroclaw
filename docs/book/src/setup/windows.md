@@ -14,10 +14,11 @@ Download the latest Windows release zip, extract `neuro.exe`, and put it on your
 
 From a PowerShell prompt:
 
+<!-- >>> generated:windows-prebuilt-powershell by `cargo generate installers` - do not edit <<< -->
 ```powershell
-# Idempotent: re-running this block is a no-op when neuro is already
-# installed at the latest release and on the user PATH. After a release
-# bumps, the version check fails and the install side runs again.
+# Installation and PATH setup are idempotent. If neuro is already at the
+# latest release and on the user PATH, those steps are skipped; Quickstart
+# still runs at the end.
 $ver = (Invoke-RestMethod 'https://api.github.com/repos/dimaneuron/neuro/releases/latest').tag_name.TrimStart('v')
 $dst = "$env:USERPROFILE\.neuro\bin"
 $exe = "$dst\neuro.exe"
@@ -33,9 +34,10 @@ if ($current -ne $ver) {
     Expand-Archive -Force -Path "$env:TEMP\neuro.zip" -DestinationPath $dst
 }
 
-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+$environment = [Environment]
+$userPath = $environment::GetEnvironmentVariable('Path', 'User')
 if (($userPath -split ';') -notcontains $dst) {
-    [Environment]::SetEnvironmentVariable('Path', "$dst;$userPath", 'User')
+    $environment::SetEnvironmentVariable('Path', "$dst;$userPath", 'User')
 }
 if (($env:Path -split ';') -notcontains $dst) {
     $env:Path = "$dst;$env:Path"
@@ -43,8 +45,11 @@ if (($env:Path -split ';') -notcontains $dst) {
 
 & $exe quickstart
 ```
+<!-- >>> end generated:windows-prebuilt-powershell <<< -->
 
-The zip ships a self-contained binary, with no Rust toolchain, no Visual Studio Build Tools needed.
+For the stable behavior shared by the Windows prebuilt and source routes, see the [canonical installation paths](../getting-started/quickstart.md#install). Release availability and the PowerShell download block remain documented here because they depend on live GitHub assets.
+
+The prebuilt zip is self-contained; Visual Studio Build Tools are required only when building from source.
 
 After install, verify:
 
@@ -64,8 +69,9 @@ Flags:
 |---|---|
 | `--prebuilt` | Download prebuilt binary from GitHub Releases (fastest once reached; current script still checks for `cargo` first) |
 | `--minimal`  | Build core only (no channels, no hardware) |
-| `--standard` | Build with common channels (Telegram, Discord, Slack, Matrix) |
-| `--full`     | Build everything |
+| `--dist`     | Build the standard distribution for minimal/full runtime tools |
+| `--default`  | Build with Cargo's default feature set |
+| `--all`      | Build with every registered feature |
 
 > ⚠️ **Known issue (current).** `setup.bat --prebuilt` still checks for `cargo` before it reaches the prebuilt branch, so Option 2 does not honor a no-Rust promise. If you don't have a Rust toolchain, use **Option 1** above.
 >
@@ -81,6 +87,20 @@ cd neuro
 cargo install --locked --path .
 neuro quickstart
 ```
+
+### Native runtime shell
+
+When `[runtime].shell` is omitted, Windows selects the first available
+interpreter in this order: `pwsh`, `powershell`, then `cmd.exe`. To preserve
+the legacy `cmd.exe` behavior explicitly, set:
+
+```toml
+[runtime]
+shell = "cmd"
+```
+
+An explicit `pwsh` or `powershell` value is never replaced by an automatic
+fallback if that interpreter is unavailable.
 
 ### Option 4: Scoop
 
@@ -150,7 +170,7 @@ docker build -t neuro:local -f Dockerfile.debian .
   [wsl2]
   networkingMode=mirrored
   ```
-- **Daemon under Docker, not Task Scheduler.** Inside the container there is no Windows Task Scheduler. Use Docker's [restart policy](https://docs.docker.com/engine/containers/start-containers-automatically/), `--restart=unless-stopped` as in the example above, for daemon-mode startup. The published image runs as PID 1 / nonroot user; the container *is* the service; don't run `neuro service install` inside it.
+- **Daemon under Docker, not Task Scheduler.** Inside the container there is no Windows Task Scheduler. Use Docker's [restart policy](https://docs.docker.com/engine/containers/start-containers-automatically/), `--restart=unless-stopped` as in the example above, for daemon-mode startup. The published image runs as PID 1 / nonroot user; the container _is_ the service; don't run `neuro service install` inside it.
 - **Skill sandbox via host Docker socket.** Neuro's skill-execution sandbox can shell out to Docker. If you're running Neuro itself in a container and want skill sandboxing to also use Docker, mount the host Docker socket so child containers run on the host daemon rather than nesting Docker-in-Docker:
   ```
   # PowerShell / cmd.exe: use a single leading slash.
@@ -195,7 +215,9 @@ neuro service logs
 
 > **About `--service-init`.** The CLI exposes a `--service-init [auto|systemd|openrc]` flag for cross-platform consistency, but on Windows it is a no-op; the scheduled-task path is always used.
 
-Logs go to `%USERPROFILE%\.neuro\logs\` (specifically, `<config_dir>/logs/` where `<config_dir>` defaults to `%USERPROFILE%\.neuro\`). The scheduled-task wrapper itself, however, lives next to the config file at `%USERPROFILE%\.neuro\neuro-daemon.cmd`. Only the daemon output files (`daemon.stdout.log` / `daemon.stderr.log`) are written under `logs\`.
+Logs go to `%USERPROFILE%\.neuro\logs\` (specifically, `<config_dir>/logs/` where `<config_dir>` defaults to `%USERPROFILE%\.neuro\`). The task runs the Neuro binary directly through an internal runner, which keeps each `daemon.stdout.log` and `daemon.stderr.log` file within 8 MiB while retaining recent output. To replace an existing task, including an older `.cmd` wrapper or this direct runner, first run `schtasks /Change /TN "Neuro Daemon" /Disable`, reboot Windows, then run `neuro service install`. Installation refuses to replace a task in any state except Disabled because Task Scheduler's Ready state does not prove that its processes exited; `neuro service stop` alone is insufficient. The installer checks that the task is Disabled but cannot verify that Windows rebooted, so complete that step before reinstalling. The old wrapper file may remain but is no longer used. The runner restricts the config root and log files to the task account and rejects reparse-point paths, so existing paths owned by another account must be corrected before the task can start. Literal `%` signs in executable or config paths are unsupported because Task Scheduler expands them in action paths.
+
+Windows currently attaches an empty console window to this interactive scheduled task. Leave it open while the service runs; closing it may stop the runner and daemon. Background launch without that window is tracked in [#10991](https://github.com/dimaneuron/neuro/issues/10991).
 
 > **Server / multi-user installs.** Native Windows Service / LocalSystem support is on the roadmap but not yet implemented. For now, on a server box, install Neuro under the account that the agent should run as; the scheduled-task path will start it on that user's login. If you need it to start before any user logs in, use **Task Scheduler → Neuro Daemon → Properties → General → "Run whether user is logged on or not."**
 

@@ -1,0 +1,9 @@
+[package]
+name = "neuro-log-attribution-macro-support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+neuro-api.workspace = true

@@ -1,0 +1,10 @@
+[package]
+name = "neuro-log-attribution-macro-consumer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+neuro-log.workspace = true
+neuro-log-attribution-macro-support = { path = "../attribution-macro-support" }

@@ -290,6 +290,9 @@ mod tests {
             explicitly_addressed: false,
             internal_sop_event: None,
             sender_alt: None,
+            platform_sender_id: None,
+            references: Vec::new(),
+            voice_origin: false,
         };
         assert!(is_channel_operator(&config, &alice));
 

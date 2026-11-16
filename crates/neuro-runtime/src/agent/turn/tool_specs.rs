@@ -8,20 +8,68 @@ use std::sync::{Arc, Mutex};
 
 /// Tool specs assembled for one loop iteration.
 pub(crate) struct IterationToolSpecs {
+    // Complete admitted schemas serve parsing and argument recovery, even
+    // when a built-in schema is hidden from the provider request.
     pub(crate) tool_specs: Vec<ToolSpec>,
+    pub(crate) exposed_tool_specs: Option<Vec<ToolSpec>>,
     pub(crate) known_tool_names: HashSet<String>,
     pub(crate) use_native_tools: bool,
 }
 
 impl IterationToolSpecs {
-    pub(crate) fn refresh_native_tool_mode(&mut self, model_provider: &dyn ModelProvider) {
-        self.use_native_tools =
-            model_provider.supports_native_tools() && !self.tool_specs.is_empty();
+    /// Count before known-tool filtering or execution preparation can hide a batch.
+    pub(crate) fn exceeds_single_tool_round(
+        &self,
+        response: &neuro_providers::ChatResponse,
+        strict_tool_parsing: bool,
+    ) -> bool {
+        exceeds_single_tool_round(
+            response.text_or_empty(),
+            response.tool_calls.len(),
+            !self.tool_specs.is_empty(),
+            strict_tool_parsing,
+        )
     }
+
+    pub(crate) fn request_tool_specs(&self) -> &[ToolSpec] {
+        self.exposed_tool_specs
+            .as_deref()
+            .unwrap_or(&self.tool_specs)
+    }
+
+    pub(crate) fn refresh_native_tool_mode(
+        &mut self,
+        model_provider: &dyn ModelProvider,
+        model: &str,
+    ) {
+        self.use_native_tools = model_provider
+            .capabilities_for_model(model)
+            .native_tool_calling
+            && !self.request_tool_specs().is_empty();
+    }
+}
+
+pub(super) fn exceeds_single_tool_round(
+    text: &str,
+    native_calls: usize,
+    has_tools: bool,
+    strict_tool_parsing: bool,
+) -> bool {
+    if native_calls > 0 {
+        return native_calls > 1;
+    }
+    if !has_tools || strict_tool_parsing {
+        return false;
+    }
+    let text = neuro_tool_call_parser::strip_think_tags(text);
+    let text = neuro_tool_call_parser::strip_trailing_terminal_markers(&text);
+    !neuro_tool_call_parser::looks_like_tool_protocol_example(&text)
+        && neuro_tool_call_parser::parse_tool_calls(&text).1.len() > 1
 }
 
 pub(crate) fn build_iteration_tool_specs(
     model_provider: &dyn ModelProvider,
+    model: &str,
     tools_registry: &[Box<dyn Tool>],
     excluded_tools: &[String],
     activated_tools: Option<&Arc<Mutex<ActivatedToolSet>>>,
@@ -32,6 +80,7 @@ pub(crate) fn build_iteration_tool_specs(
         .filter(|tool| !excluded_tools.iter().any(|ex| ex == tool.name()))
         .map(|tool| tool.spec())
         .collect();
+    let mut hidden_builtin_names = HashSet::new();
     if let Some(at) = activated_tools {
         let activated_tools = match at.lock() {
             Ok(guard) => guard,
@@ -46,20 +95,46 @@ pub(crate) fn build_iteration_tool_specs(
                 poisoned.into_inner()
             }
         };
+        // Turn exclusions can remove search without mutating the scoped registry.
+        if tool_specs.iter().any(|spec| spec.name == "tool_search") {
+            hidden_builtin_names = activated_tools.hidden_builtin_names();
+        }
         for spec in activated_tools.tool_specs() {
             if !excluded_tools.iter().any(|ex| ex == &spec.name) {
                 tool_specs.push(spec);
             }
         }
     }
+    // >>> herdr-prompt-cache: deterministic tool ordering
+    // Tool specs are assembled from unordered maps (the MCP registry keeps
+    // tools in a HashMap), so their order varies between processes. The tools
+    // block is the first section of every provider request, so any reshuffle
+    // changes the token prefix and invalidates prompt caching for the whole
+    // request (tools + system + messages) - cache reads become full cache
+    // writes. Sorting by name makes the prefix byte-stable across processes.
+    tool_specs.sort_by(|a, b| a.name.cmp(&b.name));
     let known_tool_names: HashSet<String> = tool_specs
         .iter()
         .map(|tool| tool.name.to_ascii_lowercase())
         .collect();
-    let use_native_tools = model_provider.supports_native_tools() && !tool_specs.is_empty();
+    let exposed_tool_specs = (!hidden_builtin_names.is_empty()).then(|| {
+        tool_specs
+            .iter()
+            .filter(|spec| !hidden_builtin_names.contains(&spec.name))
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    let use_native_tools = model_provider
+        .capabilities_for_model(model)
+        .native_tool_calling
+        && !exposed_tool_specs
+            .as_deref()
+            .unwrap_or(&tool_specs)
+            .is_empty();
 
     Ok(IterationToolSpecs {
         tool_specs,
+        exposed_tool_specs,
         known_tool_names,
         use_native_tools,
     })
@@ -197,6 +272,72 @@ mod tests {
     }
 
     #[test]
+    fn deferred_builtin_request_projection_preserves_callable_names_and_exclusions() {
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let calendar = Box::new(CountingTool::new("calendar", Arc::clone(&invocations)));
+        let blocked = Box::new(CountingTool::new("blocked", Arc::clone(&invocations)));
+        let search = Box::new(CountingTool::new("tool_search", invocations));
+        let mut activated = ActivatedToolSet::new();
+        activated.set_deferred_builtin_specs(vec![calendar.spec(), blocked.spec()]);
+        let activated = Arc::new(Mutex::new(activated));
+        let registry: Vec<Box<dyn Tool>> = vec![calendar, blocked, search];
+        let specs = build_iteration_tool_specs(
+            &NativeToolsProvider,
+            "test-model",
+            &registry,
+            &["blocked".into()],
+            Some(&activated),
+        )
+        .unwrap();
+
+        assert_eq!(
+            specs
+                .request_tool_specs()
+                .iter()
+                .map(|spec| spec.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tool_search"]
+        );
+        assert_eq!(
+            specs
+                .tool_specs
+                .iter()
+                .map(|spec| spec.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["calendar", "tool_search"]
+        );
+        assert!(specs.known_tool_names.contains("calendar"));
+        assert!(!specs.known_tool_names.contains("blocked"));
+
+        let eager = build_iteration_tool_specs(
+            &NativeToolsProvider,
+            "test-model",
+            &registry,
+            &["blocked".into(), "tool_search".into()],
+            Some(&activated),
+        )
+        .unwrap();
+        assert_eq!(
+            eager
+                .request_tool_specs()
+                .iter()
+                .map(|spec| spec.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["calendar"]
+        );
+        assert!(eager.known_tool_names.contains("calendar"));
+        assert!(!eager.known_tool_names.contains("blocked"));
+        assert!(!eager.known_tool_names.contains("tool_search"));
+        assert!(
+            activated
+                .lock()
+                .unwrap()
+                .hidden_builtin_names()
+                .contains("calendar")
+        );
+    }
+
+    #[test]
     fn build_iteration_tool_specs_recovers_poisoned_activated_tool_lock() {
         let activated = Arc::new(Mutex::new(ActivatedToolSet::new()));
         let invocations = Arc::new(AtomicUsize::new(0));
@@ -215,8 +356,14 @@ mod tests {
         })
         .join();
 
-        let specs = build_iteration_tool_specs(&NativeToolsProvider, &[], &[], Some(&activated))
-            .expect("poisoned activated-tools lock should recover for read");
+        let specs = build_iteration_tool_specs(
+            &NativeToolsProvider,
+            "test-model",
+            &[],
+            &[],
+            Some(&activated),
+        )
+        .expect("poisoned activated-tools lock should recover for read");
         assert!(
             specs
                 .tool_specs
@@ -230,11 +377,12 @@ mod tests {
     fn iteration_tool_specs_recomputes_native_mode_for_active_provider() {
         let invocations = Arc::new(AtomicUsize::new(0));
         let tool = Box::new(CountingTool::new("read_file", invocations));
-        let mut specs = build_iteration_tool_specs(&NativeToolsProvider, &[tool], &[], None)
-            .expect("native provider with tools should build specs");
+        let mut specs =
+            build_iteration_tool_specs(&NativeToolsProvider, "test-model", &[tool], &[], None)
+                .expect("native provider with tools should build specs");
         assert!(specs.use_native_tools);
 
-        specs.refresh_native_tool_mode(&PromptToolsProvider);
+        specs.refresh_native_tool_mode(&PromptToolsProvider, "test-model");
 
         assert!(
             !specs.use_native_tools,

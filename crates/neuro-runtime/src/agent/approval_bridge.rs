@@ -66,19 +66,29 @@ impl Channel for AskUserApprovalBridge {
         recipient: &str,
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<Option<AttributedApprovalResponse>> {
-        if let Some(route) = &self.route {
+        let inherited_route = if let Some(route) = &self.route {
             match resolve_routed_approval(&self.handles, route, recipient, request).await {
-                RoutedApproval::Decided { response, decider } => {
-                    return Ok(Some(AttributedApprovalResponse {
-                        response,
-                        decided_by: decider,
-                    }));
+                // Cross-crate construction: `AttributedApprovalResponse` is
+                // `#[non_exhaustive]`, so struct-literal syntax is forbidden
+                // from here. Build via the dedicated constructors.
+                RoutedApproval::Decided {
+                    response,
+                    decider,
+                    source,
+                } => {
+                    return Ok(Some(
+                        AttributedApprovalResponse::from_runtime(response, source)
+                            .with_decider_opt(decider),
+                    ));
                 }
                 RoutedApproval::Fallthrough => {
                     // explicit InheritOriginator → originating fan-out below
+                    true
                 }
             }
-        }
+        } else {
+            false
+        };
 
         let channels: Vec<(String, Arc<dyn Channel>)> = self
             .handles
@@ -86,19 +96,31 @@ impl Channel for AskUserApprovalBridge {
             .iter()
             .map(|(name, channel)| (name.clone(), Arc::clone(channel)))
             .collect();
+        if channels.is_empty() {
+            return Ok(Some(AttributedApprovalResponse::from_runtime(
+                neuro_api::channel::ChannelApprovalResponse::Deny,
+                neuro_api::channel::ApprovalSource::Unavailable,
+            )));
+        }
+        let mut saw_error = false;
         for (channel_name, channel) in &channels {
-            match channel.request_approval(recipient, request).await {
+            // Ask for the ATTRIBUTED response, not the legacy one: a back-channel
+            // that synthesizes `Some(Deny)` on timeout reports that provenance
+            // here, and calling `request_approval` would discard it and relabel
+            // the runtime's deny as the operator's.
+            match channel
+                .request_approval_attributed(recipient, request)
+                .await
+            {
                 // The deciding back-channel's name travels back on the response
                 // itself, so a concurrent fan-out on the same bridge instance
                 // cannot overwrite this call's attribution.
-                Ok(Some(response)) => {
-                    return Ok(Some(AttributedApprovalResponse {
-                        response,
-                        decided_by: Some(channel_name.clone()),
-                    }));
+                Ok(Some(attributed)) => {
+                    return Ok(Some(attributed.with_decider(channel_name.clone())));
                 }
                 Ok(None) => continue,
                 Err(e) => {
+                    saw_error = true;
                     ::neuro_log::record!(
                         WARN,
                         ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
@@ -112,6 +134,16 @@ impl Channel for AskUserApprovalBridge {
                     );
                 }
             }
+        }
+        if inherited_route || saw_error {
+            return Ok(Some(AttributedApprovalResponse::from_runtime(
+                neuro_api::channel::ChannelApprovalResponse::Deny,
+                if saw_error {
+                    neuro_api::channel::ApprovalSource::Unreachable
+                } else {
+                    neuro_api::channel::ApprovalSource::Unavailable
+                },
+            )));
         }
         Ok(None)
     }
@@ -175,6 +207,105 @@ mod tests {
         })
     }
 
+    /// A back-channel whose prompt timed out, so it synthesizes `Some(Deny)`
+    /// the way Discord / Matrix / Telegram / Slack / the gateway WS all do.
+    struct TimedOutApprover {
+        name: String,
+    }
+
+    impl ::neuro_api::attribution::Attributable for TimedOutApprover {
+        fn role(&self) -> ::neuro_api::attribution::Role {
+            ::neuro_api::attribution::Role::Channel(::neuro_api::attribution::ChannelKind::Cli)
+        }
+        fn alias(&self) -> &str {
+            &self.name
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Channel for TimedOutApprover {
+        fn name(&self) -> &str {
+            &self.name
+        }
+        async fn send(&self, _m: &SendMessage) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn listen(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn request_approval_attributed(
+            &self,
+            _recipient: &str,
+            _r: &ChannelApprovalRequest,
+        ) -> anyhow::Result<Option<neuro_api::channel::AttributedApprovalResponse>> {
+            Ok(Some(
+                neuro_api::channel::AttributedApprovalResponse::from_runtime(
+                    ChannelApprovalResponse::Deny,
+                    neuro_api::channel::ApprovalSource::TimedOut,
+                ),
+            ))
+        }
+    }
+
+    /// The fan-out must not launder a back-channel's synthesized timeout into an
+    /// operator decision.
+    ///
+    /// This is the regression: the bridge used to call the legacy
+    /// `request_approval`, which returns a bare `Some(Deny)` that is
+    /// indistinguishable from a real "no", and then stamped `Operator` on it.
+    /// The gate then told the model "Denied by user." for a prompt no human
+    /// ever saw. The bridge now asks for the attributed response and forwards
+    /// the provenance untouched, adding only the deciding channel's name.
+    #[tokio::test]
+    async fn fanout_preserves_a_backchannel_synthesized_timeout() {
+        let bridge = AskUserApprovalBridge::new(
+            handles_with(vec![Arc::new(TimedOutApprover {
+                name: "discord".to_string(),
+            })]),
+            None,
+        );
+
+        let decided = bridge
+            .request_approval_attributed("user-A", &req())
+            .await
+            .unwrap()
+            .expect("a synthesized deny is still a response");
+
+        assert_eq!(decided.response, ChannelApprovalResponse::Deny);
+        assert_eq!(
+            decided.source,
+            neuro_api::channel::ApprovalSource::TimedOut,
+            "the back-channel's runtime provenance must survive the fan-out"
+        );
+        assert!(decided.source.is_runtime_fail_closed());
+        assert_eq!(
+            decided.decided_by.as_deref(),
+            Some("discord"),
+            "the fan-out still names which surface produced the outcome"
+        );
+    }
+
+    /// The complement: a back-channel that a person actually answered still
+    /// reports `Operator`, so the fix does not simply blanket-neutralize every
+    /// denial.
+    #[tokio::test]
+    async fn fanout_keeps_operator_provenance_for_a_real_answer() {
+        let bridge =
+            AskUserApprovalBridge::new(handles_with(vec![approver("acp", "user-A")]), None);
+
+        let decided = bridge
+            .request_approval_attributed("user-A", &req())
+            .await
+            .unwrap()
+            .expect("a back-channel approved");
+
+        assert_eq!(decided.source, neuro_api::channel::ApprovalSource::Operator);
+        assert!(!decided.source.is_runtime_fail_closed());
+    }
+
     fn handles_with(channels: Vec<Arc<dyn Channel>>) -> PerToolChannelHandle {
         let map: HashMap<String, Arc<dyn Channel>> = channels
             .into_iter()
@@ -188,6 +319,7 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "ls".to_string(),
             raw_arguments: None,
+            position: None,
         }
     }
 
@@ -254,5 +386,46 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn empty_backchannel_registry_fails_closed() {
+        let bridge = AskUserApprovalBridge::new(handles_with(vec![]), None);
+        let decided = bridge
+            .request_approval_attributed("user-A", &req())
+            .await
+            .unwrap()
+            .expect("an empty registry must become a runtime denial");
+
+        assert_eq!(decided.response, ChannelApprovalResponse::Deny);
+        assert_eq!(
+            decided.source,
+            neuro_api::channel::ApprovalSource::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn inherited_route_fails_closed_when_all_originators_abstain() {
+        let bridge = AskUserApprovalBridge::new(
+            handles_with(vec![approver("ws", "nobody")]),
+            Some(neuro_config::autonomy::ApprovalRoute {
+                approver_channel: "ops".into(),
+                approver_recipient: Some("operator".into()),
+                on_no_approver: neuro_config::autonomy::OnNoApprover::InheritOriginator,
+                timeout_secs: 1,
+            }),
+        );
+        let decided = bridge
+            .request_approval_attributed("user-A", &req())
+            .await
+            .unwrap()
+            .expect("an exhausted inherited route must become a runtime denial");
+
+        assert_eq!(decided.response, ChannelApprovalResponse::Deny);
+        assert_eq!(
+            decided.source,
+            neuro_api::channel::ApprovalSource::Unavailable
+        );
+        assert!(decided.decided_by.is_none());
     }
 }

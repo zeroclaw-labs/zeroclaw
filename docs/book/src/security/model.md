@@ -14,7 +14,7 @@ The coarse-grained knob. Three settings:
 
 - **ReadOnly**: the agent can observe (read files, query memory, fetch URLs it's allowed to fetch) but cannot write or execute commands.
 - **Supervised** (default): low-risk ops run; medium-risk ask the operator; high-risk block.
-- **Full**: no approval gates; `workspace_only` is implicitly disabled. `forbidden_paths`, `forbidden_commands`, and the OS sandbox still enforce.
+- **Full**: uncovered tools skip approval gates; `always_ask` still prompts or fails closed. `workspace_only` is implicitly disabled. `forbidden_paths`, `forbidden_commands`, and the OS sandbox still enforce.
 
 Docs: [Autonomy levels](./autonomy.md).
 
@@ -26,7 +26,12 @@ The agent operates within a configured workspace directory. `file_read`, `file_w
 
 **Important:** the `cwd` parameter changes which directory on the **Neuro host** the agent is sandboxed to, it does not affect which machine tools run on. Tool use (shell commands, file reads/writes) always executes on the machine running Neuro. If you connect to a remote Neuro instance over the gateway WebSocket, tool calls operate on the remote machine's filesystem, not on your local machine. For localhost-only deployments this distinction does not matter, but remote setups should account for it.
 
-Beyond the workspace, a `forbidden_paths` list (default: `/etc`, `/sys`, `/boot`, `~/.ssh`, …) is always blocked regardless of workspace setting.
+Beyond the workspace, `forbidden_paths` defaults include `/etc`, `/sys`,
+`/boot`, `~/.ssh`, and other sensitive roots. Absolute allow and forbidden
+entries use component-prefix specificity: the most specific matching entry
+wins, with forbidden winning an equal-depth tie. This lets a nested forbidden
+subtree block part of the workspace or an allowed root without making broad
+defaults such as `/home` override a narrower operator-configured allow.
 
 ## Shell command policy
 
@@ -40,16 +45,17 @@ The validator runs *before* the command hits the shell. A blocked command surfac
 
 ## OS-level sandbox
 
-When a sandbox backend is available, tool invocations run inside it:
+When a sandbox backend is available, tool invocations run inside it. `sandbox_backend = "auto"` resolves one when the sandbox is created:
 
-| Platform | Default backend |
+| Platform | Auto-detected order |
 |---|---|
-| Linux | Landlock (kernel) / Bubblewrap / Firejail / Docker, auto-detected |
-| macOS | Seatbelt (native) |
-| Windows | AppContainer (experimental) |
-| Any | Docker (if the daemon is reachable) |
+| Linux | Landlock (only when compiled with `sandbox-landlock`) → Firejail |
+| macOS | Bubblewrap (only when compiled with `sandbox-bubblewrap`) → Seatbelt (`sandbox-exec`) |
+| Windows | No OS-level backend |
 
-The sandbox confines filesystem access to the workspace, drops network reachability except what the tool explicitly needs, and removes access to the parent process's secrets.
+Docker comes after the platform list and only when the runtime kind is neither `native` nor `docker`, so the native runtime never falls back to it. When no backend is available, the native runtime uses application-layer security only (`none`), while the Docker runtime keeps its container boundary (`docker-runtime`).
+
+The sandbox confines filesystem access to the workspace and removes access to the parent process's secrets. Network handling varies by backend; see [Sandboxing](./sandboxing.md#network).
 
 Docs: [Sandboxing](./sandboxing.md).
 
@@ -107,8 +113,8 @@ Out of the box:
 - Autonomy: `Supervised`
 - Workspace-only: `true`
 - Sandbox: auto-detect (uses whatever the OS provides)
-- Audit logging: `false` (enable explicitly)
+- Audit logging: `true`, covering certificate issuance and renewal only (command execution is not audited)
 - OTP: `false`
 - E-stop: `false`
 
-This is a reasonable middle ground, safe enough for a laptop, permissive enough to not frustrate. Crank it up for production (OTP, audit, restricted tools) or down to [YOLO](../getting-started/yolo.md) for a dev box.
+This is a reasonable middle ground, safe enough for a laptop, permissive enough to not frustrate. For production, enable OTP and restricted tools, and leave `[security.audit]` on so certificate issuance and renewal stay recorded. Command execution is not audited: until it has a production writer, use an external supervisor or logging wrapper that observes the Neuro process, or enable OS-level process accounting. For a development box, you can instead opt down to [YOLO](../getting-started/yolo.md).

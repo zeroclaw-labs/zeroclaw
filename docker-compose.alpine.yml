@@ -1,0 +1,6 @@
+services:
+  neuro:
+    build:
+      context: .
+      dockerfile: Dockerfile.alpine
+    image: neuro:alpine

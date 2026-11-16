@@ -1,5 +1,6 @@
 [workspace]
-members = [".", "crates/neuro-api", "crates/neuro-infra", "crates/neuro-config", "crates/neuro-log", "crates/neuro-spawn", "crates/neuro-commands", "crates/neuro-providers", "crates/neuro-memory", "crates/neuro-channels", "crates/neuro-tools", "crates/neuro-sop-graph", "crates/neuro-runtime", "crates/neuro-eval", "apps/zerocode", "crates/neuro-plugins", "crates/neuro-plugins/tests/fixtures/channel-fixture", "crates/neuro-gateway", "crates/neuro-hardware", "crates/neuro-tool-call-parser", "crates/robot-kit", "crates/aardvark-sys", "crates/neuro-macros", "apps/tauri", "tools/fill-translations", "xtask"]
+members = [".", "crates/neuro-api", "crates/neuro-buildinfo", "crates/neuro-infra", "crates/neuro-config", "crates/neuro-dist", "crates/neuro-log", "crates/neuro-log/tests/fixtures/attribution-macro-support", "crates/neuro-log/tests/fixtures/attribution-macro-consumer", "crates/neuro-tls", "crates/neuro-relay-proto", "apps/zerorelay", "crates/neuro-spawn", "crates/neuro-commands", "crates/neuro-providers", "crates/neuro-memory", "crates/neuro-channels", "crates/neuro-tools", "crates/neuro-sop-graph", "crates/neuro-runtime", "crates/neuro-eval", "apps/zerocode", "crates/neuro-plugins", "crates/neuro-plugins/tests/fixtures/channel-fixture", "crates/neuro-plugins/tests/fixtures/channel-egress-fixture", "crates/neuro-plugins/tests/fixtures/channel-websocket-fixture", "crates/neuro-plugins/tests/fixtures/egress-fixture", "crates/neuro-plugins/tests/fixtures/memory-fixture", "crates/neuro-plugins/tests/fixtures/tool-fixture", "crates/neuro-plugins/tests/fixtures/tool-timeout-fixture", "crates/neuro-plugins/tests/fixtures/tool-sequential-fixture", "crates/neuro-plugins/tests/fixtures/tool-secret-fixture", "crates/neuro-plugins/tests/fixtures/tool-socket-fixture", "crates/neuro-plugins/tests/fixtures/tool-websocket-fixture", "crates/neuro-gateway", "crates/neuro-hardware", "crates/neuro-tool-call-parser", "crates/neuro-macros", "apps/tauri", "tools/fill-translations", "xtask"]
+exclude = ["vendor/crossterm-0.29.0"]
 resolver = "2"
 
 [workspace.package]
@@ -7,13 +8,19 @@ version = "1.1.48"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/dimaneuron/neuro"
+homepage = "https://github.com/dimaneuron/neuro"
 rust-version = "1.96"
 
 [workspace.dependencies]
 neuro-api = { path = "crates/neuro-api", version = "1.1.26" }
+neuro-buildinfo = { path = "crates/neuro-buildinfo", version = "1.1.26" }
 neuro-infra = { path = "crates/neuro-infra", version = "1.1.26" }
 neuro-config = { path = "crates/neuro-config", version = "1.1.26", default-features = false }
+neuro-dist = { path = "crates/neuro-dist", version = "1.1.26" }
 neuro-log = { path = "crates/neuro-log", version = "1.1.26" }
+neuro-tls = { path = "crates/neuro-tls", version = "1.1.26" }
+neuro-relay-proto = { path = "crates/neuro-relay-proto", version = "1.1.26" }
+zerorelay = { path = "apps/zerorelay", version = "1.1.26" }
 neuro-spawn = { path = "crates/neuro-spawn", version = "1.1.26" }
 neuro-commands = { path = "crates/neuro-commands", version = "1.1.26" }
 neuro-providers = { path = "crates/neuro-providers", version = "1.1.26" }
@@ -29,9 +36,10 @@ neuro-hardware = { path = "crates/neuro-hardware", version = "1.1.26" }
 neuro-tool-call-parser = { path = "crates/neuro-tool-call-parser", version = "1.1.26" }
 neuro-macros = { path = "crates/neuro-macros", version = "1.1.26" }
 zerocode = { path = "apps/zerocode", version = "1.1.26" }
-aardvark-sys = { path = "crates/aardvark-sys", version = "0.1.0" }
 directories = "6.0"
 sys-locale = "0.3"
+hmac = "0.12"
+zeroize = "1.8"
 
 [package]
 name = "neurolabs"
@@ -44,6 +52,7 @@ authors = ["theonlyhennygod"]
 license.workspace = true
 description = "Zero overhead. Zero compromise. 100% Rust. The fastest, smallest AI assistant."
 repository.workspace = true
+homepage.workspace = true
 readme = "README.md"
 keywords = ["ai", "agent", "cli", "assistant", "chatbot"]
 categories = ["command-line-utilities", "api-bindings"]
@@ -72,6 +81,9 @@ required-features = ["acp-bridge"]
 name = "neuro"
 path = "src/lib.rs"
 
+[build-dependencies]
+neuro-buildinfo.workspace = true
+
 [dependencies]
 # Internal workspace crates — versions and paths declared once in [workspace.dependencies]
 neuro-api.workspace = true
@@ -84,6 +96,7 @@ neuro-memory.workspace = true
 neuro-channels = { workspace = true, optional = true }
 neuro-tools = { workspace = true, optional = true }
 neuro-runtime = { workspace = true, optional = true }
+neuro-tls = { workspace = true }
 neuro-eval = { workspace = true, optional = true }
 neuro-plugins = { workspace = true, optional = true }
 neuro-gateway = { workspace = true, optional = true }
@@ -98,7 +111,6 @@ clap-markdown = "0.1"
 # Async runtime - feature-optimized for size
 tokio = { version = "1.50", default-features = false, features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync", "process", "io-std", "fs", "signal"] }
 tokio-util = { version = "0.7", default-features = false }
-tokio-stream = { version = "0.1.18", default-features = false, features = ["fs", "sync"] }
 
 # HTTP client - minimal features
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking", "multipart", "stream", "socks"] }
@@ -110,120 +122,78 @@ serde_json = { version = "1.0", default-features = false, features = ["std"] }
 # Config
 directories = "6.0"
 toml = "1.0"
-toml_edit = "0.25"  # already a transitive dep via toml — zero added compile/binary cost
-shellexpand = "3.1"
+
+# Version precedence for the `plugin update` notice about an older version
+semver = { version = "1.0", optional = true }
 
 # JSON Schema generation for config export
-schemars = "1.2"
+schemars = { version = "1.2", optional = true }
 
 # Logging - minimal
 
-# Base64 encoding (screenshots, image data)
-base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-
 # URL encoding for web search
 urlencoding = "2.1"
-
-# HTML to plain text conversion (web_fetch tool)
-nanohtml2text = "0.2"
 
 # Tarball extraction for binary updates
 flate2 = "1"
 tar = "0.4"
 
-# Progress bars (update pipeline)
-indicatif = "0.18"
-
 # Temp files (update pipeline rollback)
 tempfile = "3.26"
 
+# Capability-scoped directory handles (beneath/no-follow). Used by the agent-bundle
+# export to walk a live, agent-writable workspace without re-opening paths by name.
+# Already built through neuro-runtime and neuro-tools, which bind their
+# workspace reads the same way — zero added compile/binary cost for default builds.
+cap-std = "4"
+# `follow(FollowSymlinks::No)` and `open_dir_nofollow`, which cap-std itself does not
+# expose. The export needs the open to refuse a symlink outright, not merely keep it
+# beneath the root: an in-root link would otherwise defeat the bundle's own content
+# exclusions. Thin trait layer over the cap-std/cap-primitives already compiled above.
+cap-fs-ext = "4"
+
 # Zip extraction (plugin registry, self-update archives)
-zip = { version = "8.1", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.0.3", default-features = false, features = ["deflate-flate2"] }
 
 # Error handling
 anyhow = "1.0"
-thiserror = "2.0"
 
-# UUID generation
+# Neuro: `neuro onboard` generates the bot-name nonce with it.
 uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
 
-# Authenticated encryption (AEAD) for secret store
-chacha20poly1305 = "0.10"
-
 # HMAC for webhook signature verification
-hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
 
-# CSPRNG for secure token generation
-rand = "0.10"
-
-# Portable atomic fallbacks for targets without native 64-bit atomics
-portable-atomic = "1"
-
-# Fast mutexes that don't poison on panic
-parking_lot = "0.12"
+# Relay claim proofs belong to the CLI; reuse the registration signer implementation.
+base64 = { version = "0.22", optional = true }
+ring = { version = "0.17", optional = true }
 
 # Async traits
 async-trait = "0.1"
 
-# HMAC-SHA256 (Zhipu/GLM JWT auth)
-ring = { version = "0.17", optional = true }
-
-# LRU cache for bounded sender state
-lru = { version = "0.16", optional = true }
-
 # Memory / persistence (migration.rs, behind agent-runtime)
-rusqlite = { version = "0.37", features = ["bundled"], optional = true }
+rusqlite = { version = "0.40", features = ["bundled", "fallible_uint"], optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
-chrono-tz = { version = "0.10", optional = true }
-cron = { version = "0.15", optional = true }
 
 # Interactive CLI prompts (memory CLI uses dialoguer unconditionally)
 dialoguer = { version = "0.12", features = ["fuzzy-select"] }
 console = "0.16"
-
-# TUI onboarding (ratatui + crossterm)
-ratatui = { version = "0.30", default-features = true, optional = true }
-crossterm = { version = "0.29", features = ["event-stream"], optional = true }
-
-# Hardware discovery (device path globbing)
-glob = { version = "0.3", optional = true }
-
-# Nostr key validation for wizard (behind channel-nostr feature)
-nostr-sdk = { version = "0.44", default-features = false, optional = true }
+crossterm = { version = "0.29", optional = true }
 
 # Binary discovery (init system detection)
 which = { version = "8.0", optional = true }
 
 # WebSocket client channels (Discord/Lark/DingTalk/Nostr)
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"], optional = true }
-tokio-socks = { version = "0.5", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
-regex = "1.10"
-hostname = { version = "0.4.2", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"], optional = true }
-rustls-pemfile = { version = "2", optional = true }
-rustls-pki-types = { version = "1.14.0", optional = true }
-tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "logging", "tls12"], optional = true }
-webpki-roots = { version = "1.0.6", optional = true }
-
-# email
-lettre = { version = "0.11.22", default-features = false, features = ["builder", "smtp-transport", "rustls-tls"], optional = true }
-mail-parser = { version = "0.11.2", optional = true }
-async-imap = { version = "0.11", features = ["runtime-tokio"], default-features = false, optional = true }
 
 # HTTP server (gateway) — replaces raw TCP for proper HTTP/1.1 compliance
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query", "ws", "macros"], optional = true }
-hyper = { version = "1", features = ["http1", "server"], optional = true }
-hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful"], optional = true }
 tower = { version = "0.5", default-features = false, features = ["util"], optional = true }
-tower-http = { version = "0.6", default-features = false, features = ["limit", "timeout"], optional = true }
-http-body-util = { version = "0.1", optional = true }
 
 # rust-embed removed — web dashboard served from filesystem via gateway.web_dist_dir
-mime_guess = { version = "2", optional = true }
 
 # Use the blocking HTTP exporter client to avoid Tokio-reactor panics in
 # non-Tokio contexts.
@@ -232,7 +202,10 @@ mime_guess = { version = "2", optional = true }
 
 # Uses whatsapp-rust for Bot and Client, wacore for storage traits, custom rusqlite backend avoids Diesel conflict.
 
-# Unix-specific dependencies (for root check, etc.)
+# Unix: the Quickstart checklist measures the terminal behind the descriptor
+# it draws on (TIOCGWINSZ). Linux additionally uses it for `desktop --install`,
+# which opens candidate `.desktop` entries with O_NONBLOCK|O_NOFOLLOW so a FIFO
+# or symlink planted in an XDG data dir cannot block or redirect the read.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
@@ -243,10 +216,16 @@ libc = "0.2"
 # it lives here in the canonical registry. install.sh and `cargo cmd convert`
 # both read this; neither shadows it with its own list.
 [package.metadata.neuro]
+# Published CLI archives use this selection across the release target matrix.
+# Every archive carries adapters for both runtime tool settings; no second archive.
+release_distributions = ["dist"]
 non_row_features = [
     "default",
     "default-channels",
     "channels-full",
+    "tools-saas",
+    "tools-coding-cli",
+    "tools-compat",
     "ci-all",
     "fantoccini",
     "landlock",
@@ -256,10 +235,22 @@ non_row_features = [
 # Features intentionally added to the lean Cargo defaults for standard
 # distribution artifacts. This list is the complete positive policy beyond
 # `default`; target-specific exclusions are resolved from the table below.
+#
+# `plugins-wasm-cranelift` ships the WASM plugin host together with the
+# compiler that loads `.wasm` components, the only form the plugin registry
+# publishes. Runtime defaults stay closed: the agent loads no installed
+# plugin until the operator enables the plugin system (and turns discovery
+# on for tools and skills); the CLI's install check, `plugin info` and
+# `plugin list --verify` still instantiate a package in a sandboxed store.
+# The release workflow executes a plugin from every archive that carries the
+# host before it publishes anything of its own.
 dist_extra_features = [
     "channel-matrix",
     "channel-lark",
+    "channel-git",
     "whatsapp-web",
+    "plugins-wasm-cranelift",
+    "tools-compat",
 ]
 
 # Features whose build needs system C libraries or tooling the minimal static
@@ -273,10 +264,17 @@ container_excluded_features = [
 
 # Compatibility exclusions for standard distribution artifacts. Release
 # workflows pass only their target triple; feature policy stays here.
+#
+# Cranelift has no native 32-bit ARM backend. wasmtime would select its Pulley
+# interpreter as the compilation target there, and no native ARM32 runner can
+# execute an ARM32 archive to prove that, so the two ARM32 archives carry no
+# plugin host at all rather than one nobody has run. The experimental Android
+# archive stays out until it is a required release asset with a smoke leg of
+# its own.
 [package.metadata.neuro.dist_target_exclusions]
-aarch64-linux-android = ["whatsapp-web"]
-arm-unknown-linux-gnueabihf = ["observability-prometheus"]
-armv7-unknown-linux-gnueabihf = ["observability-prometheus"]
+aarch64-linux-android = ["whatsapp-web", "plugins-wasm-cranelift"]
+arm-unknown-linux-gnueabihf = ["observability-prometheus", "plugins-wasm-cranelift"]
+armv7-unknown-linux-gnueabihf = ["observability-prometheus", "plugins-wasm-cranelift"]
 
 [features]
 default = [
@@ -286,6 +284,9 @@ default = [
     "gateway",
     "observability-prometheus",
     "schema-export",
+    # Neuro keeps every built-in adapter (image_gen, weather, web search, ...)
+    # in default builds; upstream makes them opt-in for Cargo-default builds.
+    "tools-compat",
 ]
 
 # The core agent runtime — agent loop, tools, persistence subsystems.
@@ -295,10 +296,12 @@ default = [
 agent-runtime = [
     "dep:neuro-runtime", "dep:neuro-eval", "dep:neuro-channels", "dep:neuro-tools",
     "dep:rusqlite",
-    "dep:ring", "dep:lru", "dep:chrono-tz", "dep:cron", "dep:glob", "dep:which",
-    "dep:ratatui", "dep:crossterm",
-    "dep:tokio-tungstenite", "dep:tokio-socks", "dep:hostname",
-    "dep:rustls", "dep:rustls-pemfile", "dep:rustls-pki-types", "dep:tokio-rustls", "dep:webpki-roots",
+    "dep:which",
+    "dep:crossterm",
+    "dep:tokio-tungstenite",
+    "dep:rustls",
+    "dep:base64",
+    "dep:ring",
 ]
 
 # Lean channel bundle included in `default`. These channels cover local/editor
@@ -317,25 +320,62 @@ channels-full = [
     "channel-mattermost", "channel-irc", "channel-imessage",
     "channel-dingtalk", "channel-qq", "channel-bluesky", "channel-git",
     "channel-twitch", "channel-twitter", "channel-reddit", "channel-notion", "channel-mqtt", "channel-amqp",
-    "channel-linq", "channel-wati", "channel-nextcloud",
+    "channel-linq", "channel-nextcloud",
     "channel-mochat", "channel-wecom", "channel-wecom-ws", "channel-clawdtalk",
     "channel-whatsapp-cloud", "channel-voice-call",
 ]
 
+# Native adapters are opt-in for Cargo-default source builds. Standard
+# distributions carry their implementations for minimal/full runtime selection.
+tools-external = ["neuro-runtime/tools-external", "neuro-tools/tools-external"]
+# Standard/source adapter bundle; registration still requires [tools].optional.
+tools-compat = ["tools-saas", "tools-coding-cli", "tools-external"]
+tools-saas = [
+    "tool-jira",
+    "tool-notion",
+    "tool-linkedin",
+    "tool-composio",
+    "tool-google-workspace",
+    "tool-microsoft365",
+    "tool-project-intel",
+]
+
+# Opt-in tools that delegate to external coding CLIs.
+tools-coding-cli = [
+    "tool-claude-code",
+    "tool-claude-code-runner",
+    "tool-codex-cli",
+    "tool-gemini-cli",
+    "tool-opencode-cli",
+]
+
+# Tools — each forwards to neuro-runtime, which registers it.
+tool-jira = ["neuro-runtime/tool-jira"]
+tool-notion = ["neuro-runtime/tool-notion"]
+tool-linkedin = ["neuro-runtime/tool-linkedin"]
+tool-composio = ["neuro-runtime/tool-composio"]
+tool-google-workspace = ["neuro-runtime/tool-google-workspace"]
+tool-microsoft365 = ["neuro-runtime/tool-microsoft365"]
+tool-project-intel = ["neuro-runtime/tool-project-intel"]
+tool-claude-code = ["neuro-runtime/tool-claude-code"]
+tool-claude-code-runner = ["neuro-runtime/tool-claude-code-runner", "neuro-gateway?/tool-claude-code-runner"]
+tool-codex-cli = ["neuro-runtime/tool-codex-cli"]
+tool-gemini-cli = ["neuro-runtime/tool-gemini-cli"]
+tool-opencode-cli = ["neuro-runtime/tool-opencode-cli"]
+
 # Major subsystems — each forwards to exactly ONE crate
 gateway = [
     "dep:neuro-gateway",
-    "dep:axum", "dep:hyper", "dep:hyper-util", "dep:tower", "dep:tower-http", "dep:http-body-util",
-    "dep:mime_guess",
+    "dep:axum", "dep:tower",
 ]
-schema-export = ["neuro-config/schema-export"]
+schema-export = ["dep:schemars", "neuro-config/schema-export"]
 acp-bridge = ["dep:tokio-tungstenite"]
 
 # Channels — each forwards to neuro-channels.
-channel-email = ["neuro-channels/channel-email", "neuro-gateway?/channel-email", "dep:lettre", "dep:mail-parser", "dep:async-imap"]
+channel-email = ["neuro-channels/channel-email", "neuro-gateway?/channel-email"]
 channel-telegram = ["neuro-channels/channel-telegram"]
 channel-lark = ["neuro-channels/channel-lark"]
-channel-nostr = ["neuro-channels/channel-nostr", "dep:nostr-sdk"]
+channel-nostr = ["neuro-channels/channel-nostr"]
 channel-matrix = ["neuro-channels/channel-matrix"]
 channel-discord = ["neuro-channels/channel-discord"]
 channel-slack = ["neuro-channels/channel-slack"]
@@ -357,7 +397,6 @@ channel-mqtt = ["neuro-channels/channel-mqtt"]
 channel-filesystem = ["neuro-channels/channel-filesystem"]
 channel-amqp = ["neuro-channels/channel-amqp"]
 channel-linq = ["neuro-channels/channel-linq", "neuro-gateway?/channel-linq"]
-channel-wati = ["neuro-channels/channel-wati", "neuro-gateway?/channel-wati"]
 channel-nextcloud = ["neuro-channels/channel-nextcloud", "neuro-gateway?/channel-nextcloud"]
 channel-mochat = ["neuro-channels/channel-mochat"]
 channel-wechat = ["neuro-channels/channel-wechat", "neuro-gateway?/channel-wechat"]
@@ -390,8 +429,13 @@ peripheral-rpi = ["dep:neuro-hardware", "neuro-hardware/peripheral-rpi"]
 dev-sim = ["dep:neuro-hardware", "neuro-hardware/dev-sim"]
 sandbox-landlock = ["neuro-runtime/sandbox-landlock"]
 sandbox-bubblewrap = ["neuro-runtime/sandbox-bubblewrap"]
-browser-native = ["neuro-tools/browser-native"]
-plugins-wasm = ["dep:neuro-plugins", "neuro-runtime/plugins-wasm"]
+browser-native = ["tools-external", "neuro-tools/browser-native"]
+plugins-wasm = [
+    "dep:neuro-plugins",
+    "dep:semver",
+    "neuro-runtime/plugins-wasm",
+    "neuro-gateway?/plugins-wasm",
+]
 probe = ["dep:neuro-hardware", "neuro-hardware/probe"]
 webauthn = ["neuro-runtime/webauthn", "neuro-gateway?/webauthn"]
 embedded-web = ["neuro-gateway/embedded-web"]
@@ -413,32 +457,43 @@ metrics = ["observability-prometheus"]
 # always carries the plugin host and its CLI surface; a backend-only build
 # cannot silently produce a binary without the `plugin` subcommand.
 #
+# Only `plugins-wasm-cranelift` includes a compiler. A build without it loads
+# precompiled `.cwasm` components only, pinned to this exact wasmtime version,
+# and refuses the `.wasm` components the plugin registry publishes.
+#
 # - `plugins-wasm-runtime-only`: Fastest startup for plugins and smallest binary size,
 #   but requires plugin authors to compile a specific version for each target
-#   architecture (`.cwasm` files instead of `.wasm`) unless one of the two JIT
-#   compilation feature flags is also used.
-# - `plugins-wasm-cranelift`: Add the Cranelift JIT compilation engine on top of
-#   the runtime which enables compiling WASM plugins on the host machine, but
-#   results in larger binary size due to the Cranelift dependency. NOTE: Not
-#   supported on all platforms (e.g., ARM32).
-# - `plugins-wasm-pulley`: Most flexible, supports JIT compilation on targets
-#   where Cranelift isn't available (e.g., ARM32), but has the slowest runtime
-#   performance.
+#   architecture (`.cwasm` files instead of `.wasm`) unless `plugins-wasm-cranelift`
+#   is also enabled.
+# - `plugins-wasm-cranelift`: Add the Cranelift compiler on top of the runtime,
+#   which compiles `.wasm` plugins on the host machine at the cost of a larger
+#   binary. Standard distribution artifacts carry it on the 64-bit desktop and
+#   server targets (see `dist_extra_features` and `dist_target_exclusions`
+#   above). Cranelift has no native 32-bit ARM backend; on such hosts wasmtime
+#   selects its Pulley interpreter as the compilation target by itself.
+# - `plugins-wasm-pulley`: Compiles in wasmtime's Pulley interpreter. Neuro
+#   never selects Pulley as a compilation target, so on hosts with a native
+#   Cranelift backend (every 64-bit release target) the feature changes
+#   nothing: alone it behaves like `plugins-wasm-runtime-only` and loads
+#   host-native `.cwasm` files, and with `plugins-wasm-cranelift` it compiles
+#   native code. On hosts without a native backend, wasmtime targets Pulley
+#   whether or not this feature is set. Pulley runs slower than native code.
 plugins-wasm-runtime-only = ["plugins-wasm", "neuro-plugins/plugins-wasmtime"]
-plugins-wasm-cranelift    = ["plugins-wasm", "neuro-plugins/plugins-wasm-cranelift"]
+plugins-wasm-cranelift    = ["plugins-wasm", "neuro-plugins/plugins-wasm-cranelift", "neuro-runtime/plugins-wasm-cranelift"]
 plugins-wasm-pulley       = ["plugins-wasm", "neuro-plugins/plugins-wasm-pulley"]
 
 # CI meta-feature
 ci-all = [
     "agent-runtime",
     "channels-full",
-    "channel-nostr", "channel-matrix", "whatsapp-web",
+    "channel-nostr", "channel-matrix", "whatsapp-web", "channel-wechat",
     "observability-prometheus", "observability-otel",
     "hardware", "peripheral-rpi",
     "sandbox-landlock", "sandbox-bubblewrap",
     "browser-native", "probe",
     "plugins-wasm", "plugins-wasm-cranelift",
     "webauthn", "memory-postgres",
+    "tools-saas", "tools-coding-cli", "tools-external",
 ]
 
 [profile.dev]
@@ -472,11 +527,27 @@ strip = true
 panic = "abort"
 
 [dev-dependencies]
+# Enables the runtime crate's test-only `ScopedToolRegistry::from_raw_for_test`
+# so this package's integration-test helpers can mint the now-sealed engine tool
+# registry. dev-dependency only: resolver v2 keeps `test-util` out of the shipped
+# binary build, so the assemble()-only seal holds in production.
+neuro-runtime = { workspace = true, features = ["test-util"] }
 tempfile = "3.26"
+# The channel WebSocket lifecycle e2e serves a loopback WebSocket peer. The
+# normal dependency is optional, so the test names its own.
+tokio-tungstenite = "0.29"
 criterion = { version = "0.8", features = ["async_tokio"] }
 wiremock = "0.6"
 scopeguard = "1.2"
 rcgen = "0.13"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "visit"] }
+# Also used by tests in builds without the relay CLI feature.
+base64 = "0.22"
+hmac = "0.12"
+parking_lot = "0.12"
+regex = "1.10"
+uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
 
 [[test]]
 name = "component"
@@ -502,6 +573,31 @@ path = "tests/test_live.rs"
 name = "architecture"
 path = "tests/test_architecture.rs"
 
+# Cross-crate activation proof: a configured channel plugin reaching a real
+# WASM component. Needs `plugins-wasm-cranelift` and the wasm32-wasip2 target.
+[[test]]
+name = "plugin_channel_runtime_e2e"
+path = "tests/plugin_channel_runtime_e2e.rs"
+
+# Cross-crate egress proof: a configured channel plugin's outbound `wasi:http`
+# request reaches the network only when the operator grants its destination.
+# Needs `plugins-wasm-cranelift` and the wasm32-wasip2 target.
+[[test]]
+name = "channel_egress_e2e"
+path = "tests/channel_egress_e2e.rs"
+
+# Cross-crate lifecycle proof: a configured channel plugin holds one
+# host-mediated WebSocket across polls, redials after a server close, closes it
+# on shutdown, and reaches nothing without the operator's grant.
+# Needs `plugins-wasm-cranelift` and the wasm32-wasip2 target.
+[[test]]
+name = "channel_websocket_e2e"
+path = "tests/channel_websocket_e2e.rs"
+
 [[bench]]
 name = "agent_benchmarks"
 harness = false
+
+# Temporary upstream terminal EOF/error backport. See vendor/crossterm-0.29.0/PATCH.md.
+[patch.crates-io]
+crossterm = { path = "vendor/crossterm-0.29.0" }

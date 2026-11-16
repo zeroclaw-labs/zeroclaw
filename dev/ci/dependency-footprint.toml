@@ -1,0 +1,85 @@
+schema_version = 1
+edge_kinds = ["normal", "build"]
+
+[[profiles]]
+id = "foundation"
+package = "neuro"
+mode = "no-default-features"
+
+[[profiles]]
+id = "agent-runtime"
+package = "neuro"
+mode = "features"
+features = ["agent-runtime"]
+
+[[profiles]]
+id = "root-default"
+package = "neuro"
+mode = "defaults"
+
+[[profiles]]
+id = "standard-distribution"
+package = "neuro"
+mode = "selection"
+selection = "dist"
+
+[[profiles]]
+id = "ci-all"
+package = "neuro"
+mode = "features"
+features = ["ci-all"]
+
+[[profiles]]
+id = "hardware-probe"
+package = "neuro"
+mode = "features"
+features = ["agent-runtime", "probe", "neuro-tools/probe"]
+
+[[profiles]]
+id = "channels-minimal"
+package = "neuro-channels"
+mode = "no-default-features"
+
+[[profiles]]
+id = "channels-default"
+package = "neuro-channels"
+mode = "defaults"
+
+[[contracts]]
+id = "hardware-package-present"
+profile = "hardware-probe"
+kind = "package"
+package = "neuro-hardware"
+expect = "present"
+
+[[contracts]]
+id = "hardware-probe-enabled"
+profile = "hardware-probe"
+kind = "feature"
+package = "neuro-hardware"
+feature = "probe"
+expect = "enabled"
+
+[[contracts]]
+id = "tools-probe-enabled"
+profile = "hardware-probe"
+kind = "feature"
+package = "neuro-tools"
+feature = "probe"
+expect = "enabled"
+
+[[contracts]]
+id = "root-default-no-hardware-probe"
+profile = "root-default"
+kind = "feature"
+package = "neuro-hardware"
+feature = "probe"
+expect = "forbidden"
+
+[[contracts]]
+id = "standard-distribution-no-hardware-probe"
+profile = "standard-distribution"
+kind = "feature"
+package = "neuro-hardware"
+feature = "probe"
+expect = "forbidden"

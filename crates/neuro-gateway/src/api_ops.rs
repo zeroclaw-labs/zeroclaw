@@ -117,7 +117,7 @@ pub async fn handle_ops_settings_patch(
         }
     }
 
-    *state.config.write() = config.clone();
+    state.publish_persisted_config(config.clone()).await;
     let settings = neuro_runtime::ops::settings_snapshot(&config, "");
     Json(settings).into_response()
 }

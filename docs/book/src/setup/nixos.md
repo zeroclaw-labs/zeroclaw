@@ -7,28 +7,44 @@ for an internet-facing process, modelled on `services.restic.backups`.
 
 ## The package
 
-The module invokes `${pkgs.neuro}/bin/neuro daemon`. `pkgs.neuro` is
-not yet in nixpkgs; it is tracked in
-[#5987](https://github.com/dimaneuron/neuro/issues/5987). Until it lands,
-build the binary yourself and point the module at it with the `package` option:
+The upstream flake builds Neuro from source. With Nix's `nix-command` and
+`flakes` experimental features enabled, check the CLI without installing a
+system service:
+
+```sh
+nix run github:dimaneuron/neuro -- --version
+nix run github:dimaneuron/neuro -- --help
+```
+
+The default package is the Neuro CLI; the development toolchain is exposed
+separately through `nix develop`. Building the package can take time on a cold
+cache. To inspect a local checkout:
+
+```sh
+nix build .#neuro
+./result/bin/neuro --version
+nix flake check
+```
+
+Running the CLI through `nix run` does not add it to your login shell's `PATH`.
+For a persistent NixOS installation, Nixpkgs provides `pkgs.neuro`:
 
 <div class="os-tabs-src">
 
 #### nix
 
 ```nix
-services.neuro.instances.me.package =
-  pkgs.callPackage ./neuro.nix { };
+environment.systemPackages = [ pkgs.neuro ];
 ```
 
 </div>
 
-For the same reason, `nix run github:dimaneuron/neuro` does not launch the
-agent. `nix run` resolves `apps.<system>.default` then `packages.<system>.default`;
-this flake defines no `apps`, and its `packages.default` is the Rust toolchain
-(for the dev shell), so the command would run the toolchain derivation, not
-Neuro. On any other platform, [`install.sh`](./linux.md) is the supported
-path.
+The Nixpkgs package version follows your Nixpkgs pin; the upstream flake follows
+the selected Neuro revision. These can differ. The module below defaults to
+`pkgs.neuro` and starts its `neuro daemon` command. Set
+`services.neuro.instances.<name>.package` to use another package, for example
+`inputs.neuro.packages.${pkgs.stdenv.hostPlatform.system}.neuro` when your
+system flake has a `neuro` input pointing at this repository.
 
 ## Single instance
 

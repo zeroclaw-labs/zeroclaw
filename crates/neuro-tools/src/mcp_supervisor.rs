@@ -98,7 +98,20 @@ impl McpSupervisor {
             let name = config.name.clone();
             if let Some(slot) = map.get(&name) {
                 let mut inner = slot.inner.lock().await;
+                // A different endpoint/launch line must not keep serving the
+                // previous connection and its cached schemas.
+                let relaunch = inner.in_flight == 0
+                    && (inner.config.url != config.url
+                        || inner.config.command != config.command
+                        || inner.config.args != config.args
+                        || inner.config.transport != config.transport);
                 inner.config = config.clone();
+                if relaunch {
+                    inner.live = None;
+                    inner.cached_tools.clear();
+                    inner.cached_resources = false;
+                    inner.cached_prompts = false;
+                }
             } else {
                 map.insert(
                     name,

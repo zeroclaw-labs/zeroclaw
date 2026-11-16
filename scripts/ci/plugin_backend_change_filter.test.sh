@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+classifier="${script_dir}/plugin_backend_change_filter.sh"
+
+expect() {
+    local name="$1"
+    local expected="$2"
+    local actual
+    shift 2
+
+    actual="$(printf '%s\n' "$@" | bash "$classifier")"
+
+    if [ "$actual" != "$expected" ]; then
+        echo "FAIL: expected '$expected' for $name, got '$actual'" >&2
+        exit 1
+    fi
+}
+
+# Plugin-only changes must run the backend job.
+expect "plugin crate source" "true" \
+    "crates/neuro-plugins/src/wasm_tool.rs"
+expect "plugin crate tests" "true" \
+    "crates/neuro-plugins/tests/reference_plugin_e2e.rs"
+expect "root quickstart plugin step" "true" \
+    "src/quickstart_plugins/mod.rs"
+
+# Runtime-only changes must run the backend job: it carries the
+# feature-gated live-config regression that protects the Agent
+# constructor's live_config forwarding.
+expect "runtime agent constructor" "true" \
+    "crates/neuro-runtime/src/agent/agent.rs"
+expect "runtime live-config regression" "true" \
+    "crates/neuro-runtime/src/agent/plugin_live_config.rs"
+expect "runtime elsewhere" "true" \
+    "crates/neuro-runtime/src/tools/mod.rs"
+
+# Config-only changes must run the backend job: neuro-config owns the
+# operator-facing plugin config surface that neuro-plugins compiles
+# against, so this job can break with nothing under the plugin crate touched.
+expect "config plugin entry schema" "true" \
+    "crates/neuro-config/src/schema.rs"
+expect "config crate elsewhere" "true" \
+    "crates/neuro-config/src/lib.rs"
+expect "mixed unrelated then config" "true" \
+    "web/src/pages/AgentChat.tsx" \
+    "crates/neuro-config/src/schema.rs"
+
+# The root-package channel e2e targets must run the backend job. They are the
+# pieces of this job's coverage that live outside a crate directory, because
+# they drive neuro-runtime from the root `neuro` package.
+expect "root channel egress e2e" "true" \
+    "tests/channel_egress_e2e.rs"
+expect "root channel WebSocket lifecycle e2e" "true" \
+    "tests/channel_websocket_e2e.rs"
+expect "mixed unrelated then WebSocket lifecycle e2e" "true" \
+    "web/src/pages/AgentChat.tsx" \
+    "tests/channel_websocket_e2e.rs"
+expect "channel WebSocket fixture" "true" \
+    "crates/neuro-plugins/tests/fixtures/channel-websocket-fixture/src/lib.rs"
+expect "root channel activation e2e" "true" \
+    "tests/plugin_channel_runtime_e2e.rs"
+expect "mixed unrelated then activation e2e" "true" \
+    "web/src/pages/AgentChat.tsx" \
+    "tests/plugin_channel_runtime_e2e.rs"
+
+# The plugin CLI component tests drive the real binary with plugin support, so
+# only this job runs them; a change to them alone must still run it.
+expect "plugin info CLI component test" "true" \
+    "tests/component/plugin_info_cli.rs"
+expect "plugin update CLI component test" "true" \
+    "tests/component/plugin_update_cli.rs"
+expect "unrelated component test" "false" \
+    "tests/component/skills_bundle_cli.rs"
+
+expect "wit contracts" "true" "wit/v0/tool-plugin.wit"
+expect "workspace manifest" "true" "Cargo.toml"
+expect "workspace lockfile" "true" "Cargo.lock"
+expect "ci workflow" "true" ".github/workflows/ci.yml"
+expect "the filter itself" "true" \
+    "scripts/ci/plugin_backend_change_filter.sh"
+expect "the filter fixture" "true" \
+    "scripts/ci/plugin_backend_change_filter.test.sh"
+
+# The artifact smoke harness runs only in this job before a release.
+expect "artifact smoke" "true" "scripts/ci/plugin_artifact_smoke.sh"
+expect "artifact smoke contract tests" "true" \
+    "scripts/ci/plugin_artifact_smoke.test.sh"
+expect "scripted provider" "true" "scripts/ci/plugin_smoke_provider.py"
+expect "scripted provider tests" "true" \
+    "scripts/ci/plugin_smoke_provider_test.py"
+expect "smoke package builder" "true" \
+    "scripts/ci/build_plugin_smoke_packages.sh"
+expect "mixed unrelated then artifact smoke" "true" \
+    "web/src/pages/AgentChat.tsx" \
+    "scripts/ci/plugin_artifact_smoke.sh"
+expect "mixed unrelated then runtime" "true" \
+    "docs/book/src/plugins/typed-config.md" \
+    "crates/neuro-runtime/src/agent/agent.rs"
+
+# Unrelated changes must keep the job skipped.
+expect "docs-only changes" "false" \
+    "docs/book/src/contributing/testing.md"
+expect "web-only changes" "false" "web/src/pages/AgentChat.tsx"
+expect "unrelated crate changes" "false" \
+    "crates/neuro-providers/src/openai.rs"
+expect "other workflow changes" "false" \
+    ".github/workflows/release.yml"
+expect "other ci scripts" "false" "scripts/ci/check_binary_size.sh"
+# The activation and channel e2e targets are matched by exact path, not by a
+# `tests/*` wildcard, so unrelated root tests must stay outside this job.
+expect "other root tests" "false" "tests/test_live.rs"
+expect "empty input" "false"
+
+echo "plugin backend change filter tests: pass"
