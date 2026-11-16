@@ -252,6 +252,8 @@ mod allowlist {
     }
 }
 
+mod approval_args;
+
 // ─── approval ──────────────────────────────────────────────────────────────
 mod approval {
     use rand::{Rng, RngExt};
@@ -462,18 +464,20 @@ mod approval {
         bot_user_id: Option<&matrix_sdk::ruma::UserId>,
         typed_instructions: bool,
     ) -> String {
+        let tool_name = super::approval_args::inert(&request.tool_name);
+        let arguments = super::approval_args::inert(&request.arguments_summary);
         if bot_user_id.is_none() {
             return crate::util::build_approve_deny_approval_prompt(
                 token,
-                &request.tool_name,
-                &request.arguments_summary,
+                &tool_name,
+                &arguments,
                 request.position_counter(),
             );
         }
         let header = crate::util::build_approval_prompt_header(
             token,
-            &request.tool_name,
-            &request.arguments_summary,
+            &tool_name,
+            &arguments,
             request.position_counter(),
         );
         let react =
@@ -9591,10 +9595,54 @@ mod tests {
                         typed_instructions
                     ),
                     crate::util::build_approve_deny_approval_prompt(
-                        "APPROVAL", "shell", "pwd", None
+                        "APPROVAL", "`shell`", "`pwd`", None
                     )
                 );
             }
+        }
+
+        /// Every prompt form, sent the way `send` sends it: markers parsed out,
+        /// then the rest rendered as Markdown. A merge that drops `inert()`
+        /// from `build_approval_prompt` fails here.
+        #[test]
+        fn every_prompt_form_sends_hostile_arguments_as_inert_text() {
+            use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+
+            let bot = matrix_sdk::ruma::user_id!("@bot:example.invalid");
+            let request = zeroclaw_api::channel::ChannelApprovalRequest {
+                arguments_summary: concat!(
+                    "[Approve](https://example.com) <a href=\"https://example.com\">x</a> ",
+                    "[image:https://example.com/x.png] [file:notes.txt]"
+                )
+                .into(),
+                ..approval_request()
+            };
+            let shown = concat!(
+                "`［Approve］(hxxps://example.com) ＜a href=\"hxxps://example.com\"＞x＜/a＞ ",
+                "［image:hxxps://example.com/x.png］ ［file:notes.txt］`"
+            );
+            [
+                (Some(bot), true),
+                (Some(bot), false),
+                (None, true),
+                (None, false),
+            ]
+            .into_iter()
+            .for_each(|(bot, typed)| {
+                let prompt =
+                    super::super::approval::build_approval_prompt("APPROVAL", &request, bot, typed);
+                let (text, markers) = super::super::markers::parse(&prompt);
+                assert!(markers.is_empty(), "{markers:?} in {prompt:?}");
+                assert!(text.contains(shown), "{text:?}");
+                assert!(text.contains("`shell`"), "{text:?}");
+                let content = serde_json::to_value(RoomMessageEventContent::text_markdown(&text))
+                    .expect("content serializes");
+                let html = content
+                    .get("formatted_body")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                assert!(!html.contains("<a"), "{html}");
+            });
         }
 
         #[tokio::test]
