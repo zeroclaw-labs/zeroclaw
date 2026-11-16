@@ -1,10 +1,10 @@
 [workspace]
-members = [".", "crates/neuro-api", "crates/neuro-buildinfo", "crates/neuro-infra", "crates/neuro-config", "crates/neuro-dist", "crates/neuro-log", "crates/neuro-log/tests/fixtures/attribution-macro-support", "crates/neuro-log/tests/fixtures/attribution-macro-consumer", "crates/neuro-tls", "crates/neuro-relay-proto", "apps/zerorelay", "crates/neuro-spawn", "crates/neuro-commands", "crates/neuro-providers", "crates/neuro-memory", "crates/neuro-channels", "crates/neuro-tools", "crates/neuro-sop-graph", "crates/neuro-runtime", "crates/neuro-eval", "apps/zerocode", "crates/neuro-plugins", "crates/neuro-plugins/tests/fixtures/channel-fixture", "crates/neuro-plugins/tests/fixtures/channel-egress-fixture", "crates/neuro-plugins/tests/fixtures/channel-websocket-fixture", "crates/neuro-plugins/tests/fixtures/egress-fixture", "crates/neuro-plugins/tests/fixtures/memory-fixture", "crates/neuro-plugins/tests/fixtures/tool-fixture", "crates/neuro-plugins/tests/fixtures/tool-timeout-fixture", "crates/neuro-plugins/tests/fixtures/tool-sequential-fixture", "crates/neuro-plugins/tests/fixtures/tool-secret-fixture", "crates/neuro-plugins/tests/fixtures/tool-socket-fixture", "crates/neuro-plugins/tests/fixtures/tool-websocket-fixture", "crates/neuro-gateway", "crates/neuro-hardware", "crates/neuro-tool-call-parser", "crates/neuro-macros", "apps/tauri", "tools/fill-translations", "xtask"]
+members = [".", "crates/neuro-api", "crates/neuro-buildinfo", "crates/neuro-rpc-proto", "crates/neuro-rpc-client", "crates/neuro-infra", "crates/neuro-config", "crates/neuro-dist", "crates/neuro-log", "crates/neuro-log/tests/fixtures/attribution-macro-support", "crates/neuro-log/tests/fixtures/attribution-macro-consumer", "crates/neuro-tls", "crates/neuro-relay-proto", "apps/zerorelay", "crates/neuro-spawn", "crates/neuro-commands", "crates/neuro-providers", "crates/neuro-memory", "crates/neuro-channels", "crates/neuro-tools", "crates/neuro-sop-graph", "crates/neuro-runtime", "crates/neuro-eval", "apps/zerocode", "crates/neuro-plugins", "crates/neuro-plugins/tests/fixtures/channel-fixture", "crates/neuro-plugins/tests/fixtures/channel-egress-fixture", "crates/neuro-plugins/tests/fixtures/channel-websocket-fixture", "crates/neuro-plugins/tests/fixtures/egress-fixture", "crates/neuro-plugins/tests/fixtures/memory-fixture", "crates/neuro-plugins/tests/fixtures/tool-fixture", "crates/neuro-plugins/tests/fixtures/tool-timeout-fixture", "crates/neuro-plugins/tests/fixtures/tool-sequential-fixture", "crates/neuro-plugins/tests/fixtures/tool-secret-fixture", "crates/neuro-plugins/tests/fixtures/tool-socket-fixture", "crates/neuro-plugins/tests/fixtures/tool-websocket-fixture", "crates/neuro-gateway", "crates/neuro-hardware", "crates/neuro-tool-call-parser", "crates/neuro-macros", "apps/tauri", "tools/fill-translations", "xtask", "tests/fixtures/runtime-composition-consumer"]
 exclude = ["vendor/crossterm-0.29.0"]
 resolver = "2"
 
 [workspace.package]
-version = "0.8.7"
+version = "0.9.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/dimaneuron/neuro"
@@ -12,30 +12,32 @@ homepage = "https://www.neuro.com"
 rust-version = "1.96.0"
 
 [workspace.dependencies]
-neuro-api = { path = "crates/neuro-api", version = "0.8.7" }
-neuro-buildinfo = { path = "crates/neuro-buildinfo", version = "0.8.7" }
-neuro-infra = { path = "crates/neuro-infra", version = "0.8.7" }
-neuro-config = { path = "crates/neuro-config", version = "0.8.7", default-features = false }
-neuro-dist = { path = "crates/neuro-dist", version = "0.8.7" }
-neuro-log = { path = "crates/neuro-log", version = "0.8.7" }
-neuro-tls = { path = "crates/neuro-tls", version = "0.8.7" }
-neuro-relay-proto = { path = "crates/neuro-relay-proto", version = "0.8.7" }
-zerorelay = { path = "apps/zerorelay", version = "0.8.7" }
-neuro-spawn = { path = "crates/neuro-spawn", version = "0.8.7" }
-neuro-commands = { path = "crates/neuro-commands", version = "0.8.7" }
-neuro-providers = { path = "crates/neuro-providers", version = "0.8.7" }
-neuro-memory = { path = "crates/neuro-memory", version = "0.8.7" }
-neuro-channels = { path = "crates/neuro-channels", version = "0.8.7", default-features = false }
-neuro-tools = { path = "crates/neuro-tools", version = "0.8.7" }
-neuro-sop-graph = { path = "crates/neuro-sop-graph", version = "0.8.7", default-features = false }
-neuro-runtime = { path = "crates/neuro-runtime", version = "0.8.7", default-features = false }
-neuro-eval = { path = "crates/neuro-eval", version = "0.8.7" }
-neuro-plugins = { path = "crates/neuro-plugins", version = "0.8.7" }
-neuro-gateway = { path = "crates/neuro-gateway", version = "0.8.7" }
-neuro-hardware = { path = "crates/neuro-hardware", version = "0.8.7" }
-neuro-tool-call-parser = { path = "crates/neuro-tool-call-parser", version = "0.8.7" }
-neuro-macros = { path = "crates/neuro-macros", version = "0.8.7" }
-zerocode = { path = "apps/zerocode", version = "0.8.7" }
+neuro-api = { path = "crates/neuro-api", version = "0.9.0" }
+neuro-buildinfo = { path = "crates/neuro-buildinfo", version = "0.9.0" }
+neuro-infra = { path = "crates/neuro-infra", version = "0.9.0" }
+neuro-config = { path = "crates/neuro-config", version = "0.9.0", default-features = false }
+neuro-dist = { path = "crates/neuro-dist", version = "0.9.0" }
+neuro-log = { path = "crates/neuro-log", version = "0.9.0" }
+neuro-tls = { path = "crates/neuro-tls", version = "0.9.0" }
+neuro-relay-proto = { path = "crates/neuro-relay-proto", version = "0.9.0" }
+neuro-rpc-proto = { path = "crates/neuro-rpc-proto", version = "0.9.0" }
+neuro-rpc-client = { path = "crates/neuro-rpc-client", version = "0.9.0" }
+zerorelay = { path = "apps/zerorelay", version = "0.9.0" }
+neuro-spawn = { path = "crates/neuro-spawn", version = "0.9.0" }
+neuro-commands = { path = "crates/neuro-commands", version = "0.9.0" }
+neuro-providers = { path = "crates/neuro-providers", version = "0.9.0" }
+neuro-memory = { path = "crates/neuro-memory", version = "0.9.0" }
+neuro-channels = { path = "crates/neuro-channels", version = "0.9.0", default-features = false }
+neuro-tools = { path = "crates/neuro-tools", version = "0.9.0" }
+neuro-sop-graph = { path = "crates/neuro-sop-graph", version = "0.9.0", default-features = false }
+neuro-runtime = { path = "crates/neuro-runtime", version = "0.9.0", default-features = false }
+neuro-eval = { path = "crates/neuro-eval", version = "0.9.0" }
+neuro-plugins = { path = "crates/neuro-plugins", version = "0.9.0" }
+neuro-gateway = { path = "crates/neuro-gateway", version = "0.9.0" }
+neuro-hardware = { path = "crates/neuro-hardware", version = "0.9.0" }
+neuro-tool-call-parser = { path = "crates/neuro-tool-call-parser", version = "0.9.0" }
+neuro-macros = { path = "crates/neuro-macros", version = "0.9.0" }
+zerocode = { path = "apps/zerocode", version = "0.9.0" }
 directories = "6.0"
 sys-locale = "0.3"
 hmac = "0.12"
@@ -260,6 +262,16 @@ container_excluded_features = [
     "voice-wake",
 ]
 
+# Features left out of the CLI-only build: the same features as the standard
+# distribution, without the dashboard, the web gateway or the ACP bridge that
+# dials it. The `cli-only` selection is resolved from this list; release
+# workflows, installers and docs never repeat it.
+cli_excluded_features = [
+    "gateway",
+    "embedded-web",
+    "acp-bridge",
+]
+
 # Compatibility exclusions for standard distribution artifacts. Release
 # workflows pass only their target triple; feature policy stays here.
 #
@@ -413,7 +425,7 @@ memory-postgres = ["neuro-memory/memory-postgres"]
 # Backends and platform flags — each forwards to ONE crate
 observability-prometheus = [
     "neuro-runtime/observability-prometheus",
-    "neuro-gateway/observability-prometheus",
+    "neuro-gateway?/observability-prometheus",
 ]
 observability-otel = ["neuro-runtime/observability-otel"]
 hardware = ["dep:neuro-hardware", "neuro-hardware/hardware"]
@@ -433,7 +445,8 @@ plugins-wasm = [
 ]
 probe = ["dep:neuro-hardware", "neuro-hardware/probe"]
 webauthn = ["neuro-runtime/webauthn", "neuro-gateway?/webauthn"]
-embedded-web = ["neuro-gateway/embedded-web"]
+# Embeds web/dist in the gateway; it has no effect unless `gateway` is enabled.
+embedded-web = ["neuro-gateway?/embedded-web"]
 
 # Backward-compatible aliases
 fantoccini = ["browser-native"]

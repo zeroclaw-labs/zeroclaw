@@ -75,6 +75,28 @@ expect "plugin update CLI component test" "true" \
 expect "unrelated component test" "false" \
     "tests/component/skills_bundle_cli.rs"
 
+# The gateway's plugin webhook ingress must run the backend job: its handler,
+# HTTP tests, and golden scenarios compile only under the gateway's
+# `plugins-wasm` feature, which the default-feature Test job never enables.
+expect "gateway plugin webhook handler" "true" \
+    "crates/neuro-gateway/src/plugin_webhook.rs"
+expect "gateway plugin webhook tests" "true" \
+    "crates/neuro-gateway/src/plugin_webhook/tests.rs"
+expect "gateway router" "true" "crates/neuro-gateway/src/lib.rs"
+expect "gateway manifest" "true" "crates/neuro-gateway/Cargo.toml"
+expect "gateway golden harness" "true" \
+    "crates/neuro-gateway/tests/golden_frames.rs"
+expect "gateway golden fixture" "true" \
+    "crates/neuro-gateway/tests/golden/plugin_webhook_delivery.json"
+expect "shared webhook types" "true" "crates/neuro-api/src/webhook.rs"
+expect "infra plugin webhook ingress" "true" \
+    "crates/neuro-infra/src/plugin_webhook.rs"
+expect "infra plugin webhook ingress submodule" "true" \
+    "crates/neuro-infra/src/plugin_webhook/tests.rs"
+expect "mixed unrelated then plugin webhook" "true" \
+    "web/src/pages/AgentChat.tsx" \
+    "crates/neuro-gateway/src/plugin_webhook.rs"
+
 expect "wit contracts" "true" "wit/v0/tool-plugin.wit"
 expect "workspace manifest" "true" "Cargo.toml"
 expect "workspace lockfile" "true" "Cargo.lock"
@@ -112,6 +134,12 @@ expect "other ci scripts" "false" "scripts/ci/check_binary_size.sh"
 # The activation and channel e2e targets are matched by exact path, not by a
 # `tests/*` wildcard, so unrelated root tests must stay outside this job.
 expect "other root tests" "false" "tests/test_live.rs"
+# Only the plugin webhook paths of the gateway, api, and infra crates are
+# listed; the rest of those crates stays with the default-feature Test job.
+expect "other gateway source" "false" "crates/neuro-gateway/src/ws.rs"
+expect "other gateway test" "false" "crates/neuro-gateway/tests/nodes_mdns.rs"
+expect "other api source" "false" "crates/neuro-api/src/lib.rs"
+expect "other infra source" "false" "crates/neuro-infra/src/session_queue.rs"
 expect "empty input" "false"
 
 echo "plugin backend change filter tests: pass"
