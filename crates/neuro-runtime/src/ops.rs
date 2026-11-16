@@ -1331,6 +1331,7 @@ pub async fn bind_dedicated_telegram(
             multi_message_delay_ms: template.multi_message_delay_ms,
             passive_group_context: template.passive_group_context,
             per_user_session: template.per_user_session,
+            unauthorized_message: template.unauthorized_message,
         };
     }
     config.mark_dirty(&format!("channels.telegram.{tg_alias}"));
