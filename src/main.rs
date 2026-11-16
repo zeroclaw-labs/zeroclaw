@@ -1196,10 +1196,16 @@ async fn run_onboard_cli(buy_key: bool) -> anyhow::Result<()> {
     if buy_key {
         let items = [
             t("cli-onboard-choose-wallet", "Main wallet key (free)"),
-            t("cli-onboard-choose-buy", "Issue a new key (charged to the agent balance)"),
+            t(
+                "cli-onboard-choose-buy",
+                "Issue a new key (charged to the agent balance)",
+            ),
         ];
         buy = Select::new()
-            .with_prompt(t("cli-onboard-choose-prompt", "Which LLM key should Neuro use?"))
+            .with_prompt(t(
+                "cli-onboard-choose-prompt",
+                "Which LLM key should Neuro use?",
+            ))
             .items(&items)
             .default(0)
             .interact()?
@@ -1216,7 +1222,11 @@ async fn run_onboard_cli(buy_key: bool) -> anyhow::Result<()> {
             ],
             "No LLM key yet. Issue one ({title}, 1 month) for ${usd} from your agent balance?",
         );
-        if !Confirm::new().with_prompt(prompt).default(false).interact()? {
+        if !Confirm::new()
+            .with_prompt(prompt)
+            .default(false)
+            .interact()?
+        {
             anyhow::bail!(
                 "{}",
                 t(
@@ -1228,7 +1238,11 @@ async fn run_onboard_cli(buy_key: bool) -> anyhow::Result<()> {
         let (prefix, _alias) = aw::issue_llm_key(&creds_path, &parent, role, "month").await?;
         eprintln!(
             "{}",
-            ta("cli-onboard-key-issued", &[("prefix", &prefix)], "✓ Key issued ({prefix}…).")
+            ta(
+                "cli-onboard-key-issued",
+                &[("prefix", &prefix)],
+                "✓ Key issued ({prefix}…)."
+            )
         );
         creds = aw::load_credentials(&creds_path);
         aw::llm_key(&creds)
@@ -1244,9 +1258,9 @@ async fn run_onboard_cli(buy_key: bool) -> anyhow::Result<()> {
 
     // 3. Base settings from the gateway.
     let profile = aw::key_profile(&llm_key).await?;
-    let model = profile.default_model().ok_or_else(|| {
-        anyhow::anyhow!("the gateway reports no models available for this key")
-    })?;
+    let model = profile
+        .default_model()
+        .ok_or_else(|| anyhow::anyhow!("the gateway reports no models available for this key"))?;
     eprintln!(
         "{}",
         ta(
@@ -1274,7 +1288,9 @@ async fn run_onboard_cli(buy_key: bool) -> anyhow::Result<()> {
     let provider_alias = "default";
     let provider_ref = format!("{PROVIDER}.{provider_alias}");
     let model_provider = if cfg
-        .get_prop(&format!("providers.models.{PROVIDER}.{provider_alias}.model"))
+        .get_prop(&format!(
+            "providers.models.{PROVIDER}.{provider_alias}.model"
+        ))
         .is_ok()
     {
         // Re-onboarding: keep the entry, refresh its key and model.
@@ -1390,7 +1406,12 @@ async fn onboard_telegram_bot(
         return;
     };
 
-    let nonce: String = uuid::Uuid::new_v4().simple().to_string().chars().take(4).collect();
+    let nonce: String = uuid::Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(4)
+        .collect();
     let created = match aw::create_bot(llm_key, agent, &aw::bot_username(agent, &nonce)).await {
         Ok(bot) => bot,
         Err(err) => {
