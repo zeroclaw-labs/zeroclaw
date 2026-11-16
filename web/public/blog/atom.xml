@@ -2,10 +2,10 @@
 <feed xmlns="http://www.w3.org/2005/Atom">
   <title>Neuro Blog</title>
   <subtitle>Updates from Neuro Labs</subtitle>
-  <id>https://www.neurolabs.ai/blog</id>
-  <link href="https://www.neurolabs.ai/blog" />
-  <link href="https://www.neurolabs.ai/blog/atom.xml" rel="self" />
-  <link href="https://www.neurolabs.ai/blog/rss.xml" rel="alternate" type="application/rss+xml" />
+  <id>https://www.neuro.com/blog</id>
+  <link href="https://www.neuro.com/blog" />
+  <link href="https://www.neuro.com/blog/atom.xml" rel="self" />
+  <link href="https://www.neuro.com/blog/rss.xml" rel="alternate" type="application/rss+xml" />
   <author>
     <name>Neuro Labs</name>
   </author>

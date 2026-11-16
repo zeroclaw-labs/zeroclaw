@@ -11,6 +11,10 @@
   outputs = { flake-utils, fenix, nixpkgs, ... }:
     let
       nixosModule = { pkgs, ... }: {
+        # These evaluation-only hosts have no physical root disk or bootloader.
+        boot.loader.grub.enable = false;
+        fileSystems."/" = { device = "none"; fsType = "tmpfs"; };
+        system.stateVersion = "26.05";
         nixpkgs.overlays = [ fenix.overlays.default ];
         environment.systemPackages = [
           (pkgs.fenix.stable.withComponents [
@@ -41,16 +45,18 @@
           inherit nixpkgs system;
         };
         # >>> generated:flake-packages by `cargo generate installers` - do not edit <<<
-        # Default feature set: canonical lean Dist.
-        # Override with `packages.neuro.override { features = [ ... ]; }`.
-        neuroDefaultFeatures = [ "acp-bridge" "agent-runtime" "channel-acp-server" "channel-discord" "channel-email" "channel-filesystem" "channel-lark" "channel-matrix" "channel-telegram" "channel-webhook" "gateway" "observability-prometheus" "schema-export" "whatsapp-web" ];
-        buildNeuro = { pname, cargoPkg, features ? neuroDefaultFeatures }:
+        # Default feature sets: neuro uses canonical Dist,
+        # zerocode uses its own package features (currently empty).
+        # Override per-package, e.g. `packages.neuro.override { features = [ ... ]; }`.
+        neuroDefaultFeatures = [ "acp-bridge" "agent-runtime" "channel-acp-server" "channel-discord" "channel-email" "channel-filesystem" "channel-git" "channel-lark" "channel-matrix" "channel-telegram" "channel-webhook" "gateway" "observability-prometheus" "plugins-wasm-cranelift" "schema-export" "tool-claude-code" "tool-claude-code-runner" "tool-codex-cli" "tool-composio" "tool-gemini-cli" "tool-google-workspace" "tool-jira" "tool-linkedin" "tool-microsoft365" "tool-notion" "tool-opencode-cli" "tool-project-intel" "tools-external" "whatsapp-web" ];
+        zerocodeDefaultFeatures = [  ];
+        buildNeuro = { pname, cargoPkg, features }:
           (pkgs.makeRustPlatform {
             cargo = rustToolchain;
             rustc = rustToolchain;
           }).buildRustPackage {
             inherit pname;
-            version = "0.8.4";
+            version = "0.8.7";
             src = ./.;
             cargoLock = {
               lockFile = ./Cargo.lock;
@@ -62,12 +68,19 @@
                 [ "--features" (pkgs.lib.concatStringsSep "," features) ];
             doCheck = false;
             buildInputs = [ pkgs.stdenv.cc.cc ];
+            meta = { mainProgram = pname; };
           };
         # >>> end generated:flake-packages <<<
+        webPkgs = pkgs.callPackage ./nix/web.nix { inherit rustToolchain; };
       in {
-        packages.neuro = buildNeuro { pname = "neuro"; cargoPkg = "neurolabs"; };
-        packages.zerocode = buildNeuro { pname = "zerocode"; cargoPkg = "zerocode"; };
-        packages.default = buildNeuro { pname = "neuro"; cargoPkg = "neurolabs"; };
+        packages.neuro = buildNeuro { pname = "neuro"; cargoPkg = "neuro"; features = neuroDefaultFeatures; };
+        packages.zerocode = buildNeuro { pname = "zerocode"; cargoPkg = "zerocode"; features = zerocodeDefaultFeatures; };
+        packages.default = buildNeuro { pname = "neuro"; cargoPkg = "neuro"; features = neuroDefaultFeatures; };
+        # Web dashboard bundle (see nix/web.nix). Kept outside the
+        # `generated:flake-packages` block so `cargo generate installers`
+        # does not clobber it.
+        packages.neuro-web = webPkgs.neuroWeb;
+        packages.neuro-openapi-spec = webPkgs.openapiSpec;
         checks = pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
           nixos-module-eval = pkgs.writeText "neuro-nixos-module-eval" (
             builtins.toJSON nixosModuleEvalTests

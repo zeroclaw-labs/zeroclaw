@@ -92,12 +92,63 @@ secure.
 answers inside a thread if a message there @-mentions it, instead of replying to
 every message in a thread it's part of.
 
+On the first message Neuro handles in an existing thread, it fetches prior
+replies and prepends a bounded `[Thread context]` block so the agent can answer
+with the earlier discussion. `thread_context_max_messages` controls how many of
+the newest prior messages available within the fetch window are included while
+preserving chronological order. The default is `0`, the maximum is `50`, and
+`0` disables this automatic hydration. Set an explicit nonzero value to opt in.
+
+One hydration makes at most three total `conversations.replies` attempts,
+including retries after HTTP 429 responses. Neuro honors Slack's `Retry-After`
+value before retrying while request budget remains. If a longer
+thread still has another page, Neuro uses the bounded partial context, adds an
+omission marker, and records the thread as hydrated so later replies do not
+restart the scan. A Slack API failure does not drop the current message; it
+skips hydration and releases the reservation so the next eligible reply can
+retry.
+
 ## Mentions and formatting
 
 - `mention_only`: when `true`, the bot only answers messages that @-mention it,
   keeping it quiet in busy channels.
 - `use_markdown_blocks`: render replies with Slack Block Kit formatting for
   richer layout. Turn off for plain text.
+
+## Messages from other apps
+
+Slack delivers Workflow Builder steps and other app posts as
+`subtype = "bot_message"`, usually with no `user` field. These are ignored by
+default, so @-mentioning the agent from a workflow does nothing until you opt
+in:
+
+```toml
+[channels.slack.default]
+allow_bot_messages = true
+
+[peer_groups.slack_default]
+channel = "slack.default"
+external_peers = ["B01ABCDEFGH"]   # the posting app's bot ID
+```
+
+Enabling this widens *which senders are considered*; it does not skip
+authorization. The posting app's bot ID still has to match the channel's peer
+allowlist, so list the exact `B...` IDs you trust rather than `"*"` unless
+every app in the workspace is trusted. A `bot_message` that also carries a
+`user` field is still attributed to the posting app's bot ID: the `user`
+field never authorizes an app post. Admitted app posts also become
+model-visible, which is a prompt-injection surface: an app that can post can
+put text in front of the model.
+
+Two boundaries hold regardless of the allowlist. App-authored text can never
+answer an approval prompt, so permission to post never becomes permission to
+authorize a tool call. And the agent's own posts are always ignored, which is
+what stops it replying to itself. That self-check needs the agent's own bot ID,
+which it learns from `auth.test` at startup; if that lookup fails or omits the
+ID, app posts are dropped rather than risked, and the channel logs a warning
+saying so.
+
+The setting has no live reload: change it, then restart the channel.
 
 ## Streaming
 
@@ -116,6 +167,8 @@ users can react with to cancel an in-flight reply.
 | Bot never connects | Missing `app_token` or Socket Mode off | Turn on Socket Mode and set the `xapp-` token (step 3) |
 | Bot ignores most messages | `mention_only = true` | @-mention the bot, or set it to `false` |
 | Replies have no formatting | `use_markdown_blocks = false` | Set it to `true` |
+| Workflow or app posts are ignored | `allow_bot_messages` off, or the app's bot ID is not allow-listed | Set it to `true`, add the `B...` ID to the peer group, restart the channel |
+| App posts still ignored after opting in | `auth.test` did not return the agent's own bot ID, so app posts fail closed | Check the startup warning and the bot token's scopes, then restart |
 
 ## See also
 

@@ -1,0 +1,3 @@
+neuro v0.8.4	features:agent-runtime,probe
+neuro-hardware v0.8.4	features:probe
+neuro-tools v0.8.4	features:probe

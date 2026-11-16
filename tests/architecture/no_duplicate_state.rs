@@ -68,7 +68,7 @@ fn no_channel_handle_caches_peer_authorization_state() {
 
 fn workspace_root() -> std::path::PathBuf {
     // `CARGO_MANIFEST_DIR` for the workspace's top-level crate (the
-    // `neurolabs` binary) — that's where `cargo test` invokes from.
+    // `neuro` binary) — that's where `cargo test` invokes from.
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     here.to_path_buf()
 }

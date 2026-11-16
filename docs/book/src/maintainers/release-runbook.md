@@ -14,7 +14,7 @@ Last verified against the `v0.8.2` release cycle.
 
 ## The process in seven steps
 
-1. [Generate `CHANGELOG-next.md` using the changelog skill](#step-1-generate-changelog-nextmd)
+1. [Generate `CHANGELOG-next.md` using the changelog skill, with the binary size table](#step-1-generate-changelog-nextmd)
 2. [Open and merge a version bump PR](#step-2-bump-and-merge-the-version-pr)
 3. [Dry-run the release workflows locally with `act`](#step-3-dry-run-the-release-workflows-locally-with-act)
 4. [Trigger the `Release Stable` workflow via manual dispatch](#step-4-trigger-the-release)
@@ -22,8 +22,8 @@ Last verified against the `v0.8.2` release cycle.
 6. [Verify the release exists and assets are downloadable](#step-6-verify-the-release)
 7. [Versioned documentation deployment](#step-7-versioned-documentation-deployment)
 
-That is the entire process. Everything else (Docker, website redeploy, Scoop,
-AUR, Discord, tweet) runs automatically as downstream jobs. Homebrew Core
+That is the entire process. Everything else (crates.io, Docker, website
+redeploy, Scoop, AUR, Discord, tweet) runs automatically as downstream jobs. Homebrew Core
 detects the stable GitHub release through its own autobump service. You do not
 need to do anything for those unless a job explicitly fails or Homebrew's
 external bump remains stale.
@@ -43,6 +43,117 @@ PR (step 2), or open it as a separate preceding PR if the diff is large.
 If `CHANGELOG-next.md` already exists from a previous aborted release cycle,
 review it for accuracy before reusing it.
 
+The file must carry an `## In brief` section directly after the preamble: two
+short paragraphs, at most 255 characters together, that say what the release
+is. The X and Discord announcement workflows publish that section, followed by
+the commit and contributor counts from the preamble and a link to the website's
+release post (or the GitHub release when no post exists yet). Without it they
+fall back to the first Highlights bullets, and without those to the raw commit
+list. The skill's `SKILL.md` has the style rules and a reference example.
+
+Preview the announcement text for any published tag without posting:
+
+```bash
+gh workflow run tweet-release.yml -f release_tag=vX.Y.Z -f dry_run=true
+gh workflow run discord-release.yml -f release_tag=vX.Y.Z -f dry_run=true
+```
+
+The composed text appears in the run's job summary.
+
+### Record the binary size change
+
+Before the version bump, measure the release binary of the previous release
+and of current `master`, then paste the `compare` table into
+`CHANGELOG-next.md` as a `## Binary size` section before Contributors, inside
+a `text` code block. `CHANGELOG-next.md` becomes the release body, so the table
+ships with the release. The table reports local builds of the two source
+revisions on one machine. It does not measure the published archives, which
+the release workflow builds per target with its pinned toolchain and target
+flags, so state the measuring target triple next to the table.
+
+`scripts/ci/binary_size_report.sh` runs on Linux or macOS and needs Python 3.11
+or newer. Its `measure` command builds the `neuro` binary of each `neuro`
+policy profile in `dev/ci/dependency-footprint.toml` with the `release` Cargo
+profile. For each policy profile the report records the binary's bytes,
+SHA-256, and path, the target triple, and the resolved features. The report
+also records the `release` Cargo profile settings from `Cargo.toml`, the Cargo
+and rustc versions, the build variables that change code generation
+(`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, the
+target's `RUSTFLAGS` and linker variables, and `NEURO_BUILD_ID`), the
+source revision with a worktree digest, and the `Cargo.lock` digest.
+
+Measure each side from its own clean checkout on the same machine and user
+account, and keep the reports outside both checkouts, because an untracked
+file inside a checkout marks its next measurement as dirty:
+
+```sh
+git worktree add ../neuro-vPREV vPREV
+./scripts/ci/binary_size_report.sh measure --repo-root ../neuro-vPREV \
+  --profile foundation --profile agent-runtime \
+  --profile root-default --profile standard-distribution \
+  --target-dir ../neuro-vPREV/target-size --output ../size-vPREV.json
+./scripts/ci/binary_size_report.sh measure \
+  --profile foundation --profile agent-runtime \
+  --profile root-default --profile standard-distribution \
+  --target-dir target-size --output ../size-next.json
+./scripts/ci/binary_size_report.sh compare ../size-vPREV.json ../size-next.json \
+  --output ../size-compare.json
+```
+
+These commands measure the four policy profiles that describe what users run:
+`foundation` (`--no-default-features`), `agent-runtime`, `root-default` (the
+Cargo defaults a source build gets), and `standard-distribution` (the feature
+set of the release archives). Without `--profile`, `measure` builds every
+`neuro` policy profile, including `ci-all` and `hardware-probe`, which are
+CI and hardware aggregates rather than shipped builds. Pass `--target <triple>`
+to build for another target. Without it, `measure` resolves the
+`standard-distribution` features for the host triple, so the per-target
+exclusions in `Cargo.toml` apply as they do for that target's release
+archive.
+
+`compare` prints the table, headed by each side's revision and whether it was
+dirty, and writes the JSON result to the file named by `--output`, or to
+stdout without it.
+
+The binary embeds registry source paths under `CARGO_HOME` and a build stamp
+from `git describe` or `NEURO_BUILD_ID`. The same source measured on
+another machine or user account can therefore produce different bytes, and
+`compare` cannot detect such a pair. Other inputs change the binary without
+being recorded either: C compiler variables such as `CC` and `CFLAGS`, the
+macOS SDK and deployment target, and Cargo settings in a user-level
+`~/.cargo/config.toml`. Measure both sides on the same machine and user
+account, from the same shell environment.
+
+`measure` refuses to start a build when `RUSTC` or `CARGO_BUILD_RUSTC` is set,
+when a `CARGO_PROFILE_RELEASE_*` variable overrides the `release` Cargo
+profile, when a selected policy profile does not build the `neuro`
+package, or when a policy profile's target directory is inside the checkout
+but not ignored by Git. After each build it refuses a binary that Cargo reports
+at a different path than expected, for example when `CARGO_BUILD_TARGET` or a
+`build.target` setting applies without `--target`. `compare` refuses reports
+that differ in Cargo or rustc version, host, target, `release` Cargo profile
+settings, recorded build variables, policy, or set of policy profiles. A policy
+profile whose resolved features or binary path changed between the reports is
+listed as not comparable, with its added and removed features, instead of
+getting a delta.
+
+Each policy profile builds in its own target directory,
+`<target-dir>/<profile-id>`, which repeats the dependency build per policy
+profile. On macOS arm64 these directories took 0.8 GB for `foundation`,
+1.2 GB for `agent-runtime`, 1.4 GB for `root-default`, and 2.5 GB for
+`standard-distribution`. The first build of a policy profile is a full
+fat-LTO release build that takes several minutes; a repeat run on unchanged
+sources finishes without rebuilding. Clean up when the table is in the
+changelog:
+
+```sh
+rm -rf target-size
+git worktree remove ../neuro-vPREV
+```
+
+For the full target matrix, the job summary of the Cross-Platform Build
+workflow lists each binary's bytes and SHA-256.
+
 ---
 
 ## Step 2: Bump and merge the version PR
@@ -54,20 +165,38 @@ Bump `workspace.package.version` in the workspace `Cargo.toml`, then run the two
 #### sh
 
 ```sh
-./scripts/release/bump-version.sh    # version from Cargo.toml
+./scripts/release/bump-version.sh --release    # version from Cargo.toml
 ```
 
 </div>
 
 This updates README badges, the Tauri config, and workflow description
 examples, then regenerates every spec-driven install surface via
-`cargo generate installers`: setup.bat, `dist/aur/PKGBUILD`,
-`dist/scoop/neuro.json`, `flake.nix`, the Dockerfile/Containerfile feature
-sets, and `dev/ci/docker-tags.toml`. Those surfaces derive their version and
-feature lists from the canonical install spec (`Cargo.toml` plus
-`[package.metadata.neuro]`), so the bump keeps them in step automatically;
-never hand-edit a generated region. This script also refreshes the Nix git
-dependency hashes (`nix/hashes.json`) via `scripts/dev/refresh-nix-hashes.sh`.
+`cargo generate installers`: install.sh, setup.bat, `dist/aur/PKGBUILD`,
+`dist/aur/.SRCINFO`, `dist/scoop/neuro.json`, `flake.nix`, the Dockerfile/Containerfile feature
+sets, `dev/ci/docker-tags.toml`, `docs/book/src/_snippets/install.md`, the Unix
+fast-path blocks in README/platform docs, and the Windows prebuilt block in
+`docs/book/src/setup/windows.md`.
+Version, feature, and application-packaging values come from `Cargo.toml` and
+`[package.metadata.neuro]`; the four stable installation routes come from
+typed contracts in `xtask/src/generate/spec.rs`. The bump keeps these surfaces
+in step automatically, so never hand-edit a generated region. Live release
+availability remains hand-authored and is not inferred by the generator. This
+script also refreshes the Nix git dependency hashes (`nix/hashes.json`) via
+`scripts/dev/refresh-nix-hashes.sh`.
+
+Release mode requires `cargo`, `jq`, `nix-prefetch-git`, `perl`, `sha256sum`,
+Python 3.11+ with `tomllib`, Bash 4+ on `PATH`, the lockfile, and the Nix
+refresh script before it edits files. On macOS, install a modern Bash and put
+it ahead of `/bin/bash` on `PATH` for the Nix refresher. It stops if
+lockfile resolution, Nix hashes, or installer generation fails. A failure can
+leave earlier edits in the worktree: inspect them and rerun after fixing the
+reported prerequisite. Do not commit an incomplete bump. Without `--release`,
+the script retains its best-effort behavior for local preparation.
+
+The tag-cut helper, `scripts/release/cut_release_tag.sh`, also uses release
+mode. A preparation failure stops it before committing, fetching, tagging,
+or pushing; the ordinary local mode is not a tag-cut fallback.
 
 ### Refresh and pin translations
 
@@ -117,15 +246,13 @@ chore: bump version to vX.Y.Z
 
 If the PR also changes `[workspace.package] rust-version` or pinned Rust toolchains, treat it as a compatibility change, not just release plumbing. The PR should name the new MSRV, explain the source-build upgrade path, and show that CI, Docker, installer, and generated surfaces agree on the new floor before merge.
 
-Open a PR. Label it `type:ci`, `size:XS`, and any path labels the PR labeler
-adds. If the PR raises a toolchain floor, also apply `risk:high` and route it
-through lane D. Get one maintainer review. Merge when CI is green. The **Installer Drift**
-gate in CI fails the PR if a generated surface is out of sync with the spec, so
-a missed regeneration cannot land. The
-**Validate Translations Pin** gate resolves the submodule at the pinned commit
-and validates catalogue format and msgid parity, so a bad pin cannot land
-either. See [Docs & Translations](../maintainers/docs-and-translations.md#filling-doc-translations-gettext)
-for translation pipeline details.
+Open a PR. Label it `type:ci`, `size:XS`, and any path labels the PR labeler adds. If the PR raises a toolchain floor, also apply `risk:high` and route it through lane D.
+
+Two independent Core Team approvals are the default. Toolchain-floor and release changes may be considered under the [expedited second-review lane](./pr-workflow.md#expedited-second-review-lane) only with its complete evidence and an explicit justification for this normally two-review category. A timeout never clears an unresolved compatibility or release-safety concern. Merge only when required CI is green.
+
+The **Installer Drift** gate in CI fails the PR if a generated surface is out of sync with the spec, so a missed regeneration cannot land. The **Validate Translations Pin** gate resolves the submodule at the pinned commit and validates catalogue format and msgid parity, so a bad pin cannot land either. See [Docs & Translations](../maintainers/docs-and-translations.md#filling-doc-translations-gettext) for translation pipeline details.
+
+The **crates.io Package Preflight** gate runs whenever a PR changes `[workspace.package] version` to a stable `X.Y.Z`. It packages every crate in the release set and compiles each one from its own tarball, with no registry token, so a bump whose crates cannot publish cannot merge. Expect it to add about half an hour to the bump PR. It also runs again in the merge queue. If it fails, read the Preflight step first. A packaging or compile error is real and must be fixed in the bump PR. A crates.io API error, an npm install failure, or a runner timeout is infrastructure. Re-run only the failed jobs rather than pushing again. If the outage persists, keep the bump unmerged until required CI is green. The release run independently repeats the same preflight before the GitHub Release.
 
 **Confirm the merge landed correctly:**
 
@@ -186,6 +313,17 @@ real `GITHUB_TOKEN` to every workflow run:
    ```
 
    </div>
+
+   Artifact-producing jobs need an `act` artifact-service protocol that
+   `actions/upload-artifact` v7 and `actions/download-artifact` v8 require,
+   and **no currently released version of `act` implements it** (checked
+   through the latest release as of this writing). The helper preflights the
+   installed `act` version before starting a job that uses the pinned
+   artifact actions and fails closed: it will not attempt the job on an
+   unverified version. Until a compatible `act` release ships and is
+   verified against a real artifact round-trip, use the GitHub-hosted
+   fallback below for any artifact-producing or artifact-consuming job; that
+   is the recommended path today, not a rare exception.
 
 3. Install Docker Engine or Docker Desktop from
    <https://docs.docker.com/engine/install/>. On Linux, add yourself to
@@ -250,6 +388,40 @@ value never lands in argv), and sets `--artifact-server-path` so
 jobs. All of that is plain `act` underneath; the script just removes
 the flag soup.
 
+Before any artifact-producing or artifact-consuming job starts, the helper
+checks the resolved standalone `act` or `gh act` version against an internal
+compatibility threshold (`act` >= an unreachable sentinel, currently
+`999.0.0`). That threshold is **not** a version to go install; no released
+`act` version satisfies it, and it only moves to a real, specific version
+once a real artifact round-trip has been verified against that release. Every
+currently released `act` version fails the preflight before the build starts
+and points to GitHub-hosted Actions; do not downgrade the pinned artifact
+actions to make a local runner pass.
+
+For `--all`, compatibility is checked across the complete selected job set
+before the first job starts. If any selected job needs the artifact service,
+the sweep fails closed (no currently released `act` clears the threshold) and
+exits without running a partial subset. `--all --no-allowlist` follows the
+same compatibility policy.
+
+Local artifact preflight failures are expected on every currently released
+`act`, not an occasional hiccup. Push the exact commit to GitHub and use the
+hosted workflow as the validation fallback for artifact-bearing jobs. The
+read-only cross-platform build can be dispatched safely and watched from the
+CLI:
+
+```sh
+gh workflow run cross-platform-build-manual.yml --ref <validation-branch>
+gh run list --workflow cross-platform-build-manual.yml --branch <validation-branch> --limit 1
+gh run watch <run-id> --exit-status
+```
+
+Do not trigger `release-stable-manual.yml` early as a dry-run substitute: that
+workflow publishes after its environment approvals. Record the local artifact
+jobs as skipped because of the version policy, use the hosted cross-platform
+build for the artifact round trip, and leave the protected stable-release run
+for Step 4.
+
 ### `--all` only runs jobs on a dry-run-safe allowlist
 
 `act` does **not** honor GitHub's environment-protection gates. With
@@ -269,6 +441,7 @@ Everything else is skipped with a logged reason:
 ```
 ==> skip release-stable-manual:publish (not on dry-run-safe allowlist)
 ==> skip release-stable-manual:docker (not on dry-run-safe allowlist)
+==> skip release-stable-manual:crates (not on dry-run-safe allowlist)
 ==> skip release-stable-manual:redeploy-website (not on dry-run-safe allowlist)
 ==> skip docs-deploy:deploy (not on dry-run-safe allowlist)
 ==> skip daily-audit:advisories (not on dry-run-safe allowlist)
@@ -301,7 +474,7 @@ not real defects:
 
 - Jobs that depend on a real release tag (`publish` creating a GitHub
   Release).
-- Environment-gated jobs (`publish`, `docker`): the
+- Environment-gated jobs (`publish`, `docker`, and the crates publisher): the
   approval UI doesn't exist locally.
 - OIDC-based federated identity tokens.
 
@@ -335,15 +508,23 @@ re-trigger. Do not try to work around it.
 
 ## Step 5: Approve the environment gates
 
-Two jobs are gated by GitHub environment protection rules. When each becomes
+Three jobs are gated by GitHub environment protection rules. When each becomes
 pending you will see a **"Waiting for review"** banner in the workflow run.
 
-Approve both when they appear:
+Approve all three when they appear. The `github-releases` gate appears only
+after the tokenless crates.io preflight, `Preflight crates.io Workspace`, has
+packaged and compiled every crate, and after every `Plugin Smoke <target>` leg
+has installed and executed a plugin from the archive built for that target.
+The preflight runs beside the binary builds and the smoke legs right after
+them, so a release whose crates cannot publish, or whose archives cannot run a
+plugin, stops before the GitHub Release becomes public. The
+later `crates-io` job uploads what that preflight verified without repeating it:
 
 | Environment | Job | What it does |
 |---|---|---|
 | `github-releases` | `publish` | Creates the GitHub Release and uploads assets |
 | `docker` | `docker` | Pushes images to GHCR |
+| `crates-io` | `crates / Publish to crates.io` | Publishes the verified 23-crate workspace in dependency order |
 
 If you miss the approval window and a job times out, re-run only the failed
 job from the workflow run page; you do not need to restart from scratch.
@@ -362,7 +543,9 @@ Once `publish` completes, confirm:
 [ ] Exactly one neuro-vX.Y.Z-verification.tar.gz asset is present
 [ ] No loose *.bundle, *.attestation.jsonl, or *.intoto.jsonl assets are present
 [ ] At least one binary archive is downloadable (spot-check linux x86_64)
+[ ] Every Plugin Smoke leg is green; each step summary carries its check table
 [ ] Prebuilt Docker and generated Docker matrix jobs are green
+[ ] Release notes contain the binary size table from step 1
 ```
 
 `CHANGELOG-next.md` is intentionally left on `master` after the release: the
@@ -374,7 +557,7 @@ inside the stable release workflow. You do not need a separate Docker check if
 all release jobs are green. If a maintainer instead starts the release by
 pushing a `vX.Y.Z` tag, Docker Publish starts as a separate tag-triggered run;
 confirm that sibling run is green before treating container publication as
-complete. Scoop and AUR need separate attention only when their jobs show red.
+complete. crates.io, Scoop, and AUR need separate attention only when their jobs show red.
 Homebrew Core is external to this workflow; its
 [autobump service](https://docs.brew.sh/Autobump) checks eligible formulae on
 its own schedule.
@@ -416,11 +599,45 @@ recreate `gh-pages` or change the supported-version window.
 ### What happens automatically
 
 - The `deploy-docs` job dispatches a build that lands in `/vX.Y.Z/`.
-- "Stable" is a pointer, not a copy. The release tag deploy (e.g., `v0.8.0`) is what builds and publishes that version's docs directory. `bump-version.sh` writes the released version to `docs/book/stable-version.txt`; landing that change on master refreshes the stable metadata only. The master deploy does not rebuild or republish the release tag's docs; it copies `stable-version.txt` to the `gh-pages` root and regenerates the root `/` redirect and the version-selector's "Stable (latest release)" entry so both resolve to that release's already-published version dir. The deploy fails loudly if the named version dir is not present on `gh-pages`. There is no duplicate `/stable/` tree.
-- **Ordering matters:** the tag deploy must land `/vX.Y.Z/` on `gh-pages` *before* a master deploy can flip the stable pointer to it. In the normal release sequence the version-bump PR merges first (Step 2), so its `master` docs deploy typically runs *before* `Release Stable` creates and deploys the tag. That earlier master deploy finds `/vX.Y.Z/` absent and deliberately retains the previous pointer; the flip is deferred (see the deferred-flip logic in `docs-deploy.yml`). The `deploy-docs` job then creates `/vX.Y.Z/`, and the flip publishes on the *next* master deploy after the dir is live. Note that `deploy-docs` only dispatches the tag build and does not wait for it: a green `deploy-docs` job means the dispatch was accepted, not that the docs run finished. After `/vX.Y.Z/` is live, dispatch `docs-deploy.yml` with `tag=master` to publish the stable-pointer flip (and confirm the dispatched runs actually succeeded in the Actions tab).
-- `gh-pages` is ephemeral: every deploy force-pushes a single orphan commit (no accumulating history) and enforces retention via `DOCS_KEEP_VERSIONS` (master plus the newest N final releases; pre-releases and older finals are pruned). This keeps clone size bounded.
+- "Stable" is a pointer to the release's existing docs directory. `bump-version.sh` writes `docs/book/stable-version.txt`; only a master run publishes that pointer to `gh-pages` and refreshes the root redirect and version selector. A normal master deploy builds development docs and shared assets as well. There is no duplicate `/stable/` tree.
+- **Ordering matters:** the version-bump master deploy usually precedes the release tag deploy. It retains the previous live pointer until `/vX.Y.Z/` exists. The release's `deploy-docs` job only dispatches the tag build: a green dispatch job does not prove the docs build finished. Once that run succeeds, use the promotion mode below to publish the stable pointer without another full master build.
+- `gh-pages` is ephemeral: publication replaces it with a single orphan commit. Normal builds enforce retention via `DOCS_KEEP_VERSIONS` (master, the stable pointer target, and the newest N final releases). Promotion preserves all existing version directories.
 - The `_shared/` directory (containing UI CSS, JS, and favicons) is updated from the build so the theme cascades to all deployed versions.
 - Translated locales (`es`, `fr`, `ja`, `zh-CN`) render from the `docs/book/po` submodule, which the deploy resolves via `submodules: recursive` at whatever commit the deployed ref pins. That pin is set during the version bump; see [Step 2](#step-2-bump-and-merge-the-version-pr) for the refresh, tag, and pin procedure. English needs no submodule.
+
+### Promote an already deployed release
+
+Dispatch **Deploy mdBook docs to Pages** from branch **master**, set **mode** to
+`promote-stable`, and set **tag** to the exact final tag, for example `v0.8.5`.
+The default `build` mode retains the normal build behavior.
+
+Promotion updates `stable-version.txt`, `index.html`, `versions.json`, and the
+root `llms.txt` / `llms-full.txt` pair at the site root. That pair mirrors the
+promoted release's English copy, and is withdrawn when the release doesn't carry
+both files, so the fixed LLM URLs always describe the release `/` redirects to.
+It installs no Rust or mdBook tools and preserves every locale, the API
+reference, shared chrome, and retention state. The workflow's existing
+`gh-pages` concurrency group serializes both modes; promotion also uses an exact
+push lease so it cannot replace a site changed by another writer.
+
+The helper requires the dispatch commit to remain protected master's current
+head, its committed pointer to match the requested tag, and GitHub Latest to name
+that same public final release. It resolves the tag to a commit and compares it
+with the deployed version's `.docs-source-commit` receipt. Every locale listed in
+that release's `locales.toml` must have a nonempty landing page. Missing or
+inconsistent metadata, API errors, prereleases, versions below the docs floor,
+and numeric version downgrades fail before publication. The live checks repeat
+immediately before the push. If master advances while the run waits, dispatch a
+fresh run. Repeating a successful promotion is safe.
+
+Deployments made before source receipts were introduced need one normal `build`
+dispatch for that release tag before promotion can verify their source. Do not
+create a receipt by hand. Promotion does not rewrite page-level canonical or
+language-alternate tags, or `sitemap.xml`; those SEO fields refresh on the next
+normal docs deploy. If an immediate SEO refresh is required, use a normal master
+build. A downgrade requires a separately reviewed manual rollback; this mode has
+no rollback override. Reverting the workflow change removes the manual mode but
+does not change the already published pointer.
 
 ### Bootstrapping `gh-pages`
 
@@ -470,17 +687,128 @@ policy instead.
 **validate failed: version mismatch:** The version bump PR was not merged, or
 you typed the wrong version. Fix the mismatch and re-trigger.
 
+**The crates.io preflight failed:** Nothing was published. The GitHub Release
+waits for this job, and the job holds no registry token. On a dispatched
+release the tag does not exist yet either. Fix the packaging problem on
+`master`, then dispatch Release Stable again for the same version. Run
+`scripts/release/publish-crates.sh` locally first to confirm the fix; without
+`--execute` it only packages and verifies.
+
+**A Plugin Smoke leg failed:** On a dispatched release nothing was published:
+the GitHub Release and the release workflow's own image pushes wait for every
+leg. A release started by a tag push also triggers Docker Publish on its own,
+and that run does not wait for the smoke, so check it as well. Open the leg's
+step summary: the
+report names the check that failed and quotes the command output, and the
+`plugin-smoke-<target>` artifact holds the same report. A failure at `plugin
+install` or at the tool result means the archive built for that target cannot
+run a plugin; fix it on `master` and dispatch Release Stable again. Rehearse
+the fix first with the Cross-Platform Build workflow, which runs the same legs
+against the binaries it builds. A failure that names the provider or the
+scratch directory is a runner problem: re-run only the failed leg. Re-run a
+timeout once as well; a repeat timeout is a defect, since a binary that hangs
+on plugin load times out the same way.
+
+**A build leg failed the binary size check:** The cap is 80 MiB, set as
+`BINARY_SIZE_HARD_LIMIT` on the `Check binary size` step of the build job.
+Measure the binary sizes with the Cross-Platform Build workflow before
+raising it, and record the per-target sizes in the pull request that does.
+
 **An environment gate timed out:** Re-run only the timed-out job. No need to
 restart the workflow.
 
 **A Scoop or AUR distribution job failed:** Each has a corresponding
 manually-triggerable sub-workflow. Re-run the specific one with `dry_run: true`
 first to confirm the fix, then `dry_run: false`. These are nice-to-have: a
-failed distribution job does not invalidate the release itself.
+failed distribution job does not invalidate the release itself. For Scoop
+credential failures, use Scoop Bucket Canary instead of treating a generic dry
+run as credential proof; the canary enables the fail-closed
+`credential_canary` path.
+
+**The crates.io publisher stopped after uploading some crates:** Do not bump the
+version or start a second release. crates.io versions cannot be replaced or
+deleted. Fix the failing crate at the same release commit, then re-run
+`Pub crates.io` for the same tag with `dry_run: false`; the publisher queries
+every `<crate>@<version>` first and skips versions that already landed. Read the
+Publish step for the last successful crate. If preflight failed, no upload was
+attempted and the problem is still reversible. If the publish job reports that
+`web/dist` does not match the bundle preflight verified, or that the tag does
+not resolve to the release commit, nothing was uploaded; dispatch
+`Pub crates.io` again so a fresh preflight rebuilds and re-verifies it.
+
+**The failure is in the publisher scripts, not the crates:** Both v0.8.5
+failures were of this kind. Do not move the tag and do not publish by hand. Fix
+the script on `master`, then dispatch `Pub crates.io` from `master` for the same
+tag. The crates are still packaged from the tag, but the scripts under
+`scripts/release/` come from `master`. The run summary shows both commits as
+`commit` and `release tooling`. The resolver accepts newer tooling only from a
+`master` commit that already contains the release commit, and only on a manual
+dispatch. A release run always uses the scripts it was tagged with.
+
+**The `scoop` job failed with `remote: Permission ... denied to <account>` (403):**
+A permissions problem, not a manifest problem: the bucket token is dead or
+under-scoped. Rotate the token per
+[Rotating `SCOOP_BUCKET_TOKEN`](./ci-and-actions.md#rotating-scoop_bucket_token),
+then dispatch Scoop Bucket Canary to confirm the fix without writing to the
+bucket. Rerun the Scoop publisher with `dry_run: false` and confirm the bucket
+landed the new version. Bucket-side Excavator recovery remains pending on
+`dimaneuron/scoop-neuro#1`, repository workflow write permission, and a
+maintainer smoke test; do not wait for it to repair a release until those steps
+are complete.
+
+**Weekly `Scoop Bucket Canary` went red:** The token has expired or lost write.
+Same rotation path. Fix it before the next release.
 
 **Homebrew Core is stale:** Homebrew is not a release-workflow job. Check the
 [Homebrew autobump status and documented manual bump
 path](https://docs.brew.sh/Autobump) instead of adding a repository fork token.
+
+**The AUR job failed with `The AUR is down due to maintenance`:** An upstream
+outage, not a credential problem. `AUR_SSH_KEY` is fine if the log shows a key
+fingerprint under `SSH key diagnostics` and the failure came from the server
+rather than from SSH. The publisher retries five times over roughly seven
+minutes, with a hard job timeout. Each attempt reclones the current package and
+stops instead of downgrading it if another run has already published a newer
+version. Reaching the maintenance error means the window outlasted the retry
+budget. Wait for `aur.archlinux.org` to come back, then re-dispatch Pub AUR Package at the
+release tag with `dry_run: true`, then `dry_run: false`. Confirm the result with
+`curl -fsS 'https://aur.archlinux.org/rpc/v5/info?arg%5B%5D=neurolabs'`, or
+just dispatch AUR Freshness Check. Skipping this leaves the AUR silently behind
+until the weekly check catches it.
+
+**The AUR is newer than a deliberately rolled-back stable release:** Verify the
+rollback tag and package contents. If the published package has a nonzero
+`epoch` that the rollback tag does not contain, do not re-dispatch the old tag:
+release metadata comes from the immutable tag, so default-branch edits cannot
+change that run. Instead, prepare a forward-numbered stable release containing
+the reverted code, add the matching `epoch=` assignment to
+`dist/aur/PKGBUILD`, run `cargo generate installers` to regenerate
+`dist/aur/.SRCINFO`, review both files, merge, and cut a new release tag. The
+freshness check remains red until that tag is published. Never use
+`allow_downgrade` to cross an epoch boundary. For a rollback within the same
+epoch, run the manual Pub AUR
+Package workflow once with `dry_run: true` to validate metadata generation and
+the target side of the version guard, then run it with `dry_run: false` and
+`allow_downgrade: true`. The non-dry-run guard additionally compares the fresh
+AUR clone. That override exists only on manual dispatch; the reusable interface
+does not declare the input and therefore cannot request it. Never use it to
+bypass malformed AUR metadata or an unexplained version mismatch.
+
+**Publishing stopped because package files differ at the same version:** The
+publisher intentionally refuses to replace different files at an existing
+`epoch:pkgver-pkgrel` tuple. Inspect the diff. An authorized AUR maintainer must
+either restore the canonical PKGBUILD and `.SRCINFO` generated from that release
+tag, or merge a corrected source change and ship it under a new stable release
+tag. Editing the default branch and re-dispatching the old tag cannot work,
+because the publisher reads metadata from the immutable tag.
+
+**Publishing reports a non-numeric or otherwise malformed current AUR
+version:** The automated publisher intentionally fails closed, and
+`allow_downgrade` cannot bypass malformed metadata. An authorized AUR maintainer
+must repair the package with a manual AUR push to a well-formed
+`epoch:pkgver-pkgrel`, verify it through the AUR RPC, and then re-dispatch the
+normal publisher. Do not weaken the guard to make malformed published state
+comparable.
 
 ---
 

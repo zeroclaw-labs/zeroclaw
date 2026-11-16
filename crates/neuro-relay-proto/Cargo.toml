@@ -1,0 +1,13 @@
+[package]
+name = "neuro-relay-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Wire protocol (neuro.relay.v1) for the Neuro nominated relay: control frames shared by the relay, the daemon-side bridge, and clients."
+publish = true
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

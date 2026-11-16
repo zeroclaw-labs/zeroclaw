@@ -18,12 +18,7 @@ On launch:
    `web/src/App.tsx`) sends first-time users — no agents yet, Quickstart never
    completed — to `/quickstart`. Returning users land on the dashboard.
 
-> The app looks for a gateway on `127.0.0.1:42617`: it reuses a running
-> daemon, or spawns `neuro daemon` itself (preferring a kernel bundled
-> next to the app executable, then `PATH` and the common install dirs — see
-> `src/daemon.rs::find_neuro_binary`). The self-contained installer below
-> bundles the kernel as a Tauri sidecar — the "full experience" distribution
-> from architecture RFC fnd-001, D5.
+> The app looks for a gateway on `127.0.0.1:42617`: it reuses a running daemon, or starts the discovered kernel with `neuro service run-desktop-daemon --port 42617` (preferring a kernel bundled next to the app executable, then `PATH` and the common install dirs — see `src/daemon.rs::find_neuro_binary`). Before launch, Desktop verifies that the kernel accepts this supervisor command. An externally installed kernel must therefore support the Desktop supervisor command; an older unsupported kernel produces an actionable startup error instead of falling back to an uncaptured daemon. The self-contained installer below bundles the matching kernel as a Tauri sidecar — the "full experience" distribution from architecture RFC fnd-001, D5.
 >
 > **Run `neuro daemon`, not `neuro gateway start`.** Both serve the
 > dashboard on 42617, but only the daemon attaches the supervisor that powers
@@ -31,6 +26,8 @@ On launch:
 > a standalone `gateway start` has no supervisor and returns
 > `503 "no daemon supervisor — running as standalone gateway"`, so the new agent
 > won't go live until the process is restarted. The daemon hot-reloads instead.
+
+The desktop supervisor writes combined daemon stdout and stderr to `<config-dir>/logs/neuro-desktop-daemon.log`, where `<config-dir>` follows canonical config resolution precedence: `NEURO_CONFIG_DIR`, then `NEURO_DATA_DIR`, then deprecated `NEURO_WORKSPACE`, then Homebrew/default resolution. The capture is capped at 8 MiB and retains the newest tail when the cap is crossed.
 
 ## Self-contained build (bundled kernel)
 
@@ -107,6 +104,16 @@ open /Applications/Neuro.app
   normal dashboard, not the Quickstart.
 - Quit from the tray → relaunch → splash → dashboard again (tray icon persists
   in the menu bar).
+- Close the dashboard window: the app keeps running in the tray. Clicking the
+  tray icon, choosing **Show Dashboard** or **Agent Chat**, or launching the
+  app again brings the same window back, restored if it was minimized and
+  without reloading the page.
+- Close the splash before the dashboard opens: the same routes reopen the
+  splash, which shows any startup error again (such as a missing `neuro`
+  binary) and hands off to the dashboard once the gateway is healthy.
+- **Quit Neuro** in the tray menu ends the app and removes the tray icon. A
+  daemon the app started keeps running, and the next launch reuses it.
+- Inspect `<config-dir>/logs/neuro-desktop-daemon.log` after startup to verify combined stdout/stderr capture; the file stays at or below 8 MiB and keeps the newest tail during continuous output.
 
 ### Native command boundary
 
@@ -119,6 +126,8 @@ ACL design.
 
 The app builds and runs the same splash → gateway → Quickstart flow. Bundle
 targets are unchanged (`.deb`/`.AppImage` on Linux, `.exe`/`.msi` on Windows).
+The window checks above apply on both. Linux tray icons report no clicks, so
+use the tray menu there.
 Screen capture and AppleScript capabilities remain macOS-only; the other
 platforms register stubs that return an unsupported-platform error.
 
@@ -136,5 +145,5 @@ cargo tauri build          # native build on each platform
 ```yaml
 # Suggested when #6501 lands — run all three at minimum on cargo check
 matrix:
-  os: [macos-14, ubuntu-22.04, windows-2022]
+  os: [macos-15, ubuntu-22.04, windows-2022]
 ```

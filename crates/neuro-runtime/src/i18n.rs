@@ -11,12 +11,14 @@ static CLI_STRINGS: OnceLock<HashMap<String, String>> = OnceLock::new();
 static CLI_FTL_SOURCES: OnceLock<CliFtlSources> = OnceLock::new();
 static LOCALE: OnceLock<String> = OnceLock::new();
 
-/// The canonical locale registry, embedded from repo-root `locales.toml` at
-/// compile time. Parsed once into a `'static` list so callers (e.g. the RPC
-/// `locales/list` handler) get a long-lived reference with no runtime file I/O.
+/// The canonical locale registry. Repo-root `locales.toml` remains the single
+/// place a locale is added; `cargo generate installers runtime-locales` renders
+/// it into `generated_locales.rs` inside this crate, and CI fails on drift.
+///
+/// This used to be `include_str!("../../../locales.toml")`. That reaches outside
+/// the crate directory, and `cargo package` copies only the package directory,
+/// so the read made this crate unpublishable.
 static AVAILABLE_LOCALES: OnceLock<Vec<LocaleOption>> = OnceLock::new();
-
-const LOCALES_TOML: &str = include_str!("../../../locales.toml");
 
 /// One selectable locale: its `code` (e.g. `ja`) and display `label`
 /// (e.g. `日本語`).
@@ -31,24 +33,13 @@ pub struct LocaleOption {
 pub fn available_locales() -> &'static [LocaleOption] {
     AVAILABLE_LOCALES
         .get_or_init(|| {
-            let table: toml::Value =
-                toml::from_str(LOCALES_TOML).expect("embedded locales.toml is valid TOML");
-            table
-                .get("locale")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|e| {
-                            let code = e.get("code").and_then(|v| v.as_str())?;
-                            let label = e.get("label").and_then(|v| v.as_str())?;
-                            Some(LocaleOption {
-                                code: code.to_string(),
-                                label: label.to_string(),
-                            })
-                        })
-                        .collect()
+            crate::generated_locales::AVAILABLE_LOCALES
+                .iter()
+                .map(|o| LocaleOption {
+                    code: o.code.to_string(),
+                    label: o.label.to_string(),
                 })
-                .unwrap_or_default()
+                .collect()
         })
         .as_slice()
 }
@@ -113,6 +104,23 @@ pub(crate) fn get_english_cli_string_with_args(key: &str, args: &[(&str, &str)])
     format_cli_string_with_args(&english, key, args).unwrap_or_else(|| missing_cli_string(key))
 }
 
+/// Render a key from a caller-supplied disk override without changing the
+/// process-global locale. This keeps locale-sensitive boundary tests isolated.
+#[cfg(test)]
+pub(crate) fn get_disk_override_cli_string_for_test(
+    locale: &str,
+    disk_ftl: &str,
+    key: &str,
+    args: &[(&str, &str)],
+) -> String {
+    let sources = CliFtlSources {
+        locale: locale.to_string(),
+        disk: Some(disk_ftl.to_string()),
+        builtin: builtin_cli_ftl_source(locale),
+    };
+    format_cli_string_with_args(&sources, key, args).unwrap_or_else(|| missing_cli_string(key))
+}
+
 fn missing_cli_string(key: &str) -> String {
     ::neuro_log::record!(
         WARN,
@@ -135,13 +143,24 @@ fn load_descriptions(locale: &str) -> HashMap<String, String> {
 }
 
 fn load_cli_strings(locale: &str) -> HashMap<String, String> {
+    let disk = (locale != "en")
+        .then(|| load_ftl_from_disk(locale, "cli.ftl"))
+        .flatten();
+    load_cli_strings_from_sources(locale, builtin_cli_ftl_source(locale), disk.as_deref())
+}
+
+fn load_cli_strings_from_sources(
+    locale: &str,
+    builtin: Option<&str>,
+    disk: Option<&str>,
+) -> HashMap<String, String> {
     let mut map = format_ftl_messages(include_str!("../locales/en/cli.ftl"), "en");
     if locale != "en" {
-        if let Some(locale_ftl) = builtin_cli_ftl_source(locale) {
+        if let Some(locale_ftl) = builtin {
             map.extend(format_ftl_messages(locale_ftl, locale));
         }
-        if let Some(locale_ftl) = load_ftl_from_disk(locale, "cli.ftl") {
-            map.extend(format_ftl_messages(&locale_ftl, locale));
+        if let Some(locale_ftl) = disk {
+            map.extend(format_ftl_messages(locale_ftl, locale));
         }
     }
     map
@@ -190,7 +209,12 @@ fn format_cli_string_with_args(
 fn format_ftl_messages(ftl_source: &str, locale: &str) -> HashMap<String, String> {
     let resource =
         FluentResource::try_new(ftl_source.to_string()).unwrap_or_else(|(resource, _)| resource);
-    let language_identifier = locale.parse().unwrap_or_else(|_| "en".parse().unwrap());
+    let language_identifier = match locale.parse() {
+        Ok(identifier) => identifier,
+        Err(_) => "en"
+            .parse()
+            .expect("static English Fluent locale must parse"),
+    };
     let mut bundle = FluentBundle::new(vec![language_identifier]);
     bundle.set_use_isolating(false);
     let _ = bundle.add_resource(resource);
@@ -223,7 +247,12 @@ fn format_ftl_message(
 ) -> Option<String> {
     let resource =
         FluentResource::try_new(ftl_source.to_string()).unwrap_or_else(|(resource, _)| resource);
-    let language_identifier = locale.parse().unwrap_or_else(|_| "en".parse().unwrap());
+    let language_identifier = match locale.parse() {
+        Ok(identifier) => identifier,
+        Err(_) => "en"
+            .parse()
+            .expect("static English Fluent locale must parse"),
+    };
     let mut bundle = FluentBundle::new(vec![language_identifier]);
     bundle.set_use_isolating(false);
     let _ = bundle.add_resource(resource);
@@ -381,6 +410,160 @@ mod tests {
     }
 
     #[test]
+    fn executable_degraded_guidance_falls_back_past_stale_translated_catalog() {
+        let stale_disk =
+            "cli-config-section-degraded = advertencia: Ejecuta `neuro config migrate`.\n";
+        let executable = "/opt/neuro/bin/neuro";
+
+        let rendered = get_disk_override_cli_string_for_test(
+            "es",
+            stale_disk,
+            "cli-config-section-degraded-executable",
+            &[
+                ("section", "risk_profiles"),
+                ("path", "/tmp/config.toml"),
+                ("executable", executable),
+            ],
+        );
+
+        assert!(rendered.contains(executable));
+        assert!(rendered.contains("config migrate"));
+        assert!(!rendered.contains("`neuro config migrate`"));
+    }
+
+    #[test]
+    fn paircode_cli_strings_format_in_every_builtin_locale() {
+        let endpoint = "gateway.example:49001";
+        let cases = [
+            ("cli-pairing-fetch-failed", &[("endpoint", endpoint)][..]),
+            ("cli-pairing-no-code", &[][..]),
+            ("cli-pairing-requests-accepted", &[][..]),
+            ("cli-pairing-enable-config", &[][..]),
+            ("cli-pairing-show-only", &[][..]),
+            ("cli-pairing-pair-another", &[][..]),
+            ("cli-pairing-revoke-replace", &[][..]),
+            ("cli-pairing-new-code-unavailable", &[][..]),
+            ("cli-pairing-retry-or-rotate", &[][..]),
+            ("cli-pairing-rotate-no-code", &[][..]),
+            ("cli-pairing-check-enabled", &[][..]),
+            ("cli-pairing-inspect", &[][..]),
+        ];
+        let locales = [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ];
+
+        for (source, locale) in locales {
+            for (key, args) in cases {
+                let value = format_ftl_message(source, locale, key, args)
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                assert!(!value.trim().is_empty(), "{key} is empty in {locale}");
+            }
+        }
+
+        assert_eq!(
+            format_ftl_message(
+                include_str!("../locales/en/cli.ftl"),
+                "en",
+                "cli-pairing-fetch-failed",
+                &[("endpoint", endpoint)],
+            )
+            .as_deref(),
+            Some("❌ Failed to fetch pairing code from gateway at gateway.example:49001")
+        );
+        let spanish_fetch = format_ftl_message(
+            include_str!("../locales/es/cli.ftl"),
+            "es",
+            "cli-pairing-fetch-failed",
+            &[("endpoint", endpoint)],
+        )
+        .expect("Spanish paircode fetch failure should format");
+        assert!(spanish_fetch.contains(endpoint));
+    }
+
+    #[test]
+    fn lifecycle_progress_strings_exist_in_every_builtin_locale() {
+        let keys = [
+            "channel-runtime-progress-received",
+            "channel-runtime-progress-planning",
+            "channel-runtime-progress-waiting-on-model",
+            "channel-runtime-progress-running-tool",
+            "channel-runtime-progress-compacting-context",
+            "channel-runtime-progress-finalizing-response",
+        ];
+        for (source, locale) in [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            for key in keys {
+                let value = format_ftl_message(source, locale, key, &[])
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                assert!(!value.trim().is_empty(), "{key} is empty in {locale}");
+            }
+        }
+    }
+
+    #[test]
+    fn status_cli_strings_format_dynamic_entries() {
+        let keys = [
+            (
+                "cli-status-agent-risk-profile",
+                &[("alias", "ops"), ("level", "High")][..],
+                ["ops=High"].as_slice(),
+            ),
+            (
+                "cli-status-agent-no-risk-profile-summary",
+                &[("alias", "ops")][..],
+                ["ops", "risk_profile"].as_slice(),
+            ),
+            (
+                "cli-status-web-ui-found",
+                &[("path", "/srv/neuro/web/dist")][..],
+                ["Web UI", "/srv/neuro/web/dist"].as_slice(),
+            ),
+            ("cli-status-web-ui-missing", &[][..], ["Web UI"].as_slice()),
+            (
+                "cli-status-channel-configured",
+                &[("status", "configured")][..],
+                ["✅ configured"].as_slice(),
+            ),
+            (
+                "cli-status-channel-not-configured",
+                &[("status", "not configured")][..],
+                ["❌ not configured"].as_slice(),
+            ),
+        ];
+
+        for locale in available_locales() {
+            let sources = load_cli_ftl_sources(locale.code.as_str());
+            for (key, args, expected_parts) in keys {
+                let value = format_cli_string_with_args(&sources, key, args)
+                    .unwrap_or_else(|| panic!("{key} should format in {}", locale.code));
+                for expected_part in expected_parts {
+                    assert!(
+                        value.contains(expected_part),
+                        "{} in {} should contain {expected_part:?}, got {value:?}",
+                        key,
+                        locale.code
+                    );
+                }
+                assert!(
+                    !value.contains('{'),
+                    "{} in {} should not leak a missing Fluent placeholder: {value:?}",
+                    key,
+                    locale.code
+                );
+            }
+        }
+    }
+
+    #[test]
     fn zh_cn_wechat_translations_preserve_machine_facing_tokens() {
         let zh_cn = include_str!("../locales/zh-CN/cli.ftl");
         let bind = format_ftl_message(
@@ -440,6 +623,259 @@ mod tests {
         .expect("missing disk key should fall back to built-in zh-CN");
         assert!(built_in.contains("123456"));
         assert!(built_in.contains("需要绑定"));
+    }
+
+    #[test]
+    fn quickstart_terminal_size_errors_format_from_english_fluent() {
+        let width_message = get_english_cli_string_with_args(
+            "cli-quickstart-terminal-too-narrow",
+            &[("min_width", "3"), ("width", "2")],
+        );
+        assert_eq!(
+            width_message,
+            "Quickstart needs a terminal at least 3 columns wide; the current terminal is 2 columns. Widen the terminal and try again."
+        );
+
+        let height_message = get_english_cli_string_with_args(
+            "cli-quickstart-terminal-too-short",
+            &[("height", "8"), ("min_height", "9")],
+        );
+        assert_eq!(
+            height_message,
+            "Quickstart needs a terminal at least 9 rows tall; the current terminal is 8 rows. Make the terminal taller and try again."
+        );
+
+        let resized_message = get_english_cli_string_with_args(
+            "cli-quickstart-terminal-resized",
+            &[
+                ("initial_width", "40"),
+                ("initial_height", "9"),
+                ("current_width", "4"),
+                ("current_height", "9"),
+            ],
+        );
+        assert_eq!(
+            resized_message,
+            "The terminal changed from 40x9 to 4x9 while the Quickstart checklist was open. Reopen the checklist to continue."
+        );
+
+        assert_eq!(
+            get_english_cli_string_with_args("cli-quickstart-empty-checklist", &[]),
+            "Quickstart cannot open an empty checklist."
+        );
+    }
+
+    #[test]
+    fn quickstart_terminal_geometry_errors_are_defined_in_every_locale() {
+        // The checklist fails closed when `Term::size_checked()` returns None.
+        // That path is only reachable through this key, so a locale missing it
+        // would render the raw `{key}` placeholder to the user at exactly the
+        // moment we are refusing to draw an unverifiable menu.
+        let cases = [
+            ("cli-quickstart-terminal-size-unknown", vec![]),
+            (
+                "cli-quickstart-terminal-too-narrow",
+                vec![("min_width", "20"), ("width", "19")],
+            ),
+            (
+                "cli-quickstart-terminal-too-short",
+                vec![("min_height", "9"), ("height", "8")],
+            ),
+            (
+                "cli-quickstart-terminal-resized",
+                vec![
+                    ("initial_width", "80"),
+                    ("initial_height", "20"),
+                    ("current_width", "40"),
+                    ("current_height", "20"),
+                ],
+            ),
+            ("cli-quickstart-empty-checklist", vec![]),
+        ];
+        for locale in available_locales() {
+            let source = if locale.code == "en" {
+                include_str!("../locales/en/cli.ftl")
+            } else {
+                builtin_cli_ftl_source(&locale.code)
+                    .unwrap_or_else(|| panic!("{} must have a built-in CLI catalogue", locale.code))
+            };
+            for (key, args) in &cases {
+                let message = format_ftl_message(source, &locale.code, key, args)
+                    .unwrap_or_else(|| panic!("{}: {key} should be defined", locale.code));
+                assert!(
+                    !message.trim().is_empty(),
+                    "{}: {key} should not be empty",
+                    locale.code
+                );
+                assert!(
+                    !message.contains('{'),
+                    "{}: {key} should interpolate every argument; got {message:?}",
+                    locale.code
+                );
+            }
+        }
+
+        assert_eq!(
+            get_english_cli_string_with_args("cli-quickstart-terminal-size-unknown", &[]),
+            "Quickstart could not determine the terminal size, so it cannot verify the checklist fits. Run it from a terminal that reports its dimensions, or use `neuro config set <path> <value>` for headless configuration."
+        );
+    }
+
+    #[test]
+    fn telegram_command_menu_descriptions_are_translated_per_locale() {
+        // Pin the exact English wording as an independent oracle: the
+        // telegram.rs tests now resolve their expectations through this same
+        // catalog, so they can no longer catch an accidental change to the
+        // English text. This literal comparison can.
+        let keys = [
+            (
+                "channel-telegram-cmd-new-desc",
+                "Start a new conversation session",
+            ),
+            (
+                "channel-telegram-cmd-clear-desc",
+                "Clear this conversation session",
+            ),
+            (
+                "channel-telegram-cmd-stop-desc",
+                "Cancel the current in-flight task",
+            ),
+            (
+                "channel-telegram-cmd-model-desc",
+                "Show or switch the current model",
+            ),
+            (
+                "channel-telegram-cmd-models-desc",
+                "List available model_providers or switch model_provider",
+            ),
+            (
+                "channel-telegram-cmd-config-desc",
+                "Show current configuration",
+            ),
+        ];
+
+        // These descriptions are sent to Telegram's setMyCommands, which rejects
+        // the whole request if any description exceeds its length limit. The
+        // channel layer truncates skill/tool descriptions at a conservative cap;
+        // the built-in menu descriptions bypass that truncation, so guard their
+        // length (across every locale) here instead — an over-long translation
+        // then fails this test rather than breaking command registration at
+        // runtime. Keep in sync with TELEGRAM_COMMAND_DESCRIPTION_MAX_LEN.
+        const MAX_DESC_CHARS: usize = 100;
+
+        // Read the checked-in sources directly. The runtime loader deliberately
+        // overlays per-user disk catalogs, but those overrides must not be able
+        // to mask a missing or stale translation in the committed catalog.
+        let en_map = format_ftl_messages(include_str!("../locales/en/cli.ftl"), "en");
+        let locale_maps = [
+            (
+                "es",
+                format_ftl_messages(include_str!("../locales/es/cli.ftl"), "es"),
+            ),
+            (
+                "fr",
+                format_ftl_messages(include_str!("../locales/fr/cli.ftl"), "fr"),
+            ),
+            (
+                "ja",
+                format_ftl_messages(include_str!("../locales/ja/cli.ftl"), "ja"),
+            ),
+            (
+                "zh-CN",
+                format_ftl_messages(include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+            ),
+        ];
+        for (key, expected_en) in keys {
+            let en_value = en_map
+                .get(key)
+                .unwrap_or_else(|| panic!("missing en value for {key}"));
+            assert!(
+                !en_value.is_empty(),
+                "en value for {key} should not be empty"
+            );
+            assert!(
+                !en_value.starts_with('{'),
+                "en value for {key} resolved to the missing-key sentinel: {en_value}"
+            );
+            assert_eq!(
+                en_value, expected_en,
+                "en value for {key} should match the pinned English wording"
+            );
+            assert!(
+                en_value.chars().count() <= MAX_DESC_CHARS,
+                "en value for {key} is {} chars, over the {MAX_DESC_CHARS}-char Telegram menu cap: {en_value}",
+                en_value.chars().count()
+            );
+
+            for (locale, map) in &locale_maps {
+                let value = map
+                    .get(key)
+                    .unwrap_or_else(|| panic!("missing {locale} value for {key}"));
+                assert!(
+                    !value.is_empty(),
+                    "{locale} value for {key} should not be empty"
+                );
+                assert!(
+                    !value.starts_with('{'),
+                    "{locale} value for {key} resolved to the missing-key sentinel: {value}"
+                );
+                assert_ne!(
+                    value, en_value,
+                    "{locale} value for {key} should be translated, not just the English fallback"
+                );
+                assert!(
+                    value.chars().count() <= MAX_DESC_CHARS,
+                    "{locale} value for {key} is {} chars, over the {MAX_DESC_CHARS}-char Telegram menu cap: {value}",
+                    value.chars().count()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn telegram_command_description_falls_back_to_english_when_locale_key_is_missing() {
+        // Exercise the same no-argument map-loading path used by
+        // `get_required_cli_string`, with a valid built-in locale catalog that
+        // intentionally omits the key under test.
+        let map = load_cli_strings_from_sources(
+            "fr",
+            Some("channel-telegram-cmd-clear-desc = Effacer cette session de conversation"),
+            None,
+        );
+        let rendered = map
+            .get("channel-telegram-cmd-new-desc")
+            .expect("missing French command description should fall back to English");
+
+        assert_eq!(rendered, "Start a new conversation session");
+    }
+
+    #[test]
+    fn disk_approval_override_cannot_rewrite_parser_commands() {
+        let sources = CliFtlSources {
+            locale: "es".to_string(),
+            disk: Some(
+                "channel-approval-reply-instruction-yesno = Traducido: { $always_command }, { $yes_command }, { $no_command }"
+                    .to_string(),
+            ),
+            builtin: builtin_cli_ftl_source("es"),
+        };
+        let token = "abc123";
+        let yes_command = format!("{token} yes");
+        let no_command = format!("{token} no");
+        let always_command = format!("{token} always");
+
+        let rendered = format_cli_string_with_args(
+            &sources,
+            "channel-approval-reply-instruction-yesno",
+            &[
+                ("yes_command", yes_command.as_str()),
+                ("no_command", no_command.as_str()),
+                ("always_command", always_command.as_str()),
+            ],
+        )
+        .expect("disk override should format");
+
+        assert_eq!(rendered, "Traducido: abc123 always, abc123 yes, abc123 no");
     }
 
     #[test]
@@ -545,6 +981,957 @@ mod tests {
     }
 
     #[test]
+    fn plugin_egress_grant_ceremony_strings_format_in_every_locale() {
+        // The grant ceremony is the one moment an operator is told what
+        // network reach a plugin was granted, and the `{$command}` argument is
+        // the literal `neuro config set plugins.entries.<zpi1_key>...`
+        // invocation they are expected to run. A catalogue that drops the key
+        // ships the raw `{key}` sentinel; one that drops the placeholder ships
+        // a command the operator cannot execute. Assert both, in every shipped
+        // catalogue.
+        let key = "zpi1_WyJ3ZWF0aGVyLXRvb2wiLCJ0b29sIiwid2VhdGhlci10b29sIl0";
+        let command = format!("neuro config set plugins.entries.{key}.egress_hosts \"a.test\"");
+        /// One catalogue assertion: key, the args it is formatted with, and
+        /// the substrings the rendered value must contain.
+        type EgressStringCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+
+        let cases: [EgressStringCase<'_>; 18] = [
+            (
+                "cli-plugin-egress-seeded",
+                &[("name", "weather-tool"), ("count", "2")],
+                &["weather-tool", "2"],
+            ),
+            (
+                "cli-plugin-egress-destination",
+                &[("host", "api.example.com")],
+                &["api.example.com"],
+            ),
+            (
+                "cli-plugin-egress-edit-command",
+                &[("command", command.as_str())],
+                &[command.as_str()],
+            ),
+            (
+                "cli-plugin-egress-declared-not-granted",
+                &[("name", "weather-tool"), ("count", "1")],
+                &["weather-tool", "1"],
+            ),
+            (
+                "cli-plugin-egress-added",
+                &[("host", "api2.example.com")],
+                &["api2.example.com"],
+            ),
+            (
+                "cli-plugin-egress-apply-command",
+                &[("command", command.as_str())],
+                &[command.as_str()],
+            ),
+            (
+                "cli-plugin-egress-granted-not-declared",
+                &[("name", "weather-tool"), ("count", "1")],
+                &["weather-tool", "1"],
+            ),
+            (
+                "cli-plugin-egress-removed",
+                &[("host", "gitea.internal.test")],
+                &["gitea.internal.test"],
+            ),
+            (
+                "cli-plugin-egress-never-extended",
+                &[("name", "weather-tool")],
+                &["weather-tool"],
+            ),
+            (
+                "cli-plugin-egress-gap",
+                &[
+                    ("name", "weather-tool"),
+                    ("hosts", "api2.example.com"),
+                    ("command", command.as_str()),
+                ],
+                &["weather-tool", "api2.example.com", command.as_str()],
+            ),
+            // The legacy-row arm of the same diagnostic. Its first line must
+            // NOT carry `{$command}`: the command only works after the rename,
+            // so the ordered steps below own it.
+            (
+                "cli-plugin-egress-gap-legacy",
+                &[("name", "weather-tool"), ("hosts", "api2.example.com")],
+                &["weather-tool", "api2.example.com"],
+            ),
+            // A catalogue that drops `{$legacy}` or `{$key}` ships a rename
+            // instruction naming neither the row to rename nor the name to
+            // give it, which is worse than no instruction at all.
+            (
+                "cli-plugin-egress-migrate-step",
+                &[
+                    ("name", "weather-tool"),
+                    ("legacy", "weather-tool"),
+                    ("key", key),
+                ],
+                &["weather-tool", key],
+            ),
+            (
+                "cli-plugin-egress-grant-step",
+                &[("command", command.as_str())],
+                &[command.as_str()],
+            ),
+            // The migrate-only arm: the authored grant already covers the
+            // declaration, so the rename alone restores reach. Like the legacy
+            // headline it must name both the row to rename and the key to give
+            // it, and (asserted below) it must never carry a grant command.
+            (
+                "cli-plugin-egress-legacy-inert",
+                &[
+                    ("name", "weather-tool"),
+                    ("legacy", "weather-tool"),
+                    ("key", key),
+                ],
+                &["weather-tool", key],
+            ),
+            // A granted entry the runtime rejects. The canonical arm carries
+            // the repair command inline; the legacy arm must not, because the
+            // command only resolves after the rename (asserted below).
+            (
+                "cli-plugin-egress-invalid-grant",
+                &[
+                    ("name", "weather-tool"),
+                    ("reason", "entry \"*.com\" wildcards a single-label suffix"),
+                    ("command", command.as_str()),
+                ],
+                &["weather-tool", "*.com", command.as_str()],
+            ),
+            (
+                "cli-plugin-egress-invalid-grant-legacy",
+                &[
+                    ("name", "weather-tool"),
+                    ("reason", "entry \"*.com\" wildcards a single-label suffix"),
+                ],
+                &["weather-tool", "*.com"],
+            ),
+            // Printed when the command repairs the hosts but a private
+            // carve-out would still be refused: it must name the row's
+            // `egress_allow_private` path so the operator can fix it by hand.
+            (
+                "cli-plugin-egress-repair-incomplete",
+                &[
+                    ("name", "weather-tool"),
+                    ("reason", "entry \"other.example.com\" is not granted"),
+                    ("key", key),
+                ],
+                &["weather-tool", key, "egress_allow_private"],
+            ),
+            // A deployment-wide refusal names its own config paths, verbatim
+            // in every catalogue, and never a row repair.
+            (
+                "cli-plugin-egress-deployment-rejected",
+                &[("reason", "invalid NAT64 prefix configuration")],
+                &[
+                    "security.nat64_prefixes",
+                    "plugins.limits.max_connections_per_instance",
+                ],
+            ),
+        ];
+
+        for (source, locale) in [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            for (key_name, args, must_contain) in &cases {
+                let value = format_ftl_message(source, locale, key_name, args)
+                    .unwrap_or_else(|| panic!("{key_name} should format in {locale}"));
+                assert!(
+                    !value.trim().is_empty(),
+                    "{key_name} must not be empty in {locale}"
+                );
+                for needle in *must_contain {
+                    assert!(
+                        value.contains(needle),
+                        "{key_name} in {locale} must inline {needle:?}; got: {value:?}"
+                    );
+                }
+            }
+
+            // The legacy-row headline must not carry the grant command itself.
+            // That command only resolves after the rename, so a catalogue that
+            // folds it back into the headline hands the operator the failing
+            // step before the one that makes it work.
+            let headline = format_ftl_message(
+                source,
+                locale,
+                "cli-plugin-egress-gap-legacy",
+                &[("name", "weather-tool"), ("hosts", "api2.example.com")],
+            )
+            .unwrap_or_else(|| panic!("cli-plugin-egress-gap-legacy should format in {locale}"));
+            assert!(
+                !headline.contains("neuro config set"),
+                "cli-plugin-egress-gap-legacy in {locale} must leave the grant \
+                 command to the ordered steps; got: {headline:?}"
+            );
+
+            // The migrate-only headline exists precisely because nothing is
+            // left to grant after the rename: a catalogue that folds a
+            // `config set` into it would hand the operator a command that
+            // replaces a list they already have right.
+            let inert = format_ftl_message(
+                source,
+                locale,
+                "cli-plugin-egress-legacy-inert",
+                &[
+                    ("name", "weather-tool"),
+                    ("legacy", "weather-tool"),
+                    ("key", key),
+                ],
+            )
+            .unwrap_or_else(|| panic!("cli-plugin-egress-legacy-inert should format in {locale}"));
+            assert!(
+                !inert.contains("neuro config set"),
+                "cli-plugin-egress-legacy-inert in {locale} must not offer a grant \
+                 command; got: {inert:?}"
+            );
+
+            let invalid_legacy = format_ftl_message(
+                source,
+                locale,
+                "cli-plugin-egress-invalid-grant-legacy",
+                &[
+                    ("name", "weather-tool"),
+                    ("reason", "entry \"*.com\" wildcards a single-label suffix"),
+                ],
+            )
+            .unwrap_or_else(|| {
+                panic!("cli-plugin-egress-invalid-grant-legacy should format in {locale}")
+            });
+            assert!(
+                !invalid_legacy.contains("neuro config set"),
+                "cli-plugin-egress-invalid-grant-legacy in {locale} must leave the \
+                 repair command to the ordered steps; got: {invalid_legacy:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quickstart_plugin_step_strings_format_in_every_locale() {
+        // The Quickstart Plugins step is where an operator decides what a
+        // publisher's package may reach and whether plugins activate at all.
+        // Its lines carry the literal commands that grant a withheld
+        // destination or set a property later, and the config paths that
+        // explain why an installed tool is inactive. A catalogue that drops a
+        // key ships the raw `{key}` sentinel; one that drops a placeholder or
+        // translates a path ships an instruction the operator cannot follow.
+        // Assert both, in every shipped catalogue.
+        let key = "zpi1_WyJ3ZWF0aGVyLXRvb2wiLCJ0b29sIiwid2VhdGhlci10b29sIl0";
+        let grant = format!(
+            "neuro --config-dir '/srv/zc' config set plugins.entries.{key}.egress_hosts \
+             'api.example.com'"
+        );
+        // A grant with nothing declared is completed by the operator: the
+        // command carries no placeholder host and refuses until they append
+        // their deployment's hosts.
+        let grant_to_complete = format!(
+            "neuro --config-dir '/srv/zc' config set --no-interactive \
+             'plugins.entries.{key}.egress_hosts'"
+        );
+        let install_anyway = "neuro --config-dir '/srv/zc' plugin install weather-tool --no-verify";
+        let remove = "neuro --config-dir '/srv/zc' plugin remove weather-tool";
+        let info = "neuro --config-dir '/srv/zc' plugin info weather-tool";
+        // A printed command that creates a missing row grants nothing: the
+        // declared destinations are granted by a separate command.
+        let create_later = format!(
+            "printf '%s\\n' '[{{\"op\":\"add\",\"path\":\"/plugins/entries/{key}/egress_hosts\",\
+             \"value\":[]}}]' | neuro --config-dir '/srv/zc' config patch -"
+        );
+        let restart = "neuro --config-dir '/srv/zc' service restart";
+        let list = "neuro --config-dir '/srv/zc' plugin list";
+        /// One catalogue assertion: key, the args it is formatted with, and
+        /// the substrings the rendered value must contain.
+        type QuickstartPluginCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+
+        let cases: [QuickstartPluginCase<'_>; 46] = [
+            // Any failure to fetch the registry index is printed as it reads.
+            (
+                "cli-quickstart-plugins-registry-unavailable",
+                &[("error", "plugin registry returned HTTP 500")],
+                &["plugin registry returned HTTP 500"],
+            ),
+            (
+                "cli-quickstart-plugins-choice-installed-other",
+                &[
+                    ("name", "weather-tool"),
+                    ("version", "0.1.0"),
+                    ("registry_version", "0.2.0"),
+                    ("description", "Forecasts"),
+                ],
+                &["weather-tool", "0.1.0", "0.2.0", "Forecasts"],
+            ),
+            // Onboarding refuses an archive it cannot verify, and says which
+            // digest the registry entry lacks.
+            (
+                "cli-quickstart-plugins-no-integrity-hash",
+                &[("name", "weather-tool")],
+                &["weather-tool", "sha256"],
+            ),
+            // The package summary names the author as more than the
+            // publisher's own claim only under a trusted signature, shows
+            // the start of the trusted key it verified against, and names the
+            // setting that holds the trusted keys. Anything short of verified
+            // is installed only on an explicit yes.
+            (
+                "cli-quickstart-plugins-about-author-claimed",
+                &[("author", "Example Labs")],
+                &["Example Labs"],
+            ),
+            (
+                "cli-quickstart-plugins-about-signature-verified",
+                &[("key", "0123456789abcdef…")],
+                &["0123456789abcdef…"],
+            ),
+            ("cli-quickstart-plugins-about-signature-unsigned", &[], &[]),
+            (
+                "cli-quickstart-plugins-about-signature-untrusted",
+                &[],
+                &["plugins.security.trusted_publisher_keys"],
+            ),
+            ("cli-quickstart-plugins-about-signature-invalid", &[], &[]),
+            (
+                "cli-quickstart-plugins-unverified-prompt",
+                &[("name", "weather-tool")],
+                &["weather-tool"],
+            ),
+            // Quickstart has no `--no-verify`; a package that does not load
+            // names the install command that accepts it anyway, addressed to
+            // the configuration Quickstart wrote.
+            (
+                "cli-quickstart-plugins-load-check-failed",
+                &[
+                    ("name", "weather-tool"),
+                    ("error", "failed to load WASM component"),
+                    ("command", install_anyway),
+                ],
+                &["failed to load WASM component", install_anyway],
+            ),
+            // A package whose install could not be undone is still installed:
+            // the line says why it could not be configured, why undoing that
+            // failed, and gives the removal command addressed to the
+            // configuration Quickstart wrote.
+            (
+                "cli-quickstart-plugins-rollback-failed",
+                &[
+                    ("name", "weather-tool"),
+                    ("error", "config file is read-only"),
+                    ("rollback_error", "Permission denied (os error 13)"),
+                    ("command", remove),
+                ],
+                &[
+                    "weather-tool",
+                    "config file is read-only",
+                    "Permission denied (os error 13)",
+                    remove,
+                ],
+            ),
+            // Quickstart has no `--registry` flag; the default registry's
+            // missing index names the environment variable that picks another.
+            (
+                "cli-quickstart-plugins-registry-unpopulated",
+                &[],
+                &["NEURO_PLUGIN_REGISTRY_URL"],
+            ),
+            // A `[plugins]` section the loader could not read blocks the
+            // step, and the line names the section and the file to repair.
+            (
+                "cli-quickstart-plugins-section-unreadable",
+                &[("path", "/srv/zc/config.toml")],
+                &["[plugins]", "/srv/zc/config.toml"],
+            ),
+            // A withheld or missing grant hands back the exact command,
+            // because the instance key it addresses is opaque. The withheld
+            // line is the install report's, which Quickstart's tool rows
+            // reach.
+            (
+                "cli-plugin-egress-withheld",
+                &[
+                    ("name", "weather-tool"),
+                    ("count", "1"),
+                    ("command", grant.as_str()),
+                ],
+                &["weather-tool", grant.as_str()],
+            ),
+            (
+                "cli-quickstart-plugins-no-declared-hosts",
+                &[
+                    ("name", "weather-tool"),
+                    ("command", grant_to_complete.as_str()),
+                ],
+                &["weather-tool", grant_to_complete.as_str()],
+            ),
+            // An installed package missing its row gets the fresh-install
+            // decision; skipping it leaves no row. The command that creates
+            // one later grants nothing, and the declared destinations get
+            // their own grant command, to run once the row exists.
+            (
+                "cli-quickstart-plugins-missing-row",
+                &[("name", "weather-tool")],
+                &["weather-tool"],
+            ),
+            (
+                "cli-quickstart-plugins-row-skipped",
+                &[("name", "weather-tool"), ("command", create_later.as_str())],
+                &["weather-tool", create_later.as_str()],
+            ),
+            (
+                "cli-quickstart-plugins-grant-declared-later",
+                &[
+                    ("name", "weather-tool"),
+                    ("count", "1"),
+                    ("command", grant.as_str()),
+                ],
+                &["weather-tool", grant.as_str()],
+            ),
+            // Settings Quickstart cannot prompt for point at the command that
+            // sets them, verbatim. Settings it could not save are followed by
+            // one command per setting, printed apart from the line.
+            (
+                "cli-quickstart-plugins-config-unsupported",
+                &[("name", "weather-tool"), ("keys", "proxy.url")],
+                &["weather-tool", "proxy.url", "`neuro config set`"],
+            ),
+            // A required setting no prompt asks for leaves the schema
+            // unsatisfiable, so the line names it before the install choice.
+            (
+                "cli-quickstart-plugins-config-required-unsupported",
+                &[("name", "weather-tool"), ("keys", "proxy url, region")],
+                &["weather-tool", "proxy url, region"],
+            ),
+            (
+                "cli-quickstart-plugins-config-defaults-prompt",
+                &[("name", "weather-tool")],
+                &["weather-tool", "`neuro config set`"],
+            ),
+            // A required name the schema does not declare: no config entry
+            // can satisfy it, so the question names it and offers no
+            // `config set` (asserted below).
+            (
+                "cli-quickstart-plugins-config-undeclared-prompt",
+                &[("name", "weather-tool"), ("keys", "region")],
+                &["weather-tool", "region"],
+            ),
+            // A package installed before the run that could not be set up
+            // stays installed, and the line says why.
+            (
+                "cli-quickstart-plugins-kept-not-configured",
+                &[
+                    ("name", "weather-tool"),
+                    ("error", "config file is read-only"),
+                ],
+                &["weather-tool", "config file is read-only"],
+            ),
+            (
+                "cli-quickstart-plugins-config-save-failed",
+                &[
+                    ("name", "weather-tool"),
+                    ("keys", "api_key, units"),
+                    ("error", "config file is read-only"),
+                ],
+                &["weather-tool", "api_key, units", "config file is read-only"],
+            ),
+            // The activation consent names the flags it turns on, and a
+            // channel it would wake by its config reference.
+            (
+                "cli-quickstart-plugins-activation-heading",
+                &[("settings", "plugins.enabled, plugins.auto_discover")],
+                &["plugins.enabled, plugins.auto_discover"],
+            ),
+            (
+                "cli-quickstart-plugins-activation-channel",
+                &[("alias", "ops"), ("name", "chat-bridge")],
+                &["plugin.ops", "chat-bridge"],
+            ),
+            // A preview the plugins directory could not confirm says why, so
+            // its answer defaulting to no is explained.
+            (
+                "cli-quickstart-plugins-activation-unverified",
+                &[("error", "Not a directory (os error 20)")],
+                &["Not a directory (os error 20)"],
+            ),
+            // Each readiness verdict names the instance key or the config
+            // path that holds the instance back.
+            (
+                "cli-quickstart-plugins-ready",
+                &[("name", "weather-tool"), ("key", key)],
+                &["weather-tool", key],
+            ),
+            (
+                "cli-quickstart-plugins-ready-plugins-disabled",
+                &[("name", "weather-tool")],
+                &["weather-tool", "plugins.enabled"],
+            ),
+            (
+                "cli-quickstart-plugins-ready-auto-discover-disabled",
+                &[("name", "weather-tool")],
+                &["weather-tool", "plugins.auto_discover"],
+            ),
+            (
+                "cli-quickstart-plugins-ready-ceiling",
+                &[("name", "weather-tool"), ("max", "16")],
+                &["weather-tool", "plugins.max_active_instances", "16"],
+            ),
+            // A package installed before the run that does not load is never
+            // reported active; the line gives the command that shows why.
+            (
+                "cli-quickstart-plugins-ready-does-not-load",
+                &[("name", "weather-tool"), ("command", info)],
+                &["weather-tool", info],
+            ),
+            // An instance whose row the runtime's resolver rejects is never
+            // reported active: the resolver's reason is shown, and the
+            // required settings it lacks are named.
+            (
+                "cli-quickstart-plugins-ready-rejected",
+                &[
+                    ("name", "weather-tool"),
+                    (
+                        "error",
+                        "plugin 'weather-tool' config violates config_schema at '/required'",
+                    ),
+                ],
+                &[
+                    "weather-tool",
+                    "plugin 'weather-tool' config violates config_schema at '/required'",
+                ],
+            ),
+            (
+                "cli-quickstart-plugins-ready-missing-settings",
+                &[("name", "weather-tool"), ("keys", "api_key, units")],
+                &["weather-tool", "api_key, units"],
+            ),
+            // A required setting outside the portable grammar gets no printed
+            // command; the line says how to set it instead. A required name
+            // the schema does not declare cannot be set at all.
+            (
+                "cli-quickstart-plugins-ready-missing-nonportable",
+                &[("name", "weather-tool"), ("keys", "proxy url")],
+                &["weather-tool", "proxy url", "`neuro config set`", "128"],
+            ),
+            (
+                "cli-quickstart-plugins-ready-undeclared-required",
+                &[("name", "weather-tool"), ("keys", "region")],
+                &["weather-tool", "region"],
+            ),
+            // `config set` resolves only rows that exist, so an instance
+            // without the row it is owed gets the command that creates it,
+            // and a tool that owns no state is active without one.
+            (
+                "cli-quickstart-plugins-ready-no-row",
+                &[("name", "weather-tool"), ("command", create_later.as_str())],
+                &["weather-tool", create_later.as_str()],
+            ),
+            // A row keyed by the package name from before typed config stands
+            // in the instance row's place. The line names the table, that row
+            // and the key to rename it to, and gives no command that creates
+            // or grants a row (asserted below); when `plugin list` prints the
+            // update steps, it gives that command.
+            (
+                "cli-quickstart-plugins-ready-legacy-row",
+                &[
+                    ("name", "weather-tool"),
+                    ("legacy", "weather-tool"),
+                    ("key", key),
+                ],
+                &["weather-tool", key, "[[plugins.entries]]"],
+            ),
+            (
+                "cli-quickstart-plugins-ready-legacy-row-listed",
+                &[
+                    ("name", "weather-tool"),
+                    ("legacy", "weather-tool"),
+                    ("key", key),
+                    ("command", list),
+                ],
+                &["weather-tool", key, "[[plugins.entries]]", list],
+            ),
+            // A fresh install refused beside that row names the row to
+            // rename and its key, and no command that needs the package.
+            (
+                "cli-quickstart-plugins-legacy-row-refused",
+                &[
+                    ("name", "weather-tool"),
+                    ("legacy", "weather-tool"),
+                    ("key", key),
+                ],
+                &["weather-tool", key, "[[plugins.entries]]", "Quickstart"],
+            ),
+            (
+                "cli-quickstart-plugins-ready-no-entry-needed",
+                &[("name", "weather-tool")],
+                &["weather-tool"],
+            ),
+            (
+                "cli-quickstart-plugins-apply-failed-state-activated",
+                &[("names", "weather-tool, notes-tool")],
+                &["weather-tool, notes-tool"],
+            ),
+            // A failed agent step after the plugin step changed the machine
+            // reports what stays instead of claiming nothing on disk changed.
+            ("cli-quickstart-plugins-agent-not-created", &[], &[]),
+            ("cli-quickstart-plugins-remove-heading", &[], &[]),
+            ("cli-quickstart-plugins-fix-and-rerun", &[], &[]),
+            // Quickstart never signals a running daemon. The note names the
+            // command that restarts the installed service and the one-shot
+            // command that reads the new configuration on its next start.
+            (
+                "cli-quickstart-plugins-restart-note",
+                &[("command", restart)],
+                &[restart, "`neuro agent`"],
+            ),
+        ];
+
+        let english_source = include_str!("../locales/en/cli.ftl");
+        for (key_name, args, must_contain) in &cases {
+            let english = format_ftl_message(english_source, "en", key_name, args)
+                .unwrap_or_else(|| panic!("{key_name} should format in en"));
+            for (source, locale) in committed_locale_sources() {
+                let value = format_ftl_message(source, locale, key_name, args)
+                    .unwrap_or_else(|| panic!("{key_name} should format in {locale}"));
+                assert!(
+                    !value.trim().is_empty(),
+                    "{key_name} must not be empty in {locale}"
+                );
+                for needle in *must_contain {
+                    assert!(
+                        value.contains(needle),
+                        "{key_name} in {locale} must inline {needle:?}; got: {value:?}"
+                    );
+                }
+                if locale != "en" {
+                    assert_ne!(
+                        value, english,
+                        "{key_name} in {locale} is the English string verbatim, so that \
+                         catalogue was never translated"
+                    );
+                }
+            }
+        }
+
+        // No `config set` can satisfy a schema that requires a name it does
+        // not declare, so the question about such a plugin must not offer one.
+        for (source, locale) in committed_locale_sources() {
+            let unusable = format_ftl_message(
+                source,
+                locale,
+                "cli-quickstart-plugins-config-undeclared-prompt",
+                &[("name", "weather-tool"), ("keys", "region")],
+            )
+            .unwrap_or_else(|| {
+                panic!("cli-quickstart-plugins-config-undeclared-prompt should format in {locale}")
+            });
+            assert!(
+                !unusable.contains("config set"),
+                "cli-quickstart-plugins-config-undeclared-prompt in {locale} must not offer \
+                 `config set`; got: {unusable:?}"
+            );
+
+            // Beside a row from before typed config, a created row would share
+            // its key once that row is renamed, so neither legacy-row line may
+            // offer a command that creates or grants a row.
+            for (key_name, args) in [
+                (
+                    "cli-quickstart-plugins-ready-legacy-row",
+                    &[
+                        ("name", "weather-tool"),
+                        ("legacy", "weather-tool"),
+                        ("key", key),
+                    ][..],
+                ),
+                (
+                    "cli-quickstart-plugins-ready-legacy-row-listed",
+                    &[
+                        ("name", "weather-tool"),
+                        ("legacy", "weather-tool"),
+                        ("key", key),
+                        ("command", list),
+                    ][..],
+                ),
+            ] {
+                let rename = format_ftl_message(source, locale, key_name, args)
+                    .unwrap_or_else(|| panic!("{key_name} should format in {locale}"));
+                assert!(
+                    !rename.contains("config set") && !rename.contains("config patch"),
+                    "{key_name} in {locale} must not offer a command that creates or grants \
+                     a row; got: {rename:?}"
+                );
+            }
+        }
+
+        // Every key of the step, not only the cases above, is defined in every
+        // catalogue and interpolates exactly the arguments English does. Each
+        // argument is a distinct sentinel, so a catalogue that drops or
+        // renames a placeholder fails here by name.
+        const SENTINELS: [(&str, &str); 21] = [
+            ("alias", "@@alias@@"),
+            ("author", "@@author@@"),
+            ("command", "@@command@@"),
+            ("count", "@@count@@"),
+            ("description", "@@description@@"),
+            ("error", "@@error@@"),
+            ("glyph", "@@glyph@@"),
+            ("hosts", "@@hosts@@"),
+            ("key", "@@key@@"),
+            ("keys", "@@keys@@"),
+            ("legacy", "@@legacy@@"),
+            ("list", "@@list@@"),
+            ("max", "@@max@@"),
+            ("name", "@@name@@"),
+            ("names", "@@names@@"),
+            ("path", "@@path@@"),
+            ("registry_version", "@@registry_version@@"),
+            ("rollback_error", "@@rollback_error@@"),
+            ("settings", "@@settings@@"),
+            ("summary", "@@summary@@"),
+            ("version", "@@version@@"),
+        ];
+        fn interpolated(value: &str) -> Vec<&'static str> {
+            SENTINELS
+                .iter()
+                .map(|(_, sentinel)| *sentinel)
+                .filter(|sentinel| value.contains(sentinel))
+                .collect()
+        }
+
+        let family: Vec<&str> = english_source
+            .lines()
+            .filter_map(|line| line.split_once(" = ").map(|(id, _)| id))
+            .filter(|id| {
+                *id == "cli-quickstart-row-plugins"
+                    || *id == "cli-plugin-egress-withheld"
+                    || id.starts_with("cli-quickstart-plugins-")
+            })
+            .collect();
+        for (key_name, _, _) in &cases {
+            assert!(
+                family.contains(key_name),
+                "{key_name} is not a key of the Quickstart plugin step"
+            );
+        }
+        for key_name in &family {
+            let english = format_ftl_message(english_source, "en", key_name, &SENTINELS)
+                .unwrap_or_else(|| panic!("{key_name} should format in en"));
+            for (source, locale) in committed_locale_sources() {
+                let value = format_ftl_message(source, locale, key_name, &SENTINELS)
+                    .unwrap_or_else(|| panic!("{key_name} should format in {locale}"));
+                assert_eq!(
+                    interpolated(&value),
+                    interpolated(&english),
+                    "{key_name} in {locale} must interpolate the arguments en does; got: {value:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn channel_approval_group_visibility_warning_is_translated_in_every_locale() {
+        // This warning is what tells an operator why a stranger's reply to a
+        // group approval token will bounce, so a catalogue that omits it ships
+        // the raw `{key}` sentinel into a chat. Assert every shipped catalogue
+        // carries it, and that the four localized ones are actually translated
+        // rather than copied from `en` — a copy would pass a mere
+        // "the key resolves" check while leaving the string un-localized.
+        const KEY: &str = "channel-approval-group-visibility-warning";
+
+        let english = format_ftl_message(include_str!("../locales/en/cli.ftl"), "en", KEY, &[])
+            .unwrap_or_else(|| panic!("{KEY} should format in en"));
+        assert!(
+            !english.trim().is_empty(),
+            "{KEY} must not be empty in en; got {english:?}"
+        );
+
+        for (source, locale) in [
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            let value = format_ftl_message(source, locale, KEY, &[])
+                .unwrap_or_else(|| panic!("{KEY} should format in {locale}"));
+            assert!(
+                !value.trim().is_empty(),
+                "{KEY} must not be empty in {locale}; got {value:?}"
+            );
+            assert_ne!(
+                value, english,
+                "{KEY} in {locale} is the English string verbatim, so that catalogue was never translated"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_startup_cli_strings_format_in_all_locales() {
+        let url = "http://127.0.0.1:42617";
+        let path = "/tmp/neuro-test/daemon.sock";
+        let cases = [
+            ("cli-daemon-starting-title", &[][..], &["Neuro"][..]),
+            ("cli-daemon-starting-detail", &[][..], &[][..]),
+            ("cli-daemon-started-title", &[][..], &["Neuro"][..]),
+            (
+                "cli-daemon-started-gateway",
+                &[("url", url)][..],
+                &[url][..],
+            ),
+            (
+                "cli-daemon-started-socket",
+                &[("path", path)][..],
+                &[path][..],
+            ),
+            ("cli-daemon-started-pairing", &[][..], &[][..]),
+            ("cli-daemon-started-stop", &[][..], &["Ctrl+C"][..]),
+        ];
+
+        for (source, locale) in [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            for &(key, args, expected_parts) in &cases {
+                let value = format_ftl_message(source, locale, key, args)
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                for &expected in expected_parts {
+                    assert!(
+                        value.contains(expected),
+                        "{key} in {locale} should preserve {expected:?}; got: {value:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bootstrap_truncation_cli_strings_format_in_all_locales() {
+        let alias = "alpha";
+        let file = "AGENTS.md";
+        let cases = [
+            (
+                "cli-doctor-bootstrap-file-truncated-compact",
+                &[
+                    ("alias", alias),
+                    ("file", file),
+                    ("retained", "6000"),
+                    ("total", "13985"),
+                    ("discarded", "7985"),
+                    ("limit", "6000"),
+                    ("profile", "nightly"),
+                ][..],
+                &[
+                    alias,
+                    file,
+                    "6000",
+                    "13985",
+                    "7985",
+                    "compact_context = false",
+                    "nightly",
+                ][..],
+            ),
+            (
+                "cli-doctor-bootstrap-file-truncated-compact-no-profile",
+                &[
+                    ("alias", alias),
+                    ("file", file),
+                    ("retained", "6000"),
+                    ("total", "13985"),
+                    ("discarded", "7985"),
+                    ("limit", "6000"),
+                ][..],
+                &[
+                    alias,
+                    file,
+                    "6000",
+                    "13985",
+                    "7985",
+                    "compact_context = false",
+                    "runtime_profile = \"<name>\"",
+                ][..],
+            ),
+            (
+                "cli-doctor-bootstrap-file-truncated",
+                &[
+                    ("alias", alias),
+                    ("file", file),
+                    ("retained", "20000"),
+                    ("total", "20500"),
+                    ("discarded", "500"),
+                    ("limit", "20000"),
+                ][..],
+                &[alias, file, "20000", "20500", "500", "20000"][..],
+            ),
+        ];
+
+        for (source, locale) in [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            for &(key, args, expected_parts) in &cases {
+                let value = format_ftl_message(source, locale, key, args)
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                for &expected in expected_parts {
+                    assert!(
+                        value.contains(expected),
+                        "{key} in {locale} should preserve {expected:?}; got: {value:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cli_approval_prompt_strings_format_in_all_locales() {
+        let tool = "shell";
+        let cases = [
+            ("cli-approval-request", &["shell"][..]),
+            ("cli-approval-prompt", &["shell", "[Y]", "[N]", "[A]"][..]),
+        ];
+
+        for (source, locale) in [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            for (key, expected_parts) in cases {
+                let value = format_ftl_message(source, locale, key, &[("tool", tool)])
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                for expected in expected_parts {
+                    assert!(
+                        value.contains(expected),
+                        "{key} in {locale} should preserve {expected:?}; got: {value:?}"
+                    );
+                }
+                if key == "cli-approval-prompt" {
+                    assert!(
+                        value.ends_with(' ') && !value.ends_with("  "),
+                        "{key} in {locale} should end with exactly one space; got: {value:?}"
+                    );
+                }
+            }
+        }
+
+        let english = include_str!("../locales/en/cli.ftl");
+        assert_eq!(
+            format_ftl_message(english, "en", "cli-approval-request", &[("tool", tool)]).as_deref(),
+            Some("🔧 Agent wants to execute: shell")
+        );
+        assert_eq!(
+            format_ftl_message(english, "en", "cli-approval-prompt", &[("tool", tool)]).as_deref(),
+            Some("   [Y]es / [N]o / [A]lways for shell: ")
+        );
+    }
+
+    #[test]
     fn channel_compile_guidance_cli_strings_format_from_fluent() {
         let cases = [
             (
@@ -564,6 +1951,34 @@ mod tests {
             ),
         ];
 
+        for locale in available_locales() {
+            let sources = load_cli_ftl_sources(locale.code.as_str());
+            for (key, args, expected_parts) in cases {
+                let value = format_cli_string_with_args(&sources, key, args)
+                    .unwrap_or_else(|| panic!("{key} should format in {}", locale.code));
+                for expected in expected_parts {
+                    assert!(
+                        value.contains(expected),
+                        "{} in {} should preserve {expected:?}",
+                        key,
+                        locale.code
+                    );
+                }
+                if key == "cli-update-prebuilt-channel-note" {
+                    assert!(
+                        !value.contains("Discord"),
+                        "{} in {} should not mention Discord because it is in default-channels",
+                        key,
+                        locale.code
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_config_entry_key_formats_in_every_builtin_locale() {
+        let args = [("capability", "Tool"), ("key", "zpi1_fixture")];
         for (source, locale) in [
             (include_str!("../locales/en/cli.ftl"), "en"),
             (include_str!("../locales/es/cli.ftl"), "es"),
@@ -571,19 +1986,753 @@ mod tests {
             (include_str!("../locales/ja/cli.ftl"), "ja"),
             (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
         ] {
-            for (key, args, expected_parts) in cases {
+            let value = format_ftl_message(source, locale, "cli-plugin-config-entry-key", &args)
+                .unwrap_or_else(|| panic!("plugin config entry key should format in {locale}"));
+            assert!(value.contains("Tool"));
+            assert!(value.contains("zpi1_fixture"));
+        }
+    }
+
+    /// `plugin update` prints the commands, names and paths the operator acts
+    /// on, so every locale must keep them intact, and no locale may ship the
+    /// English text in place of a translation.
+    #[test]
+    fn plugin_update_cli_strings_are_translated_in_every_locale() {
+        const NAME: &str = "tool-fixture";
+        const VERSION: &str = "2.0.0";
+        const ERROR: &str = "failed to instantiate: type mismatch";
+        const COMMAND: &str = "neuro --config-dir '/cfg' plugin update 'tool-fixture@2.0.0' --allow 'permission:http_client'";
+        const KEY: &str = "zpi1_WyJ0b29sLWZpeHR1cmUiXQ";
+        const DISPLACED: &str =
+            "/plugins/.tool-fixture.replacing-v1-0123456789abcdef0123456789abcdef/package";
+        const UPDATE: &str = "neuro --config-dir '/cfg' plugin update 'tool-fixture'";
+        const LOCAL: &str = "neuro --config-dir '/cfg' plugin update 'tool-fixture' --from '<dir>'";
+        // Neither displaced-note command contains the other, so each is checked.
+        const FROM_REGISTRY: &str = "neuro --config-dir '/cfg' plugin update 'tool-fixture' --registry 'https://r.example/i.json'";
+        const INSTALL: &str = "neuro --config-dir '/cfg' plugin install '/work/tool-fixture'";
+
+        type ParityCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+        let cases: &[ParityCase] = &[
+            (
+                "cli-plugin-install-already-installed",
+                &[("name", NAME), ("command", COMMAND)],
+                &[NAME, COMMAND],
+            ),
+            (
+                "cli-plugin-list-displaced",
+                &[("name", NAME), ("command", FROM_REGISTRY), ("local", LOCAL)],
+                &[NAME, FROM_REGISTRY, LOCAL],
+            ),
+            ("cli-plugin-about", &[], &["WASM"]),
+            ("cli-plugin-update-about", &[], &[]),
+            ("cli-plugin-update-usage-from", &[], &["--from"]),
+            (
+                "cli-plugin-update-usage-allow",
+                &[],
+                &["--allow", "--allow-token"],
+            ),
+            (
+                "cli-plugin-update-usage-allow-item",
+                &[("item", "grant:x")],
+                &[
+                    "grant:x",
+                    "--allow",
+                    "--allow-token",
+                    "permission:<name>",
+                    "capability:<name>",
+                    "provides:<id>",
+                    "publisher:<key>",
+                ],
+            ),
+            ("cli-plugin-update-checking", &[], &[]),
+            (
+                "cli-plugin-update-restored",
+                &[("name", NAME), ("version", VERSION)],
+                &[NAME, VERSION],
+            ),
+            (
+                "cli-plugin-update-restored-not-admitted",
+                &[("path", DISPLACED)],
+                &[DISPLACED, "`neuro plugin list --verbose`"],
+            ),
+            (
+                "cli-plugin-update-updated",
+                &[("name", NAME), ("from", "1.0.0"), ("to", VERSION)],
+                &[NAME, "1.0.0", VERSION],
+            ),
+            (
+                "cli-plugin-update-downgraded",
+                &[("name", NAME), ("from", VERSION), ("to", "1.2.5")],
+                &[NAME, VERSION, "1.2.5"],
+            ),
+            (
+                "cli-plugin-update-reinstalled",
+                &[("name", NAME), ("version", VERSION)],
+                &[NAME, VERSION],
+            ),
+            (
+                "cli-plugin-update-up-to-date",
+                &[("name", NAME), ("version", VERSION)],
+                &[NAME, VERSION],
+            ),
+            ("cli-plugin-update-not-listed", &[("name", NAME)], &[NAME]),
+            (
+                "cli-plugin-update-needs-approval",
+                &[("name", NAME), ("version", VERSION)],
+                &[NAME, VERSION],
+            ),
+            (
+                "cli-plugin-update-approval-command",
+                &[("command", COMMAND)],
+                &[COMMAND],
+            ),
+            (
+                "cli-plugin-update-not-installed",
+                &[("name", NAME), ("command", INSTALL)],
+                &[NAME, INSTALL],
+            ),
+            (
+                "cli-plugin-update-failed",
+                &[("name", NAME), ("error", ERROR)],
+                &[NAME, ERROR],
+            ),
+            (
+                "cli-plugin-update-failed-kept",
+                &[("name", NAME), ("error", ERROR), ("version", VERSION)],
+                &[NAME, ERROR, VERSION],
+            ),
+            (
+                "cli-plugin-update-legacy-row",
+                &[("name", NAME), ("version", VERSION)],
+                &[NAME, VERSION],
+            ),
+            (
+                "cli-plugin-update-interrupted",
+                &[
+                    ("name", NAME),
+                    ("error", ERROR),
+                    ("preserved", DISPLACED),
+                    ("command", UPDATE),
+                ],
+                &[NAME, ERROR, DISPLACED, UPDATE],
+            ),
+            (
+                "cli-plugin-update-not-in-registry",
+                &[("spec", "tool-fixture@9.9.9")],
+                &["tool-fixture@9.9.9"],
+            ),
+            (
+                "cli-plugin-update-does-not-load",
+                &[("error", ERROR)],
+                &[ERROR],
+            ),
+            (
+                "cli-plugin-update-displaced-ambiguous",
+                &[("name", NAME), ("paths", DISPLACED)],
+                &[NAME, DISPLACED],
+            ),
+            (
+                "cli-plugin-update-displaced-occupied",
+                &[
+                    ("displaced", DISPLACED),
+                    ("occupant", "/plugins/tool-fixture"),
+                ],
+                &[DISPLACED, "/plugins/tool-fixture"],
+            ),
+            (
+                "cli-plugin-update-config-rejected",
+                &[
+                    ("name", NAME),
+                    ("version", VERSION),
+                    ("key", KEY),
+                    ("error", ERROR),
+                ],
+                &[NAME, VERSION, KEY, ERROR],
+            ),
+            (
+                "cli-plugin-update-leftover",
+                &[("name", NAME), ("path", DISPLACED), ("error", ERROR)],
+                &[NAME, DISPLACED, ERROR],
+            ),
+            (
+                "cli-plugin-update-summary",
+                &[
+                    ("updated", "11"),
+                    ("current", "12"),
+                    ("skipped", "13"),
+                    ("failed", "14"),
+                ],
+                &["11", "12", "13", "14"],
+            ),
+            ("cli-plugin-update-restart", &[], &[]),
+            ("cli-plugin-update-failed-exit", &[("count", "14")], &["14"]),
+        ];
+
+        let english_source = include_str!("../locales/en/cli.ftl");
+        for (key, args, expected_parts) in cases {
+            let english = format_ftl_message(english_source, "en", key, args)
+                .unwrap_or_else(|| panic!("{key} should format in en"));
+            for (source, locale) in [
+                (include_str!("../locales/en/cli.ftl"), "en"),
+                (include_str!("../locales/es/cli.ftl"), "es"),
+                (include_str!("../locales/fr/cli.ftl"), "fr"),
+                (include_str!("../locales/ja/cli.ftl"), "ja"),
+                (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+            ] {
+                let value = format_ftl_message(source, locale, key, args)
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                for expected in *expected_parts {
+                    assert!(
+                        value.contains(expected),
+                        "{key} in {locale} should preserve {expected:?}; got: {value:?}"
+                    );
+                }
+                if locale != "en" {
+                    assert_ne!(
+                        value, english,
+                        "{key} in {locale} is the English string verbatim, so that catalogue was never translated"
+                    );
+                }
+            }
+        }
+
+        // The approval row is the same symbol in every locale.
+        for (source, locale) in [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ] {
+            assert_eq!(
+                format_ftl_message(
+                    source,
+                    locale,
+                    "cli-plugin-update-approval-item",
+                    &[("item", "permission:http_client")]
+                )
+                .as_deref(),
+                Some("+ permission:http_client"),
+                "cli-plugin-update-approval-item in {locale}"
+            );
+        }
+    }
+
+    /// The channel instance lines of `plugin info`, `plugin remove`,
+    /// `plugin bind` and `plugin install --channel-alias`: the binding
+    /// ceremony's outcome and refusals, and the readiness report.
+    ///
+    /// Every one names a `[channels.plugin.<alias>]` binding, a config path,
+    /// a flag or a command the operator has to find or run, so every
+    /// catalogue must keep those literal: the binding in its config spelling,
+    /// `plugin.<alias>`, the `[channels.plugin.<alias>]` table and the
+    /// `[[plugins.entries]]` row, the `--egress` flags, the config paths, the
+    /// `ALIAS` word a printed `plugin bind` command carries until the operator
+    /// replaces it, and the printed command whole. A catalogue that omits a
+    /// key ships the raw `{key}` sentinel, and one that copies English ships
+    /// an untranslated line; both fail here.
+    #[test]
+    fn plugin_channel_instance_cli_strings_are_translated_in_every_locale() {
+        const ALIAS: &str = "operations";
+        const KEY: &str = "zpi1_fixture";
+        const PACKAGE: &str = "chat-bridge";
+        const OWNER: &str = "other-bridge";
+        const BINDING: &str = "plugin.operations";
+        const TABLE: &str = "[channels.plugin.operations]";
+        const ROW: &str = "[[plugins.entries]]";
+        const GRANTS: &str = "api.example.com; private: 10.0.0.5";
+        const HOSTS: &str = "api.example.com, irc.example.net";
+        const PERMISSIONS: &str = "http_client, config_read";
+        const PROPERTY: &str = "api_token";
+        const REASON: &str = "alias 'Ops' must start with a lowercase letter or digit";
+        const ERROR: &str = "plugin 'chat-bridge' config violates config_schema at '/required'";
+        const COMMAND: &str = "neuro --config-dir '/srv/zc' config set 'plugins.enabled' 'true'";
+        const PLACEHOLDER: &str = "ALIAS";
+
+        /// One parity case: the Fluent key, its arguments, and the substrings
+        /// every locale's rendering must contain.
+        type ParityCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+        let cases: [ParityCase; 40] = [
+            (
+                "cli-plugin-config-entry-key-channel",
+                &[("alias", ALIAS), ("key", KEY)],
+                &[BINDING, KEY],
+            ),
+            (
+                "cli-plugin-removed-binding-kept",
+                &[("name", PACKAGE), ("alias", ALIAS), ("table", TABLE)],
+                &[BINDING, TABLE, PACKAGE],
+            ),
+            (
+                "cli-plugin-removed-channel-grant-kept",
+                &[
+                    ("name", PACKAGE),
+                    ("alias", ALIAS),
+                    ("key", KEY),
+                    ("grants", GRANTS),
+                ],
+                &[BINDING, KEY, GRANTS, PACKAGE, ROW],
+            ),
+            (
+                "cli-plugin-channel-bound",
+                &[("alias", ALIAS), ("name", PACKAGE)],
+                &[BINDING, PACKAGE],
+            ),
+            (
+                "cli-plugin-channel-binding-kept",
+                &[("alias", ALIAS), ("name", PACKAGE)],
+                &[BINDING, PACKAGE],
+            ),
+            (
+                "cli-plugin-channel-not-provided",
+                &[("name", PACKAGE), ("alias", ALIAS)],
+                &[PACKAGE, BINDING],
+            ),
+            (
+                "cli-plugin-channel-invalid-alias",
+                &[("alias", "Ops"), ("reason", REASON)],
+                &["Ops", REASON],
+            ),
+            (
+                "cli-plugin-channel-alias-owned",
+                &[("alias", ALIAS), ("owner", OWNER), ("name", PACKAGE)],
+                &[BINDING, OWNER, PACKAGE, TABLE],
+            ),
+            (
+                "cli-plugin-channel-config-degraded",
+                &[("alias", ALIAS), ("section", "channels.plugin")],
+                &[BINDING, "[channels.plugin]"],
+            ),
+            (
+                "cli-plugin-channel-egress-decision-required",
+                &[
+                    ("name", PACKAGE),
+                    ("alias", ALIAS),
+                    ("count", "2"),
+                    ("hosts", HOSTS),
+                ],
+                &[
+                    PACKAGE,
+                    BINDING,
+                    "2",
+                    HOSTS,
+                    "`--egress declared`",
+                    "`--egress none`",
+                ],
+            ),
+            (
+                "cli-plugin-channel-egress-withheld",
+                &[("alias", ALIAS), ("hosts", HOSTS), ("command", COMMAND)],
+                &[BINDING, "--egress none", HOSTS, COMMAND],
+            ),
+            (
+                "cli-plugin-channel-egress-nothing-declared",
+                &[("name", PACKAGE), ("alias", ALIAS), ("command", COMMAND)],
+                &[PACKAGE, BINDING, COMMAND],
+            ),
+            (
+                "cli-plugin-channel-egress-flag-ignored",
+                &[("alias", ALIAS)],
+                &["--egress", BINDING],
+            ),
+            (
+                "cli-plugin-channel-permissions",
+                &[("alias", ALIAS), ("permissions", PERMISSIONS)],
+                &[BINDING, PERMISSIONS],
+            ),
+            (
+                "cli-plugin-channel-permissions-none",
+                &[("alias", ALIAS)],
+                &[BINDING],
+            ),
+            (
+                "cli-plugin-channel-row-missing",
+                &[("alias", ALIAS), ("command", COMMAND)],
+                &[BINDING, COMMAND],
+            ),
+            (
+                "cli-plugin-channel-row-missing-declared",
+                &[("alias", ALIAS), ("hosts", HOSTS)],
+                &[BINDING, HOSTS, "`--egress declared`", "`--egress none`"],
+            ),
+            (
+                "cli-plugin-channel-row-missing-invalid-alias",
+                &[
+                    ("alias", "ops-team"),
+                    ("reason", REASON),
+                    ("table", "[channels.plugin.ops-team]"),
+                ],
+                &[
+                    "plugin.ops-team",
+                    "[channels.plugin.ops-team]",
+                    "`plugin bind`",
+                    REASON,
+                ],
+            ),
+            (
+                "cli-plugin-channel-alias-unkeyed",
+                &[
+                    ("alias", "op\\u{1b}s"),
+                    ("name", PACKAGE),
+                    ("reason", REASON),
+                    ("table", "[channels.plugin.\"op\\u{1b}s\"]"),
+                ],
+                &[
+                    "plugin.op\\u{1b}s",
+                    "[channels.plugin.\"op\\u{1b}s\"]",
+                    PACKAGE,
+                    REASON,
+                ],
+            ),
+            (
+                "cli-plugin-channel-required-config",
+                &[("alias", ALIAS), ("count", "3")],
+                &[BINDING, "3"],
+            ),
+            (
+                "cli-plugin-channel-required-key-set",
+                &[("key", PROPERTY)],
+                &[PROPERTY],
+            ),
+            (
+                "cli-plugin-channel-required-key-missing",
+                &[("key", PROPERTY), ("command", COMMAND)],
+                &[PROPERTY, COMMAND],
+            ),
+            (
+                "cli-plugin-channel-required-secret-missing",
+                &[("key", PROPERTY), ("command", COMMAND)],
+                &[PROPERTY, COMMAND],
+            ),
+            (
+                "cli-plugin-channel-required-key-unaddressable",
+                &[("key", "$(id)"), ("row", KEY)],
+                &["$(id)", KEY, ROW],
+            ),
+            (
+                "cli-plugin-channel-config-invalid",
+                &[("alias", ALIAS), ("error", ERROR)],
+                &[BINDING, ERROR],
+            ),
+            (
+                "cli-plugin-channel-retained-row",
+                &[("alias", ALIAS), ("key", KEY)],
+                &[BINDING, KEY, ROW],
+            ),
+            (
+                "cli-plugin-channel-retained-values",
+                &[("alias", ALIAS), ("key", KEY)],
+                &[BINDING, KEY, ROW, "`config`"],
+            ),
+            (
+                "cli-plugin-channel-config-valid",
+                &[("alias", ALIAS)],
+                &[BINDING],
+            ),
+            (
+                "cli-plugin-channel-activation-ready",
+                &[("alias", ALIAS)],
+                &[BINDING],
+            ),
+            (
+                "cli-plugin-channel-activation-plugins-disabled",
+                &[("alias", ALIAS), ("command", COMMAND)],
+                &[BINDING, "plugins.enabled", COMMAND],
+            ),
+            (
+                "cli-plugin-channel-activation-binding-disabled",
+                &[("alias", ALIAS), ("command", COMMAND)],
+                &[BINDING, COMMAND],
+            ),
+            (
+                "cli-plugin-channel-activation-binding-disabled-manual",
+                &[("alias", "a.b"), ("table", "[channels.plugin.\"a.b\"]")],
+                &[
+                    "plugin.a.b",
+                    "[channels.plugin.\"a.b\"]",
+                    "`enabled = true`",
+                    "`config set`",
+                ],
+            ),
+            (
+                "cli-plugin-channel-activation-no-owner",
+                &[("alias", ALIAS)],
+                &[BINDING, "`channels`", "agents.<agent>.channels"],
+            ),
+            (
+                "cli-plugin-channel-activation-over-ceiling",
+                &[("alias", ALIAS)],
+                &[BINDING, "plugins.max_active_instances"],
+            ),
+            (
+                "cli-plugin-channel-activation-package-missing",
+                &[("alias", ALIAS), ("name", PACKAGE)],
+                &[BINDING, PACKAGE],
+            ),
+            (
+                "cli-plugin-channel-activation-not-a-channel",
+                &[("alias", ALIAS), ("name", PACKAGE)],
+                &[BINDING, PACKAGE],
+            ),
+            (
+                "cli-plugin-channel-activation-plan-failed",
+                &[("alias", ALIAS), ("error", ERROR)],
+                &[BINDING, ERROR],
+            ),
+            (
+                "cli-plugin-channel-restart-note",
+                &[("alias", ALIAS)],
+                &[BINDING],
+            ),
+            (
+                "cli-plugin-channel-bind-hint",
+                &[("name", PACKAGE), ("command", COMMAND)],
+                &[PACKAGE, PLACEHOLDER, COMMAND],
+            ),
+            (
+                "cli-plugin-channel-bind-hint-egress",
+                &[("name", PACKAGE), ("hosts", HOSTS)],
+                &[
+                    PACKAGE,
+                    HOSTS,
+                    PLACEHOLDER,
+                    "`--egress declared`",
+                    "`--egress none`",
+                ],
+            ),
+        ];
+
+        let english_source = include_str!("../locales/en/cli.ftl");
+        for (key, args, expected_parts) in cases {
+            let english = format_ftl_message(english_source, "en", key, args)
+                .unwrap_or_else(|| panic!("{key} should format in en"));
+            assert!(
+                !english.trim().is_empty(),
+                "{key} must not be empty in en; got {english:?}"
+            );
+
+            for (source, locale) in [
+                (include_str!("../locales/en/cli.ftl"), "en"),
+                (include_str!("../locales/es/cli.ftl"), "es"),
+                (include_str!("../locales/fr/cli.ftl"), "fr"),
+                (include_str!("../locales/ja/cli.ftl"), "ja"),
+                (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+            ] {
                 let value = format_ftl_message(source, locale, key, args)
                     .unwrap_or_else(|| panic!("{key} should format in {locale}"));
                 for expected in expected_parts {
                     assert!(
                         value.contains(expected),
-                        "{key} in {locale} should preserve {expected:?}"
+                        "{key} in {locale} should preserve {expected:?}; got: {value:?}"
                     );
                 }
-                if key == "cli-update-prebuilt-channel-note" {
+                // The decision commands print `--egress none` first, so a
+                // block pasted whole fails closed, and the line introducing
+                // them names the flags in that order.
+                if matches!(
+                    key,
+                    "cli-plugin-channel-row-missing-declared"
+                        | "cli-plugin-channel-bind-hint-egress"
+                ) {
                     assert!(
-                        !value.contains("Discord"),
-                        "{key} in {locale} should not mention Discord because it is in default-channels"
+                        value.find("`--egress none`") < value.find("`--egress declared`"),
+                        "{key} in {locale} should name `--egress none` first; got: {value:?}"
+                    );
+                }
+                // The removal line names the binding on its own, not only
+                // inside the table it says to delete.
+                if key == "cli-plugin-removed-binding-kept" {
+                    assert!(
+                        value.replace(TABLE, "").contains(BINDING),
+                        "{key} in {locale} should name {BINDING:?} outside {TABLE:?}; got: {value:?}"
+                    );
+                }
+                if locale != "en" {
+                    assert_ne!(
+                        value, english,
+                        "{key} in {locale} is the English string verbatim, so that catalogue was never translated"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The `plugin info` / `plugin list --verify` load verdicts.
+    ///
+    /// These strings are the answer to "why does my plugin not show up", so a
+    /// catalogue that omits one ships the raw `{key}` sentinel in its place, and
+    /// a catalogue that copies English ships an untranslated answer. Both fail
+    /// here. Every case also pins the interpolations that must survive
+    /// translation: the plugin's identity, and the wasmtime cause chain that
+    /// carries the WIT-drift rebuild hint.
+    #[test]
+    fn plugin_load_verdict_cli_strings_are_translated_in_every_locale() {
+        const NAME: &str = "tool-fixture";
+        const VERSION: &str = "0.0.0";
+        const DESCRIPTION: &str = "a tool";
+        const ERROR: &str = "failed to instantiate: type mismatch (hint: rebuild against wit/v0)";
+        const CONFIG_ERROR: &str = "invalid plugin config: plugin 'tool-fixture' has configured values but declares no config_schema";
+        const KEY: &str = "zpi1_WyJ0b29sLWZpeHR1cmUiLCJ0b29sIiwidG9vbC1maXh0dXJlIl0";
+
+        let row = [
+            ("name", NAME),
+            ("version", VERSION),
+            ("description", DESCRIPTION),
+        ];
+        let failed_row = [
+            ("name", NAME),
+            ("version", VERSION),
+            ("description", DESCRIPTION),
+            ("error", ERROR),
+        ];
+        /// One parity case: the Fluent key, its arguments, and the substrings
+        /// every locale's rendering must contain.
+        type ParityCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+        let cases: [ParityCase; 8] = [
+            (
+                "cli-plugin-list-entry-loads",
+                &row,
+                &[NAME, VERSION, DESCRIPTION],
+            ),
+            (
+                "cli-plugin-list-entry-failed",
+                &failed_row,
+                &[NAME, VERSION, DESCRIPTION, ERROR],
+            ),
+            (
+                "cli-plugin-list-entry-no-component",
+                &row,
+                &[NAME, VERSION, DESCRIPTION],
+            ),
+            ("cli-plugin-info-load-ok", &[], &["WIT"]),
+            ("cli-plugin-info-load-failed", &[("error", ERROR)], &[ERROR]),
+            (
+                "cli-plugin-info-load-config-refused",
+                &[("error", CONFIG_ERROR), ("key", KEY)],
+                &["WIT", CONFIG_ERROR, KEY, "config_schema"],
+            ),
+            ("cli-plugin-info-load-not-applicable", &[], &[]),
+            (
+                "cli-plugin-info-load-failed-exit",
+                &[("name", NAME)],
+                &[NAME],
+            ),
+        ];
+
+        let english_source = include_str!("../locales/en/cli.ftl");
+        for (key, args, expected_parts) in cases {
+            let english = format_ftl_message(english_source, "en", key, args)
+                .unwrap_or_else(|| panic!("{key} should format in en"));
+            assert!(
+                !english.trim().is_empty(),
+                "{key} must not be empty in en; got {english:?}"
+            );
+
+            for (source, locale) in [
+                (include_str!("../locales/en/cli.ftl"), "en"),
+                (include_str!("../locales/es/cli.ftl"), "es"),
+                (include_str!("../locales/fr/cli.ftl"), "fr"),
+                (include_str!("../locales/ja/cli.ftl"), "ja"),
+                (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+            ] {
+                let value = format_ftl_message(source, locale, key, args)
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                for expected in expected_parts {
+                    assert!(
+                        value.contains(expected),
+                        "{key} in {locale} should preserve {expected:?}; got: {value:?}"
+                    );
+                }
+                if locale != "en" {
+                    assert_ne!(
+                        value, english,
+                        "{key} in {locale} is the English string verbatim, so that catalogue was never translated"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The install and remove refusals for something the host never admitted
+    /// at a package name.
+    ///
+    /// The install refusal exists to hand the operator the recovery command,
+    /// so every catalogue must carry the literal `neuro plugin remove
+    /// <name>` invocation with the package name inlined. The remove refusal
+    /// must inline the host's reason verbatim, since it says why nothing was
+    /// deleted. The messages for retained install, recovery and staging files,
+    /// and for a changed namespace, must carry the retained path and the
+    /// host's reason. A catalogue that copies English fails as untranslated.
+    #[test]
+    fn plugin_unadmitted_package_strings_are_translated_in_every_locale() {
+        const REASON: &str =
+            "plugin 'tool-fixture' is unsigned and signature verification is required";
+        /// One parity case: the Fluent key, its arguments, and the substrings
+        /// every locale's rendering must contain.
+        type ParityCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
+        const PATH: &str = "/plugins/.tool-fixture.recovering-v1-0/package";
+        let cases: [ParityCase; 8] = [
+            (
+                "cli-plugin-install-unadmitted-package",
+                &[("name", "tool-fixture")],
+                &["`neuro plugin remove tool-fixture`"],
+            ),
+            (
+                "cli-plugin-remove-unadmitted-package",
+                &[("name", "tool-fixture"), ("reason", REASON)],
+                &["`neuro plugin remove`", "'tool-fixture'", REASON],
+            ),
+            (
+                "cli-plugin-install-retained",
+                &[("path", PATH), ("reason", REASON)],
+                &[PATH, REASON],
+            ),
+            (
+                "cli-plugin-install-move-unsupported",
+                &[("reason", REASON)],
+                &[REASON, "FreeBSD", "NFS", "3.15"],
+            ),
+            (
+                "cli-plugin-install-move-unsupported-cleanup",
+                &[("path", PATH), ("reason", REASON)],
+                &[PATH, REASON],
+            ),
+            (
+                "cli-plugin-recovery-retained",
+                &[("path", PATH), ("reason", REASON)],
+                &[PATH, REASON, "plugin remove"],
+            ),
+            ("cli-plugin-staging-retained", &[("path", PATH)], &[PATH]),
+            (
+                "cli-plugin-namespace-changed",
+                &[("reason", REASON)],
+                &[REASON],
+            ),
+        ];
+
+        for (key, args, expected_parts) in cases {
+            let english =
+                format_ftl_message(include_str!("../locales/en/cli.ftl"), "en", key, args)
+                    .unwrap_or_else(|| panic!("{key} should format in en"));
+            for (source, locale) in [
+                (include_str!("../locales/en/cli.ftl"), "en"),
+                (include_str!("../locales/es/cli.ftl"), "es"),
+                (include_str!("../locales/fr/cli.ftl"), "fr"),
+                (include_str!("../locales/ja/cli.ftl"), "ja"),
+                (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+            ] {
+                let value = format_ftl_message(source, locale, key, args)
+                    .unwrap_or_else(|| panic!("{key} should format in {locale}"));
+                for expected in expected_parts {
+                    assert!(
+                        value.contains(expected),
+                        "{key} in {locale} must contain {expected:?}; got: {value:?}"
+                    );
+                }
+                if locale != "en" {
+                    assert_ne!(
+                        value, english,
+                        "{key} in {locale} is the English string verbatim, so that catalogue was never translated"
                     );
                 }
             }
@@ -601,6 +2750,11 @@ mod tests {
             ("channel-runtime-new-session", &[][..], [].as_slice()),
             ("channel-runtime-stop-sent", &[][..], [].as_slice()),
             ("channel-runtime-stop-no-task", &[][..], [].as_slice()),
+            (
+                "channel-runtime-stop-folded-followup",
+                &[][..],
+                [].as_slice(),
+            ),
             (
                 "channel-runtime-model-empty",
                 &[][..],
@@ -629,6 +2783,16 @@ mod tests {
                 .as_slice(),
             ),
             ("channel-runtime-request-timeout", &[][..], [].as_slice()),
+            (
+                "channel-runtime-no-reply-refused",
+                &[][..],
+                ["🚫"].as_slice(),
+            ),
+            (
+                "channel-runtime-no-reply-failed",
+                &[][..],
+                ["⚠️"].as_slice(),
+            ),
             (
                 "channel-runtime-current-model-status",
                 &[("provider", "openai.default"), ("model", "gpt-test")][..],
@@ -797,6 +2961,7 @@ mod tests {
                 &[("provider", "openai.default"), ("error", "bad key")][..],
                 ["openai.default", "bad key", "/models"].as_slice(),
             ),
+            ("channel-runtime-effort-routing-invalid", &[][..], &[][..]),
             (
                 "channel-runtime-fallback-footer",
                 &[
@@ -1142,6 +3307,499 @@ mod tests {
             assert!(
                 !bar_formatted.contains("{pct}"),
                 "{locale}: cli-agent-context-bar has unformatted placeholder in: {bar_formatted}"
+            );
+        }
+    }
+
+    #[test]
+    fn integration_info_chrome_strings_format_in_all_locales() {
+        let argless_keys = [
+            "cli-integrations-category-heading",
+            "cli-integrations-category-chat",
+            "cli-integrations-category-ai-model",
+            "cli-integrations-category-tools-automation",
+            "cli-integrations-category-platform",
+            "cli-integrations-status-heading",
+            "cli-integrations-status-active",
+            "cli-integrations-status-available",
+            "cli-integrations-setup-heading",
+            "cli-integrations-setup-macos-heading",
+            "cli-integrations-builtin-heading",
+            "cli-integrations-chat-bind",
+            "cli-integrations-chat-enable",
+            "cli-integrations-chat-imessage-transport",
+            "cli-integrations-chat-imessage-permissions",
+        ];
+        let args = [
+            ("name", "definitely-not-a-real-integration"),
+            ("quickstart", "`neuro quickstart`"),
+            (
+                "channel_config",
+                "`neuro config set channels.<name>.<field>=<value>`",
+            ),
+        ];
+
+        for (source, locale) in committed_locale_sources() {
+            for key in argless_keys {
+                let formatted = format_ftl_message(source, locale, key, &[])
+                    .unwrap_or_else(|| panic!("{locale}: {key} should format"));
+                assert!(!formatted.is_empty(), "{locale}: {key} should not be empty");
+                assert!(
+                    !formatted.contains('{') && !formatted.contains('}'),
+                    "{locale}: {key} left an unformatted placeholder: {formatted}"
+                );
+            }
+
+            for (key, setup_args) in [
+                (
+                    "cli-integrations-chat-telegram-prepare",
+                    vec![("botfather", "@BotFather"), ("channel", "Telegram")],
+                ),
+                (
+                    "cli-integrations-chat-discord-prepare",
+                    vec![
+                        ("url", "https://discord.com/developers/applications"),
+                        ("intent", "MESSAGE CONTENT"),
+                    ],
+                ),
+                (
+                    "cli-integrations-chat-slack-prepare",
+                    vec![("url", "https://api.slack.com/apps")],
+                ),
+                (
+                    "cli-integrations-chat-configure",
+                    vec![("command", "zerocode"), ("channel", "Telegram")],
+                ),
+                (
+                    "cli-integrations-chat-generic-setup",
+                    vec![("command", "zerocode"), ("channel", "MQTT")],
+                ),
+            ] {
+                let formatted = format_ftl_message(source, locale, key, &setup_args)
+                    .unwrap_or_else(|| panic!("{locale}: {key} should format"));
+                for (_, protected) in setup_args {
+                    assert!(
+                        formatted.contains(protected),
+                        "{locale}: {key} must preserve {protected:?}: {formatted}"
+                    );
+                }
+                assert!(
+                    !formatted.contains('{') && !formatted.contains('}'),
+                    "{locale}: {key} left an unformatted placeholder: {formatted}"
+                );
+            }
+
+            let enable = format_ftl_message(source, locale, "cli-integrations-chat-enable", &[])
+                .expect("channel activation guidance should format");
+            let expected = match locale {
+                "en" => "only after reviewing",
+                "es" => "solo después de revisar",
+                "fr" => "uniquement après avoir vérifié",
+                "ja" => "確認してから",
+                "zh-CN" => "确认设置和访问权限后",
+                _ => unreachable!("unlisted committed locale: {locale}"),
+            };
+            assert!(enable.contains(expected), "{locale}: {enable}");
+
+            let imessage_transport = format_ftl_message(
+                source,
+                locale,
+                "cli-integrations-chat-imessage-transport",
+                &[],
+            )
+            .expect("iMessage transport guidance should format");
+            let expected_transport = match locale {
+                "en" => "AppleScript automation",
+                "es" => "automatización de AppleScript",
+                "fr" => "automatisation AppleScript",
+                "ja" => "AppleScript オートメーション",
+                "zh-CN" => "AppleScript 自动化",
+                _ => unreachable!("unlisted committed locale: {locale}"),
+            };
+            assert!(
+                imessage_transport.contains(expected_transport),
+                "{locale}: {imessage_transport}"
+            );
+
+            let imessage_permissions = format_ftl_message(
+                source,
+                locale,
+                "cli-integrations-chat-imessage-permissions",
+                &[],
+            )
+            .expect("iMessage permission guidance should format");
+            let expected_permission = match locale {
+                "en" => "Full Disk Access",
+                "es" => "Acceso total al disco",
+                "fr" => "accès complet au disque",
+                "ja" => "フルディスクアクセス",
+                "zh-CN" => "完全磁盘访问权限",
+                _ => unreachable!("unlisted committed locale: {locale}"),
+            };
+            assert!(
+                imessage_permissions.contains(expected_permission),
+                "{locale}: {imessage_permissions}"
+            );
+
+            let unknown = format_ftl_message(source, locale, "cli-integrations-unknown", &args)
+                .unwrap_or_else(|| panic!("{locale}: cli-integrations-unknown should format"));
+            for protected in [
+                "definitely-not-a-real-integration",
+                "`neuro quickstart`",
+                "`neuro config set channels.<name>.<field>=<value>`",
+            ] {
+                assert!(
+                    unknown.contains(protected),
+                    "{locale}: cli-integrations-unknown must preserve {protected:?}: {unknown}"
+                );
+            }
+            assert!(
+                !unknown.contains('{') && !unknown.contains('}'),
+                "{locale}: cli-integrations-unknown left an unformatted placeholder: {unknown}"
+            );
+
+            match locale {
+                "es" => assert!(unknown.contains("Integración desconocida")),
+                "fr" => assert!(unknown.contains("Intégration inconnue")),
+                "ja" => assert!(unknown.contains("不明なインテグレーション")),
+                "zh-CN" => assert!(unknown.contains("未知的集成")),
+                "en" => assert!(unknown.contains("Unknown integration")),
+                _ => unreachable!("unlisted committed locale: {locale}"),
+            }
+        }
+    }
+
+    #[test]
+    fn provider_terminal_failure_endpoint_messages_are_owned_by_each_locale() {
+        for locale in ["en", "es", "fr", "ja", "zh-CN"] {
+            let sources = load_cli_ftl_sources(locale);
+            for key in [
+                "cli-agent-error-provider-connection-local",
+                "cli-agent-error-provider-connection-remote",
+            ] {
+                let formatted = format_cli_string_with_args(
+                    &sources,
+                    key,
+                    &[("endpoint", "http://127.0.0.1:11434/v1")],
+                )
+                .unwrap_or_else(|| panic!("{locale}: {key} should format"));
+                assert!(
+                    formatted.contains("http://127.0.0.1:11434/v1"),
+                    "{locale}: {key} must own endpoint grammar: {formatted}"
+                );
+                assert!(
+                    !formatted.contains("{$endpoint}"),
+                    "{locale}: {key} left an unformatted placeholder: {formatted}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn provider_credential_messages_are_owned_by_each_locale() {
+        for (source, locale) in committed_locale_sources() {
+            let missing = format_ftl_message(
+                source,
+                locale,
+                "cli-agent-error-provider-credentials-missing",
+                &[],
+            )
+            .unwrap_or_else(|| panic!("{locale}: missing-credentials message should format"));
+            assert!(!missing.is_empty(), "{locale}: missing-credentials message");
+
+            for key in [
+                "cli-agent-error-provider-credentials-missing-named",
+                "cli-agent-error-provider-authentication-named",
+            ] {
+                let formatted =
+                    format_ftl_message(source, locale, key, &[("provider", "custom.test")])
+                        .unwrap_or_else(|| panic!("{locale}: {key} should format"));
+                assert!(
+                    formatted.contains("custom.test"),
+                    "{locale}: {key} must include the configured provider: {formatted}"
+                );
+                assert!(
+                    !formatted.contains("{$provider}"),
+                    "{locale}: {key} left an unformatted placeholder: {formatted}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_completion_messages_are_owned_by_each_locale() {
+        for (source, locale) in committed_locale_sources() {
+            for key in [
+                "cli-agent-error-invalid-semantic-completion",
+                "cli-agent-error-incomplete-after-provider-tools",
+            ] {
+                let formatted = format_ftl_message(source, locale, key, &[])
+                    .unwrap_or_else(|| panic!("{locale}: {key} should format"));
+                assert!(!formatted.is_empty(), "{locale}: {key} should not be empty");
+            }
+
+            for key in [
+                "cli-delegate-error-invalid-semantic-completion",
+                "cli-delegate-error-incomplete-after-provider-tools",
+            ] {
+                let formatted =
+                    format_ftl_message(source, locale, key, &[("agent_name", "delegate")])
+                        .unwrap_or_else(|| panic!("{locale}: {key} should format"));
+                assert!(
+                    formatted.contains("delegate"),
+                    "{locale}: {key} must include the agent name: {formatted}"
+                );
+                assert!(
+                    !formatted.contains("{$agent_name}"),
+                    "{locale}: {key} left an unformatted placeholder: {formatted}"
+                );
+            }
+        }
+    }
+
+    /// Argless `channel-approval-*` keys must be defined and non-empty in
+    /// every committed locale.
+    const CHANNEL_APPROVAL_ARGLESS_KEYS: &[&str] = &[
+        "channel-approval-heading",
+        "channel-approval-heading-shout",
+        "channel-approval-tool-label",
+        "channel-approval-args-label",
+        "channel-approval-btn-approve",
+        "channel-approval-btn-deny",
+        "channel-approval-btn-always",
+        "channel-approval-tap-instruction",
+        "channel-telegram-approval-ack-approved",
+        "channel-telegram-approval-ack-always-approved",
+        "channel-telegram-approval-ack-denied",
+        "channel-telegram-approval-ack-not-accepted",
+        "channel-telegram-approval-ack-unknown",
+        "channel-discord-approval-btn-allow-once",
+        "channel-discord-approval-btn-allow-session",
+        "channel-discord-approval-btn-allow-always",
+        "channel-approval-opt-allow-once",
+        "channel-approval-opt-allow-always",
+        "channel-approval-opt-reject",
+        "channel-approval-opt-reject-with-edit",
+    ];
+
+    fn committed_locale_sources() -> [(&'static str, &'static str); 5] {
+        [
+            (include_str!("../locales/en/cli.ftl"), "en"),
+            (include_str!("../locales/es/cli.ftl"), "es"),
+            (include_str!("../locales/fr/cli.ftl"), "fr"),
+            (include_str!("../locales/ja/cli.ftl"), "ja"),
+            (include_str!("../locales/zh-CN/cli.ftl"), "zh-CN"),
+        ]
+    }
+
+    #[test]
+    fn channel_approval_keys_are_defined_in_every_locale() {
+        // Key-parity + command-preservation guard: every new
+        // `channel-approval-*` key must be defined in all 5 committed
+        // locales, and the complete Rust-built reply commands — plus the
+        // tool arg — must survive translation verbatim.
+        for (source, locale) in committed_locale_sources() {
+            for key in CHANNEL_APPROVAL_ARGLESS_KEYS {
+                let value = format_ftl_message(source, locale, key, &[])
+                    .unwrap_or_else(|| panic!("{locale}: {key} should be defined"));
+                assert!(!value.is_empty(), "{locale}: {key} should not be empty");
+            }
+
+            let attribution = format_ftl_message(
+                source,
+                locale,
+                "channel-approval-independent-delegate",
+                &[("caller", "caller<&"), ("target", "target>")],
+            )
+            .unwrap_or_else(|| {
+                panic!("{locale}: channel-approval-independent-delegate should be defined")
+            });
+            for alias in ["caller<&", "target>"] {
+                assert!(
+                    attribution.contains(alias),
+                    "{locale}: attribution should preserve {alias:?}; got {attribution:?}"
+                );
+            }
+
+            let title =
+                format_ftl_message(source, locale, "channel-approval-title", &[("tool", "git")])
+                    .unwrap_or_else(|| {
+                        panic!("{locale}: channel-approval-title should be defined")
+                    });
+            assert!(
+                title.contains("git"),
+                "{locale}: channel-approval-title should inline the tool arg; got {title:?}"
+            );
+
+            let yesno = format_ftl_message(
+                source,
+                locale,
+                "channel-approval-reply-instruction-yesno",
+                &[
+                    ("yes_command", "abc123 yes"),
+                    ("no_command", "abc123 no"),
+                    ("always_command", "abc123 always"),
+                ],
+            )
+            .unwrap_or_else(|| {
+                panic!("{locale}: channel-approval-reply-instruction-yesno should be defined")
+            });
+            for expected in ["abc123 yes", "abc123 no", "abc123 always"] {
+                assert!(
+                    yesno.contains(expected),
+                    "{locale}: reply-instruction-yesno should preserve {expected:?} verbatim; got {yesno:?}"
+                );
+            }
+
+            let approve_deny = format_ftl_message(
+                source,
+                locale,
+                "channel-approval-reply-instruction-approve-deny",
+                &[
+                    ("approve_command", "abc123 approve"),
+                    ("deny_command", "abc123 deny"),
+                    ("always_command", "abc123 always"),
+                ],
+            )
+            .unwrap_or_else(|| {
+                panic!(
+                    "{locale}: channel-approval-reply-instruction-approve-deny should be defined"
+                )
+            });
+            for expected in ["abc123 approve", "abc123 deny", "abc123 always"] {
+                assert!(
+                    approve_deny.contains(expected),
+                    "{locale}: reply-instruction-approve-deny should preserve {expected:?} verbatim; got {approve_deny:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn channel_approval_en_catalogue_matches_expected_literals() {
+        // Byte-exact regression guard: the `en` values are the
+        // source of truth the button/text-reply adapters compose their
+        // rendered prompts from. Pinning them here proves a future catalogue
+        // edit can't silently change the English UI text.
+        type ExpectedCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+
+        let en = include_str!("../locales/en/cli.ftl");
+        let cases: &[ExpectedCase<'_>] = &[
+            ("channel-approval-heading", &[], "Tool approval required"),
+            ("channel-approval-heading-shout", &[], "APPROVAL REQUIRED"),
+            ("channel-approval-tool-label", &[], "Tool"),
+            ("channel-approval-args-label", &[], "Args"),
+            ("channel-approval-btn-approve", &[], "Approve"),
+            ("channel-approval-btn-deny", &[], "Deny"),
+            ("channel-approval-btn-always", &[], "Always"),
+            (
+                "channel-approval-tap-instruction",
+                &[],
+                "Tap a button below:",
+            ),
+            (
+                "channel-approval-reply-instruction-yesno",
+                &[
+                    ("yes_command", "abc123 yes"),
+                    ("no_command", "abc123 no"),
+                    ("always_command", "abc123 always"),
+                ],
+                "Reply: \"abc123 yes\", \"abc123 no\", or \"abc123 always\"",
+            ),
+            (
+                "channel-approval-reply-instruction-approve-deny",
+                &[
+                    ("approve_command", "abc123 approve"),
+                    ("deny_command", "abc123 deny"),
+                    ("always_command", "abc123 always"),
+                ],
+                "Reply `abc123 approve` / `abc123 deny` / `abc123 always`.",
+            ),
+            ("channel-telegram-approval-ack-approved", &[], "Approved"),
+            (
+                "channel-telegram-approval-ack-always-approved",
+                &[],
+                "Always approved",
+            ),
+            ("channel-telegram-approval-ack-denied", &[], "Denied"),
+            (
+                "channel-telegram-approval-ack-not-accepted",
+                &[],
+                "Approval not accepted",
+            ),
+            (
+                "channel-telegram-approval-ack-unknown",
+                &[],
+                "Unknown action",
+            ),
+            ("channel-discord-approval-btn-allow-once", &[], "Allow once"),
+            (
+                "channel-discord-approval-btn-allow-session",
+                &[],
+                "Allow this session",
+            ),
+            (
+                "channel-discord-approval-btn-allow-always",
+                &[],
+                "Always allow",
+            ),
+            ("channel-approval-title", &[("tool", "git")], "Approve git?"),
+            ("channel-approval-opt-allow-once", &[], "Allow once"),
+            ("channel-approval-opt-allow-always", &[], "Always allow"),
+            ("channel-approval-opt-reject", &[], "Reject"),
+            (
+                "channel-approval-opt-reject-with-edit",
+                &[],
+                "Reject with edit",
+            ),
+        ];
+        for (key, args, expected) in cases {
+            let value = format_ftl_message(en, "en", key, args)
+                .unwrap_or_else(|| panic!("en: {key} should format"));
+            assert_eq!(&value, expected, "en: {key} literal drifted");
+        }
+    }
+
+    #[test]
+    fn channel_approval_keys_resolve_via_required_apis_without_sentinel() {
+        // Exercises the production entry point (`get_required_cli_string*`)
+        // rather than only the raw locale sources, pinned to English via the
+        // existing test-only helper (locale is a process-wide `OnceLock`, so
+        // a live locale switch isn't available mid-test-binary) so a typo'd
+        // key at a call site would show up as the `{key}` missing-string
+        // sentinel here exactly as it would in production.
+        for key in CHANNEL_APPROVAL_ARGLESS_KEYS {
+            let value = get_english_cli_string_with_args(key, &[]);
+            assert_ne!(
+                value,
+                format!("{{{key}}}"),
+                "{key} resolved to the missing-string sentinel"
+            );
+        }
+        for (key, args) in [
+            ("channel-approval-title", &[("tool", "git")][..]),
+            (
+                "channel-approval-reply-instruction-yesno",
+                &[
+                    ("yes_command", "abc123 yes"),
+                    ("no_command", "abc123 no"),
+                    ("always_command", "abc123 always"),
+                ][..],
+            ),
+            (
+                "channel-approval-reply-instruction-approve-deny",
+                &[
+                    ("approve_command", "abc123 approve"),
+                    ("deny_command", "abc123 deny"),
+                    ("always_command", "abc123 always"),
+                ][..],
+            ),
+        ] {
+            let value = get_english_cli_string_with_args(key, args);
+            assert_ne!(
+                value,
+                format!("{{{key}}}"),
+                "{key} resolved to the missing-string sentinel"
             );
         }
     }

@@ -10,6 +10,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = ROOT / ".github/workflows/release-stable-manual.yml"
+ATTEST_ACTION_REF = (
+    "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2"
+)
 WORKFLOW = WORKFLOW_PATH.read_text(encoding="utf-8")
 
 
@@ -65,7 +68,9 @@ class ReleaseAttestationContractTest(unittest.TestCase):
         self.assertEqual(self.sbom.count("format: spdx-json"), 1)
         self.assertEqual(self.sbom.count("format: cyclonedx-json"), 1)
         self.assertIn("name: release-sboms", self.sbom)
-        self.assertIn("build-desktop-windows, sbom]", self.publish)
+        needs = re.search(r"(?m)^    needs: \[([^\]]*)\]$", self.publish)
+        self.assertIsNotNone(needs, "publish must declare its needs on one line")
+        self.assertIn("sbom", [job.strip() for job in needs.group(1).split(",")])
         self.assertIn("name: release-sboms", self.publish)
         sequence = ("Collect release assets", "id: attest_payloads")
         offsets = [self.publish.index(marker) for marker in sequence]
@@ -75,12 +80,13 @@ class ReleaseAttestationContractTest(unittest.TestCase):
 
     def test_payload_attestation_is_pinned_and_best_effort(self) -> None:
         step = step_block(self.publish, "attest_payloads")
-        self.assertRegex(
-            step,
-            r"actions/attest-build-provenance@[0-9a-f]{40} # v3\.2\.0",
-        )
+        self.assertIn(f"uses: {ATTEST_ACTION_REF}", step)
         self.assertIn("continue-on-error: true", step)
         self.assertIn("subject-path: release-assets/*", step)
+
+    def test_direct_attestation_action_is_used_exactly_three_times(self) -> None:
+        self.assertEqual(WORKFLOW.count(f"uses: {ATTEST_ACTION_REF}"), 3)
+        self.assertNotIn("actions/attest-build-provenance@", WORKFLOW)
 
     def test_archive_is_built_only_from_verified_offline_material(self) -> None:
         step = step_block(self.publish, "verification_archive")
@@ -140,10 +146,7 @@ class ReleaseAttestationContractTest(unittest.TestCase):
                 step = step_block(self.publish, step_id)
                 self.assertIn(subject, step)
                 self.assertIn("continue-on-error: true", step)
-                self.assertRegex(
-                    step,
-                    r"actions/attest-build-provenance@[0-9a-f]{40} # v3\.2\.0",
-                )
+                self.assertIn(f"uses: {ATTEST_ACTION_REF}", step)
 
     def test_release_uploads_only_the_consolidated_asset_directory(self) -> None:
         self.assertEqual(self.publish.count('gh release create "$TAG" release-assets/*'), 2)

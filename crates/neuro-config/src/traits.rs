@@ -82,6 +82,13 @@ pub enum PropKind {
     StringArray,
     ObjectArray,
     Object,
+    /// Container row for a `#[secret] HashMap<String, String>` field (MCP
+    /// `env`/`headers`, provider `extra_headers`, …). The row exists so
+    /// surfaces can offer "add key" even when the map is empty; its display
+    /// value lists key names only, never values. Individual entries are the
+    /// `<path>.<KEY>` rows: set one to add/replace it, set it to the empty
+    /// string (`config delete`) to remove it.
+    SecretMap,
 }
 
 /// Maps Rust types to PropKind at compile time.
@@ -109,6 +116,7 @@ macro_rules! impl_prop_kind {
 
 impl_prop_kind!(PropKind::Bool, bool);
 impl_prop_kind!(PropKind::String, String);
+impl_prop_kind!(PropKind::String, std::path::PathBuf);
 impl_prop_kind!(PropKind::Float, f64, f32);
 impl_prop_kind!(
     PropKind::Integer,
@@ -183,8 +191,14 @@ impl HasPropKind for crate::multi_agent::MemoryBackendKind {
 impl HasPropKind for crate::multi_agent::OutputModality {
     const PROP_KIND: PropKind = PropKind::Enum;
 }
+impl HasPropKind for crate::multi_agent::MemoryGrant {
+    const PROP_KIND: PropKind = PropKind::Object;
+}
 impl HasPropKind for Vec<crate::multi_agent::AgentAlias> {
     const PROP_KIND: PropKind = PropKind::StringArray;
+}
+impl HasPropKind for Vec<crate::multi_agent::MemoryGrant> {
+    const PROP_KIND: PropKind = PropKind::ObjectArray;
 }
 impl HasPropKind for Vec<crate::multi_agent::PeerUsername> {
     const PROP_KIND: PropKind = PropKind::StringArray;
@@ -236,13 +250,13 @@ impl HasPropKind for crate::schema::DelegateExecutionMode {
 impl HasPropKind for Vec<crate::schema::DelegateTargetConfig> {
     const PROP_KIND: PropKind = PropKind::ObjectArray;
 }
-impl HasPropKind for Vec<crate::schema::NevisRoleMappingConfig> {
-    const PROP_KIND: PropKind = PropKind::ObjectArray;
-}
 impl HasPropKind for Vec<crate::schema::PeripheralBoardConfig> {
     const PROP_KIND: PropKind = PropKind::ObjectArray;
 }
 impl HasPropKind for Vec<crate::schema::ToolFilterGroup> {
+    const PROP_KIND: PropKind = PropKind::ObjectArray;
+}
+impl HasPropKind for Vec<crate::schema::StreamToolArgumentEntry> {
     const PROP_KIND: PropKind = PropKind::ObjectArray;
 }
 
@@ -342,6 +356,23 @@ impl std::fmt::Display for ConfigTab {
     }
 }
 
+/// Setup information for a field required by a covered configuration contract.
+/// Absence of this metadata means the requirement is unknown.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ConfigFieldSetup {
+    pub missing: bool,
+}
+
+/// Potential application mechanism, not evidence of consumer adoption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ApplicationCapability {
+    #[default]
+    ReloadRequired,
+    ModelProviderRefresh,
+}
+
 /// Describes a single property field discovered via `#[derive(Configurable)]`.
 #[derive(Clone)]
 pub struct PropFieldInfo {
@@ -372,6 +403,8 @@ pub struct PropFieldInfo {
     pub derived_from_secret: bool,
     /// Explicit security classification for credential-shaped surfaces.
     pub credential_class: Option<CredentialSurfaceClass>,
+    /// Conservative schema-owned application capability.
+    pub application: ApplicationCapability,
     /// Tab grouping for this field. `ConfigTab::None` when the field has
     /// no tab annotation (flat display, no tab bar).
     pub tab: ConfigTab,
@@ -381,6 +414,9 @@ pub struct PropFieldInfo {
     /// should render a multi-line text area (e.g. a PEM key body) rather
     /// than a single-line input.
     pub multiline: bool,
+    /// Derived from typed config independently of secret display masking. Present only
+    /// for fields required by a covered setup contract.
+    pub setup: Option<ConfigFieldSetup>,
 }
 
 impl PropKind {
@@ -398,6 +434,7 @@ impl PropKind {
             Self::StringArray => "string_array",
             Self::ObjectArray => "object_array",
             Self::Object => "object",
+            Self::SecretMap => "secret_map",
         }
     }
 }
@@ -415,6 +452,7 @@ impl std::fmt::Debug for PropFieldInfo {
             .field("kind", &self.kind)
             .field("is_secret", &self.is_secret)
             .field("credential_class", &self.credential_class)
+            .field("application", &self.application)
             .field("tab", &self.tab)
             .finish_non_exhaustive()
     }
@@ -848,6 +886,9 @@ pub struct ConfigFieldEntry {
     /// instead of a single-line input.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multiline: bool,
+    /// A present entry identifies a required field. Absence is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<ConfigFieldSetup>,
 }
 
 impl ConfigFieldEntry {
@@ -881,6 +922,7 @@ impl ConfigFieldEntry {
             tab: info.tab,
             alias_source: info.alias_source,
             multiline: info.multiline,
+            setup: info.setup,
         }
     }
 }
@@ -922,11 +964,14 @@ pub struct IntegrationDescriptor {
 /// Metadata for one channel type, as returned by [`crate::schema::ChannelsConfig::channels`].
 #[derive(Debug, Clone)]
 pub struct ChannelInfo {
-    /// Canonical kebab-case identifier used in config TOML
-    /// (`[channels.<kind>]`). Matches the field name on
-    /// `ChannelsConfig` so Quickstart and other surfaces can
-    /// reuse the schema's own labeling without a parallel map.
+    /// Canonical runtime/API identifier for the channel type. This can differ
+    /// from the config map key when multiple runtime backends share one
+    /// `ChannelsConfig` field, such as `whatsapp-web` and `whatsapp`.
     pub kind: &'static str,
+    /// Canonical `ChannelsConfig` map key used by config APIs and TOML paths.
+    /// Keep this separate from `kind`: runtime channel identifiers can use
+    /// kebab-case or distinguish backends that share one config map.
+    pub config_key: &'static str,
     pub name: &'static str,
     pub desc: &'static str,
     pub configured: bool,
@@ -1144,7 +1189,7 @@ mod secret_field_tests {
 #[cfg(test)]
 mod resource_key_tests {
     // Pins `MapKeySection::resource_key`, the discriminator that
-    // `ensure_map_key_for_prop_path` (in the `neurolabs` binary crate)
+    // `ensure_map_key_for_prop_path` (in the `neuro` binary crate)
     // filters on: `true` for sections keyed by a value drawn from another
     // domain (a model id, tool name, …) that may itself contain dots;
     // `false` for sections keyed by a short operator-chosen alias.

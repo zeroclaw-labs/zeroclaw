@@ -8,6 +8,7 @@ use neuro_config::presets::{
     SelectorChoice, recommended_runtime_preset, risk_preset, runtime_preset,
 };
 use neuro_config::schema::{Config, WireApi};
+use neuro_config::traits::AliasSource;
 
 /// Which surface invoked the Quickstart. Stamped on every event in
 /// the apply path so SSE/dashboard consumers can filter by origin
@@ -224,18 +225,90 @@ pub fn validate_only_with_surface(
     if ok { Ok(()) } else { Err(errors) }
 }
 
+/// Terminal outcome of one quickstart application.
+#[derive(Debug)]
+pub enum QuickstartApplyOutcome {
+    /// Config persisted (and published, when the caller completed the
+    /// staged apply as a config commit) and every personality file moved
+    /// into place.
+    Applied(AppliedAgent),
+    /// Config persisted and published, but a post-commit side effect
+    /// (personality-file installation) failed. The committed config is
+    /// NOT rolled back — the agent is valid without the files — and the
+    /// errors are reported truthfully so the operator can repair the
+    /// files.
+    CommittedWithSideEffectErrors {
+        agent: AppliedAgent,
+        errors: Vec<QuickstartError>,
+    },
+}
+
+/// One staged quickstart application: a validated, mutated working config
+/// plus its personality temp files, ready for the irreversible
+/// persist-and-publish phase. Created by [`stage_apply`]; completed either
+/// as a one-shot ([`complete_staged_apply`], for private-config callers
+/// like the CLI) or as an admitted config commit
+/// ([`complete_staged_apply_as_commit`], for the supervised transports).
+pub struct StagedQuickstartApply {
+    working: Box<Config>,
+    staged_files: Vec<StagedPersonalityWrite>,
+    applied: AppliedAgent,
+    surface: Surface,
+    started: std::time::Instant,
+}
+
 pub async fn apply(
     submission: BuilderSubmission,
     config: &mut Config,
-) -> Result<AppliedAgent, Vec<QuickstartError>> {
+) -> Result<QuickstartApplyOutcome, Vec<QuickstartError>> {
     apply_with_surface(submission, config, Surface::Web).await
 }
 
+/// One-shot quickstart application for callers that own a private
+/// `Config` with no supervised publication domain (the CLI). Persists the
+/// staged config and installs the personality files; there is no live
+/// publication to make, so a post-commit side-effect failure is reported
+/// without any publication semantics.
 pub async fn apply_with_surface(
     submission: BuilderSubmission,
     config: &mut Config,
     surface: Surface,
-) -> Result<AppliedAgent, Vec<QuickstartError>> {
+) -> Result<QuickstartApplyOutcome, Vec<QuickstartError>> {
+    apply_with_surface_checked(submission, config, surface, &|_| Ok(())).await
+}
+
+/// One-shot application with a policy compile check before persistence.
+pub async fn apply_with_surface_checked(
+    submission: BuilderSubmission,
+    config: &mut Config,
+    surface: Surface,
+    staged_check: &(dyn Fn(&Config) -> Result<(), String> + Sync),
+) -> Result<QuickstartApplyOutcome, Vec<QuickstartError>> {
+    let staged = stage_apply_checked(submission, config, surface, staged_check)?;
+    complete_staged_apply(staged).await
+}
+
+/// Validate one submission and stage it onto a working config clone:
+/// every mutation (provider, presets, channels, peer groups, agent,
+/// completion flag) plus personality-file staging to tempfiles. No
+/// irreversible work happens here — a rejected submission returns with
+/// nothing on disk changed, and dropping the returned staging (or never
+/// completing it) cleans up its temp files.
+pub fn stage_apply(
+    submission: BuilderSubmission,
+    config: &mut Config,
+    surface: Surface,
+) -> Result<StagedQuickstartApply, Vec<QuickstartError>> {
+    stage_apply_checked(submission, config, surface, &|_| Ok(()))
+}
+
+/// Compile the staged authorization policy before any persistent write.
+pub fn stage_apply_checked(
+    submission: BuilderSubmission,
+    config: &mut Config,
+    surface: Surface,
+    staged_check: &(dyn Fn(&Config) -> Result<(), String> + Sync),
+) -> Result<StagedQuickstartApply, Vec<QuickstartError>> {
     let ctx = RunCtx::new(surface);
     let started = std::time::Instant::now();
 
@@ -297,6 +370,29 @@ pub async fn apply_with_surface(
                 &[("err", &err.to_string())],
             )]
         })?;
+    // Quickstart shares the daemon's configuration source of truth. Validate
+    // the auth section before its first persistent write so an RPC response
+    // can never say a rejected policy was not saved after disk has changed.
+    config.validate_auth().map_err(|err| {
+        vec![QuickstartError::for_surface(
+            Some(&ctx),
+            QuickstartStep::Agent,
+            "",
+            format!("authorization config rejected before persistence: {err}"),
+            "cli-quickstart-error-auth-validation",
+            &[("err", &err.to_string())],
+        )]
+    })?;
+    staged_check(config).map_err(|err| {
+        vec![QuickstartError::for_surface(
+            Some(&ctx),
+            QuickstartStep::Agent,
+            "",
+            format!("authorization config rejected before persistence: {err}"),
+            "cli-quickstart-error-auth-validation",
+            &[("err", &err)],
+        )]
+    })?;
     ::neuro_log::record!(
         INFO,
         ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(merge_attrs(
@@ -306,7 +402,70 @@ pub async fn apply_with_surface(
         "quickstart: completion flag flipped"
     );
 
-    let dirty_count = config.dirty_paths.len();
+    // The caller's config stays mutated exactly as the historical
+    // one-shot path left it; the staging carries its own copy into the
+    // irreversible phase.
+    Ok(StagedQuickstartApply {
+        working: Box::new(config.clone()),
+        staged_files,
+        applied,
+        surface,
+        started,
+    })
+}
+
+/// Persist one staged quickstart and install its personality files
+/// without a publication domain. A persistence failure returns with
+/// nothing committed; a personality failure returns
+/// [`QuickstartApplyOutcome::CommittedWithSideEffectErrors`] because the
+/// config is already on disk.
+pub async fn complete_staged_apply(
+    mut staged: StagedQuickstartApply,
+) -> Result<QuickstartApplyOutcome, Vec<QuickstartError>> {
+    let ctx = RunCtx::new(staged.surface);
+    persist_staged_config(&mut staged, &ctx).await?;
+    finish_staged_apply(staged, &ctx).await
+}
+
+/// Complete one staged quickstart as an admitted, serialized config
+/// commit: persist the staged config, publish it under `revision` (the
+/// caller allocated it before any irreversible I/O), then move the
+/// staged personality files into place.
+///
+/// A pre-commit persistence failure returns `Err` with the previously
+/// published pair untouched. After the committed publication, a
+/// personality failure is reported through
+/// [`QuickstartApplyOutcome::CommittedWithSideEffectErrors`] — the
+/// publication stands, the error is truthful — which is exactly the
+/// boundary the supervised transports must answer for.
+pub async fn complete_staged_apply_as_commit(
+    mut staged: StagedQuickstartApply,
+    commit: &crate::live_config_authority::ConfigCommit,
+    revision: neuro_config::live::ConfigRevision,
+) -> Result<QuickstartApplyOutcome, Vec<QuickstartError>> {
+    let ctx = RunCtx::new(staged.surface);
+    persist_staged_config(&mut staged, &ctx).await?;
+    let published = staged.working.clone();
+    if let Err(error) = commit.publish(revision, *published) {
+        return Err(vec![QuickstartError::for_surface(
+            Some(&ctx),
+            QuickstartStep::Agent,
+            "",
+            format!("failed to publish quickstart config: {error}"),
+            "cli-quickstart-error-publish-config",
+            &[("err", &error.to_string())],
+        )]);
+    }
+    finish_staged_apply(staged, &ctx).await
+}
+
+/// Persist the staged working config. Shared by the one-shot and
+/// commit-completion paths; logs the persist window on both.
+async fn persist_staged_config(
+    staged: &mut StagedQuickstartApply,
+    ctx: &RunCtx,
+) -> Result<(), Vec<QuickstartError>> {
+    let dirty_count = staged.working.dirty_paths.len();
     let write_started = std::time::Instant::now();
     ::neuro_log::record!(
         DEBUG,
@@ -318,7 +477,7 @@ pub async fn apply_with_surface(
         ),
         "quickstart: persist start"
     );
-    let write_result = config.save_dirty().await;
+    let write_result = staged.working.save_dirty().await;
     let write_ms = write_started.elapsed().as_millis() as u64;
     match &write_result {
         Ok(_) => ::neuro_log::record!(
@@ -351,24 +510,42 @@ pub async fn apply_with_surface(
     }
     write_result.map_err(|err| {
         vec![QuickstartError::for_surface(
-            Some(&ctx),
+            Some(ctx),
             QuickstartStep::Agent,
             "",
             format!("failed to persist config: {err}"),
             "cli-quickstart-error-persist-config",
             &[("err", &err.to_string())],
         )]
-    })?;
+    })
+}
 
-    // Config landed atomically — now move the staged personality files
-    // into place. Any failure here is reported but does not unwind the
-    // already-persisted config; the agent is valid without them.
+/// Move the staged personality files into place and produce the terminal
+/// outcome. Any failure here is reported but does not unwind the
+/// already-committed config; the agent is valid without the files.
+async fn finish_staged_apply(
+    staged: StagedQuickstartApply,
+    ctx: &RunCtx,
+) -> Result<QuickstartApplyOutcome, Vec<QuickstartError>> {
+    let StagedQuickstartApply {
+        working: _,
+        mut staged_files,
+        applied,
+        surface: _,
+        started,
+    } = staged;
     let mut commit_errors = Vec::new();
-    commit_personality_files(staged_files, &mut commit_errors, Some(&ctx));
+    commit_personality_files(
+        std::mem::take(&mut staged_files),
+        &mut commit_errors,
+        Some(ctx),
+    );
     if !commit_errors.is_empty() {
-        return Err(commit_errors);
+        return Ok(QuickstartApplyOutcome::CommittedWithSideEffectErrors {
+            agent: applied,
+            errors: commit_errors,
+        });
     }
-
     ::neuro_log::record!(
         INFO,
         ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Complete)
@@ -383,7 +560,7 @@ pub async fn apply_with_surface(
             )),
         "quickstart: apply complete"
     );
-    Ok(applied)
+    Ok(QuickstartApplyOutcome::Applied(applied))
 }
 
 pub fn record_dismissed(run_id: &str, surface: Surface, last_step: Option<QuickstartStep>) {
@@ -524,12 +701,7 @@ pub fn snapshot_state(cfg: &Config) -> QuickstartState {
         default_runtime_profile: recommended_runtime_preset(None)
             .map(|preset| preset.preset_name.to_string())
             .unwrap_or_default(),
-        model_providers: cfg
-            .providers
-            .models
-            .iter_entries()
-            .map(|(family, alias, _)| format!("{family}.{alias}"))
-            .collect(),
+        model_providers: cfg.resolve_alias_source(AliasSource::ModelProviders),
         channels: collect_aliased_refs(&cfg.channels),
         unassigned_channels: collect_aliased_refs(&cfg.channels)
             .into_iter()
@@ -691,7 +863,14 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
                 codex_auth_preselected,
             )
         }
-        FieldSection::Channel => (format!("channels.{type_key}"), CHANNEL_ESSENTIALS, false),
+        FieldSection::Channel => {
+            let essentials = if type_key == "webhook" {
+                WEBHOOK_CHANNEL_ESSENTIALS
+            } else {
+                CHANNEL_ESSENTIALS
+            };
+            (format!("channels.{type_key}"), essentials, false)
+        }
         FieldSection::PeerGroup => ("peer_groups".to_string(), PEER_GROUP_ESSENTIALS, false),
     };
 
@@ -715,7 +894,9 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
         if !essentials.contains(&field_path) {
             continue;
         }
-        let default = if info.is_secret {
+        let default = if section_path == "channels.webhook" && field_path == "port" {
+            Some(neuro_config::schema::DEFAULT_WEBHOOK_CHANNEL_PORT.to_string())
+        } else if info.is_secret {
             None
         } else {
             let raw = info.display_value.trim();
@@ -766,9 +947,18 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
 /// Essentials per section kind. Kept in one place so adding a
 /// provider type or channel kind lights up Quickstart for free,
 /// while keeping the modal focused on what an agent cannot start
-/// without.
-const MODEL_PROVIDER_ESSENTIALS: &[&str] = &["model", QUICKSTART_AUTH_MODE_FIELD, "api_key", "uri"];
+/// without. `model` comes last for model providers: the model catalog
+/// is listed from the endpoint and credentials asked before it.
+const MODEL_PROVIDER_ESSENTIALS: &[&str] = &[QUICKSTART_AUTH_MODE_FIELD, "api_key", "uri", "model"];
 const CHANNEL_ESSENTIALS: &[&str] = &["bot_token", "token", "webhook_url", "allowed_users"];
+const WEBHOOK_CHANNEL_ESSENTIALS: &[&str] = &[
+    "bot_token",
+    "token",
+    "webhook_url",
+    "allowed_users",
+    "port",
+    "secret",
+];
 const PEER_GROUP_ESSENTIALS: &[&str] = &["channel", "external_peers", "agents", "ignore"];
 
 const QUICKSTART_AUTH_MODE_FIELD: &str = "auth_mode";
@@ -1018,6 +1208,24 @@ fn emit_selector_pick(ctx: Option<&RunCtx>, selector: &str, mode: &str, value: &
 
 // ── Model provider ─────────────────────────────────────────────────
 
+/// Quickstart enrichment is best-effort and runs inline with the apply RPC,
+/// so it owns a short deadline instead of changing the shared provider helper's
+/// contract for interactive gateway and doctor callers.
+const CONTEXT_WINDOW_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+async fn fetch_quickstart_context_window(
+    provider_type: &str,
+    provider_config: &neuro_config::schema::ModelProviderConfig,
+) -> Option<usize> {
+    tokio::time::timeout(
+        CONTEXT_WINDOW_FETCH_TIMEOUT,
+        neuro_providers::fetch_context_window(provider_type, provider_config),
+    )
+    .await
+    .ok()
+    .flatten()
+}
+
 fn apply_model_provider(
     config: &mut Config,
     choice: &SelectorChoice<ModelProviderChoice>,
@@ -1040,7 +1248,7 @@ fn apply_model_provider(
                     return None;
                 }
             };
-            if !section_has_alias(config, "providers.models", family, alias) {
+            if config.providers.models.find(family, alias).is_none() {
                 let path = format!("providers.models.{family}.{alias}");
                 errors.push(QuickstartError::for_surface(
                     ctx,
@@ -1129,7 +1337,12 @@ fn apply_model_provider(
                 ));
                 return None;
             }
-            if section_has_alias(config, "providers.models", provider_type, &choice.alias) {
+            if config
+                .providers
+                .models
+                .find(provider_type, &choice.alias)
+                .is_some()
+            {
                 let alias_ref = format!("{}.{}", provider_type, choice.alias);
                 errors.push(QuickstartError::for_surface(
                     ctx,
@@ -1235,9 +1448,10 @@ fn apply_model_provider(
                 })
                 .unwrap_or(false)
                 && let Some(ctx) = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(
-                        neuro_providers::fetch_context_window(provider_type, &provider_config),
-                    )
+                    tokio::runtime::Handle::current().block_on(fetch_quickstart_context_window(
+                        provider_type,
+                        &provider_config,
+                    ))
                 })
             {
                 let _ = config
@@ -1460,6 +1674,11 @@ fn apply_channels(
                         ));
                         continue;
                     }
+                    if family == "webhook"
+                        && !validate_enabled_webhook_port(config, alias, idx, errors, ctx)
+                    {
+                        continue;
+                    }
                     refs.push(reference.clone());
                 } else {
                     errors.push(QuickstartError::for_surface(
@@ -1521,6 +1740,23 @@ fn apply_channels(
                     ));
                     continue;
                 }
+                if config_channel_type == "webhook"
+                    && entry
+                        .fields
+                        .get("secret")
+                        .and_then(|value| usable_quickstart_value(value))
+                        .is_none()
+                {
+                    errors.push(QuickstartError::for_surface(
+                        ctx,
+                        QuickstartStep::Channels,
+                        format!("channels[{idx}].fields.secret"),
+                        "webhook secret is required",
+                        "cli-quickstart-error-webhook-secret-required",
+                        &[],
+                    ));
+                    continue;
+                }
                 let mut staged = config.clone();
                 if let Err(err) =
                     staged.create_map_key(&format!("channels.{config_channel_type}"), alias)
@@ -1533,6 +1769,24 @@ fn apply_channels(
                     continue;
                 }
                 let prefix = format!("channels.{config_channel_type}.{alias}");
+                if config_channel_type == "webhook"
+                    && entry
+                        .fields
+                        .get("port")
+                        .and_then(|value| usable_quickstart_value(value))
+                        .is_none()
+                    && let Err(err) = staged.set_prop_persistent(
+                        &format!("{prefix}.port"),
+                        &neuro_config::schema::DEFAULT_WEBHOOK_CHANNEL_PORT.to_string(),
+                    )
+                {
+                    errors.push(QuickstartError::new(
+                        QuickstartStep::Channels,
+                        format!("channels[{idx}].fields.port"),
+                        err.to_string(),
+                    ));
+                    continue;
+                }
                 let mut fields: Vec<_> = entry
                     .fields
                     .iter()
@@ -1577,6 +1831,12 @@ fn apply_channels(
                         format!("channels[{idx}].fields.enabled"),
                         err.to_string(),
                     ));
+                    failed = true;
+                }
+                if !failed
+                    && config_channel_type == "webhook"
+                    && !validate_enabled_webhook_port(&staged, alias, idx, errors, ctx)
+                {
                     failed = true;
                 }
                 if !failed
@@ -1635,6 +1895,72 @@ fn apply_channels(
 fn channel_exists(config: &Config, channel_type: &str, alias: &str) -> bool {
     let probe = format!("channels.{channel_type}.{alias}.enabled");
     config.get_prop(&probe).is_ok()
+}
+
+/// Validate one enabled webhook selection against the complete staged config.
+///
+/// Both fresh and existing selectors pass through this boundary so choosing a
+/// preconfigured webhook cannot bypass the same-port rule enforced while a new
+/// alias is staged. Returns `true` for disabled aliases because they do not
+/// start listeners.
+fn validate_enabled_webhook_port(
+    config: &Config,
+    alias: &str,
+    index: usize,
+    errors: &mut Vec<QuickstartError>,
+    ctx: Option<&RunCtx>,
+) -> bool {
+    let Some(webhook) = config.channels.webhook.get(alias) else {
+        return true;
+    };
+    if !webhook.enabled {
+        return true;
+    }
+    let port = webhook.port;
+    let Some(other) = conflicting_enabled_webhook_alias(config, alias, port).map(str::to_string)
+    else {
+        return true;
+    };
+    let port_text = port.to_string();
+    errors.push(QuickstartError::for_surface(
+        ctx,
+        QuickstartStep::Channels,
+        format!("channels[{index}].fields.port"),
+        format!(
+            "webhook port {port_text} is already used by enabled webhook `{other}` — each enabled webhook needs its own port"
+        ),
+        "cli-quickstart-error-webhook-port-conflict",
+        &[("port", port_text.as_str()), ("alias", other.as_str())],
+    ));
+    false
+}
+
+/// Find an already-enabled webhook alias that would claim `port`.
+///
+/// The webhook listener binds `0.0.0.0:<port>` — [`WebhookConfig`] has no
+/// host/interface knob — so the port alone identifies the listen address and
+/// two enabled aliases sharing one are guaranteed to collide at bind time.
+/// Disabled aliases never start a listener, so they never conflict.
+///
+/// `config` here is the *staged* post-apply config, so this sees both aliases
+/// already persisted and the fresh aliases staged earlier in the same
+/// submission. `alias` (the entry being validated) is skipped so an entry
+/// never conflicts with itself. Matches are minimised by alias name to keep
+/// the reported conflict stable across `HashMap` iteration order.
+fn conflicting_enabled_webhook_alias<'a>(
+    config: &'a Config,
+    alias: &str,
+    port: u16,
+) -> Option<&'a str> {
+    config
+        .channels
+        .webhook
+        .iter()
+        .filter(|(other, webhook)| {
+            other.as_str() != alias && webhook.enabled && webhook.port == port
+        })
+        .map(|(other, _)| other.as_str())
+        .min()
 }
 
 // ── Peer groups ────────────────────────────────────────────────────
@@ -2002,16 +2328,6 @@ fn split_ref(reference: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn section_has_alias(config: &Config, prefix: &str, family: &str, alias: &str) -> bool {
-    for probe_field in ["enabled", "model", "uri"] {
-        let probe = format!("{prefix}.{family}.{alias}.{probe_field}");
-        if config.get_prop(&probe).is_ok() {
-            return true;
-        }
-    }
-    false
-}
-
 fn storage_has_ref(config: &Config, reference: &str) -> bool {
     collect_aliased_refs(&config.storage)
         .iter()
@@ -2028,6 +2344,45 @@ pub async fn model_catalog(
     model_catalog_with_config(None, model_provider).await
 }
 
+/// Catalog for a model provider Quickstart has not written yet. A `uri` or
+/// `api_key` already entered in `fields` is used for the listing, so a
+/// self-hosted server is asked at the address the operator gave rather than
+/// at the family default. With neither, this is [`model_catalog`].
+pub async fn model_catalog_for_fields(
+    type_key: &str,
+    fields: &std::collections::HashMap<String, String>,
+) -> (
+    Vec<String>,
+    Option<std::collections::HashMap<String, neuro_api::model_provider::ModelPricing>>,
+    bool,
+) {
+    const PROBE_ALIAS: &str = "quickstart";
+    let entered = |key: &str| {
+        fields
+            .get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty() && *value != neuro_config::traits::UNSET_DISPLAY)
+            .map(str::to_string)
+    };
+    let (uri, api_key) = (entered("uri"), entered("api_key"));
+    if uri.is_none() && api_key.is_none() {
+        return model_catalog(type_key).await;
+    }
+    let Some((provider_type, _)) = resolve_model_provider_type(type_key) else {
+        return model_catalog(type_key).await;
+    };
+    let mut probe = Config::default();
+    let Some(entry) = probe.providers.models.ensure(provider_type, PROBE_ALIAS) else {
+        return model_catalog(type_key).await;
+    };
+    entry.uri = uri;
+    entry.api_key = api_key;
+    model_catalog_with_config(Some(&probe), &format!("{provider_type}.{PROBE_ALIAS}")).await
+}
+
+/// Backward-compatible catalog projection for callers that intentionally treat
+/// discovery failure as an unavailable catalog. Configured-profile surfaces
+/// should call [`model_catalog_with_config_result`] to preserve actionable errors.
 pub async fn model_catalog_with_config(
     config: Option<&Config>,
     model_provider: &str,
@@ -2036,82 +2391,35 @@ pub async fn model_catalog_with_config(
     Option<std::collections::HashMap<String, neuro_api::model_provider::ModelPricing>>,
     bool,
 ) {
-    let resolved = config.and_then(|cfg| cfg.providers.models.find_by_name(model_provider));
-    let api_key = resolved
-        .as_ref()
-        .and_then(|(_family, _alias, base)| base.api_key.clone());
-    // Honor a configured custom endpoint so proxied / self-hosted OpenAI-compatible
-    // deployments list from their own `/models` rather than the family default.
-    let api_url = resolved.as_ref().and_then(|(_family, _alias, base)| {
-        base.uri
-            .as_deref()
-            .map(str::trim)
-            .filter(|u| !u.is_empty())
-            .map(ToString::to_string)
-    });
-    // `create_model_provider` and the chat-catalog ranker expect a bare family
-    // name, not a dotted ref. Prefer the family `find_by_name` resolved; when it
-    // could not (no config / unknown alias) strip any `<family>.<alias>` suffix
-    // ourselves so a dotted selector still constructs.
-    let family: &str = resolved
-        .as_ref()
-        .map(|(family, _alias, _base)| *family)
-        .unwrap_or_else(|| {
-            model_provider
-                .split_once('.')
-                .map_or(model_provider, |(f, _)| f)
-        });
+    model_catalog_with_config_result(config, model_provider)
+        .await
+        .unwrap_or_default()
+}
 
-    let handle = neuro_providers::create_model_provider_with_url(
-        family,
-        api_key.as_deref(),
-        api_url.as_deref(),
-    );
-    if let Ok(handle) = handle
-        && let Ok(models) = neuro_providers::ProviderDispatch::from_ref(&*handle)
-            .list_models_with_pricing()
-            .await
-        && !models.is_empty()
-    {
-        let raw_pricing: std::collections::HashMap<
-            String,
-            neuro_api::model_provider::ModelPricing,
-        > = models
-            .iter()
-            .filter_map(|m| m.pricing.as_ref().map(|p| (m.id.clone(), p.clone())))
-            .collect();
-        let ids = models.into_iter().map(|m| m.id).collect();
-        let Some(ids) = neuro_providers::catalog::sort_model_catalog_for_chat(family, ids) else {
-            return (Vec::new(), None, false);
-        };
-        let pricing: std::collections::HashMap<String, neuro_api::model_provider::ModelPricing> =
-            ids.iter()
-                .filter_map(|id| raw_pricing.get(id).map(|p| (id.clone(), p.clone())))
-                .collect();
-        let pricing = if pricing.is_empty() {
-            None
-        } else {
-            Some(pricing)
-        };
-        return (ids, pricing, true);
-    }
-    match neuro_providers::catalog::list_models_for_family(family).await {
-        Ok(models) if !models.is_empty() => (
-            neuro_providers::catalog::sort_model_catalog_for_chat(family, models)
-                .unwrap_or_default(),
-            None,
-            true,
-        ),
-        _ => (Vec::new(), None, false),
-    }
+pub async fn model_catalog_with_config_result(
+    config: Option<&Config>,
+    model_provider: &str,
+) -> anyhow::Result<(
+    Vec<String>,
+    Option<std::collections::HashMap<String, neuro_api::model_provider::ModelPricing>>,
+    bool,
+)> {
+    neuro_providers::catalog::model_catalog_with_config_result(config, model_provider).await
+}
+
+pub(crate) fn model_listing_is_unsupported(error: &anyhow::Error) -> bool {
+    neuro_providers::catalog::model_listing_is_unsupported(error)
 }
 
 /// `true` for model_provider families that need no remote credential.
 #[must_use]
 pub fn model_provider_is_local(model_provider: &str) -> bool {
+    let family = model_provider
+        .split_once('.')
+        .map_or(model_provider, |(family, _)| family);
     neuro_providers::list_model_providers()
         .iter()
-        .find(|p| p.name == model_provider)
+        .find(|p| p.name == family)
         .is_some_and(|p| p.local)
 }
 
@@ -2120,7 +2428,7 @@ mod tests {
     use super::*;
     use neuro_config::presets::{
         AgentIdentity, BuilderSubmission, ChannelQuickStart, MemoryChoice, ModelProviderChoice,
-        SelectorChoice,
+        QuickstartPersonalityFile, SelectorChoice,
     };
     use neuro_config::schema::Config;
 
@@ -2211,6 +2519,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn snapshot_state_sorts_configured_model_provider_refs() {
+        let mut cfg = Config::default();
+        cfg.create_map_key("providers.models.openai", "zeta")
+            .unwrap();
+        cfg.create_map_key("providers.models.anthropic", "omega")
+            .unwrap();
+        cfg.create_map_key("providers.models.anthropic", "alpha")
+            .unwrap();
+
+        let snapshot = snapshot_state(&cfg);
+
+        assert_eq!(
+            snapshot.model_providers,
+            vec![
+                "anthropic.alpha".to_string(),
+                "anthropic.omega".to_string(),
+                "openai.zeta".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn model_provider_alias_checks_preserve_existing_and_duplicate_behavior() {
+        let mut cfg = Config::default();
+        cfg.providers
+            .models
+            .openrouter
+            .insert("default".into(), Default::default());
+
+        let mut errors = Vec::new();
+        let existing = apply_model_provider(
+            &mut cfg,
+            &SelectorChoice::Existing("openrouter.default".into()),
+            &mut errors,
+            None,
+        );
+        assert_eq!(existing.as_deref(), Some("openrouter.default"));
+        assert!(errors.is_empty(), "existing alias errors: {errors:?}");
+
+        let duplicate = ModelProviderChoice {
+            provider_type: "openrouter".into(),
+            alias: "default".into(),
+            model: "openai/gpt-5.4".into(),
+            fields: std::collections::HashMap::new(),
+        };
+        let mut errors = Vec::new();
+        let fresh = apply_model_provider(
+            &mut cfg,
+            &SelectorChoice::Fresh(duplicate),
+            &mut errors,
+            None,
+        );
+        assert!(fresh.is_none());
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("already exists")),
+            "duplicate alias errors: {errors:?}"
+        );
     }
 
     fn fresh_submission(agent_name: &str) -> BuilderSubmission {
@@ -2601,6 +2971,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn field_shape_asks_endpoint_and_credentials_before_model() {
+        for kind in ["llamacpp", "openai", "anthropic"] {
+            let rows = super::field_shape(super::FieldSection::ModelProvider, kind);
+            let keys: Vec<&str> = rows.iter().map(|r| r.key.as_str()).collect();
+            assert!(
+                keys.contains(&"uri") && keys.contains(&"api_key"),
+                "field_shape for `{kind}` must ask for the endpoint and key; got {keys:?}",
+            );
+            assert_eq!(
+                keys.last(),
+                Some(&"model"),
+                "`{kind}` must ask for the model after its endpoint and credentials, \
+                 so the catalog is listed from them; got {keys:?}",
+            );
+        }
+    }
+
     /// Codex subscription auth: `field_shape(ModelProvider, "openai")` exposes
     /// one Quickstart-only auth selector instead of raw config toggles. Apply
     /// translates `auth_mode = "codex"` into the canonical persisted
@@ -2699,6 +3087,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn webhook_channel_quickstart_fields_include_port_and_secret() {
+        let rows = super::field_shape(super::FieldSection::Channel, "webhook");
+        let port = rows
+            .iter()
+            .find(|row| row.key == "port")
+            .expect("webhook port row");
+        assert_eq!(port.default.as_deref(), Some("8090"));
+        assert!(port.required);
+        assert!(!port.is_secret);
+
+        let secret = rows
+            .iter()
+            .find(|row| row.key == "secret")
+            .expect("webhook secret row");
+        assert!(secret.required);
+        assert!(secret.is_secret);
+        assert_eq!(secret.default, None);
+    }
+
+    #[test]
+    fn non_webhook_channel_quickstart_fields_exclude_webhook_requirements() {
+        for channel_type in ["irc", "lark"] {
+            let rows = super::field_shape(super::FieldSection::Channel, channel_type);
+            assert!(
+                rows.iter()
+                    .all(|row| row.key != "port" && row.key != "secret"),
+                "{channel_type} must not inherit webhook-only fields; got {rows:?}"
+            );
+        }
+    }
+
     async fn apply_to_temp(submission: BuilderSubmission) -> (tempfile::TempDir, Config) {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
@@ -2717,6 +3137,65 @@ mod tests {
     fn reload(dir: &tempfile::TempDir) -> Config {
         let raw = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
         toml::from_str(&raw).expect("on-disk config must round-trip")
+    }
+
+    #[tokio::test]
+    async fn quickstart_apply_rejects_an_invalid_auth_policy_before_any_disk_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            config_path: dir.path().join("config.toml"),
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        };
+        config.save().await.unwrap();
+        let before = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+
+        let errors = super::apply_with_surface_checked(
+            fresh_submission("bot"),
+            &mut config,
+            Surface::Tui,
+            &|_staged| Err("authorization policy does not compile".to_string()),
+        )
+        .await
+        .expect_err("a rejected staged policy must refuse the apply");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("rejected before persistence")),
+            "{errors:?}"
+        );
+
+        let after = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert_eq!(
+            before, after,
+            "a rejected policy must not reach disk before the caller is told nothing was saved"
+        );
+    }
+
+    #[tokio::test]
+    async fn quickstart_apply_still_persists_a_valid_submission() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            config_path: dir.path().join("config.toml"),
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        };
+        config.save().await.unwrap();
+
+        super::apply_with_surface_checked(
+            fresh_submission("bot"),
+            &mut config,
+            Surface::Tui,
+            &|_staged| Ok(()),
+        )
+        .await
+        .expect("an accepted staged policy still applies");
+
+        let reloaded = reload(&dir);
+        assert!(
+            reloaded.agents.contains_key("bot"),
+            "the agent must persist"
+        );
     }
 
     #[tokio::test]
@@ -2839,6 +3318,361 @@ mod tests {
             "123:ABC"
         );
         assert!(reloaded.channels.telegram["ops"].enabled);
+    }
+
+    #[tokio::test]
+    async fn webhook_channel_quickstart_fields_persist() {
+        let mut submission = fresh_submission("bot");
+        submission.channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "webhook",
+            "inbound",
+            &[("port", "9191"), ("secret", "shared-secret")],
+        ))];
+
+        let (dir, _) = apply_to_temp(submission).await;
+        let reloaded = reload(&dir);
+        let webhook = &reloaded.channels.webhook["inbound"];
+        assert_eq!(webhook.port, 9191);
+        assert!(webhook.enabled);
+
+        let stored_secret = webhook.secret.as_deref().expect("persisted webhook secret");
+        assert!(neuro_config::secrets::SecretStore::is_encrypted(
+            stored_secret
+        ));
+        let store = neuro_config::secrets::SecretStore::new(dir.path(), true);
+        assert_eq!(store.decrypt(stored_secret).unwrap(), "shared-secret");
+    }
+
+    #[test]
+    fn webhook_channel_defaults_port_and_rejects_unusable_secret() {
+        for value in [
+            None,
+            Some(""),
+            Some("   "),
+            Some(neuro_config::traits::UNSET_DISPLAY),
+        ] {
+            let mut cfg = Config::default();
+            let fields = value.map_or_else(Vec::new, |value| vec![("secret", value)]);
+            let channels = vec![SelectorChoice::Fresh(fresh_channel(
+                "webhook", "inbound", &fields,
+            ))];
+            let mut errors = Vec::new();
+
+            let refs = apply_channels(&mut cfg, &channels, &mut errors, None);
+
+            assert!(refs.is_empty());
+            assert!(errors.iter().any(|error| {
+                error.field == "channels[0].fields.secret" && error.message.contains("required")
+            }));
+            assert!(!cfg.channels.webhook.contains_key("inbound"));
+        }
+
+        let mut cfg = Config::default();
+        let channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "webhook",
+            "inbound",
+            &[("secret", "shared-secret")],
+        ))];
+        let mut errors = Vec::new();
+
+        let refs = apply_channels(&mut cfg, &channels, &mut errors, None);
+
+        assert!(errors.is_empty(), "apply errors: {errors:?}");
+        assert_eq!(refs, ["webhook.inbound"]);
+        assert_eq!(
+            cfg.channels.webhook["inbound"].port,
+            neuro_config::schema::DEFAULT_WEBHOOK_CHANNEL_PORT
+        );
+    }
+
+    /// Two enabled webhook aliases staged in one submission that both land on
+    /// the default port must be rejected: the orchestrator starts one listener
+    /// per alias and only one can bind `0.0.0.0:8090`.
+    #[test]
+    fn webhook_channel_rejects_duplicate_enabled_ports_within_submission() {
+        let mut cfg = Config::default();
+        let channels = vec![
+            SelectorChoice::Fresh(fresh_channel("webhook", "first", &[("secret", "secret-a")])),
+            SelectorChoice::Fresh(fresh_channel(
+                "webhook",
+                "second",
+                &[("secret", "secret-b")],
+            )),
+        ];
+        let mut errors = Vec::new();
+
+        let refs = apply_channels(&mut cfg, &channels, &mut errors, None);
+
+        assert_eq!(
+            refs,
+            ["webhook.first"],
+            "only the first alias may claim the default port"
+        );
+        assert!(
+            errors.iter().any(|error| {
+                error.step == QuickstartStep::Channels
+                    && error.field == "channels[1].fields.port"
+                    && error.message.contains("8090")
+                    && error.message.contains("first")
+            }),
+            "port conflict must be reported on the second entry's port field; got {errors:?}"
+        );
+        assert!(
+            !cfg.channels.webhook.contains_key("second"),
+            "conflicting alias must not be persisted"
+        );
+    }
+
+    /// The conflict check must also see aliases that already exist in the
+    /// config, not just the ones staged in this submission.
+    #[test]
+    fn webhook_channel_rejects_duplicate_enabled_port_against_existing_alias() {
+        let mut cfg = Config::default();
+        cfg.channels.webhook.insert(
+            "existing".into(),
+            neuro_config::schema::WebhookConfig {
+                enabled: true,
+                port: neuro_config::schema::DEFAULT_WEBHOOK_CHANNEL_PORT,
+                ..Default::default()
+            },
+        );
+        let channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "webhook",
+            "inbound",
+            &[("secret", "shared-secret")],
+        ))];
+        let mut errors = Vec::new();
+
+        let refs = apply_channels(&mut cfg, &channels, &mut errors, None);
+
+        assert!(refs.is_empty(), "conflicting alias must not be bound");
+        assert!(
+            errors.iter().any(|error| {
+                error.field == "channels[0].fields.port" && error.message.contains("existing")
+            }),
+            "existing enabled alias must be reported as the conflict; got {errors:?}"
+        );
+        assert!(!cfg.channels.webhook.contains_key("inbound"));
+    }
+
+    #[test]
+    fn webhook_channel_rejects_existing_selection_with_duplicate_enabled_port() {
+        let mut cfg = Config::default();
+        for alias in ["already-active", "selected"] {
+            cfg.channels.webhook.insert(
+                alias.into(),
+                neuro_config::schema::WebhookConfig {
+                    enabled: true,
+                    port: neuro_config::schema::DEFAULT_WEBHOOK_CHANNEL_PORT,
+                    ..Default::default()
+                },
+            );
+        }
+        let before_dirty_paths = cfg.dirty_paths.clone();
+        let channels = vec![SelectorChoice::Existing("webhook.selected".into())];
+        let mut errors = Vec::new();
+
+        let refs = apply_channels(&mut cfg, &channels, &mut errors, None);
+
+        assert!(
+            refs.is_empty(),
+            "the conflicting existing alias must not be bound"
+        );
+        assert!(errors.iter().any(|error| {
+            error.field == "channels[0].fields.port"
+                && error.message.contains("8090")
+                && error.message.contains("already-active")
+        }));
+        assert_eq!(cfg.dirty_paths, before_dirty_paths);
+        assert_eq!(cfg.channels.webhook.len(), 2);
+        assert!(cfg.channels.webhook.values().all(|webhook| {
+            webhook.enabled && webhook.port == neuro_config::schema::DEFAULT_WEBHOOK_CHANNEL_PORT
+        }));
+    }
+
+    #[tokio::test]
+    async fn existing_webhook_conflict_preserves_saved_config_and_cli_field_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            config_path: dir.path().join("config.toml"),
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        };
+        for alias in ["already-active", "selected"] {
+            config.channels.webhook.insert(
+                alias.into(),
+                neuro_config::schema::WebhookConfig {
+                    enabled: true,
+                    port: neuro_config::schema::DEFAULT_WEBHOOK_CHANNEL_PORT,
+                    ..Default::default()
+                },
+            );
+        }
+        config.save().await.unwrap();
+        let before = std::fs::read_to_string(&config.config_path).unwrap();
+        let mut submission = fresh_submission("bot");
+        submission.channels = vec![SelectorChoice::Existing("webhook.selected".into())];
+
+        let errors = apply_with_surface(submission, &mut config, Surface::Cli)
+            .await
+            .expect_err("an existing same-port webhook must be rejected");
+
+        assert!(
+            errors.iter().any(|error| {
+                error.step == QuickstartStep::Channels
+                    && error.field == "channels[0].fields.port"
+                    && error.message.contains("8090")
+                    && error.message.contains("already-active")
+            }),
+            "localized port conflict must preserve its field and parameters: {errors:?}"
+        );
+        let after = std::fs::read_to_string(&config.config_path).unwrap();
+        assert_eq!(
+            after, before,
+            "a rejected Quickstart apply must not rewrite config.toml"
+        );
+        let reloaded: Config = toml::from_str(&after).unwrap();
+        assert!(!reloaded.agents.contains_key("bot"));
+        assert_eq!(reloaded.channels.webhook.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn invalid_auth_config_is_rejected_before_quickstart_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            config_path: dir.path().join("config.toml"),
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        };
+        config.oidc.insert("broken".into(), Default::default());
+        config.save().await.unwrap();
+        let before = std::fs::read_to_string(&config.config_path).unwrap();
+
+        let errors = apply_with_surface(fresh_submission("bot"), &mut config, Surface::Cli)
+            .await
+            .expect_err("invalid auth must prevent Quickstart persistence");
+
+        assert!(errors.iter().any(|error| {
+            error.step == QuickstartStep::Agent
+                && error.message.contains("authorization config rejected")
+        }));
+        let after = std::fs::read_to_string(&config.config_path).unwrap();
+        assert_eq!(
+            after, before,
+            "rejected auth config must not rewrite config.toml"
+        );
+        let reloaded: Config = toml::from_str(&after).unwrap();
+        assert!(!reloaded.agents.contains_key("bot"));
+    }
+
+    /// A disabled webhook never starts a listener, so it must not block a new
+    /// alias from taking the same port.
+    #[test]
+    fn webhook_channel_allows_duplicate_port_when_existing_alias_is_disabled() {
+        let mut cfg = Config::default();
+        cfg.channels.webhook.insert(
+            "parked".into(),
+            neuro_config::schema::WebhookConfig {
+                enabled: false,
+                port: neuro_config::schema::DEFAULT_WEBHOOK_CHANNEL_PORT,
+                ..Default::default()
+            },
+        );
+        let channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "webhook",
+            "inbound",
+            &[("secret", "shared-secret")],
+        ))];
+        let mut errors = Vec::new();
+
+        let refs = apply_channels(&mut cfg, &channels, &mut errors, None);
+
+        assert!(errors.is_empty(), "apply errors: {errors:?}");
+        assert_eq!(refs, ["webhook.inbound"]);
+        assert_eq!(
+            cfg.channels.webhook["inbound"].port,
+            neuro_config::schema::DEFAULT_WEBHOOK_CHANNEL_PORT
+        );
+    }
+
+    /// Distinct ports are the supported multi-webhook setup and must pass.
+    #[test]
+    fn webhook_channel_allows_distinct_enabled_ports() {
+        let mut cfg = Config::default();
+        let channels = vec![
+            SelectorChoice::Fresh(fresh_channel("webhook", "first", &[("secret", "secret-a")])),
+            SelectorChoice::Fresh(fresh_channel(
+                "webhook",
+                "second",
+                &[("port", "9191"), ("secret", "secret-b")],
+            )),
+        ];
+        let mut errors = Vec::new();
+
+        let refs = apply_channels(&mut cfg, &channels, &mut errors, None);
+
+        assert!(errors.is_empty(), "apply errors: {errors:?}");
+        assert_eq!(refs, ["webhook.first", "webhook.second"]);
+        assert_eq!(
+            cfg.channels.webhook["first"].port,
+            neuro_config::schema::DEFAULT_WEBHOOK_CHANNEL_PORT
+        );
+        assert_eq!(cfg.channels.webhook["second"].port, 9191);
+    }
+
+    #[test]
+    fn webhook_channel_cli_reports_webhook_port_conflict_error() {
+        let mut cfg = Config::default();
+        cfg.channels.webhook.insert(
+            "existing".into(),
+            neuro_config::schema::WebhookConfig {
+                enabled: true,
+                port: neuro_config::schema::DEFAULT_WEBHOOK_CHANNEL_PORT,
+                ..Default::default()
+            },
+        );
+        let mut submission = fresh_submission("bot");
+        submission.channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "webhook",
+            "inbound",
+            &[("secret", "shared-secret")],
+        ))];
+
+        let errors = validate_only_with_surface(&submission, &cfg, Surface::Cli)
+            .expect_err("duplicate enabled webhook port must be rejected");
+
+        assert!(
+            errors.iter().any(|error| {
+                error.step == QuickstartStep::Channels
+                    && error.field == "channels[0].fields.port"
+                    && error.message.contains("8090")
+                    && error.message.contains("existing")
+            }),
+            "localized port conflict must preserve its field and parameters; got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn webhook_channel_cli_reports_webhook_secret_error() {
+        let cfg = Config::default();
+        let mut submission = fresh_submission("bot");
+        submission.channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "webhook",
+            "inbound",
+            &[("secret", "")],
+        ))];
+
+        let errors = validate_only_with_surface(&submission, &cfg, Surface::Cli)
+            .expect_err("empty webhook secret must be rejected");
+
+        assert!(
+            errors.iter().any(|error| {
+                error.step == QuickstartStep::Channels
+                    && error.field == "channels[0].fields.secret"
+                    && !error.message.trim().is_empty()
+            }),
+            "localized webhook secret validation must preserve its field: {errors:?}"
+        );
     }
 
     #[test]
@@ -3065,6 +3899,49 @@ mod tests {
         assert_eq!(group.external_peers, vec!["*".to_string()]);
     }
 
+    #[test]
+    fn model_listing_unsupported_classification_preserves_typed_error_chain() {
+        let direct = anyhow::Error::new(neuro_api::model_provider::ModelListingUnsupportedError);
+        assert!(model_listing_is_unsupported(&direct));
+
+        let wrapped = anyhow::Error::new(neuro_api::model_provider::ModelListingUnsupportedError)
+            .context("configured provider wrapper");
+        assert!(model_listing_is_unsupported(&wrapped));
+
+        let actionable = anyhow::Error::msg("HTTP 401 Unauthorized");
+        assert!(!model_listing_is_unsupported(&actionable));
+    }
+
+    #[tokio::test]
+    async fn configured_static_catalog_provider_preserves_typed_live_listing_boundary() {
+        let mut config = Config::default();
+        config
+            .providers
+            .models
+            .ensure("bedrock", "static")
+            .expect("bedrock fixture profile");
+        let provider = neuro_providers::create_model_provider_from_ref(&config, "bedrock.static")
+            .expect("configured Bedrock provider should construct");
+        let error = neuro_providers::ProviderDispatch::from_ref(&*provider)
+            .list_models_with_pricing()
+            .await
+            .expect_err("Bedrock intentionally has no live listing endpoint");
+
+        assert!(model_listing_is_unsupported(&error));
+        let (models_dev, openrouter) = neuro_providers::catalog::catalog_source_for("bedrock")
+            .expect("Bedrock must have a canonical family catalog source");
+        assert_eq!(models_dev, Some("amazon-bedrock"));
+        assert_eq!(openrouter, None);
+    }
+
+    #[test]
+    fn model_provider_is_local_classifies_configured_refs_by_family() {
+        assert!(model_provider_is_local("hailo_ollama"));
+        assert!(model_provider_is_local("hailo_ollama.edge"));
+        assert!(model_provider_is_local("ollama.local"));
+        assert!(!model_provider_is_local("openai.primary"));
+    }
+
     #[tokio::test]
     async fn model_catalog_with_config_uses_native_endpoint_when_credentialed() {
         use wiremock::matchers::{method, path};
@@ -3097,7 +3974,9 @@ mod tests {
         );
 
         let (models, _pricing, live) =
-            model_catalog_with_config(Some(&config), "xai.default").await;
+            model_catalog_with_config_result(Some(&config), "xai.default")
+                .await
+                .expect("configured native catalog should succeed");
 
         assert!(live, "credentialed native listing must report live=true");
         assert!(
@@ -3109,15 +3988,17 @@ mod tests {
 
     #[tokio::test]
     async fn model_catalog_with_config_resolves_named_alias_endpoint() {
-        use wiremock::matchers::{method, path};
+        use wiremock::matchers::{header, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/models"))
+            .and(header("x-route", "named-alias"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "data": [{"id": "grok-named-alias-native"}]
             })))
+            .expect(2)
             .mount(&server)
             .await;
 
@@ -3129,18 +4010,371 @@ mod tests {
                 base: neuro_config::schema::ModelProviderConfig {
                     api_key: Some("xai-test-key".to_string()),
                     uri: Some(server.uri()),
+                    extra_headers: [("X-Route".to_string(), "named-alias".to_string())]
+                        .into_iter()
+                        .collect(),
                     ..Default::default()
                 },
             },
         );
 
-        let (models, _pricing, live) = model_catalog_with_config(Some(&config), "xai.prod").await;
+        let (models, _pricing, live) = model_catalog_with_config_result(Some(&config), "xai.prod")
+            .await
+            .expect("configured alias catalog should succeed");
 
         assert!(live);
         assert!(
             models.iter().any(|m| m == "grok-named-alias-native"),
             "dotted `<family>.<alias>` selector must resolve that alias's \
              configured endpoint; got {models:?}"
+        );
+
+        let (bare_models, _pricing, bare_live) =
+            model_catalog_with_config_result(Some(&config), "prod")
+                .await
+                .expect("unique bare alias catalog should resolve canonically");
+        assert!(bare_live);
+        assert!(
+            bare_models.iter().any(|m| m == "grok-named-alias-native"),
+            "unique bare alias selector must resolve the same configured endpoint; \
+             got {bare_models:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_catalog_for_fields_lists_from_the_entered_uri() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // A llama.cpp server away from the family default, entered at the
+        // Quickstart `uri` prompt before the model is picked.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "served-at-the-entered-uri"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fields =
+            std::collections::HashMap::from([("uri".to_string(), format!("{}/v1", server.uri()))]);
+
+        let (models, _pricing, live) = model_catalog_for_fields("llamacpp", &fields).await;
+
+        assert!(
+            live,
+            "the entered endpoint answered, so the catalog is live"
+        );
+        assert!(
+            models.iter().any(|m| m == "served-at-the-entered-uri"),
+            "the catalog must come from the entered uri; got {models:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_catalog_with_config_rejects_unknown_dotted_alias() {
+        let config = Config::default();
+        let error = model_catalog_with_config_result(Some(&config), "hailo_ollama.typo")
+            .await
+            .expect_err("unknown dotted aliases must fail before default provider construction");
+        assert!(
+            error.to_string().contains("does not exist"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_catalog_error_does_not_fall_back_to_public_family() {
+        const USER: &str = "catalog-user";
+        const PASSWORD: &str = "s3cr3t-password";
+        const SIGNATURE: &str = "signed-query-value";
+
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut endpoint = reqwest::Url::parse(&server.uri()).expect("fake server URL");
+        endpoint
+            .set_username(USER)
+            .expect("test URL should accept userinfo");
+        endpoint
+            .set_password(Some(PASSWORD))
+            .expect("test URL should accept password");
+        endpoint.set_query(Some(&format!("signature={SIGNATURE}")));
+
+        let mut config = Config::default();
+        config.providers.models.xai.insert(
+            "private".to_string(),
+            neuro_config::schema::XaiModelProviderConfig {
+                base: neuro_config::schema::ModelProviderConfig {
+                    api_key: Some("expired-key".to_string()),
+                    uri: Some(endpoint.to_string()),
+                    ..Default::default()
+                },
+            },
+        );
+
+        let error = model_catalog_with_config_result(Some(&config), "xai.private")
+            .await
+            .expect_err("configured profile rejection must not become a public family catalog");
+        let error = error.to_string();
+        assert!(error.contains("catalog failed"));
+        for secret in [USER, PASSWORD, SIGNATURE] {
+            assert!(
+                !error.contains(secret),
+                "catalog error leaked {secret}: {error}"
+            );
+        }
+        assert!(
+            error.contains("127.0.0.1"),
+            "catalog error should retain a safe endpoint diagnostic: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_catalog_construction_error_redacts_key_excerpt() {
+        const SECRET: &str = "xai-syntheticSecretValue12345";
+
+        let mut config = Config::default();
+        config.providers.models.openai.insert(
+            "mismatch".to_string(),
+            neuro_config::schema::OpenAIModelProviderConfig {
+                base: neuro_config::schema::ModelProviderConfig {
+                    api_key: Some(SECRET.to_string()),
+                    ..Default::default()
+                },
+            },
+        );
+
+        let error = model_catalog_with_config_result(Some(&config), "openai.mismatch")
+            .await
+            .expect_err("mismatched credential prefix must reject provider construction")
+            .to_string();
+        assert!(error.contains("could not be constructed"), "{error}");
+        assert!(!error.contains("xai-"), "credential prefix leaked: {error}");
+        assert!(
+            !error.contains("synthetic"),
+            "credential excerpt leaked: {error}"
+        );
+        assert!(
+            error.contains("[REDACTED]"),
+            "redaction marker missing: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_empty_catalog_remains_authoritative() {
+        use neuro_config::schema::{HailoOllamaModelProviderConfig, ModelProviderConfig};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": []
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = Config::default();
+        config.providers.models.hailo_ollama.insert(
+            "empty".to_string(),
+            HailoOllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some(server.uri()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        let (models, pricing, live) =
+            model_catalog_with_config_result(Some(&config), "hailo_ollama.empty")
+                .await
+                .expect("reachable empty catalog is a valid configured-profile result");
+        assert!(models.is_empty());
+        assert!(pricing.is_none());
+        assert!(live);
+    }
+
+    #[tokio::test]
+    async fn model_catalog_with_config_preserves_hailo_alias_headers() {
+        use neuro_config::schema::{HailoOllamaModelProviderConfig, ModelProviderConfig};
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .and(header("x-route", "canary"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"models": [{"name": "qwen3:1.7b"}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut config = Config::default();
+        config.providers.models.hailo_ollama.insert(
+            "edge".to_string(),
+            HailoOllamaModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some(server.uri()),
+                    extra_headers: [("X-Route".to_string(), "canary".to_string())]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let (models, _pricing, live) =
+            model_catalog_with_config_result(Some(&config), "hailo_ollama.edge")
+                .await
+                .expect("configured Hailo catalog should succeed");
+        assert!(live);
+        assert_eq!(models, vec!["qwen3:1.7b"]);
+    }
+
+    #[tokio::test]
+    async fn quickstart_context_window_enrichment_uses_its_own_short_budget() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_secs(4))
+                    .set_body_json(serde_json::json!({
+                        "data": [{
+                            "id": "slow-model",
+                            "context_length": 8192
+                        }]
+                    })),
+            )
+            .mount(&server)
+            .await;
+        let provider_config = neuro_config::schema::ModelProviderConfig {
+            model: Some("slow-model".into()),
+            uri: Some(server.uri()),
+            ..Default::default()
+        };
+
+        let result = fetch_quickstart_context_window("groq", &provider_config).await;
+
+        assert_eq!(result, None, "slow enrichment should degrade to fallback");
+    }
+
+    /// Post-commit personality failure must not strand the committed
+    /// quickstart: the staged apply publishes the persisted config first,
+    /// then installs the personality files. When the install fails (the
+    /// destination exists as a directory, so the staged tempfile cannot
+    /// persist onto it), the outcome is
+    /// [`QuickstartApplyOutcome::CommittedWithSideEffectErrors`] — the
+    /// publication stands (pair revision advanced, agent live, config on
+    /// disk) and the personality error is reported truthfully. Nothing is
+    /// rolled back to restore the files.
+    #[tokio::test]
+    async fn committed_quickstart_publishes_despite_personality_install_failure() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let config = Config {
+            config_path: config_path.clone(),
+            data_dir: tmp.path().join("data"),
+            ..Config::default()
+        };
+        let authority = crate::LiveConfigAuthority::new(config);
+        let published_before = authority.published_revision();
+
+        let commit = authority.begin_config_commit().await.unwrap();
+        let mut working = commit.current_config();
+
+        // Force the post-commit install to fail: the destination file
+        // exists as a directory, so `tempfile.persist` cannot land the
+        // staged personality write onto it.
+        let workspace = working.agent_workspace_dir("pfail");
+        std::fs::create_dir_all(workspace.join("IDENTITY.md"))
+            .expect("seed the personality-destination blocker");
+
+        let submission = BuilderSubmission {
+            model_provider: SelectorChoice::Fresh(ModelProviderChoice {
+                provider_type: "anthropic".into(),
+                alias: "primary".into(),
+                model: "claude-sonnet-4-5".into(),
+                fields: std::collections::HashMap::from([(
+                    "api_key".to_string(),
+                    "sk-test".to_string(),
+                )]),
+            }),
+            risk_profile: SelectorChoice::Fresh("balanced".into()),
+            runtime_profile: SelectorChoice::Fresh("balanced".into()),
+            memory: SelectorChoice::Fresh(MemoryChoice::Sqlite),
+            channels: vec![],
+            peer_groups: vec![],
+            agent: AgentIdentity {
+                name: "pfail".into(),
+                system_prompt: "You are a test assistant.".into(),
+                personality_file: None,
+                personality_files: vec![QuickstartPersonalityFile {
+                    filename: "IDENTITY.md".into(),
+                    content: "identity body".into(),
+                }],
+            },
+        };
+
+        // Staging is pure preparation: nothing on disk changes, so the
+        // destination blocker above survives into the commit phase.
+        let staged = stage_apply(submission, &mut working, Surface::Tui)
+            .expect("a valid submission must stage cleanly");
+        let revision = commit
+            .next_revision()
+            .expect("a fresh epoch must allocate a revision");
+
+        let outcome = complete_staged_apply_as_commit(staged, &commit, revision).await;
+        let (agent, errors) = match outcome {
+            Ok(QuickstartApplyOutcome::CommittedWithSideEffectErrors { agent, errors }) => {
+                (agent, errors)
+            }
+            other => panic!(
+                "a personality failure after the committed publication must be \
+                 reported as CommittedWithSideEffectErrors, got {other:?}"
+            ),
+        };
+        assert_eq!(agent.alias, "pfail");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.field == "personality_files"),
+            "the personality install failure must be reported truthfully: {errors:?}"
+        );
+
+        // The committed config is PUBLISHED despite the side-effect
+        // failure: the pair advanced and the agent is live.
+        let handle = authority.live_handle();
+        let (published, revision_after) = handle.snapshot_with_revision();
+        assert!(
+            revision_after.succeeds_within_epoch(&published_before),
+            "the publication must stand — the pair revision advanced"
+        );
+        assert!(
+            published.agents.contains_key("pfail"),
+            "the committed agent must be live in the published pair"
+        );
+        // ...and the committed config is on disk.
+        let raw =
+            std::fs::read_to_string(&config_path).expect("the committed config must be persisted");
+        assert!(
+            raw.contains("pfail"),
+            "the persisted config must carry the committed agent"
         );
     }
 }

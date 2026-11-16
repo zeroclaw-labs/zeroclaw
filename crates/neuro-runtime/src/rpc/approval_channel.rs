@@ -103,6 +103,15 @@ impl Channel for RpcApprovalChannel {
             .await
     }
 
+    async fn request_approval_attributed(
+        &self,
+        recipient: &str,
+        request: &ChannelApprovalRequest,
+    ) -> anyhow::Result<Option<neuro_api::channel::AttributedApprovalResponse>> {
+        self.request_approval_attributed_with_timeout(recipient, request, self.approval_timeout)
+            .await
+    }
+
     async fn request_choice(
         &self,
         question: &str,
@@ -142,15 +151,33 @@ impl Channel for RpcApprovalChannel {
 }
 
 impl RpcApprovalChannel {
+    /// Kept as-is for callers that do not need provenance; delegates to
+    /// [`Self::request_approval_attributed_with_timeout`].
     pub async fn request_approval_with_timeout(
+        &self,
+        recipient: &str,
+        request: &ChannelApprovalRequest,
+        timeout: Duration,
+    ) -> anyhow::Result<Option<ChannelApprovalResponse>> {
+        Ok(self
+            .request_approval_attributed_with_timeout(recipient, request, timeout)
+            .await?
+            .map(|attributed| attributed.response))
+    }
+
+    pub async fn request_approval_attributed_with_timeout(
         &self,
         _recipient: &str,
         request: &ChannelApprovalRequest,
         timeout: Duration,
-    ) -> anyhow::Result<Option<ChannelApprovalResponse>> {
+    ) -> anyhow::Result<Option<neuro_api::channel::AttributedApprovalResponse>> {
         let request_id = Uuid::new_v4().to_string();
         let (tx, rx) = tokio::sync::oneshot::channel::<ChannelApprovalResponse>();
-        let mut pending_request = self.pending.register(request_id.clone(), tx);
+        // Bind the approval to this channel's session so session/approve is
+        // authorized against the session's owner.
+        let mut pending_request =
+            self.pending
+                .register(request_id.clone(), self.session_id.clone(), tx);
 
         self.rpc
             .notify(
@@ -166,12 +193,27 @@ impl RpcApprovalChannel {
             )
             .await;
 
+        // Only the answered arm is an operator decision. The other two deny
+        // because the client went away or never answered, and say so.
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(response)) => {
                 pending_request.disarm();
-                Ok(Some(response))
+                Ok(Some(
+                    neuro_api::channel::AttributedApprovalResponse::operator(response),
+                ))
             }
-            Ok(Err(_)) | Err(_) => Ok(Some(ChannelApprovalResponse::Deny)),
+            Ok(Err(_)) => Ok(Some(
+                neuro_api::channel::AttributedApprovalResponse::from_runtime(
+                    ChannelApprovalResponse::Deny,
+                    neuro_api::channel::ApprovalSource::Unreachable,
+                ),
+            )),
+            Err(_) => Ok(Some(
+                neuro_api::channel::AttributedApprovalResponse::from_runtime(
+                    ChannelApprovalResponse::Deny,
+                    neuro_api::channel::ApprovalSource::TimedOut,
+                ),
+            )),
         }
     }
 
@@ -311,6 +353,7 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "ls /tmp".to_string(),
             raw_arguments: None,
+            position: None,
         };
 
         let pending_for_resolve = Arc::clone(&pending);
@@ -324,7 +367,7 @@ mod tests {
         assert_eq!(v["params"]["tool_name"], "shell");
 
         let request_id = v["params"]["request_id"].as_str().unwrap().to_string();
-        pending_for_resolve.resolve(&request_id, ChannelApprovalResponse::Approve);
+        pending_for_resolve.resolve(&request_id, "sess-1", ChannelApprovalResponse::Approve);
 
         let result = task.await.unwrap().unwrap();
         assert_eq!(result, Some(ChannelApprovalResponse::Approve));
@@ -339,6 +382,7 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "rm -rf /".to_string(),
             raw_arguments: None,
+            position: None,
         };
         let task = neuro_spawn::spawn!(async move {
             ch.request_approval_with_timeout("", &request, std::time::Duration::from_millis(50))
@@ -357,7 +401,7 @@ mod tests {
             "timed-out approval request must be removed from the pending map"
         );
         assert!(
-            !pending.resolve(&request_id, ChannelApprovalResponse::Approve),
+            !pending.resolve(&request_id, "sess-1", ChannelApprovalResponse::Approve),
             "late approval after timeout must be a no-op"
         );
     }
@@ -371,6 +415,7 @@ mod tests {
             tool_name: "shell".to_string(),
             arguments_summary: "sleep 60".to_string(),
             raw_arguments: None,
+            position: None,
         };
         let task = neuro_spawn::spawn!(async move {
             ch.request_approval_with_timeout("", &request, std::time::Duration::from_secs(60))

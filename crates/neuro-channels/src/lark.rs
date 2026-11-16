@@ -1,10 +1,14 @@
+use aes::Aes256;
 use async_trait::async_trait;
 use base64::Engine as _;
+use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use futures_util::{SinkExt, StreamExt};
 use neuro_api::channel::{Channel, ChannelMessage, SendMessage};
+use neuro_config::pairing::constant_time_eq;
 use neuro_config::schema::StreamMode;
 use prost::Message as ProstMessage;
 use reqwest::multipart::{Form, Part};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -154,8 +158,6 @@ struct LarkEvent {
 #[derive(Debug, serde::Deserialize)]
 struct LarkEventHeader {
     event_type: String,
-    #[allow(dead_code)]
-    event_id: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -249,7 +251,15 @@ fn build_approval_card(
     approval_id: &str,
     tool_name: &str,
     arguments_summary: &str,
+    position: Option<(u32, u32)>,
 ) -> serde_json::Value {
+    // Two pending cards from one turn are otherwise identical until tapped.
+    // The shared line is newline-terminated; Lark's markdown needs the blank
+    // line to render it as its own paragraph, and an empty line stays empty.
+    let position_line = match crate::util::approval_position_line(position).as_str() {
+        "" => String::new(),
+        line => format!("{line}\n"),
+    };
     let make_button = |label: &str, button_type: &str, decision: &str| {
         serde_json::json!({
             "tag": "button",
@@ -279,7 +289,7 @@ fn build_approval_card(
             "elements": [
                 {
                     "tag": "markdown",
-                    "content": format!("**Tool:** `{tool_name}`\n\n{arguments_summary}")
+                    "content": format!("{position_line}**Tool:** `{tool_name}`\n\n{arguments_summary}")
                 },
                 {
                     "tag": "column_set",
@@ -312,9 +322,7 @@ fn build_resolved_approval_card(
         ChannelApprovalResponse::Approve => ("✅", "Approved", "green"),
         ChannelApprovalResponse::AlwaysApprove => ("✅✅", "Approved (always)", "green"),
         ChannelApprovalResponse::Deny => ("❌", "Denied", "red"),
-        ChannelApprovalResponse::DenyWithEdit { .. } => {
-            unreachable!("DenyWithEdit is only valid for ACP channels")
-        }
+        ChannelApprovalResponse::DenyWithEdit { .. } => ("❌", "Denied", "red"),
     };
 
     serde_json::json!({
@@ -704,6 +712,7 @@ async fn build_lark_file_upload_form(
 /// the card after the click so the buttons disappear.
 struct PendingApproval {
     sender: tokio::sync::oneshot::Sender<neuro_api::channel::ChannelApprovalResponse>,
+    destination: String,
     /// `data.message_id` returned by the send-card POST. Empty string is a
     /// sentinel meaning "card was sent but message_id was missing from the
     /// response" — handler will skip the post-click PATCH in that case.
@@ -716,6 +725,7 @@ struct PendingApproval {
 pub struct LarkChannel {
     app_id: String,
     app_secret: String,
+    encrypt_key: Option<String>,
     verification_token: String,
     port: Option<u16>,
     /// The alias key under `[channels.lark.<alias>]` this handle is bound to.
@@ -765,6 +775,319 @@ pub struct LarkChannel {
     api_base_override: Option<String>,
 }
 
+#[derive(Clone)]
+struct LarkHttpAppState {
+    verification_token: String,
+    channel: Arc<LarkChannel>,
+    tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+}
+
+fn lark_webhook_auth_configured(verification_token: &str, encrypt_key: Option<&str>) -> bool {
+    !verification_token.is_empty() || encrypt_key.is_some_and(|key| !key.is_empty())
+}
+
+/// Verify an incoming Lark verification token against the configured token.
+/// Missing, null, non-string, and empty incoming tokens are rejected; an empty
+/// configured token also rejects all token-authenticated requests.
+fn verify_challenge_token(incoming: Option<&serde_json::Value>, configured: &str) -> bool {
+    incoming
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|token| {
+            !token.is_empty() && !configured.is_empty() && constant_time_eq(token, configured)
+        })
+}
+
+/// Compare a computed Lark/Feishu SHA-256 hex digest with the
+/// attacker-controlled `x-lark-signature` header without short-circuiting.
+/// Missing, non-hex, or wrong-length signatures fail closed before the
+/// secret-bearing comparison.
+fn lark_signed_webhook_digest_eq(expected_hex: &str, provided: &str) -> bool {
+    let Some(normalized) = normalize_lark_hex_digest(provided) else {
+        return false;
+    };
+    constant_time_eq(expected_hex, &normalized)
+}
+
+fn normalize_lark_hex_digest(value: &str) -> Option<String> {
+    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(value.to_ascii_lowercase())
+}
+
+fn lark_webhook_is_encrypted(payload: &serde_json::Value) -> bool {
+    payload
+        .get("encrypt")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|value| !value.is_empty())
+}
+
+fn verify_lark_webhook_request(
+    verification_token: &str,
+    encrypt_key: Option<&str>,
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+    payload: &serde_json::Value,
+) -> bool {
+    let timestamp = headers
+        .get("x-lark-request-timestamp")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty());
+    let nonce = headers
+        .get("x-lark-request-nonce")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty());
+    let signature = headers
+        .get("x-lark-signature")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    let raw_envelope = serde_json::from_slice::<serde_json::Value>(body).ok();
+    let encrypted = raw_envelope.as_ref().is_some_and(lark_webhook_is_encrypted);
+
+    let has_any_signature_header = timestamp.is_some() || nonce.is_some() || signature.is_some();
+    let encrypt_key = encrypt_key.filter(|value| !value.is_empty());
+
+    if encrypted || (has_any_signature_header && encrypt_key.is_some()) {
+        let (Some(timestamp), Some(nonce), Some(signature), Some(encrypt_key)) =
+            (timestamp, nonce, signature, encrypt_key)
+        else {
+            return false;
+        };
+
+        let mut digest = Sha256::new();
+        digest.update(timestamp.as_bytes());
+        digest.update(nonce.as_bytes());
+        digest.update(encrypt_key.as_bytes());
+        digest.update(body);
+        let expected = hex::encode(digest.finalize());
+        return lark_signed_webhook_digest_eq(&expected, signature);
+    }
+
+    // Partial signature headers are never a valid plaintext authentication
+    // mode. A complete absence of signature headers is the documented
+    // verification-token path for plaintext event subscriptions and URL
+    // verification challenges.
+    if has_any_signature_header {
+        return false;
+    }
+
+    verify_challenge_token(
+        payload
+            .pointer("/header/token")
+            .or_else(|| payload.get("token")),
+        verification_token,
+    )
+}
+
+fn decrypt_lark_webhook_body(body: &[u8], encrypt_key: Option<&str>) -> anyhow::Result<Vec<u8>> {
+    let envelope: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|error| anyhow::Error::msg(format!("invalid webhook JSON payload: {error}")))?;
+    let Some(encrypted) = envelope
+        .get("encrypt")
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(body.to_vec());
+    };
+
+    let encrypt_key = encrypt_key
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::Error::msg("encrypted webhook requires encrypt_key"))?;
+    let encrypted = base64::engine::general_purpose::STANDARD
+        .decode(encrypted)
+        .map_err(|error| {
+            anyhow::Error::msg(format!("invalid encrypted webhook payload: {error}"))
+        })?;
+    if encrypted.len() < 32 || (encrypted.len() - 16) % 16 != 0 {
+        anyhow::bail!("invalid encrypted webhook payload length");
+    }
+
+    let key = Sha256::digest(encrypt_key.as_bytes());
+    let iv = &encrypted[..16];
+    let mut ciphertext = encrypted[16..].to_vec();
+    let plaintext = cbc::Decryptor::<Aes256>::new(&key, iv.into())
+        .decrypt_padded_mut::<Pkcs7>(&mut ciphertext)
+        .map_err(|error| {
+            anyhow::Error::msg(format!("failed to decrypt webhook payload: {error}"))
+        })?;
+    Ok(plaintext.to_vec())
+}
+
+async fn handle_lark_http_event(
+    axum::extract::State(state): axum::extract::State<LarkHttpAppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let raw_payload: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(payload) => payload,
+        Err(error) => {
+            ::neuro_log::record!(
+                WARN,
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                    .with_outcome(::neuro_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                "Lark webhook: invalid or undecryptable payload"
+            );
+            return (StatusCode::BAD_REQUEST, "invalid webhook payload").into_response();
+        }
+    };
+    let encrypted = lark_webhook_is_encrypted(&raw_payload);
+    if encrypted
+        && !verify_lark_webhook_request(
+            &state.verification_token,
+            state.channel.encrypt_key.as_deref(),
+            &headers,
+            &body,
+            &raw_payload,
+        )
+    {
+        ::neuro_log::record!(
+            WARN,
+            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                .with_outcome(::neuro_log::EventOutcome::Unknown),
+            "Lark webhook: invalid authentication"
+        );
+        return (StatusCode::UNAUTHORIZED, "invalid authentication").into_response();
+    }
+
+    let decrypted_body =
+        match decrypt_lark_webhook_body(&body, state.channel.encrypt_key.as_deref()) {
+            Ok(body) => body,
+            Err(error) => {
+                ::neuro_log::record!(
+                    WARN,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                        .with_outcome(::neuro_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                    "Lark webhook: invalid or undecryptable payload"
+                );
+                return (StatusCode::BAD_REQUEST, "invalid webhook payload").into_response();
+            }
+        };
+
+    let payload: serde_json::Value = match serde_json::from_slice(&decrypted_body) {
+        Ok(payload) => payload,
+        Err(error) => {
+            ::neuro_log::record!(
+                WARN,
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                    .with_outcome(::neuro_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"error": error.to_string()})),
+                "Lark webhook: invalid decrypted JSON payload"
+            );
+            return (StatusCode::BAD_REQUEST, "invalid JSON payload").into_response();
+        }
+    };
+
+    let authenticated = encrypted
+        || verify_lark_webhook_request(
+            &state.verification_token,
+            state.channel.encrypt_key.as_deref(),
+            &headers,
+            &body,
+            &payload,
+        );
+
+    if let Some(challenge_value) = payload.get("challenge") {
+        let Some(challenge) = challenge_value.as_str() else {
+            return (StatusCode::FORBIDDEN, "invalid challenge").into_response();
+        };
+        if !authenticated {
+            return (StatusCode::FORBIDDEN, "invalid token").into_response();
+        }
+
+        let resp = serde_json::json!({ "challenge": challenge });
+        return (StatusCode::OK, axum::Json(resp)).into_response();
+    }
+
+    if !authenticated {
+        ::neuro_log::record!(
+            WARN,
+            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                .with_outcome(::neuro_log::EventOutcome::Unknown),
+            "Lark webhook: invalid authentication"
+        );
+        return (StatusCode::UNAUTHORIZED, "invalid authentication").into_response();
+    }
+
+    // Card button click events are not message events — route them
+    // through the approval-card resolver and short-circuit before the
+    // generic message parser sees them.
+    let event_type = payload
+        .pointer("/header/event_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if state
+        .channel
+        .handle_card_action_ingress(event_type, payload.get("event"))
+        .await
+    {
+        return (StatusCode::OK, "ok").into_response();
+    }
+
+    let messages = state.channel.parse_event_payload_async(&payload).await;
+    if !messages.is_empty()
+        && state.channel.ack_reactions
+        && let Some(message_id) = payload
+            .pointer("/event/message/message_id")
+            .and_then(|m| m.as_str())
+    {
+        let reaction_channel = Arc::clone(&state.channel);
+        let reaction_message_id = message_id.to_string();
+        // Prefer the first parsed message's reply_target as the
+        // ack target; parse_event_payload_async already filtered
+        // out unauthorized senders and non-text payloads.
+        let reaction_reply_target = messages[0].reply_target.clone();
+        neuro_spawn::spawn!(async move {
+            if let Err(e) = <LarkChannel as Channel>::add_reaction(
+                &reaction_channel,
+                &reaction_reply_target,
+                &reaction_message_id,
+                "\u{1F440}",
+            )
+            .await
+            {
+                ::neuro_log::record!(
+                    DEBUG,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note).with_attrs(
+                        ::serde_json::json!({
+                            "message_id": reaction_message_id,
+                            "error": format!("{e}"),
+                            "error_key": "lark.inbound_fast_ack.failed",
+                        })
+                    ),
+                    "Lark inbound fast-ack failed (soft, webhook path)"
+                );
+            }
+        });
+    }
+
+    for msg in messages {
+        if state.tx.send(msg).await.is_err() {
+            ::neuro_log::record!(
+                WARN,
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                    .with_outcome(::neuro_log::EventOutcome::Unknown),
+                "message channel closed"
+            );
+            break;
+        }
+    }
+
+    (StatusCode::OK, "ok").into_response()
+}
+
+fn build_lark_http_router(state: LarkHttpAppState) -> axum::Router {
+    axum::Router::new()
+        .route("/lark", axum::routing::post(handle_lark_http_event))
+        .with_state(state)
+}
+
 impl LarkChannel {
     pub fn new(
         app_id: String,
@@ -806,6 +1129,7 @@ impl LarkChannel {
         Self {
             app_id,
             app_secret,
+            encrypt_key: None,
             verification_token,
             port,
             alias: alias.into(),
@@ -855,6 +1179,7 @@ impl LarkChannel {
             config.mention_only,
             platform,
         );
+        ch.encrypt_key = config.encrypt_key.clone();
         ch.receive_mode = config.receive_mode.clone();
         ch.proxy_url = config.proxy_url.clone();
         ch
@@ -920,32 +1245,31 @@ impl LarkChannel {
         }
     }
 
-    pub fn with_transcription(mut self, config: neuro_config::schema::TranscriptionConfig) -> Self {
-        if !config.enabled {
-            return self;
+    /// Configure voice transcription from a `[transcription]` snapshot.
+    ///
+    /// Compatibility and test path. The daemon routes every channel through
+    /// `with_transcription_manager` with a manager built from live
+    /// config and the owning agent's resolved provider; this path can only see
+    /// the legacy section, so it binds a lone registered provider and
+    /// otherwise leaves the choice unbound (see
+    /// `transcription::manager_from_snapshot`).
+    pub fn with_transcription(self, config: neuro_config::schema::TranscriptionConfig) -> Self {
+        let manager = super::transcription::manager_from_snapshot(&config);
+        self.with_transcription_manager(config, manager)
+    }
+
+    /// Store an already-built transcription manager, or nothing. The config is
+    /// recorded only alongside a manager, so a channel never advertises
+    /// transcription it cannot perform.
+    pub(crate) fn with_transcription_manager(
+        mut self,
+        config: neuro_config::schema::TranscriptionConfig,
+        manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+    ) -> Self {
+        if let Some(manager) = manager {
+            self.transcription_manager = Some(manager);
+            self.transcription = Some(config);
         }
-        match super::transcription::TranscriptionManager::new(&config) {
-            Ok(m) => {
-                let names = m.available_providers();
-                let m = if names.len() == 1 {
-                    let only = names[0].to_string();
-                    m.with_agent_transcription_provider(only)
-                } else {
-                    m
-                };
-                self.transcription_manager = Some(Arc::new(m));
-            }
-            Err(e) => {
-                ::neuro_log::record!(
-                    WARN,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_outcome(::neuro_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"e": e.to_string()})),
-                    "transcription manager init failed, audio transcription disabled"
-                );
-            }
-        }
-        self.transcription = Some(config);
         self
     }
 
@@ -980,8 +1304,12 @@ impl LarkChannel {
         format!("{}/bot/v3/info", self.api_base())
     }
 
-    fn send_message_url(&self) -> String {
-        format!("{}/im/v1/messages?receive_id_type=chat_id", self.api_base())
+    fn send_message_url(&self, receive_id: &str) -> String {
+        format!(
+            "{}/im/v1/messages?receive_id_type={}",
+            self.api_base(),
+            lark_receive_id_type_for(receive_id)
+        )
     }
 
     /// PATCH endpoint for updating the content of a previously-sent message
@@ -1260,24 +1588,14 @@ impl LarkChannel {
                         Ok(e) => e,
                         Err(e) => { ::neuro_log::record!(ERROR, ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail).with_outcome(::neuro_log::EventOutcome::Failure).with_attrs(::serde_json::json!({"error": format!("{}", e)})), "event JSON"); continue; }
                     };
-                    match event.header.event_type.as_str() {
-                        "im.message.receive_v1" => {}
-                        "card.action.trigger" => {
-                            if let Err(e) = self.handle_card_action_event(&event.event).await {
-                                ::neuro_log::record!(
-                                    WARN,
-                                    ::neuro_log::Event::new(
-                                        module_path!(),
-                                        ::neuro_log::Action::Dispatch
-                                    )
-                                    .with_outcome(::neuro_log::EventOutcome::Failure)
-                                    .with_attrs(::serde_json::json!({"error": e.to_string()})),
-                                    "Lark WS: card action dispatch error"
-                                );
-                            }
-                            continue;
-                        }
-                        _ => continue,
+                    if self
+                        .handle_card_action_ingress(&event.header.event_type, Some(&event.event))
+                        .await
+                    {
+                        continue;
+                    }
+                    if event.header.event_type != "im.message.receive_v1" {
+                        continue;
                     }
 
                     let event_payload = event.event;
@@ -2296,7 +2614,7 @@ impl LarkChannel {
             "msg_type": media.msg_type,
             "content": media.content.to_string(),
         });
-        let url = self.send_message_url();
+        let url = self.send_message_url(recipient);
         self.send_json_with_token_refresh(&url, token, &body, "media send")
             .await
     }
@@ -2562,7 +2880,7 @@ impl Channel for LarkChannel {
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
         let mut token = self.get_tenant_access_token().await?;
-        let url = self.send_message_url();
+        let url = self.send_message_url(&message.recipient);
         let (text_content, raw_markers) = super::util::parse_attachment_markers(&message.content);
         let markers = raw_markers
             .into_iter()
@@ -2839,77 +3157,114 @@ impl Channel for LarkChannel {
         }
     }
 
+    /// Delegates to [`Self::request_approval_attributed`] and drops the
+    /// provenance, so the prompt/timeout logic lives in exactly one place.
     async fn request_approval(
         &self,
         recipient: &str,
         request: &neuro_api::channel::ChannelApprovalRequest,
     ) -> anyhow::Result<Option<neuro_api::channel::ChannelApprovalResponse>> {
+        Ok(self
+            .request_approval_attributed(recipient, request)
+            .await?
+            .map(|attributed| attributed.response))
+    }
+
+    async fn request_approval_attributed(
+        &self,
+        recipient: &str,
+        request: &neuro_api::channel::ChannelApprovalRequest,
+    ) -> anyhow::Result<Option<neuro_api::channel::AttributedApprovalResponse>> {
         let approval_id = Uuid::new_v4().to_string();
-        let card =
-            build_approval_card(&approval_id, &request.tool_name, &request.arguments_summary);
-
-        let token = self.get_tenant_access_token().await?;
-        let url = self.send_message_url();
-        let body = serde_json::json!({
-            "receive_id": recipient,
-            "receive_id_type": "chat_id",
-            "msg_type": "interactive",
-            "content": serde_json::to_string(&card)?,
-        });
-
-        let response_body = {
-            let (status, resp) = self.send_text_once(&url, &token, &body).await?;
-            if should_refresh_lark_tenant_token(status, &resp) {
-                self.invalidate_token().await;
-                let new_token = self.get_tenant_access_token().await?;
-                let (retry_status, retry_body) =
-                    self.send_text_once(&url, &new_token, &body).await?;
-                ensure_lark_send_success(retry_status, &retry_body, "approval retry")?;
-                retry_body
-            } else {
-                ensure_lark_send_success(status, &resp, "approval")?;
-                resp
-            }
-        };
-
-        let message_id = response_body
-            .pointer("/data/message_id")
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                ::neuro_log::record!(
-                    WARN,
-                    ::neuro_log::Event::new(
-                        module_path!(),
-                        ::neuro_log::Action::Note
-                    )
-                    .with_outcome(::neuro_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"approval_id": approval_id})),
-                    "Lark: approval card sent but no data.message_id in response — post-click card update will be skipped"
-                );
-                String::new()
-            });
-
+        let card = build_approval_card(
+            &approval_id,
+            &request.tool_name,
+            &request.arguments_summary,
+            request.position_counter(),
+        );
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.pending_approvals.lock().await.insert(
             approval_id.clone(),
             PendingApproval {
                 sender: tx,
-                message_id,
+                destination: recipient.to_string(),
+                message_id: String::new(),
                 tool_name: request.tool_name.clone(),
                 arguments_summary: request.arguments_summary.clone(),
             },
         );
+        let mut guard = crate::util::PendingApprovalGuard::new(
+            Arc::clone(&self.pending_approvals),
+            approval_id.clone(),
+        );
 
-        Ok(Some(self.wait_for_decision(rx, &approval_id).await))
+        let send_result = async {
+            let token = self.get_tenant_access_token().await?;
+            let url = self.send_message_url(recipient);
+            let body = serde_json::json!({
+                "receive_id": recipient,
+                "receive_id_type": lark_receive_id_type_for(recipient),
+                "msg_type": "interactive",
+                "content": serde_json::to_string(&card)?,
+            });
+
+            let response_body = {
+                let (status, resp) = self.send_text_once(&url, &token, &body).await?;
+                if should_refresh_lark_tenant_token(status, &resp) {
+                    self.invalidate_token().await;
+                    let new_token = self.get_tenant_access_token().await?;
+                    let (retry_status, retry_body) =
+                        self.send_text_once(&url, &new_token, &body).await?;
+                    ensure_lark_send_success(retry_status, &retry_body, "approval retry")?;
+                    retry_body
+                } else {
+                    ensure_lark_send_success(status, &resp, "approval")?;
+                    resp
+                }
+            };
+
+            let message_id = response_body
+                .pointer("/data/message_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    ::neuro_log::record!(
+                        WARN,
+                        ::neuro_log::Event::new(
+                            module_path!(),
+                            ::neuro_log::Action::Note
+                        )
+                        .with_outcome(::neuro_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"approval_id": approval_id})),
+                        "Lark: approval card sent but no data.message_id in response — post-click card update will be skipped"
+                    );
+                    String::new()
+                });
+            anyhow::Ok(message_id)
+        }
+        .await;
+
+        match send_result {
+            Ok(message_id) => {
+                if let Some(pending) = self.pending_approvals.lock().await.get_mut(&approval_id) {
+                    pending.message_id = message_id;
+                }
+            }
+            Err(err) => {
+                guard.remove().await;
+                return Err(err);
+            }
+        }
+
+        Ok(Some(self.wait_for_decision(rx, &mut guard).await))
     }
 
     fn supports_draft_updates(&self) -> bool {
-        !matches!(self.stream_mode, StreamMode::Off)
+        matches!(self.stream_mode, StreamMode::Partial)
     }
 
     async fn send_draft(&self, message: &SendMessage) -> anyhow::Result<Option<String>> {
-        if matches!(self.stream_mode, StreamMode::Off) {
+        if !matches!(self.stream_mode, StreamMode::Partial) {
             return Ok(None);
         }
 
@@ -2922,7 +3277,7 @@ impl Channel for LarkChannel {
             LARK_CARD_MARKDOWN_MAX_BYTES,
         );
         let body = build_interactive_card_body(&message.recipient, &placeholder);
-        let url = self.send_message_url();
+        let url = self.send_message_url(&message.recipient);
 
         let (status, response) = match self.patch_or_send_once(&url, &body, false).await {
             Ok(r) => r,
@@ -3034,7 +3389,7 @@ impl Channel for LarkChannel {
         self.patch_card_content(message_id, first).await?;
 
         if chunks.len() > 1 {
-            let url = self.send_message_url();
+            let url = self.send_message_url(recipient);
             for chunk in &chunks[1..] {
                 let body = build_interactive_card_body(recipient, chunk);
                 self.send_json_with_token_refresh(&url, &mut token, &body, "finalize_draft chunk")
@@ -3163,17 +3518,35 @@ impl LarkChannel {
 impl LarkChannel {
     /// Wait for the user's approval click; on timeout, evict the pending entry
     /// and synthesize a `Deny` response. Never panics.
+    ///
+    /// The returned provenance separates a real click from the synthesized
+    /// deny, so the caller does not report an operator refusal nobody made.
     async fn wait_for_decision(
         &self,
         rx: tokio::sync::oneshot::Receiver<neuro_api::channel::ChannelApprovalResponse>,
-        approval_id: &str,
-    ) -> neuro_api::channel::ChannelApprovalResponse {
-        use neuro_api::channel::ChannelApprovalResponse;
+        guard: &mut crate::util::PendingApprovalGuard<PendingApproval>,
+    ) -> neuro_api::channel::AttributedApprovalResponse {
+        use neuro_api::channel::{
+            ApprovalSource, AttributedApprovalResponse, ChannelApprovalResponse,
+        };
         match tokio::time::timeout(Duration::from_secs(self.approval_timeout_secs), rx).await {
-            Ok(Ok(response)) => response,
-            _ => {
-                self.pending_approvals.lock().await.remove(approval_id);
-                ChannelApprovalResponse::Deny
+            Ok(Ok(response)) => {
+                guard.disarm();
+                AttributedApprovalResponse::operator(response)
+            }
+            Ok(Err(_)) => {
+                guard.remove().await;
+                AttributedApprovalResponse::from_runtime(
+                    ChannelApprovalResponse::Deny,
+                    ApprovalSource::Unreachable,
+                )
+            }
+            Err(_) => {
+                guard.remove().await;
+                AttributedApprovalResponse::from_runtime(
+                    ChannelApprovalResponse::Deny,
+                    ApprovalSource::TimedOut,
+                )
             }
         }
     }
@@ -3328,6 +3701,37 @@ impl LarkChannel {
         Ok((status, parsed))
     }
 
+    /// Route card-action envelopes before either ingress treats them as ordinary messages.
+    /// Returns `true` once the envelope is consumed, even when the callback is rejected.
+    async fn handle_card_action_ingress(
+        &self,
+        event_type: &str,
+        event_payload: Option<&serde_json::Value>,
+    ) -> bool {
+        if event_type != "card.action.trigger" {
+            return false;
+        }
+        let Some(event_payload) = event_payload else {
+            ::neuro_log::record!(
+                WARN,
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Dispatch)
+                    .with_outcome(::neuro_log::EventOutcome::Failure),
+                "Lark card action ingress: missing event payload"
+            );
+            return true;
+        };
+        if let Err(e) = self.handle_card_action_event(event_payload).await {
+            ::neuro_log::record!(
+                WARN,
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Dispatch)
+                    .with_outcome(::neuro_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"error": e.to_string()})),
+                "Lark card action ingress: callback rejected"
+            );
+        }
+        true
+    }
+
     async fn handle_card_action_event(
         &self,
         event_payload: &serde_json::Value,
@@ -3390,18 +3794,38 @@ impl LarkChannel {
             "deny" => ChannelApprovalResponse::Deny,
             "always" => ChannelApprovalResponse::AlwaysApprove,
             other => {
+                // Do NOT resolve the pending approval. `wait_for_decision`
+                // stamps every value received on the oneshot as
+                // `ApprovalSource::Operator`, so synthesizing a Deny here would
+                // reach the gate as "Denied by user." for a card action no
+                // operator ever took -- the exact false attribution this change
+                // exists to remove. Leaving the approval pending lets it resolve
+                // through the timeout path, which carries runtime provenance.
                 ::neuro_log::record!(
                     WARN,
-                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                        .with_outcome(::neuro_log::EventOutcome::Unknown)
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                        .with_outcome(::neuro_log::EventOutcome::Failure)
                         .with_attrs(::serde_json::json!({"decision_str": other})),
-                    "Lark: unknown approval decision — treating as deny"
+                    "Lark: unknown approval decision — rejecting the callback without resolving the approval"
                 );
-                ChannelApprovalResponse::Deny
+                return Err(anyhow::Error::msg(
+                    "card.action.trigger: unknown decision value",
+                ));
             }
         };
 
-        let pending = self.pending_approvals.lock().await.remove(approval_id);
+        let responder = event_payload
+            .pointer("/operator/open_id")
+            .or_else(|| event_payload.pointer("/operator/operator_id/open_id"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let destination = event_payload
+            .pointer("/context/open_chat_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let pending = self
+            .take_pending_approval(approval_id, responder, destination)
+            .await;
         let Some(pending) = pending else {
             ::neuro_log::record!(
                 INFO,
@@ -3443,6 +3867,26 @@ impl LarkChannel {
 
         Ok(())
     }
+
+    async fn take_pending_approval(
+        &self,
+        approval_id: &str,
+        responder: &str,
+        destination: &str,
+    ) -> Option<PendingApproval> {
+        if responder.is_empty() || destination.is_empty() || !self.is_user_allowed(responder) {
+            return None;
+        }
+
+        let mut pending_approvals = self.pending_approvals.lock().await;
+        let destination_matches = pending_approvals
+            .get(approval_id)
+            .is_some_and(|pending| pending.destination == destination);
+        if !destination_matches {
+            return None;
+        }
+        pending_approvals.remove(approval_id)
+    }
 }
 
 impl LarkChannel {
@@ -3452,112 +3896,23 @@ impl LarkChannel {
         &self,
         tx: tokio::sync::mpsc::Sender<ChannelMessage>,
     ) -> anyhow::Result<()> {
+        if !lark_webhook_auth_configured(&self.verification_token, self.encrypt_key.as_deref()) {
+            ::neuro_log::record!(
+                ERROR,
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Reject)
+                    .with_outcome(::neuro_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "mode": "webhook",
+                        "missing": "verification_token_or_encrypt_key"
+                    })),
+                "lark: webhook mode requires verification_token or encrypt_key"
+            );
+            return Err(anyhow::Error::msg(
+                "webhook mode requires `verification_token` or `encrypt_key` to be set",
+            ));
+        }
+
         self.ensure_bot_open_id().await;
-        use axum::{Json, Router, extract::State, routing::post};
-
-        #[derive(Clone)]
-        struct AppState {
-            verification_token: String,
-            channel: Arc<LarkChannel>,
-            tx: tokio::sync::mpsc::Sender<ChannelMessage>,
-        }
-
-        async fn handle_event(
-            State(state): State<AppState>,
-            Json(payload): Json<serde_json::Value>,
-        ) -> axum::response::Response {
-            use axum::http::StatusCode;
-            use axum::response::IntoResponse;
-
-            // URL verification challenge
-            if let Some(challenge) = payload.get("challenge").and_then(|c| c.as_str()) {
-                // Verify token if present
-                let token_ok = payload
-                    .get("token")
-                    .and_then(|t| t.as_str())
-                    .is_none_or(|t| t == state.verification_token);
-
-                if !token_ok {
-                    return (StatusCode::FORBIDDEN, "invalid token").into_response();
-                }
-
-                let resp = serde_json::json!({ "challenge": challenge });
-                return (StatusCode::OK, Json(resp)).into_response();
-            }
-
-            // Card button click events are not message events — route them
-            // through the approval-card resolver and short-circuit before the
-            // generic message parser sees them.
-            let event_type = payload
-                .pointer("/header/event_type")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if event_type == "card.action.trigger"
-                && let Some(inner) = payload.get("event")
-            {
-                if let Err(e) = state.channel.handle_card_action_event(inner).await {
-                    ::neuro_log::record!(
-                        WARN,
-                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Dispatch)
-                            .with_outcome(::neuro_log::EventOutcome::Failure)
-                            .with_attrs(::serde_json::json!({"error": e.to_string()})),
-                        "Lark webhook: card action dispatch error"
-                    );
-                }
-                return (StatusCode::OK, "ok").into_response();
-            }
-
-            let messages = state.channel.parse_event_payload_async(&payload).await;
-            if !messages.is_empty()
-                && state.channel.ack_reactions
-                && let Some(message_id) = payload
-                    .pointer("/event/message/message_id")
-                    .and_then(|m| m.as_str())
-            {
-                let reaction_channel = Arc::clone(&state.channel);
-                let reaction_message_id = message_id.to_string();
-                // Prefer the first parsed message's reply_target as the
-                // ack target; parse_event_payload_async already filtered
-                // out unauthorized senders and non-text payloads.
-                let reaction_reply_target = messages[0].reply_target.clone();
-                neuro_spawn::spawn!(async move {
-                    if let Err(e) = <LarkChannel as Channel>::add_reaction(
-                        &reaction_channel,
-                        &reaction_reply_target,
-                        &reaction_message_id,
-                        "\u{1F440}",
-                    )
-                    .await
-                    {
-                        ::neuro_log::record!(
-                            DEBUG,
-                            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note,)
-                                .with_attrs(::serde_json::json!({
-                                    "message_id": reaction_message_id,
-                                    "error": format!("{e}"),
-                                    "error_key": "lark.inbound_fast_ack.failed",
-                                })),
-                            "Lark inbound fast-ack failed (soft, webhook path)"
-                        );
-                    }
-                });
-            }
-
-            for msg in messages {
-                if state.tx.send(msg).await.is_err() {
-                    ::neuro_log::record!(
-                        WARN,
-                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                            .with_outcome(::neuro_log::EventOutcome::Unknown),
-                        "message channel closed"
-                    );
-                    break;
-                }
-            }
-
-            (StatusCode::OK, "ok").into_response()
-        }
-
         let port = self.port.ok_or_else(|| {
             ::neuro_log::record!(
                 ERROR,
@@ -3569,15 +3924,12 @@ impl LarkChannel {
             anyhow::Error::msg("webhook mode requires `port` to be set in [channels_config.lark]")
         })?;
 
-        let state = AppState {
+        let state = LarkHttpAppState {
             verification_token: self.verification_token.clone(),
             channel: Arc::new(self.clone()),
             tx,
         };
-
-        let app = Router::new()
-            .route("/lark", post(handle_event))
-            .with_state(state);
+        let app = build_lark_http_router(state);
 
         let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
         ::neuro_log::record!(
@@ -3634,6 +3986,27 @@ fn lark_detect_image_mime(content_type: Option<&str>, bytes: &[u8]) -> Option<St
         .filter(|ct| ct.starts_with("image/"))
 }
 
+/// Pick the Lark `receive_id_type` query value from a recipient id's prefix.
+/// Lark's send API requires `receive_id_type` to match the id kind, else it
+/// rejects with error 230001 `invalid receive_id`. `oc_`→chat_id (group/DM
+/// chat), `ou_`→open_id (per-app user id), `on_`→union_id, an id containing
+/// `@`→email; anything else defaults to chat_id for back-compat with callers
+/// that pass a bare chat id. Lets the agent direct-send a member by open_id
+/// (from the roster) without first knowing their chat_id.
+fn lark_receive_id_type_for(receive_id: &str) -> &'static str {
+    if receive_id.starts_with("ou_") {
+        "open_id"
+    } else if receive_id.starts_with("on_") {
+        "union_id"
+    } else if receive_id.starts_with("oc_") {
+        "chat_id"
+    } else if receive_id.contains('@') {
+        "email"
+    } else {
+        "chat_id"
+    }
+}
+
 /// Check if a filename looks like a text file based on extension.
 fn lark_is_text_filename(name: &str) -> bool {
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
@@ -3679,7 +4052,7 @@ fn lark_is_text_filename(name: &str) -> bool {
 
 fn lark_inline_text_file_preview(text: Cow<'_, str>) -> String {
     if text.len() > 50_000 {
-        let end = crate::util::floor_char_boundary(text.as_ref(), 50_000);
+        let end = text.floor_char_boundary(50_000);
         format!("{}...\n[truncated]", &text[..end])
     } else {
         text.into_owned()
@@ -3693,9 +4066,21 @@ struct ParsedPostContent {
 
 fn parse_post_content_details(content: &str) -> Option<ParsedPostContent> {
     let parsed = serde_json::from_str::<serde_json::Value>(content).ok()?;
+
+    // Outbound post payloads wrap the body in a locale key
+    // (`{"zh_cn":{"title":…,"content":[…]}}`); inbound events and the message
+    // history API deliver the same body flat (`{"title":…,"content":[…]}`),
+    // which is what a formatted list typed in the Feishu client looks like.
+    // Accept both shapes.
     let locale = parsed
         .get("zh_cn")
         .or_else(|| parsed.get("en_us"))
+        .or_else(|| {
+            parsed
+                .as_object()
+                .filter(|body| body.contains_key("content") || body.contains_key("content_v2"))
+                .map(|_| &parsed)
+        })
         .or_else(|| {
             parsed
                 .as_object()
@@ -3714,7 +4099,11 @@ fn parse_post_content_details(content: &str) -> Option<ParsedPostContent> {
         text.push_str("\n\n");
     }
 
-    if let Some(paragraphs) = locale.get("content").and_then(|c| c.as_array()) {
+    if let Some(paragraphs) = locale
+        .get("content")
+        .or_else(|| locale.get("content_v2"))
+        .and_then(|c| c.as_array())
+    {
         for para in paragraphs {
             if let Some(elements) = para.as_array() {
                 for el in elements {
@@ -3906,6 +4295,7 @@ fn should_respond_in_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{body::to_bytes, extract::State, http::StatusCode};
 
     fn with_bot_open_id(ch: LarkChannel, bot_open_id: &str) -> LarkChannel {
         ch.set_resolved_bot_open_id(Some(bot_open_id.to_string()));
@@ -3916,7 +4306,7 @@ mod tests {
         Arc::new(move || peers.clone())
     }
 
-    fn make_channel() -> LarkChannel {
+    fn make_channel_with_peers(peers: Vec<String>) -> LarkChannel {
         with_bot_open_id(
             LarkChannel::new(
                 "cli_test_app_id".into(),
@@ -3924,17 +4314,326 @@ mod tests {
                 "test_verification_token".into(),
                 None,
                 "lark_test_alias",
-                resolver_from(vec!["ou_testuser123".into()]),
+                resolver_from(peers),
                 true,
             ),
             "ou_bot",
         )
     }
 
+    fn make_channel() -> LarkChannel {
+        make_channel_with_peers(vec!["ou_testuser123".into()])
+    }
+
+    async fn post_lark_challenge(
+        verification_token: &str,
+        payload: serde_json::Value,
+    ) -> (StatusCode, String) {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let response = handle_lark_http_event(
+            State(LarkHttpAppState {
+                verification_token: verification_token.to_string(),
+                channel: Arc::new(make_channel()),
+                tx,
+            }),
+            axum::http::HeaderMap::new(),
+            axum::body::Bytes::from(serde_json::to_vec(&payload).unwrap()),
+        )
+        .await;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn lark_url_verification_handler_rejects_invalid_tokens() {
+        let invalid_challenges = [
+            serde_json::json!({ "challenge": "abc" }),
+            serde_json::json!({ "challenge": "abc", "token": null }),
+            serde_json::json!({ "challenge": "abc", "token": 42 }),
+            serde_json::json!({ "challenge": "abc", "token": "" }),
+            serde_json::json!({ "challenge": "abc", "token": "wrong" }),
+        ];
+
+        for payload in invalid_challenges {
+            let (status, body) = post_lark_challenge("test_verification_token", payload).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body, "invalid token");
+        }
+
+        let (status, body) = post_lark_challenge(
+            "",
+            serde_json::json!({ "challenge": "abc", "token": "test_verification_token" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, "invalid token");
+
+        for payload in [
+            serde_json::json!({ "challenge": null, "token": "test_verification_token" }),
+            serde_json::json!({ "challenge": 42, "token": "test_verification_token" }),
+        ] {
+            let (status, body) = post_lark_challenge("test_verification_token", payload).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(body, "invalid challenge");
+        }
+    }
+
+    #[tokio::test]
+    async fn lark_url_verification_handler_echoes_valid_challenge() {
+        let (status, body) = post_lark_challenge(
+            "test_verification_token",
+            serde_json::json!({ "challenge": "abc", "token": "test_verification_token" }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, r#"{"challenge":"abc"}"#);
+    }
+
+    #[test]
+    fn lark_url_verification_accepts_valid_token() {
+        let configured = "test_verification_token";
+        let payload = serde_json::json!({ "token": configured });
+        assert!(verify_challenge_token(payload.get("token"), configured));
+    }
+
+    #[test]
+    fn lark_url_verification_rejects_wrong_token() {
+        let configured = "test_verification_token";
+        let payload = serde_json::json!({ "token": "wrong_token" });
+        assert!(!verify_challenge_token(payload.get("token"), configured));
+    }
+
+    #[test]
+    fn lark_url_verification_rejects_missing_token() {
+        let configured = "test_verification_token";
+        let payload = serde_json::json!({ "challenge": "abc" });
+        assert!(!verify_challenge_token(payload.get("token"), configured));
+    }
+
+    #[test]
+    fn lark_url_verification_rejects_null_token() {
+        let configured = "test_verification_token";
+        let payload = serde_json::json!({ "token": null });
+        assert!(!verify_challenge_token(payload.get("token"), configured));
+    }
+
+    #[test]
+    fn lark_url_verification_rejects_non_string_token() {
+        let configured = "test_verification_token";
+        let payload = serde_json::json!({ "token": 12345 });
+        assert!(!verify_challenge_token(payload.get("token"), configured));
+    }
+
+    #[test]
+    fn lark_url_verification_rejects_empty_token() {
+        let configured = "test_verification_token";
+        let payload = serde_json::json!({ "token": "" });
+        assert!(!verify_challenge_token(payload.get("token"), configured));
+    }
+
+    #[test]
+    fn lark_url_verification_rejects_when_configured_token_empty() {
+        let configured = "";
+        let payload = serde_json::json!({ "token": "" });
+        assert!(!verify_challenge_token(payload.get("token"), configured));
+    }
+
     #[test]
     fn lark_channel_name() {
         let ch = make_channel();
         assert_eq!(ch.name(), "lark");
+    }
+
+    #[test]
+    fn webhook_challenge_requires_matching_verification_token() {
+        let payload = serde_json::json!({
+            "challenge": "challenge-value",
+            "header": { "token": "verification-token" }
+        });
+        let headers = axum::http::HeaderMap::new();
+
+        assert!(verify_lark_webhook_request(
+            "verification-token",
+            None,
+            &headers,
+            br#"{"challenge":"challenge-value","header":{"token":"verification-token"}}"#,
+            &payload,
+        ));
+        assert!(!verify_lark_webhook_request(
+            "different-token",
+            None,
+            &headers,
+            br#"{"challenge":"challenge-value","header":{"token":"verification-token"}}"#,
+            &payload,
+        ));
+    }
+
+    #[test]
+    fn webhook_auth_configuration_accepts_encrypt_key_without_token() {
+        assert!(lark_webhook_auth_configured("", Some("test_encrypt_key")));
+        assert!(lark_webhook_auth_configured(
+            "test_verification_token",
+            None
+        ));
+        assert!(!lark_webhook_auth_configured("", Some("")));
+        assert!(!lark_webhook_auth_configured("", None));
+    }
+
+    #[test]
+    fn webhook_signature_matches_lark_encrypt_key_sha256_vector() {
+        let body = br#"{"encrypt":"ciphertext"}"#;
+        let payload: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-lark-request-timestamp",
+            axum::http::HeaderValue::from_static("1720000000"),
+        );
+        headers.insert(
+            "x-lark-request-nonce",
+            axum::http::HeaderValue::from_static("test-nonce"),
+        );
+        headers.insert(
+            "x-lark-signature",
+            axum::http::HeaderValue::from_static(
+                "0ebf09778b90db3af9fcc6cb27780763dcec149271640bf39c1217ed20bd5a3f",
+            ),
+        );
+
+        assert!(verify_lark_webhook_request(
+            "",
+            Some("test_encrypt_key"),
+            &headers,
+            body,
+            &payload,
+        ));
+
+        headers.insert(
+            "x-lark-signature",
+            axum::http::HeaderValue::from_static(
+                "1ebf09778b90db3af9fcc6cb27780763dcec149271640bf39c1217ed20bd5a3f",
+            ),
+        );
+        assert!(!verify_lark_webhook_request(
+            "",
+            Some("test_encrypt_key"),
+            &headers,
+            body,
+            &payload,
+        ));
+        assert!(!verify_lark_webhook_request(
+            "",
+            Some("test_encrypt_key"),
+            &axum::http::HeaderMap::new(),
+            body,
+            &payload,
+        ));
+    }
+
+    #[test]
+    fn webhook_signature_accepts_uppercase_hex_and_rejects_prefix_or_suffix_changes() {
+        let body = br#"{"encrypt":"ciphertext"}"#;
+        let payload: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let valid = "0ebf09778b90db3af9fcc6cb27780763dcec149271640bf39c1217ed20bd5a3f";
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-lark-request-timestamp",
+            axum::http::HeaderValue::from_static("1720000000"),
+        );
+        headers.insert(
+            "x-lark-request-nonce",
+            axum::http::HeaderValue::from_static("test-nonce"),
+        );
+        headers.insert(
+            "x-lark-signature",
+            axum::http::HeaderValue::from_static(
+                "0EBF09778B90DB3AF9FCC6CB27780763DCEC149271640BF39C1217ED20BD5A3F",
+            ),
+        );
+        assert!(verify_lark_webhook_request(
+            "",
+            Some("test_encrypt_key"),
+            &headers,
+            body,
+            &payload,
+        ));
+
+        let mut prefix = valid.to_string();
+        prefix.replace_range(0..1, "1");
+        headers.insert(
+            "x-lark-signature",
+            axum::http::HeaderValue::from_str(&prefix).unwrap(),
+        );
+        assert!(!verify_lark_webhook_request(
+            "",
+            Some("test_encrypt_key"),
+            &headers,
+            body,
+            &payload,
+        ));
+
+        let mut suffix = valid.to_string();
+        suffix.replace_range(63..64, "0");
+        headers.insert(
+            "x-lark-signature",
+            axum::http::HeaderValue::from_str(&suffix).unwrap(),
+        );
+        assert!(!verify_lark_webhook_request(
+            "",
+            Some("test_encrypt_key"),
+            &headers,
+            body,
+            &payload,
+        ));
+
+        headers.insert(
+            "x-lark-signature",
+            axum::http::HeaderValue::from_static(
+                "0ebf09778b90db3af9fcc6cb27780763dcec149271640bf39c1217ed20bd5a3",
+            ),
+        );
+        assert!(!verify_lark_webhook_request(
+            "",
+            Some("test_encrypt_key"),
+            &headers,
+            body,
+            &payload,
+        ));
+        assert!(lark_signed_webhook_digest_eq(valid, valid));
+        assert!(lark_signed_webhook_digest_eq(
+            valid,
+            "0EBF09778B90DB3AF9FCC6CB27780763DCEC149271640BF39C1217ED20BD5A3F"
+        ));
+        assert!(!lark_signed_webhook_digest_eq(valid, &prefix));
+        assert!(!lark_signed_webhook_digest_eq(valid, &suffix));
+        assert!(!lark_signed_webhook_digest_eq(
+            valid,
+            &valid[..valid.len() - 1]
+        ));
+        assert!(!lark_signed_webhook_digest_eq(valid, &format!("{valid}0")));
+    }
+
+    #[test]
+    fn webhook_plaintext_event_uses_header_token_without_signature_headers() {
+        let body = br#"{"header":{"token":"test_verification_token","event_type":"card.action.trigger"},"event":{}}"#;
+        let payload: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let headers = axum::http::HeaderMap::new();
+
+        assert!(verify_lark_webhook_request(
+            "test_verification_token",
+            Some("test_encrypt_key"),
+            &headers,
+            body,
+            &payload,
+        ));
+        assert!(!verify_lark_webhook_request(
+            "different-token",
+            Some("test_encrypt_key"),
+            &headers,
+            body,
+            &payload,
+        ));
     }
 
     #[test]
@@ -4569,7 +5268,7 @@ mod tests {
             enabled: true,
             app_id: "cli_app123".into(),
             app_secret: "secret456".into(),
-            encrypt_key: None,
+            encrypt_key: Some("encrypt987".into()),
             verification_token: Some("vtoken789".into()),
             mention_only: false,
             use_feishu: false,
@@ -4590,6 +5289,7 @@ mod tests {
         assert_eq!(ch.ws_base(), LARK_WS_BASE_URL);
         assert_eq!(ch.receive_mode, LarkReceiveMode::Webhook);
         assert_eq!(ch.port, Some(9898));
+        assert_eq!(ch.encrypt_key.as_deref(), Some("encrypt987"));
     }
 
     #[test]
@@ -4910,6 +5610,63 @@ mod tests {
         assert_eq!(msgs[0].content, "* 1\n* 2");
     }
 
+    /// Feishu delivers inbound rich-text (`post`) content in the flat
+    /// `{"title":…,"content":[…]}` shape, while *sending* a post wraps the body
+    /// in a locale key (`{"zh_cn":{…}}`). Formatted lists typed in the client
+    /// arrive as this flat shape (the bullet marker is plain text inside the
+    /// first element), so a parser that only understands the locale-wrapped
+    /// shape drops the message without replying.
+    #[tokio::test]
+    async fn lark_parse_post_message_accepts_flat_inbound_content() {
+        let ch = make_channel();
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                "message": {
+                    "message_type": "post",
+                    "chat_type": "p2p",
+                    "chat_id": "oc_chat",
+                    "mentions": [],
+                    "content": "{\"title\":\"\",\"content\":[[{\"tag\":\"text\",\"text\":\"- \",\"style\":[]},{\"tag\":\"text\",\"text\":\"你好\",\"style\":[]}]],\"content_v2\":[[{\"tag\":\"text\",\"text\":\"- \",\"style\":[]},{\"tag\":\"text\",\"text\":\"你好\",\"style\":[]}]]}"
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload).await;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, "- 你好");
+    }
+
+    /// A flat inbound post that carries only the `content_v2` alias must still
+    /// become message text.
+    ///
+    /// The captured payload above ships `content` and `content_v2` with the
+    /// same array, so it exercises neither the alias key in the flat-shape
+    /// check nor the `content_v2` fallback: removing both would leave it
+    /// passing. This payload carries the alias alone.
+    #[tokio::test]
+    async fn lark_parse_post_message_accepts_flat_content_v2_alias() {
+        let ch = make_channel();
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                "message": {
+                    "message_type": "post",
+                    "chat_type": "p2p",
+                    "chat_id": "oc_chat",
+                    "mentions": [],
+                    "content": "{\"title\":\"\",\"content_v2\":[[{\"tag\":\"text\",\"text\":\"- \",\"style\":[]},{\"tag\":\"text\",\"text\":\"你好\",\"style\":[]}]]}"
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload).await;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, "- 你好");
+    }
+
     #[tokio::test]
     async fn lark_parse_group_message_allows_without_mention_when_disabled() {
         let ch = LarkChannel::new(
@@ -5122,6 +5879,10 @@ mod tests {
         assert!(ch.transcription_manager.is_none());
     }
 
+    /// The manager cannot be built (enabled, but no usable provider), so the
+    /// channel keeps running without transcription. It must not record the
+    /// config either: a config with no manager advertised transcription the
+    /// channel could not perform, which is the drift this shared path removed.
     #[test]
     fn lark_manager_none_and_warn_on_init_failure() {
         let tc = neuro_config::schema::TranscriptionConfig {
@@ -5131,7 +5892,10 @@ mod tests {
         };
         let ch = make_channel().with_transcription(tc);
         assert!(ch.transcription_manager.is_none());
-        assert!(ch.transcription.is_some());
+        assert!(
+            ch.transcription.is_none(),
+            "config is recorded only alongside a manager"
+        );
     }
 
     #[test]
@@ -5428,7 +6192,7 @@ mod tests {
 
     #[test]
     fn build_approval_card_contains_all_three_buttons() {
-        let card = build_approval_card("test-id", "shell", "rm -rf /tmp/foo");
+        let card = build_approval_card("test-id", "shell", "rm -rf /tmp/foo", None);
 
         // Card 2.0 schema lock — guard against future regressions where the
         // send-side schema drifts back to 1.0 (which Feishu's PATCH endpoint
@@ -5461,7 +6225,7 @@ mod tests {
 
     #[test]
     fn build_approval_card_round_trips_approval_id_in_all_buttons() {
-        let card = build_approval_card("approval-abc-123", "tool", "args");
+        let card = build_approval_card("approval-abc-123", "tool", "args", None);
         let columns = card["body"]["elements"][1]["columns"]
             .as_array()
             .expect("columns array");
@@ -5474,10 +6238,34 @@ mod tests {
     }
 
     #[test]
+    fn build_approval_card_shows_the_batch_position() {
+        let card = build_approval_card("test-id", "shell", "rm -rf /tmp/foo", Some((2, 3)));
+        let content = card["body"]["elements"][0]["content"]
+            .as_str()
+            .expect("markdown content");
+        let expected = crate::util::approval_position_line(Some((2, 3)));
+        assert!(!expected.is_empty(), "helper should render a 2-of-3 line");
+        assert!(
+            content.starts_with(expected.trim_end()),
+            "the position leads the card body; got {content}"
+        );
+    }
+
+    #[test]
+    fn build_approval_card_omits_the_position_for_a_single_call() {
+        let single = build_approval_card("test-id", "shell", "args", Some((1, 1)));
+        let none = build_approval_card("test-id", "shell", "args", None);
+        assert_eq!(
+            single, none,
+            "a one-call batch renders exactly as an unpositioned card"
+        );
+    }
+
+    #[test]
     fn build_approval_card_and_resolved_card_share_schema_version() {
         use neuro_api::channel::ChannelApprovalResponse;
 
-        let send_card = build_approval_card("id", "shell", "args");
+        let send_card = build_approval_card("id", "shell", "args", None);
         let patch_card =
             build_resolved_approval_card("shell", "args", ChannelApprovalResponse::Approve);
 
@@ -5505,6 +6293,13 @@ mod tests {
                 "Approved (always)",
             ),
             (ChannelApprovalResponse::Deny, "red", "Denied"),
+            (
+                ChannelApprovalResponse::DenyWithEdit {
+                    replacement: "edited".to_string(),
+                },
+                "red",
+                "Denied",
+            ),
         ] {
             let card = build_resolved_approval_card("shell", "args", decision.clone());
             assert_eq!(
@@ -5673,9 +6468,13 @@ mod tests {
         ];
 
         for (name, raw, expected) in fixtures {
-            let ch = make_channel();
             let event: serde_json::Value =
                 serde_json::from_str(raw).unwrap_or_else(|e| panic!("parse {name} fixture: {e}"));
+            let responder = event
+                .pointer("/operator/open_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_else(|| panic!("{name} fixture must contain an operator open_id"));
+            let ch = make_channel_with_peers(vec![responder.to_string()]);
             let approval_id = event
                 .pointer("/action/value/approval_id")
                 .and_then(|value| value.as_str())
@@ -5689,6 +6488,11 @@ mod tests {
                 approval_id.to_string(),
                 PendingApproval {
                     sender: tx,
+                    destination: event
+                        .pointer("/context/open_chat_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
                     message_id: String::new(),
                     tool_name: String::new(),
                     arguments_summary: String::new(),
@@ -5698,8 +6502,9 @@ mod tests {
             ch.handle_card_action_event(&event)
                 .await
                 .unwrap_or_else(|e| panic!("route {name} fixture: {e}"));
-            let result = rx
+            let result = tokio::time::timeout(std::time::Duration::from_secs(1), rx)
                 .await
+                .unwrap_or_else(|_| panic!("receive {name} decision timed out"))
                 .unwrap_or_else(|e| panic!("receive {name} decision: {e}"));
             assert_eq!(result, expected, "fixture {name}");
         }
@@ -5719,6 +6524,7 @@ mod tests {
             approval_id.clone(),
             PendingApproval {
                 sender: tx,
+                destination: "oc_test_chat".to_string(),
                 message_id: String::new(),
                 tool_name: String::new(),
                 arguments_summary: String::new(),
@@ -5732,13 +6538,383 @@ mod tests {
                     "type": "callback",
                     "value": { "approval_id": approval_id, "decision": "always" }
                 }]
-            }
+            },
+            "context": { "open_chat_id": "oc_test_chat" },
+            "operator": { "open_id": "ou_testuser123" }
         });
         ch.handle_card_action_event(&event)
             .await
             .expect("handler ok");
         let result = rx.await.expect("oneshot delivered");
         assert_eq!(result, ChannelApprovalResponse::AlwaysApprove);
+    }
+
+    #[tokio::test]
+    async fn card_action_ingress_suppresses_rejected_approval_envelopes() {
+        use neuro_api::channel::ChannelApprovalResponse;
+
+        let ch = make_channel();
+        let (approved_tx, approved_rx) = tokio::sync::oneshot::channel();
+        let (wrong_chat_tx, _wrong_chat_rx) = tokio::sync::oneshot::channel();
+        let (unauthorized_tx, _unauthorized_rx) = tokio::sync::oneshot::channel();
+        {
+            let mut approvals = ch.pending_approvals.lock().await;
+            approvals.insert(
+                "AUTH0001".to_string(),
+                PendingApproval {
+                    sender: approved_tx,
+                    destination: "oc_origin".to_string(),
+                    message_id: String::new(),
+                    tool_name: String::new(),
+                    arguments_summary: String::new(),
+                },
+            );
+            approvals.insert(
+                "WRONG001".to_string(),
+                PendingApproval {
+                    sender: wrong_chat_tx,
+                    destination: "oc_origin".to_string(),
+                    message_id: String::new(),
+                    tool_name: String::new(),
+                    arguments_summary: String::new(),
+                },
+            );
+            approvals.insert(
+                "OTHER001".to_string(),
+                PendingApproval {
+                    sender: unauthorized_tx,
+                    destination: "oc_origin".to_string(),
+                    message_id: String::new(),
+                    tool_name: String::new(),
+                    arguments_summary: String::new(),
+                },
+            );
+        }
+
+        let envelopes = [
+            serde_json::json!({
+                "header": { "event_type": "card.action.trigger" },
+                "event": {
+                    "action": { "value": { "approval_id": "OTHER001", "decision": "deny" } },
+                    "context": { "open_chat_id": "oc_origin" },
+                    "operator": { "open_id": "ou_untrusted" }
+                }
+            }),
+            serde_json::json!({
+                "header": { "event_type": "card.action.trigger" },
+                "event": {
+                    "action": { "value": { "approval_id": "WRONG001", "decision": "deny" } },
+                    "context": { "open_chat_id": "oc_wrong" },
+                    "operator": { "open_id": "ou_testuser123" }
+                }
+            }),
+            serde_json::json!({
+                "header": { "event_type": "card.action.trigger" },
+                "event": {
+                    "action": { "value": { "approval_id": "AUTH0001", "decision": "approve" } },
+                    "context": { "open_chat_id": "oc_origin" },
+                    "operator": { "open_id": "ou_testuser123" }
+                }
+            }),
+        ];
+
+        for envelope in &envelopes {
+            let event_type = envelope
+                .pointer("/header/event_type")
+                .and_then(serde_json::Value::as_str)
+                .expect("outer card-action event type");
+            assert!(
+                ch.handle_card_action_ingress(event_type, envelope.get("event"))
+                    .await,
+                "card-action envelopes must be consumed before ordinary message dispatch"
+            );
+            assert!(
+                ch.parse_event_payload(envelope).await.is_empty(),
+                "card-action envelopes must not produce ChannelMessage values"
+            );
+        }
+
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), approved_rx)
+                .await
+                .expect("authorized callback should resolve")
+                .expect("approval sender should stay open"),
+            ChannelApprovalResponse::Approve
+        );
+        let approvals = ch.pending_approvals.lock().await;
+        assert!(approvals.contains_key("WRONG001"));
+        assert!(approvals.contains_key("OTHER001"));
+    }
+
+    #[tokio::test]
+    async fn webhook_card_action_authenticates_before_decrypting_and_resolving_approval() {
+        use axum::{
+            body::{Bytes, to_bytes},
+            extract::State,
+            http::{HeaderMap, HeaderValue, StatusCode},
+        };
+        use neuro_api::channel::ChannelApprovalResponse;
+
+        fn signed_headers(body: &[u8], encrypt_key: &str) -> HeaderMap {
+            let timestamp = "1720000000";
+            let nonce = "test-nonce";
+            let mut digest = Sha256::new();
+            digest.update(timestamp.as_bytes());
+            digest.update(nonce.as_bytes());
+            digest.update(encrypt_key.as_bytes());
+            digest.update(body);
+
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-lark-request-timestamp",
+                HeaderValue::from_static(timestamp),
+            );
+            headers.insert("x-lark-request-nonce", HeaderValue::from_static(nonce));
+            headers.insert(
+                "x-lark-signature",
+                HeaderValue::from_str(&hex::encode(digest.finalize())).unwrap(),
+            );
+            headers
+        }
+
+        fn encrypted_body(plaintext: &[u8], encrypt_key: &str) -> Vec<u8> {
+            use cbc::cipher::{BlockEncryptMut, block_padding::Pkcs7};
+
+            let key = Sha256::digest(encrypt_key.as_bytes());
+            let iv = [0x42; 16];
+            let mut ciphertext = vec![0; plaintext.len() + 16];
+            ciphertext[..plaintext.len()].copy_from_slice(plaintext);
+            let ciphertext = cbc::Encryptor::<Aes256>::new(&key, (&iv).into())
+                .encrypt_padded_mut::<Pkcs7>(&mut ciphertext, plaintext.len())
+                .unwrap();
+            let mut encrypted = iv.to_vec();
+            encrypted.extend_from_slice(ciphertext);
+            serde_json::to_vec(&serde_json::json!({
+                "encrypt": base64::engine::general_purpose::STANDARD.encode(encrypted)
+            }))
+            .unwrap()
+        }
+
+        async fn post_card_action(
+            state: LarkHttpAppState,
+            mut envelope: serde_json::Value,
+            authenticate: bool,
+        ) -> axum::response::Response {
+            if authenticate {
+                envelope["header"]["token"] = serde_json::json!("test_verification_token");
+            }
+            let body = serde_json::to_vec(&envelope).unwrap();
+            let headers = HeaderMap::new();
+            handle_lark_http_event(State(state), headers, Bytes::from(body)).await
+        }
+
+        let mut configured_channel = make_channel();
+        configured_channel.encrypt_key = Some("test_encrypt_key".to_string());
+        let channel = Arc::new(configured_channel);
+        let (approved_tx, approved_rx) = tokio::sync::oneshot::channel();
+        let (wrong_chat_tx, _wrong_chat_rx) = tokio::sync::oneshot::channel();
+        let (unauthorized_tx, _unauthorized_rx) = tokio::sync::oneshot::channel();
+        let (forged_tx, mut forged_rx) = tokio::sync::oneshot::channel();
+        let (tampered_tx, mut tampered_rx) = tokio::sync::oneshot::channel();
+        let (encrypted_tx, encrypted_rx) = tokio::sync::oneshot::channel();
+        {
+            let mut approvals = channel.pending_approvals.lock().await;
+            for (approval_id, sender, destination) in [
+                ("AUTH0001", approved_tx, "oc_origin"),
+                ("WRONG001", wrong_chat_tx, "oc_origin"),
+                ("OTHER001", unauthorized_tx, "oc_origin"),
+                ("FORGED01", forged_tx, "oc_origin"),
+                ("TAMPER01", tampered_tx, "oc_origin"),
+                ("ENCRYPT1", encrypted_tx, "oc_origin"),
+            ] {
+                approvals.insert(
+                    approval_id.to_string(),
+                    PendingApproval {
+                        sender,
+                        destination: destination.to_string(),
+                        message_id: String::new(),
+                        tool_name: String::new(),
+                        arguments_summary: String::new(),
+                    },
+                );
+            }
+        }
+
+        let (tx, mut messages) = tokio::sync::mpsc::channel(1);
+        let state = LarkHttpAppState {
+            verification_token: "test_verification_token".to_string(),
+            channel: Arc::clone(&channel),
+            tx,
+        };
+        let envelope = |approval_id: &str, responder: &str, destination: &str, decision: &str| {
+            serde_json::json!({
+                "header": { "event_type": "card.action.trigger" },
+                "event": {
+                    "action": { "value": { "approval_id": approval_id, "decision": decision } },
+                    "context": { "open_chat_id": destination },
+                    "operator": { "open_id": responder }
+                }
+            })
+        };
+
+        let forged = post_card_action(
+            state.clone(),
+            envelope("FORGED01", "ou_testuser123", "oc_origin", "approve"),
+            false,
+        )
+        .await;
+        assert_eq!(forged.status(), StatusCode::UNAUTHORIZED);
+        assert!(matches!(
+            forged_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        for (approval_id, responder, destination, decision) in [
+            ("OTHER001", "ou_untrusted", "oc_origin", "deny"),
+            ("WRONG001", "ou_testuser123", "oc_wrong", "deny"),
+            ("AUTH0001", "ou_testuser123", "oc_origin", "approve"),
+        ] {
+            let response = post_card_action(
+                state.clone(),
+                envelope(approval_id, responder, destination, decision),
+                true,
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        assert_eq!(approved_rx.await.unwrap(), ChannelApprovalResponse::Approve);
+        assert!(
+            channel
+                .pending_approvals
+                .lock()
+                .await
+                .contains_key("FORGED01")
+        );
+        assert!(
+            channel
+                .pending_approvals
+                .lock()
+                .await
+                .contains_key("WRONG001")
+        );
+        assert!(
+            channel
+                .pending_approvals
+                .lock()
+                .await
+                .contains_key("OTHER001")
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), messages.recv())
+                .await
+                .is_err(),
+            "card actions must not be emitted as ordinary channel messages"
+        );
+
+        let tampered_envelope = envelope("TAMPER01", "ou_testuser123", "oc_origin", "approve");
+        let mut invalid_padding_body = encrypted_body(
+            &serde_json::to_vec(&tampered_envelope).unwrap(),
+            "test_encrypt_key",
+        );
+        let mut invalid_padding_envelope: serde_json::Value =
+            serde_json::from_slice(&invalid_padding_body).unwrap();
+        let mut ciphertext = base64::engine::general_purpose::STANDARD
+            .decode(invalid_padding_envelope["encrypt"].as_str().unwrap())
+            .unwrap();
+        *ciphertext.last_mut().unwrap() ^= 0xff;
+        invalid_padding_envelope["encrypt"] =
+            serde_json::json!(base64::engine::general_purpose::STANDARD.encode(ciphertext));
+        invalid_padding_body = serde_json::to_vec(&invalid_padding_envelope).unwrap();
+
+        let padding_valid_non_json_body = encrypted_body(b"not JSON", "test_encrypt_key");
+        for body in [invalid_padding_body, padding_valid_non_json_body] {
+            let response =
+                handle_lark_http_event(State(state.clone()), HeaderMap::new(), Bytes::from(body))
+                    .await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            let response_body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(response_body.as_ref(), b"invalid authentication");
+        }
+        assert!(matches!(
+            tampered_rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(
+            channel
+                .pending_approvals
+                .lock()
+                .await
+                .contains_key("TAMPER01")
+        );
+
+        let encrypted_envelope = envelope("ENCRYPT1", "ou_testuser123", "oc_origin", "approve");
+        let encrypted_body = encrypted_body(
+            &serde_json::to_vec(&encrypted_envelope).unwrap(),
+            "test_encrypt_key",
+        );
+        let encrypted_response = handle_lark_http_event(
+            State(state),
+            signed_headers(&encrypted_body, "test_encrypt_key"),
+            Bytes::from(encrypted_body),
+        )
+        .await;
+        assert_eq!(encrypted_response.status(), StatusCode::OK);
+        assert_eq!(
+            encrypted_rx.await.unwrap(),
+            ChannelApprovalResponse::Approve
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_lark_decision_cannot_become_an_operator_denial() {
+        // An unrecognized `decision` value used to be mapped to Deny and sent
+        // through the pending-approval oneshot. `wait_for_decision` stamps
+        // everything it receives from that oneshot as `ApprovalSource::Operator`,
+        // so a malformed card action arrived at the gate as "Denied by user."
+        // even though no operator decided anything.
+        //
+        // The approval must be left PENDING so it resolves through the timeout
+        // path, which carries runtime provenance.
+        let ch = make_channel();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let approval_id = "test-unknown-decision".to_string();
+        ch.pending_approvals.lock().await.insert(
+            approval_id.clone(),
+            PendingApproval {
+                sender: tx,
+                destination: String::new(),
+                message_id: String::new(),
+                tool_name: String::new(),
+                arguments_summary: String::new(),
+            },
+        );
+
+        let event = serde_json::json!({
+            "action": {
+                "tag": "button",
+                "value": { "approval_id": approval_id, "decision": "sudo-make-me-a-sandwich" }
+            }
+        });
+        let outcome = ch.handle_card_action_event(&event).await;
+        assert!(
+            outcome.is_err(),
+            "an unknown decision must be rejected, not silently accepted"
+        );
+
+        // Nothing was sent: the receiver is still empty and still open, so the
+        // gate will see a runtime-sourced timeout rather than an operator Deny.
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "no decision may be delivered for an unrecognized card action"
+        );
+        assert!(
+            ch.pending_approvals.lock().await.contains_key(&approval_id),
+            "the approval must stay pending so it resolves with runtime provenance"
+        );
     }
 
     #[tokio::test]
@@ -5756,7 +6932,55 @@ mod tests {
             .await
             .expect("unknown approval id should not error");
     }
-    async fn mount_lark_token_and_send_mocks(mock_server: &wiremock::MockServer) {
+    #[tokio::test]
+    async fn pending_approval_requires_allowed_user_and_origin_chat() {
+        use neuro_api::channel::ChannelApprovalResponse;
+
+        let ch = make_channel();
+        let approval_id = "approval-test".to_string();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        ch.pending_approvals.lock().await.insert(
+            approval_id.clone(),
+            PendingApproval {
+                sender: tx,
+                destination: "oc_origin".to_string(),
+                message_id: String::new(),
+                tool_name: String::new(),
+                arguments_summary: String::new(),
+            },
+        );
+
+        for decision in ["approve", "deny", "always"] {
+            let event = serde_json::json!({
+                "action": { "value": { "approval_id": approval_id, "decision": decision } },
+                "context": { "open_chat_id": "oc_origin" },
+                "operator": { "open_id": "ou_other" }
+            });
+            ch.handle_card_action_event(&event).await.unwrap();
+            assert!(ch.pending_approvals.lock().await.contains_key(&approval_id));
+        }
+
+        let wrong_chat = serde_json::json!({
+            "action": { "value": { "approval_id": approval_id, "decision": "approve" } },
+            "context": { "open_chat_id": "oc_other" },
+            "operator": { "open_id": "ou_testuser123" }
+        });
+        ch.handle_card_action_event(&wrong_chat).await.unwrap();
+        assert!(ch.pending_approvals.lock().await.contains_key(&approval_id));
+
+        let authorized = serde_json::json!({
+            "action": { "value": { "approval_id": approval_id, "decision": "always" } },
+            "context": { "open_chat_id": "oc_origin" },
+            "operator": { "open_id": "ou_testuser123" }
+        });
+        ch.handle_card_action_event(&authorized).await.unwrap();
+        assert_eq!(rx.await.unwrap(), ChannelApprovalResponse::AlwaysApprove);
+        assert!(ch.pending_approvals.lock().await.is_empty());
+    }
+    async fn mount_lark_token_and_send_mocks(
+        mock_server: &wiremock::MockServer,
+        receive_id_type: &'static str,
+    ) {
         use wiremock::matchers::{method, path, query_param};
         use wiremock::{Mock, ResponseTemplate};
 
@@ -5772,7 +6996,7 @@ mod tests {
 
         Mock::given(method("POST"))
             .and(path("/im/v1/messages"))
-            .and(query_param("receive_id_type", "chat_id"))
+            .and(query_param("receive_id_type", receive_id_type))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "code": 0,
                 "data": { "message_id": "om_test_message_id" }
@@ -5782,8 +7006,92 @@ mod tests {
             .await;
     }
 
+    #[tokio::test]
+    async fn request_approval_registers_before_send_so_early_callback_resolves() {
+        use neuro_api::channel::{ApprovalSource, ChannelApprovalRequest, ChannelApprovalResponse};
+        use std::time::Duration;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let mock_server = wiremock::MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "test-tenant-token",
+                "expire": 7200
+            })))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/im/v1/messages"))
+            .and(query_param("receive_id_type", "chat_id"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(800))
+                    .set_body_json(serde_json::json!({
+                        "code": 0,
+                        "data": { "message_id": "om_early_callback" }
+                    })),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(mock_server.uri());
+        ch.approval_timeout_secs = 5;
+        let ch = Arc::new(ch);
+        let request_fut = {
+            let ch = Arc::clone(&ch);
+            async move {
+                ch.request_approval_attributed(
+                    "oc_test_chat",
+                    &ChannelApprovalRequest {
+                        tool_name: "demo_tool".to_string(),
+                        arguments_summary: "demo args".to_string(),
+                        raw_arguments: None,
+                        position: None,
+                    },
+                )
+                .await
+            }
+        };
+        let callback_fut = {
+            let ch = Arc::clone(&ch);
+            async move {
+                let approval_id = tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        if let Some(id) = ch.pending_approvals.lock().await.keys().next().cloned() {
+                            return id;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("pending approval must be registered before the send returns");
+                ch.handle_card_action_event(&serde_json::json!({
+                    "action": { "value": { "approval_id": approval_id, "decision": "approve" } },
+                    "context": { "open_chat_id": "oc_test_chat" },
+                    "operator": { "open_id": "ou_testuser123" }
+                }))
+                .await
+                .expect("early callback should resolve the already-registered approval");
+            }
+        };
+
+        let (request_result, ()) = tokio::join!(request_fut, callback_fut);
+        let attributed = request_result
+            .expect("request_approval should succeed")
+            .expect("approval response");
+        assert_eq!(attributed.response, ChannelApprovalResponse::Approve);
+        assert_eq!(attributed.source, ApprovalSource::Operator);
+        assert!(ch.pending_approvals.lock().await.is_empty());
+    }
+
     async fn assert_send_body_matches_recipient_and_text(
         mock_server: &wiremock::MockServer,
+        expected_receive_id_type: &str,
         expected_recipient: &str,
         expected_text: &str,
     ) {
@@ -5797,8 +7105,8 @@ mod tests {
             .expect("expected at least one POST /im/v1/messages");
         assert_eq!(
             send_request.url.query(),
-            Some("receive_id_type=chat_id"),
-            "send URL must carry receive_id_type=chat_id query param"
+            Some(format!("receive_id_type={expected_receive_id_type}").as_str()),
+            "send URL must carry the expected receive_id_type query param"
         );
         let body: serde_json::Value =
             serde_json::from_slice(&send_request.body).expect("send body should be valid JSON");
@@ -5824,7 +7132,7 @@ mod tests {
     #[tokio::test]
     async fn lark_send_via_from_config_emits_post_to_messages_endpoint() {
         let mock_server = wiremock::MockServer::start().await;
-        mount_lark_token_and_send_mocks(&mock_server).await;
+        mount_lark_token_and_send_mocks(&mock_server, "chat_id").await;
 
         let config = neuro_config::schema::LarkConfig {
             enabled: true,
@@ -5850,6 +7158,7 @@ mod tests {
 
         assert_send_body_matches_recipient_and_text(
             &mock_server,
+            "chat_id",
             "oc_test_chat_id",
             "hi from cron",
         )
@@ -5859,7 +7168,7 @@ mod tests {
     #[tokio::test]
     async fn feishu_send_via_from_config_emits_post_to_messages_endpoint() {
         let mock_server = wiremock::MockServer::start().await;
-        mount_lark_token_and_send_mocks(&mock_server).await;
+        mount_lark_token_and_send_mocks(&mock_server, "chat_id").await;
 
         let config = neuro_config::schema::LarkConfig {
             enabled: true,
@@ -5886,7 +7195,38 @@ mod tests {
 
         assert_send_body_matches_recipient_and_text(
             &mock_server,
+            "chat_id",
             "oc_test_chat_id",
+            "hi from cron",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn lark_send_uses_open_id_for_open_id_recipient() {
+        let mock_server = wiremock::MockServer::start().await;
+        mount_lark_token_and_send_mocks(&mock_server, "open_id").await;
+
+        let config = neuro_config::schema::LarkConfig {
+            enabled: true,
+            use_feishu: false,
+            app_id: "cli_test_app_id".to_string(),
+            app_secret: "test_app_secret".to_string(),
+            approval_timeout_secs: 300,
+            ..Default::default()
+        };
+        let mut ch = LarkChannel::from_config(&config, "test_alias", resolver_from(vec![]));
+        ch.api_base_override = Some(mock_server.uri());
+
+        let message = SendMessage::new("hi from cron", "ou_test_user_id");
+        Channel::send(&ch, &message)
+            .await
+            .expect("Channel::send should succeed for an open_id recipient");
+
+        assert_send_body_matches_recipient_and_text(
+            &mock_server,
+            "open_id",
+            "ou_test_user_id",
             "hi from cron",
         )
         .await;
@@ -6661,5 +8001,17 @@ mod tests {
 
         drop(post_glance_mock);
         drop(delete_glance_mock);
+    }
+
+    #[test]
+    fn lark_receive_id_type_for_maps_by_prefix() {
+        // The bug this fixes: sending to an ou_ open_id under a hardcoded
+        // chat_id type made Lark reject with 230001 invalid receive_id.
+        assert_eq!(lark_receive_id_type_for("ou_89a84151d20fe403"), "open_id");
+        assert_eq!(lark_receive_id_type_for("oc_4b82b8d4c677107c"), "chat_id");
+        assert_eq!(lark_receive_id_type_for("on_uniontestid"), "union_id");
+        assert_eq!(lark_receive_id_type_for("alice@example.com"), "email");
+        // Bare/unknown ids keep the historical chat_id default.
+        assert_eq!(lark_receive_id_type_for("bare_chat_id"), "chat_id");
     }
 }

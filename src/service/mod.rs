@@ -3,13 +3,24 @@ pub use neuro_runtime::service::*;
 use crate::config::Config;
 use anyhow::Result;
 
-#[allow(dead_code)]
 pub fn handle_command(
     command: &crate::ServiceCommands,
     config: &Config,
     init_system: InitSystem,
 ) -> Result<()> {
     match command {
+        crate::ServiceCommands::RunLaunchdDaemon => {
+            anyhow::bail!("internal launchd runner must dispatch before config loading")
+        }
+        crate::ServiceCommands::RunDesktopDaemon { .. } => {
+            anyhow::bail!("internal desktop runner must dispatch before config loading")
+        }
+        crate::ServiceCommands::RunWindowsDaemon => {
+            anyhow::bail!("internal Windows task runner must dispatch before config loading")
+        }
+        crate::ServiceCommands::RunOpenrcLogWriter { .. } => {
+            anyhow::bail!("internal OpenRC logger must dispatch before config loading")
+        }
         crate::ServiceCommands::Install => install(config, init_system),
         crate::ServiceCommands::Start => start(config, init_system),
         crate::ServiceCommands::Stop => stop(config, init_system),

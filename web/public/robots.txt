@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://www.neurolabs.ai/sitemap.xml
+Sitemap: https://www.neuro.com/sitemap.xml

@@ -12,7 +12,7 @@ flowchart TB
         FS["Filesystem · shell · network"]
     end
 
-    subgraph Edges["Edge crates — talk to the outside"]
+    subgraph Edges["Edge crates: talk to the outside"]
         CH["neuro-channels<br/>30+ messaging integrations"]
         GW["neuro-gateway<br/>REST · WebSocket · dashboard"]
         PR["neuro-providers<br/>LLM clients · retry · routing"]
@@ -44,7 +44,7 @@ flowchart TB
 | `neuro-runtime` | Agent loop, security policy enforcement, SOP engine, cron scheduler, SubAgents, RPC layer for zerocode |
 | `neuro-config` | TOML schema, secrets encryption, autonomy levels, workspace resolution |
 | `neuro-api` | Public traits: `ModelProvider`, `Channel`, `Tool`, `Memory`, `Observer`, `RuntimeAdapter`, and `Peripheral`. The kernel ABI |
-| `neuro-providers` | All LLM client impls (Anthropic, OpenAI, Ollama, …) plus the hint-based router and same-provider retry wrapper |
+| `neuro-providers` | All LLM client impls (Anthropic, OpenAI, Ollama, ...) plus hint-based routing, retry, cooldown, and cross-profile fallback |
 | `neuro-channels` | 30+ messaging integrations (Discord, Slack, Telegram, Matrix, email, voice, …) |
 | `neuro-gateway` | HTTP / WebSocket gateway, web dashboard, webhook ingress |
 | `neuro-tools` | Callable tool implementations the agent invokes (browser, HTTP, hardware probes) |
@@ -57,7 +57,6 @@ flowchart TB
 | `neuro-spawn` | Sanctioned `tokio::spawn` wrapper (`spawn!` macro) that propagates attribution |
 | `neuro-macros` | Derive macros for config, tool registration |
 | `zerocode` | Terminal UI |
-| `aardvark-sys`, `robot-kit` | Specialised hardware support |
 
 The microkernel roadmap (RFC #5574) is actively splitting `neuro-runtime` further: the kernel layer will shrink to the agent loop and policy enforcement, with everything else moving behind feature flags.
 

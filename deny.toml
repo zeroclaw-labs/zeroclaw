@@ -9,66 +9,10 @@ unmaintained = "all"
 yanked = "deny"
 # Ignore known unmaintained transitive deps we cannot easily replace
 ignore = [
-    # bincode -- unmaintained advisory (informational only, no CVE); team ceased
-    # development after a doxxing/harassment incident; advisory affects all
-    # versions including 2.x. In our tree, bincode is pulled in only via
-    # probe-rs 0.31's `builtin-targets` feature (precompiled chip definitions)
-    # behind the optional `probe` cargo feature on neuro-tools and
-    # neuro-hardware. probe-rs is the de facto Rust embedded debug toolchain
-    # with no alternative; replacing builtin-targets requires runtime Registry
-    # construction (separate work). Not in any default build path.
-    { id = "RUSTSEC-2025-0141", reason = "bincode unmaintained (informational, no CVE); transitive via probe-rs `builtin-targets`; behind optional `probe` feature; awaiting probe-rs upstream serialization migration" },
-    # rand -- re-entrancy unsoundness via custom global logger; fixed in rand 0.8.6
-    # for the 0.8.x copy in our tree; the 0.7.x copy predates rand::rng() entirely
-    # and is not affected; the 0.9.x copy is outside the advisory's affected range
-    { id = "RUSTSEC-2026-0097", reason = "rand re-entrancy unsoundness; 0.8.6 copy is patched; 0.7.x copy predates rand::rng() and is not affected" },
     # rustls-pemfile -- unmaintained, functionality moved to rustls-pki-types;
     # transitive dep, upstream migration tracked
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile unmaintained; transitive dep awaiting upstream migration to rustls-pki-types" },
-    # rustls-webpki -- two versions in tree; direct dep bumped in #5786 but a
-    # second transitive copy via rumqttc v0.25.1 remains; all advisories below
-    # affect only the 0.102.x copy; the 0.103.x copy is patched.
-    # Revisit when rumqttc upgrades past rustls-webpki 0.102.x; tracking #5869 / #8519.
-    { id = "RUSTSEC-2026-0049", reason = "rustls-webpki CRL matching bug; 0.102.x copy via rumqttc v0.25.1; 0.103.x copy is patched; awaiting rumqttc upgrade; tracking #8519" },
-    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki URI name constraints; 0.102.x copy via rumqttc v0.25.1; 0.103.x copy is patched; awaiting rumqttc upgrade; tracking #8519" },
-    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki wildcard name constraints; 0.102.x copy via rumqttc v0.25.1; 0.103.x copy is patched; awaiting rumqttc upgrade; tracking #8519" },
-    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki CRL parsing panic; 0.102.x copy via rumqttc v0.25.1 has no fix in 0.102.x series; 0.103.x copy patched at v0.103.13; awaiting rumqttc upgrade; tracking #8519" },
-    # glib -- unsoundness in VariantStrIter Iterator/DoubleEndedIterator impls;
-    # transitive via neuro-desktop (tauri -> webkit2gtk); glib 0.18.5 is the
-    # latest compatible version with the GTK3 stack; fix requires gtk-rs series bump
-    { id = "RUSTSEC-2024-0429", reason = "glib VariantStrIter unsoundness; transitive via neuro-desktop/tauri/webkit2gtk; no compatible fix in glib 0.18.x series" },
-    # audit.toml/deny.toml drift reconcile + wasmtime CVEs; tracking #8519.
-    # RUSTSEC-2026-0149, -0182, -0188 cleared by wasmtime/wasmtime-wasi 43 -> 45.0.3
-    # bump in crates/neuro-plugins. Resolved by #8542.
-    # wasmtime -- Store type-index confusion between engines (CVSS 3.8 low);
-    # requires multiple Engines with Stores crossing engine boundaries. The
-    # plugin runtime uses a single process-wide Engine (component.rs engine()
-    # OnceLock singleton) and mints every Store from it, so the cross-Engine
-    # precondition cannot occur; no patched 45.x release exists, remediation
-    # is the wasmtime 46.0.2+/47.0.3+ series bump
-    { id = "RUSTSEC-2026-0222", reason = "wasmtime Store type-index confusion between engines; single-Engine plugin runtime is not exposed; no patched 45.x, remediation is the 46/47 bump; tracking #8519" },
-    # GTK3 stack unmaintained via neuro-desktop (tauri -> webkit2gtk); tracking #8519.
-    { id = "RUSTSEC-2024-0411", reason = "gdkwayland-sys unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0412", reason = "gdk unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0413", reason = "atk unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0414", reason = "gdkx11-sys unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0415", reason = "gtk unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0416", reason = "atk-sys unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0417", reason = "gdkx11 unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0418", reason = "gdk-sys unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0419", reason = "gtk3-macros unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    { id = "RUSTSEC-2024-0420", reason = "gtk-sys unmaintained gtk-rs GTK3 bindings; tracking #8519" },
-    # unic-* unmaintained unicode tables (transitive); tracking #8519.
-    { id = "RUSTSEC-2025-0075", reason = "unic-char-range unmaintained; tracking #8519" },
-    { id = "RUSTSEC-2025-0080", reason = "unic-common unmaintained; tracking #8519" },
-    { id = "RUSTSEC-2025-0081", reason = "unic-char-property unmaintained; tracking #8519" },
-    { id = "RUSTSEC-2025-0098", reason = "unic-ucd-version unmaintained; tracking #8519" },
-    { id = "RUSTSEC-2025-0100", reason = "unic-ucd-ident unmaintained; tracking #8519" },
-    # macro/font helpers unmaintained (transitive); tracking #8519.
-    # RUSTSEC-2024-0370 (proc-macro-error) was dropped when neuro-desktop
-    # (Tauri) was removed in PR #8544.
-    { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 unmaintained; transitive macro helper; tracking #8519" },
-    { id = "RUSTSEC-2024-0388", reason = "derivative unmaintained; transitive derive helper; tracking #8519" },
+    { id = "RUSTSEC-2026-0319", reason = "anymap2 unmaintained; matrix-sdk 0.19.1 still depends on it with no replacement release; remove after upstream migration, tracked in #11429" },
 ]
 
 [licenses]
@@ -99,6 +43,9 @@ unused-allowed-license = "allow"
 # remove skips as dependency bumps resolve them.
 multiple-versions = "deny"
 wildcards = "deny"
+deny = [
+    { crate = "lru:<0.18.2", wrappers = ["nostr-database", "nostr-relay-pool"], reason = "RUSTSEC-2026-0253; temporary Nostr cache exception tracked in #9602" },
+]
 
 # Pre-existing duplicate-version crates as of 2026-07-01.
 # Each skip entry removes one specific duplicate version from the
@@ -115,13 +62,33 @@ version = "=1.9.0"
 name = "bitflags"
 version = "=1.3.2"
 
+
+# The four entries below arrived with the matrix-sdk 0.19 bump: vodozemac
+# 0.11 pulls the RustCrypto 0.12 generation (aead 0.6, chacha20poly1305
+# 0.11, cipher 0.5, digest 0.11), while neuro-config still encrypts with
+# chacha20poly1305 0.10 on the older generation. Same split as the existing
+# `chacha20 =0.9.1` skip. They go away when this repository's own crypto
+# deps move to the newer generation.
+
+[[bans.skip]]
+name = "block-buffer"
+version = "=0.10.4"
+
 [[bans.skip]]
 name = "chacha20"
 version = "=0.9.1"
 
 [[bans.skip]]
+name = "cipher"
+version = "=0.4.4"
+
+[[bans.skip]]
 name = "cpufeatures"
 version = "=0.2.17"
+
+[[bans.skip]]
+name = "crypto-common"
+version = "=0.1.7"
 
 [[bans.skip]]
 name = "event-listener"
@@ -130,6 +97,11 @@ version = "=2.5.3"
 [[bans.skip]]
 name = "foldhash"
 version = "=0.1.5"
+
+[[bans.skip]]
+name = "lru"
+version = "=0.16.4"
+reason = "temporary Nostr 0.44 duplicate tracked in #9602"
 
 [[bans.skip]]
 name = "getrandom"
@@ -148,8 +120,22 @@ name = "hashbrown"
 version = "=0.16.1"
 
 [[bans.skip]]
+name = "inout"
+version = "=0.1.4"
+
+[[bans.skip]]
 name = "mio"
 version = "=0.8.11"
+
+# zip 9.0.3 (root crate, macOS and BSD only) requires nix 0.31, while
+# neuro-providers' unix dependency and process-wrap =9.0.0 (a Windows-only
+# dependency whose nix edge is cfg(unix)) still require nix 0.30. Remove this
+# skip when neuro-providers moves to nix 0.31 and process-wrap moves to
+# 9.0.3 or later, which also needs the workspace's `windows` crates on 0.62.
+[[bans.skip]]
+name = "nix"
+version = "=0.30.1"
+reason = "zip 9.0.3 requires nix 0.31; neuro-providers and process-wrap =9.0.0 still require nix 0.30"
 
 [[bans.skip]]
 name = "nom"
@@ -186,6 +172,11 @@ version = "=0.27.2"
 [[bans.skip]]
 name = "strum_macros"
 version = "=0.27.2"
+
+[[bans.skip]]
+name = "syn"
+version = "=2.0.117"
+reason = "whatsapp-rust 0.7 requires async-trait >=0.1.91 (syn 3); existing proc macros still require syn 2"
 
 [[bans.skip]]
 name = "thiserror"
