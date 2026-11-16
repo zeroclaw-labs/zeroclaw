@@ -874,7 +874,7 @@ fn a_delete_stopped_part_way_is_finished_by_the_retry() {
         );
         assert_eq!(
             tests::dir_entries(root.path()),
-            [".race.installing-4242", ".neuro-package-lock-v1"],
+            [".neuro-package-lock-v1", ".race.installing-4242"],
             "{step}"
         );
     }

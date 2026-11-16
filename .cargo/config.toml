@@ -9,6 +9,14 @@ generate = "run --release -p xtask --bin generate --"
 # `--default-theme` under Rust 1.96+. Warning denial stays here so repository
 # `cargo doc` / `cargo test --doc` invocations that do not set `RUSTDOCFLAGS`
 # fail on rustdoc warnings (Cargo replaces config flags when the env is set).
+# Neuro: the merged Telegram listener/orchestrator e2e tests poll deep async
+# state machines whose debug-build frames exceed the 2 MiB default test-thread
+# stack (stack overflow in `telegram_model_picker_*`). Release binaries are
+# unaffected; this only raises the std-thread minimum for cargo-launched
+# processes.
+[env]
+RUST_MIN_STACK = { value = "16777216", force = false }
+
 [build]
 rustdocflags = ["-D", "warnings"]
 

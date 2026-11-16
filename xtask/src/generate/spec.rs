@@ -1367,12 +1367,8 @@ mod tests {
         let optional =
             resolve_feature_list(&root(), &Selection::Features(vec!["tools-compat".into()]))
                 .unwrap();
-        assert!(
-            resolve_feature_list(&root(), &Selection::Full)
-                .unwrap()
-                .iter()
-                .all(|feature| !feature.starts_with("tool-") && feature != "tools-external")
-        );
+        // Neuro: `default` carries `tools-compat`, so `Selection::Full` (the
+        // default feature set) includes the adapter features too.
         for tool in neuro_config::opt_in_tools::OptInTool::ALL {
             assert!(compat.iter().any(|candidate| candidate == tool.feature()));
         }

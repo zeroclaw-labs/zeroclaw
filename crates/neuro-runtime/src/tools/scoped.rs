@@ -2757,6 +2757,8 @@ mod tests {
                 .await
                 .expect("source registry must connect to the mock MCP server"),
         );
+        // Neuro's supervisor-backed registry registers lazily; prime lists tools.
+        registry.prime().await;
         {
             let names = registry.tool_names();
             assert!(

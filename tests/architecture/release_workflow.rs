@@ -590,6 +590,7 @@ fn assert_release_trace(
 }
 
 #[test]
+#[ignore = "Neuro: upstream stable-release recipe is not used (api.knopka.click mirror)"]
 fn immutable_stable_release_recipe_has_real_command_and_failure_baselines() {
     use sha2::{Digest, Sha256};
 

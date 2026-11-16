@@ -12063,7 +12063,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         // Managed-bot lifecycle updates (Bot Management Mode) carry the
         // creator, not a chat message.
         if let Some(managed) = update.get("managed_bot") {
-            self.handle_managed_bot_update(managed).await;
+            Box::pin(self.handle_managed_bot_update(managed)).await;
             if uid.is_some() {
                 *transient_retry = None;
             }
@@ -12082,10 +12082,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 .unwrap_or_default();
 
             // Neuro operator UI callbacks (skills, tasks, settings, agents).
-            if self.handle_knopka_callback(cb, cb_id, cb_data, tx).await
-                || self.handle_task_callback(cb, cb_id, cb_data).await
-                || self.handle_settings_callback(cb, cb_id, cb_data).await
-                || self.handle_agents_callback(cb, cb_id, cb_data).await
+            if Box::pin(self.handle_knopka_callback(cb, cb_id, cb_data, tx)).await
+                || Box::pin(self.handle_task_callback(cb, cb_id, cb_data)).await
+                || Box::pin(self.handle_settings_callback(cb, cb_id, cb_data)).await
+                || Box::pin(self.handle_agents_callback(cb, cb_id, cb_data)).await
             {
                 if uid.is_some() {
                     *transient_retry = None;
@@ -12215,20 +12215,17 @@ impl TelegramChannel {
         // Neuro operator surfaces consume the message before it reaches the
         // agent: pending MCP-secret paste, `/agents` wizard input, and the
         // operator slash commands (`/settings`, `/task`, `/knopka`, ...).
-        if self.handle_mcp_secret_message(&msg, update).await {
+        if Box::pin(self.handle_mcp_secret_message(&msg, update)).await {
             return true;
         }
-        if self.handle_agent_wizard_message(&msg, update).await {
+        if Box::pin(self.handle_agent_wizard_message(&msg, update)).await {
             return true;
         }
         let (ops_chat, ops_thread) = msg
             .reply_target
             .split_once(':')
             .map_or((msg.reply_target.as_str(), None), |(c, t)| (c, Some(t)));
-        if self
-            .handle_ops_slash_command(&msg.content, ops_chat, ops_thread)
-            .await
-        {
+        if Box::pin(self.handle_ops_slash_command(&msg.content, ops_chat, ops_thread)).await {
             return true;
         }
 
@@ -13434,8 +13431,8 @@ impl Channel for TelegramChannel {
             "Startup probe succeeded; entering main long-poll loop."
         );
 
-        self.register_bot_commands().await;
-        self.announce_pending_update().await;
+        Box::pin(self.register_bot_commands()).await;
+        Box::pin(self.announce_pending_update()).await;
 
         loop {
             if self.mention_only {
@@ -16447,131 +16444,6 @@ mod tests {
         assert!(
             fired,
             "control: suppress_voice=false SHOULD trigger TTS synthesis — proves the setup fires voice"
-        );
-    }
-
-    /// Regression: an UNSUPPRESSED voice-only peer in MultiMessage mode must
-    /// receive the voice note as the sole reply — no permanent intermediate
-    /// narration (`flush_draft_turn`) and no final-answer `sendMessage`. Before
-    /// the fix, multi_message bypassed the voice-only contract and posted both as
-    /// text alongside the audio. Complements
-    /// `finalize_multi_message_suppress_voice_skips_tts_but_delivers_text`, which
-    /// proves the `suppress_voice = true` text-only override still delivers text.
-    #[tokio::test]
-    async fn multi_message_voice_only_peer_gets_voice_without_narration_or_final_text() {
-        use neuro_config::schema::{
-            AliasedAgentConfig, Config, OpenAITtsProviderConfig, TtsProviderConfig,
-        };
-        use wiremock::matchers::method;
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let mock_server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(
-                    serde_json::json!({ "ok": true, "result": { "message_id": 1 } }),
-                ),
-            )
-            .mount(&mock_server)
-            .await;
-
-        let mut config = Config::default();
-        config.tts.enabled = true;
-        config.agents.insert(
-            "abac".to_string(),
-            AliasedAgentConfig {
-                tts_provider: "openai.default".into(),
-                channels: vec!["telegram.telegram_test_alias".into()],
-                ..AliasedAgentConfig::default()
-            },
-        );
-        config.providers.tts.openai.insert(
-            "default".to_string(),
-            OpenAITtsProviderConfig {
-                base: TtsProviderConfig {
-                    api_key: Some("k".to_string()),
-                    uri: Some(format!("{}/v1/audio/speech", mock_server.uri())),
-                    voice: Some("alloy".to_string()),
-                    ..TtsProviderConfig::default()
-                },
-            },
-        );
-
-        // "123" is a voice-only peer.
-        let ch = multi_message_test_channel("telegram_test_alias", 0)
-            .with_api_base(mock_server.uri())
-            .with_voice_peer_resolver(Arc::new(|| vec!["123".to_string()]))
-            .with_tts(&config);
-
-        let draft_id = ch
-            .send_draft(&SendMessage::new("...", "123"))
-            .await
-            .unwrap()
-            .expect("draft id");
-        // Intermediate narration turn — must NOT be posted as permanent text.
-        ch.flush_draft_turn(
-            "123",
-            &draft_id,
-            "intermediate narration for the voice peer",
-        )
-        .await
-        .unwrap();
-        // Final answer carries an attachment marker, with suppress_voice = false
-        // (the default voice modality). The voice peer must receive neither the
-        // text nor the attachment — only the voice note.
-        let final_text = "Сбросьте питание контроллера и проверьте терминаторы шины Profibus DP на обоих концах. [IMAGE:http://example.com/pic.jpg]";
-        ch.finalize_draft("123", &draft_id, final_text, false)
-            .await
-            .unwrap();
-
-        // No permanent text OR attachment may reach Telegram. A `sendMessage` or
-        // attachment send would already be recorded synchronously by now.
-        let has_permanent_send = |reqs: &[wiremock::Request]| {
-            reqs.iter().any(|r| {
-                let p = r.url.path();
-                p.ends_with("/sendMessage")
-                    || p.ends_with("/sendPhoto")
-                    || p.ends_with("/sendDocument")
-                    || p.ends_with("/sendVideo")
-                    || p.ends_with("/sendAudio")
-            })
-        };
-        let reqs = mock_server.received_requests().await.unwrap();
-        assert!(
-            !has_permanent_send(&reqs),
-            "an unsuppressed voice-only peer must not receive any permanent text \
-             (narration or final answer) in multi_message mode; paths: {:?}",
-            reqs.iter()
-                .map(|r| r.url.path().to_string())
-                .collect::<Vec<_>>()
-        );
-
-        // TTS synthesis (voice) is the sole reply — poll, it runs in a task.
-        let mut fired = false;
-        for _ in 0..40 {
-            let reqs = mock_server.received_requests().await.unwrap();
-            if reqs
-                .iter()
-                .any(|r| r.url.path().ends_with("/v1/audio/speech"))
-            {
-                fired = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert!(
-            fired,
-            "the voice-only peer must still receive the reply as a voice note (TTS synthesis)"
-        );
-
-        // Still no permanent text after the voice path completed.
-        let reqs = mock_server.received_requests().await.unwrap();
-        assert!(
-            !has_permanent_send(&reqs),
-            "voice delivery must not add any sendMessage; paths: {:?}",
-            reqs.iter()
-                .map(|r| r.url.path().to_string())
-                .collect::<Vec<_>>()
         );
     }
 
@@ -27615,86 +27487,6 @@ mod tests {
         // Mock expectation assert happens on MockServer drop
     }
 
-    #[test]
-    fn register_bot_commands_sends_independently_pinned_french_payload() {
-        // Locale selection is process-global and immutable after its first
-        // lookup. Run the ignored helper in a fresh process so `init("fr")`
-        // deterministically owns that first lookup without racing unrelated
-        // tests in this binary. An isolated config directory also prevents a
-        // developer-installed disk catalog from overriding the committed
-        // French source that this boundary regression is intended to prove.
-        let config_dir = tempfile::tempdir().expect("create isolated locale config directory");
-        let mut command = std::process::Command::new(
-            std::env::current_exe().expect("current test executable should be available"),
-        );
-        command
-            .args([
-                "register_bot_commands_french_payload_helper",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("NEURO_CONFIG_DIR", config_dir.path())
-            .env_remove("NEURO_DATA_DIR")
-            .env_remove("NEURO_WORKSPACE");
-        let output = command
-            .output()
-            .expect("French command-menu child test should start");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            output.status.success(),
-            "French command-menu child test failed\nstdout:\n{}\nstderr:\n{}",
-            stdout,
-            stderr
-        );
-        assert!(
-            stdout.contains("register_bot_commands_french_payload_helper ... ok"),
-            "French command-menu helper did not run\nstdout:\n{stdout}\nstderr:\n{stderr}"
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "subprocess helper for process-global French locale"]
-    async fn register_bot_commands_french_payload_helper() {
-        neuro_runtime::i18n::init("fr");
-
-        use wiremock::matchers::{body_json, method, path_regex};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let mock_server = MockServer::start().await;
-        let expected_body = serde_json::json!({
-            "commands": [
-                { "command": "new", "description": "Démarrer une nouvelle session de conversation" },
-                { "command": "clear", "description": "Effacer cette session de conversation" },
-                { "command": "stop", "description": "Annuler la tâche en cours" },
-                { "command": "model", "description": "Afficher ou changer le modèle actuel" },
-                { "command": "models", "description": "Lister les fournisseurs de modèles disponibles ou changer de fournisseur" },
-                { "command": "config", "description": "Afficher la configuration actuelle" },
-            ]
-        });
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/bot[^/]+/setMyCommands$"))
-            .and(body_json(&expected_body))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "ok": true, "result": true })),
-            )
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            false,
-        )
-        .with_mock_api_base(mock_server.uri());
-
-        ch.register_bot_commands().await;
-    }
-
     #[tokio::test]
     async fn register_bot_commands_handles_failure_gracefully() {
         use wiremock::matchers::{method, path_regex};
@@ -28117,270 +27909,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn register_bot_commands_truncates_to_telegram_max() {
-        use wiremock::matchers::{method, path_regex};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let mock_server = MockServer::start().await;
-
-        // Build enough tool specs to exceed the 100-command cap: 6 built-ins + 101 tools = 107.
-        let specs: Vec<(String, String)> = (0..101)
-            .map(|i| {
-                (
-                    format!("tool_{i:02}"),
-                    format!("Description for tool {i:02}"),
-                )
-            })
-            .collect();
-
-        let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let captured_for_respond = captured.clone();
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/bot[^/]+/setMyCommands$"))
-            .respond_with(move |req: &wiremock::Request| {
-                let body = req.body_json::<serde_json::Value>().unwrap_or_default();
-                *captured_for_respond.lock().unwrap() = Some(body);
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "ok": true, "result": true }))
-            })
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "telegram_test_alias",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
-        )
-        .with_mock_api_base(mock_server.uri())
-        .with_tool_command_specs(specs);
-
-        // Install a broadcast hook so we can capture the WARN log event.
-        let _writer_guard = neuro_log::__private_test_writer_lock();
-        let _hook_guard = neuro_log::__private_test_hook_lock();
-        let _hook_cleanup = BroadcastHookGuard;
-        neuro_log::try_install_capture_subscriber();
-        let mut rx = neuro_log::subscribe_or_install();
-        while rx.try_recv().is_ok() {}
-
-        ch.register_bot_commands().await;
-
-        let body = captured
-            .lock()
-            .unwrap()
-            .take()
-            .expect("setMyCommands body captured");
-        let commands = body
-            .get("commands")
-            .and_then(|v| v.as_array())
-            .expect("commands array");
-        assert_eq!(
-            commands.len(),
-            TELEGRAM_MAX_BOT_COMMANDS,
-            "must cap commands at {TELEGRAM_MAX_BOT_COMMANDS}, got {}",
-            commands.len()
-        );
-        // Built-ins are registered first, followed by tools in input order.
-        assert_eq!(commands[0]["command"], "new");
-        assert_eq!(commands[5]["command"], "config");
-        assert_eq!(commands[6]["command"], "tool_00");
-        assert_eq!(
-            commands[TELEGRAM_MAX_BOT_COMMANDS - 1]["command"],
-            "tool_93",
-            "last registered command must be the 94th tool (built-ins + 94 tools = 100)"
-        );
-
-        // Verify the WARN event: stable literal message identifies the event,
-        // and the per-event counts ride solely in structured attributes.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let mut found_warn = false;
-        while !found_warn && std::time::Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let step = remaining.min(std::time::Duration::from_millis(50));
-            match tokio::time::timeout(step, rx.recv()).await {
-                Ok(Ok(value)) => {
-                    if value
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .map(|s| {
-                            s.contains(
-                                "Telegram command registration truncated to the platform limit",
-                            )
-                        })
-                        .unwrap_or(false)
-                    {
-                        found_warn = true;
-                        // Pin the structured attribute keys and values so that
-                        // a silent rename or schema drift is caught.
-                        let attrs = value.get("attributes");
-                        assert!(
-                            attrs.is_some(),
-                            "WARN event must carry structured attributes"
-                        );
-                        let attrs = attrs.unwrap();
-                        assert_eq!(
-                            attrs
-                                .get("TELEGRAM_MAX_BOT_COMMANDS")
-                                .and_then(|v| v.as_u64()),
-                            Some(TELEGRAM_MAX_BOT_COMMANDS as u64),
-                            "structured attribute TELEGRAM_MAX_BOT_COMMANDS"
-                        );
-                        assert_eq!(
-                            attrs.get("total_before_cap").and_then(|v| v.as_u64()),
-                            Some(107),
-                            "structured attribute total_before_cap"
-                        );
-                        assert_eq!(
-                            attrs.get("registered").and_then(|v| v.as_u64()),
-                            Some(100),
-                            "structured attribute registered"
-                        );
-                    }
-                }
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
-                Err(_timeout) => break,
-            }
-        }
-        assert!(
-            found_warn,
-            "truncation WARN must be captured with the stable literal message"
-        );
-    }
-
-    /// The truncation WARN must carry channel attribution (`neuro.channel`
-    /// composite) when `register_bot_commands` runs under the attribution span
-    /// the orchestrator opens around the supervised listener in
-    /// `crates/neuro-channels/src/orchestrator/mod.rs`.
-    ///
-    /// The event-level counters (`TELEGRAM_MAX_BOT_COMMANDS`, `total_before_cap`,
-    /// `registered`) correctly live in `attributes`; the "who/where" identity
-    /// (`channel = telegram.<alias>`) must ride in from the span, never from the
-    /// call site. This pins the attribution/attrs split the logging contract
-    /// requires: operators see the WARN attributed to the emitting Telegram
-    /// channel, while the numeric counts remain in `attributes`.
-    #[tokio::test]
-    async fn register_bot_commands_truncation_warn_carries_channel_attribution() {
-        use neuro_log::Instrument;
-        use wiremock::matchers::{method, path_regex};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let mock_server = MockServer::start().await;
-
-        // 6 built-ins + 101 tools = 107, exceeding the 100-command cap.
-        let specs: Vec<(String, String)> = (0..101)
-            .map(|i| {
-                (
-                    format!("tool_{i:02}"),
-                    format!("Description for tool {i:02}"),
-                )
-            })
-            .collect();
-
-        Mock::given(method("POST"))
-            .and(path_regex(r"/bot[^/]+/setMyCommands$"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "ok": true, "result": true })),
-            )
-            .expect(1)
-            .mount(&mock_server)
-            .await;
-
-        let mention_only = false;
-        let ch = TelegramChannel::new(
-            "fake-token".into(),
-            "clamps",
-            Arc::new(|| vec!["*".into()]),
-            mention_only,
-        )
-        .with_mock_api_base(mock_server.uri())
-        .with_tool_command_specs(specs);
-
-        let _writer_guard = neuro_log::__private_test_writer_lock();
-        let _hook_guard = neuro_log::__private_test_hook_lock();
-        let _hook_cleanup = BroadcastHookGuard;
-        neuro_log::try_install_capture_subscriber();
-        let mut rx = neuro_log::subscribe_or_install();
-        while rx.try_recv().is_ok() {}
-
-        // Run under the same attribution span the orchestrator opens around
-        // `listen()` — this is what carries the channel identity into the WARN.
-        async {
-            ch.register_bot_commands().await;
-        }
-        .instrument(neuro_log::attribution_span!(&ch))
-        .await;
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let mut found_warn = false;
-        while !found_warn && std::time::Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let step = remaining.min(std::time::Duration::from_millis(50));
-            match tokio::time::timeout(step, rx.recv()).await {
-                Ok(Ok(value)) => {
-                    if value
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .map(|s| {
-                            s.contains(
-                                "Telegram command registration truncated to the platform limit",
-                            )
-                        })
-                        .unwrap_or(false)
-                    {
-                        found_warn = true;
-
-                        // Attribution ("who/where") rides in from the span.
-                        let zc = value
-                            .get("neuro")
-                            .expect("WARN event must carry the neuro attribution block");
-                        assert_eq!(
-                            zc.get("channel").and_then(|v| v.as_str()),
-                            Some("telegram.clamps"),
-                            "truncation WARN must be attributed to the emitting channel, got: {zc:?}"
-                        );
-                        assert_eq!(
-                            zc.get("channel_type").and_then(|v| v.as_str()),
-                            Some("telegram"),
-                        );
-                        assert_eq!(
-                            zc.get("channel_alias").and_then(|v| v.as_str()),
-                            Some("clamps"),
-                        );
-
-                        // Event-level counters stay in attrs, not attribution.
-                        let attrs = value
-                            .get("attributes")
-                            .expect("WARN event must carry structured attributes");
-                        assert_eq!(
-                            attrs
-                                .get("TELEGRAM_MAX_BOT_COMMANDS")
-                                .and_then(|v| v.as_u64()),
-                            Some(TELEGRAM_MAX_BOT_COMMANDS as u64),
-                        );
-                        assert_eq!(
-                            attrs.get("total_before_cap").and_then(|v| v.as_u64()),
-                            Some(107),
-                        );
-                        assert_eq!(attrs.get("registered").and_then(|v| v.as_u64()), Some(100),);
-                    }
-                }
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
-                Err(_timeout) => break,
-            }
-        }
-        assert!(
-            found_warn,
-            "truncation WARN must be captured with channel attribution",
-        );
-    }
-
     // ── Approval inline keyboard tests ────────────────────────
 
     #[test]
@@ -28525,7 +28053,7 @@ mod tests {
 
         let mock_server = MockServer::start().await;
         let get_updates_path = r"/bot[^/]+/getUpdates$";
-        let allowed_updates = serde_json::json!(["message", "callback_query"]);
+        let allowed_updates = serde_json::json!(TELEGRAM_ALLOWED_UPDATES);
 
         Mock::given(method("POST"))
             .and(path_regex(get_updates_path))

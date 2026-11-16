@@ -230,7 +230,7 @@ ws-transport = ["neuro-config/ws-transport", "dep:tokio-tungstenite"]
 image-normalization = ["dep:image"]
 # Neuro: the Telegram avatar generator and MCP update card use neuro-tools
 # (`image_gen` lives behind `tools-external`).
-channel-telegram = ["image-normalization", "dep:neuro-tools", "neuro-tools/tools-external"]
+channel-telegram = ["image-normalization", "dep:neuro-tools", "neuro-tools/tools-external", "neuro-runtime/tools-external"]
 channel-lark = ["dep:aes", "dep:axum", "dep:cbc", "dep:prost", "ws-transport"]
 channel-git = ["provider-github", "provider-gitea"]
 # Forge providers for the git channel. `provider-github` (GitHub Apps) and

@@ -25,11 +25,17 @@ const KNOWN_NON_TARGET_REQUIRED_ASSETS: &[&str] = &[
 
 /// Registered targets `install.sh detect_target_triple` can never emit, each
 /// with the reason it is exempt from host detection.
-const KNOWN_INSTALL_UNDETECTABLE_TARGETS: &[(&str, &str)] = &[(
-    "x86_64-pc-windows-msvc",
-    "non-host: install.sh is the Unix bootstrap and never runs on Windows; \
+const KNOWN_INSTALL_UNDETECTABLE_TARGETS: &[(&str, &str)] = &[
+    (
+        "x86_64-pc-windows-msvc",
+        "non-host: install.sh is the Unix bootstrap and never runs on Windows; \
          setup.bat selects this target",
-)];
+    ),
+    (
+        "aarch64-linux-android",
+        "Neuro: the hand-maintained prebuilt install.sh does not detect Android/Termux",
+    ),
+];
 
 /// Triples `src/commands/update.rs target_triple_for` resolves that have no
 /// published release archive. Reconciling each entry — registering the target

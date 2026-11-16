@@ -3398,8 +3398,8 @@ mod tests {
             entry_names(&out),
             vec![
                 CONFIG_FILE.to_string(),
-                WORKSPACE_DIR.to_string(),
                 MANIFEST_FILE.to_string(),
+                WORKSPACE_DIR.to_string(),
             ]
         );
         assert!(!out.join(WORKSPACE_DIR).join("notes").exists());

@@ -2279,9 +2279,11 @@ pub async fn run_gateway_with_plugin_webhooks(
         println!("  GET  {pfx}/ws/nodes  — WebSocket node discovery");
     }
     println!("  GET  {pfx}/health    — health check");
+    // i18n-exempt: Neuro operator route banner, same boundary as the lines above
     println!(
         "  GET  {pfx}/twa/provider-key/{{agent}} — Telegram Mini App: connect provider API key"
     );
+    // i18n-exempt: Neuro operator route banner, same boundary as the lines above
     println!("  GET  {pfx}/twa/mcp-key/{{server}} — Telegram Mini App: connect builtin MCP secret");
     println!("  GET  {pfx}/metrics   — Prometheus metrics");
     println!("  Press Ctrl+C to stop.\n");

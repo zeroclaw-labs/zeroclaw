@@ -56,7 +56,7 @@
             rustc = rustToolchain;
           }).buildRustPackage {
             inherit pname;
-            version = "0.8.7";
+            version = "1.1.48";
             src = ./.;
             cargoLock = {
               lockFile = ./Cargo.lock;

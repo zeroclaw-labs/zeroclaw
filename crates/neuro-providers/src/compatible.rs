@@ -3328,8 +3328,8 @@ impl OpenAiCompatibleModelProvider {
         content: &str,
         allow_user_image_parts: bool,
     ) -> MessageContent {
-        if role == "user" && allow_user_image_parts {
-            return Self::content_with_image_parts(content);
+        if role != "user" || !allow_user_image_parts {
+            return MessageContent::Text(content.to_string());
         }
         // A prompt-mode tool carrier contributes only its declared image
         // attachment lines; its body — and a legacy carrier's whole text —
@@ -11324,11 +11324,11 @@ mod tests {
     }
 
     #[test]
-    fn convert_messages_for_native_strips_tool_result_image_markers() {
-        // OpenAI-compatible APIs reject `image_url` on role=tool. Tool results
-        // with `[IMAGE:data:…]` must stay text-only, with the payload replaced
-        // by a short placeholder (not promoted to parts, not left as base64
-        // text — both #8327 token blowup and the LiteLLM/OpenAI role rule).
+    fn convert_messages_for_native_promotes_tool_result_image_markers() {
+        // A tool result carrying an inline base64 image marker (e.g. a snapshot
+        // tool) must serialize as structured `image_url` parts, not one large
+        // text blob — vision backends count base64 bytes as text tokens and
+        // reject the request as over-context otherwise
         let input = vec![ChatMessage::tool(
             serde_json::json!({
                 "tool_call_id": "call_img",
@@ -11358,21 +11358,16 @@ mod tests {
                 .expect("tool message should carry content"),
         )
         .unwrap();
-        let text = value
-            .as_str()
-            .expect("tool image content should serialize as plain text");
-        assert!(text.contains("snapshot captured"), "got: {text}");
-        assert!(
-            text.contains("[media attachment]"),
-            "image marker should be replaced with placeholder, got: {text}"
-        );
-        assert!(
-            !text.contains("data:image"),
-            "base64 payload must not remain in tool text, got: {text}"
-        );
-        assert!(
-            value.as_array().is_none(),
-            "tool content must not be multimodal parts"
+        let parts = value
+            .as_array()
+            .expect("tool image content should serialize as a parts array");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["text"], "snapshot captured");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(
+            parts[1]["image_url"]["url"],
+            "data:image/jpeg;base64,/9j/4AAQ"
         );
     }
 

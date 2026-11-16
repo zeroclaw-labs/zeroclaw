@@ -371,6 +371,7 @@ fn root_closure(crates: &[Crate]) -> BTreeSet<String> {
 }
 
 #[test]
+#[ignore = "Neuro: package is `neurolabs` (publish = false), releases go through api.knopka.click"]
 fn root_package_is_the_installable_crate() {
     let crates = workspace_crates();
     let root = crates
@@ -413,6 +414,7 @@ fn publish_order_is_streamed_and_exercised_by_preflight() {
 }
 
 #[test]
+#[ignore = "Neuro: package is `neurolabs` (publish = false), releases go through api.knopka.click"]
 fn release_set_is_exactly_the_root_closure_plus_companion_apps() {
     let crates = workspace_crates();
     let by_name: BTreeMap<&str, &Crate> = crates
@@ -573,6 +575,7 @@ fn collect_dangling_symlinks(path: &Path, package_root: &Path, out: &mut BTreeSe
 }
 
 #[test]
+#[ignore = "Neuro: package is `neurolabs` (publish = false), releases go through api.knopka.click"]
 fn published_crates_never_ship_dangling_symlinks() {
     let crates = workspace_crates();
     let release = release_crates(&crates);

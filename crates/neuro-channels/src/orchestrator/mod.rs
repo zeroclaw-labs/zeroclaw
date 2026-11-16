@@ -21800,6 +21800,8 @@ pub(crate) mod tests {
         ));
         let provider = Arc::new(PrecheckProbeModelProvider::default());
         let mut config = neuro_config::schema::Config::default();
+        // Assert on the technical text, which only `verbose_errors` surfaces.
+        config.channels.verbose_errors = true;
         config.channels.matrix.insert(
             "private".to_string(),
             neuro_config::schema::MatrixConfig {
@@ -28160,7 +28162,11 @@ api_key = "anthropic-key"
         let runtime_ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
             channel,
             Arc::new(QuerySecretErrorModelProvider),
-            neuro_config::schema::Config::default(),
+            {
+                let mut cfg = neuro_config::schema::Config::default();
+                cfg.channels.verbose_errors = true;
+                cfg
+            },
             neuro_config::schema::AliasedAgentConfig::default(),
             "test-provider",
             None,
@@ -32353,7 +32359,11 @@ BTC is currently around $65,000 based on latest tool output."#
         let base_ctx = test_runtime_ctx_with_observer_and_tools(
             channel,
             Arc::new(ToolCallingModelProvider),
-            neuro_config::schema::Config::default(),
+            {
+                let mut cfg = neuro_config::schema::Config::default();
+                cfg.channels.show_tool_calls = true;
+                cfg
+            },
             neuro_config::schema::AliasedAgentConfig::default(),
             "test-provider",
             None,
@@ -39929,7 +39939,7 @@ BTC is currently around $65,000 based on latest tool output."#
         // retains the sender so one member cannot cancel another's request.
         assert_eq!(
             interruption_scope_key(&msg),
-            "reply_target:13:wecom_ws.work:13:group--room-1:13:neuro_user:13:group--room-1"
+            "reply_target:13:wecom_ws.work:13:group--room-1:10:neuro_user:13:group--room-1"
         );
     }
 
@@ -41286,7 +41296,9 @@ BTC is currently around $65,000 based on latest tool output."#
             neuro_runtime::i18n::get_required_cli_string("channel-runtime-new-session");
         let sent = channel_impl.sent_messages.lock().await;
         assert!(
-            sent.iter().any(|m| m.contains(&new_session)),
+            // Telegram uses Neuro's localized acknowledgement.
+            sent.iter()
+                .any(|m| m.contains(&new_session) || m.contains("Новая сессия")),
             "/new must be acknowledged: {sent:?}"
         );
 
