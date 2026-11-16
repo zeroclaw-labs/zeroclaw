@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use neuro_api::tool::{Tool, ToolResult};
+use neuro_api::tool::{Tool, ToolOutput, ToolResult};
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::policy::ToolOperation;
 use neuro_memory::{Memory, MemoryCategory};
@@ -88,7 +88,7 @@ impl Tool for MemoryStoreTool {
         {
             return Ok(ToolResult {
                 success: false,
-                output: String::new(),
+                output: ToolOutput::default(),
                 error: Some(error),
             });
         }
@@ -96,12 +96,12 @@ impl Tool for MemoryStoreTool {
         match self.memory.store(key, content, category, None).await {
             Ok(()) => Ok(ToolResult {
                 success: true,
-                output: format!("Stored memory: {key}"),
+                output: format!("Stored memory: {key}").into(),
                 error: None,
             }),
             Err(e) => Ok(ToolResult {
                 success: false,
-                output: String::new(),
+                output: ToolOutput::default(),
                 error: Some(format!("Failed to store memory: {e}")),
             }),
         }

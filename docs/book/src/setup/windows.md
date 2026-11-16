@@ -82,12 +82,11 @@ cargo install --locked --path .
 neuro quickstart
 ```
 
-### Option 4: Scoop (currently stale)
+### Option 4: Scoop
 
-> ⚠️ **The Scoop manifest in the repo is pinned to v0.5.9** (23 patch releases behind master). Until a release-time CI hook bumps it, prefer Option 1 or 3. If you do use Scoop and hit issues, please open a PR against `dist/scoop/neuro.json`.
-
-```
-scoop install neuro     # currently installs an older release; see warning above
+```cmd
+scoop bucket add neuro https://github.com/dimaneuron/scoop-neuro
+scoop install neuro
 neuro quickstart
 ```
 
@@ -220,8 +219,8 @@ neuro service restart
 
 ### Scoop
 
-```
-scoop update neuro       # subject to the staleness caveat above
+```cmd
+scoop update neuro
 neuro service restart
 ```
 

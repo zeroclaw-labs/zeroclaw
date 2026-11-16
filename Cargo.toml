@@ -1,42 +1,41 @@
 [workspace]
-members = [".", "crates/neuro-api", "crates/neuro-infra", "crates/neuro-config", "crates/neuro-log", "crates/neuro-spawn", "crates/neuro-providers", "crates/neuro-memory", "crates/neuro-channels", "crates/neuro-tools", "crates/neuro-runtime", "crates/neuro-eval", "apps/zerocode", "crates/neuro-plugins", "crates/neuro-gateway", "crates/neuro-hardware", "crates/neuro-tool-call-parser", "crates/robot-kit", "crates/aardvark-sys", "crates/neuro-macros", "tools/fill-translations", "xtask"]
+members = [".", "crates/neuro-api", "crates/neuro-infra", "crates/neuro-config", "crates/neuro-log", "crates/neuro-spawn", "crates/neuro-commands", "crates/neuro-providers", "crates/neuro-memory", "crates/neuro-channels", "crates/neuro-tools", "crates/neuro-sop-graph", "crates/neuro-runtime", "crates/neuro-eval", "apps/zerocode", "crates/neuro-plugins", "crates/neuro-plugins/tests/fixtures/channel-fixture", "crates/neuro-gateway", "crates/neuro-hardware", "crates/neuro-tool-call-parser", "crates/robot-kit", "crates/aardvark-sys", "crates/neuro-macros", "apps/tauri", "tools/fill-translations", "xtask"]
 resolver = "2"
 
 [workspace.package]
-version = "0.8.2"
+version = "0.8.4"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/dimaneuron/neuro"
-rust-version = "1.87"
+rust-version = "1.96.1"
 
 [workspace.dependencies]
-neuro-api = { path = "crates/neuro-api", version = "0.8.2" }
-neuro-infra = { path = "crates/neuro-infra", version = "0.8.2" }
-neuro-config = { path = "crates/neuro-config", version = "0.8.2", default-features = false }
-neuro-log = { path = "crates/neuro-log", version = "0.8.2" }
-neuro-spawn = { path = "crates/neuro-spawn", version = "0.8.2" }
-neuro-providers = { path = "crates/neuro-providers", version = "0.8.2" }
-neuro-memory = { path = "crates/neuro-memory", version = "0.8.2" }
-neuro-channels = { path = "crates/neuro-channels", version = "0.8.2", default-features = false }
-neuro-tools = { path = "crates/neuro-tools", version = "0.8.2" }
-neuro-runtime = { path = "crates/neuro-runtime", version = "0.8.2", default-features = false }
-neuro-eval = { path = "crates/neuro-eval", version = "0.8.2" }
-neuro-plugins = { path = "crates/neuro-plugins", version = "0.8.2" }
-neuro-gateway = { path = "crates/neuro-gateway", version = "0.8.2" }
-neuro-hardware = { path = "crates/neuro-hardware", version = "0.8.2" }
-neuro-tool-call-parser = { path = "crates/neuro-tool-call-parser", version = "0.8.2" }
-neuro-macros = { path = "crates/neuro-macros", version = "0.8.2" }
-zerocode = { path = "apps/zerocode", version = "0.8.2" }
+neuro-api = { path = "crates/neuro-api", version = "0.8.4" }
+neuro-infra = { path = "crates/neuro-infra", version = "0.8.4" }
+neuro-config = { path = "crates/neuro-config", version = "0.8.4", default-features = false }
+neuro-log = { path = "crates/neuro-log", version = "0.8.4" }
+neuro-spawn = { path = "crates/neuro-spawn", version = "0.8.4" }
+neuro-commands = { path = "crates/neuro-commands", version = "0.8.4" }
+neuro-providers = { path = "crates/neuro-providers", version = "0.8.4" }
+neuro-memory = { path = "crates/neuro-memory", version = "0.8.4" }
+neuro-channels = { path = "crates/neuro-channels", version = "0.8.4", default-features = false }
+neuro-tools = { path = "crates/neuro-tools", version = "0.8.4" }
+neuro-sop-graph = { path = "crates/neuro-sop-graph", version = "0.8.4", default-features = false }
+neuro-runtime = { path = "crates/neuro-runtime", version = "0.8.4", default-features = false }
+neuro-eval = { path = "crates/neuro-eval", version = "0.8.4" }
+neuro-plugins = { path = "crates/neuro-plugins", version = "0.8.4" }
+neuro-gateway = { path = "crates/neuro-gateway", version = "0.8.4" }
+neuro-hardware = { path = "crates/neuro-hardware", version = "0.8.4" }
+neuro-tool-call-parser = { path = "crates/neuro-tool-call-parser", version = "0.8.4" }
+neuro-macros = { path = "crates/neuro-macros", version = "0.8.4" }
+zerocode = { path = "apps/zerocode", version = "0.8.4" }
 aardvark-sys = { path = "crates/aardvark-sys", version = "0.1.0" }
 directories = "6.0"
 sys-locale = "0.3"
 
 [package]
 name = "neurolabs"
-# Publishing blocked during microkernel workspace transition — see #5811.
-# All 14 workspace sub-crates are publish = false and therefore unresolvable
-# on crates.io. Flip or remove this once the multi-crate publish topology is
-# designed per RFC #5579.
+# Workspace crates are publish = false during microkernel transition.
 publish = false
 default-run = "neuro"
 version.workspace = true
@@ -139,7 +138,7 @@ indicatif = "0.18"
 # Temp files (update pipeline rollback)
 tempfile = "3.26"
 
-# Zip extraction for ClawHub / OpenClaw registry installers
+# Zip extraction (plugin registry, self-update archives)
 zip = { version = "8.1", default-features = false, features = ["deflate-flate2"] }
 
 # Error handling
@@ -254,17 +253,13 @@ non_row_features = [
     "metrics",
     "embedded-web",
 ]
-# Heavyweight non-channel features excluded from the default binary
-# distribution (`Selection::Dist`): they pull large native/ML deps and would
-# bloat the single artifact for users who never use them. Still opt-in via
-# source `--features`, the docker `:all-features` tag, or a nix override. This
-# "too big for the default download" bit is not derivable from the feature
-# graph, so it lives here in the canonical registry; never shadowed.
-heavyweight_features = [
-    "hardware",
-    "browser-native",
-    "rag-pdf",
-    "voice-wake",
+# Features intentionally added to the lean Cargo defaults for standard
+# distribution artifacts. This list is the complete positive policy beyond
+# `default`; target-specific exclusions are resolved from the table below.
+dist_extra_features = [
+    "channel-matrix",
+    "channel-lark",
+    "whatsapp-web",
 ]
 
 # Features whose build needs system C libraries or tooling the minimal static
@@ -275,6 +270,13 @@ heavyweight_features = [
 container_excluded_features = [
     "voice-wake",
 ]
+
+# Compatibility exclusions for standard distribution artifacts. Release
+# workflows pass only their target triple; feature policy stays here.
+[package.metadata.neuro.dist_target_exclusions]
+aarch64-linux-android = ["whatsapp-web"]
+arm-unknown-linux-gnueabihf = ["observability-prometheus"]
+armv7-unknown-linux-gnueabihf = ["observability-prometheus"]
 
 [features]
 default = [
@@ -307,13 +309,13 @@ default-channels = [
     "channel-filesystem",
 ]
 
-# Historical broad channel bundle. Use this for builds that should preserve the
-# pre-#6895 default channel surface.
+# Historical broad channel bundle. Preserves the older default channel surface.
 channels-full = [
     "default-channels", "neuro-channels/channels-full", "channel-lark",
+    "channel-line",
     "channel-slack", "channel-signal",
     "channel-mattermost", "channel-irc", "channel-imessage",
-    "channel-dingtalk", "channel-qq", "channel-bluesky",
+    "channel-dingtalk", "channel-qq", "channel-bluesky", "channel-git",
     "channel-twitch", "channel-twitter", "channel-reddit", "channel-notion", "channel-mqtt", "channel-amqp",
     "channel-linq", "channel-wati", "channel-nextcloud",
     "channel-mochat", "channel-wecom", "channel-wecom-ws", "channel-clawdtalk",
@@ -345,6 +347,9 @@ channel-imessage = ["neuro-channels/channel-imessage"]
 channel-dingtalk = ["neuro-channels/channel-dingtalk"]
 channel-qq = ["neuro-channels/channel-qq"]
 channel-bluesky = ["neuro-channels/channel-bluesky"]
+channel-git = ["neuro-channels/channel-git"]
+provider-github = ["neuro-channels/provider-github"]
+provider-gitea = ["neuro-channels/provider-gitea"]
 channel-twitter = ["neuro-channels/channel-twitter"]
 channel-reddit = ["neuro-channels/channel-reddit"]
 channel-notion = ["neuro-channels/channel-notion"]
@@ -355,7 +360,7 @@ channel-linq = ["neuro-channels/channel-linq", "neuro-gateway?/channel-linq"]
 channel-wati = ["neuro-channels/channel-wati", "neuro-gateway?/channel-wati"]
 channel-nextcloud = ["neuro-channels/channel-nextcloud", "neuro-gateway?/channel-nextcloud"]
 channel-mochat = ["neuro-channels/channel-mochat"]
-channel-wechat = ["neuro-channels/channel-wechat"]
+channel-wechat = ["neuro-channels/channel-wechat", "neuro-gateway?/channel-wechat"]
 channel-wecom = ["neuro-channels/channel-wecom"]
 channel-wecom-ws = ["neuro-channels/channel-wecom-ws"]
 channel-clawdtalk = ["neuro-channels/channel-clawdtalk"]
@@ -367,7 +372,7 @@ channel-line = ["neuro-channels/channel-line"]
 # Feishu uses the same channel implementation as Lark; `use_feishu = true`
 # selects Feishu endpoints at runtime.
 channel-feishu = ["channel-lark"]
-whatsapp-web = ["neuro-channels/whatsapp-web"]
+whatsapp-web = ["neuro-channels/whatsapp-web", "neuro-gateway?/whatsapp-web"]
 voice-wake = ["neuro-channels/voice-wake"]
 memory-postgres = ["neuro-memory/memory-postgres"]
 
@@ -388,7 +393,6 @@ sandbox-bubblewrap = ["neuro-runtime/sandbox-bubblewrap"]
 browser-native = ["neuro-tools/browser-native"]
 plugins-wasm = ["dep:neuro-plugins", "neuro-runtime/plugins-wasm"]
 probe = ["dep:neuro-hardware", "neuro-hardware/probe"]
-rag-pdf = ["neuro-tools/rag-pdf", "neuro-runtime/rag-pdf"]
 webauthn = ["neuro-runtime/webauthn", "neuro-gateway?/webauthn"]
 embedded-web = ["neuro-gateway/embedded-web"]
 
@@ -404,12 +408,15 @@ metrics = ["observability-prometheus"]
 # surface will be unavailable in the agent runtime.
 #
 # Each feature adds a WASM execution strategy; enable the smallest set your targets
-# need. `plugins-wasm-runtime-only` is implied by the other two.
+# need. `plugins-wasm-runtime-only` is implied by the other two. Every backend
+# feature also implies `plugins-wasm` itself, so enabling any execution strategy
+# always carries the plugin host and its CLI surface; a backend-only build
+# cannot silently produce a binary without the `plugin` subcommand.
 #
 # - `plugins-wasm-runtime-only`: Fastest startup for plugins and smallest binary size,
 #   but requires plugin authors to compile a specific version for each target
 #   architecture (`.cwasm` files instead of `.wasm`) unless one of the two JIT
-#   compilation feature flags is also used. 
+#   compilation feature flags is also used.
 # - `plugins-wasm-cranelift`: Add the Cranelift JIT compilation engine on top of
 #   the runtime which enables compiling WASM plugins on the host machine, but
 #   results in larger binary size due to the Cranelift dependency. NOTE: Not
@@ -417,9 +424,9 @@ metrics = ["observability-prometheus"]
 # - `plugins-wasm-pulley`: Most flexible, supports JIT compilation on targets
 #   where Cranelift isn't available (e.g., ARM32), but has the slowest runtime
 #   performance.
-plugins-wasm-runtime-only = ["dep:neuro-plugins", "neuro-plugins/plugins-wasmtime"]
-plugins-wasm-cranelift    = ["dep:neuro-plugins", "neuro-plugins/plugins-wasm-cranelift"]
-plugins-wasm-pulley       = ["dep:neuro-plugins", "neuro-plugins/plugins-wasm-pulley"]
+plugins-wasm-runtime-only = ["plugins-wasm", "neuro-plugins/plugins-wasmtime"]
+plugins-wasm-cranelift    = ["plugins-wasm", "neuro-plugins/plugins-wasm-cranelift"]
+plugins-wasm-pulley       = ["plugins-wasm", "neuro-plugins/plugins-wasm-pulley"]
 
 # CI meta-feature
 ci-all = [
@@ -429,7 +436,7 @@ ci-all = [
     "observability-prometheus", "observability-otel",
     "hardware", "peripheral-rpi",
     "sandbox-landlock", "sandbox-bubblewrap",
-    "browser-native", "probe", "rag-pdf",
+    "browser-native", "probe",
     "plugins-wasm", "plugins-wasm-cranelift",
     "webauthn", "memory-postgres",
 ]

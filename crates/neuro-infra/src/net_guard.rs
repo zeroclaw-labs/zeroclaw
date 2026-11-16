@@ -2,7 +2,6 @@
 //! local/private targets. Lives in `neuro-infra` so both the tool layer
 //! (`neuro-tools` domain guard) and the plugin host (`neuro-plugins`
 //! `zc_http_request`) read one implementation without a tool-to-plugin
-//! dependency edge.
 
 /// True when `host` is loopback, private, link-local, a documentation/
 /// benchmark range, or one of the `localhost` / `*.local` name forms. Accepts

@@ -140,7 +140,7 @@ neuro quickstart
 
 </div>
 
-Or, to edit a single stale field instead of wiping everything, use `neuro config set <key>=<value>` directly.
+Or, to edit a single stale field instead of wiping everything, use `neuro config set <key> <value>` directly.
 
 ### Homebrew install: config path mismatch
 
@@ -263,11 +263,19 @@ For either:
 #### sh
 
 ```sh
-neuro channel doctor discord
-neuro channel doctor slack
+neuro channel doctor
 ```
 
 </div>
+
+### SOP fan-in is not covered by `channel doctor`
+
+`neuro channel doctor` constructs transport adapters without the daemon's live SOP engine and
+audit handles. It can check ordinary channel transports, but it does not prove that MQTT,
+filesystem, or AMQP SOP dispatch can start a run. For those sources, start `neuro daemon` with
+`sop.sops_dir` configured, then inspect the source connection and `SOP ingress` log events. An AMQP
+channel using `dispatch = "sop"` or `"sop_and_agent_loop"` fails closed at daemon startup when the
+SOP handles are unavailable; it is intentionally omitted from the doctor work list in that state.
 
 ### Matrix: "unknown device"
 
