@@ -1,0 +1,605 @@
+pub mod dora;
+pub mod log;
+pub mod multi;
+pub mod noop;
+#[cfg(feature = "observability-otel")]
+pub mod otel;
+#[cfg(feature = "observability-prometheus")]
+pub mod prometheus;
+pub mod runtime_trace;
+pub mod traits;
+pub mod verbose;
+
+#[allow(unused_imports)]
+pub use self::log::LogObserver;
+#[allow(unused_imports)]
+pub use self::multi::MultiObserver;
+pub use noop::NoopObserver;
+#[cfg(feature = "observability-otel")]
+pub use otel::OtelObserver;
+#[cfg(feature = "observability-prometheus")]
+pub use prometheus::PrometheusObserver;
+pub use traits::{Observer, ObserverEvent};
+#[allow(unused_imports)]
+pub use verbose::VerboseObserver;
+
+use std::any::Any;
+use std::sync::{Arc, OnceLock};
+
+use neuro_config::schema::{ObservabilityBackend, ObservabilityConfig};
+use parking_lot::RwLock;
+use traits::ObserverMetric;
+
+/// Process-wide broadcast hook installed by long-running subsystems (today: the
+/// gateway) so that events emitted by observers built in *other* subsystems —
+/// notably the agent loop's `process_message` — also fan out to the SSE
+/// broadcast channel. Without this, observers created per call site stay
+/// isolated and `/api/events` only sees the gateway's own direct emissions.
+///
+/// Uses `parking_lot::RwLock` so the event-recording path never has to handle
+/// lock poisoning: a panic inside a hook would not silently disable the entire
+/// observability channel on subsequent calls.
+static BROADCAST_HOOK: OnceLock<RwLock<BroadcastHookState>> = OnceLock::new();
+
+struct BroadcastHookEntry {
+    scoped_id: Option<u64>,
+    observer: Arc<dyn Observer>,
+}
+
+#[derive(Default)]
+struct BroadcastHookState {
+    next_scoped_id: u64,
+    entries: Vec<BroadcastHookEntry>,
+}
+
+impl BroadcastHookState {
+    fn current(&self) -> Option<Arc<dyn Observer>> {
+        self.entries.last().map(|entry| entry.observer.clone())
+    }
+}
+
+fn broadcast_hook_slot() -> &'static RwLock<BroadcastHookState> {
+    BROADCAST_HOOK.get_or_init(|| RwLock::new(BroadcastHookState::default()))
+}
+
+/// Install a process-wide observer that will receive every event recorded
+/// through observers built by [`create_observer`]. Calling this again replaces
+/// the previous hook.
+pub fn set_broadcast_hook(observer: Arc<dyn Observer>) {
+    let mut slot = broadcast_hook_slot().write();
+    slot.entries.clear();
+    slot.entries.push(BroadcastHookEntry {
+        scoped_id: None,
+        observer,
+    });
+}
+
+/// Guard returned by [`set_scoped_broadcast_hook`].
+///
+/// Dropping the guard removes the hook it installed, but only if a later caller
+/// has not already replaced the process-wide hook. If multiple scoped hooks are
+/// live at once, dropping the newest hook restores the previous still-live hook.
+#[must_use = "hold the guard for as long as the broadcast hook should remain installed"]
+pub struct BroadcastHookGuard {
+    scoped_id: u64,
+}
+
+impl Drop for BroadcastHookGuard {
+    fn drop(&mut self) {
+        let mut slot = broadcast_hook_slot().write();
+        slot.entries
+            .retain(|entry| entry.scoped_id != Some(self.scoped_id));
+    }
+}
+
+/// Install a process-wide observer and return a guard that clears it on drop.
+#[must_use = "hold the guard for as long as the broadcast hook should remain installed"]
+pub fn set_scoped_broadcast_hook(observer: Arc<dyn Observer>) -> BroadcastHookGuard {
+    let mut slot = broadcast_hook_slot().write();
+    let scoped_id = slot.next_scoped_id;
+    slot.next_scoped_id = slot.next_scoped_id.wrapping_add(1);
+    slot.entries.push(BroadcastHookEntry {
+        scoped_id: Some(scoped_id),
+        observer,
+    });
+    BroadcastHookGuard { scoped_id }
+}
+
+/// Remove the broadcast hook, if any. Intended for tests and orderly shutdown.
+pub fn clear_broadcast_hook() {
+    broadcast_hook_slot().write().entries.clear();
+}
+
+fn current_broadcast_hook() -> Option<Arc<dyn Observer>> {
+    broadcast_hook_slot().read().current()
+}
+
+/// Guard that flushes its observer on drop — the telemetry analogue of
+/// `agent::TurnGuard`. Held for the lifetime of a short-lived agent
+/// invocation (today: the CLI one-shot, `neuro agent -m ...`), whose
+/// process exits before the OTLP batch exporter / metric
+/// `PeriodicReader`'s background interval fires. Without this flush all
+/// buffered telemetry — including the never-ended `gen_ai.agent.invoke`
+/// span, which is only `.end()`'d inside [`Observer::flush`] — is lost
+/// when the runtime is torn down.
+///
+/// Long-lived callers (daemon heartbeat/cron, channel `process_message`,
+/// subagent spawns) pass `interactive = false` and skip this guard: they
+/// rely on the periodic export firing on its own cadence, and a flush
+/// per turn would add a synchronous OTLP HTTP POST to every invocation.
+///
+/// Backend-agnostic: calls `Observer::flush()`, which is a no-op for
+/// synchronous backends (`Log`/`Verbose`/`Noop`) and meaningless-but-
+/// harmless for pull backends (`Prometheus` — see startup warning).
+#[must_use = "hold the guard for the lifetime of the agent invocation; dropping it flushes"]
+pub struct FlushGuard {
+    observer: Arc<dyn Observer>,
+    done: bool,
+}
+
+impl FlushGuard {
+    /// Construct a guard that will flush `observer` when dropped.
+    pub fn new(observer: Arc<dyn Observer>) -> Self {
+        Self {
+            observer,
+            done: false,
+        }
+    }
+
+    /// Flush immediately and mark the guard spent so a later `Drop` is a no-op.
+    pub fn fire(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        self.observer.flush();
+    }
+}
+
+impl Drop for FlushGuard {
+    fn drop(&mut self) {
+        self.fire();
+    }
+}
+
+/// Wrapper that forwards every event to a primary observer plus the
+/// process-wide broadcast hook (when set). Metrics flow only to the primary.
+struct TeeObserver {
+    primary: Box<dyn Observer>,
+}
+
+impl Observer for TeeObserver {
+    fn record_event(&self, event: &ObserverEvent) {
+        self.primary.record_event(event);
+        if let Some(hook) = current_broadcast_hook() {
+            hook.record_event(event);
+        }
+    }
+
+    fn record_metric(&self, metric: &ObserverMetric) {
+        self.primary.record_metric(metric);
+    }
+
+    fn flush(&self) {
+        self.primary.flush();
+    }
+
+    fn name(&self) -> &str {
+        // Delegate so callers (and tests) see the underlying backend name,
+        // not the internal wrapper.
+        self.primary.name()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        // Expose the primary so downcasts (e.g. to PrometheusObserver in the
+        // gateway's /metrics handler) keep working transparently.
+        self.primary.as_any()
+    }
+}
+
+/// Factory: create the right observer from config
+pub fn create_observer(config: &ObservabilityConfig) -> Box<dyn Observer> {
+    Box::new(TeeObserver {
+        primary: create_primary_observer(config),
+    })
+}
+
+fn create_primary_observer(config: &ObservabilityConfig) -> Box<dyn Observer> {
+    match config.backend {
+        ObservabilityBackend::Log => Box::new(LogObserver::new()),
+        ObservabilityBackend::Verbose => Box::new(VerboseObserver::new()),
+        ObservabilityBackend::Prometheus => {
+            #[cfg(feature = "observability-prometheus")]
+            {
+                Box::new(PrometheusObserver::shared())
+            }
+            #[cfg(not(feature = "observability-prometheus"))]
+            {
+                ::neuro_log::record!(
+                    WARN,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                        .with_outcome(::neuro_log::EventOutcome::Unknown),
+                    "Prometheus backend requested but this build was compiled without `observability-prometheus`; falling back to noop."
+                );
+                Box::new(NoopObserver)
+            }
+        }
+        ObservabilityBackend::Otel => {
+            #[cfg(feature = "observability-otel")]
+            match OtelObserver::new(
+                config.otel_endpoint.as_deref(),
+                config.otel_service_name.as_deref(),
+                config.otel_headers.clone(),
+            ) {
+                Ok(obs) => {
+                    ::neuro_log::record!(
+                        INFO,
+                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                            .with_attrs(::serde_json::json!({"endpoint": config
+                            .otel_endpoint
+                            .as_deref()
+                            .unwrap_or("http://localhost:4318")})),
+                        "OpenTelemetry observer initialized"
+                    );
+                    Box::new(obs)
+                }
+                Err(e) => {
+                    ::neuro_log::record!(
+                        ERROR,
+                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Fail)
+                            .with_outcome(::neuro_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                        "Failed to create OTel observer. Falling back to noop."
+                    );
+                    Box::new(NoopObserver)
+                }
+            }
+            #[cfg(not(feature = "observability-otel"))]
+            {
+                ::neuro_log::record!(
+                    WARN,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                        .with_outcome(::neuro_log::EventOutcome::Unknown),
+                    "OpenTelemetry backend requested but this build was compiled without `observability-otel`; falling back to noop."
+                );
+                Box::new(NoopObserver)
+            }
+        }
+        ObservabilityBackend::None => Box::new(NoopObserver),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn factory_none_returns_noop() {
+        let cfg = ObservabilityConfig {
+            backend: ObservabilityBackend::None,
+            ..ObservabilityConfig::default()
+        };
+        assert_eq!(create_observer(&cfg).name(), "noop");
+    }
+
+    #[test]
+    fn factory_noop_returns_noop() {
+        let cfg = ObservabilityConfig {
+            backend: ObservabilityBackend::None,
+            ..ObservabilityConfig::default()
+        };
+        assert_eq!(create_observer(&cfg).name(), "noop");
+    }
+
+    #[test]
+    fn factory_log_returns_log() {
+        let cfg = ObservabilityConfig {
+            backend: ObservabilityBackend::Log,
+            ..ObservabilityConfig::default()
+        };
+        assert_eq!(create_observer(&cfg).name(), "log");
+    }
+
+    #[test]
+    fn factory_verbose_returns_verbose() {
+        let cfg = ObservabilityConfig {
+            backend: ObservabilityBackend::Verbose,
+            ..ObservabilityConfig::default()
+        };
+        assert_eq!(create_observer(&cfg).name(), "verbose");
+    }
+
+    #[test]
+    fn factory_prometheus_returns_prometheus() {
+        let cfg = ObservabilityConfig {
+            backend: ObservabilityBackend::Prometheus,
+            ..ObservabilityConfig::default()
+        };
+        let expected = if cfg!(feature = "observability-prometheus") {
+            "prometheus"
+        } else {
+            "noop"
+        };
+        assert_eq!(create_observer(&cfg).name(), expected);
+    }
+
+    #[test]
+    fn factory_otel_returns_otel() {
+        let cfg = ObservabilityConfig {
+            backend: ObservabilityBackend::Otel,
+            otel_endpoint: Some("http://127.0.0.1:19999".into()),
+            otel_service_name: Some("test".into()),
+            ..ObservabilityConfig::default()
+        };
+        let expected = if cfg!(feature = "observability-otel") {
+            "otel"
+        } else {
+            "noop"
+        };
+        assert_eq!(create_observer(&cfg).name(), expected);
+    }
+
+    #[test]
+    fn factory_opentelemetry_alias() {
+        let cfg = ObservabilityConfig {
+            backend: ObservabilityBackend::Otel,
+            otel_endpoint: Some("http://127.0.0.1:19999".into()),
+            otel_service_name: Some("test".into()),
+            ..ObservabilityConfig::default()
+        };
+        let expected = if cfg!(feature = "observability-otel") {
+            "otel"
+        } else {
+            "noop"
+        };
+        assert_eq!(create_observer(&cfg).name(), expected);
+    }
+
+    #[test]
+    fn factory_otlp_alias() {
+        let cfg = ObservabilityConfig {
+            backend: ObservabilityBackend::Otel,
+            otel_endpoint: Some("http://127.0.0.1:19999".into()),
+            otel_service_name: Some("test".into()),
+            ..ObservabilityConfig::default()
+        };
+        let expected = if cfg!(feature = "observability-otel") {
+            "otel"
+        } else {
+            "noop"
+        };
+        assert_eq!(create_observer(&cfg).name(), expected);
+    }
+
+    #[test]
+    fn unknown_backend_falls_back_to_noop_at_load() {
+        let bad: ObservabilityConfig = toml::from_str("backend = \"xyzzy_unknown\"").unwrap();
+        assert_eq!(bad.backend, ObservabilityBackend::None);
+        let empty: ObservabilityConfig = toml::from_str("backend = \"\"").unwrap();
+        assert_eq!(empty.backend, ObservabilityBackend::None);
+        assert_eq!(create_observer(&bad).name(), "noop");
+    }
+
+    use parking_lot::Mutex as PlMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Test observer that counts events, metrics, and flushes, used to
+    /// verify the broadcast hook fan-out, that downcasts pass through
+    /// `TeeObserver`, and that `FlushGuard` drives `Observer::flush`.
+    #[derive(Default)]
+    struct CountingObserver {
+        events: AtomicUsize,
+        metrics: AtomicUsize,
+        flushes: AtomicUsize,
+    }
+
+    impl Observer for CountingObserver {
+        fn record_event(&self, _event: &ObserverEvent) {
+            self.events.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn record_metric(&self, _metric: &ObserverMetric) {
+            self.metrics.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn flush(&self) {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn name(&self) -> &str {
+            "counting"
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// Serialize tests that touch the process-wide broadcast hook so they
+    /// don't observe each other's installations.
+    static HOOK_TEST_LOCK: PlMutex<()> = PlMutex::new(());
+
+    #[test]
+    fn broadcast_hook_receives_events_from_factory_observer() {
+        let _guard = HOOK_TEST_LOCK.lock();
+        clear_broadcast_hook();
+
+        let hook = Arc::new(CountingObserver::default());
+        set_broadcast_hook(hook.clone());
+
+        let cfg = ObservabilityConfig {
+            backend: ObservabilityBackend::None,
+            ..ObservabilityConfig::default()
+        };
+        let observer = create_observer(&cfg);
+
+        observer.record_event(&ObserverEvent::HeartbeatTick);
+        observer.record_event(&ObserverEvent::Error {
+            component: "x".into(),
+            message: "y".into(),
+        });
+
+        assert_eq!(hook.events.load(Ordering::SeqCst), 2);
+
+        clear_broadcast_hook();
+    }
+
+    #[test]
+    fn broadcast_hook_does_not_receive_metrics() {
+        let _guard = HOOK_TEST_LOCK.lock();
+        clear_broadcast_hook();
+
+        let hook = Arc::new(CountingObserver::default());
+        set_broadcast_hook(hook.clone());
+
+        let cfg = ObservabilityConfig {
+            backend: ObservabilityBackend::None,
+            ..ObservabilityConfig::default()
+        };
+        let observer = create_observer(&cfg);
+
+        observer.record_metric(&ObserverMetric::TokensUsed(10));
+        observer.record_metric(&ObserverMetric::TokensUsed(20));
+
+        assert_eq!(hook.events.load(Ordering::SeqCst), 0);
+        assert_eq!(hook.metrics.load(Ordering::SeqCst), 0);
+
+        clear_broadcast_hook();
+    }
+
+    #[test]
+    fn broadcast_hook_unset_means_only_primary_runs() {
+        let _guard = HOOK_TEST_LOCK.lock();
+        clear_broadcast_hook();
+
+        let cfg = ObservabilityConfig {
+            backend: ObservabilityBackend::None,
+            ..ObservabilityConfig::default()
+        };
+        let observer = create_observer(&cfg);
+
+        // No hook installed; recording must not panic and must be a no-op.
+        observer.record_event(&ObserverEvent::HeartbeatTick);
+        observer.record_metric(&ObserverMetric::TokensUsed(1));
+    }
+
+    #[test]
+    fn scoped_broadcast_hook_guard_clears_installed_hook_on_drop() {
+        let _guard = HOOK_TEST_LOCK.lock();
+        clear_broadcast_hook();
+
+        let hook = Arc::new(CountingObserver::default());
+        let broadcast_guard = set_scoped_broadcast_hook(hook.clone());
+
+        let cfg = ObservabilityConfig {
+            backend: ObservabilityBackend::None,
+            ..ObservabilityConfig::default()
+        };
+        let observer = create_observer(&cfg);
+        observer.record_event(&ObserverEvent::HeartbeatTick);
+        assert_eq!(hook.events.load(Ordering::SeqCst), 1);
+
+        drop(broadcast_guard);
+        observer.record_event(&ObserverEvent::HeartbeatTick);
+        assert_eq!(hook.events.load(Ordering::SeqCst), 1);
+
+        clear_broadcast_hook();
+    }
+
+    #[test]
+    fn scoped_broadcast_hook_guard_preserves_replacement_hook() {
+        let _guard = HOOK_TEST_LOCK.lock();
+        clear_broadcast_hook();
+
+        let old_hook = Arc::new(CountingObserver::default());
+        let old_guard = set_scoped_broadcast_hook(old_hook.clone());
+
+        let new_hook = Arc::new(CountingObserver::default());
+        set_broadcast_hook(new_hook.clone());
+        drop(old_guard);
+
+        let cfg = ObservabilityConfig {
+            backend: ObservabilityBackend::None,
+            ..ObservabilityConfig::default()
+        };
+        let observer = create_observer(&cfg);
+        observer.record_event(&ObserverEvent::HeartbeatTick);
+
+        assert_eq!(old_hook.events.load(Ordering::SeqCst), 0);
+        assert_eq!(new_hook.events.load(Ordering::SeqCst), 1);
+
+        clear_broadcast_hook();
+    }
+
+    #[test]
+    fn dropping_newer_scoped_broadcast_hook_restores_older_live_hook() {
+        let _guard = HOOK_TEST_LOCK.lock();
+        clear_broadcast_hook();
+
+        let old_hook = Arc::new(CountingObserver::default());
+        let old_guard = set_scoped_broadcast_hook(old_hook.clone());
+
+        let new_hook = Arc::new(CountingObserver::default());
+        let new_guard = set_scoped_broadcast_hook(new_hook.clone());
+
+        let cfg = ObservabilityConfig {
+            backend: ObservabilityBackend::None,
+            ..ObservabilityConfig::default()
+        };
+        let observer = create_observer(&cfg);
+        observer.record_event(&ObserverEvent::HeartbeatTick);
+        assert_eq!(old_hook.events.load(Ordering::SeqCst), 0);
+        assert_eq!(new_hook.events.load(Ordering::SeqCst), 1);
+
+        drop(new_guard);
+        observer.record_event(&ObserverEvent::HeartbeatTick);
+        assert_eq!(old_hook.events.load(Ordering::SeqCst), 1);
+        assert_eq!(new_hook.events.load(Ordering::SeqCst), 1);
+
+        drop(old_guard);
+        observer.record_event(&ObserverEvent::HeartbeatTick);
+        assert_eq!(old_hook.events.load(Ordering::SeqCst), 1);
+        assert_eq!(new_hook.events.load(Ordering::SeqCst), 1);
+
+        clear_broadcast_hook();
+    }
+
+    #[test]
+    fn factory_observer_downcasts_through_tee() {
+        let _guard = HOOK_TEST_LOCK.lock();
+        clear_broadcast_hook();
+
+        let cfg = ObservabilityConfig {
+            backend: ObservabilityBackend::Log,
+            ..ObservabilityConfig::default()
+        };
+        let observer = create_observer(&cfg);
+
+        // `as_any` must surface the primary observer so existing downcasts
+        // (e.g. PrometheusObserver in /metrics) keep working through the tee.
+        assert!(observer.as_any().downcast_ref::<LogObserver>().is_some());
+    }
+
+    #[test]
+    fn flush_guard_flushes_on_drop() {
+        let observer = Arc::new(CountingObserver::default());
+        let guard = FlushGuard::new(observer.clone());
+        assert_eq!(observer.flushes.load(Ordering::SeqCst), 0);
+        drop(guard);
+        assert_eq!(observer.flushes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn flush_guard_fire_is_idempotent() {
+        let observer = Arc::new(CountingObserver::default());
+        let mut guard = FlushGuard::new(observer.clone());
+        guard.fire();
+        assert_eq!(observer.flushes.load(Ordering::SeqCst), 1);
+        // Second explicit fire is a no-op.
+        guard.fire();
+        assert_eq!(observer.flushes.load(Ordering::SeqCst), 1);
+        // Dropping after fire must not flush again.
+        drop(guard);
+        assert_eq!(observer.flushes.load(Ordering::SeqCst), 1);
+    }
+}

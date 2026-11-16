@@ -1,0 +1,14 @@
+// Runtime base path injected by the Rust gateway into index.html.
+// Allows the SPA to work under a reverse-proxy path prefix.
+
+declare global {
+  interface Window {
+    __NEURO_BASE__?: string;
+  }
+}
+
+/** Gateway path prefix (e.g. "/neuro"), or empty string when served at root. */
+export const basePath: string = (window.__NEURO_BASE__ ?? '').replace(/\/+$/, '');
+
+/** Full origin for API requests. Empty when served by the gateway (same-origin). */
+export const apiOrigin: string = '';

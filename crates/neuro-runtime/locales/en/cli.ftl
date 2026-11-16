@@ -1,0 +1,883 @@
+cli-about = The fastest, smallest AI assistant.
+cli-no-command-provided = No command provided.
+cli-try-quickstart = Try `neuro quickstart` to create your first agent.
+
+cli-quickstart-about = Create your first agent end-to-end
+cli-agent-about = Start the AI agent loop
+cli-gateway-about = Manage the gateway server (webhooks, websockets)
+cli-acp-about = Start the ACP server (JSON-RPC 2.0 over stdio)
+cli-daemon-about = Start the long-running autonomous daemon
+cli-service-about = Manage OS service lifecycle (launchd/systemd user service)
+cli-doctor-about = Run diagnostics for daemon/scheduler/channel freshness
+cli-status-about = Show system status (full details)
+cli-estop-about = Engage, inspect, and resume emergency-stop states
+cli-cron-about = Configure and manage scheduled tasks
+cli-models-about = Manage provider model catalogs
+cli-providers-about = List supported AI providers
+cli-channel-about = Manage communication channels
+cli-integrations-about = Browse 50+ integrations
+cli-skills-about = Manage skills (user-defined capabilities)
+cli-sop-about = Manage standard operating procedures (SOPs)
+cli-migrate-about = Migrate data from other agent runtimes
+cli-auth-about = Manage provider subscription authentication profiles
+cli-hardware-about = Discover and introspect USB hardware
+cli-peripheral-about = Manage hardware peripherals
+cli-memory-about = Manage agent memory entries
+cli-config-about = Manage Neuro configuration
+cli-update-about = Check for and apply Neuro updates
+cli-self-test-about = Run diagnostic self-tests
+cli-completions-about = Generate shell completion scripts
+cli-config-schema-about = Dump the full configuration JSON Schema to stdout
+cli-config-list-about = List all config properties with current values
+cli-config-get-about = Get a config property value
+cli-config-set-about = Set a config property (secret fields auto-prompt for masked input)
+cli-config-init-about = Initialize unconfigured sections with defaults (enabled=false)
+cli-config-migrate-about = Migrate config.toml to the current schema version on disk (preserves comments)
+
+cli-service-install-about = Install daemon service unit for auto-start and restart
+cli-service-start-about = Start daemon service
+cli-service-stop-about = Stop daemon service
+cli-service-restart-about = Restart daemon service to apply latest config
+cli-service-status-about = Check daemon service status
+cli-service-uninstall-about = Uninstall daemon service unit
+cli-service-logs-about = Tail daemon service logs
+
+cli-channel-list-about = List all configured channels
+cli-channel-start-about = Start all configured channels
+cli-channel-doctor-about = Run health checks for configured channels
+cli-channel-add-about = Add a new channel configuration
+cli-channel-remove-about = Remove a channel configuration
+cli-channel-send-about = Send a one-off message to a configured channel
+cli-wechat-pairing-required = 🔐 WeChat pairing required. One-time bind code: {$code}
+cli-wechat-send-bind-command = Send `{$command} <code>` from your WeChat.
+cli-wechat-qr-login = 📱 WeChat QR Login ({$attempt}/{$max})
+cli-wechat-scan-to-connect = Scan with WeChat to connect.
+cli-wechat-qr-url = QR URL: {$url}
+cli-wechat-qr-expired-giving-up = WeChat QR code expired {$max} times, giving up.
+cli-wechat-qr-fetch-failed = Failed to fetch WeChat QR code.
+cli-wechat-qr-fetch-status-failed = WeChat QR code fetch failed ({$status}): {$body}
+cli-wechat-missing-response-field = Missing {$field} in WeChat response.
+cli-wechat-scanned-confirm = 👀 Scanned! Confirm on your phone...
+cli-wechat-qr-expired-refreshing = ⏳ QR code expired, refreshing...
+cli-wechat-login-confirmed-missing-field = Login confirmed but {$field} missing.
+cli-wechat-connected = ✅ WeChat connected!
+cli-wechat-bound-success = ✅ WeChat account bound successfully. You can talk to Neuro now.
+cli-wechat-invalid-bind-code = ❌ Invalid bind code. Please try again.
+
+cli-skills-list-about = List all installed skills
+cli-skills-audit-about = Audit a skill source directory or installed skill name
+cli-skills-install-about = Install a new skill from a URL or local path
+cli-skills-remove-about = Remove an installed skill
+cli-skills-test-about = Run TEST.sh validation for a skill (or all skills)
+cli-skills-review-summary = { "  " }💾 Skill review: {$summary}
+cli-skills-install-start = Installing skill from: {$source}
+cli-skills-install-resolving-registry = { "  " }Resolving '{$source}' from skills registry...
+cli-skills-install-resolving-extra-registry = { "  " }Resolving '{$source}' from registry '{$registry}'...
+cli-skills-install-installed-audited = { "  " }{$status} Skill installed and audited: {$path} ({$files} files scanned)
+cli-skills-install-security-audit-completed = { "  " }Security audit completed successfully.
+cli-skills-install-tier-official = Installing {$name} v{$version} — Official (dimaneuron maintained)
+cli-skills-install-tier-community =
+    Installing {$name} v{$version} — Community submission
+    This skill is not audited by Neuro. Review the skill content
+    and run `neuro skills audit {$name}` before granting any
+    permissions or running it in production.
+
+cli-skills-add-scaffolded = Scaffolded skill {$target} at {$dir}
+
+cli-skills-bundle-add-prompt =
+    To create skill-bundle '{$alias}' with directory '{$dir}', run:
+      neuro config map-key skill-bundles {$alias}
+      neuro config set skill-bundles.{$alias}.directory {$dir}
+
+    (Direct bundle creation through `neuro skills bundle add` would duplicate the config mutation surface.)
+
+cli-skills-bundle-remove-prompt =
+    To remove skill-bundle '{$alias}', run:
+      neuro config map-key-delete skill-bundles {$alias}
+
+    (Removes the config entry; the bundle's directory on disk is left in place.)
+
+cli-skills-bundle-list-empty =
+    No skill bundles configured.
+      Create one: neuro config set skill-bundles.default.directory shared/skills/default
+cli-skills-bundle-list-header = Skill bundles ({$count}):
+cli-skills-bundle-entry = {$alias} -> {$dir}
+cli-skills-bundle-include = include: {$values}
+cli-skills-bundle-exclude = exclude: {$values}
+cli-skills-bundle-show-no-skills = (no skills installed)
+cli-skills-bundle-show-skills-header = skills ({$count}):
+cli-skills-bundle-show-skill = {$name}: {$description}
+
+cli-cron-list-about = List all scheduled tasks
+cli-cron-add-about = Add a new recurring scheduled task
+cli-cron-add-at-about = Add a one-shot task that fires at a specific UTC timestamp
+cli-cron-add-every-about = Add a task that repeats at a fixed interval
+cli-cron-once-about = Add a one-shot task that fires after a delay from now
+cli-cron-remove-about = Remove a scheduled task
+cli-cron-update-about = Update one or more fields of an existing scheduled task
+cli-cron-pause-about = Pause a scheduled task
+cli-cron-resume-about = Resume a paused task
+
+cli-auth-login-about = Login with OAuth (OpenAI Codex, Gemini, or xAI)
+cli-auth-refresh-about = Refresh OAuth access token using refresh token
+cli-auth-logout-about = Remove auth profile
+cli-auth-use-about = Set active profile for a provider
+cli-auth-list-about = List auth profiles
+cli-auth-status-about = Show auth status with active profile and token expiry info
+
+cli-memory-list-about = List memory entries with optional filters
+cli-memory-get-about = Get a specific memory entry by key
+cli-memory-stats-about = Show memory backend statistics and health
+cli-memory-clear-about = Clear memories by category, by key, or clear all
+cli-memory-clear-unsupported-backend = memory clear is unsupported for append-only backend '{$backend}'; switch to a deletable backend (sqlite, lucid, or postgres)
+
+cli-estop-status-about = Print current estop status
+cli-estop-resume-about = Resume from an engaged estop level
+
+cli-models-refresh-about = Refresh and cache provider models
+cli-models-list-about = List cached models for a provider
+cli-models-set-about = Set the default model in config
+cli-models-status-about = Show current model configuration and cache status
+
+cli-doctor-models-about = Probe model catalogs across providers and report availability
+cli-doctor-traces-about = Query runtime trace events (tool diagnostics and model replies)
+
+cli-hardware-discover-about = Enumerate USB devices and show known boards
+cli-hardware-introspect-about = Introspect a device by its serial or device path
+cli-hardware-info-about = Get chip info via USB using probe-rs over ST-Link
+
+cli-peripheral-list-about = List configured peripherals
+cli-peripheral-add-about = Add a peripheral by board type and transport path
+cli-peripheral-flash-about = Flash Neuro firmware to an Arduino board
+
+cli-sop-list-about = List loaded SOPs
+cli-sop-validate-about = Validate SOP definitions
+cli-sop-show-about = Show details of an SOP
+
+cli-migrate-openclaw-about = Import memory from an OpenClaw workspace into this Neuro workspace
+
+cli-agent-long-about =
+    Start the AI agent loop.
+
+    Launches an interactive chat session with the configured AI provider. Use --message for single-shot queries without entering interactive mode.
+
+    Examples:
+      neuro agent                              # interactive session
+      neuro agent -m "Summarize today's logs"  # single message
+      neuro agent -p anthropic --model claude-sonnet-4-20250514
+      neuro agent --peripheral nucleo-f401re:/dev/ttyACM0
+
+cli-gateway-long-about =
+    Manage the gateway server (webhooks, websockets).
+
+    Start, restart, or inspect the HTTP/WebSocket gateway that accepts incoming webhook events and WebSocket connections.
+
+    Examples:
+      neuro gateway start              # start gateway
+      neuro gateway restart            # restart gateway
+      neuro gateway get-paircode       # show pairing code
+
+cli-acp-long-about =
+    Start the ACP server (JSON-RPC 2.0 over stdio).
+
+    Launches a JSON-RPC 2.0 server on stdin/stdout for IDE and tool integration. Supports session management and streaming agent responses as notifications.
+
+    Methods: initialize, session/new, session/prompt, session/stop.
+
+    Examples:
+      neuro acp                        # start ACP server
+      neuro acp --max-sessions 5       # limit concurrent sessions
+
+cli-daemon-long-about =
+    Start the long-running autonomous daemon.
+
+    Launches the full Neuro runtime: gateway server, all configured channels (Telegram, Discord, Slack, etc.), heartbeat monitor, and the cron scheduler. This is the recommended way to run Neuro in production or as an always-on assistant.
+
+    Use 'neuro service install' to register the daemon as an OS service (systemd/launchd) for auto-start on boot.
+
+    Examples:
+      neuro daemon                   # use config defaults
+      neuro daemon -p 9090           # gateway on port 9090
+      neuro daemon --host 127.0.0.1  # localhost only
+
+cli-cron-long-about =
+    Configure and manage scheduled tasks.
+
+    Schedule recurring, one-shot, or interval-based tasks using cron expressions, RFC 3339 timestamps, durations, or fixed intervals.
+
+    Cron expressions use the standard 5-field format: 'min hour day month weekday'. Timezones default to UTC; override with --tz and an IANA timezone name.
+
+    Examples:
+      neuro cron list
+      neuro cron add '0 9 * * 1-5' 'Good morning' --tz America/New_York --agent
+      neuro cron add '*/30 * * * *' 'Check system health' --agent
+      neuro cron add '*/5 * * * *' 'echo ok'
+      neuro cron add-at 2025-01-15T14:00:00Z 'Send reminder' --agent
+      neuro cron add-every 60000 'Ping heartbeat'
+      neuro cron once 30m 'Run backup in 30 minutes' --agent
+      neuro cron pause TASK_ID
+      neuro cron update TASK_ID --expression '0 8 * * *' --tz Europe/London
+
+cli-channel-long-about =
+    Manage communication channels.
+
+    Add, remove, list, send, and health-check channels that connect Neuro to messaging platforms. Supported channel types: telegram, discord, slack, whatsapp, matrix, imessage, email.
+
+    Examples:
+      neuro channel list
+      neuro channel doctor
+      neuro channel add telegram '{ "{" }"bot_token":"...","name":"my-bot"{ "}" }'
+      neuro channel remove my-bot
+      neuro channel bind-telegram neuro_user
+      neuro channel send 'Alert!' --channel-id telegram --recipient 123456789
+
+cli-hardware-long-about =
+    Discover and introspect USB hardware.
+
+    Enumerate connected USB devices, identify known development boards (STM32 Nucleo, Arduino, ESP32), and retrieve chip information via probe-rs / ST-Link.
+
+    Examples:
+      neuro hardware discover
+      neuro hardware introspect /dev/ttyACM0
+      neuro hardware info --chip STM32F401RETx
+
+cli-peripheral-long-about =
+    Manage hardware peripherals.
+
+    Add, list, flash, and configure hardware boards that expose tools to the agent (GPIO, sensors, actuators). Supported boards: nucleo-f401re, rpi-gpio, esp32, arduino-uno.
+
+    Examples:
+      neuro peripheral list
+      neuro peripheral add nucleo-f401re /dev/ttyACM0
+      neuro peripheral add rpi-gpio native
+      neuro peripheral flash --port /dev/cu.usbmodem12345
+      neuro peripheral flash-nucleo
+
+cli-memory-long-about =
+    Manage agent memory entries.
+
+    List, inspect, and clear memory entries stored by the agent. Supports filtering by category and session, pagination, and batch clearing with confirmation.
+
+    Examples:
+      neuro memory stats
+      neuro memory list
+      neuro memory list --category core --limit 10
+      neuro memory get KEY
+      neuro memory clear --category conversation --yes
+
+cli-config-long-about =
+    Manage Neuro configuration.
+
+    View, set, or initialize config properties by dotted path. Use 'schema' to dump the full JSON Schema for the config file.
+
+    Properties are addressed by dotted path (e.g. channels.matrix.mention-only).
+    Secret fields (API keys, tokens) automatically use masked input.
+    Enum fields offer interactive selection when value is omitted.
+
+    Examples:
+      neuro config list                                  # list all properties
+      neuro config list --secrets                        # list only secrets
+      neuro config list --filter channels.matrix         # filter by prefix
+      neuro config get channels.matrix.mention-only      # get a value
+      neuro config set channels.matrix.mention-only true # set a value
+      neuro config set channels.matrix.access-token      # secret: masked input
+      neuro config set channels.matrix.stream-mode       # enum: interactive select
+      neuro config init channels.matrix                  # init section with defaults
+      neuro config schema                                # print JSON Schema to stdout
+      neuro config schema > schema.json
+
+    Property path tab completion is included automatically in `neuro completions <shell>`.
+
+cli-update-long-about =
+    Check for and apply Neuro updates.
+
+    By default, downloads and installs the latest release with a 6-phase pipeline: preflight, download, backup, validate, swap, and smoke test. Automatic rollback on failure.
+
+    Use --check to only check for updates without installing.
+    Use --force to skip the confirmation prompt.
+    Use --version to target a specific release instead of latest.
+
+    Examples:
+      neuro update                      # download and install latest
+      neuro update --check              # check only, don't install
+      neuro update --force              # install without confirmation
+      neuro update --version 0.6.0      # install specific version
+
+cli-self-test-long-about =
+    Run diagnostic self-tests to verify the Neuro installation.
+
+    By default, runs the full test suite including network checks (gateway health, memory round-trip). Use --quick to skip network checks for faster offline validation.
+
+    Examples:
+      neuro self-test             # full suite
+      neuro self-test --quick     # quick checks only (no network)
+
+cli-skills-install-suggestion =
+    It looks like this request needs the `{$name}` skill, but it is not installed.
+
+    Matched capability: {$matched}
+    Next: Run `{$install_command}` to install it.
+
+cli-completions-long-about =
+    Generate shell completion scripts for `neuro`.
+
+    The script is printed to stdout so it can be sourced directly:
+
+    Examples:
+      source <(neuro completions bash)
+      neuro completions zsh > ~/.zfunc/_neuro
+      neuro completions fish > ~/.config/fish/completions/neuro.fish
+
+# Channel-side reply emitted when chat dispatch refuses because the
+# gateway has no model configured. Used by the gateway crate channel
+# webhook handlers (WhatsApp, Linq, WATI, Nextcloud Talk).
+channel-needs-quickstart-reply = This agent isn't fully set up yet. The operator needs to run Quickstart before I can reply.
+
+channel-whatsapp-web-feature-missing-warning =   ⚠ WhatsApp Web is configured but the 'whatsapp-web' feature is not compiled in.
+channel-whatsapp-web-feature-missing-build =     Build/run with: cargo build --features whatsapp-web
+channel-whatsapp-web-feature-missing-install =     If installed to PATH, reinstall with: cargo install --path . --force --locked --features whatsapp-web
+channel-whatsapp-web-feature-missing-error = WhatsApp Web channel requires the 'whatsapp-web' feature. Enable with: cargo build --features whatsapp-web (or, if installed to PATH: cargo install --path . --force --locked --features whatsapp-web)
+
+channel-wecom-ws-stream-bootstrap = Working on it, please wait.
+channel-wecom-ws-stop-ack = Stopped the current message.
+channel-wecom-ws-voice-unavailable = I can't process voice messages right now {$emoji}
+channel-wecom-ws-unsupported-message = This message type is not supported yet.
+channel-wecom-ws-welcome = Hi, welcome to chat with me {$emoji}
+channel-wecom-ws-supplemental-message =
+    {"["}Supplemental message]
+    {$extra}
+channel-wecom-ws-group-allowlist-missing =
+    The WeCom allowlist is not configured, so this bot is not accepting group messages.
+
+    Group chatid: {$chatid}
+    Sender userid: {$userid}
+
+    Add an allowed entry to {$allowed_groups_path} or {$allowed_users_path}. You can also temporarily set it to ["*"] for testing.
+channel-wecom-ws-group-access-denied =
+    This group is not allowed to use this bot.
+
+    Group chatid: {$chatid}
+    Sender userid: {$userid}
+
+    Ask an administrator to add this group to {$allowed_groups_path}, or add your userid to {$allowed_users_path}.
+channel-wecom-ws-dm-allowlist-missing =
+    The WeCom allowlist is not configured, so this bot is not accepting messages.
+
+    Your userid: {$userid}
+
+    Add an allowed entry to {$allowed_users_path}. You can also temporarily set it to ["*"] for testing.
+channel-wecom-ws-dm-access-denied =
+    You do not have permission to use this bot.
+
+    Your userid: {$userid}
+
+    Ask an administrator to add your userid to {$allowed_users_path}.
+channel-discord-interaction-unauthorized = You're not authorized to use this command here.
+channel-discord-interaction-malformed = Unknown or malformed command.
+channel-discord-interaction-unavailable = That command is no longer available, or its input was empty.
+channel-discord-component-expired = This button or menu has expired or was already used.
+channel-discord-approval-recorded = Your decision has been recorded.
+channel-discord-delivery-failure-note-one = (note: I couldn't deliver {$count} file.)
+channel-discord-delivery-failure-note-many = (note: I couldn't deliver {$count} files.)
+channel-whatsapp-web-delivery-failure-note-one = (note: I could not deliver {$count} WhatsApp media attachment.)
+channel-whatsapp-web-delivery-failure-note-many = (note: I could not deliver {$count} WhatsApp media attachments.)
+
+# Onboarding — OpenAI auth picker
+onboard-openai-auth-note =
+    OpenAI authentication:
+    • API key — standard API access via platform.openai.com (sk-...)
+    • Codex subscription — uses your ChatGPT Plus/Pro account (no API key needed)
+onboard-openai-auth-prompt = Authentication
+onboard-openai-auth-api-key = API key
+onboard-openai-auth-codex = Codex subscription
+onboard-openai-codex-followup =
+    Codex subscription auth uses your ChatGPT account.
+    Run `neuro auth login --model-provider openai-codex` to authenticate before starting your agent.
+
+# Diagnostics emitted by `neuro doctor` and `neuro self-test` for
+# `gateway.web_dist_dir` values that rely on shell-style expansion the
+# gateway never performs (a leading `~` or any `$VAR` / `${VAR}`).
+# Issue #6079; companion runtime check in
+# `crates/neuro-runtime/src/doctor/mod.rs` and `src/commands/self_test.rs`.
+cli-web-dist-dir-reason-tilde = starts with `~` which is not expanded
+cli-web-dist-dir-reason-dollar = contains `$` which is not expanded
+cli-doctor-web-dist-dir-expansion-warning = gateway.web_dist_dir = "{$path}" — {$reason}; gateway.web_dist_dir is read verbatim, so expand the value yourself (e.g. an absolute path)
+cli-doctor-systemd-linger-enabled = systemd user lingering enabled
+cli-doctor-systemd-linger-disabled = systemd user lingering disabled; user service may stop after logout. Enable with: loginctl enable-linger {$user}
+cli-doctor-systemd-linger-unknown = systemd user lingering could not be checked with loginctl
+cli-self-test-web-dist-dir-name = web_dist_dir
+cli-self-test-web-dist-dir-pass-unset = not set (using auto-detect)
+cli-self-test-web-dist-dir-pass-literal = {$path} (literal path)
+cli-self-test-web-dist-dir-fail-expansion = WARNING: {$path} — {$reason}; gateway.web_dist_dir is read verbatim, so expand the value yourself (e.g. an absolute path)
+
+# Service lifecycle warnings.
+cli-service-systemd-linger-disabled-warning = systemd user lingering is disabled. Neuro's user service may stop after logout. Enable it with: loginctl enable-linger {$user}
+
+# ── peripherals (neuro peripheral) ──
+cli-peripherals-none = No peripherals configured.
+cli-peripherals-add-hint = Add one with: neuro peripheral add <board> <path>
+cli-peripherals-add-example = {"  "}Example: neuro peripheral add nucleo-f401re <serial-path>
+cli-peripherals-config-hint = Or add to config.toml:
+cli-peripherals-configured = Configured peripherals:
+cli-peripherals-already-configured = Board {$board} at {$path} already configured.
+cli-peripherals-added = Added {$board} at {$path}. Restart daemon to apply.
+cli-peripherals-flash-needs-hardware = Arduino flash requires the 'hardware' feature.
+cli-peripherals-unoq-needs-hardware = Uno Q setup requires the 'hardware' feature.
+cli-peripherals-nucleo-needs-hardware = Nucleo flash requires the 'hardware' feature.
+
+# ── skills (neuro skills list) ──
+cli-skills-none-installed = No skills installed.
+cli-skills-create-hint = {"  "}Create one: mkdir -p ~/.neuro/workspace/skills/my-skill
+cli-skills-install-hint = {"  "}Or install: neuro skills install <source>
+cli-skills-installed-header = Installed skills ({$count}):
+cli-skills-tags = Tags:  {$tags}
+
+# ── sop (neuro sop) ──
+cli-sop-none = No SOPs found.
+cli-sop-pending-none = No SOP runs waiting for approval.
+cli-sop-pending-header = SOP runs waiting for approval:
+cli-sop-pending-row = {"  "}{$run_id} [{$sop_name}] step {$step}/{$total}
+# gateway WebSocket SOP approval error frames (UI-surfaced)
+cli-sop-ws-invalid-approval = sop approval_response requires run_id and a decision of approve or deny
+cli-sop-ws-resolve-failed = sop resolve failed: {$error}
+cli-sop-ws-engine-lock-poisoned = SOP engine lock poisoned
+cli-sop-ws-subsystem-disabled = SOP subsystem not enabled
+cli-sop-create-hint = {"  "}Create one: mkdir -p <workspace>/sops/my-sop
+cli-sop-create-hint-2 = {"              "}then add SOP.toml and SOP.md
+cli-sop-loaded-header = Loaded SOPs ({$count}):
+cli-sop-none-to-validate = No SOPs found to validate.
+cli-sop-valid = ✅ {$name} — valid
+cli-sop-warnings = ⚠️  {$name} — {$count} warning(s):
+cli-sop-all-passed = All SOPs passed validation.
+cli-sop-priority = {"  "}Priority:       {$value}
+cli-sop-execution-mode = {"  "}Execution mode: {$value}
+cli-sop-deterministic = {"  "}Deterministic:  {$value}
+cli-sop-cooldown = {"  "}Cooldown:       {$value}s
+cli-sop-max-concurrent = {"  "}Max concurrent: {$value}
+cli-sop-location = {"  "}Location:       {$value}
+cli-sop-triggers = {"  "}Triggers:
+cli-sop-steps = {"  "}Steps:
+cli-sop-step-tools = Tools: {$tools}
+
+# ── memory (neuro memory) ──
+cli-memory-reindexing = Reindexing memory backend...
+cli-memory-none = No memory entries found.
+cli-memory-none-at-offset = No entries at offset {$offset} (total: {$total}).
+cli-memory-next-page = Use --offset {$offset} to see the next page.
+cli-memory-key-not-found = No memory entry found for key: {$key}
+cli-memory-prefix-matched = Prefix '{$key}' matched {$n} entries:
+cli-memory-narrow-prefix = Specify a longer prefix to narrow the match.
+cli-memory-key = Key:       {$value}
+cli-memory-category = Category:  {$value}
+cli-memory-timestamp = Timestamp: {$value}
+cli-memory-session = Session:   {$value}
+cli-memory-stats-header = Memory Statistics:
+cli-memory-backend = {"  "}Backend:  {$value}
+cli-memory-total = {"  "}Total:    {$value}
+cli-memory-by-category = {"  "}By category:
+cli-memory-none-to-clear = No entries to clear.
+cli-memory-found-in-scope = Found {$count} entries in '{$scope}'.
+cli-memory-aborted = Aborted.
+cli-memory-deleted-key = Deleted key: {$key}
+
+# ── cron (neuro cron) ──
+cli-cron-none = No scheduled tasks yet.
+cli-cron-usage = Usage:
+cli-cron-jobs-header = 🕒 Scheduled jobs ({$count}):
+cli-cron-list-cmd = {"    "}cmd: {$cmd}
+cli-cron-list-prompt = {"    "}prompt: {$prompt}
+cli-cron-added-agent = ✅ Added agent cron job {$id}
+cli-cron-added = ✅ Added cron job {$id}
+cli-cron-added-oneshot-agent = ✅ Added one-shot agent cron job {$id}
+cli-cron-added-oneshot = ✅ Added one-shot cron job {$id}
+cli-cron-added-interval-agent = ✅ Added interval agent cron job {$id}
+cli-cron-added-interval = ✅ Added interval cron job {$id}
+cli-cron-updated = ✅ Updated cron job {$id}
+cli-cron-removed = ✅ Removed cron job {$id}
+cli-cron-paused = ⏸️  Paused cron job {$id}
+cli-cron-resumed = ▶️  Resumed cron job {$id}
+cli-cron-expr = {"  "}Expr  : {$v}
+cli-cron-expr2 = {"  "}Expr: {$v}
+cli-cron-next = {"  "}Next  : {$v}
+cli-cron-next2 = {"  "}Next: {$v}
+cli-cron-next3 = {"  "}Next     : {$v}
+cli-cron-prompt = {"  "}Prompt: {$v}
+cli-cron-prompt3 = {"  "}Prompt   : {$v}
+cli-cron-cmd = {"  "}Cmd : {$v}
+cli-cron-cmd3 = {"  "}Cmd      : {$v}
+cli-cron-at = {"  "}At    : {$v}
+cli-cron-at2 = {"  "}At  : {$v}
+cli-cron-every = {"  "}Every(ms): {$v}
+
+# ── main / status / quickstart / pairing / desktop ──
+cli-no-command = No command provided.
+cli-press-enter = Press Enter to exit...
+cli-quickstart-title = Quickstart — create one working agent end-to-end.
+cli-quickstart-needs-tty = Quickstart is interactive and needs a terminal on stdin and stderr. Run it from an interactive shell, or use `neuro config set <path> <value>` for headless configuration.
+cli-quickstart-cancelled = Quickstart cancelled. No config written.
+cli-quickstart-incomplete = {"  "}Not all selectors are filled yet.
+cli-quickstart-create-agent = ── Create agent
+cli-quickstart-create-agent-locked = ── Create agent (locked — fill every selector first)
+cli-quickstart-open-selector-prompt = Open a selector (Enter), or pick Create. Esc to quit.
+cli-quickstart-use-existing = Use existing
+cli-quickstart-create-new = Create new
+cli-quickstart-model-provider-prompt = Model provider
+cli-quickstart-pick-configured-provider = Pick a configured provider
+cli-quickstart-row-model-provider = {$glyph} Model provider     — {$summary}
+cli-quickstart-row-risk-profile = {$glyph} Risk profile       — {$summary}
+cli-quickstart-row-memory = {$glyph} Memory             — {$summary}
+cli-quickstart-row-channels = {$glyph} Channels (0..N)    — {$summary}
+cli-quickstart-row-peer-groups = {$glyph} Peer groups        — {$summary}
+cli-quickstart-row-agent-identity = {$glyph} Agent identity     — {$summary}
+cli-quickstart-summary-not-yet-chosen = not yet chosen
+cli-quickstart-summary-not-yet-visited = not yet visited
+cli-quickstart-summary-not-yet-named = not yet named
+cli-quickstart-summary-provider-fresh = {$name} (alias: {$alias}, model: {$model})
+cli-quickstart-summary-use-existing = use existing {$reference}
+cli-quickstart-summary-preset-fresh = preset: {$name}
+cli-quickstart-summary-channels-none = none (chat via `neuro agent` only)
+cli-quickstart-summary-agent = alias: {$alias}, system prompt: {$chars} chars, {$files} personality file(s)
+cli-quickstart-summary-peer-groups-none = none — channels accept no peers
+cli-quickstart-channel-remove-row = {"  "}{$reference} (remove)
+cli-quickstart-peer-group-row = {$channel} → {$name} ({$count} peers)
+cli-quickstart-provider-local-label = {$name} (local)
+cli-quickstart-provider-type-prompt = Provider type
+cli-quickstart-alias-for = Alias for {$name}
+cli-quickstart-model-field-missing-warning = WARN: schema produced no `model` field for `{$provider}` — falling back to manual entry. Please report this.
+cli-quickstart-model-id-for = Model id for {$name}
+cli-quickstart-risk-profile-prompt = Risk profile
+cli-quickstart-memory-backend-prompt = Memory backend
+cli-quickstart-add-channel = + Add a channel
+cli-quickstart-channels-done = Done (channels selector counts as visited)
+cli-quickstart-channels-prompt = Channels (optional, 0..N)
+cli-quickstart-channel-source-prompt = Channel source
+cli-quickstart-all-channels-bound = {"  "}Every configured channel is already bound to an agent. Free one with `neuro config set agents.<alias>.channels ...` before reusing it here.
+cli-quickstart-pick-configured-channel = Pick a configured channel
+cli-quickstart-channel-type-prompt = Channel type
+cli-quickstart-add-peer-group = + Add peer group
+cli-quickstart-done = Done
+cli-quickstart-peer-groups-prompt = Peer groups (Enter on a row to remove, + Add to create)
+cli-quickstart-channel-to-authorize-prompt = Channel to authorize
+cli-quickstart-external-peers-prompt = External peers (comma- or newline-separated, blank for none)
+cli-quickstart-agent-alias-prompt = Agent alias
+cli-quickstart-edit-system-prompt = Edit system prompt in $EDITOR? (blank if you skip)
+cli-quickstart-personality-start-template = Start with template (open in $EDITOR)
+cli-quickstart-personality-start-current = Start from current content (open in $EDITOR)
+cli-quickstart-personality-start-scratch = Start from scratch (open in $EDITOR)
+cli-quickstart-personality-skip = Skip
+cli-quickstart-esc-go-back = {" "}(Esc to go back)
+cli-quickstart-esc-return-checklist = {" "}(Esc to return to checklist)
+cli-quickstart-personality-file-prompt = {$filename}{$position} — what next?{$back_hint}
+cli-quickstart-next-agent-command = {"  "}neuro agent -a {$alias}  # chat with this agent in your terminal
+cli-quickstart-fix-and-rerun = Your existing config is untouched. Fix the following and run quickstart again:
+cli-quickstart-could-not-finish = quickstart could not finish: {$count} problem(s) to fix
+cli-quickstart-pick-preset = Pick a preset
+cli-quickstart-pick-existing-prompt = Pick an existing {$prompt}
+cli-quickstart-pick-preset-prompt = Pick a {$prompt} preset
+cli-quickstart-step-model-provider = Model provider
+cli-quickstart-step-risk-profile = Risk profile
+cli-quickstart-step-runtime-profile = Runtime profile
+cli-quickstart-step-memory = Memory
+cli-quickstart-step-channels = Channels
+cli-quickstart-step-peer-groups = Peer groups
+cli-quickstart-step-agent = Agent
+cli-quickstart-error-internal-no-result = internal error: apply_into returned no result despite no validation errors
+cli-quickstart-error-completion-flag = failed to flip quickstart-completed: {$err}
+cli-quickstart-error-persist-config = failed to persist config: {$err}
+cli-quickstart-error-not-type-alias-ref = `{$reference}` is not a `<type>.<alias>` reference
+cli-quickstart-error-no-configured-path = no `{$path}` configured
+cli-quickstart-error-provider-required = provider type, alias, and model are required
+cli-quickstart-error-unknown-provider-type = unknown model provider type `{$provider}` — pick one from the provider list
+cli-quickstart-error-alias-exists = alias `{$alias}` already exists
+cli-quickstart-error-no-profile = no `{$alias}` profile configured
+cli-quickstart-error-unknown-risk-preset = unknown risk preset `{$preset}`
+cli-quickstart-error-unknown-runtime-preset = unknown runtime preset `{$preset}`
+cli-quickstart-error-channel-bound = channel `{$reference}` is already bound to agent `{$owner}`
+cli-quickstart-error-channel-required = channel type and alias are required
+cli-quickstart-error-peer-group-name-required = peer-group name is required
+cli-quickstart-error-peer-group-channel-required = peer-group channel ref is required
+cli-quickstart-error-peer-group-unknown-channel = peer-group `{$name}` references unknown channel `{$channel}`
+cli-quickstart-error-peer-group-exists = peer-group `{$name}` already exists
+cli-quickstart-error-personality-workspace = could not create agent workspace: {$err}
+cli-quickstart-error-personality-filename-required = filename is required
+cli-quickstart-error-personality-not-editable = `{$filename}` is not an editable personality file
+cli-quickstart-error-personality-too-large = content exceeds {$limit} char limit
+cli-quickstart-error-personality-stage-failed = stage {$filename} failed: {$err}
+cli-quickstart-error-personality-write-failed = write {$path} failed: {$err}
+cli-quickstart-error-agent-name-required = agent name is required
+cli-quickstart-error-agent-exists = agent `{$name}` already exists
+cli-no-channels-compiled = {"  "}No channel types are compiled into this binary.
+cli-quickstart-complete = Quickstart complete. Created agent `{$alias}`.
+cli-next-steps = Next steps:
+cli-agent-not-created = Your agent was not created — and nothing on disk was changed.
+cli-onboard-deprecated = `neuro onboard` is deprecated — use `neuro quickstart`.
+cli-otp-initialized = Initialized OTP secret for Neuro.
+cli-otp-enrollment-uri = Enrollment URI: {$uri}
+cli-otp-received = {"  "}✓ OTP received
+cli-secret-captured = {"  "}● Value captured — press Enter to save
+cli-secret-received = {"  "}✓ Secret received
+cli-pairing-enabled = 🔐 Gateway pairing is enabled.
+cli-pairing-use-code = {"  "}Use this one-time code to pair a new device:
+cli-pairing-post = {"    "}POST /pair with header X-Pairing-Code: {$code}
+cli-pairing-restart = {"   "}Restart the gateway to generate a new pairing code.
+cli-pairing-disabled = ⚠️  Gateway pairing is disabled in config.
+cli-gateway-running-q = {"   "}Is the gateway running? Start it with:
+cli-status-title = 🦀 Neuro Status
+cli-security-status-title = Neuro Security Status
+cli-security-status-source = Source:      {$v}
+cli-security-status-agent = Agent:       {$v}
+cli-security-status-agent-enabled = Agent enabled: {$enabled}
+cli-security-status-risk-profile = Risk profile: {$v}
+cli-security-status-autonomy = Autonomy:   {$v}
+cli-security-status-approvals = Approvals:  medium-risk approval required: {$medium}, high-risk commands blocked: {$high}
+cli-security-status-sandbox = Sandbox:    requested {$requested}, active {$active} ({$description})
+cli-security-status-workspace = Workspace:  {$dir}; workspace-only: {$workspace_only}; rw roots: {$read_write_roots}; read-only roots: {$read_only_roots}; write-only roots: {$write_only_roots}; env passthrough: {$env_passthrough}
+cli-security-status-credentials = Credentials: encryption: {$encryption}; secrets set: {$secrets_set}/{$secrets_total}; classified fields: {$classified_total}; classes: {$classification_summary}
+cli-security-status-credentials-classes-none = none
+cli-security-status-gateway = Gateway:    {$host}:{$port}; pairing required: {$pairing}; public bind: {$public_bind}; TLS: {$tls}
+cli-security-status-warnings = Warnings:   {$v}
+cli-security-status-warnings-none = Warnings:   none
+cli-security-status-warning-agent-disabled = agent is disabled
+cli-security-status-warning-sandbox-disabled = sandboxing is disabled for this agent risk profile
+cli-security-status-warning-sandbox-none = active sandbox is application-layer only
+cli-security-status-warning-sandbox-fallback = requested sandbox backend `{$requested}` fell back to `{$active}`
+cli-security-status-warning-workspace-not-restricted = workspace-only filesystem policy is disabled
+cli-security-status-warning-shell-env-passthrough = {$count} shell environment variable(s) are passed through
+cli-security-status-warning-secrets-unencrypted = config secret encryption is disabled
+cli-security-status-warning-credential-follow-up = some credential-shaped config surfaces still require follow-up
+cli-security-status-warning-pairing-disabled = gateway pairing is not required
+cli-security-status-warning-public-bind-no-tls = gateway allows public bind without TLS enabled
+cli-status-provider-none = 🤖 ModelProvider:      (none configured)
+cli-status-agents-none = 🛡️  Agents:        (none configured)
+cli-status-service-running = 🟢 Service:       running
+cli-status-service-stopped = 🔴 Service:       stopped
+cli-status-channels = Channels:
+cli-status-cli-always = {"  "}CLI:      ✅ always
+cli-status-peripherals = Peripherals:
+# ── status fields ──
+cli-status-version = Version:     {$v}
+cli-status-workspace = Workspace:   {$v}
+cli-status-config = Config:      {$v}
+cli-status-provider-indent = {"   "}ModelProvider:      {$family}.{$alias}
+cli-status-provider = 🤖 ModelProvider:      {$family}.{$alias}
+cli-status-model = {"   "}Model:         {$model}
+cli-status-observability = 📊 Observability:  {$v}
+cli-status-trace-storage = 🧾 Trace storage:  {$mode} ({$path})
+cli-status-agents = 🛡️  Agents:        {$v}
+cli-status-runtime = ⚙️  Runtime:       {$v}
+cli-status-heartbeat = 💓 Heartbeat:      {$v}
+cli-status-heartbeat-every-minutes = every {$minutes}min
+cli-status-memory = 🧠 Memory:         {$backend} (auto-save: {$auto_save})
+cli-status-security-noprofile = Security ({$alias}): <no risk_profile>
+cli-status-security = Security ({$alias}):
+cli-status-workspace-only = {"  "}Workspace only:    {$v}
+cli-status-allowed-roots = {"  "}Allowed roots:     {$v}
+cli-status-allowed-commands = {"  "}Allowed commands:  {$v}
+cli-status-max-actions = {"  "}Max actions/hour:  {$v}
+cli-status-cost-tracking = {"  "}Cost tracking:     {$v}
+cli-status-max-cost-day = {"  "}Max cost/day:      ${$v}
+cli-status-max-cost-month = {"  "}Max cost/month:    ${$v}
+cli-status-spent-today = {"  "}Spent today:       ${$spent} / ${$limit}
+cli-status-spent-month = {"  "}Spent this month:  ${$spent} / ${$limit}
+cli-status-otp = {"  "}OTP enabled:       {$v}
+cli-status-estop = {"  "}E-stop enabled:    {$v}
+cli-status-peripherals-enabled = {"  "}Enabled:   {$v}
+cli-status-boards = {"  "}Boards:    {$v}
+cli-status-word-enabled = enabled
+cli-status-word-disabled = disabled
+cli-status-word-yes = yes
+cli-status-word-no = no
+cli-status-word-on = on
+cli-status-word-off = off
+cli-status-word-none = (none)
+cli-status-word-configured = configured
+cli-status-word-not-configured = not configured
+cli-status-channel-not-compiled = 🚫 configured, not compiled
+
+# ── desktop / config / plugins / estop / auth ──
+cli-config-all-configured = All sections already configured.
+cli-config-schema-current = Config already at current schema version.
+cli-config-applied-ops = Applied {$count} operation(s):
+cli-plugins-none = No plugins installed.
+cli-plugins-installed = Installed plugins:
+cli-plugin-search-none = No plugins matching '{$query}'.
+cli-plugin-search-results = Plugins matching '{$query}' ({$count}):
+cli-plugin-search-result =   {$name} v{$version} — {$description}
+cli-plugin-no-description = (no description)
+cli-plugin-install-resolving = Resolving '{$source}' from plugin registry...
+cli-plugin-installed-from = Plugin installed from {$source}
+cli-plugin-installed-name-version = Installed plugin {$name} v{$version}
+cli-plugin-removed = Plugin '{$name}' removed.
+cli-plugin-not-found = Plugin '{$name}' not found.
+cli-plugin-legacy-detected = Note: plugins in a legacy location ({$path}) are not loaded by the agent — run `neuro plugin migrate` to move them into {$target}.
+cli-plugin-migrated = Moved {$count} plugin(s) from {$path} to {$target}.
+cli-plugin-migrate-none = Nothing to migrate.
+cli-estop-resume-done = Estop resume completed.
+cli-estop-engaged = Estop engaged.
+cli-estop-status = Estop status:
+cli-auth-none = No auth profiles configured.
+cli-auth-active = Active profiles:
+
+# ── misc main (errors, config, plugin info, estop fields, auth) ──
+cli-warn-crypto-provider = Warning: Failed to install default crypto provider: {$err}
+cli-error-label = {"   "}Error: {$err}
+cli-warn-cost-usage = {"  "}⚠ Could not load cost usage: {$err}
+cli-warn-cost-tracker = {"  "}⚠ Could not init cost tracker: {$err}
+cli-config-legend = Legend: 💉 env-overridden  🔒 secret
+cli-config-secret-set = {$path} is set (encrypted secret — value not displayed)
+cli-config-secret-unset = {$path} is not set (encrypted secret)
+cli-config-updated = {$path} updated.
+cli-config-review-hint = Run `neuro config list` to review, then set required fields.
+cli-config-backed-up = Backed up to {$path}
+cli-plugin-name-version = Plugin: {$name} v{$version}
+cli-plugin-description = Description: {$desc}
+cli-plugin-capabilities = Capabilities: {$v}
+cli-plugin-permissions = Permissions: {$v}
+cli-plugin-wasm = WASM: {$path}
+cli-plugin-wasm-none = WASM: (skill-only plugin)
+cli-estop-domains-none = {"  "}domain_blocks:  (none)
+cli-estop-domains = {"  "}domain_blocks:  {$v}
+cli-estop-tools-none = {"  "}tool_freeze:    (none)
+cli-estop-tools = {"  "}tool_freeze:    {$v}
+cli-estop-updated-at = {"  "}updated_at:     {$v}
+cli-auth-saved = Saved profile {$profile}
+cli-auth-active-for = Active profile for {$provider}: {$profile}
+cli-auth-refresh-ok = ✓ Token refresh OK (profile {$profile})
+cli-auth-removed = Removed auth profile {$provider}:{$profile}
+cli-auth-not-found = Auth profile not found: {$provider}:{$profile}
+cli-auth-xai-imported = Imported xAI auth profile from {$path}
+cli-auth-xai-device-code-started = xAI device-code login started.
+cli-auth-oauth-visit = Visit: {$uri}
+cli-auth-oauth-code = Code:  {$code}
+cli-auth-oauth-fast-link = Fast link: {$uri}
+cli-auth-xai-open-oauth-url = Open this xAI OAuth URL in your browser and authorize access:
+cli-auth-callback-capture-failed = Callback capture failed: {$error}
+cli-auth-run-paste-redirect = Run `neuro auth paste-redirect --model-provider {$provider} --profile {$profile}`
+cli-auth-xai-no-pending-login = No pending xAI login found. Run `neuro auth login --model-provider xai` first.
+cli-auth-paste-redirect-requires-input = paste-redirect requires the redirect URL or OAuth code
+
+# ── locales fetch ──
+cli-locales-fetched = {"  "}fetched {$name} -> {$path}
+cli-locales-skipped = {"  "}skipped {$name}: not on upstream ({$path}; tried {$refs})
+cli-locales-installed = Installed {$count} catalogue(s) for '{$locale}' under {$dir}
+
+# ── browse (neuro browse) ──
+cli-browse-header = {$path} ({$count} entries)
+cli-browse-empty = (empty)
+cli-browse-file-bytes = {$name} ({$bytes} bytes)
+
+# ── hardware (neuro hardware) ──
+cli-hardware-feature-required = Hardware discovery requires the 'hardware' feature.
+cli-hardware-feature-build = Build with: cargo build --features hardware
+cli-hardware-unsupported-platform = Hardware USB discovery is not supported on this platform.
+cli-hardware-supported-platforms = Supported platforms: Linux, macOS, Windows.
+
+# ── update (neuro update) ──
+cli-update-already-current = Already up to date (v{$version}).
+cli-update-success = Successfully updated to v{$version}!
+cli-update-prebuilt-channel-note = Pre-built updates use the lean default channel bundle. Build from source with `./install.sh --source --preset full`, `--features channels-full`, or a specific `channel-*` feature for Slack and other non-default channels.
+cli-update-available = Update available: v{$current} -> v{$latest}
+cli-update-forcing-reinstall = Forcing reinstall: v{$current} -> v{$latest}
+cli-update-not-writable = install directory {$dir} is not writable ({$error}); re-run `neuro update` with elevated privileges (sudo on macOS/Linux, an Administrator console on Windows)
+
+# ── self-test (neuro self-test) ──
+cli-selftest-all-passed = All {$total} checks passed.
+cli-selftest-some-failed = {$failed}/{$total} checks failed.
+cli-selftest-channel-config-uncompiled = {$compiled} compiled channel types, {$configured} compiled/configured; configured but not compiled: {$names}. Build from source with `./install.sh --source --preset full`, `--features channels-full`, or the specific `channel-*` feature.
+
+# ── channels (neuro channel list) ──
+cli-channels-header = Channels:
+cli-channels-cli-always = {"  "}✅ CLI (always available)
+cli-channels-notion = {"  "}{$status} Notion
+cli-channels-not-compiled-header = {"  "}Configured but not compiled in this binary:
+cli-channels-not-compiled-entry = {"  "}🚫 {$name} (configured, not compiled)
+cli-channels-build-hint = {"  "}Build from source with `./install.sh --source --preset full`, `--features channels-full`, or the specific `channel-*` feature.
+cli-channels-start-hint = To start channels: neuro channel start
+cli-channels-doctor-hint = To check health:    neuro channel doctor
+cli-channels-configure-hint = To configure:      neuro config set channels.<name>.<field>=<value>
+
+cli-models-set-ok = Default model set to "{ $model }" on { $provider }.
+cli-models-status-current = Default model: { $model } (provider: { $provider })
+cli-models-status-none = No default model configured.
+
+# ── Agent turn-engine user-visible markers (#7415) ────────────────────
+# Appended to (or persisted as) assistant output when a turn is cut short;
+# shown to end users across every transport (channels, WS, RPC, ACP, CLI).
+turn-interrupted-by-user = [interrupted by user]
+# Shown when a turn ends because the client RPC channel cancelled it. The actor
+# is not verified: human interrupt and programmatic client cancels both arrive
+# on this path, so the wording names the channel, not a user.
+turn-cancelled-client-rpc = [turn cancelled via client]
+turn-stream-interrupted = [stream interrupted]
+# Breadcrumb injected into history where older turns were dropped to fit the
+# context budget; user-visible across channels, WS, RPC, ACP.
+history-trim-breadcrumb = [earlier turns omitted to fit the context window]
+# Reason carried on every history_trimmed event (WS, SSE, ACP).
+history-trim-reason-budget = context token budget exceeded
+# Refusal returned when the ingress policy layer (RFC #6971) drops an inbound
+# turn before it reaches the model. Unreachable under the default `Loop` policy
+# (phase 1); becomes live when non-`Loop` policy is configured (phase 3).
+turn-ingress-dropped = This request was not processed: { $reason }
+turn-tool-interrupted-before-result = [interrupted by user before this tool produced a result]
+# Safe reply delivered when the model repeatedly emits malformed internal
+# tool-call protocol and the turn gives up retrying.
+channel-runtime-malformed-tool-output = I generated an internal tool-call format error and could not complete this request. Please try again.
+channel-runtime-new-session = Conversation history cleared. Starting fresh.
+channel-runtime-stop-sent = Stop signal sent.
+channel-runtime-stop-no-task = No in-flight task for this sender scope.
+channel-runtime-model-empty = Model ID cannot be empty. Use `/model <model-id>`.
+channel-runtime-model-switched = Model switched to `{ $model }` (model_provider: `{ $provider }`). Context preserved.
+channel-runtime-request-timeout = ⚠️ Request timed out while waiting for the model. Please try again.
+
+# ── Alias CRUD CLI — neuro {agents,providers,channels} {create,list,rename,delete} (#7468 / #7175) ──
+cli-alias-list-empty = (no entries under {$section})
+cli-alias-created = created {$section}.{$alias}
+cli-alias-exists = {$section}.{$alias} already exists (no change)
+cli-alias-impact-scrub-header = deleting {$section}.{$alias} would scrub {$count} reference(s):
+cli-alias-impact-blocked-header = deleting {$section}.{$alias} is BLOCKED by {$count} hard reference(s):
+cli-alias-impact-blocker = ✗ {$path} (hard reference)
+cli-alias-impact-scrub = • {$path} (would be scrubbed)
+cli-alias-no-changes = No changes made. Re-run with --yes to apply (or --dry-run to preview).
+cli-alias-warn-workspace-archive = warning: workspace archive failed: {$error}
+cli-alias-owned-cascaded = owned-state cascaded: memory {$memory} · cron {$cron} · acp {$acp} · sessions {$sessions} → {$archive}
+cli-alias-owned-repointed = owned-state re-pointed: memory {$memory} · cron {$cron} · acp {$acp} · sessions {$sessions}
+cli-alias-warn-workspace-move = warning: workspace move failed: {$error}
+cli-alias-warn = warning: {$warning}
+cli-alias-deleted = deleted {$section}.{$alias} (scrubbed {$count} reference(s))
+cli-alias-delete-refused-header = refused: {$count} hard reference(s) block the delete:
+cli-alias-delete-refused-hint = delete refused — resolve the hard references first
+cli-alias-not-configured = {$path} is not configured
+cli-alias-delete-failed = delete failed: {$error}
+cli-alias-delete-reserved-default = the `default` agent is reserved and cannot be deleted
+cli-alias-create-reserved-default = the `default` agent is reserved and cannot be created
+cli-alias-renamed = renamed {$section}.{$from} → {$section}.{$to} (rewrote {$count} reference path(s))
+cli-alias-rename-invalid = invalid new alias: {$message}
+cli-alias-rename-reserved = alias `{$alias}` is reserved and cannot be renamed
+cli-alias-rename-postcondition = rename cascade post-condition failed: {$message}
+cli-alias-unknown-provider-category = unknown provider category `{$category}` (expected models | tts | transcription)
+cli-alias-no-such-section = no such config section: {$section}
+cli-alias-live-acp-sessions = {$count} live ACP session(s) for `{$alias}` — end them first
+cli-alias-owned-state-unavailable = note: config references were updated, but the agent's owned state (memory rows, workspace dir, cron/acp/session rows) was NOT cascaded by this CLI yet — use the gateway API for the full owned-state cascade.
+cli-bundle-not-configured = skill bundle '{$alias}' is not configured
+cli-bundle-rename-failed = rename failed: {$error}
+
+# ── Skill-bundle CLI — neuro skills bundle {add,remove,rename} (#7468 / #7175) ──
+cli-bundle-exists = skill bundle '{$alias}' already exists (no change)
+cli-bundle-created = created skill_bundles.{$alias} (dir: {$dir})
+cli-bundle-created-warn = created skill_bundles.{$alias} (warning: dir resolve failed: {$error})
+cli-bundle-impact-header = deleting skill_bundles.{$alias} would strip it from {$count} agent reference(s):
+cli-bundle-no-changes = No changes made. Re-run with --yes to apply.
+cli-bundle-archived = archived bundle directory → {$path}
+cli-bundle-warn-archive = warning: bundle directory archive failed: {$error}
+cli-bundle-deleted = deleted skill_bundles.{$alias} (stripped from {$count} agent(s))
+cli-bundle-warn-move = warning: bundle directory move failed: {$error}
+cli-bundle-renamed = renamed skill_bundles.{$from} → skill_bundles.{$to}
+
+# ── daemon gateway bind pre-flight — neuro daemon (#7895) ──
+# Emitted by the daemon startup guard in src/main.rs when the configured gateway
+# address is already bound. The daemon supervises its own in-process gateway
+# (shared event bus / canvas / reload channel) and cannot adopt a separate
+# process, so it fails fast with an actionable message instead of degrading into
+# a supervisor retry loop. The two variants differ only by who holds the port.
+cli-daemon-gateway-already-running = A Neuro gateway is already running on {$host}:{$port}. The daemon supervises its own gateway and will not start a second one on the same address. Stop that gateway (or point the daemon at a free port with `neuro config set gateway.port <port>`), then run the daemon again.
+cli-daemon-gateway-port-occupied = Gateway address {$host}:{$port} is already in use by another process. Free the port or point the daemon at a free port (`neuro config set gateway.port <port>`), then run the daemon again.

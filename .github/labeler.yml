@@ -1,0 +1,649 @@
+"docs":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "docs/**"
+          - "**/*.md"
+          - "**/*.mdx"
+          - "LICENSE"
+          - ".markdownlint-cli2.yaml"
+
+"dependencies":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "Cargo.toml"
+          - "Cargo.lock"
+          - "deny.toml"
+          - ".github/dependabot.yml"
+
+"ci":
+  - changed-files:
+      - any-glob-to-any-file:
+          - ".github/codeql/**"
+          - ".github/workflows/**"
+          - ".github/*.yaml"
+          - ".github/*.yml"
+          - ".github/*.json"
+          - ".githooks/**"
+
+"core":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/*.rs"
+
+"agent":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/agent/**"
+          - "crates/neuro-runtime/src/agent/**"
+
+"channel":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/**"
+          - "crates/neuro-channels/src/**"
+
+"channel:acp":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/bin/neuro-acp-bridge.rs"
+          - "docs/book/src/channels/acp.md"
+          - "apps/zerocode/src/acp.rs"
+          - "web/src/lib/acp.ts"
+          - "web/src/pages/AcpConsole.tsx"
+          - "crates/neuro-channels/src/acp_channel.rs"
+          - "crates/neuro-channels/src/orchestrator/acp_server.rs"
+          - "crates/neuro-gateway/src/acp.rs"
+          - "crates/neuro-infra/src/acp_session_store.rs"
+
+"channel:bluesky":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/bluesky.rs"
+          - "crates/neuro-channels/src/bluesky.rs"
+
+"channel:clawdtalk":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/clawdtalk.rs"
+          - "crates/neuro-channels/src/clawdtalk.rs"
+
+"channel:cli":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/cli.rs"
+          - "crates/neuro-channels/src/cli.rs"
+
+"channel:dingtalk":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/dingtalk.rs"
+          - "crates/neuro-channels/src/dingtalk.rs"
+
+"channel:discord":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/discord.rs"
+          - "src/channels/discord_history.rs"
+          - "crates/neuro-channels/src/discord.rs"
+          - "crates/neuro-channels/src/discord_history.rs"
+
+"channel:email":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/email_channel.rs"
+          - "src/channels/gmail_push.rs"
+          - "crates/neuro-channels/src/email_channel.rs"
+          - "crates/neuro-channels/src/gmail_push.rs"
+
+"channel:imessage":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/imessage.rs"
+          - "crates/neuro-channels/src/imessage.rs"
+
+"channel:irc":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/irc.rs"
+          - "crates/neuro-channels/src/irc.rs"
+
+"channel:lark":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/lark.rs"
+          - "crates/neuro-channels/src/lark.rs"
+
+"channel:linq":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/linq.rs"
+          - "crates/neuro-channels/src/linq.rs"
+
+"channel:matrix":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/matrix.rs"
+          - "crates/neuro-channels/src/matrix.rs"
+
+"channel:mattermost":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/mattermost.rs"
+          - "crates/neuro-channels/src/mattermost.rs"
+
+"channel:mochat":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/mochat.rs"
+          - "crates/neuro-channels/src/mochat.rs"
+
+"channel:mqtt":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/mqtt.rs"
+
+"channel:nextcloud-talk":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/nextcloud_talk.rs"
+          - "crates/neuro-channels/src/nextcloud_talk.rs"
+
+"channel:nostr":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/nostr.rs"
+          - "crates/neuro-channels/src/nostr.rs"
+
+"channel:notion":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/notion.rs"
+          - "crates/neuro-channels/src/notion.rs"
+
+"channel:qq":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/qq.rs"
+          - "crates/neuro-channels/src/qq.rs"
+
+"channel:reddit":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/reddit.rs"
+          - "crates/neuro-channels/src/reddit.rs"
+
+"channel:signal":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/signal.rs"
+          - "crates/neuro-channels/src/signal.rs"
+
+"channel:slack":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/slack.rs"
+          - "crates/neuro-channels/src/slack.rs"
+
+"channel:telegram":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/telegram.rs"
+          - "crates/neuro-channels/src/telegram.rs"
+
+"channel:twitter":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/twitter.rs"
+          - "crates/neuro-channels/src/twitter.rs"
+
+"channel:wati":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/wati.rs"
+          - "crates/neuro-channels/src/wati.rs"
+
+"channel:webhook":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/webhook.rs"
+          - "crates/neuro-channels/src/webhook.rs"
+
+"channel:wecom":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/wecom.rs"
+          - "crates/neuro-channels/src/wecom.rs"
+          - "src/channels/wecom_ws.rs"
+          - "crates/neuro-channels/src/wecom_ws.rs"
+
+"channel:whatsapp":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/channels/whatsapp.rs"
+          - "src/channels/whatsapp_storage.rs"
+          - "src/channels/whatsapp_web.rs"
+          - "crates/neuro-channels/src/whatsapp.rs"
+          - "crates/neuro-channels/src/whatsapp_storage.rs"
+          - "crates/neuro-channels/src/whatsapp_web.rs"
+
+"gateway":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/gateway/**"
+          - "crates/neuro-gateway/src/**"
+
+"config":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/config/**"
+          - "crates/neuro-config/src/**"
+
+"cron":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/cron/**"
+          - "crates/neuro-runtime/src/cron/**"
+
+"daemon":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/daemon/**"
+          - "crates/neuro-runtime/src/daemon/**"
+
+"doctor":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/doctor/**"
+          - "crates/neuro-runtime/src/doctor/**"
+
+"health":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/health/**"
+          - "crates/neuro-runtime/src/health/**"
+
+"heartbeat":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/heartbeat/**"
+          - "crates/neuro-runtime/src/heartbeat/**"
+
+"integration":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/integrations/**"
+          - "crates/neuro-runtime/src/integrations/**"
+
+"memory":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/memory/**"
+          - "crates/neuro-memory/src/**"
+
+"security":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/security/**"
+          - "crates/neuro-runtime/src/security/**"
+
+"security:bubblewrap":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/neuro-runtime/src/security/bubblewrap.rs"
+
+"security:docker":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/neuro-runtime/src/security/docker.rs"
+
+"security:pairing":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/neuro-runtime/src/security/pairing.rs"
+          - "crates/neuro-gateway/src/api_pairing.rs"
+          - "web/src/pages/Pairing.tsx"
+
+"security:policy":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/neuro-runtime/src/security/policy.rs"
+          - "crates/neuro-runtime/src/security/iam_policy.rs"
+          - "crates/neuro-config/src/policy.rs"
+
+"security:secrets":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/neuro-runtime/src/security/secrets.rs"
+          - "crates/neuro-config/src/secrets.rs"
+
+"runtime":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/runtime/**"
+          - "crates/neuro-runtime/src/**"
+
+"runtime:wasm":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/neuro-runtime/src/platform/wasm.rs"
+          - "crates/neuro-plugins/src/wasm_tool.rs"
+          - "crates/neuro-plugins/src/wasm_channel.rs"
+
+"quickstart":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/neuro-runtime/src/quickstart/**"
+          - "crates/neuro-gateway/src/api_quickstart.rs"
+          - "apps/zerocode/src/quickstart_pane.rs"
+          - "web/src/pages/quickstart/**"
+
+"provider":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/providers/**"
+          - "crates/neuro-providers/src/**"
+
+"provider:anthropic":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/providers/anthropic.rs"
+          - "crates/neuro-providers/src/anthropic.rs"
+
+"provider:azure-openai":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/providers/azure_openai.rs"
+          - "crates/neuro-providers/src/azure_openai.rs"
+
+"provider:bedrock":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/providers/bedrock.rs"
+          - "crates/neuro-providers/src/bedrock.rs"
+
+"provider:claude-code":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/providers/claude_code.rs"
+          - "crates/neuro-providers/src/claude_code.rs"
+
+"provider:compatible":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/providers/compatible.rs"
+          - "crates/neuro-providers/src/compatible.rs"
+
+"provider:copilot":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/providers/copilot.rs"
+          - "crates/neuro-providers/src/copilot.rs"
+
+"provider:gemini":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/providers/gemini.rs"
+          - "src/providers/gemini_cli.rs"
+          - "crates/neuro-providers/src/gemini.rs"
+          - "crates/neuro-providers/src/gemini_cli.rs"
+
+"provider:glm":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/providers/glm.rs"
+          - "crates/neuro-providers/src/glm.rs"
+
+"provider:kilocli":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/providers/kilocli.rs"
+          - "crates/neuro-providers/src/kilocli.rs"
+
+"provider:ollama":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/providers/ollama.rs"
+          - "crates/neuro-providers/src/ollama.rs"
+
+"provider:openai":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/providers/openai.rs"
+          - "src/providers/openai_codex.rs"
+          - "crates/neuro-providers/src/openai.rs"
+          - "crates/neuro-providers/src/openai_codex.rs"
+
+"provider:openrouter":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/providers/openrouter.rs"
+          - "crates/neuro-providers/src/openrouter.rs"
+
+"provider:reliable":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/neuro-providers/src/reliable.rs"
+
+"provider:telnyx":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/providers/telnyx.rs"
+          - "crates/neuro-providers/src/telnyx.rs"
+
+"service":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/service/**"
+          - "crates/neuro-runtime/src/service/**"
+
+"skillforge":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/skillforge/**"
+          - "crates/neuro-runtime/src/skillforge/**"
+
+"skills":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/skills/**"
+          - "crates/neuro-runtime/src/skills/**"
+
+"tool":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/tools/**"
+          - "crates/neuro-tools/src/**"
+
+"tool:browser":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/tools/browser.rs"
+          - "src/tools/browser_delegate.rs"
+          - "src/tools/browser_open.rs"
+          - "src/tools/text_browser.rs"
+          - "src/tools/screenshot.rs"
+          - "crates/neuro-tools/src/browser.rs"
+          - "crates/neuro-tools/src/browser_delegate.rs"
+          - "crates/neuro-tools/src/browser_open.rs"
+          - "crates/neuro-tools/src/text_browser.rs"
+          - "crates/neuro-tools/src/screenshot.rs"
+
+"tool:composio":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/tools/composio.rs"
+          - "crates/neuro-tools/src/composio.rs"
+
+"tool:cron":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/tools/cron_add.rs"
+          - "src/tools/cron_list.rs"
+          - "src/tools/cron_remove.rs"
+          - "src/tools/cron_run.rs"
+          - "src/tools/cron_runs.rs"
+          - "src/tools/cron_update.rs"
+          - "crates/neuro-runtime/src/tools/cron_add.rs"
+          - "crates/neuro-runtime/src/tools/cron_common.rs"
+          - "crates/neuro-runtime/src/tools/cron_list.rs"
+          - "crates/neuro-runtime/src/tools/cron_remove.rs"
+          - "crates/neuro-runtime/src/tools/cron_run.rs"
+          - "crates/neuro-runtime/src/tools/cron_runs.rs"
+          - "crates/neuro-runtime/src/tools/cron_update.rs"
+
+"tool:delegate":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/neuro-runtime/src/tools/delegate.rs"
+
+"tool:file":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/tools/file_edit.rs"
+          - "src/tools/file_read.rs"
+          - "src/tools/file_write.rs"
+          - "src/tools/glob_search.rs"
+          - "src/tools/content_search.rs"
+          - "crates/neuro-tools/src/file_edit.rs"
+          - "crates/neuro-runtime/src/tools/file_read.rs"
+          - "crates/neuro-tools/src/file_write.rs"
+          - "crates/neuro-tools/src/glob_search.rs"
+          - "crates/neuro-tools/src/content_search.rs"
+
+"tool:google-workspace":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/tools/google_workspace.rs"
+          - "crates/neuro-tools/src/google_workspace.rs"
+
+"tool:pushover":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/tools/pushover.rs"
+          - "crates/neuro-tools/src/pushover.rs"
+
+"tool:mcp":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/tools/mcp_client.rs"
+          - "src/tools/mcp_deferred.rs"
+          - "src/tools/mcp_protocol.rs"
+          - "src/tools/mcp_tool.rs"
+          - "src/tools/mcp_transport.rs"
+          - "crates/neuro-tools/src/mcp_client.rs"
+          - "crates/neuro-tools/src/mcp_deferred.rs"
+          - "crates/neuro-tools/src/mcp_protocol.rs"
+          - "crates/neuro-tools/src/mcp_tool.rs"
+          - "crates/neuro-tools/src/mcp_transport.rs"
+
+"tool:memory":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/tools/memory_forget.rs"
+          - "src/tools/memory_recall.rs"
+          - "src/tools/memory_store.rs"
+          - "crates/neuro-tools/src/memory_forget.rs"
+          - "crates/neuro-tools/src/memory_recall.rs"
+          - "crates/neuro-tools/src/memory_store.rs"
+
+"tool:microsoft365":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/tools/microsoft365/**"
+          - "crates/neuro-tools/src/microsoft365/**"
+
+"tool:shell":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/tools/shell.rs"
+          - "src/tools/node_tool.rs"
+          - "src/tools/cli_discovery.rs"
+          - "crates/neuro-runtime/src/tools/shell.rs"
+          - "crates/neuro-gateway/src/node_tool.rs"
+          - "crates/neuro-tools/src/cli_discovery.rs"
+
+"tool:sop":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/tools/sop_advance.rs"
+          - "src/tools/sop_approve.rs"
+          - "src/tools/sop_execute.rs"
+          - "src/tools/sop_list.rs"
+          - "src/tools/sop_status.rs"
+          - "crates/neuro-runtime/src/tools/sop_advance.rs"
+          - "crates/neuro-runtime/src/tools/sop_approve.rs"
+          - "crates/neuro-runtime/src/tools/sop_execute.rs"
+          - "crates/neuro-runtime/src/tools/sop_list.rs"
+          - "crates/neuro-runtime/src/tools/sop_status.rs"
+
+"tool:web":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/tools/web_fetch.rs"
+          - "src/tools/web_search_tool.rs"
+          - "src/tools/web_search_provider_routing.rs"
+          - "src/tools/http_request.rs"
+          - "crates/neuro-tools/src/web_fetch.rs"
+          - "crates/neuro-tools/src/web_search_tool.rs"
+          - "crates/neuro-tools/src/web_search_provider_routing.rs"
+          - "crates/neuro-tools/src/http_request.rs"
+
+"tool:security":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/tools/security_ops.rs"
+          - "src/tools/verifiable_intent.rs"
+          - "crates/neuro-runtime/src/tools/security_ops.rs"
+          - "crates/neuro-runtime/src/tools/verifiable_intent.rs"
+
+"tool:cloud":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/tools/cloud_ops.rs"
+          - "src/tools/cloud_patterns.rs"
+          - "crates/neuro-tools/src/cloud_ops.rs"
+          - "crates/neuro-tools/src/cloud_patterns.rs"
+
+"tunnel":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/tunnel/**"
+          - "crates/neuro-runtime/src/tunnel/**"
+
+"observability":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "src/observability/**"
+          - "crates/neuro-runtime/src/observability/**"
+
+"observability:log":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/neuro-log/src/**"
+          - "crates/neuro-runtime/src/observability/log.rs"
+
+"observability:otel":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/neuro-runtime/src/observability/otel.rs"
+          - "tests/component/otel_dependency_feature_regression.rs"
+
+"observability:prometheus":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "crates/neuro-runtime/src/observability/prometheus.rs"
+
+"tests":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "tests/**"
+
+"scripts":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "scripts/**"
+
+"dev":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "dev/**"

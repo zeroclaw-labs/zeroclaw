@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: neuro
+  namespace: neuro
+  labels:
+    app.kubernetes.io/name: neuro
+    app.kubernetes.io/part-of: neuro
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: neuro
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: neuro
+        app.kubernetes.io/part-of: neuro
+    spec:
+      containers:
+        - name: neuro
+          # For production, pin to a version tag (e.g. ghcr.io/dimaneuron/neuro:v0.7.1)
+          image: ghcr.io/dimaneuron/neuro:latest
+          args: ["daemon"]
+          ports:
+            - name: gateway
+              containerPort: 42617
+              protocol: TCP
+          env:
+            - name: API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: neuro-api-key
+                  key: api-key
+            - name: LANG
+              value: "C.UTF-8"
+            - name: HOME
+              value: "/neuro-data"
+            - name: NEURO_WORKSPACE
+              value: "/neuro-data/workspace"
+            - name: NEURO_GATEWAY_PORT
+              value: "42617"
+          volumeMounts:
+            - name: state
+              mountPath: /neuro-data/.neuro
+            - name: config
+              mountPath: /neuro-data/.neuro/config.toml
+              subPath: config.toml
+              readOnly: true
+            - name: workspace
+              mountPath: /neuro-data/workspace
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "250m"
+            limits:
+              memory: "512Mi"
+              cpu: "2"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: gateway
+            initialDelaySeconds: 10
+            periodSeconds: 60
+            timeoutSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: gateway
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+      volumes:
+        - name: config
+          configMap:
+            name: neuro-config
+        - name: state
+          emptyDir: {}
+        - name: workspace
+          emptyDir: {}

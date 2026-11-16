@@ -1,0 +1,27 @@
+{
+    "version": "0.8.2",
+    "description": "Zero overhead. Zero compromise. 100% Rust. The fastest, smallest AI assistant.",
+    "homepage": "https://github.com/dimaneuron/neuro",
+    "license": "MIT|Apache-2.0",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/dimaneuron/neuro/releases/download/v0.5.9/neuro-x86_64-pc-windows-msvc.zip",
+            "hash": "",
+            "bin": ["neuro.exe", "zerocode.exe"]
+        }
+    },
+    "checkver": {
+        "github": "https://github.com/dimaneuron/neuro"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/dimaneuron/neuro/releases/download/v$version/neuro-x86_64-pc-windows-msvc.zip"
+            }
+        },
+        "hash": {
+            "url": "https://github.com/dimaneuron/neuro/releases/download/v$version/SHA256SUMS",
+            "regex": "([a-f0-9]{64})\\s+neuro-x86_64-pc-windows-msvc\\.zip"
+        }
+    }
+}
