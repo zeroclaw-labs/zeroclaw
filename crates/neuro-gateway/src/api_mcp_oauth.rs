@@ -85,7 +85,7 @@ pub async fn handle_agent_mcp_patch(
         )
             .into_response();
     }
-    *state.config.write() = config.clone();
+    state.publish_persisted_config(config.clone()).await;
     let rows = neuro_runtime::ops::mcp_server_rows(&config, &alias).await;
     let granted = rows.iter().any(|r| r.granted);
     Json(json!({

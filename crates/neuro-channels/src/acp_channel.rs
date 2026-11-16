@@ -8,6 +8,7 @@ use neuro_api::elicitation::{
     ElicitationCapabilities, ElicitationMode, ElicitationRequest, ElicitationResponse,
     multi_select_schema, single_select_schema,
 };
+use neuro_runtime::i18n;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -402,39 +403,55 @@ impl Channel for AcpChannel {
         }
     }
 
+    /// Delegates to [`Self::request_approval_attributed`] and drops the
+    /// provenance, so the prompt logic lives in exactly one place.
     async fn request_approval(
+        &self,
+        recipient: &str,
+        request: &ChannelApprovalRequest,
+    ) -> anyhow::Result<Option<ChannelApprovalResponse>> {
+        Ok(self
+            .request_approval_attributed(recipient, request)
+            .await?
+            .map(|attributed| attributed.response))
+    }
+
+    async fn request_approval_attributed(
         &self,
         _recipient: &str,
         request: &ChannelApprovalRequest,
-    ) -> anyhow::Result<Option<ChannelApprovalResponse>> {
+    ) -> anyhow::Result<Option<neuro_api::channel::AttributedApprovalResponse>> {
         let is_edit_tool = matches!(request.tool_name.as_str(), "file_edit" | "file_write");
         let mut options = vec![
             json!({
                 "optionId": "allow-once",
-                "name": "Allow once",
+                "name": i18n::get_required_cli_string("channel-approval-opt-allow-once"),
                 "kind": "allow_once",
             }),
             json!({
                 "optionId": "allow-always",
-                "name": "Always allow",
+                "name": i18n::get_required_cli_string("channel-approval-opt-allow-always"),
                 "kind": "allow_always",
             }),
         ];
         if is_edit_tool {
             options.push(json!({
                 "optionId": "reject-with-edit",
-                "name": "Reject with edit",
+                "name": i18n::get_required_cli_string("channel-approval-opt-reject-with-edit"),
                 "kind": "reject_with_edit",
             }));
         }
         options.push(json!({
             "optionId": "reject-once",
-            "name": "Reject",
+            "name": i18n::get_required_cli_string("channel-approval-opt-reject"),
             "kind": "reject_once",
         }));
 
         let tool_call_id = format!("approval-{}", uuid::Uuid::new_v4());
-        let title = format!("Approve {}?", request.tool_name);
+        let title = i18n::get_required_cli_string_with_args(
+            "channel-approval-title",
+            &[("tool", &request.tool_name)],
+        );
         let kind = map_approval_kind(&request.tool_name);
         let raw_input = build_approval_raw_input(&request.tool_name, &request.raw_arguments);
         let content = build_approval_content(
@@ -490,22 +507,34 @@ impl Channel for AcpChannel {
                     .and_then(|o| o.get("optionId"))
                     .and_then(|s| s.as_str())
                     .unwrap_or("");
-                match option_id {
-                    "allow-once" => Ok(Some(ChannelApprovalResponse::Approve)),
-                    "allow-always" => Ok(Some(ChannelApprovalResponse::AlwaysApprove)),
-                    "reject-once" | "reject-always" => Ok(Some(ChannelApprovalResponse::Deny)),
+                // "selected" means the operator picked one of the options we
+                // offered, so every arm here is a genuine operator decision.
+                let response = match option_id {
+                    "allow-once" => ChannelApprovalResponse::Approve,
+                    "allow-always" => ChannelApprovalResponse::AlwaysApprove,
+                    "reject-once" | "reject-always" => ChannelApprovalResponse::Deny,
                     "reject-with-edit" => {
                         let replacement = outcome
                             .and_then(|o| o.get("replacementContent"))
                             .and_then(|s| s.as_str())
                             .unwrap_or("")
                             .to_string();
-                        Ok(Some(ChannelApprovalResponse::DenyWithEdit { replacement }))
+                        ChannelApprovalResponse::DenyWithEdit { replacement }
                     }
                     other => anyhow::bail!("ACP returned unknown permission optionId: {other}"),
-                }
+                };
+                Ok(Some(
+                    neuro_api::channel::AttributedApprovalResponse::operator(response),
+                ))
             }
-            "cancelled" => Ok(Some(ChannelApprovalResponse::Deny)),
+            // The client withdrew the prompt; nobody chose anything. Still a
+            // deny, but the runtime's, not the operator's.
+            "cancelled" => Ok(Some(
+                neuro_api::channel::AttributedApprovalResponse::from_runtime(
+                    ChannelApprovalResponse::Deny,
+                    neuro_api::channel::ApprovalSource::Unreachable,
+                ),
+            )),
             other => anyhow::bail!("ACP returned unexpected permission outcome: {other}"),
         }
     }
@@ -966,6 +995,7 @@ mod tests {
             tool_name: "git".to_string(),
             arguments_summary: "git status --short".to_string(),
             raw_arguments: None,
+            position: None,
         };
 
         let task = neuro_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -977,7 +1007,14 @@ mod tests {
         assert_eq!(req["params"]["options"].as_array().unwrap().len(), 3);
         assert_eq!(req["params"]["options"][0]["optionId"], "allow-once");
         assert_eq!(req["params"]["options"][1]["kind"], "allow_always");
-        assert_eq!(req["params"]["toolCall"]["title"], "Approve git?");
+        // Locale-aware: resolve the expected title through the same Fluent
+        // key the implementation uses, rather than hardcoding the `en` text,
+        // so this test doesn't desync from a future wording change.
+        let expected_title = neuro_runtime::i18n::get_required_cli_string_with_args(
+            "channel-approval-title",
+            &[("tool", "git")],
+        );
+        assert_eq!(req["params"]["toolCall"]["title"], expected_title);
         assert_eq!(req["params"]["toolCall"]["status"], "pending");
         assert_eq!(
             req["params"]["toolCall"]["content"][0]["content"]["text"],
@@ -1010,6 +1047,7 @@ mod tests {
             tool_name: "git".to_string(),
             arguments_summary: "git commit".to_string(),
             raw_arguments: None,
+            position: None,
         };
 
         let task = neuro_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1040,6 +1078,7 @@ mod tests {
             tool_name: "git".to_string(),
             arguments_summary: "git push".to_string(),
             raw_arguments: None,
+            position: None,
         };
         let task = neuro_spawn::spawn!(async move { ch.request_approval("", &request).await });
         let line = rx.recv().await.unwrap();
@@ -1075,6 +1114,7 @@ mod tests {
                 "old_string": "let x = 1;",
                 "new_string": "let x = 2;"
             })),
+            position: None,
         };
 
         let task = neuro_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1150,6 +1190,7 @@ mod tests {
                 "old_string": "let x = 1;",
                 "new_string": "let x = 2;"
             })),
+            position: None,
         };
 
         let task = neuro_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1198,6 +1239,7 @@ mod tests {
                 "old_string": "a",
                 "new_string": "b"
             })),
+            position: None,
         };
 
         let task = neuro_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1236,6 +1278,7 @@ mod tests {
             tool_name: "file_edit".to_string(),
             arguments_summary: "edit foo.rs".to_string(),
             raw_arguments: None,
+            position: None,
         };
 
         let task = neuro_spawn::spawn!(async move { ch.request_approval("", &request).await });
@@ -1278,6 +1321,7 @@ mod tests {
             tool_name: "file_write".to_string(),
             arguments_summary: "write bar.rs".to_string(),
             raw_arguments: None,
+            position: None,
         };
 
         let task = neuro_spawn::spawn!(async move { ch.request_approval("", &request).await });

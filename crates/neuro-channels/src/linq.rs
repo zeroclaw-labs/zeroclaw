@@ -29,7 +29,7 @@ impl LinqChannel {
             from_phone,
             alias: alias.into(),
             peer_resolver,
-            client: reqwest::Client::new(),
+            client: neuro_config::schema::build_runtime_proxy_client("channel.linq"),
         }
     }
 

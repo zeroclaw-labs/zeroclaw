@@ -219,7 +219,7 @@ pub async fn handle_provider_key_post(
     .await
     {
         Ok(dotted) => {
-            *state.config.write() = config;
+            state.publish_persisted_config(config).await;
             state
                 .pending_reload
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -425,7 +425,7 @@ pub async fn handle_mcp_key_post(
         .await
     {
         Ok(server) => {
-            *state.config.write() = config;
+            state.publish_persisted_config(config).await;
             state
                 .pending_reload
                 .store(true, std::sync::atomic::Ordering::Relaxed);

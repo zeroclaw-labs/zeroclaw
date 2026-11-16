@@ -1,16 +1,16 @@
 # syntax=docker/dockerfile:1.7-labs
 
 # >>> generated:base-arg-node from dev/ci/container-base-images.toml by `cargo generate installers` - do not edit <<<
-ARG NEURO_BASE_NODE=node:24-bookworm-slim@sha256:235600a8101ab264e117b1768e925532262668dc9b581ef1dd7d96ced463b8e7
+ARG NEURO_BASE_NODE=node:24-bookworm-slim@sha256:91acba91b842bec0bf7ea6f5e09c644c7ccad72c4996ed9616d861d1c7cd60d4
 # >>> end generated:base-arg-node <<<
 # >>> generated:base-arg-rust-slim from dev/ci/container-base-images.toml by `cargo generate installers` - do not edit <<<
-ARG NEURO_BASE_RUST_SLIM=rust:1.96-slim@sha256:31ee7fc65186be7e0e0ccb3f2ca305f14e4739e7642a1ae65753aa5d7b874523
+ARG NEURO_BASE_RUST_SLIM=rust:1.98-slim@sha256:4cd829461bd5c4d511c32e269da9cb8929223b666519d8004e35fc8d1d771ab7
 # >>> end generated:base-arg-rust-slim <<<
 # >>> generated:base-arg-debian from dev/ci/container-base-images.toml by `cargo generate installers` - do not edit <<<
-ARG NEURO_BASE_DEBIAN=debian:trixie-slim@sha256:020c0d20b9880058cbe785a9db107156c3c75c2ac944a6aa7ab59f2add76a7bd
+ARG NEURO_BASE_DEBIAN=debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
 # >>> end generated:base-arg-debian <<<
 # >>> generated:base-arg-distroless from dev/ci/container-base-images.toml by `cargo generate installers` - do not edit <<<
-ARG NEURO_BASE_DISTROLESS=gcr.io/distroless/cc-debian13:nonroot@sha256:d97bc0a941b8d4be647dc0ee75b264ddbb772f1ac5ba690a4309c00723b23775
+ARG NEURO_BASE_DISTROLESS=gcr.io/distroless/cc-debian13:nonroot@sha256:b7e81cb1af38d9345680e68bcf564d388f96304e25222030fc8c051faf8565b3
 # >>> end generated:base-arg-distroless <<<
 
 # ── Stage 0: Frontend build ─────────────────────────────────────
@@ -53,8 +53,12 @@ FROM --platform=$BUILDPLATFORM ${NEURO_BASE_RUST_SLIM} AS builder
 WORKDIR /app
 ARG TARGETARCH
 # >>> generated:docker-features-arg by `cargo generate installers` - do not edit <<<
-ARG NEURO_CARGO_FLAGS="--no-default-features --features acp-bridge,agent-runtime,channel-acp-server,channel-discord,channel-email,channel-filesystem,channel-lark,channel-matrix,channel-telegram,channel-webhook,gateway,observability-prometheus,schema-export,whatsapp-web"
+ARG NEURO_CARGO_FLAGS="--no-default-features --features acp-bridge,agent-runtime,channel-acp-server,channel-discord,channel-email,channel-filesystem,channel-git,channel-lark,channel-matrix,channel-telegram,channel-webhook,gateway,observability-prometheus,plugins-wasm-cranelift,schema-export,tool-claude-code,tool-claude-code-runner,tool-codex-cli,tool-composio,tool-gemini-cli,tool-google-workspace,tool-jira,tool-linkedin,tool-microsoft365,tool-notion,tool-opencode-cli,tool-project-intel,tools-external,whatsapp-web"
 # >>> end generated:docker-features-arg <<<
+
+# No `.git` in the build context (`.dockerignore`); the commit is passed in here.
+ARG NEURO_BUILD_ID=""
+ENV NEURO_BUILD_ID=${NEURO_BUILD_ID}
 
 # Install build dependencies. g++ is required by inkjet (zerocode's syntax
 # highlighter) to compile its tree-sitter grammars; the slim base ships cc but
@@ -77,6 +81,12 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 
 # 1. Copy manifests to cache dependencies
 COPY Cargo.toml Cargo.lock ./
+# Root path patches need their genuine source during dependency prefetch.
+COPY vendor/ vendor/
+# The optional WASM plugin host generates bindings from the repository-owned
+# WIT contract during compilation. Keep this before the dependency prefetch so
+# plugin-enabled builds have the same ABI input in both builder invocations.
+COPY wit/ wit/
 # Copy every workspace-member manifest in one glob — adding or removing a crate
 # no longer requires editing this file.  --parents preserves the
 # crates/<name>/Cargo.toml directory structure.
@@ -87,10 +97,13 @@ COPY --parents crates/*/Cargo.toml ./
 # `neuro_macros::Configurable` unresolved. Copy its real source now so the
 # proc-macro is built from the genuine implementation during the pre-fetch.
 COPY --parents crates/neuro-macros/src/ ./
-# Nested workspace members (e.g. plugin test fixtures) are not matched by the
-# single-level crates/*/Cargo.toml glob above, so copy their manifests
-# explicitly to keep workspace manifest parsing intact during the pre-fetch.
-COPY --parents crates/neuro-plugins/tests/fixtures/channel-fixture/Cargo.toml ./
+# Nested workspace members (test fixture crates) are not matched by the
+# single-level crates/*/Cargo.toml glob above, so match them with their own
+# glob to keep workspace manifest parsing intact during the pre-fetch. A glob
+# rather than explicit paths means adding a fixture member does not require
+# editing this file — cargo fails the workspace load if any member manifest is
+# missing, and every such member lives at crates/*/tests/fixtures/*/.
+COPY --parents crates/*/tests/fixtures/*/Cargo.toml ./
 # apps/tauri: .dockerignore whitelists only Cargo.toml; src and build.rs are stubbed below.
 COPY apps/tauri/Cargo.toml apps/tauri/Cargo.toml
 # apps/zerocode: TUI app not shipped in the server image; copy only its manifest
@@ -98,6 +111,9 @@ COPY apps/tauri/Cargo.toml apps/tauri/Cargo.toml
 # below. Its real build.rs reads web/src/contexts/themes.json and would panic in
 # this pre-fetch stage, so it is stubbed exactly like apps/tauri.
 COPY apps/zerocode/Cargo.toml apps/zerocode/Cargo.toml
+# apps/zerorelay: workspace member with lib+bin targets; not shipped in the
+# server image, but Cargo must be able to load its manifest during pre-fetch.
+COPY apps/zerorelay/Cargo.toml apps/zerorelay/Cargo.toml
 # tools/fill-translations and xtask are dev/build tools; copy manifests only so
 # Cargo can resolve the workspace, then stub their entry points so the
 # dependency pre-fetch step succeeds without building them into the image.
@@ -107,7 +123,7 @@ COPY xtask/Cargo.toml xtask/Cargo.toml
 # `src/bin/neuro-acp-bridge.rs` is required because the `acp-bridge` feature
 # is in the root crate's default set; cargo selects the bin target during the
 # pre-fetch build even with only the workspace lib stubbed.
-RUN mkdir -p src src/bin benches apps/tauri/src apps/zerocode/src tools/fill-translations/src xtask/src/bin \
+RUN mkdir -p src src/bin benches apps/tauri/src apps/zerocode/src apps/zerorelay/src tools/fill-translations/src xtask/src/bin \
     && echo "fn main() {}" > src/main.rs \
     && echo "" > src/lib.rs \
     && echo "fn main() {}" > src/bin/neuro-acp-bridge.rs \
@@ -116,6 +132,8 @@ RUN mkdir -p src src/bin benches apps/tauri/src apps/zerocode/src tools/fill-tra
     && echo "fn main() {}" > apps/tauri/build.rs \
     && echo "fn main() {}" > apps/zerocode/src/main.rs \
     && echo "fn main() {}" > apps/zerocode/build.rs \
+    && echo "fn main() {}" > apps/zerorelay/src/main.rs \
+    && echo "" > apps/zerorelay/src/lib.rs \
     && echo "fn main() {}" > tools/fill-translations/src/main.rs \
     && echo "" > xtask/src/lib.rs \
     && echo "fn main() {}" > xtask/src/bin/mdbook.rs \
@@ -123,9 +141,11 @@ RUN mkdir -p src src/bin benches apps/tauri/src apps/zerocode/src tools/fill-tra
     && echo "fn main() {}" > xtask/src/bin/web.rs \
     && mkdir -p crates/neuro-hardware/examples \
     && echo "fn main() {}" > crates/neuro-hardware/examples/esp32_sim.rs \
+    && mkdir -p crates/neuro-plugins/examples \
+    && echo "fn main() {}" > crates/neuro-plugins/examples/sign_manifest.rs \
     && for d in crates/*/; do [ "$d" = "crates/neuro-macros/" ] && continue; mkdir -p "${d}src" && printf '' > "${d}src/lib.rs"; done \
-    && mkdir -p crates/neuro-plugins/tests/fixtures/channel-fixture/src \
-    && printf '' > crates/neuro-plugins/tests/fixtures/channel-fixture/src/lib.rs
+    && for d in crates/*/tests/fixtures/*/; do [ -f "${d}Cargo.toml" ] || continue; mkdir -p "${d}src" && printf '' > "${d}src/lib.rs"; done \
+    && printf 'fn main() {}' > crates/neuro-log/tests/fixtures/attribution-macro-consumer/src/main.rs
 RUN --mount=type=cache,id=neuro-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=neuro-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=neuro-target,target=/app/target,sharing=locked \
@@ -140,9 +160,9 @@ RUN --mount=type=cache,id=neuro-cargo-registry,target=/usr/local/cargo/registry,
       export RUST_TARGET=x86_64-unknown-linux-gnu; \
     fi && \
     if [ -n "$NEURO_CARGO_FLAGS" ]; then \
-      cargo build --release --locked --target "$RUST_TARGET" -p neurolabs -p zerocode $NEURO_CARGO_FLAGS; \
+      cargo build --release --locked --target "$RUST_TARGET" -p neuro -p zerocode $NEURO_CARGO_FLAGS; \
     else \
-      cargo build --release --locked --target "$RUST_TARGET" -p neurolabs -p zerocode; \
+      cargo build --release --locked --target "$RUST_TARGET" -p neuro -p zerocode; \
     fi
 RUN rm -rf src benches crates xtask tools/fill-translations
 
@@ -179,10 +199,9 @@ RUN --mount=type=cache,id=neuro-cargo-registry,target=/usr/local/cargo/registry,
     else \
       export RUST_TARGET=x86_64-unknown-linux-gnu STRIP=strip; \
     fi && \
-    rm -rf target/"$RUST_TARGET"/release/.fingerprint/neurolabs-* \
-           target/"$RUST_TARGET"/release/deps/neurolabs-* \
-           target/"$RUST_TARGET"/release/incremental/neurolabs-* \
-           target/"$RUST_TARGET"/release/.fingerprint/neuro-* \
+    rm -rf target/"$RUST_TARGET"/release/.fingerprint/neuro-* \
+           target/"$RUST_TARGET"/release/deps/neuro-* \
+           target/"$RUST_TARGET"/release/incremental/neuro-* \
            target/"$RUST_TARGET"/release/deps/neuro_* \
            target/"$RUST_TARGET"/release/incremental/neuro_* \
            target/"$RUST_TARGET"/release/.fingerprint/xtask-* \
@@ -196,9 +215,9 @@ RUN --mount=type=cache,id=neuro-cargo-registry,target=/usr/local/cargo/registry,
            target/release/.fingerprint/zerocode-* \
            target/release/build/zerocode-* && \
     if [ -n "$NEURO_CARGO_FLAGS" ]; then \
-      cargo build --release --locked --target "$RUST_TARGET" -p neurolabs -p zerocode $NEURO_CARGO_FLAGS; \
+      cargo build --release --locked --target "$RUST_TARGET" -p neuro -p zerocode $NEURO_CARGO_FLAGS; \
     else \
-      cargo build --release --locked --target "$RUST_TARGET" -p neurolabs -p zerocode; \
+      cargo build --release --locked --target "$RUST_TARGET" -p neuro -p zerocode; \
     fi && \
     cp target/"$RUST_TARGET"/release/neuro /app/neuro && \
     cp target/"$RUST_TARGET"/release/zerocode /app/zerocode && \
@@ -239,6 +258,7 @@ RUN apt-get update && apt-get install -y \
     ca-certificates \
     curl \
     vim-tiny \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge '20250419+deb13u1' \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /neuro-data /neuro-data

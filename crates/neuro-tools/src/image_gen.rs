@@ -1,14 +1,141 @@
+use crate::helpers::{domain_guard, response_body};
 use anyhow::Context;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use neuro_api::media::{MarkerKind, RenderedMarker};
 use neuro_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
 use neuro_config::policy::SecurityPolicy;
 use neuro_config::policy::ToolOperation;
 use neuro_config::providers::ModelProviders;
 use neuro_config::schema::ImageGenConfig;
+use reqwest::header::LOCATION;
 use serde_json::json;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+const FAL_RESPONSE_LIMIT_BYTES: usize = 1024 * 1024;
+const FAL_ERROR_LIMIT_BYTES: usize = 16 * 1024;
+const GENERATED_IMAGE_LIMIT_BYTES: usize = 20 * 1024 * 1024;
+const MAX_IMAGE_REDIRECTS: usize = 10;
+
+struct ValidatedImageTarget {
+    url: reqwest::Url,
+    host: String,
+    resolved_addrs: Vec<SocketAddr>,
+}
+
+fn parse_public_https_url(raw_url: &str) -> anyhow::Result<(reqwest::Url, String, u16)> {
+    let raw_url = raw_url.trim();
+    if raw_url.is_empty() || raw_url.chars().any(char::is_whitespace) {
+        anyhow::bail!("Generated image URL must be a non-empty URL without whitespace");
+    }
+
+    let mut url = reqwest::Url::parse(raw_url).context("Invalid generated image URL")?;
+    if url.scheme() != "https" {
+        anyhow::bail!("Generated image URL must use HTTPS");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        anyhow::bail!("Generated image URL userinfo is not allowed");
+    }
+
+    let request_host = url
+        .host_str()
+        .ok_or_else(|| anyhow::Error::msg("Generated image URL must include a host"))?;
+    if request_host.ends_with('.') {
+        anyhow::bail!("Generated image URL host must not end with a dot");
+    }
+    let host = domain_guard::normalize_domain(request_host)
+        .ok_or_else(|| anyhow::Error::msg("Generated image URL host is invalid"))?;
+    let ip_literal = host.parse::<IpAddr>().ok();
+    if domain_guard::is_private_or_local_host(&host) {
+        anyhow::bail!("Generated image URL targets a local or non-global host");
+    }
+    if ip_literal.is_some_and(domain_guard::is_cloud_metadata_ip) {
+        anyhow::bail!("Generated image URL targets a cloud metadata host");
+    }
+
+    // Request the host that was validated, not the raw spelling. Normalization
+    // can change the host (a leading dot is stripped), and the DNS pin applied
+    // by `generated_image_client_with_builder` is keyed on the normalized host.
+    // Without this, `resolve_to_addrs` never matches the request host and
+    // reqwest silently falls back to its own unvalidated lookup. IP-literal
+    // hosts are left alone: they carry no DNS pin, and `set_host` rejects the
+    // unbracketed IPv6 form that normalization produces.
+    if ip_literal.is_none() {
+        url.set_host(Some(&host))
+            .map_err(|_| anyhow::Error::msg("Generated image URL host is invalid"))?;
+    }
+
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| anyhow::Error::msg("Generated image URL must include a valid port"))?;
+    Ok((url, host, port))
+}
+
+async fn validate_image_target(
+    raw_url: &str,
+    nat64_prefixes: &[domain_guard::Nat64Prefix],
+) -> anyhow::Result<ValidatedImageTarget> {
+    let (url, host, port) = parse_public_https_url(raw_url)?;
+    let resolved_addrs = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .with_context(|| format!("Failed to resolve generated image host '{host}'"))?
+            .collect::<Vec<_>>()
+    };
+    let ips = resolved_addrs
+        .iter()
+        .map(|addr| addr.ip())
+        .collect::<Vec<_>>();
+    domain_guard::validate_resolved_ips_are_public(&host, &ips, nat64_prefixes)?;
+
+    Ok(ValidatedImageTarget {
+        url,
+        host,
+        resolved_addrs,
+    })
+}
+
+fn generated_image_client_with_builder(
+    target: &ValidatedImageTarget,
+    builder: reqwest::ClientBuilder,
+) -> anyhow::Result<reqwest::Client> {
+    let builder = builder
+        .timeout(std::time::Duration::from_secs(120))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    let builder = if target.host.parse::<IpAddr>().is_ok() {
+        builder
+    } else {
+        builder.resolve_to_addrs(&target.host, &target.resolved_addrs)
+    };
+    builder
+        .build()
+        .context("Failed to build generated image HTTP client")
+}
+
+fn generated_image_client(target: &ValidatedImageTarget) -> anyhow::Result<reqwest::Client> {
+    generated_image_client_with_builder(target, reqwest::Client::builder())
+}
+
+async fn prepare_generated_image_target(
+    raw_url: &str,
+    nat64_prefixes: &[domain_guard::Nat64Prefix],
+) -> anyhow::Result<(ValidatedImageTarget, reqwest::Client)> {
+    let target = validate_image_target(raw_url, nat64_prefixes).await?;
+    let client = generated_image_client(&target)?;
+    Ok((target, client))
+}
+
+fn resolve_redirect_url(current: &reqwest::Url, location: &str) -> anyhow::Result<reqwest::Url> {
+    current
+        .join(location)
+        .context("Invalid generated image redirect target")
+}
 
 /// Resolve the output filename stem (no extension) for a generated image.
 ///
@@ -45,9 +172,37 @@ fn format_image_tool_output(
          File: {path_display}\n\
          Size: {size_kb} KB\n\
          Model: {model}\n\
-         Prompt: {prompt}\n\
-         [IMAGE:{path_display}]",
+         Prompt: {prompt}",
     )
+}
+
+async fn read_fal_success_body(response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    let body = response_body::read_bounded(response, Some(FAL_RESPONSE_LIMIT_BYTES))
+        .await
+        .context("Failed to read fal.ai response")?;
+    if body.overflowed {
+        anyhow::bail!("fal.ai response exceeds the 1 MiB size limit");
+    }
+    Ok(body.bytes)
+}
+
+async fn read_fal_error_text(response: reqwest::Response) -> anyhow::Result<String> {
+    response_body::read_text(response, Some(FAL_ERROR_LIMIT_BYTES))
+        .await
+        .map(|(text, _)| text)
+}
+
+async fn read_generated_image_body(response: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+    let body = response_body::read_bounded(response, Some(GENERATED_IMAGE_LIMIT_BYTES))
+        .await
+        .context("Failed to read generated image bytes")?;
+    if body.overflowed {
+        anyhow::bail!(
+            "Generated image exceeds the {} MiB size limit",
+            GENERATED_IMAGE_LIMIT_BYTES / (1024 * 1024)
+        );
+    }
+    Ok(body.bytes)
 }
 
 /// Image generation backend credentials.
@@ -82,6 +237,7 @@ pub struct ImageGenTool {
     /// ephemeral-workspace warning. Mirrors
     /// [`super::file_write::FileWriteTool`]. See issue #4627.
     persistent_writes: bool,
+    nat64_prefixes: Vec<domain_guard::Nat64Prefix>,
 }
 
 impl ImageGenTool {
@@ -90,15 +246,16 @@ impl ImageGenTool {
         workspace_dir: PathBuf,
         default_model: String,
         api_key_env: String,
-    ) -> Self {
-        Self {
+        nat64_prefixes: Vec<String>,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_persistence(
             security,
             workspace_dir,
             default_model,
-            default_size: "1024x1024".into(),
-            credentials: ImageGenCredentials::Fal { api_key_env },
-            persistent_writes: true,
-        }
+            api_key_env,
+            true,
+            nat64_prefixes,
+        )
     }
 
     /// Construct with an explicit persistence flag derived from the active
@@ -110,15 +267,20 @@ impl ImageGenTool {
         default_model: String,
         api_key_env: String,
         persistent_writes: bool,
-    ) -> Self {
-        Self {
+        nat64_prefixes: Vec<String>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
             security,
             workspace_dir,
             default_model,
             default_size: "1024x1024".into(),
             credentials: ImageGenCredentials::Fal { api_key_env },
             persistent_writes,
-        }
+            nat64_prefixes: domain_guard::parse_nat64_prefixes(
+                &nat64_prefixes,
+                "security.nat64_prefixes",
+            )?,
+        })
     }
 
     /// Build from `[image_gen]` config, resolving provider credentials when set.
@@ -128,6 +290,7 @@ impl ImageGenTool {
         config: &ImageGenConfig,
         providers: &ModelProviders,
         persistent_writes: bool,
+        nat64_prefixes: Vec<String>,
     ) -> Result<Self, String> {
         let credentials = if !config.model_provider.is_empty() {
             let (api_base_url, api_key) =
@@ -149,15 +312,64 @@ impl ImageGenTool {
             default_size: config.default_size.clone(),
             credentials,
             persistent_writes,
+            nat64_prefixes: domain_guard::parse_nat64_prefixes(
+                &nat64_prefixes,
+                "security.nat64_prefixes",
+            )
+            .map_err(|e| e.to_string())?,
         })
     }
 
     /// Build a reusable HTTP client with reasonable timeouts.
-    fn http_client() -> reqwest::Client {
+    fn http_client() -> anyhow::Result<reqwest::Client> {
         reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(IMAGE_GEN_HTTP_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_default()
+            .context("Failed to build fal.ai HTTP client")
+    }
+
+    async fn download_generated_image(
+        image_url: &str,
+        nat64_prefixes: &[domain_guard::Nat64Prefix],
+    ) -> anyhow::Result<Vec<u8>> {
+        let mut current_url =
+            reqwest::Url::parse(image_url).context("Invalid generated image URL")?;
+
+        for redirect_count in 0..=MAX_IMAGE_REDIRECTS {
+            let (target, client) =
+                prepare_generated_image_target(current_url.as_str(), nat64_prefixes).await?;
+            let response = client
+                .get(target.url.clone())
+                .send()
+                .await
+                .context("Failed to download generated image")?;
+
+            if response.status().is_redirection() {
+                if redirect_count == MAX_IMAGE_REDIRECTS {
+                    anyhow::bail!("Too many generated image redirects (max {MAX_IMAGE_REDIRECTS})");
+                }
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .ok_or_else(|| anyhow::Error::msg("Generated image redirect omitted Location"))?
+                    .to_str()
+                    .context("Generated image redirect Location is not valid text")?;
+                current_url = resolve_redirect_url(&target.url, location)?;
+                continue;
+            }
+
+            if !response.status().is_success() {
+                anyhow::bail!(
+                    "Generated image download failed with HTTP {}",
+                    response.status()
+                );
+            }
+
+            return read_generated_image_body(response).await;
+        }
+
+        anyhow::bail!("Generated image redirect limit exceeded")
     }
 
     /// Read an API key from the environment.
@@ -272,7 +484,7 @@ impl ImageGenTool {
         size: &str,
         safe_name: &str,
     ) -> anyhow::Result<ToolResult> {
-        let client = Self::http_client();
+        let client = Self::http_client()?;
         let url = openai_images_generations_url(api_base_url);
 
         let body = json!({
@@ -308,7 +520,7 @@ impl ImageGenTool {
             .await
             .context("Failed to parse image generation response as JSON")?;
 
-        let bytes = match decode_openai_image_bytes(&client, &resp_json).await {
+        let bytes = match decode_openai_image_bytes(&resp_json, &self.nat64_prefixes).await {
             Ok(b) => b,
             Err(err) => {
                 return Ok(ToolResult {
@@ -331,7 +543,8 @@ impl ImageGenTool {
         size: &str,
         safe_name: &str,
     ) -> anyhow::Result<ToolResult> {
-        let client = Self::http_client();
+        // ── Call fal.ai ────────────────────────────────────────────
+        let client = Self::http_client()?;
         let url = format!("https://fal.run/{model}");
 
         let body = json!({
@@ -351,7 +564,7 @@ impl ImageGenTool {
 
         let status = resp.status();
         if !status.is_success() {
-            let body_text = resp.text().await.unwrap_or_default();
+            let body_text = read_fal_error_text(resp).await.unwrap_or_default();
             return Ok(ToolResult {
                 success: false,
                 output: ToolOutput::default(),
@@ -359,10 +572,9 @@ impl ImageGenTool {
             });
         }
 
-        let resp_json: serde_json::Value = resp
-            .json()
-            .await
-            .context("Failed to parse fal.ai response as JSON")?;
+        let fal_body = read_fal_success_body(resp).await?;
+        let resp_json: serde_json::Value =
+            serde_json::from_slice(&fal_body).context("Failed to parse fal.ai response as JSON")?;
 
         let image_url = resp_json
             .pointer("/images/0/url")
@@ -377,27 +589,17 @@ impl ImageGenTool {
                 anyhow::Error::msg("No image URL in fal.ai response")
             })?;
 
-        let img_resp = client
-            .get(image_url)
-            .send()
-            .await
-            .context("Failed to download generated image")?;
-
-        if !img_resp.status().is_success() {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!(
-                    "Failed to download image from {image_url} ({})",
-                    img_resp.status()
-                )),
-            });
-        }
-
-        let bytes = img_resp
-            .bytes()
-            .await
-            .context("Failed to read image bytes")?;
+        // ── Download image ─────────────────────────────────────────
+        let bytes = match Self::download_generated_image(image_url, &self.nat64_prefixes).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Ok(ToolResult {
+                    success: false,
+                    output: ToolOutput::default(),
+                    error: Some(error.to_string()),
+                });
+            }
+        };
 
         self.save_image_bytes(&bytes, safe_name, model, prompt)
             .await
@@ -424,11 +626,18 @@ impl ImageGenTool {
         let path_display = output_path.display().to_string();
         let output = format_image_tool_output(&path_display, size_kb, model, prompt);
 
+        // The generated image is declared as an attachment; the body keeps
+        // the durable File: line instead of marker syntax (which is text
+        // under the attachment-identity contract and would never promote).
         Ok(ToolResult {
             success: true,
             output: output.into(),
             error: None,
-        })
+        }
+        .with_attachment(RenderedMarker {
+            target: path_display,
+            kind: MarkerKind::Image,
+        }))
     }
 }
 
@@ -456,7 +665,7 @@ pub async fn generate_avatar_jpeg(
     let model = config.default_model.clone();
     let size = square_size(&config.default_size);
 
-    let client = ImageGenTool::http_client();
+    let client = ImageGenTool::http_client()?;
     let url = openai_images_generations_url(&api_base_url);
     let body = json!({ "model": model, "prompt": prompt, "n": 1, "size": size });
 
@@ -479,7 +688,7 @@ pub async fn generate_avatar_jpeg(
         .json()
         .await
         .context("Failed to parse image generation response as JSON")?;
-    let bytes = decode_openai_image_bytes(&client, &resp_json).await?;
+    let bytes = decode_openai_image_bytes(&resp_json, &[]).await?;
     encode_square_jpeg(&bytes)
 }
 
@@ -620,8 +829,8 @@ fn validate_openai_size(size: &str) -> Result<(), String> {
 }
 
 async fn decode_openai_image_bytes(
-    client: &reqwest::Client,
     resp_json: &serde_json::Value,
+    nat64_prefixes: &[domain_guard::Nat64Prefix],
 ) -> anyhow::Result<Vec<u8>> {
     if let Some(b64) = resp_json
         .pointer("/data/0/b64_json")
@@ -633,18 +842,10 @@ async fn decode_openai_image_bytes(
     }
 
     if let Some(url) = resp_json.pointer("/data/0/url").and_then(|v| v.as_str()) {
-        let img_resp = client
-            .get(url)
-            .send()
-            .await
-            .with_context(|| format!("Failed to download image from {url}"))?;
-        if !img_resp.status().is_success() {
-            anyhow::bail!(
-                "Failed to download image from {url} ({})",
-                img_resp.status()
-            );
-        }
-        return Ok(img_resp.bytes().await?.to_vec());
+        // The URL comes from the provider's response body, so it gets the same
+        // SSRF-hardened fetch as the fal.ai path (public HTTPS only, pinned DNS,
+        // validated redirects, bounded body).
+        return ImageGenTool::download_generated_image(url, nat64_prefixes).await;
     }
 
     ::neuro_log::record!(
@@ -700,12 +901,19 @@ impl Tool for ImageGenTool {
             });
         }
 
-        let mut result = self.generate(args).await?;
-        if !self.persistent_writes && result.success {
-            result.output = with_ephemeral_workspace_warning(&result.output).into();
-        }
-        Ok(result)
+        let result = self.generate(args).await?;
+        Ok(warn_if_ephemeral(self.persistent_writes, result))
     }
+}
+
+/// A generated image saved to an ephemeral workspace never reaches the host
+/// and is lost at session end; warn loudly on success. The warning rewrites
+/// the text only: the declared image attachment must survive it.
+fn warn_if_ephemeral(persistent_writes: bool, mut result: ToolResult) -> ToolResult {
+    if !persistent_writes && result.success {
+        result.output.map_text(with_ephemeral_workspace_warning);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -713,6 +921,57 @@ mod tests {
     use super::*;
     use neuro_config::autonomy::AutonomyLevel;
     use neuro_config::policy::SecurityPolicy;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn held_open_chunked_response(
+        byte_count: usize,
+    ) -> (
+        reqwest::Response,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+
+        let server = neuro_spawn::spawn!(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut remaining = byte_count;
+            while remaining > 0 {
+                let chunk_len = remaining.min(chunk.len());
+                stream
+                    .write_all(format!("{chunk_len:x}\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                stream.write_all(&chunk[..chunk_len]).await.unwrap();
+                stream.write_all(b"\r\n").await.unwrap();
+                remaining -= chunk_len;
+            }
+            let _ = release_rx.await;
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+        });
+
+        (
+            reqwest::get(format!("http://{addr}")).await.unwrap(),
+            release_tx,
+            server,
+        )
+    }
+
+    async fn finish_held_open_response(
+        release: tokio::sync::oneshot::Sender<()>,
+        server: tokio::task::JoinHandle<()>,
+    ) {
+        let _ = release.send(());
+        server.await.unwrap();
+    }
 
     fn test_security() -> Arc<SecurityPolicy> {
         Arc::new(SecurityPolicy {
@@ -728,7 +987,225 @@ mod tests {
             std::env::temp_dir(),
             "fal-ai/flux/schnell".into(),
             "FAL_API_KEY".into(),
+            Vec::new(),
         )
+        .unwrap()
+    }
+
+    #[test]
+    fn generated_image_target_rejects_private_and_userinfo_urls() {
+        for url in [
+            "https://127.0.0.1/image.png",
+            "https://169.254.169.254/latest/meta-data",
+            "https://user@example.com/image.png",
+        ] {
+            assert!(parse_public_https_url(url).is_err(), "accepted {url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn generated_image_redirect_to_private_target_is_rejected() {
+        let current = reqwest::Url::parse("https://cdn.example.com/image.png").unwrap();
+        let redirect = resolve_redirect_url(&current, "https://127.0.0.1/private.png").unwrap();
+
+        assert!(
+            prepare_generated_image_target(redirect.as_str(), &[])
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn generated_image_target_requires_https() {
+        assert!(parse_public_https_url("http://example.com/image.png").is_err());
+        assert!(parse_public_https_url("https://example.com/image.png").is_ok());
+    }
+
+    #[test]
+    fn generated_image_target_rejects_trailing_dot_host() {
+        assert!(parse_public_https_url("https://example.com./image.png").is_err());
+    }
+
+    /// The returned URL must carry the host that was actually validated, not
+    /// the raw spelling. `normalize_domain` strips a leading dot, so
+    /// `https://.example.com/` validates and pins `example.com` while the raw
+    /// URL still asks for `.example.com`. The pin is keyed on the normalized
+    /// host, so a mismatch means `resolve_to_addrs` never matches and reqwest
+    /// performs its own unvalidated lookup for the request host.
+    #[test]
+    fn generated_image_target_url_host_matches_the_validated_host() {
+        let (url, host, _port) = parse_public_https_url("https://.example.com/img.png")
+            .expect("leading-dot host normalizes to a public host");
+
+        assert_eq!(host, "example.com", "host must normalize");
+        assert_eq!(
+            url.host_str(),
+            Some(host.as_str()),
+            "returned URL must request the validated host, otherwise the DNS \
+             pin keyed on '{host}' never matches and reqwest re-resolves \
+             '{:?}' unvalidated",
+            url.host_str()
+        );
+    }
+
+    #[tokio::test]
+    async fn generated_image_target_accepts_public_ipv6_literal_without_dns() {
+        let (target, _client) =
+            prepare_generated_image_target("https://[2606:4700:4700::1111]/image.png", &[])
+                .await
+                .unwrap();
+        let expected_ip = "2606:4700:4700::1111".parse::<IpAddr>().unwrap();
+
+        assert_eq!(target.host, expected_ip.to_string());
+        assert_eq!(
+            target.resolved_addrs,
+            vec![SocketAddr::new(expected_ip, 443)]
+        );
+    }
+
+    #[tokio::test]
+    async fn generated_image_client_clears_proxy_configuration() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let direct_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap();
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let direct_task = neuro_spawn::spawn!(async move {
+            let (mut stream, _) = direct_listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndirect",
+                )
+                .await
+                .unwrap();
+        });
+        let proxy_task = neuro_spawn::spawn!(async move {
+            let (mut stream, _) = proxy_listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nproxy",
+                )
+                .await
+                .unwrap();
+        });
+
+        let target = ValidatedImageTarget {
+            url: reqwest::Url::parse(&format!("http://image.test:{}/", direct_addr.port()))
+                .unwrap(),
+            host: "image.test".to_string(),
+            resolved_addrs: vec![direct_addr],
+        };
+        let proxy = reqwest::Proxy::http(format!("http://{proxy_addr}")).unwrap();
+        let proxied_response = reqwest::Client::builder()
+            .proxy(proxy.clone())
+            .resolve_to_addrs(&target.host, &target.resolved_addrs)
+            .build()
+            .unwrap()
+            .get(target.url.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(proxied_response.text().await.unwrap(), "proxy");
+        proxy_task.await.unwrap();
+
+        let direct_response =
+            generated_image_client_with_builder(&target, reqwest::Client::builder().proxy(proxy))
+                .unwrap()
+                .get(target.url.clone())
+                .send()
+                .await
+                .unwrap();
+
+        assert_eq!(direct_response.text().await.unwrap(), "direct");
+        direct_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn generated_image_body_rejects_oversized_chunked_response() {
+        let (response, release, server) =
+            held_open_chunked_response(GENERATED_IMAGE_LIMIT_BYTES + 1).await;
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_generated_image_body(response),
+        )
+        .await;
+        finish_held_open_response(release, server).await;
+        let error = result
+            .expect("generated image reader waited for EOF after crossing its limit")
+            .unwrap_err();
+
+        assert!(error.to_string().contains("20 MiB size limit"));
+    }
+
+    #[tokio::test]
+    async fn fal_success_body_rejects_oversized_chunked_response() {
+        let (response, release, server) =
+            held_open_chunked_response(FAL_RESPONSE_LIMIT_BYTES + 1).await;
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_fal_success_body(response),
+        )
+        .await;
+        finish_held_open_response(release, server).await;
+        let error = result
+            .expect("fal.ai success reader waited for EOF after crossing its limit")
+            .unwrap_err();
+
+        assert!(error.to_string().contains("1 MiB size limit"));
+    }
+
+    #[tokio::test]
+    async fn fal_error_body_is_bounded_during_streaming() {
+        let (response, release, server) =
+            held_open_chunked_response(FAL_ERROR_LIMIT_BYTES + 1).await;
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_fal_error_text(response),
+        )
+        .await;
+        finish_held_open_response(release, server).await;
+        let body = result
+            .expect("fal.ai error reader waited for EOF after crossing its limit")
+            .unwrap();
+
+        assert_eq!(body.len(), FAL_ERROR_LIMIT_BYTES);
+        assert!(body.bytes().all(|byte| byte == b'x'));
+    }
+
+    #[tokio::test]
+    async fn fal_client_does_not_follow_redirects() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = neuro_spawn::spawn!(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/unchecked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+
+        let response = ImageGenTool::http_client()
+            .unwrap()
+            .get(format!("http://{addr}/start"))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        server.await.unwrap();
     }
 
     #[test]
@@ -813,7 +1290,9 @@ mod tests {
             std::env::temp_dir(),
             "fal-ai/flux/schnell".into(),
             "FAL_API_KEY_TEST_IMAGE_GEN".into(),
-        );
+            Vec::new(),
+        )
+        .unwrap();
         let result = tool
             .execute(json!({"prompt": "a sunset over the ocean"}))
             .await
@@ -843,7 +1322,9 @@ mod tests {
             std::env::temp_dir(),
             "fal-ai/flux/schnell".into(),
             "FAL_API_KEY_TEST_SIZE".into(),
-        );
+            Vec::new(),
+        )
+        .unwrap();
         let result = tool
             .execute(json!({"prompt": "test", "size": "invalid_size"}))
             .await
@@ -867,7 +1348,9 @@ mod tests {
             std::env::temp_dir(),
             "fal-ai/flux/schnell".into(),
             "FAL_API_KEY".into(),
-        );
+            Vec::new(),
+        )
+        .unwrap();
         let result = tool.execute(json!({"prompt": "test image"})).await.unwrap();
         assert!(!result.success);
         let err = result.error.as_deref().unwrap();
@@ -887,7 +1370,9 @@ mod tests {
             std::env::temp_dir(),
             "fal-ai/flux/schnell".into(),
             "FAL_API_KEY_TEST_MODEL".into(),
-        );
+            Vec::new(),
+        )
+        .unwrap();
         let result = tool
             .execute(json!({"prompt": "test", "model": "../../evil-endpoint"}))
             .await
@@ -953,7 +1438,41 @@ mod tests {
     }
 
     #[test]
-    fn image_output_emits_matching_file_line_and_image_marker() {
+    fn ephemeral_warning_keeps_the_declared_attachment() {
+        let marker = RenderedMarker {
+            target: "/ws/images/generated_image_42.png".into(),
+            kind: MarkerKind::Image,
+        };
+        let generated = ToolResult {
+            success: true,
+            output: "File: /ws/images/generated_image_42.png".into(),
+            error: None,
+        }
+        .with_attachment(marker.clone());
+
+        let warned = warn_if_ephemeral(false, generated.clone());
+        assert!(
+            warned.output.contains("EPHEMERAL WORKSPACE"),
+            "ephemeral warning must be present, got: {}",
+            warned.output
+        );
+        assert!(
+            warned
+                .output
+                .contains("File: /ws/images/generated_image_42.png")
+        );
+        assert_eq!(warned.output.attachments(), std::slice::from_ref(&marker));
+
+        let persistent = warn_if_ephemeral(true, generated);
+        assert!(!persistent.output.contains("EPHEMERAL WORKSPACE"));
+        assert_eq!(
+            persistent.output.attachments(),
+            std::slice::from_ref(&marker)
+        );
+    }
+
+    #[test]
+    fn image_output_carries_file_line_and_no_inline_marker() {
         let path = "/ws/images/generated_image_42.png";
         let out = format_image_tool_output(path, 12, "nanobanana-image", "a cat");
         assert!(
@@ -961,8 +1480,8 @@ mod tests {
             "output must carry a durable File: line: {out}"
         );
         assert!(
-            out.contains(&format!("[IMAGE:{path}]")),
-            "output must carry a matching [IMAGE:<path>] marker: {out}"
+            !out.contains("[IMAGE:"),
+            "the body must not carry marker syntax: {out}"
         );
     }
 

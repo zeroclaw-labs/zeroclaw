@@ -13,7 +13,7 @@ import { t } from '@/lib/i18n';
  */
 
 /** Canonical command name (without the leading slash). */
-export type CommandName = 'help' | 'clear' | 'new' | 'model' | 'mcp';
+export type CommandName = 'help' | 'clear' | 'new' | 'model' | 'mcp' | 'upload';
 
 export interface CommandSpec {
   /** Command name without the leading slash, e.g. `help`. */
@@ -34,6 +34,7 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: 'new', usage: '/new', descriptionKey: 'agent.cmd_help_new' },
   { name: 'model', usage: '/model [name]', descriptionKey: 'agent.cmd_help_model' },
   { name: 'mcp', usage: '/mcp [name]', descriptionKey: 'agent.cmd_help_mcp' },
+  { name: 'upload', usage: '/upload', descriptionKey: 'agent.cmd_help_upload' },
 ] as const;
 
 export interface ParsedCommand {

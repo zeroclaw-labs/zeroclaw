@@ -703,6 +703,7 @@ mod tests {
         SopRun {
             run_id: run_id.into(),
             sop_name: sop_name.into(),
+            initiating_agent: None,
             trigger_event: make_event(),
             frame_marker_id: format!("marker-{run_id}"),
             status,
@@ -710,11 +711,14 @@ mod tests {
             total_steps,
             started_at: started,
             completed_at: Some(completed),
+            failure_reason: None,
             step_results,
             waiting_since: None,
             llm_calls_saved: 0,
             revision: 0,
             revision_base: 0,
+            decided_mode: None,
+            decisions: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1275,6 +1279,7 @@ mod tests {
         let run = SopRun {
             run_id: "r1".into(),
             sop_name: "test-sop".into(),
+            initiating_agent: None,
             trigger_event: make_event(),
             frame_marker_id: "marker-r1".into(),
             status: SopRunStatus::Running,
@@ -1282,11 +1287,14 @@ mod tests {
             total_steps: 3,
             started_at: "2026-02-19T12:00:00Z".into(),
             completed_at: None,
+            failure_reason: None,
             step_results: vec![],
             waiting_since: None,
             llm_calls_saved: 0,
             revision: 0,
             revision_base: 0,
+            decided_mode: None,
+            decisions: std::collections::BTreeMap::new(),
         };
         audit.log_run_start(&run).await.unwrap();
 
@@ -1386,6 +1394,7 @@ mod tests {
         let running_run = SopRun {
             run_id: "r1".into(),
             sop_name: "test-sop".into(),
+            initiating_agent: None,
             trigger_event: make_event(),
             frame_marker_id: "marker-r1".into(),
             status: SopRunStatus::Running,
@@ -1393,11 +1402,14 @@ mod tests {
             total_steps: 3,
             started_at: "2026-02-19T12:00:00Z".into(),
             completed_at: None,
+            failure_reason: None,
             step_results: vec![],
             waiting_since: None,
             llm_calls_saved: 0,
             revision: 0,
             revision_base: 0,
+            decided_mode: None,
+            decisions: std::collections::BTreeMap::new(),
         };
         audit.log_run_start(&running_run).await.unwrap();
 

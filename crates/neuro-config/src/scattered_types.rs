@@ -62,6 +62,38 @@ impl ThinkingLevel {
 
 pub use neuro_api::model_provider::{MAX_BUDGET_TOKENS, MIN_BUDGET_TOKENS, NativeThinkingParams};
 
+/// User-facing control for Anthropic's `thinking.display` beta
+/// (`thinking-display-updates-2026-08-18`), which shapes how thinking blocks
+/// come back: omitted, as progress updates, or summarized. `Off` (the default)
+/// leaves the field out of requests entirely, matching pre-beta behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingDisplayMode {
+    #[default]
+    Off,
+    Omitted,
+    Updates,
+    Summarized,
+}
+
+impl HasPropKind for ThinkingDisplayMode {
+    const PROP_KIND: PropKind = PropKind::Enum;
+}
+
+impl ThinkingDisplayMode {
+    /// Map to the wire-level `ThinkingDisplay`. `Off` maps to `None` so
+    /// requests with the default setting carry no `display` key at all.
+    pub fn to_display(self) -> Option<neuro_api::model_provider::ThinkingDisplay> {
+        match self {
+            Self::Off => None,
+            Self::Omitted => Some(neuro_api::model_provider::ThinkingDisplay::Omitted),
+            Self::Updates => Some(neuro_api::model_provider::ThinkingDisplay::Updates),
+            Self::Summarized => Some(neuro_api::model_provider::ThinkingDisplay::Summarized),
+        }
+    }
+}
+
 /// Configuration for thinking/reasoning level control.
 #[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
@@ -74,6 +106,10 @@ pub struct ThinkingConfig {
     pub native_thinking: bool,
     #[serde(default)]
     pub budget_tokens: HashMap<String, u32>,
+    /// Anthropic `thinking.display` beta control. Only meaningful when
+    /// `native_thinking` is enabled and the provider is Anthropic.
+    #[serde(default)]
+    pub display: ThinkingDisplayMode,
 }
 
 impl Default for ThinkingConfig {
@@ -82,6 +118,7 @@ impl Default for ThinkingConfig {
             default_level: ThinkingLevel::Medium,
             native_thinking: false,
             budget_tokens: HashMap::new(),
+            display: ThinkingDisplayMode::Off,
         }
     }
 }
@@ -179,6 +216,40 @@ impl Default for AutoClassifyConfig {
     }
 }
 
+/// Whether an effort-routed turn may leave the configured local route.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CloudEscalationPolicy {
+    /// Keep every automatically classified turn on the local route.
+    #[default]
+    Never,
+    /// Send complex turns to the configured cloud route.
+    Auto,
+}
+
+impl HasPropKind for CloudEscalationPolicy {
+    const PROP_KIND: PropKind = PropKind::Enum;
+}
+
+/// Opt-in deterministic local/cloud routing for one runtime profile.
+///
+/// The hints reference existing `[[model_routes]]` entries; provider
+/// credentials, models, and reliability remain owned by those entries and
+/// their provider profiles.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "agent.effort_routing"]
+pub struct EffortRoutingConfig {
+    /// Exact `[[model_routes]].hint` used for simple and standard turns.
+    pub local_hint: String,
+    /// Exact `[[model_routes]].hint` eligible for complex turns.
+    pub cloud_hint: String,
+    /// Whether complex turns may select `cloud_hint`; defaults to `never`.
+    #[serde(default)]
+    pub cloud_escalation: CloudEscalationPolicy,
+}
+
 fn default_min_quality_score() -> f64 {
     0.5
 }
@@ -209,7 +280,7 @@ impl Default for EvalConfig {
 }
 
 fn default_eval_suite_dir() -> String {
-    "evals".to_string()
+    "evals/regression".to_string()
 }
 fn default_eval_mode() -> String {
     "replay".to_string()
@@ -223,6 +294,9 @@ fn default_eval_mode() -> String {
 #[prefix = "eval"]
 pub struct EvalHarnessConfig {
     /// Default directory of `*.json` trace fixtures used when `--suite` is omitted.
+    /// Defaults to `evals/regression`, the CI-gating suite. Planned sibling suites
+    /// `evals/capability/` (tracked, non-gating) and `evals/live/` (real-provider,
+    /// never in CI) live alongside it.
     #[serde(default = "default_eval_suite_dir")]
     pub suite_dir: String,
     /// Default execution mode (`replay` or `live`) used when `--mode` is omitted.

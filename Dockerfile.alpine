@@ -1,0 +1,182 @@
+# syntax=docker/dockerfile:1.7-labs
+
+# >>> generated:base-arg-node-alpine from dev/ci/container-base-images.toml by `cargo generate installers` - do not edit <<<
+ARG NEURO_BASE_NODE_ALPINE=node:24-alpine3.23@sha256:e44c87c7dd212720eb00469aeac89504ca2be77b8f0d6dbffb30665d5fcc59e1
+# >>> end generated:base-arg-node-alpine <<<
+# >>> generated:base-arg-rust-alpine from dev/ci/container-base-images.toml by `cargo generate installers` - do not edit <<<
+ARG NEURO_BASE_RUST_ALPINE=rust:1.98-alpine3.23@sha256:94a43bda4fd9b71fa3a74621c0982a646f83c7d1a3ba52bb4b7ddfd76d4dca93
+# >>> end generated:base-arg-rust-alpine <<<
+# >>> generated:base-arg-alpine from dev/ci/container-base-images.toml by `cargo generate installers` - do not edit <<<
+ARG NEURO_BASE_ALPINE=alpine:3.23@sha256:85fe1e81d6758c208f3e1eed4338a1997e19d4be002d4dd32d3100c9a8c010a0
+# >>> end generated:base-arg-alpine <<<
+
+FROM --platform=$BUILDPLATFORM ${NEURO_BASE_NODE_ALPINE} AS web-node
+
+FROM --platform=$BUILDPLATFORM ${NEURO_BASE_RUST_ALPINE} AS web-builder
+WORKDIR /app
+COPY --from=web-node /usr/local/bin/node /usr/local/bin/node
+COPY --from=web-node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN apk add --no-cache g++ pkgconfig \
+    && ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+COPY web/package.json web/package-lock.json web/
+RUN cd web && npm ci --ignore-scripts
+COPY . .
+RUN mkdir -p apps/tauri/src \
+    && echo "fn main() {}" > apps/tauri/src/main.rs \
+    && echo "fn main() {}" > apps/tauri/build.rs
+RUN --mount=type=cache,id=neuro-cargo-registry-alpine,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=neuro-cargo-git-alpine,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=neuro-web-target-alpine,target=/app/target,sharing=locked \
+    cargo web build
+
+FROM --platform=$BUILDPLATFORM ${NEURO_BASE_RUST_ALPINE} AS builder
+
+WORKDIR /app
+ARG TARGETARCH
+ARG CARGO_ZIGBUILD_VERSION=0.23.0
+# >>> generated:docker-features-arg by `cargo generate installers` - do not edit <<<
+ARG NEURO_CARGO_FLAGS="--no-default-features --features acp-bridge,agent-runtime,channel-acp-server,channel-discord,channel-email,channel-filesystem,channel-git,channel-lark,channel-matrix,channel-telegram,channel-webhook,gateway,observability-prometheus,plugins-wasm-cranelift,schema-export,tool-claude-code,tool-claude-code-runner,tool-codex-cli,tool-composio,tool-gemini-cli,tool-google-workspace,tool-jira,tool-linkedin,tool-microsoft365,tool-notion,tool-opencode-cli,tool-project-intel,tools-external,whatsapp-web"
+# >>> end generated:docker-features-arg <<<
+
+# No `.git` in the build context (`.dockerignore`); the commit is passed in here.
+ARG NEURO_BUILD_ID=""
+ENV NEURO_BUILD_ID=${NEURO_BUILD_ID}
+
+RUN apk add --no-cache build-base perl pkgconfig zig \
+    && cargo install --locked --version "$CARGO_ZIGBUILD_VERSION" cargo-zigbuild
+
+COPY Cargo.toml Cargo.lock ./
+# Root path patches need their genuine source during dependency prefetch.
+COPY vendor/ vendor/
+# The optional WASM plugin host generates bindings from the repository-owned
+# WIT contract during compilation. Keep it in this persistent builder before
+# both the dependency prefetch and the real source build.
+COPY wit/ wit/
+COPY --parents crates/*/Cargo.toml ./
+COPY --parents crates/*/tests/fixtures/*/Cargo.toml ./
+COPY --parents crates/neuro-macros/src/ ./
+COPY apps/tauri/Cargo.toml apps/tauri/Cargo.toml
+COPY apps/zerocode/Cargo.toml apps/zerocode/Cargo.toml
+# apps/zerorelay: workspace member with lib+bin targets; not shipped in the
+# server image, but Cargo must be able to load its manifest during pre-fetch.
+COPY apps/zerorelay/Cargo.toml apps/zerorelay/Cargo.toml
+COPY tools/fill-translations/Cargo.toml tools/fill-translations/Cargo.toml
+COPY xtask/Cargo.toml xtask/Cargo.toml
+RUN mkdir -p src src/bin benches apps/tauri/src apps/zerocode/src apps/zerorelay/src tools/fill-translations/src xtask/src/bin \
+    && echo "fn main() {}" > src/main.rs \
+    && echo "" > src/lib.rs \
+    && echo "fn main() {}" > src/bin/neuro-acp-bridge.rs \
+    && echo "fn main() {}" > benches/agent_benchmarks.rs \
+    && echo "fn main() {}" > apps/tauri/src/main.rs \
+    && echo "fn main() {}" > apps/tauri/build.rs \
+    && echo "fn main() {}" > apps/zerocode/src/main.rs \
+    && echo "fn main() {}" > apps/zerocode/build.rs \
+    && echo "fn main() {}" > apps/zerorelay/src/main.rs \
+    && echo "" > apps/zerorelay/src/lib.rs \
+    && echo "fn main() {}" > tools/fill-translations/src/main.rs \
+    && echo "" > xtask/src/lib.rs \
+    && echo "fn main() {}" > xtask/src/bin/mdbook.rs \
+    && echo "fn main() {}" > xtask/src/bin/fluent.rs \
+    && echo "fn main() {}" > xtask/src/bin/web.rs \
+    && mkdir -p crates/neuro-hardware/examples \
+    && echo "fn main() {}" > crates/neuro-hardware/examples/esp32_sim.rs \
+    && mkdir -p crates/neuro-plugins/examples \
+    && echo "fn main() {}" > crates/neuro-plugins/examples/sign_manifest.rs \
+    && for d in crates/*/tests/fixtures/*/; do \
+        [ -f "${d}Cargo.toml" ] || continue; \
+        mkdir -p "${d}src"; \
+        printf '' > "${d}src/lib.rs"; \
+    done \
+    && echo "fn main() {}" > crates/neuro-log/tests/fixtures/attribution-macro-consumer/src/main.rs \
+    && for d in crates/*/; do \
+        [ "$d" = "crates/neuro-macros/" ] && continue; \
+        mkdir -p "${d}src"; \
+        printf '' > "${d}src/lib.rs"; \
+    done
+RUN --mount=type=cache,id=neuro-cargo-registry-alpine-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=neuro-cargo-git-alpine-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=neuro-target-alpine-${TARGETARCH},target=/app/target,sharing=locked \
+    case "$TARGETARCH" in \
+      arm64) RUST_TARGET=aarch64-unknown-linux-musl ;; \
+      amd64) RUST_TARGET=x86_64-unknown-linux-musl ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && rustup target add "$RUST_TARGET" \
+    && if [ -n "$NEURO_CARGO_FLAGS" ]; then \
+         cargo zigbuild --release --locked --target "$RUST_TARGET" -p neuro -p zerocode $NEURO_CARGO_FLAGS; \
+       else \
+         cargo zigbuild --release --locked --target "$RUST_TARGET" -p neuro -p zerocode; \
+       fi
+RUN rm -rf src benches crates xtask tools/fill-translations
+
+COPY src/ src/
+COPY benches/ benches/
+COPY crates/ crates/
+COPY xtask/ xtask/
+COPY tools/fill-translations/ tools/fill-translations/
+COPY apps/zerocode/ apps/zerocode/
+COPY web/src/ web/src/
+COPY locales.toml .
+COPY *.rs .
+RUN touch src/main.rs apps/zerocode/src/main.rs
+RUN --mount=type=cache,id=neuro-cargo-registry-alpine-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=neuro-cargo-git-alpine-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=neuro-target-alpine-${TARGETARCH},target=/app/target,sharing=locked \
+    case "$TARGETARCH" in \
+      arm64) RUST_TARGET=aarch64-unknown-linux-musl ;; \
+      amd64) RUST_TARGET=x86_64-unknown-linux-musl ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && rm -rf target/"$RUST_TARGET"/release/.fingerprint/neuro-* \
+           target/"$RUST_TARGET"/release/deps/neuro-* \
+           target/"$RUST_TARGET"/release/incremental/neuro-* \
+           target/"$RUST_TARGET"/release/deps/neuro_* \
+           target/"$RUST_TARGET"/release/incremental/neuro_* \
+           target/"$RUST_TARGET"/release/.fingerprint/xtask-* \
+           target/"$RUST_TARGET"/release/deps/xtask-* \
+           target/"$RUST_TARGET"/release/.fingerprint/fill-translations-* \
+           target/"$RUST_TARGET"/release/deps/fill_translations-* \
+           target/"$RUST_TARGET"/release/.fingerprint/zerocode-* \
+           target/"$RUST_TARGET"/release/deps/zerocode-* \
+           target/"$RUST_TARGET"/release/incremental/zerocode-* \
+           target/"$RUST_TARGET"/release/build/zerocode-* \
+           target/release/.fingerprint/zerocode-* \
+           target/release/build/zerocode-* \
+    && if [ -n "$NEURO_CARGO_FLAGS" ]; then \
+         cargo zigbuild --release --locked --target "$RUST_TARGET" -p neuro -p zerocode $NEURO_CARGO_FLAGS; \
+       else \
+         cargo zigbuild --release --locked --target "$RUST_TARGET" -p neuro -p zerocode; \
+       fi \
+    && cp target/"$RUST_TARGET"/release/neuro /app/neuro \
+    && cp target/"$RUST_TARGET"/release/zerocode /app/zerocode
+RUN for binary in neuro zerocode; do \
+      size=$(stat -c%s "/app/$binary"); \
+      if [ "$size" -lt 1000000 ]; then \
+        echo "ERROR: $binary is only ${size} bytes" >&2; \
+        exit 1; \
+      fi; \
+    done
+
+FROM ${NEURO_BASE_ALPINE} AS runtime
+
+RUN apk add --no-cache bash 'ca-certificates>=20261020-r0' curl git tzdata \
+    && mkdir -p /neuro-data/.neuro /neuro-data/data
+COPY --from=builder /app/neuro /usr/local/bin/neuro
+COPY --from=builder /app/zerocode /usr/local/bin/zerocode
+COPY --from=web-builder /app/web/dist /usr/share/neurolabs/web/dist
+COPY dev/config.template.toml /neuro-data/.neuro/config.toml
+RUN chown -R 65534:65534 /neuro-data
+
+ENV LANG=C.UTF-8
+ENV NEURO_DATA_DIR=/neuro-data/data
+ENV HOME=/neuro-data
+ENV NEURO_gateway__port=42617
+
+WORKDIR /neuro-data
+USER 65534:65534
+EXPOSE 42617
+HEALTHCHECK --interval=60s --timeout=10s --retries=3 --start-period=10s \
+    CMD ["neuro", "status", "--format=exit-code"]
+ENTRYPOINT ["neuro"]
+CMD ["daemon"]
