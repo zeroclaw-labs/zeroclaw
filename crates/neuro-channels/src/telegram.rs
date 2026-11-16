@@ -4673,7 +4673,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                             .filter(|b| b.get("url").is_none() && b.get("web_app").is_none())
                             .cloned()
                             .collect();
-                        (!kept.is_empty()).then(|| serde_json::Value::Array(kept))
+                        (!kept.is_empty()).then_some(serde_json::Value::Array(kept))
                     })
                     .collect()
             })

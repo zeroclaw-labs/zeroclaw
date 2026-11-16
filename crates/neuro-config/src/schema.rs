@@ -5192,7 +5192,7 @@ fn merge_builtin_overlay(
         .filter(|s| !s.is_empty())
         .is_some();
     if overlay_has_command || overlay_has_url {
-        base.transport = overlay.transport.clone();
+        base.transport = overlay.transport;
         if overlay_has_command {
             base.command = overlay.command.clone();
             base.args = overlay.args.clone();
