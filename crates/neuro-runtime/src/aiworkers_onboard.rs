@@ -400,12 +400,16 @@ fn parse_plans(data: &Value) -> Vec<PlanOffer> {
                         return None;
                     }
                     let price = |k: &str| {
-                        p.get("prices").and_then(|x| x.get(k)).and_then(Value::as_f64)
+                        p.get("prices")
+                            .and_then(|x| x.get(k))
+                            .and_then(Value::as_f64)
                     };
                     Some(PlanOffer {
                         id: id.to_string(),
                         role: role.to_string(),
-                        label: format!("{} {}", text("provider"), text("plan")).trim().to_string(),
+                        label: format!("{} {}", text("provider"), text("plan"))
+                            .trim()
+                            .to_string(),
                         week: price("week"),
                         month: price("month"),
                     })
@@ -911,7 +915,10 @@ mod tests {
         }
         let with_args: [(&str, &[(&str, &str)]); 9] = [
             ("cli-onboard-bot-created", &[("username", "x_bot")]),
-            ("cli-channels-telegram-link", &[("alias", "a"), ("username", "x_bot")]),
+            (
+                "cli-channels-telegram-link",
+                &[("alias", "a"), ("username", "x_bot")],
+            ),
             ("cli-onboard-bot-failed", &[("error", "boom")]),
             ("cli-onboard-service-ready", &[("action", "restarted")]),
             ("cli-onboard-code", &[("code", "ABCD"), ("secs", "600")]),

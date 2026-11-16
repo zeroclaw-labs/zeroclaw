@@ -1,6 +1,6 @@
 use crate::security::SecurityPolicy;
 use anyhow::{Result, bail};
-use neuro_config::schema::Config;
+use neuro_config::schema::{Config, CronShellOutputFormat};
 
 pub mod activity;
 mod restart_anchor;
@@ -52,6 +52,9 @@ pub(crate) const CRON_DELIVERY_SCHEMA_CHANNELS: &[&str] = &[
     "lark",
     "feishu",
     "dingtalk",
+    "wechat",
+    "signal",
+    "email",
 ];
 
 /// Validate a shell command against an agent's security policy
@@ -69,7 +72,6 @@ pub fn validate_shell_command(
 }
 
 /// Validate a shell command using an existing `SecurityPolicy` instance.
-///
 /// Preferred when the caller already holds a `SecurityPolicy` (e.g. scheduler).
 pub fn validate_shell_command_with_security(
     security: &SecurityPolicy,
@@ -103,12 +105,6 @@ pub fn validate_delivery_config(delivery: Option<&DeliveryConfig>) -> Result<()>
         bail!("unsupported delivery mode: {}", delivery.mode);
     }
 
-    // Shape-only validation. Whether the named channel resolves to a
-    // configured `[channels.<type>.<alias>]` entry at the moment of add
-    // is checked separately and surfaced as a non-fatal warning, not a
-    // hard error — a cron job may be authored before its channel is
-    // provisioned, and the scheduler logs loudly on fire if the channel
-    // never materialises (see `process_due_jobs`).
     let channel = delivery.channel.as_deref().map(str::trim);
     if channel.filter(|value| !value.is_empty()).is_none() {
         bail!("delivery.channel is required for announce mode");
@@ -126,12 +122,6 @@ pub fn validate_delivery_config(delivery: Option<&DeliveryConfig>) -> Result<()>
     Ok(())
 }
 
-/// Create a validated shell job, enforcing security policy before persistence.
-///
-/// `agent_alias` names the agent under whose risk profile the command
-/// will be validated and executed. All entrypoints that create shell
-/// cron jobs should route through this function to guarantee consistent
-/// policy enforcement.
 pub fn add_shell_job_with_approval(
     config: &Config,
     agent_alias: &str,
@@ -141,13 +131,43 @@ pub fn add_shell_job_with_approval(
     delivery: Option<DeliveryConfig>,
     approved: bool,
 ) -> Result<CronJob> {
+    add_shell_job_with_approval_and_format(
+        config,
+        agent_alias,
+        name,
+        schedule,
+        command,
+        delivery,
+        approved,
+        CronShellOutputFormat::default(),
+    )
+}
+
+/// Like `add_shell_job_with_approval` but with an explicit shell output format.
+pub fn add_shell_job_with_approval_and_format(
+    config: &Config,
+    agent_alias: &str,
+    name: Option<String>,
+    schedule: Schedule,
+    command: &str,
+    delivery: Option<DeliveryConfig>,
+    approved: bool,
+    shell_output_format: CronShellOutputFormat,
+) -> Result<CronJob> {
     validate_shell_command(config, agent_alias, command, approved)?;
     validate_delivery_config(delivery.as_ref())?;
-    store::add_shell_job(config, agent_alias, name, schedule, command, delivery)
+    store::add_shell_job_with_format(
+        config,
+        agent_alias,
+        name,
+        schedule,
+        command,
+        delivery,
+        shell_output_format,
+    )
 }
 
 /// Update a shell job's command with security validation.
-///
 /// Validates the new command (if changed) against the named agent's
 /// risk profile before persisting.
 pub fn update_shell_job_with_approval(
@@ -197,7 +217,16 @@ pub fn add_shell_job(
     schedule: Schedule,
     command: &str,
 ) -> Result<CronJob> {
-    add_shell_job_with_approval(config, agent_alias, name, schedule, command, None, false)
+    add_shell_job_with_approval_and_format(
+        config,
+        agent_alias,
+        name,
+        schedule,
+        command,
+        None,
+        false,
+        CronShellOutputFormat::default(),
+    )
 }
 
 pub fn add_job(
@@ -270,8 +299,32 @@ pub fn parse_delay(input: &str) -> Result<chrono::Duration> {
     Ok(duration)
 }
 
-#[cfg(test)] // Tests exercise the runtime-level cron API (no root-crate CLI enums)
-mod tests {
+/// Register a `default` agent whose risk/runtime profiles resolve, so
+/// `validate_shell_command` can look up a policy instead of bailing with
+/// "has no resolvable risk_profile". Mirrors the seeding used by the
+/// `cron_add`/`cron_update` tool tests.
+#[cfg(test)]
+fn seed_default_agent(config: &mut Config) {
+    config.risk_profiles.entry("default".into()).or_default();
+    config.runtime_profiles.entry("default".into()).or_default();
+    config
+        .providers
+        .models
+        .ensure("openrouter", "default")
+        .expect("known family");
+    config
+        .agents
+        .entry("default".into())
+        .or_insert(neuro_config::schema::AliasedAgentConfig {
+            model_provider: "openrouter.default".into(),
+            risk_profile: "default".into(),
+            runtime_profile: "default".into(),
+            ..Default::default()
+        });
+}
+
+#[cfg(test)]
+mod security_validation_tests {
     use super::*;
     use tempfile::TempDir;
 
@@ -286,27 +339,94 @@ mod tests {
         config
     }
 
-    /// Register a `default` agent whose risk/runtime profiles resolve, so
-    /// `validate_shell_command` can look up a policy instead of bailing with
-    /// "has no resolvable risk_profile". Mirrors the seeding used by the
-    /// `cron_add`/`cron_update` tool tests.
-    fn seed_default_agent(config: &mut Config) {
-        config.risk_profiles.entry("default".into()).or_default();
-        config.runtime_profiles.entry("default".into()).or_default();
+    #[test]
+    fn update_security_allows_safe_command() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+
+        let security = SecurityPolicy::from_risk_profile(
+            &neuro_config::schema::RiskProfileConfig::default(),
+            &config.data_dir,
+        );
+        assert!(security.is_command_allowed("echo safe"));
+    }
+
+    #[test]
+    fn scheduler_path_validates_shell_command() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
         config
-            .providers
-            .models
-            .ensure("openrouter", "default")
-            .expect("known family");
-        config
-            .agents
+            .risk_profiles
             .entry("default".into())
-            .or_insert(neuro_config::schema::AliasedAgentConfig {
-                model_provider: "openrouter.default".into(),
-                risk_profile: "default".into(),
-                runtime_profile: "default".into(),
-                ..Default::default()
-            });
+            .or_default()
+            .allowed_commands = vec!["echo".into()];
+        config
+            .risk_profiles
+            .entry("default".into())
+            .or_default()
+            .level = crate::security::AutonomyLevel::Supervised;
+
+        let security = SecurityPolicy::from_risk_profile(
+            &neuro_config::schema::RiskProfileConfig::default(),
+            &config.data_dir,
+        );
+        // Simulate scheduler validation path
+        let result =
+            validate_shell_command_with_security(&security, "curl https://example.com", false);
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("blocked by security policy")
+        );
+    }
+}
+
+#[cfg(test)]
+mod validate_delivery_tests {
+    use super::*;
+    use crate::cron::types::DeliveryConfig;
+
+    #[test]
+    fn validate_delivery_accepts_webhook_with_thread_id() {
+        let delivery = DeliveryConfig {
+            mode: "announce".into(),
+            channel: Some("webhook".into()),
+            to: Some("user-42".into()),
+            thread_id: Some("conv-99".into()),
+            best_effort: true,
+        };
+        validate_delivery_config(Some(&delivery)).expect("webhook with thread_id must validate");
+    }
+
+    #[test]
+    fn validate_delivery_accepts_webhook_without_thread_id() {
+        let delivery = DeliveryConfig {
+            mode: "announce".into(),
+            channel: Some("webhook".into()),
+            to: Some("user-42".into()),
+            thread_id: None,
+            best_effort: true,
+        };
+        validate_delivery_config(Some(&delivery)).expect("webhook without thread_id must validate");
+    }
+}
+
+#[cfg(test)] // Tests exercise the runtime-level cron API (no root-crate CLI enums)
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn test_config(tmp: &TempDir) -> Config {
+        let mut config = Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        seed_default_agent(&mut config);
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        config
     }
 
     fn make_job(config: &Config, expr: &str, tz: Option<&str>, cmd: &str) -> CronJob {
@@ -790,6 +910,7 @@ mod tests {
             None,
             false,
             None,
+            true,
         )
         .unwrap();
 
@@ -833,6 +954,7 @@ mod tests {
             None,
             false,
             None,
+            true,
         );
         assert!(result.is_ok());
 
@@ -860,6 +982,7 @@ mod tests {
             None,
             false,
             Some(vec!["file_read".into(), "web_search".into()]),
+            true,
         )
         .unwrap();
 
@@ -889,6 +1012,7 @@ mod tests {
             None,
             false,
             None,
+            true,
         )
         .unwrap();
 
@@ -927,35 +1051,5 @@ mod tests {
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].job_type, JobType::Shell);
         assert_eq!(jobs[0].command, "echo ok");
-    }
-}
-
-#[cfg(test)]
-mod validate_delivery_tests {
-    use super::*;
-    use crate::cron::types::DeliveryConfig;
-
-    #[test]
-    fn validate_delivery_accepts_webhook_with_thread_id() {
-        let delivery = DeliveryConfig {
-            mode: "announce".into(),
-            channel: Some("webhook".into()),
-            to: Some("user-42".into()),
-            thread_id: Some("conv-99".into()),
-            best_effort: true,
-        };
-        validate_delivery_config(Some(&delivery)).expect("webhook with thread_id must validate");
-    }
-
-    #[test]
-    fn validate_delivery_accepts_webhook_without_thread_id() {
-        let delivery = DeliveryConfig {
-            mode: "announce".into(),
-            channel: Some("webhook".into()),
-            to: Some("user-42".into()),
-            thread_id: None,
-            best_effort: true,
-        };
-        validate_delivery_config(Some(&delivery)).expect("webhook without thread_id must validate");
     }
 }

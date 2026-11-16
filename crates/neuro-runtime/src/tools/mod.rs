@@ -1,19 +1,4 @@
 //! Tool subsystem for agent-callable capabilities.
-//!
-//! This module implements the tool execution surface exposed to the LLM during
-//! agentic loops. Each tool implements the [`Tool`] trait defined in the
-//! `traits` submodule, which requires a name, description, JSON parameter
-//! schema, and an async `execute` method returning a structured [`ToolResult`].
-//!
-//! Tools are assembled into registries by [`default_tools`] (shell, file read/write)
-//! and [`all_tools`] (full set including memory, browser, cron, HTTP, delegation,
-//! and optional integrations). Security policy enforcement is injected via
-//! [`SecurityPolicy`] at construction time.
-//!
-//! # Extension
-//!
-//! To add a new tool, implement [`Tool`] in a new submodule and register it in
-//! [`all_tools_with_runtime`]. See `AGENTS.md` §7.3 for the full change playbook.
 
 pub mod attribution;
 pub mod cron_add;
@@ -24,10 +9,13 @@ pub mod cron_run;
 pub mod cron_runs;
 pub mod cron_update;
 pub mod delegate;
+pub mod deliver_file;
 pub mod file_read;
 pub mod model_switch;
+pub mod param_options;
 pub mod read_skill;
 pub mod schedule;
+pub mod scoped;
 pub mod security_ops;
 pub mod send_message_to_peer;
 pub mod shell;
@@ -39,7 +27,9 @@ pub mod sop_approve;
 pub mod sop_execute;
 pub mod sop_list;
 pub mod sop_status;
+pub mod sop_workshop;
 pub mod spawn_subagent;
+pub mod todo_write;
 pub mod verifiable_intent;
 
 // Tool types from neuro-tools (direct imports, no shims)
@@ -72,6 +62,7 @@ pub use neuro_tools::file_upload::FileUploadTool;
 pub use neuro_tools::file_upload_bundle::FileUploadBundleTool;
 pub use neuro_tools::file_write::FileWriteTool;
 pub use neuro_tools::gemini_cli::GeminiCliTool;
+pub use neuro_tools::git_forge::GitForgeTool;
 pub use neuro_tools::git_operations::GitOperationsTool;
 pub use neuro_tools::glob_search::GlobSearchTool;
 pub use neuro_tools::google_workspace::GoogleWorkspaceTool;
@@ -85,10 +76,11 @@ pub use neuro_tools::jira_tool::JiraTool;
 pub use neuro_tools::knowledge_tool::KnowledgeTool;
 pub use neuro_tools::linkedin::LinkedInTool;
 pub use neuro_tools::llm_task::LlmTaskTool;
-pub use neuro_tools::mcp_client::McpRegistry;
+pub use neuro_tools::mcp_client::{McpRegistry, McpServer};
+pub use neuro_tools::mcp_context;
 pub use neuro_tools::mcp_deferred::{
     ActivatedToolSet, DeferredMcpToolSet, build_deferred_tools_section,
-    build_deferred_tools_section_filtered,
+    build_deferred_tools_section_excluding, build_deferred_tools_section_filtered,
 };
 pub use neuro_tools::mcp_prompts_tool::McpPromptsTool;
 pub use neuro_tools::mcp_resources_tool::McpResourcesTool;
@@ -105,8 +97,6 @@ pub use neuro_tools::microsoft365::Microsoft365Tool;
 pub use neuro_tools::model_routing_config::ModelRoutingConfigTool;
 pub use neuro_tools::notion_tool::NotionTool;
 pub use neuro_tools::opencode_cli::OpenCodeCliTool;
-#[cfg(feature = "rag-pdf")]
-pub use neuro_tools::pdf_read::PdfReadTool;
 pub use neuro_tools::pipeline::PipelineTool;
 pub use neuro_tools::poll::PollTool;
 pub use neuro_tools::project_intel::ProjectIntelTool;
@@ -115,6 +105,9 @@ pub use neuro_tools::pushover::PushoverTool;
 pub use neuro_tools::reaction::ReactionTool;
 pub use neuro_tools::report_template_tool::ReportTemplateTool;
 pub use neuro_tools::screenshot::ScreenshotTool;
+pub use neuro_tools::send_via::{
+    AgentPeerGroupResolver, SendViaTool, TURN_ROUTING, TurnRoutingHandle,
+};
 pub use neuro_tools::sessions::{
     SessionDeleteTool, SessionResetTool, SessionsCurrentTool, SessionsHistoryTool,
     SessionsListTool, SessionsSendTool,
@@ -128,7 +121,7 @@ pub use neuro_tools::wrappers::{PathGuardedTool, RateLimitedTool};
 
 // Traits from neuro-api
 pub use neuro_api::schema::{CleaningStrategy, SchemaCleanr};
-pub use neuro_api::tool::{Tool, ToolResult, ToolSpec};
+pub use neuro_api::tool::{Tool, ToolOutput, ToolResult, ToolSpec};
 
 // Local tool re-exports (tools with root deps, kept in misc)
 pub use cron_add::CronAddTool;
@@ -138,6 +131,10 @@ pub use cron_run::CronRunTool;
 pub use cron_runs::CronRunsTool;
 pub use cron_update::CronUpdateTool;
 pub use delegate::DelegateTool;
+pub use deliver_file::{
+    DeliverFileTool, MAX_DELIVER_FILE_BYTES, attachment_deliver_uri,
+    read_delivered_artifact_bounded,
+};
 pub use file_read::FileReadTool;
 pub use model_switch::ModelSwitchTool;
 pub use read_skill::ReadSkillTool;
@@ -152,7 +149,9 @@ pub use sop_approve::SopApproveTool;
 pub use sop_execute::SopExecuteTool;
 pub use sop_list::SopListTool;
 pub use sop_status::SopStatusTool;
+pub use sop_workshop::SopWorkshopTool;
 pub use spawn_subagent::SpawnSubagentTool;
+pub use todo_write::TodoWriteTool;
 pub use verifiable_intent::VerifiableIntentTool;
 
 /// Re-entrant agent-spawning tools that must never be collapsed by the
@@ -172,11 +171,6 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// Per-tool channel-map handle — `Arc<RwLock<HashMap<channel_name, channel>>>`.
-///
-/// Each channel-driven tool owns its own handle so callers can populate it
-/// independently (late-bound registration). Shared alias of the same
-/// underlying type formerly known as `ChannelMapHandle`.
 pub type PerToolChannelHandle = Arc<RwLock<HashMap<String, Arc<dyn neuro_api::channel::Channel>>>>;
 
 /// Shared handle to the delegate tool's parent-tools list.
@@ -199,6 +193,14 @@ impl Tool for ArcToolRef {
 
     fn parameters_schema(&self) -> serde_json::Value {
         self.0.parameters_schema()
+    }
+
+    fn output_schema(&self) -> Option<serde_json::Value> {
+        self.0.output_schema()
+    }
+
+    fn param_domains(&self) -> Vec<(&'static str, ::neuro_api::tool::OptionDomain)> {
+        self.0.param_domains()
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
@@ -240,6 +242,14 @@ impl Tool for ArcDelegatingTool {
         self.inner.parameters_schema()
     }
 
+    fn output_schema(&self) -> Option<serde_json::Value> {
+        self.inner.output_schema()
+    }
+
+    fn param_domains(&self) -> Vec<(&'static str, ::neuro_api::tool::OptionDomain)> {
+        self.inner.param_domains()
+    }
+
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
         self.inner.execute(args).await
     }
@@ -276,6 +286,10 @@ pub fn default_tools_with_runtime(
             security.clone(),
         )),
         Box::new(RateLimitedTool::new(
+            PathGuardedTool::new(DeliverFileTool::new(security.clone()), security.clone()),
+            security.clone(),
+        )),
+        Box::new(RateLimitedTool::new(
             PathGuardedTool::new(
                 FileWriteTool::new_with_persistence(security.clone(), persistent_writes),
                 security.clone(),
@@ -300,11 +314,6 @@ pub fn default_tools_with_runtime(
     ]
 }
 
-/// Register skill-defined tools into an existing tool registry.
-///
-/// Converts each skill's `[[tools]]` entries into callable `Tool` implementations
-/// and appends them to the registry. Skill tools that would shadow a built-in tool
-/// name are skipped with a warning.
 pub fn register_skill_tools(
     tools_registry: &mut Vec<Box<dyn Tool>>,
     skills: &[crate::skills::Skill],
@@ -314,7 +323,6 @@ pub fn register_skill_tools(
 }
 
 /// Register skill-defined tools with full context for builtin kinds.
-///
 /// `unfiltered_registry` provides the pre-policy tool list for `kind = "builtin"`
 /// delegation.
 pub fn register_skill_tools_with_context(
@@ -344,6 +352,7 @@ pub fn register_skill_tools_with_context_and_runtime(
     }
 
     let before = tools_registry.len();
+    let policy = Arc::clone(&security);
     let skill_tools = crate::skills::skills_to_tools_with_context_and_runtime(
         skills,
         security,
@@ -365,17 +374,21 @@ pub fn register_skill_tools_with_context_and_runtime(
                     tool.name()
                 )
             );
+        } else if policy.is_tool_excluded(tool.name()) {
+            ::neuro_log::record!(
+                INFO,
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
+                &format!(
+                    "Skill tool '{}' denied by excluded_tools, skipping",
+                    tool.name()
+                )
+            );
         } else {
             tools_registry.push(tool);
         }
     }
     let registered = tools_registry.len() - before;
 
-    // Positive-path log — matches how the rest of neuro reports
-    // successful initialization (open-skills clone, daemon startup,
-    // gateway bind, etc.). Without this, a skill that audited clean,
-    // parsed cleanly, and registered N tools leaves zero signal in the
-    // log, which makes SKILL.toml / SKILL.md authoring painful to debug.
     ::neuro_log::record!(
         INFO,
         ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note),
@@ -483,12 +496,6 @@ pub fn build_mcp_capability_tools(
     out
 }
 
-/// Always-on built-in tools that surface in the integrations panel as
-/// `(display_name, description)` pairs. The integrations registry consumes
-/// this verbatim — adding a new always-on built-in is one row here, no
-/// edit to the registry. Tools with a config struct (Browser, Cron,
-/// GoogleWorkspace) declare themselves via the `#[integration(...)]`
-/// attribute on the schema struct instead.
 pub const BUILTIN_TOOL_INTEGRATIONS: &[(&str, &str)] = &[
     ("Shell", "Terminal command execution"),
     ("File System", "Read/write files"),
@@ -500,7 +507,6 @@ pub const BUILTIN_TOOL_INTEGRATIONS: &[(&str, &str)] = &[
 ];
 
 /// Bundled return values from tool registry construction.
-///
 /// Named struct to avoid an ever-growing positional tuple that's painful
 /// to destructure across many callers.
 #[allow(clippy::type_complexity)]
@@ -563,7 +569,22 @@ pub fn all_tools(
         tui_env,
         None,
         None,
+        None,
     )
+}
+
+/// Peer groups that include `agent_alias`, cloned from `config`. Used as the
+/// live resolver body for `send_via` authority (and the snapshot fallback).
+fn filter_agent_peer_groups(
+    config: &Config,
+    agent_alias: &str,
+) -> HashMap<String, neuro_config::multi_agent::PeerGroupConfig> {
+    config
+        .peer_groups
+        .iter()
+        .filter(|(_, pg)| pg.agents.iter().any(|a| a.as_str() == agent_alias))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 /// Create full tool registry including memory tools and optional Composio.
@@ -593,6 +614,10 @@ pub fn all_tools_with_runtime(
     tui_env: Option<HashMap<String, String>>,
     sop_engine: Option<Arc<Mutex<SopEngine>>>,
     sop_audit: Option<Arc<SopAuditLogger>>,
+    // Live config handle for `send_via` peer-group authority. `Some` from the
+    // channel daemon (so reloads take effect); `None` for one-shot / non-channel
+    // callers, which fall back to a snapshot of `root_config`.
+    live_config: Option<Arc<parking_lot::RwLock<neuro_config::schema::Config>>>,
 ) -> AllToolsResult {
     let has_shell_access = runtime.has_shell_access();
     let persistent_writes = runtime.has_filesystem_access();
@@ -623,6 +648,10 @@ pub fn all_tools_with_runtime(
                 FileReadTool::new_with_persistence(security.clone(), persistent_writes),
                 security.clone(),
             ),
+            security.clone(),
+        )),
+        Arc::new(RateLimitedTool::new(
+            PathGuardedTool::new(DeliverFileTool::new(security.clone()), security.clone()),
             security.clone(),
         )),
         Arc::new(RateLimitedTool::new(
@@ -700,6 +729,7 @@ pub fn all_tools_with_runtime(
         Arc::new(CalculatorTool::new()),
         Arc::new(WeatherTool::new()),
         Arc::new(CanvasTool::new(canvas_store.unwrap_or_default())),
+        Arc::new(TodoWriteTool::new()),
     ];
 
     // A SubAgent runs as an ephemeral clone of its parent and inherits the
@@ -714,11 +744,6 @@ pub fn all_tools_with_runtime(
     // bot/server set); the search tool reads from a shared archive DB
     // so it's enabled when at least one alias archives.
     if root_config.channels.discord.values().any(|d| d.archive) {
-        // Read from the SHARED store (`config.data_dir`) the channel archive
-        // writer persists to (orchestrator builds `discord.db` under
-        // `&config.data_dir`), NOT the per-agent `workspace_dir` — otherwise the
-        // tool opens an empty DB and litters a stray `memory/discord.db` under
-        // every agent workspace.
         match neuro_memory::SqliteMemory::new_named("sqlite", &config.data_dir, "discord") {
             Ok(discord_mem) => {
                 tool_arcs.push(Arc::new(DiscordSearchTool::new(Arc::new(discord_mem))));
@@ -789,7 +814,7 @@ pub fn all_tools_with_runtime(
     }
 
     if matches!(
-        root_config.skills.prompt_injection_mode,
+        root_config.effective_skills_prompt_mode(agent_alias),
         neuro_config::schema::SkillsPromptInjectionMode::Compact
     ) {
         // ReadSkillTool now holds full config to support all skill sources:
@@ -926,11 +951,25 @@ pub fn all_tools_with_runtime(
 
     // Text browser tool (headless text-based browser rendering)
     if root_config.text_browser.enabled {
-        tool_arcs.push(Arc::new(TextBrowserTool::new(
+        match TextBrowserTool::new_with_private_hosts(
             security.clone(),
             root_config.text_browser.preferred_browser.clone(),
             root_config.text_browser.timeout_secs,
-        )));
+            root_config.text_browser.allowed_private_hosts.clone(),
+        ) {
+            Ok(tool) => {
+                tool_arcs.push(Arc::new(tool));
+            }
+            Err(e) => {
+                ::neuro_log::record!(
+                    ERROR,
+                    ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                        .with_outcome(::neuro_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                    "text_browser: failed to construct tool, skipping registration"
+                );
+            }
+        }
     }
 
     // Web search tool (enabled by default for GLM and other models)
@@ -1129,13 +1168,6 @@ pub fn all_tools_with_runtime(
         )));
     }
 
-    // PDF extraction (feature-gated at compile time via rag-pdf)
-    #[cfg(feature = "rag-pdf")]
-    tool_arcs.push(Arc::new(RateLimitedTool::new(
-        PathGuardedTool::new(PdfReadTool::new(security.clone()), security.clone()),
-        security.clone(),
-    )));
-
     // Vision tools are always available
     tool_arcs.push(Arc::new(ScreenshotTool::new(security.clone())));
     tool_arcs.push(Arc::new(RateLimitedTool::new(
@@ -1143,17 +1175,6 @@ pub fn all_tools_with_runtime(
         security.clone(),
     )));
 
-    // Session tools share the channel orchestrator's backend via the
-    // `make_session_backend` factory, keyed off `[channels].session_backend`.
-    // Previously the tools opened the JSONL `SessionStore` while the
-    // gateway WS path opened `SqliteSessionBackend`, so any session
-    // created via /ws/chat was invisible to `sessions_list` /
-    // `sessions_history`. Routing both call sites through the factory
-    // closes that gap and honors the operator's configured backend.
-    // Read from the SHARED sessions store (`config.data_dir`) the gateway/daemon
-    // write to (they build the backend under `&config.data_dir`), NOT the
-    // per-agent `workspace_dir` — otherwise `sessions_list`/`sessions_history`
-    // miss real sessions and a stray `sessions/sessions.db` is created per agent.
     if let Ok(backend) =
         neuro_infra::make_session_backend(&config.data_dir, &config.channels.session_backend)
     {
@@ -1164,13 +1185,6 @@ pub fn all_tools_with_runtime(
             security.clone(),
         )));
         tool_arcs.push(Arc::new(SessionsSendTool::new(backend, security.clone())));
-        // NOTE: SessionResetTool and SessionDeleteTool are available via
-        // neuro_tools::sessions but NOT registered by default. They are
-        // destructive operations (clear/delete conversation history) and
-        // should only be enabled by callers that explicitly need them
-        // (e.g., orchestration dashboards). Agent-callable registrations must
-        // use SessionOwnershipScope so one agent cannot reset/delete another
-        // agent's sessions. The unscoped constructors are operator/admin only.
     }
 
     // LinkedIn integration (config-gated)
@@ -1264,17 +1278,27 @@ pub fn all_tools_with_runtime(
                 SopAdvanceTool::new(Arc::clone(sop_engine)).with_audit(Arc::clone(sop_audit)),
             ));
             tool_arcs.push(Arc::new(
-                SopApproveTool::new(Arc::clone(sop_engine)).with_audit(Arc::clone(sop_audit)),
+                SopApproveTool::new(Arc::clone(sop_engine))
+                    .with_agent_alias(agent_alias)
+                    .with_audit(Arc::clone(sop_audit)),
             ));
         } else {
             tool_arcs.push(Arc::new(SopExecuteTool::new(Arc::clone(sop_engine))));
             tool_arcs.push(Arc::new(SopAdvanceTool::new(Arc::clone(sop_engine))));
-            tool_arcs.push(Arc::new(SopApproveTool::new(Arc::clone(sop_engine))));
+            tool_arcs.push(Arc::new(
+                SopApproveTool::new(Arc::clone(sop_engine)).with_agent_alias(agent_alias),
+            ));
         }
         tool_arcs.push(Arc::new(
             SopStatusTool::new(Arc::clone(sop_engine))
                 .with_collector(crate::sop::SopMetricsCollector::shared()),
         ));
+        if root_config.sop.procedural_memory_enabled {
+            tool_arcs.push(Arc::new(SopWorkshopTool::new(
+                Arc::clone(sop_engine),
+                workspace_dir.to_path_buf(),
+            )));
+        }
     }
 
     if let Some(key) = composio_key
@@ -1292,6 +1316,12 @@ pub fn all_tools_with_runtime(
     let reaction_tool = ReactionTool::new(security.clone(), Arc::clone(&reaction_handle));
     tool_arcs.push(Arc::new(reaction_tool));
 
+    // Unified forge operations tool, routes through the git channel via the
+    // same late-bound channel map as the reaction tool. Resource/action grid
+    // plus a raw catch-all over the channel's single forge_request transport.
+    let git_forge_tool = GitForgeTool::new(security.clone(), Arc::clone(&reaction_handle));
+    tool_arcs.push(Arc::new(git_forge_tool));
+
     // Channel room-management tool — always registered; owns its own late-bound channel map.
     let channel_room_handle: Option<PerToolChannelHandle> =
         Some(Arc::new(RwLock::new(HashMap::new())));
@@ -1306,6 +1336,21 @@ pub fn all_tools_with_runtime(
     let ask_user_tool =
         AskUserTool::new(security.clone(), ask_user_handle.as_ref().cloned().unwrap());
     tool_arcs.push(Arc::new(ask_user_tool));
+
+    {
+        let agent_peer_groups: AgentPeerGroupResolver = if let Some(live) = live_config.clone() {
+            let alias = agent_alias.to_string();
+            Arc::new(move || filter_agent_peer_groups(&live.read(), &alias))
+        } else {
+            let snapshot = filter_agent_peer_groups(root_config, agent_alias);
+            Arc::new(move || snapshot.clone())
+        };
+        tool_arcs.push(Arc::new(SendViaTool::new(
+            security.clone(),
+            ask_user_handle.as_ref().cloned().unwrap(),
+            agent_peer_groups,
+        )));
+    }
 
     // Human escalation tool — always registered; owns its own late-bound channel map.
     let escalate_handle: Option<PerToolChannelHandle> = Some(Arc::new(RwLock::new(HashMap::new())));
@@ -1449,13 +1494,6 @@ pub fn all_tools_with_runtime(
         .with_workspace_dir(workspace_dir.to_path_buf())
         .with_memory(memory.clone())
         .with_providers_models({
-            // DelegateTool's signature still expects the flat HashMap shape;
-            // collapse the typed ModelProviders container down to base-config
-            // entries here. Family-specific extras (wire_api / requires_openai_auth /
-            // resource / etc.) aren't needed by DelegateTool — it only resolves
-            // baseline fields (model, api_key, uri) for sub-agent dispatch.
-            // Phase 7 will switch DelegateTool to consume Arc<ModelProviders>
-            // directly and drop this collapse.
             let mut m: std::collections::HashMap<
                 String,
                 std::collections::HashMap<String, neuro_config::schema::ModelProviderConfig>,
@@ -1504,8 +1542,17 @@ pub fn all_tools_with_runtime(
                 trusted_publisher_keys,
             ) {
                 Ok(host) => {
-                    let details = host.tool_plugin_details();
-                    let count = details.len();
+                    let mut details = host.tool_plugin_details();
+                    details.sort_unstable_by(|(left, _), (right, _)| left.name.cmp(&right.name));
+                    let discovered_count = details.len();
+                    let mut registered_count = 0_usize;
+                    let mut registered_names: std::collections::HashSet<String> = tool_arcs
+                        .iter()
+                        .map(|tool| tool.name().to_string())
+                        .collect();
+                    if root_config.pipeline.enabled {
+                        registered_names.insert(PipelineTool::NAME.to_string());
+                    }
                     let plugin_limits = neuro_plugins::component::PluginLimits {
                         call_fuel: config.plugins.limits.call_fuel,
                         max_memory_bytes: config
@@ -1517,33 +1564,77 @@ pub fn all_tools_with_runtime(
                         max_instances: config.plugins.limits.max_instances,
                     };
                     for (manifest, wasm_path) in details {
-                        // SSOT: `config` is the snapshot the whole tool set is
-                        // built from, identical to every other tool here. A
-                        // config reload tears down and rebuilds the daemon
-                        // iteration (rpc ConfigReload -> reload_tx), so the
-                        // agent and its tools are reconstructed from the new
-                        // Config; plugin config is never hot-swapped into a live
-                        // WasmTool. The owned map below is that fresh snapshot,
-                        // not a second source of truth.
                         let plugin_config = config
                             .plugins
                             .entry_config(&manifest.name)
                             .cloned()
                             .unwrap_or_default();
-                        tool_arcs.push(Arc::new(neuro_plugins::wasm_tool::WasmTool::from_wasm(
-                            wasm_path.to_path_buf(),
-                            manifest.permissions.clone(),
-                            manifest.name.clone(),
-                            manifest.description.clone().unwrap_or_default(),
-                            plugin_config,
-                            plugin_limits,
-                        )));
+                        let tool = (|| -> anyhow::Result<_> {
+                            let scope =
+                                neuro_plugins::instance::PluginInstanceScope::from_manifest(
+                                    manifest,
+                                    neuro_plugins::PluginCapability::Tool,
+                                    manifest.name.clone(),
+                                    manifest.permissions.iter().copied(),
+                                )?;
+                            neuro_plugins::wasm_tool::WasmTool::from_wasm(
+                                wasm_path.to_path_buf(),
+                                scope,
+                                plugin_config,
+                                plugin_limits,
+                            )
+                        })();
+                        match tool {
+                            Ok(tool) => {
+                                if !claim_plugin_tool_name(&mut registered_names, tool.name()) {
+                                    ::neuro_log::record!(
+                                        WARN,
+                                        ::neuro_log::Event::new(
+                                            module_path!(),
+                                            ::neuro_log::Action::Load
+                                        )
+                                        .with_outcome(::neuro_log::EventOutcome::Failure)
+                                        .with_attrs(
+                                            ::serde_json::json!({
+                                                "plugin": manifest.name,
+                                                "tool": tool.name(),
+                                                "error_key": "plugin_tool_name_conflict",
+                                            })
+                                        ),
+                                        "Plugin tool conflicts with an already registered tool"
+                                    );
+                                    continue;
+                                }
+                                tool_arcs.push(Arc::new(tool));
+                                registered_count += 1;
+                            }
+                            Err(e) => {
+                                ::neuro_log::record!(
+                                    WARN,
+                                    ::neuro_log::Event::new(
+                                        module_path!(),
+                                        ::neuro_log::Action::Load
+                                    )
+                                    .with_outcome(::neuro_log::EventOutcome::Failure)
+                                    .with_attrs(
+                                        ::serde_json::json!({
+                                            "plugin": manifest.name,
+                                            "error": format!("{e:#}"),
+                                        })
+                                    ),
+                                    "Failed to register WASM plugin tool"
+                                );
+                            }
+                        }
                     }
                     ::neuro_log::record!(
                         INFO,
                         ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
-                            .with_attrs(::serde_json::json!({"count": count})),
-                        "Loaded  WASM plugin tools"
+                            .with_attrs(::serde_json::json!({
+                                "discovered": discovered_count,
+                                "registered": registered_count,
+                            })),
+                        "Registered WASM plugin tools"
                     );
                 }
                 Err(e) => {
@@ -1596,10 +1687,21 @@ pub fn all_tools_with_runtime(
     }
 }
 
+#[cfg(feature = "plugins-wasm")]
+fn claim_plugin_tool_name(
+    registered_names: &mut std::collections::HashSet<String>,
+    plugin_name: &str,
+) -> bool {
+    registered_names.insert(plugin_name.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neuro_config::schema::{BrowserConfig, Config, MemoryConfig};
+    use neuro_config::schema::{
+        ApprovalGroupConfig, ApprovalPolicyConfig, BrowserConfig, Config, MemoryConfig,
+        SopApprovalConfig,
+    };
     use tempfile::TempDir;
 
     #[tokio::test]
@@ -1649,12 +1751,90 @@ mod tests {
     fn default_tools_has_expected_count() {
         let security = Arc::new(SecurityPolicy::default());
         let tools = default_tools(security);
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
     }
 
-    /// Regression: SOP tools must NOT appear in the tool registry when the
-    /// engine handle is not provided (i.e. no `sops_dir` configured).
-    /// Proves the production gating path at `all_tools_with_runtime`.
+    #[cfg(feature = "plugins-wasm")]
+    #[test]
+    fn plugin_tool_names_cannot_shadow_native_reserved_or_prior_plugin_tools() {
+        let mut registered_names =
+            std::collections::HashSet::from(["shell".to_string(), PipelineTool::NAME.to_string()]);
+        let accepted = ["shell", PipelineTool::NAME, "novel-tool", "novel-tool"]
+            .into_iter()
+            .filter(|name| claim_plugin_tool_name(&mut registered_names, name))
+            .collect::<Vec<_>>();
+
+        assert_eq!(accepted, vec!["novel-tool"]);
+        assert_eq!(
+            registered_names,
+            std::collections::HashSet::from([
+                "shell".to_string(),
+                PipelineTool::NAME.to_string(),
+                "novel-tool".to_string(),
+            ])
+        );
+    }
+
+    #[cfg(feature = "plugins-wasm")]
+    #[test]
+    fn component_with_failed_metadata_probe_is_not_registered() {
+        let tmp = TempDir::new().unwrap();
+        let package_dir = tmp.path().join("plugins").join("metadata-probe");
+        std::fs::create_dir_all(&package_dir).unwrap();
+        std::fs::write(
+            package_dir.join("manifest.toml"),
+            "name = \"metadata-probe\"\nversion = \"0.1.0\"\nwasm_path = \"plugin.wasm\"\ncapabilities = [\"tool\"]\n",
+        )
+        .unwrap();
+        std::fs::write(package_dir.join("plugin.wasm"), b"not a component").unwrap();
+
+        let mut config = test_config(&tmp);
+        config.plugins.enabled = true;
+        config.plugins.plugins_dir = tmp.path().join("plugins").display().to_string();
+        let security = Arc::new(SecurityPolicy::default());
+        let memory: Arc<dyn Memory> = Arc::from(
+            neuro_memory::create_memory(
+                &MemoryConfig {
+                    backend: "markdown".into(),
+                    ..MemoryConfig::default()
+                },
+                tmp.path(),
+                None,
+            )
+            .unwrap(),
+        );
+        let browser = BrowserConfig {
+            enabled: false,
+            ..BrowserConfig::default()
+        };
+
+        let tools = all_tools(
+            Arc::new(config.clone()),
+            &security,
+            &neuro_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            memory,
+            None,
+            None,
+            &browser,
+            &neuro_config::schema::HttpRequestConfig::default(),
+            &neuro_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &config,
+            None,
+            false,
+            None,
+        )
+        .tools;
+
+        assert!(
+            tools.iter().all(|tool| tool.name() != "metadata-probe"),
+            "a component whose required metadata probe fails must not receive manifest fallback metadata"
+        );
+    }
+
     #[test]
     fn sop_tools_absent_when_engine_not_provided() {
         let tmp = TempDir::new().unwrap();
@@ -1712,9 +1892,6 @@ mod tests {
         }
     }
 
-    /// SOP tools MUST appear in the tool registry when an engine handle is
-    /// provided, regardless of config. Proves the parameter-passing path
-    /// works end-to-end.
     #[test]
     fn sop_tools_present_when_engine_provided() {
         let tmp = TempDir::new().unwrap();
@@ -1761,6 +1938,7 @@ mod tests {
             None,
             Some(engine),
             None,
+            None,
         )
         .tools;
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
@@ -1778,12 +1956,69 @@ mod tests {
                 "SOP tool '{name}' must be registered when engine is provided"
             );
         }
+        assert!(
+            !names.contains(&"sop_workshop"),
+            "sop_workshop must stay opt-in while procedural memory is disabled"
+        );
     }
 
-    /// Regression for #6687: two tool registries built from clones of the same
-    /// engine `Arc` must reference the same underlying `SopEngine`. This is the
-    /// property the daemon relies on so MQTT-triggered runs are visible to
-    /// `sop_status`/`sop_approve`/`sop_advance` invoked from agent sessions.
+    #[test]
+    fn sop_workshop_registered_only_when_procedural_memory_enabled() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(neuro_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let browser = BrowserConfig {
+            enabled: false,
+            allowed_domains: vec![],
+            session_name: None,
+            ..BrowserConfig::default()
+        };
+        let http = neuro_config::schema::HttpRequestConfig::default();
+        let mut cfg = test_config(&tmp);
+        cfg.sop.procedural_memory_enabled = true;
+
+        let engine = Arc::new(Mutex::new(SopEngine::new(
+            neuro_config::schema::SopConfig::default(),
+        )));
+
+        let tools = all_tools_with_runtime(
+            Arc::new(Config::default()),
+            &security,
+            &neuro_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            Arc::new(NativeRuntime::new()),
+            mem,
+            None,
+            None,
+            &browser,
+            &http,
+            &neuro_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+            Some(engine),
+            None,
+            None,
+        )
+        .tools;
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+
+        assert!(
+            names.contains(&"sop_workshop"),
+            "sop_workshop must be registered when procedural memory is enabled"
+        );
+    }
+
     #[test]
     fn shared_sop_engine_arc_is_observed_by_multiple_registrations() {
         let tmp = TempDir::new().unwrap();
@@ -1830,6 +2065,7 @@ mod tests {
             None,
             Some(shared_engine.clone()),
             Some(shared_audit.clone()),
+            None,
         );
         let session_b = all_tools_with_runtime(
             Arc::new(Config::default()),
@@ -1852,6 +2088,7 @@ mod tests {
             None,
             Some(shared_engine.clone()),
             Some(shared_audit.clone()),
+            None,
         );
 
         for tools in [&session_a.tools, &session_b.tools] {
@@ -1865,13 +2102,154 @@ mod tests {
         assert!(Arc::strong_count(&shared_audit) >= 3);
     }
 
-    /// Regression: `discord_search` and the `sessions_*` tools must open their
-    /// SQLite stores under the SHARED `config.data_dir` (where the channel
-    /// orchestrator / gateway WRITE them), not the per-agent `workspace_dir`.
-    /// Reading the per-agent dir made the tools see empty DBs and litter a
-    /// stray `memory/discord.db` + `sessions/sessions.db` into every agent
-    /// workspace. With `data_dir` and `workspace_dir` deliberately distinct,
-    /// nothing must be created under the workspace.
+    #[tokio::test]
+    async fn sop_approve_registry_binds_the_calling_agent_alias() {
+        use crate::sop::types::{
+            Sop, SopAdmissionPolicy, SopEvent, SopExecutionMode, SopPriority, SopRunAction,
+            SopRunStatus, SopStep, SopStepKind, SopTrigger, SopTriggerSource,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(neuro_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        let mut groups = HashMap::new();
+        groups.insert(
+            "release".to_string(),
+            ApprovalGroupConfig {
+                members: vec!["agent:NeuroOperator".to_string()],
+            },
+        );
+        let mut policies = HashMap::new();
+        policies.insert(
+            "prod".to_string(),
+            ApprovalPolicyConfig {
+                required_group: Some("release".to_string()),
+                quorum: 1,
+                request_route: None,
+                escalation_route: None,
+            },
+        );
+        let mut engine = SopEngine::new(neuro_config::schema::SopConfig {
+            approval: SopApprovalConfig { groups, policies },
+            ..Default::default()
+        })
+        .with_approval_broker(Arc::new(crate::sop::approval::ApprovalBroker::disabled()));
+        engine.set_sops_for_test(vec![Sop {
+            name: "deploy".into(),
+            description: "test".into(),
+            version: "1.0.0".into(),
+            priority: SopPriority::Normal,
+            execution_mode: SopExecutionMode::Supervised,
+            triggers: vec![SopTrigger::Manual],
+            steps: vec![
+                SopStep {
+                    number: 1,
+                    title: "gate".into(),
+                    kind: SopStepKind::Execute,
+                    requires_confirmation: true,
+                    policy: Some("prod".into()),
+                    ..SopStep::default()
+                },
+                SopStep {
+                    number: 2,
+                    title: "execute".into(),
+                    kind: SopStepKind::Execute,
+                    ..SopStep::default()
+                },
+            ],
+            cooldown_secs: 0,
+            max_concurrent: 1,
+            location: None,
+            deterministic: false,
+            admission_policy: SopAdmissionPolicy::Parallel,
+            max_pending_approvals: 0,
+            agent: None,
+        }]);
+        let action = engine
+            .start_run(
+                "deploy",
+                SopEvent {
+                    source: SopTriggerSource::Manual,
+                    topic: None,
+                    payload: None,
+                    timestamp: crate::sop::engine::now_iso8601(),
+                },
+            )
+            .unwrap();
+        let run_id = match action {
+            SopRunAction::WaitApproval { run_id, .. } => run_id,
+            other => panic!("expected WaitApproval, got {other:?}"),
+        };
+        let shared_engine = Arc::new(Mutex::new(engine));
+        let cfg = test_config(&tmp);
+        let browser = BrowserConfig::default();
+        let http = neuro_config::schema::HttpRequestConfig::default();
+        let web = neuro_config::schema::WebFetchConfig::default();
+        let risk = neuro_config::schema::RiskProfileConfig::default();
+
+        let build = |agent_alias: &str, memory: Arc<dyn Memory>| {
+            all_tools_with_runtime(
+                Arc::new(Config::default()),
+                &security,
+                &risk,
+                agent_alias,
+                Arc::new(NativeRuntime::new()),
+                memory,
+                None,
+                None,
+                &browser,
+                &http,
+                &web,
+                tmp.path(),
+                &HashMap::new(),
+                None,
+                &cfg,
+                None,
+                false,
+                None,
+                Some(shared_engine.clone()),
+                None,
+                None,
+            )
+            .tools
+        };
+        let unauthorized_tools = build("NeuroAgent", mem.clone());
+        let authorized_tools = build("NeuroOperator", mem);
+
+        let unauthorized = unauthorized_tools
+            .iter()
+            .find(|tool| tool.name() == "sop_approve")
+            .expect("unauthorized registry has sop_approve");
+        let result = unauthorized
+            .execute(serde_json::json!({ "run_id": run_id.clone() }))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        assert_eq!(
+            shared_engine
+                .lock()
+                .unwrap()
+                .get_run(&run_id)
+                .map(|run| run.status),
+            Some(SopRunStatus::WaitingApproval)
+        );
+
+        let authorized = authorized_tools
+            .iter()
+            .find(|tool| tool.name() == "sop_approve")
+            .expect("authorized registry has sop_approve");
+        let result = authorized
+            .execute(serde_json::json!({ "run_id": run_id }))
+            .await
+            .unwrap();
+        assert!(result.success, "authorized alias must resolve: {result:?}");
+    }
+
     #[test]
     fn shared_store_tools_open_data_dir_not_per_agent_workspace() {
         let tmp = TempDir::new().unwrap();
@@ -1932,6 +2310,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .tools;
 
@@ -1958,9 +2337,6 @@ mod tests {
         );
     }
 
-    /// Regression for #6687 blocker: a config with `sop.sops_dir` set but no
-    /// `agents.default` must not fail SOP engine construction. The per-agent
-    /// paths now use `agent_alias` instead of the hardcoded `"default"` string.
     #[tokio::test]
     async fn sop_audit_memory_uses_agent_alias_not_default() {
         let tmp = TempDir::new().unwrap();
@@ -2031,12 +2407,6 @@ mod tests {
         }
     }
 
-    /// End-to-end wiring test (issue #4627): tools registered via
-    /// `default_tools_with_runtime` against an ephemeral runtime must surface the
-    /// loud warning (shell/file_read/file_edit) or refuse outright (file_write).
-    /// The per-tool unit tests construct tools directly with the flag; this is
-    /// the only test that proves `has_filesystem_access()` is actually threaded
-    /// through registration to all four tools.
     #[tokio::test]
     async fn registered_tools_warn_or_block_on_ephemeral_runtime() {
         let tmp = TempDir::new().unwrap();
@@ -2205,12 +2575,6 @@ mod tests {
         assert!(names.contains(&"proxy_config"));
     }
 
-    /// Wiring guard for issue #6689: SOP tools registered via `all_tools` must
-    /// carry a real audit logger, so a tool-driven run persists the documented
-    /// `sop_run_*` Memory key. The per-tool unit tests prove `with_audit` works;
-    /// this is the only test proving registration actually wires it. Without the
-    /// `.with_audit(...)` calls in the SOP block, the audit trail is silently a
-    /// no-op on the agent path (the path the AMQP/sop_execute deployment uses).
     #[tokio::test]
     async fn registered_sop_tools_persist_audit_trail() {
         let tmp = TempDir::new().unwrap();
@@ -2265,6 +2629,7 @@ mod tests {
                 None,
                 Some(sop_engine),
                 Some(sop_audit),
+                None,
             )
             .tools
         };
@@ -2294,6 +2659,7 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
         assert!(names.contains(&"shell"));
         assert!(names.contains(&"file_read"));
+        assert!(names.contains(&"deliver_file"));
         assert!(names.contains(&"file_write"));
         assert!(names.contains(&"file_edit"));
         assert!(names.contains(&"glob_search"));
@@ -2362,7 +2728,7 @@ mod tests {
     fn tool_result_with_error_serde() {
         let result = ToolResult {
             success: false,
-            output: String::new(),
+            output: ToolOutput::default(),
             error: Some("boom".into()),
         };
         let json = serde_json::to_string(&result).unwrap();
@@ -2373,11 +2739,7 @@ mod tests {
 
     #[test]
     fn tool_spec_serde() {
-        let spec = ToolSpec {
-            name: "test".into(),
-            description: "A test tool".into(),
-            parameters: serde_json::json!({"type": "object"}),
-        };
+        let spec = ToolSpec::new("test", "A test tool", serde_json::json!({"type": "object"}));
         let json = serde_json::to_string(&spec).unwrap();
         let parsed: ToolSpec = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.name, "test");
@@ -2599,5 +2961,134 @@ mod tests {
             !subagent.iter().any(|n| n == ModelSwitchTool::NAME),
             "subagent must not be able to switch the inherited model"
         );
+    }
+
+    #[test]
+    fn all_tools_registers_read_skill_for_compact_agent_override_over_global_full() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(neuro_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let browser = BrowserConfig::default();
+        let http = neuro_config::schema::HttpRequestConfig::default();
+        let mut cfg = test_config(&tmp);
+        // Global stays Full; a runtime profile flips this agent to Compact and
+        // the agent selects it via `runtime_profile`.
+        cfg.skills.prompt_injection_mode = neuro_config::schema::SkillsPromptInjectionMode::Full;
+        cfg.runtime_profiles.insert(
+            "compact_profile".to_string(),
+            neuro_config::schema::RuntimeProfileConfig {
+                prompt_injection_mode: Some(
+                    neuro_config::schema::SkillsPromptInjectionMode::Compact,
+                ),
+                ..Default::default()
+            },
+        );
+        cfg.agents.insert(
+            "test-agent".to_string(),
+            neuro_config::schema::AliasedAgentConfig {
+                runtime_profile: "compact_profile".into(),
+                ..Default::default()
+            },
+        );
+
+        let tools = all_tools(
+            Arc::new(cfg.clone()),
+            &security,
+            &neuro_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            mem,
+            None,
+            None,
+            &browser,
+            &http,
+            &neuro_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+        )
+        .tools;
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert!(
+            names.contains(&"read_skill"),
+            "compact runtime-profile override should register read_skill even when global is full"
+        );
+    }
+
+    #[test]
+    fn all_tools_omits_read_skill_for_full_agent_override_over_global_compact() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy::default());
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(neuro_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+
+        let browser = BrowserConfig::default();
+        let http = neuro_config::schema::HttpRequestConfig::default();
+        let mut cfg = test_config(&tmp);
+        // Global is Compact; a runtime profile pins this agent to Full and the
+        // agent selects it via `runtime_profile`.
+        cfg.skills.prompt_injection_mode = neuro_config::schema::SkillsPromptInjectionMode::Compact;
+        cfg.runtime_profiles.insert(
+            "full_profile".to_string(),
+            neuro_config::schema::RuntimeProfileConfig {
+                prompt_injection_mode: Some(neuro_config::schema::SkillsPromptInjectionMode::Full),
+                ..Default::default()
+            },
+        );
+        cfg.agents.insert(
+            "test-agent".to_string(),
+            neuro_config::schema::AliasedAgentConfig {
+                runtime_profile: "full_profile".into(),
+                ..Default::default()
+            },
+        );
+
+        let tools = all_tools(
+            Arc::new(cfg.clone()),
+            &security,
+            &neuro_config::schema::RiskProfileConfig::default(),
+            "test-agent",
+            mem,
+            None,
+            None,
+            &browser,
+            &http,
+            &neuro_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+        )
+        .tools;
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert!(
+            !names.contains(&"read_skill"),
+            "full runtime-profile override should omit read_skill even when global is compact"
+        );
+    }
+}
+
+#[cfg(test)]
+mod todo_registration_tests {
+    #[test]
+    fn todo_write_tool_name_is_stable() {
+        use neuro_api::tool::Tool;
+        assert_eq!(super::todo_write::TodoWriteTool::new().name(), "TodoWrite");
     }
 }

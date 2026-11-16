@@ -63,6 +63,43 @@ journalctl --user -u neuro --since "1h ago"
 
 </div>
 
+### Environment overrides (systemd)
+
+Use a user-service override when the daemon needs environment variables that are not present in your interactive shell:
+
+<div class="os-tabs-src">
+
+#### sh
+
+```sh
+systemctl --user edit neuro.service
+```
+
+</div>
+
+For example, a Bedrock profile that uses `credential_process` needs `AWS_PROFILE` in the service environment:
+
+```ini
+[Service]
+Environment=AWS_PROFILE=neuro-bedrock
+```
+
+After saving the override, reload and restart the user service:
+
+<div class="os-tabs-src">
+
+#### sh
+
+```sh
+systemctl --user daemon-reload
+systemctl --user restart neuro
+journalctl --user -u neuro -f
+```
+
+</div>
+
+The generated user service sets `HOME=%h`, so provider code that reads files under the service user's home directory can resolve paths such as `~/.aws/config`. If an override references an executable, use an absolute path; systemd services often run with a smaller `PATH` than an interactive shell.
+
 ### Starting before user login
 
 The CLI only ever writes a user-scoped unit (`systemctl --user`), which by default starts at login and stops at logout. To keep Neuro running on a headless box without an active session, lingering must be enabled for the service user.

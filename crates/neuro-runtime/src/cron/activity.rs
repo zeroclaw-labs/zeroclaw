@@ -93,6 +93,7 @@ mod tests {
             delete_after_run: false,
             allowed_tools: None,
             uses_memory: true,
+            shell_output_format: Default::default(),
             source: "imperative".into(),
             created_at: Utc::now(),
             next_run: Utc::now(),

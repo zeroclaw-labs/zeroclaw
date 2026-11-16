@@ -1,13 +1,4 @@
 //! Performance benchmarks for Neuro hot paths.
-//!
-//! Benchmarks cover:
-//!   - Tool dispatch (XML parsing, native parsing)
-//!   - Memory store/recall cycles (SQLite backend)
-//!   - Agent turn cycle (full orchestration loop)
-//!
-//! Run: `cargo bench`
-//!
-//! Ref: <https://github.com/dimaneuron/neuro/issues/618> (item 7)
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
@@ -20,7 +11,7 @@ use neuro::memory;
 use neuro::memory::{Memory, MemoryCategory};
 use neuro::observability::{NoopObserver, Observer};
 use neuro::providers::{ChatRequest, ChatResponse, ModelProvider, ToolCall};
-use neuro::tools::{Tool, ToolResult};
+use neuro::tools::{Tool, ToolOutput, ToolResult};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -130,7 +121,7 @@ impl Tool for NoopTool {
     async fn execute(&self, _args: serde_json::Value) -> Result<ToolResult> {
         Ok(ToolResult {
             success: true,
-            output: String::new(),
+            output: ToolOutput::default(),
             error: None,
         })
     }

@@ -315,6 +315,7 @@ pub fn set_proactive_for_telegram(
             }),
             false,
             None,
+            true,
         )?;
     }
     Ok(true)
@@ -1326,6 +1327,7 @@ pub async fn bind_dedicated_telegram(
             reply_queue_depth_max: template.reply_queue_depth_max,
             echo_voice_transcript: template.echo_voice_transcript,
             bot_ui_language: template.bot_ui_language,
+            debounce_ms: template.debounce_ms,
         };
     }
     config.mark_dirty(&format!("channels.telegram.{tg_alias}"));

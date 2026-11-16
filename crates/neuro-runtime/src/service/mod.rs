@@ -44,12 +44,6 @@ impl FromStr for InitSystem {
 }
 
 impl InitSystem {
-    /// Resolve auto-detection to a concrete init system
-    ///
-    /// Detection order (deny-by-default):
-    /// 1. `/run/systemd/system` exists → Systemd
-    /// 2. `/run/openrc` exists AND OpenRC binary present → OpenRC
-    /// 3. else → Error (unknown init system)
     #[cfg(target_os = "linux")]
     pub fn resolve(self) -> Result<Self> {
         match self {
@@ -68,7 +62,6 @@ impl InitSystem {
 }
 
 /// Detect the active init system on Linux
-///
 /// Checks for systemd and OpenRC in order, returning the first match.
 /// Returns an error if neither is detected.
 #[cfg(target_os = "linux")]
@@ -863,12 +856,6 @@ fn uninstall_linux(config: &Config, init_system: InitSystem) -> Result<()> {
     Ok(())
 }
 
-/// Detect if the executable lives under a Homebrew prefix and return the
-/// corresponding `var/neuro` directory.
-///
-/// Homebrew installs binaries into `<prefix>/Cellar/<formula>/<version>/bin/`
-/// and symlinks them through `<prefix>/bin/` and `<prefix>/opt/<formula>/`.
-/// The canonical `var` directory is `<prefix>/var`.
 pub fn homebrew_var_dir_from_exe(exe: &Path) -> Option<PathBuf> {
     let resolved = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
     let exe = resolved.as_path();
@@ -1910,12 +1897,6 @@ fn install_windows(config: &Config) -> Result<()> {
         .args(["/Delete", "/TN", task_name, "/F"])
         .output();
 
-    // Run at the invoking user's normal privilege (LIMITED), not HIGHEST.
-    // This is a per-user ONLOGON task driving a user-level daemon; running it
-    // elevated makes the daemon's RPC pipe owned by an elevated token, so a
-    // non-elevated `zerocode` can't connect unless it too is run as admin.
-    // Matching the user's standard token keeps the pipe reachable from the
-    // normal desktop session.
     run_checked(Command::new("schtasks").args([
         "/Create",
         "/TN",
@@ -2713,7 +2694,7 @@ mod linux_service_tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod service_helper_tests {
     use super::*;
 
     #[test]
@@ -2867,22 +2848,6 @@ mod tests {
             script.contains("checkpath --directory --owner neuro:neuro"),
             "start_pre must ensure /var/lib/neuro exists with correct ownership"
         );
-    }
-
-    #[test]
-    fn warn_if_binary_in_home_detects_home_path() {
-        use std::path::PathBuf;
-
-        let home_path = PathBuf::from("/home/user/.cargo/bin/neuro");
-        assert!(home_path.to_string_lossy().contains("/home/"));
-        assert!(home_path.to_string_lossy().contains(".cargo/bin"));
-
-        let cargo_path = PathBuf::from("/home/user/.cargo/bin/neuro");
-        assert!(cargo_path.to_string_lossy().contains(".cargo/bin"));
-
-        let system_path = PathBuf::from("/usr/local/bin/neuro");
-        assert!(!system_path.to_string_lossy().contains("/home/"));
-        assert!(!system_path.to_string_lossy().contains(".cargo/bin"));
     }
 
     #[cfg(unix)]

@@ -79,7 +79,7 @@ pub async fn execute_operator_command(command: &str, working_dir: &Path) -> Tool
         Err(e) => {
             return ToolResult {
                 success: false,
-                output: String::new(),
+                output: Default::default(),
                 error: Some(format!("Failed to build shell command: {e}")),
             };
         }
@@ -103,7 +103,7 @@ pub async fn execute_operator_command(command: &str, working_dir: &Path) -> Tool
         Err(e) => {
             return ToolResult {
                 success: false,
-                output: String::new(),
+                output: Default::default(),
                 error: Some(format!("Failed to spawn command: {e}")),
             };
         }
@@ -123,7 +123,7 @@ pub async fn execute_operator_command(command: &str, working_dir: &Path) -> Tool
                 tokio::join!(read_capped(stdout_handle), read_capped(stderr_handle));
             ToolResult {
                 success: status.success(),
-                output: stdout,
+                output: stdout.into(),
                 error: if stderr.is_empty() {
                     None
                 } else {
@@ -133,14 +133,14 @@ pub async fn execute_operator_command(command: &str, working_dir: &Path) -> Tool
         }
         Ok(Err(e)) => ToolResult {
             success: false,
-            output: String::new(),
+            output: Default::default(),
             error: Some(format!("Failed to execute command: {e}")),
         },
         Err(_) => {
             let _ = child.start_kill();
             ToolResult {
                 success: false,
-                output: String::new(),
+                output: Default::default(),
                 error: Some(format!(
                     "Command timed out after {OPERATOR_COMMAND_TIMEOUT_SECS}s and was killed"
                 )),
@@ -287,6 +287,8 @@ mod tests {
             subject: None,
             passive_context: false,
             conversation_scope: neuro_api::channel::ChannelConversationScope::Sender,
+            explicitly_addressed: false,
+            internal_sop_event: None,
             sender_alt: None,
         };
         assert!(is_channel_operator(&config, &alice));
