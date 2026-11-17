@@ -870,6 +870,19 @@ pub fn model_provider_runtime_options_from_model_provider_entry(
     }
 }
 
+/// Neuro default: the AIWorkers gateway (`auto` routes to text-only backends)
+/// rejects image parts anywhere in a request (HTTP 400), so unless the operator
+/// chose a policy, tool-result images are dropped for it (`omit`) rather than
+/// relocated into a user message. An explicit non-default policy is kept.
+fn apply_family_tool_result_image_default(options: &mut ModelProviderRuntimeOptions, family: &str) {
+    if family == "aiworkers"
+        && options.tool_result_image_policy
+            == neuro_config::schema::ToolResultImagePolicy::default()
+    {
+        options.tool_result_image_policy = neuro_config::schema::ToolResultImagePolicy::Omit;
+    }
+}
+
 /// Resolve `ModelProviderRuntimeOptions` from an agent's `model_provider` alias
 /// (`"<type>.<alias>"`). Returns safe defaults when the agent alias doesn't
 /// exist, doesn't have a `model_provider` set, or names a non-existent entry.
@@ -892,6 +905,7 @@ pub fn provider_runtime_options_for_agent(
         {
             options.provider_api_url = Some(uri.to_string());
         }
+        apply_family_tool_result_image_default(&mut options, family);
     }
 
     options
@@ -908,6 +922,7 @@ pub fn provider_runtime_options_for_alias(
     {
         options.provider_api_url = Some(uri.to_string());
     }
+    apply_family_tool_result_image_default(&mut options, family);
     options
 }
 
@@ -3213,6 +3228,35 @@ mod tests {
             Some(&entry),
         );
         assert_eq!(opts.vision, Some(false));
+    }
+
+    #[test]
+    fn aiworkers_defaults_tool_result_images_to_omit_unless_configured() {
+        use neuro_config::schema::{Config, ToolResultImagePolicy};
+        let mut config = Config::default();
+        let default_opts = provider_runtime_options_for_alias(&config, "aiworkers", "default");
+        assert_eq!(
+            default_opts.tool_result_image_policy,
+            ToolResultImagePolicy::Omit
+        );
+        let other = provider_runtime_options_for_alias(&config, "openai", "default");
+        assert_eq!(
+            other.tool_result_image_policy,
+            ToolResultImagePolicy::default()
+        );
+        config
+            .providers
+            .models
+            .aiworkers
+            .entry("default".to_string())
+            .or_default()
+            .base
+            .tool_result_image_policy = ToolResultImagePolicy::ImageUrl;
+        let explicit = provider_runtime_options_for_alias(&config, "aiworkers", "default");
+        assert_eq!(
+            explicit.tool_result_image_policy,
+            ToolResultImagePolicy::ImageUrl
+        );
     }
 
     #[test]
