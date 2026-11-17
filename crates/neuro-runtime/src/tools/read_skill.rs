@@ -216,7 +216,7 @@ description = "Ship safely"
         assert!(!result.success);
         assert_eq!(
             result.error.as_deref(),
-            Some("Unknown skill 'calendar'. Available skills: weather, neuro-docs")
+            Some("Unknown skill 'calendar'. Available skills: neuro-docs, weather")
         );
     }
 

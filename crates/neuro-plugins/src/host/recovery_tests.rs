@@ -1250,7 +1250,7 @@ fn an_install_keeps_a_stage_whose_lease_is_held() {
     );
     assert_eq!(
         tests::dir_entries(root.path()),
-        [name.as_str(), ".neuro-package-lock-v1", "race"]
+        [".neuro-package-lock-v1", name.as_str(), "race"]
     );
     assert!(root.path().join(&name).join("lease").is_file());
     assert_eq!(
@@ -1285,7 +1285,7 @@ fn an_install_whose_sweep_meets_a_replaced_lock_refuses_before_staging() {
     assert!(!root.path().join("race").exists());
     assert_eq!(
         tests::dir_entries(root.path()),
-        [abandoned.as_str(), ".neuro-package-lock-v1", "old-lock"]
+        [".neuro-package-lock-v1", abandoned.as_str(), "old-lock"]
     );
     assert_eq!(
         std::fs::read(root.path().join(&abandoned).join("package/bytes")).unwrap(),

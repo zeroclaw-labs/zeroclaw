@@ -3398,16 +3398,16 @@ mod tests {
         let (out, parent) = assemble_native_compat(
             &config,
             Vec::new(),
-            vec![Box::new(NamedSourceTool("remote__echo"))],
+            vec![Box::new(NamedSourceTool("scopedremote__echo"))],
         )
         .await;
-        let tool = assert_native_owns(&out, &parent, "remote__echo");
+        let tool = assert_native_owns(&out, &parent, "scopedremote__echo");
         let result = tool.execute(serde_json::json!({})).await.unwrap();
         assert!(
             result.output.to_string().contains("mcp answered"),
             "the call reached the MCP server: {result:?}"
         );
-        assert!(out.mcp_tool_names.contains("remote__echo"));
+        assert!(out.mcp_tool_names.contains("scopedremote__echo"));
     }
 
     /// Deferred MCP: no static source tool answers under the MCP name, and the
@@ -3421,17 +3421,17 @@ mod tests {
         let (out, parent) = assemble_native_compat(
             &config,
             Vec::new(),
-            vec![Box::new(NamedSourceTool("remote__echo"))],
+            vec![Box::new(NamedSourceTool("scopedremote__echo"))],
         )
         .await;
         assert!(
-            crate::agent::tool_execution::find_tool(&out.registry, "remote__echo").is_none(),
+            crate::agent::tool_execution::find_tool(&out.registry, "scopedremote__echo").is_none(),
             "no static tool answers before the deferred MCP tool activates"
         );
-        assert_parent_has_no_source(&parent, "remote__echo");
+        assert_parent_has_no_source(&parent, "scopedremote__echo");
         let search = assert_native_owns(&out, &parent, "tool_search");
         let selected = search
-            .execute(serde_json::json!({"query": "select:remote__echo"}))
+            .execute(serde_json::json!({"query": "select:scopedremote__echo"}))
             .await
             .unwrap();
         assert!(selected.success, "{selected:?}");
@@ -3441,14 +3441,14 @@ mod tests {
             .expect("deferred MCP tools activate through tool_search")
             .lock()
             .unwrap()
-            .get_resolved("remote__echo")
+            .get_resolved("scopedremote__echo")
             .expect("the MCP tool is activated");
         let result = activated.execute(serde_json::json!({})).await.unwrap();
         assert!(
             result.output.to_string().contains("mcp answered"),
             "the activated call reached the MCP server: {result:?}"
         );
-        assert_parent_has_no_source(&parent, "remote__echo");
+        assert_parent_has_no_source(&parent, "scopedremote__echo");
     }
 
     /// An MCP capability tool keeps its name too.
