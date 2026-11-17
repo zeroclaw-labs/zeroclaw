@@ -16297,16 +16297,33 @@ fn collect_configured_channels_with_authority(
         let display_name = if lk.use_feishu { "Feishu" } else { "Lark" };
         // See the matching comment in `build_channel_by_id`: `from_config`
         // reads the secrets off the struct, so resolve them first.
+        // Fail-soft like the other channels here: skip + log.
         let mut lk_resolved = lk.clone();
-        lk_resolved.app_secret = resolve_channel_secret(&config, &lk.app_secret)?;
-        lk_resolved.encrypt_key = match lk.encrypt_key.as_deref() {
-            Some(v) => Some(resolve_channel_secret(&config, v)?),
-            None => None,
-        };
-        lk_resolved.verification_token = match lk.verification_token.as_deref() {
-            Some(v) => Some(resolve_channel_secret(&config, v)?),
-            None => None,
-        };
+        let lark_secrets: anyhow::Result<()> = (|| {
+            lk_resolved.app_secret = resolve_channel_secret(&config, &lk.app_secret)?;
+            lk_resolved.encrypt_key = match lk.encrypt_key.as_deref() {
+                Some(v) => Some(resolve_channel_secret(&config, v)?),
+                None => None,
+            };
+            lk_resolved.verification_token = match lk.verification_token.as_deref() {
+                Some(v) => Some(resolve_channel_secret(&config, v)?),
+                None => None,
+            };
+            Ok(())
+        })();
+        if let Err(e) = lark_secrets {
+            ::neuro_log::record!(
+                ERROR,
+                ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                    .with_outcome(::neuro_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "alias": alias.clone(),
+                        "error": e.to_string(),
+                    })),
+                "Lark/Feishu channel skipped: a secret could not be resolved"
+            );
+            continue;
+        }
         channels.push(ConfiguredChannel {
             display_name,
             alias: Some(alias.clone()),

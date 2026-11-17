@@ -1842,6 +1842,7 @@ impl WhatsAppWebChannel {
                 channel_alias: Some(alias.to_string()),
                 sender: sender.to_string(),
                 platform_sender_id: None,
+                sender_alt: None,
                 // Reply to the originating chat JID (DM or group), passed
                 // through unchanged (library handles LID addressing internally).
                 reply_target,
