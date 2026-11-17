@@ -26,6 +26,9 @@ pub struct SkillFrontmatter {
     /// prompt even in compact skill-prompt mode. See `Skill::always`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub always: bool,
+    /// Telegram `/knopka` button text. See `Skill::button_label`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slash_options: Vec<SkillSlashOption>,
 }
@@ -52,6 +55,12 @@ impl SkillFrontmatter {
                 "Option<String>",
                 false,
                 "SPDX license identifier (e.g. MIT).",
+            ),
+            field(
+                "button",
+                "Option<String>",
+                false,
+                "Telegram /knopka button text (max 32 chars, emoji allowed); the skill name is shown when unset.",
             ),
             field(
                 "author",
@@ -147,7 +156,7 @@ mod tests {
         let fields = SkillFrontmatter::prop_fields();
         assert_eq!(
             fields.len(),
-            8,
+            9,
             "SkillFrontmatter::prop_fields drifted from struct definition; \
              update both when adding/removing FLAT fields (slash_options is \
              nested and deliberately excluded)"

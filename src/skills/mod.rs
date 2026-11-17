@@ -118,6 +118,20 @@ pub async fn handle_command(
                         ));
                     }
                 }
+                // Workspace skills (`<agent workspace>/skills/`) are what /knopka
+                // and the agent prompt also read; list them next to the bundles.
+                for agent_alias in config.agents.keys() {
+                    let skills_dir = config.agent_workspace_dir(agent_alias).join("skills");
+                    let (skills, dropped) = load_skills_from_directory(&skills_dir, allow_scripts);
+                    skipped.extend(dropped);
+                    rendered.push((
+                        get_required_cli_string_with_args(
+                            "cli-skills-list-group-workspace",
+                            &[("alias", agent_alias)],
+                        ),
+                        skills,
+                    ));
+                }
                 let (skills, dropped) = load_skills_with_config_audited(&config.data_dir, config);
                 skipped.extend(dropped);
                 rendered.push((
@@ -793,6 +807,7 @@ fn handle_add(
         tags: Vec::new(),
         // Slash options are authored in the dashboard editor, not at scaffold time.
         slash_options: Vec::new(),
+        button: None,
         // Scaffolded skills load on demand; always-inject is opt-in via the editor.
         always: false,
     };

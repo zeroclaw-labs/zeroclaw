@@ -15284,6 +15284,7 @@ target = "memory_recall"
             tools: vec![],
             prompts: vec!["Run <smoke> & release checks.".into()],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         }];

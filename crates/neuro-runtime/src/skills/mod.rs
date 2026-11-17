@@ -104,6 +104,11 @@ pub struct Skill {
     /// for policy/critical skills that must always be visible to the model.
     #[serde(default)]
     pub always: bool,
+    /// Optional Telegram `/knopka` button text (`button:` frontmatter key or
+    /// `button` in SKILL.toml's `[skill]`), already passed through
+    /// [`sanitize_button_label`]. `None` shows the skill name.
+    #[serde(default)]
+    pub button_label: Option<String>,
     #[serde(skip)]
     pub location: Option<PathBuf>,
 }
@@ -364,6 +369,9 @@ struct SkillMeta {
     /// `always = true`.
     #[serde(default)]
     always: bool,
+    /// See [`Skill::button_label`].
+    #[serde(default)]
+    button: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,6 +417,29 @@ struct SkillMarkdownMeta {
     slash_options: Vec<SkillSlashOption>,
     /// See [`Skill::always`]. Parsed from a top-level `always: true` key.
     always: bool,
+    /// See [`Skill::button_label`]. Parsed from a top-level `button:` key.
+    button_label: Option<String>,
+}
+
+/// Longest button text kept, in Unicode scalar values.
+const MAX_BUTTON_LABEL_CHARS: usize = 32;
+
+/// Normalise a skill-author-supplied button text: drop control characters
+/// (newlines included), trim, cap at [`MAX_BUTTON_LABEL_CHARS`] chars (never
+/// splitting a char), and treat empty as unset.
+pub fn sanitize_button_label(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let capped: String = cleaned
+        .trim()
+        .chars()
+        .take(MAX_BUTTON_LABEL_CHARS)
+        .collect();
+    let capped = capped.trim_end().to_string();
+    if capped.is_empty() {
+        None
+    } else {
+        Some(capped)
+    }
 }
 
 fn default_version() -> String {
@@ -633,9 +664,33 @@ fn origin_hint_of(skill: &Skill) -> &'static str {
     }
 }
 
+/// Bundle alias applied to agents that list no `skill_bundles` of their own.
+const IMPLICIT_DEFAULT_BUNDLE: &str = "default";
+
+/// Bundles an agent actually loads: its own `skill_bundles`, or, when that list
+/// is empty and `[skill_bundles.default]` exists, the implicit `["default"]`.
+fn effective_skill_bundles(
+    config: &neuro_config::schema::Config,
+    agent: &neuro_config::schema::AliasedAgentConfig,
+) -> Vec<String> {
+    if agent.skill_bundles.is_empty() {
+        if config.skill_bundles.contains_key(IMPLICIT_DEFAULT_BUNDLE) {
+            return vec![IMPLICIT_DEFAULT_BUNDLE.to_string()];
+        }
+        return Vec::new();
+    }
+    agent.skill_bundles.clone()
+}
+
 /// [`load_skills_for_agent`] plus the audit-dropped and shadowed candidates the
 /// resolver skipped, so the dashboard can surface them without re-auditing or
-/// re-walking
+/// re-walking.
+///
+/// Neuro-specific: an agent with an empty `skill_bundles` list implicitly gets
+/// the `default` bundle when `[skill_bundles.default]` is configured, so skills
+/// added with `neuro skills add --bundle default` are visible without editing
+/// the agent config. A non-empty list is used verbatim; workspace skills still
+/// shadow bundle skills of the same name.
 pub fn load_skills_for_agent_audited(
     workspace_dir: &Path,
     config: &neuro_config::schema::Config,
@@ -647,7 +702,8 @@ pub fn load_skills_for_agent_audited(
         append_missing_builtin_skills(&mut skills);
         return (skills, dropped, shadows);
     };
-    if agent.skill_bundles.is_empty() {
+    let bundle_aliases = effective_skill_bundles(config, agent);
+    if bundle_aliases.is_empty() {
         append_missing_builtin_skills(&mut skills);
         return (skills, dropped, shadows);
     }
@@ -659,7 +715,7 @@ pub fn load_skills_for_agent_audited(
         .iter()
         .map(|s| (s.name.clone(), origin_hint_of(s)))
         .collect();
-    for bundle_alias in &agent.skill_bundles {
+    for bundle_alias in &bundle_aliases {
         let bundle = match config.skill_bundles.get(bundle_alias) {
             Some(b) => b,
             None => {
@@ -1374,6 +1430,11 @@ fn load_skill_toml(path: &Path) -> Result<Skill> {
         prompts,
         slash_options: manifest.skill.slash_options,
         always: manifest.skill.always,
+        button_label: manifest
+            .skill
+            .button
+            .as_deref()
+            .and_then(sanitize_button_label),
         location: Some(path.to_path_buf()),
     })
 }
@@ -1417,6 +1478,7 @@ fn skill_from_parsed_markdown(
         prompts: vec![parsed.body],
         slash_options: parsed.meta.slash_options,
         always: parsed.meta.always,
+        button_label: parsed.meta.button_label,
         location,
     }
 }
@@ -1531,6 +1593,7 @@ fn load_open_skill_md(path: &Path) -> Result<Skill> {
         prompts: vec![parsed.body],
         slash_options: parsed.meta.slash_options,
         always: parsed.meta.always,
+        button_label: parsed.meta.button_label,
         location: Some(path.to_path_buf()),
     }))
 }
@@ -1618,6 +1681,7 @@ fn parse_simple_frontmatter(s: &str) -> SkillMarkdownMeta {
             "version" => meta.version = Some(val.to_string()),
             "author" => meta.author = Some(val.to_string()),
             "always" => meta.always = val.eq_ignore_ascii_case("true"),
+            "button" => meta.button_label = sanitize_button_label(val),
             "tags" => {
                 if val.is_empty() {
                     // YAML block list follows on subsequent lines
@@ -5098,6 +5162,7 @@ mod prompt_callable_name_tests {
             tools: vec![tool("run.lint", "shell")],
             prompts: Vec::new(),
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         };
@@ -5176,6 +5241,7 @@ mod prompt_callable_name_tests {
             ],
             prompts: Vec::new(),
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         };
@@ -5213,6 +5279,7 @@ mod prompt_callable_name_tests {
             tools: vec![tool("run", "shell"), tool("fetch", "http")],
             prompts: Vec::new(),
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         };
@@ -5244,6 +5311,7 @@ mod prompt_callable_name_tests {
             ],
             prompts: Vec::new(),
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         };
@@ -5422,6 +5490,129 @@ version = "0.1.0"
         );
     }
 
+    /// Config with one agent and a `default` bundle dir holding `bundle_skills`.
+    fn bundle_config(
+        install_root: &Path,
+        data_dir: &Path,
+        agent_workspace: &Path,
+        agent_bundles: &[&str],
+        bundle_dir: Option<&Path>,
+    ) -> neuro_config::schema::Config {
+        let mut config = make_config_with_agent_workspace(
+            install_root,
+            data_dir,
+            "a",
+            agent_workspace.to_path_buf(),
+        );
+        config.agents.get_mut("a").unwrap().skill_bundles =
+            agent_bundles.iter().map(|s| s.to_string()).collect();
+        if let Some(dir) = bundle_dir {
+            config.skill_bundles.insert(
+                "default".to_string(),
+                neuro_config::schema::SkillBundleConfig {
+                    directory: Some(dir.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            );
+            config.skill_bundles.insert(
+                "other".to_string(),
+                neuro_config::schema::SkillBundleConfig {
+                    directory: Some(dir.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            );
+        }
+        config
+    }
+
+    fn names_of(config: &neuro_config::schema::Config) -> Vec<String> {
+        cache::invalidate();
+        load_skills_for_agent_from_config(config, "a")
+            .into_iter()
+            .map(|s| s.name)
+            .collect()
+    }
+
+    #[test]
+    fn implicit_default_bundle_is_visible_when_agent_lists_none() {
+        let (root, data, ws, bundle) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        write_test_skill(bundle.path(), "bundle-only");
+        let config = bundle_config(
+            root.path(),
+            data.path(),
+            ws.path(),
+            &[],
+            Some(&bundle.path().join("skills")),
+        );
+        assert!(names_of(&config).contains(&"bundle-only".to_string()));
+    }
+
+    #[test]
+    fn explicit_bundle_list_is_not_widened_by_default_bundle() {
+        let (root, data, ws, bundle) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        write_test_skill(bundle.path(), "bundle-only");
+        let mut config = bundle_config(
+            root.path(),
+            data.path(),
+            ws.path(),
+            &["missing-bundle"],
+            Some(&bundle.path().join("skills")),
+        );
+        assert!(!names_of(&config).contains(&"bundle-only".to_string()));
+        config.agents.get_mut("a").unwrap().skill_bundles = vec!["other".into()];
+        assert!(names_of(&config).contains(&"bundle-only".to_string()));
+    }
+
+    #[test]
+    fn no_default_bundle_leaves_empty_list_unchanged() {
+        let (root, data, ws) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        write_test_skill(ws.path(), "ws-skill");
+        let config = bundle_config(root.path(), data.path(), ws.path(), &[], None);
+        let names = names_of(&config);
+        assert!(names.contains(&"ws-skill".to_string()));
+    }
+
+    #[test]
+    fn workspace_skill_shadows_implicit_default_bundle_skill() {
+        let (root, data, ws, bundle) = (
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        );
+        write_test_skill(bundle.path(), "same");
+        write_test_skill(ws.path(), "same");
+        let config = bundle_config(
+            root.path(),
+            data.path(),
+            ws.path(),
+            &[],
+            Some(&bundle.path().join("skills")),
+        );
+        cache::invalidate();
+        let (skills, _, shadows) = load_skills_for_agent_from_config_audited(&config, "a");
+        assert_eq!(skills.iter().filter(|s| s.name == "same").count(), 1);
+        assert!(
+            shadows
+                .iter()
+                .any(|s| s.name == "same" && s.origin_hint == "bundle")
+        );
+    }
+
     #[test]
     fn load_skills_for_agent_from_config_empty_bundles_uses_workspace_dir() {
         let install_root = TempDir::new().unwrap();
@@ -5446,6 +5637,50 @@ version = "0.1.0"
             names.contains(&skill_name),
             "with empty skill_bundles, workspace skills must still load; got: {names:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod button_label_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_trims_strips_controls_and_caps_by_chars() {
+        assert_eq!(sanitize_button_label("   "), None);
+        assert_eq!(sanitize_button_label("\n\t"), None);
+        assert_eq!(
+            sanitize_button_label("  🌤 Погода\nсейчас  ").as_deref(),
+            Some("🌤 Погодасейчас")
+        );
+        let long = "я".repeat(40);
+        let cut = sanitize_button_label(&long).unwrap();
+        assert_eq!(cut.chars().count(), 32);
+        let emoji = "🌤".repeat(40);
+        assert_eq!(sanitize_button_label(&emoji).unwrap().chars().count(), 32);
+    }
+
+    #[test]
+    fn skill_md_frontmatter_parses_button() {
+        let p =
+            parse_skill_markdown("---\nname: w\ndescription: d\nbutton: \"🌤 Погода\"\n---\nbody\n");
+        assert_eq!(p.meta.button_label.as_deref(), Some("🌤 Погода"));
+        let p = parse_skill_markdown("---\nname: w\ndescription: d\nbutton:   \n---\nbody\n");
+        assert_eq!(p.meta.button_label, None);
+        let p = parse_skill_markdown("---\nname: w\ndescription: d\n---\nbody\n");
+        assert_eq!(p.meta.button_label, None);
+    }
+
+    #[test]
+    fn skill_toml_button_is_sanitized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SKILL.toml");
+        std::fs::write(
+            &path,
+            "[skill]\nname = \"w\"\ndescription = \"d\"\nbutton = \"  Hi  \"\n",
+        )
+        .unwrap();
+        let skill = load_skill_toml(&path).unwrap();
+        assert_eq!(skill.button_label.as_deref(), Some("Hi"));
     }
 }
 
@@ -5541,6 +5776,7 @@ mod builtin_skill_tests {
             tools: Vec::new(),
             prompts: vec!["Keep this instruction inline.".to_string()],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: Some(PathBuf::from(
                 "/tmp/workspace/skills/operator-runbook/SKILL.md",
@@ -5586,6 +5822,7 @@ mod builtin_skill_tests {
             tools: Vec::new(),
             prompts: vec!["Use the operator's instructions.".to_string()],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: Some(PathBuf::from("/tmp/workspace/skills/neuro-docs/SKILL.md")),
         };

@@ -804,6 +804,7 @@ mod tests {
             tools: Vec::new(),
             prompts: vec!["INLINE_FALLBACK_INSTRUCTIONS".to_string()],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         }];
@@ -1406,6 +1407,7 @@ mod tests {
             tools: Vec::new(),
             prompts: Vec::new(),
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         }];
@@ -1461,6 +1463,7 @@ mod tests {
             tools: Vec::new(),
             prompts: Vec::new(),
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         }];

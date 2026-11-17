@@ -17498,6 +17498,7 @@ Let me check the result."#;
             ],
             prompts: Vec::new(),
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         };
@@ -17645,6 +17646,7 @@ Let me check the result."#;
             tools: vec![],
             prompts: vec!["Run smoke tests before deploy.".into()],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: Some(workspace.path().join("skills/deploy/SKILL.md")),
         }];

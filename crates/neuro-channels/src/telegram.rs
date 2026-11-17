@@ -8910,10 +8910,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     .map(|p| p.read().skills.allow_scripts)
                     .unwrap_or(false);
                 let lang = self.bot_ui_language();
-                let skills = neuro_runtime::knopka_ui::load_user_workspace_skills(
-                    workspace_dir,
-                    allow_scripts,
-                );
+                let skills = self.load_button_skills(workspace_dir, allow_scripts);
                 let page = neuro_runtime::knopka_ui::build_knopka_page(&skills, lang, 0);
                 self.send_knopka_page(chat_id, thread_id, &page).await;
                 true
@@ -9134,6 +9131,33 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         true
     }
 
+    /// Skills behind this channel's `/knopka` buttons: what the owning agent
+    /// actually loads (workspace + bundles), or workspace-only without config.
+    fn load_button_skills(
+        &self,
+        workspace_dir: &std::path::Path,
+        allow_scripts: bool,
+    ) -> Vec<neuro_runtime::skills::Skill> {
+        let channel_ref = format!("telegram.{}", self.alias);
+        match self.persist.as_ref().map(|p| p.read()) {
+            Some(config) => {
+                let owner = config.agent_for_channel(&channel_ref);
+                neuro_runtime::knopka_ui::load_agent_button_skills(
+                    Some(&config),
+                    owner,
+                    workspace_dir,
+                    allow_scripts,
+                )
+            }
+            None => neuro_runtime::knopka_ui::load_agent_button_skills(
+                None,
+                None,
+                workspace_dir,
+                allow_scripts,
+            ),
+        }
+    }
+
     async fn handle_knopka_callback(
         &self,
         cb: &serde_json::Value,
@@ -9175,8 +9199,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             })
             .unwrap_or_default();
 
-        let skills =
-            neuro_runtime::knopka_ui::load_user_workspace_skills(workspace_dir, allow_scripts);
+        let skills = self.load_button_skills(workspace_dir, allow_scripts);
 
         match action {
             neuro_runtime::knopka_ui::KnopkaAction::RunSkill(slug) => {

@@ -6530,6 +6530,7 @@ mod tests {
                     .collect(),
                 prompts: Vec::new(),
                 slash_options: Vec::new(),
+                button_label: None,
                 always: false,
                 location: None,
             }]
@@ -12799,6 +12800,7 @@ mod tests {
                 tools: vec![],
                 prompts: vec!["Run smoke tests before deploy.".into()],
                 slash_options: Vec::new(),
+                button_label: None,
                 always: false,
                 location: None,
             }];
@@ -19304,6 +19306,7 @@ mod tests {
                 .collect(),
             prompts: vec![],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         }
@@ -19414,6 +19417,7 @@ mod tests {
                 }],
                 prompts: vec![],
                 slash_options: Vec::new(),
+                button_label: None,
                 always: false,
                 location: None,
             },
@@ -19483,6 +19487,7 @@ mod tests {
             }],
             prompts: vec![],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         };
@@ -22565,6 +22570,7 @@ model_provider = "custom.only"
             tools: vec![],
             prompts: vec!["Run smoke tests before deploy.".into()],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         }];

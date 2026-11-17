@@ -473,6 +473,7 @@ cli-skills-install-hint = {"  "}O instale: neuro skills install <source>
 cli-skills-installed-header = Skills instaladas ({$count}):
 cli-skills-list-group-bundle = paquete: {$alias}
 cli-skills-list-group-agent = cargada por el agente '{$alias}'
+cli-skills-list-group-workspace = espacio de trabajo: {$alias}
 cli-skills-list-group-global = global / open-skills / plugins (no de un paquete)
 cli-skills-agent-not-configured = el agente '{$alias}' no está configurado
 cli-skills-agent-multiple-bundles = el agente '{$alias}' tiene múltiples paquetes de skills ({$bundles}); pasa --bundle para elegir uno

@@ -426,6 +426,7 @@ mod tests {
             tools: vec![],
             prompts: vec![],
             slash_options: vec![],
+            button_label: None,
             always: false,
             location: loc.map(PathBuf::from),
             description_localizations: Default::default(),

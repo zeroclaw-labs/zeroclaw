@@ -5706,6 +5706,7 @@ permissions = ["http_client"]
             }],
             prompts: Vec::new(),
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         };

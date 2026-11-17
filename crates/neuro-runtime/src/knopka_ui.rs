@@ -1,7 +1,7 @@
 //! Telegram `/knopka` — inline keyboard of user workspace skills.
 
-use crate::skills::{Skill, load_skills_from_directory};
-use neuro_config::schema::BotUiLanguage;
+use crate::skills::{Skill, load_skills_for_agent, load_skills_from_directory};
+use neuro_config::schema::{BotUiLanguage, Config};
 use std::path::Path;
 
 const SKILLS_PER_PAGE: usize = 8;
@@ -74,6 +74,42 @@ pub fn load_user_workspace_skills(workspace_dir: &Path, allow_scripts: bool) -> 
     load_skills_from_directory(&skills_dir, allow_scripts).0
 }
 
+/// Skills behind the `/knopka` buttons for one agent.
+///
+/// Seeds the default skills, then, when the owning agent is known, returns what
+/// that agent actually loads (workspace plus assigned or implicit-default
+/// bundles) through the canonical resolver, minus built-in, open-skills and
+/// plugin skills, which are not user-authored buttons. Without an agent or
+/// config it falls back to [`load_user_workspace_skills`].
+pub fn load_agent_button_skills(
+    config: Option<&Config>,
+    agent_alias: Option<&str>,
+    workspace_dir: &Path,
+    allow_scripts: bool,
+) -> Vec<Skill> {
+    ensure_default_skills(workspace_dir);
+    let (Some(config), Some(alias)) = (config, agent_alias) else {
+        return load_user_workspace_skills(workspace_dir, allow_scripts);
+    };
+    if config.agent(alias).is_none() {
+        return load_user_workspace_skills(workspace_dir, allow_scripts);
+    }
+    load_skills_for_agent(workspace_dir, config, alias)
+        .into_iter()
+        .filter(is_button_skill)
+        .collect()
+}
+
+fn is_button_skill(skill: &Skill) -> bool {
+    // Built-ins are embedded in the binary and have no filesystem location.
+    skill.location.is_some()
+        && !skill.name.starts_with("plugin:")
+        && !skill
+            .tags
+            .iter()
+            .any(|t| t == "open-skills" || t.starts_with("plugin:"))
+}
+
 pub fn parse_knopka_callback(data: &str) -> Option<KnopkaAction> {
     let rest = data.strip_prefix(CALLBACK_PREFIX)?;
     if rest == "help" {
@@ -129,6 +165,9 @@ fn clamp_page(page: usize, total: usize) -> usize {
 }
 
 fn button_label(skill: &Skill) -> String {
+    if let Some(label) = skill.button_label.as_deref().filter(|l| !l.is_empty()) {
+        return label.to_string();
+    }
     let title = skill.name.chars().take(24).collect::<String>();
     if title.is_empty() {
         "skill".into()
@@ -381,5 +420,90 @@ mod tests {
                 .unwrap()
                 .contains("custom")
         );
+    }
+
+    #[test]
+    fn agent_buttons_include_bundle_and_workspace_but_not_builtins() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        let skill_dir = bundle.path().join("bangkok-weather");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: bangkok-weather\ndescription: weather\n---\n# w\n",
+        )
+        .unwrap();
+        let mut config = Config {
+            config_path: root.path().join("config.toml"),
+            data_dir: root.path().join("data"),
+            ..Default::default()
+        };
+        config.skills.open_skills_enabled = false;
+        config.agents.insert(
+            "a".into(),
+            neuro_config::schema::AliasedAgentConfig {
+                workspace: neuro_config::multi_agent::AgentWorkspaceConfig {
+                    path: Some(ws.path().to_path_buf()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        config.skill_bundles.insert(
+            "default".into(),
+            neuro_config::schema::SkillBundleConfig {
+                directory: Some(bundle.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        );
+        let skills = load_agent_button_skills(Some(&config), Some("a"), ws.path(), false);
+        let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"create-skill"), "{names:?}");
+        assert!(names.contains(&"bangkok-weather"), "{names:?}");
+        assert!(!names.contains(&"neuro-docs"), "{names:?}");
+
+        let fallback = load_agent_button_skills(None, None, ws.path(), false);
+        let fallback: Vec<&str> = fallback.iter().map(|s| s.name.as_str()).collect();
+        assert!(fallback.contains(&"create-skill"));
+        assert!(!fallback.contains(&"bangkok-weather"));
+    }
+
+    fn skill_with(name: &str, label: Option<&str>) -> Skill {
+        Skill {
+            name: name.into(),
+            description: "d".into(),
+            description_localizations: Default::default(),
+            version: "1".into(),
+            author: None,
+            tags: Vec::new(),
+            tools: Vec::new(),
+            prompts: Vec::new(),
+            slash_options: Vec::new(),
+            button_label: label.map(str::to_string),
+            always: false,
+            location: None,
+        }
+    }
+
+    #[test]
+    fn button_text_uses_label_and_keeps_callback_slug() {
+        let skills = vec![
+            skill_with("weather", Some("🌤 Погода")),
+            skill_with("plain-skill", None),
+            skill_with("other", Some("🌤 Погода")),
+        ];
+        let page = build_knopka_page(&skills, BotUiLanguage::default(), 0);
+        let rows = page.keyboard["inline_keyboard"].as_array().unwrap();
+        let flat: Vec<&serde_json::Value> =
+            rows.iter().flat_map(|r| r.as_array().unwrap()).collect();
+        let find = |cb: &str| {
+            flat.iter()
+                .find(|b| b["callback_data"] == cb)
+                .unwrap_or_else(|| panic!("missing {cb}"))
+        };
+        assert_eq!(find("knopka:go:weather")["text"], "🌤 Погода");
+        assert_eq!(find("knopka:go:other")["text"], "🌤 Погода");
+        assert_eq!(find("knopka:go:plain_skill")["text"], "plain-skill");
     }
 }

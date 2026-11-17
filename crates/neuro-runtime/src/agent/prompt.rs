@@ -1050,6 +1050,7 @@ mod tests {
             }],
             prompts: vec!["Run smoke tests before deploy.".into()],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         }];
@@ -1107,6 +1108,7 @@ mod tests {
             }],
             prompts: vec!["Run smoke tests before deploy.".into()],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: Some(Path::new("/tmp/workspace/skills/deploy/SKILL.md").to_path_buf()),
         }];
@@ -1155,6 +1157,7 @@ mod tests {
             tools: vec![],
             prompts: vec!["Run smoke tests before deploy.".into()],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         }];
@@ -1205,6 +1208,7 @@ mod tests {
             }],
             prompts: vec!["Never skip the safety review.".into()],
             slash_options: Vec::new(),
+            button_label: None,
             always: true,
             location: Some(
                 Path::new("/tmp/workspace/skills/security-policy/SKILL.md").to_path_buf(),
@@ -1343,6 +1347,7 @@ mod tests {
             }],
             prompts: vec!["Use <tool_call> and & keep output \"safe\"".into()],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         }];

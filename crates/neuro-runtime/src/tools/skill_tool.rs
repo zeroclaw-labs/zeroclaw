@@ -1463,6 +1463,7 @@ mod tests {
             }],
             prompts: vec![],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         };

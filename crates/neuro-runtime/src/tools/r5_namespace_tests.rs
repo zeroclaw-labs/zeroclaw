@@ -209,6 +209,7 @@ async fn r5_names_scoped_refuses_real_guest_in_registry_parent_and_elevation_vie
         }],
         prompts: Vec::new(),
         slash_options: Vec::new(),
+        button_label: None,
         always: false,
         location: None,
     };
@@ -947,6 +948,7 @@ fn late_skill(skill_name: &str, name: &str, target: &str) -> crate::skills::Skil
         }],
         prompts: Vec::new(),
         slash_options: Vec::new(),
+        button_label: None,
         always: false,
         location: None,
     }

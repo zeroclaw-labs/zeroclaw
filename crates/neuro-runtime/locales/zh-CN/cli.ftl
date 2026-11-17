@@ -472,6 +472,7 @@ cli-skills-install-hint = {"  "}或安装: neuro skills install <source>
 cli-skills-installed-header = 已安装的技能 ({$count}):
 cli-skills-list-group-bundle = 技能包：{$alias}
 cli-skills-list-group-agent = 由代理 '{$alias}' 加载
+cli-skills-list-group-workspace = 工作区：{$alias}
 cli-skills-list-group-global = 全局 / open-skills / 插件（非来自技能包）
 cli-skills-agent-not-configured = 代理 '{$alias}' 未配置
 cli-skills-agent-multiple-bundles = 代理 '{$alias}' 有多个技能包（{$bundles}）；请传入 --bundle 以选择其中一个

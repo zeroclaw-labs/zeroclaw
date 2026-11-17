@@ -985,6 +985,7 @@ Write it.
                     max_length: None,
                 },
             ],
+            button_label: None,
             always: false,
             location: None,
         };
@@ -1023,6 +1024,7 @@ Write it.
             tools: Vec::new(),
             prompts: Vec::new(),
             slash_options,
+            button_label: None,
             always: false,
             location: None,
         }

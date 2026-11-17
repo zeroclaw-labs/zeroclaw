@@ -471,6 +471,7 @@ cli-skills-install-hint = {"  "}またはインストール: neuro skills instal
 cli-skills-installed-header = インストール済みのスキル ({$count}):
 cli-skills-list-group-bundle = バンドル: {$alias}
 cli-skills-list-group-agent = エージェント '{$alias}' によって読み込み
+cli-skills-list-group-workspace = ワークスペース: {$alias}
 cli-skills-list-group-global = グローバル / open-skills / プラグイン（バンドル外）
 cli-skills-agent-not-configured = エージェント '{$alias}' は設定されていません
 cli-skills-agent-multiple-bundles = エージェント '{$alias}' には複数のスキルバンドル ({$bundles}) があります。--bundle で1つを選択してください

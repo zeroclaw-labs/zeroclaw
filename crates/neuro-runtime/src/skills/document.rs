@@ -44,6 +44,7 @@ impl SkillDocument {
         write_optional(&mut out, "category", self.frontmatter.category.as_deref());
         write_tags(&mut out, &self.frontmatter.tags);
         write_bool(&mut out, "always", self.frontmatter.always);
+        write_optional(&mut out, "button", self.frontmatter.button.as_deref());
         write_slash_options(&mut out, &self.frontmatter.slash_options);
         out.push_str("---\n");
         if !self.body.is_empty() {
@@ -184,6 +185,7 @@ fn assign(fm: &mut SkillFrontmatter, key: &str, value: &str) {
         "author" => fm.author = Some(value.to_string()),
         "version" => fm.version = Some(value.to_string()),
         "category" => fm.category = Some(value.to_string()),
+        "button" => fm.button = Some(value.to_string()),
         "always" => fm.always = value.eq_ignore_ascii_case("true"),
         _ => {}
     }
@@ -600,6 +602,7 @@ mod tests {
                 category: Some("coding".into()),
                 tags: vec!["slash".into(), "ops".into()],
                 always: false,
+                button: Some("🌤 Погода".into()),
                 slash_options: Vec::new(),
             },
             body: "# Code Review\n\nReviews diffs.\n".into(),

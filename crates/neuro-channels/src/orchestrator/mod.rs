@@ -30641,6 +30641,7 @@ BTC is currently around $65,000 based on latest tool output."#
             }],
             prompts: vec![],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         }];
@@ -30716,6 +30717,7 @@ BTC is currently around $65,000 based on latest tool output."#
             ],
             prompts: Vec::new(),
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         }];
@@ -39273,6 +39275,7 @@ BTC is currently around $65,000 based on latest tool output."#
             }],
             prompts: Vec::new(),
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         }];
@@ -39553,6 +39556,7 @@ BTC is currently around $65,000 based on latest tool output."#
             }],
             prompts: vec!["Always run cargo test before final response.".into()],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         }];
@@ -39619,6 +39623,7 @@ BTC is currently around $65,000 based on latest tool output."#
             }],
             prompts: vec!["Always run cargo test before final response.".into()],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         }];
@@ -39673,6 +39678,7 @@ BTC is currently around $65,000 based on latest tool output."#
             }],
             prompts: vec!["Use <tool_call> and & keep output \"safe\"".into()],
             slash_options: Vec::new(),
+            button_label: None,
             always: false,
             location: None,
         }];
