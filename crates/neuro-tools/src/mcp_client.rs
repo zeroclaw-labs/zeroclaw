@@ -1070,10 +1070,15 @@ impl McpRegistry {
         *self.index.write() = map;
     }
 
-    /// All prefixed tool names from the schema cache (no wake).
+    /// All prefixed tool names from the schema cache (no wake), sorted.
+    ///
+    /// Sorted because callers render this list into the system prompt and the
+    /// tool specs; `HashMap` order differs per registry instance, which would
+    /// change the prompt on every session and defeat provider prompt caching.
     pub fn tool_names(&self) -> Vec<String> {
         let granted = self.granted_names();
-        self.index
+        let mut names: Vec<String> = self
+            .index
             .read()
             .keys()
             .filter(|prefixed| {
@@ -1082,7 +1087,9 @@ impl McpRegistry {
                     .unwrap_or(false)
             })
             .cloned()
-            .collect()
+            .collect();
+        names.sort_unstable();
+        names
     }
 
     /// Tool definition for a given prefixed name (cloned from cache).

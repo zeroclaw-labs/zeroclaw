@@ -38,6 +38,7 @@ tokio = { version = "1.50", default-features = false, features = ["rt-multi-thre
 tower-http = { version = "0.6", default-features = false, features = ["fs"] }
 neuro-api = { workspace = true }
 neuro-config = { workspace = true }
+neuro-rpc-proto = { workspace = true, features = ["schema-export"] }
 neuro-hardware = { workspace = true }
 neuro-providers = { workspace = true }
 neuro-runtime = { workspace = true, features = ["schema-export"] }
@@ -45,4 +46,6 @@ neuro-gateway = { workspace = true, features = ["schema-export"] }
 zerocode = { workspace = true }
 
 [dev-dependencies]
+# Draft 7 validation of the generated OpenRPC schemas (same version neuro-plugins pins).
+jsonschema = { version = "0.48", default-features = false }
 tempfile = "3"

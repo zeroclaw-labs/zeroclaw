@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/neuro-api", "crates/neuro-buildinfo", "crates/neuro-infra", "crates/neuro-config", "crates/neuro-dist", "crates/neuro-log", "crates/neuro-log/tests/fixtures/attribution-macro-support", "crates/neuro-log/tests/fixtures/attribution-macro-consumer", "crates/neuro-tls", "crates/neuro-relay-proto", "apps/zerorelay", "crates/neuro-spawn", "crates/neuro-commands", "crates/neuro-providers", "crates/neuro-memory", "crates/neuro-channels", "crates/neuro-tools", "crates/neuro-sop-graph", "crates/neuro-runtime", "crates/neuro-eval", "apps/zerocode", "crates/neuro-plugins", "crates/neuro-plugins/tests/fixtures/channel-fixture", "crates/neuro-plugins/tests/fixtures/channel-egress-fixture", "crates/neuro-plugins/tests/fixtures/channel-websocket-fixture", "crates/neuro-plugins/tests/fixtures/egress-fixture", "crates/neuro-plugins/tests/fixtures/memory-fixture", "crates/neuro-plugins/tests/fixtures/tool-fixture", "crates/neuro-plugins/tests/fixtures/tool-timeout-fixture", "crates/neuro-plugins/tests/fixtures/tool-sequential-fixture", "crates/neuro-plugins/tests/fixtures/tool-secret-fixture", "crates/neuro-plugins/tests/fixtures/tool-socket-fixture", "crates/neuro-plugins/tests/fixtures/tool-websocket-fixture", "crates/neuro-gateway", "crates/neuro-hardware", "crates/neuro-tool-call-parser", "crates/neuro-macros", "apps/tauri", "tools/fill-translations", "xtask"]
+members = [".", "crates/neuro-api", "crates/neuro-buildinfo", "crates/neuro-rpc-proto", "crates/neuro-rpc-client", "crates/neuro-infra", "crates/neuro-config", "crates/neuro-dist", "crates/neuro-log", "crates/neuro-log/tests/fixtures/attribution-macro-support", "crates/neuro-log/tests/fixtures/attribution-macro-consumer", "crates/neuro-tls", "crates/neuro-relay-proto", "apps/zerorelay", "crates/neuro-spawn", "crates/neuro-commands", "crates/neuro-providers", "crates/neuro-memory", "crates/neuro-channels", "crates/neuro-tools", "crates/neuro-sop-graph", "crates/neuro-runtime", "crates/neuro-eval", "apps/zerocode", "crates/neuro-plugins", "crates/neuro-plugins/tests/fixtures/channel-fixture", "crates/neuro-plugins/tests/fixtures/channel-egress-fixture", "crates/neuro-plugins/tests/fixtures/channel-websocket-fixture", "crates/neuro-plugins/tests/fixtures/egress-fixture", "crates/neuro-plugins/tests/fixtures/memory-fixture", "crates/neuro-plugins/tests/fixtures/tool-fixture", "crates/neuro-plugins/tests/fixtures/tool-timeout-fixture", "crates/neuro-plugins/tests/fixtures/tool-sequential-fixture", "crates/neuro-plugins/tests/fixtures/tool-secret-fixture", "crates/neuro-plugins/tests/fixtures/tool-socket-fixture", "crates/neuro-plugins/tests/fixtures/tool-websocket-fixture", "crates/neuro-gateway", "crates/neuro-hardware", "crates/neuro-tool-call-parser", "crates/neuro-macros", "apps/tauri", "tools/fill-translations", "xtask", "tests/fixtures/runtime-composition-consumer"]
 exclude = ["vendor/crossterm-0.29.0"]
 resolver = "2"
 
@@ -20,6 +20,8 @@ neuro-dist = { path = "crates/neuro-dist", version = "1.1.26" }
 neuro-log = { path = "crates/neuro-log", version = "1.1.26" }
 neuro-tls = { path = "crates/neuro-tls", version = "1.1.26" }
 neuro-relay-proto = { path = "crates/neuro-relay-proto", version = "1.1.26" }
+neuro-rpc-proto = { path = "crates/neuro-rpc-proto", version = "1.1.26" }
+neuro-rpc-client = { path = "crates/neuro-rpc-client", version = "1.1.26" }
 zerorelay = { path = "apps/zerorelay", version = "1.1.26" }
 neuro-spawn = { path = "crates/neuro-spawn", version = "1.1.26" }
 neuro-commands = { path = "crates/neuro-commands", version = "1.1.26" }
@@ -262,6 +264,16 @@ container_excluded_features = [
     "voice-wake",
 ]
 
+# Features left out of the CLI-only build: the same features as the standard
+# distribution, without the dashboard, the web gateway or the ACP bridge that
+# dials it. The `cli-only` selection is resolved from this list; release
+# workflows, installers and docs never repeat it.
+cli_excluded_features = [
+    "gateway",
+    "embedded-web",
+    "acp-bridge",
+]
+
 # Compatibility exclusions for standard distribution artifacts. Release
 # workflows pass only their target triple; feature policy stays here.
 #
@@ -418,7 +430,7 @@ memory-postgres = ["neuro-memory/memory-postgres"]
 # Backends and platform flags — each forwards to ONE crate
 observability-prometheus = [
     "neuro-runtime/observability-prometheus",
-    "neuro-gateway/observability-prometheus",
+    "neuro-gateway?/observability-prometheus",
 ]
 observability-otel = ["neuro-runtime/observability-otel"]
 hardware = ["dep:neuro-hardware", "neuro-hardware/hardware"]
@@ -438,7 +450,8 @@ plugins-wasm = [
 ]
 probe = ["dep:neuro-hardware", "neuro-hardware/probe"]
 webauthn = ["neuro-runtime/webauthn", "neuro-gateway?/webauthn"]
-embedded-web = ["neuro-gateway/embedded-web"]
+# Embeds web/dist in the gateway; it has no effect unless `gateway` is enabled.
+embedded-web = ["neuro-gateway?/embedded-web"]
 
 # Backward-compatible aliases
 fantoccini = ["browser-native"]

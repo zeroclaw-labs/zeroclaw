@@ -45,6 +45,7 @@ pub mod process_stats;
 pub mod quickstart;
 pub mod rag;
 pub mod relay;
+pub mod relay_dashboard;
 pub mod restart;
 pub mod role_personas;
 pub mod routines;

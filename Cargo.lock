@@ -4921,7 +4921,7 @@ dependencies = [
  "pest",
  "pest_derive",
  "serde",
- "similar",
+ "similar 2.7.0",
  "tempfile",
 ]
 
@@ -6573,6 +6573,8 @@ dependencies = [
  "neuro-memory",
  "neuro-plugins",
  "neuro-providers",
+ "neuro-rpc-client",
+ "neuro-rpc-proto",
  "neuro-runtime",
  "neuro-spawn",
  "neuro-tls",
@@ -6599,6 +6601,7 @@ dependencies = [
  "tower-http",
  "uuid",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]
@@ -6831,6 +6834,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "neuro-rpc-client"
+version = "1.1.48"
+dependencies = [
+ "neuro-api",
+ "neuro-rpc-proto",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "neuro-rpc-proto"
+version = "1.1.48"
+dependencies = [
+ "neuro-api",
+ "neuro-config",
+ "neuro-sop-graph",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "neuro-runtime"
 version = "1.1.48"
 dependencies = [
@@ -6872,6 +6898,7 @@ dependencies = [
  "neuro-plugins",
  "neuro-providers",
  "neuro-relay-proto",
+ "neuro-rpc-proto",
  "neuro-sop-graph",
  "neuro-spawn",
  "neuro-tls",
@@ -6914,8 +6941,6 @@ dependencies = [
  "tokio-util",
  "toml 1.1.2+spec-1.1.0",
  "toml_edit 0.25.12+spec-1.1.0",
- "tower",
- "tower-http",
  "urlencoding",
  "uuid",
  "webpki-roots 1.0.12",
@@ -8838,7 +8863,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.117",
@@ -9696,6 +9721,20 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+]
+
+[[package]]
+name = "runtime-composition-consumer"
+version = "1.1.48"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "neuro-api",
+ "neuro-config",
+ "neuro-runtime",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -10600,6 +10639,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbbb5d9659141646ae647b42fe094daf6c6192d1620870b449d9557f748b2daa"
 
 [[package]]
+name = "similar"
+version = "3.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2f8bec09ae8fae0f4f265a4559a9334be3929d8504e9b536df0a41302bd1733"
+
+[[package]]
 name = "simple_asn1"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11364,7 +11409,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand 2.4.1",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",
@@ -14659,11 +14704,13 @@ dependencies = [
  "cargo_metadata 0.18.1",
  "clap",
  "fluent-syntax 0.12.0",
+ "jsonschema",
  "neuro-api",
  "neuro-config",
  "neuro-gateway",
  "neuro-hardware",
  "neuro-providers",
+ "neuro-rpc-proto",
  "neuro-runtime",
  "pulldown-cmark",
  "reqwest 0.12.28",
@@ -14828,6 +14875,7 @@ name = "zerocode"
 version = "1.1.48"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "crossterm",
@@ -14849,7 +14897,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "shellexpand",
- "similar",
+ "similar 3.2.1",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -14862,6 +14910,7 @@ dependencies = [
  "url",
  "webpki-roots 0.26.11",
  "wiremock",
+ "x509-parser 0.16.0",
  "zeroize",
 ]
 
