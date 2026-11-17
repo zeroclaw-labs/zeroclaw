@@ -5,6 +5,10 @@
 #   ./scripts/publish-knopka.sh
 #   BUILD_LINUX=1 ./scripts/publish-knopka.sh
 #   BUILD_DARWIN=1 ./scripts/publish-knopka.sh   # native macOS host triple
+#   BUILD_CLI_ONLY=1 BUILD_LINUX=1 ./scripts/publish-knopka.sh
+#       # additionally builds and uploads neuro-<triple>-cli-only.tar.gz (the
+#       # standard features without the dashboard and web gateway, for
+#       # servers) for every triple built; opt-in, off by default
 #
 # Public download (everyone):
 #   curl -fsSL https://api.knopka.click/files/install.sh | bash
@@ -66,10 +70,19 @@ add_checksum() {
   mv "$STAGING/SHA256SUMS.tmp" "$STAGING/SHA256SUMS"
 }
 
+# package_release_binary TRIPLE [cli-only]
+# The CLI-only variant is built into its own target dir (target/cli-only) so it
+# never overwrites the standard binary, and ships as neuro-<triple>-cli-only.
 package_release_binary() {
   local triple="$1"
+  local variant="${2:-}"
   local asset="neuro-${triple}.tar.gz"
-  local binary="$REPO_ROOT/target/$triple/release/neuro"
+  local bin_dir="$REPO_ROOT/target/$triple/release"
+  if [[ "$variant" == "cli-only" ]]; then
+    asset="neuro-${triple}-cli-only.tar.gz"
+    bin_dir="$CLI_ONLY_TARGET_DIR/$triple/release"
+  fi
+  local binary="$bin_dir/neuro"
 
   [[ -f "$binary" ]] || die "missing binary for $triple: $binary"
 
@@ -91,9 +104,25 @@ package_release_binary() {
     die "binary for $triple does not report version $VERSION — rebuild before publishing"
   fi
 
-  tar -czf "$STAGING/$asset" -C "$REPO_ROOT/target/$triple/release" neuro
+  tar -czf "$STAGING/$asset" -C "$bin_dir" neuro
   add_checksum "$asset"
   upload_file "$STAGING/$asset" "$asset"
+}
+
+CLI_ONLY_TARGET_DIR="$REPO_ROOT/target/cli-only"
+
+# The exact cargo feature list of the CLI-only build for TRIPLE, resolved from
+# the Cargo.toml registry by `xtask generate features` (Selection::CliOnly).
+# Stdout is the comma-joined list; nothing else may be printed there.
+cli_only_features() {
+  local triple="$1" list
+  list="$(cargo run --quiet --locked -p xtask --bin generate -- features --selection cli-only --target "$triple")" ||
+    die "could not resolve the cli-only feature list for $triple"
+  [[ -n "$list" ]] || die "empty cli-only feature list for $triple"
+  case ",$list," in
+  *,gateway,*) die "cli-only feature list for $triple still contains gateway" ;;
+  esac
+  printf '%s\n' "$list"
 }
 
 # Cross-compile a Linux triple natively when the matching GNU toolchain is on
@@ -121,6 +150,23 @@ build_linux_triple() {
   fi
 
   package_release_binary "$triple"
+
+  if [[ "${BUILD_CLI_ONLY:-0}" == "1" ]]; then
+    local features
+    features="$(cli_only_features "$triple")"
+    if command -v "$linker" >/dev/null 2>&1; then
+      echo "==> Cross-compiling neuro $TAG ($triple, CLI-only, native toolchain)..."
+      cargo build --release --locked -p neurolabs --target "$triple" \
+        --target-dir "$CLI_ONLY_TARGET_DIR" --no-default-features --features "$features"
+    else
+      echo "==> Cross-compiling neuro $TAG ($docker_platform → $triple, CLI-only, Docker)..."
+      docker run --platform "$docker_platform" --rm -v "$REPO_ROOT":/src -w /src rust:1.96-bookworm \
+        bash -c 'set -euo pipefail; cargo build --release --locked -p neurolabs --target-dir /src/target/cli-only --no-default-features --features "$1"' _ "$features"
+      mkdir -p "$CLI_ONLY_TARGET_DIR/$triple/release"
+      cp "$CLI_ONLY_TARGET_DIR/release/neuro" "$CLI_ONLY_TARGET_DIR/$triple/release/neuro"
+    fi
+    package_release_binary "$triple" cli-only
+  fi
 }
 
 host_darwin_triple() {
@@ -143,6 +189,15 @@ build_darwin_host() {
   # with "missing binary" even though the build succeeded.
   cargo build --release --locked -p neurolabs --target "$triple"
   package_release_binary "$triple"
+
+  if [[ "${BUILD_CLI_ONLY:-0}" == "1" ]]; then
+    local features
+    features="$(cli_only_features "$triple")"
+    echo "==> Building neuro $TAG ($triple, CLI-only, native)..."
+    cargo build --release --locked -p neurolabs --target "$triple" \
+      --target-dir "$CLI_ONLY_TARGET_DIR" --no-default-features --features "$features"
+    package_release_binary "$triple" cli-only
+  fi
 }
 
 die() {
@@ -213,4 +268,5 @@ if [[ "${BUILD_LINUX:-0}" != "1" && "${BUILD_DARWIN:-0}" != "1" ]]; then
   echo
   echo "Tip: BUILD_LINUX=1 ./scripts/publish-knopka.sh uploads linux amd64 + arm64 tarballs."
   echo "     BUILD_DARWIN=1 ./scripts/publish-knopka.sh uploads the native macOS tarball."
+  echo "     Add BUILD_CLI_ONLY=1 to also publish the neuro-<triple>-cli-only.tar.gz variants."
 fi

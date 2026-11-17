@@ -78,6 +78,7 @@ Neuro — форк [zeroclaw-labs/zeroclaw](https://github.com/zeroclaw-labs/zer
 1. **Картинки в результатах инструментов.** Если шлюз AIWorkers/LiteLLM не принимает `image_url` в сообщениях роли `tool`, ответы инструментов с картинками (`image_gen`, скриншоты) будут возвращать 400. Вернуть прежнее поведение: `tool_result_image_policy = "omit"` для провайдера aiworkers. Решение не принято, конфиг `~/.neuro/config.toml` не менялся.
 2. Остатки версий 0.8.7 в `tauri.conf.json`, `nix/web.nix`, `firmware/esp32/Cargo.lock` (на работу Neuro не влияют).
 3. Прямо сейчас в `~/neuro/target/debug` кэш сборки был удалён (он занимал 87 ГБ), при следующей сборке пересоздастся.
+4. **Решение: `--cli-only` (сборка без дашборда и веб-шлюза, для серверов).** Добавлена в предсобранный поток: `install.sh --cli-only` качает `neuro-<triple>-cli-only.tar.gz` (checksum в том же `SHA256SUMS`; если релиз такого архива не публикует, установщик сообщает об этом и предлагает запустить без `--cli-only`). `neuro update` в CLI-only сборке теперь обновляется на тот же `-cli-only` архив, `neuro update --standard` по-прежнему переключает на обычный. Публикация — только по явному запросу: `BUILD_CLI_ONLY=1 scripts/publish-knopka.sh` или `scripts/pub.sh --cli-only` (список фич — `cargo xtask`-подкоманда `generate features --selection cli-only`). По умолчанию публикуется только обычная сборка, пока CLI-only архивы не выложены, `install.sh --cli-only` и `neuro update` в CLI-only сборке будут сообщать, что архива нет.
 
 ## 8. Как делать следующие синхронизации
 

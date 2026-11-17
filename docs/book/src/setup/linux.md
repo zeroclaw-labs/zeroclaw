@@ -65,17 +65,19 @@ curl -fsSL https://raw.githubusercontent.com/dimaneuron/neuro/master/install.sh 
 
 </div>
 
-It builds from source, so the installer sets up Rust when it is missing. In a
-CLI-only build:
+The installer downloads the pre-built CLI-only archive
+(`neuro-<triple>-cli-only.tar.gz`); if the release does not publish it for your
+platform, it says so and you can re-run without `--cli-only`. In a CLI-only
+build:
 
 - `neuro gateway` and `neuro desktop` say that the dashboard needs the
   standard build, and `neuro status` shows the web UI as not included.
 - Channels that receive webhooks, such as `webhook` and Lark, keep their own
   listeners.
-- To update and stay CLI-only, re-run the installer with `--cli-only`.
-  Releases publish only the standard build, so `neuro update` stops and
-  explains the choice. `neuro update --standard` switches to the standard
-  build, which adds the dashboard and web gateway; the daemon then starts the
+- `neuro update` stays CLI-only: it installs the matching CLI-only archive,
+  and explains the choice if the release does not publish one (re-run the
+  installer with `--cli-only` once it does). `neuro update --standard`
+  switches to the standard build, which adds the dashboard and web gateway; the daemon then starts the
   gateway, by default on `127.0.0.1:42617` with pairing required.
 - There is no gateway pairing for remote clients. Run zerocode on the server
   over SSH, or connect with an OIDC token; see

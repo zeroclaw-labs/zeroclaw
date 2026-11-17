@@ -5,7 +5,8 @@ set -eu
 # Downloads and installs pre-built Neuro binaries from a release mirror.
 # POSIX sh — no bash required. Works on Alpine, Debian, macOS, everywhere.
 
-# Flat release mirror: latest.txt, neuro-<triple>.tar.gz, SHA256SUMS
+# Flat release mirror: latest.txt, neuro-<triple>.tar.gz (standard) and
+# neuro-<triple>-cli-only.tar.gz (no dashboard/web gateway), SHA256SUMS
 NEURO_RELEASE_BASE="${NEURO_RELEASE_BASE:-https://api.knopka.click/files}"
 
 # ── Output helpers (terminal-aware) ──────────────────────────────
@@ -94,14 +95,20 @@ install_prebuilt_fail() {
 }
 
 install_prebuilt() {
-  local triple version asset_name asset_url sha256_url tmp_dir
+  local triple version asset_name asset_url sha256_url tmp_dir build_label
   triple=$(detect_target_triple)
 
   if [ -z "$triple" ]; then
     install_prebuilt_fail "No pre-built binary for this platform."
   fi
 
-  asset_name="neuro-${triple}.tar.gz"
+  if [ "$CLI_ONLY" = true ]; then
+    asset_name="neuro-${triple}-cli-only.tar.gz"
+    build_label="CLI-only"
+  else
+    asset_name="neuro-${triple}.tar.gz"
+    build_label="standard"
+  fi
 
   if [ -z "$NEURO_RELEASE_BASE" ]; then
     install_prebuilt_fail "NEURO_RELEASE_BASE is not set."
@@ -120,10 +127,21 @@ install_prebuilt() {
   echo
   printf "%s\n" "$(bold "Installing Neuro ${version} (pre-built)")"
   info "Platform: $triple"
+  info "Build:    $build_label"
   info "Source:   $asset_url"
   echo
 
   if [ "$DRY_RUN" = true ]; then
+    # Best effort: tell the user early when the CLI-only build is not published.
+    if [ "$CLI_ONLY" = true ]; then
+      if sums=$(curl -fsSL "$sha256_url" 2>/dev/null); then
+        if ! printf '%s\n' "$sums" | awk -v name="$asset_name" '$2 == name || $2 == "*" name {found=1} END {exit !found}'; then
+          install_prebuilt_fail "The CLI-only build is not published for $triple in release $version. Re-run without --cli-only to install the standard build."
+        fi
+      else
+        warn "[dry-run] Could not fetch SHA256SUMS to check that the CLI-only build is published."
+      fi
+    fi
     info "[dry-run] Would download $asset_url"
     info "[dry-run] Would install to $CARGO_HOME/bin/neuro"
     return 0
@@ -136,13 +154,20 @@ install_prebuilt() {
     install_prebuilt_fail "Could not fetch SHA256SUMS."
   fi
 
-  expected=$(grep "$asset_name" "$tmp_dir/SHA256SUMS" | awk '{print $1}')
+  expected=$(awk -v name="$asset_name" '$2 == name || $2 == "*" name {print $1; exit}' "$tmp_dir/SHA256SUMS")
   if [ -z "$expected" ]; then
+    if [ "$CLI_ONLY" = true ]; then
+      install_prebuilt_fail "The CLI-only build is not published for $triple in release $version. Re-run without --cli-only to install the standard build."
+    fi
     install_prebuilt_fail "No pre-built binary published for $triple."
   fi
 
-  curl -fSL --progress-bar "$asset_url" -o "$tmp_dir/$asset_name" ||
+  if ! curl -fSL --progress-bar "$asset_url" -o "$tmp_dir/$asset_name"; then
+    if [ "$CLI_ONLY" = true ]; then
+      install_prebuilt_fail "The CLI-only build is not published for $triple in release $version (download failed). Re-run without --cli-only to install the standard build."
+    fi
     install_prebuilt_fail "Download failed."
+  fi
 
   if command -v sha256sum >/dev/null 2>&1; then
     actual=$(sha256sum "$tmp_dir/$asset_name" | awk '{print $1}')
@@ -180,6 +205,10 @@ Options:
   --no-modify-path     Don't add Neuro to PATH in your shell profile; just
                        print the line to add manually
   --skip-quickstart    Skip the post-install quickstart prompt
+  --cli-only           Install the CLI-only build (no dashboard or web gateway;
+                       meant for servers). Fails if the release does not
+                       publish it for this platform
+  --prebuilt           Accepted for compatibility (pre-built is the only mode)
   --uninstall          Remove Neuro binary and optionally config/data
   -h, --help           Show this help
   -V, --version        Show the published release version
@@ -188,6 +217,7 @@ Examples:
   $0
   $0 --skip-quickstart
   $0 --prefix /tmp/neuro-test --skip-quickstart
+  $0 --cli-only --skip-quickstart
   $0 --dry-run
   $0 --uninstall
 
@@ -281,6 +311,8 @@ quickstart_needed() {
 SKIP_QUICKSTART=false
 UNINSTALL=false
 DRY_RUN=false
+CLI_ONLY=false
+UNSUPPORTED_FLAG=""
 MODIFY_PATH=true
 PREFIX="$HOME"
 
@@ -297,8 +329,9 @@ while [ $# -gt 0 ]; do
   --no-modify-path) MODIFY_PATH=false ;;
   --skip-quickstart) SKIP_QUICKSTART=true ;;
   --prebuilt) ;; # accepted for compatibility; pre-built is the only mode
+  --cli-only) CLI_ONLY=true ;;
   --source | --minimal | --preset | --features | --apps | --with-gateway | --without-gateway | --without-tui | --list-features)
-    die "This installer only ships pre-built binaries. Remove $1."
+    UNSUPPORTED_FLAG="${UNSUPPORTED_FLAG:-$1}"
     ;;
   --uninstall) UNINSTALL=true ;;
   -h | --help)
@@ -320,6 +353,13 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+if [ -n "$UNSUPPORTED_FLAG" ]; then
+  if [ "$CLI_ONLY" = true ]; then
+    die "--cli-only is a complete feature set; it cannot be combined with $UNSUPPORTED_FLAG."
+  fi
+  die "This installer only ships pre-built binaries. Remove $UNSUPPORTED_FLAG."
+fi
 
 # ── Derive paths from prefix ─────────────────────────────────────
 

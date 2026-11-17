@@ -12,6 +12,8 @@
 #   ./scripts/pub.sh --linux         # same as default, explicit
 #   ./scripts/pub.sh --darwin        # native macOS tarball
 #   ./scripts/pub.sh --all           # linux + darwin
+#   ./scripts/pub.sh --cli-only      # also publish neuro-<triple>-cli-only.tar.gz
+#                                    # (no dashboard/web gateway; for servers)
 #   ./scripts/pub.sh --bump patch    # bump Cargo.toml version first, then publish
 #   ./scripts/pub.sh --bump minor --all
 #   ./scripts/pub.sh --no-verify     # skip post-upload verification
@@ -36,6 +38,7 @@ VERIFY_TIMEOUT="${PUB_VERIFY_TIMEOUT:-30}"
 
 BUILD_LINUX=0
 BUILD_DARWIN=0
+BUILD_CLI_ONLY=0
 BUMP=""
 VERIFY=1
 ALLOW_DIRTY=0
@@ -75,6 +78,10 @@ while [[ $# -gt 0 ]]; do
   --all)
     BUILD_LINUX=1
     BUILD_DARWIN=1
+    shift
+    ;;
+  --cli-only)
+    BUILD_CLI_ONLY=1
     shift
     ;;
   --bump)
@@ -255,8 +262,10 @@ info "  public:    $FILES_BASE"
 if [[ "$DRY_RUN" == "1" ]]; then
   echo
   echo "dry-run: would run"
-  [[ "$BUILD_LINUX" == "1" ]] && echo "  BUILD_LINUX=1 ./scripts/publish-knopka.sh"
-  [[ "$BUILD_DARWIN" == "1" ]] && echo "  BUILD_DARWIN=1 ./scripts/publish-knopka.sh"
+  cli_only_env=""
+  [[ "$BUILD_CLI_ONLY" == "1" ]] && cli_only_env="BUILD_CLI_ONLY=1 "
+  [[ "$BUILD_LINUX" == "1" ]] && echo "  ${cli_only_env}BUILD_LINUX=1 ./scripts/publish-knopka.sh"
+  [[ "$BUILD_DARWIN" == "1" ]] && echo "  ${cli_only_env}BUILD_DARWIN=1 ./scripts/publish-knopka.sh"
   echo "  then verify $FILES_BASE/{latest.txt,SHA256SUMS,neuro-*.tar.gz}"
   exit 0
 fi
@@ -265,7 +274,7 @@ fi
 # publish-knopka.sh owns the build + upload mechanics. It reads BUILD_LINUX /
 # BUILD_DARWIN from the environment, so we export rather than re-implement.
 
-export BUILD_LINUX BUILD_DARWIN
+export BUILD_LINUX BUILD_DARWIN BUILD_CLI_ONLY
 ./scripts/publish-knopka.sh
 
 # ── Verify ─────────────────────────────────────────────────────────
@@ -299,6 +308,11 @@ check_url "${FILES_BASE}/install.sh" "install.sh"
 if [[ "$BUILD_LINUX" == "1" ]]; then
   check_url "${FILES_BASE}/neuro-x86_64-unknown-linux-gnu.tar.gz" "neuro-x86_64-unknown-linux-gnu.tar.gz"
   check_url "${FILES_BASE}/neuro-aarch64-unknown-linux-gnu.tar.gz" "neuro-aarch64-unknown-linux-gnu.tar.gz"
+  if [[ "$BUILD_CLI_ONLY" == "1" ]]; then
+    for triple in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+      check_url "${FILES_BASE}/neuro-${triple}-cli-only.tar.gz" "neuro-${triple}-cli-only.tar.gz"
+    done
+  fi
 fi
 
 if [[ "$BUILD_DARWIN" == "1" ]]; then
@@ -308,6 +322,9 @@ if [[ "$BUILD_DARWIN" == "1" ]]; then
   x86_64) darwin_triple="x86_64-apple-darwin" ;;
   esac
   check_url "${FILES_BASE}/neuro-${darwin_triple}.tar.gz" "neuro-${darwin_triple}.tar.gz"
+  if [[ "$BUILD_CLI_ONLY" == "1" ]]; then
+    check_url "${FILES_BASE}/neuro-${darwin_triple}-cli-only.tar.gz" "neuro-${darwin_triple}-cli-only.tar.gz"
+  fi
 fi
 
 # `latest.txt` must advertise the version we just built, otherwise `neuro
@@ -323,7 +340,11 @@ fi
 # Every tarball we just built must have a checksum entry.
 sums="$(curl -fsSL --max-time "$VERIFY_TIMEOUT" "${FILES_BASE}/SHA256SUMS" 2>/dev/null || true)"
 if [[ "$BUILD_LINUX" == "1" ]]; then
-  for asset in neuro-x86_64-unknown-linux-gnu.tar.gz neuro-aarch64-unknown-linux-gnu.tar.gz; do
+  linux_assets="neuro-x86_64-unknown-linux-gnu.tar.gz neuro-aarch64-unknown-linux-gnu.tar.gz"
+  if [[ "$BUILD_CLI_ONLY" == "1" ]]; then
+    linux_assets="$linux_assets neuro-x86_64-unknown-linux-gnu-cli-only.tar.gz neuro-aarch64-unknown-linux-gnu-cli-only.tar.gz"
+  fi
+  for asset in $linux_assets; do
     if grep -q " ${asset}\$" <<<"$sums"; then
       printf '    ok   %-44s checksum present\n' "$asset"
     else

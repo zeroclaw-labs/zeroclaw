@@ -1304,11 +1304,11 @@ cli-update-prebuilt-channel-note = Pre-built updates use the lean standard distr
 cli-update-available = Update available: v{$current} -> v{$latest}
 cli-update-forcing-reinstall = Forcing reinstall: v{$current} -> v{$latest}
 cli-update-not-writable = install directory {$dir} is not writable ({$error}); re-run `neuro update` with elevated privileges (sudo on macOS/Linux, an Administrator console on Windows)
-# A CLI-only build (no gateway) answers `neuro update` with this unless --standard is given.
-cli-update-cli-only-needs-standard =
-    This is a CLI-only build, and releases publish only the standard build. The standard build adds the dashboard and web gateway, which start with the daemon, by default on {$address} with pairing required.
+# A CLI-only build (no gateway) updates to the CLI-only archive; this is shown when the release has none.
+cli-update-cli-only-archive-missing =
+    This is a CLI-only build, but this release publishes no CLI-only archive for this platform. The standard build adds the dashboard and web gateway, which start with the daemon, by default on {$address} with pairing required.
     To switch to the standard build, run: neuro update --standard
-    To stay CLI-only, re-run the installer: install.sh --cli-only
+    To stay CLI-only, reinstall a release that publishes it: install.sh --cli-only
 cli-update-switching-to-standard = Switching this CLI-only build to the standard build, which adds the dashboard and web gateway.
 
 # ── self-test (neuro self-test) ──

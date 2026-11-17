@@ -173,16 +173,16 @@ fn use_github_releases() -> bool {
     )
 }
 
-/// Why a CLI-only build updates only with `--standard`: what the standard
-/// build adds, with the gateway's default address, and how to choose.
-fn cli_only_needs_standard_message() -> String {
+/// Why a CLI-only build found no CLI-only archive in the release: what the
+/// standard build adds, with the gateway's default address, and how to choose.
+fn cli_only_archive_missing_message() -> String {
     let gateway = neuro_config::schema::GatewayConfig::default();
     let address = format!("{}:{}", gateway.host, gateway.port);
 
     #[cfg(feature = "agent-runtime")]
     {
         get_required_cli_string_with_args(
-            "cli-update-cli-only-needs-standard",
+            "cli-update-cli-only-archive-missing",
             &[("address", &address)],
         )
     }
@@ -190,11 +190,11 @@ fn cli_only_needs_standard_message() -> String {
     #[cfg(not(feature = "agent-runtime"))]
     {
         format!(
-            "This is a CLI-only build, and releases publish only the standard build. The \
-             standard build adds the dashboard and web gateway, which start with the daemon, \
-             by default on {address} with pairing required.\n\
+            "This is a CLI-only build, but this release publishes no CLI-only archive for this \
+             platform. The standard build adds the dashboard and web gateway, which start with \
+             the daemon, by default on {address} with pairing required.\n\
              To switch to the standard build, run: neuro update --standard\n\
-             To stay CLI-only, re-run the installer: install.sh --cli-only"
+             To stay CLI-only, reinstall a release that publishes it: install.sh --cli-only"
         )
     }
 }
@@ -212,7 +212,6 @@ fn update_switching_to_standard_message() -> String {
             .to_string()
     }
 }
-
 
 #[derive(Debug)]
 pub struct UpdateInfo {
@@ -232,7 +231,7 @@ pub struct UpdateInfo {
 /// Check for available updates without downloading.
 /// If `target_version` is `Some`, fetch that specific release tag instead of latest.
 /// `standard` is `neuro update --standard`: a CLI-only build then takes the
-/// standard archive (see `stays_cli_only`).
+/// standard archive instead of the CLI-only one (see `stays_cli_only`).
 pub async fn check(target_version: Option<&str>, standard: bool) -> Result<UpdateInfo> {
     check_from(None, target_version, standard).await
 }
@@ -297,7 +296,10 @@ async fn check_release_mirror(
 
     let latest = tag.trim_start_matches('v').to_string();
     let triple = current_target_triple().context("no pre-built binary for this platform")?;
-    let asset_name = format!("neuro-{triple}.tar.gz");
+    let asset_name = format!(
+        "{}.tar.gz",
+        release_archive_stem(triple, stays_cli_only(standard))
+    );
 
     Ok(UpdateInfo {
         current_version: current.to_string(),
@@ -457,11 +459,6 @@ async fn run_pipeline(
                 "{}",
                 update_already_current_message(&update_info.current_version)
             )?;
-            // A CLI-only build gets the same guidance as for a newer release:
-            // without --standard it never takes the standard build.
-            if stays_cli_only(standard) {
-                writeln!(out, "{}", cli_only_needs_standard_message())?;
-            }
         }
         return Ok(());
     }
@@ -538,12 +535,20 @@ async fn run_pipeline(
         .tempdir()
         .context("failed to create temp dir")?;
     let staging = temp_dir.path().join("staging");
-    let main_binary = download_release(
+    let main_binary = match download_release(
         &download_url,
         update_info.sha256sums_url.as_deref(),
         &staging,
     )
-    .await?;
+    .await
+    {
+        // The flat mirror cannot list assets, so a release without the
+        // CLI-only archive only shows up as a 404 on its download.
+        Err(e) if stays_cli_only(standard) && is_download_not_found(&e) => {
+            bail!(cli_only_archive_missing_message())
+        }
+        other => other?,
+    };
 
     emit_json_event(
         json,
@@ -699,36 +704,47 @@ fn is_installable_release_asset(name: &str, target: &str, standard: bool) -> boo
     release_asset_matches(name, target, stays_cli_only(standard))
 }
 
-/// Whether this update keeps a CLI-only build (no gateway). Releases publish
-/// only the standard build, with the dashboard and web gateway, so a CLI-only
-/// build installs nothing unless `--standard` asks to switch to it. A standard
-/// build ignores the flag.
+/// Whether this update keeps a CLI-only build (no gateway) on the CLI-only
+/// archive. `--standard` switches such a build to the standard archive; a
+/// standard build ignores the flag.
 fn stays_cli_only(standard: bool) -> bool {
     !cfg!(feature = "gateway") && !standard
 }
 
-/// Whether `name` is the standard archive for `target`. With `stay_cli_only`
-/// nothing matches, so a CLI-only build is never replaced by the standard
-/// build without `--standard`.
-fn release_asset_matches(name: &str, target: &str, stay_cli_only: bool) -> bool {
-    if stay_cli_only {
-        return false;
+/// Name stem of the release archive for `target`: the standard build is
+/// `neuro-<target>`, the CLI-only build `neuro-<target>-cli-only`.
+fn release_archive_stem(target: &str, cli_only: bool) -> String {
+    if cli_only {
+        format!("neuro-{target}-cli-only")
+    } else {
+        format!("neuro-{target}")
     }
+}
+
+/// Whether `name` is the release archive of the wanted build for `target`:
+/// the CLI-only archive when `cli_only`, otherwise the standard archive.
+fn release_asset_matches(name: &str, target: &str, cli_only: bool) -> bool {
+    let stem = release_archive_stem(target, cli_only);
     // .tar.gz and .tgz are universal across all platforms
-    if name == format!("neuro-{target}.tar.gz") || name == format!("neuro-{target}.tgz") {
+    if name == format!("{stem}.tar.gz") || name == format!("{stem}.tgz") {
         return true;
     }
     // On Windows the release artifacts are published as .zip
-    if target.contains("windows") && name == format!("neuro-{target}.zip") {
+    if target.contains("windows") && name == format!("{stem}.zip") {
         return true;
     }
     false
 }
 
+/// Whether a download failed because the release has no such asset.
+fn is_download_not_found(err: &anyhow::Error) -> bool {
+    err.to_string().starts_with("download returned 404")
+}
+
 /// Why `run` found nothing to install.
 fn no_release_archive_message(standard: bool) -> String {
     if stays_cli_only(standard) {
-        return cli_only_needs_standard_message();
+        return cli_only_archive_missing_message();
     }
     "no suitable binary found for this platform".to_string()
 }
@@ -1938,26 +1954,52 @@ mod tests {
     }
 
     #[test]
-    fn a_build_staying_cli_only_matches_no_release_archive() {
+    fn a_cli_only_build_matches_only_the_cli_only_archive() {
         for target in [
             "x86_64-unknown-linux-gnu",
             "aarch64-unknown-linux-gnu",
             "aarch64-apple-darwin",
             "x86_64-pc-windows-msvc",
         ] {
-            for name in [
+            let standard = [
                 format!("neuro-{target}.tar.gz"),
                 format!("neuro-{target}.tgz"),
                 format!("neuro-{target}.zip"),
-            ] {
-                assert!(!release_asset_matches(&name, target, true), "{name}");
+            ];
+            let cli_only = [
+                format!("neuro-{target}-cli-only.tar.gz"),
+                format!("neuro-{target}-cli-only.tgz"),
+                format!("neuro-{target}-cli-only.zip"),
+            ];
+            for name in &standard {
+                assert!(!release_asset_matches(name, target, true), "{name}");
             }
+            for name in &cli_only {
+                // The standard build never takes the CLI-only archive.
+                assert!(!release_asset_matches(name, target, false), "{name}");
+            }
+            let windows = target.contains("windows");
+            assert!(release_asset_matches(&cli_only[0], target, true));
+            assert!(release_asset_matches(&cli_only[1], target, true));
+            assert_eq!(release_asset_matches(&cli_only[2], target, true), windows);
+            assert!(release_asset_matches(&standard[0], target, false));
+            assert_eq!(release_asset_matches(&standard[2], target, false), windows);
         }
-        assert!(release_asset_matches(
-            "neuro-x86_64-unknown-linux-gnu.tar.gz",
+        assert!(!release_asset_matches(
+            "neuro-aarch64-apple-darwin-cli-only.tar.gz",
             "x86_64-unknown-linux-gnu",
-            false
+            true
         ));
+    }
+
+    #[test]
+    fn download_not_found_is_recognised() {
+        assert!(is_download_not_found(&anyhow::Error::msg(
+            "download returned 404 Not Found"
+        )));
+        assert!(!is_download_not_found(&anyhow::Error::msg(
+            "download returned 500 Internal Server Error"
+        )));
     }
 
     /// A release with this host's standard archive among other assets, and the
@@ -1976,7 +2018,29 @@ mod tests {
 
     #[cfg(not(feature = "gateway"))]
     #[test]
-    fn this_cli_only_build_selects_nothing_without_standard() {
+    fn this_cli_only_build_selects_the_cli_only_archive_without_standard() {
+        let target = current_target_triple().expect("supported test platform");
+        let ext = if target.contains("windows") {
+            "zip"
+        } else {
+            "tar.gz"
+        };
+        let cli_only = format!("neuro-{target}-cli-only.{ext}");
+        let release = make_release(&[&format!("neuro-{target}.{ext}"), &cli_only, "SHA256SUMS"]);
+        assert_eq!(
+            find_asset_url(&release, false),
+            Some(format!("https://example.com/{cli_only}"))
+        );
+        // `--standard` still switches to the standard archive.
+        assert_eq!(
+            find_asset_url(&release, true),
+            Some(format!("https://example.com/neuro-{target}.{ext}"))
+        );
+    }
+
+    #[cfg(not(feature = "gateway"))]
+    #[test]
+    fn this_cli_only_build_selects_nothing_when_the_release_has_no_cli_only_archive() {
         let (release, _) = release_with_this_standard_archive();
         assert_eq!(find_asset_url(&release, false), None);
 
@@ -2062,14 +2126,9 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("v{release}: {e:#}"));
 
-            // Only a CLI-only build adds the guidance, as for a newer release.
-            let mut lines = vec![update_already_current_message(current)];
-            if !cfg!(feature = "gateway") {
-                lines.push(cli_only_needs_standard_message());
-            }
             assert_eq!(
                 String::from_utf8(out).unwrap(),
-                format!("{}\n", lines.join("\n")),
+                format!("{}\n", update_already_current_message(current)),
                 "v{release}"
             );
         }
@@ -2077,14 +2136,14 @@ mod tests {
 
     #[cfg(not(feature = "gateway"))]
     #[tokio::test]
-    async fn run_in_a_cli_only_build_refuses_a_newer_release_without_standard() {
+    async fn run_in_a_cli_only_build_refuses_a_newer_release_without_a_cli_only_archive() {
         let server = releases_api_with("999.0.0", 0).await;
         let mut out = Vec::new();
         let err = run_from(Some(&server.uri()), None, false, false, false, &mut out)
             .await
             .unwrap_err();
 
-        assert_eq!(err.to_string(), cli_only_needs_standard_message());
+        assert_eq!(err.to_string(), cli_only_archive_missing_message());
         assert_eq!(
             String::from_utf8(out).unwrap(),
             format!(
