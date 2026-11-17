@@ -3363,6 +3363,25 @@ mod tests {
         );
     }
 
+    /// The process-wide MCP supervisor is keyed by server name, so tests that
+    /// run in parallel need names of their own. Renames this config's bundled
+    /// servers with `tag` and returns the first server's name.
+    fn rename_bundled_mcp_servers(config: &mut Config, tag: &str) -> String {
+        let mut first = String::new();
+        for server in &mut config.mcp.servers {
+            server.name = format!("{}{tag}", server.name);
+            if first.is_empty() {
+                first = server.name.clone();
+            }
+        }
+        for bundle in config.mcp_bundles.values_mut() {
+            for name in &mut bundle.servers {
+                *name = format!("{name}{tag}");
+            }
+        }
+        first
+    }
+
     /// Exactly one tool owns `name`, dispatch reaches it rather than the source
     /// tool, and the delegate's parent view holds no source tool with the name.
     fn assert_native_owns<'a>(
@@ -3395,19 +3414,21 @@ mod tests {
         let server2 = mock_mcp_http_server().await;
         let mut config = config_with_bundled_mcp(server.uri(), server2.uri());
         config.mcp.deferred_loading = false;
+        let remote = rename_bundled_mcp_servers(&mut config, "eager");
+        let echo = format!("{remote}__echo");
         let (out, parent) = assemble_native_compat(
             &config,
             Vec::new(),
-            vec![Box::new(NamedSourceTool("scopedremote__echo"))],
+            vec![Box::new(NamedSourceTool(Box::leak(echo.clone().into_boxed_str())))],
         )
         .await;
-        let tool = assert_native_owns(&out, &parent, "scopedremote__echo");
+        let tool = assert_native_owns(&out, &parent, &echo);
         let result = tool.execute(serde_json::json!({})).await.unwrap();
         assert!(
             result.output.to_string().contains("mcp answered"),
             "the call reached the MCP server: {result:?}"
         );
-        assert!(out.mcp_tool_names.contains("scopedremote__echo"));
+        assert!(out.mcp_tool_names.contains(&echo));
     }
 
     /// Deferred MCP: no static source tool answers under the MCP name, and the
@@ -3418,20 +3439,22 @@ mod tests {
         let server2 = mock_mcp_http_server().await;
         let mut config = config_with_bundled_mcp(server.uri(), server2.uri());
         config.mcp.deferred_loading = true;
+        let remote = rename_bundled_mcp_servers(&mut config, "deferred");
+        let echo = format!("{remote}__echo");
         let (out, parent) = assemble_native_compat(
             &config,
             Vec::new(),
-            vec![Box::new(NamedSourceTool("scopedremote__echo"))],
+            vec![Box::new(NamedSourceTool(Box::leak(echo.clone().into_boxed_str())))],
         )
         .await;
         assert!(
-            crate::agent::tool_execution::find_tool(&out.registry, "scopedremote__echo").is_none(),
+            crate::agent::tool_execution::find_tool(&out.registry, &echo).is_none(),
             "no static tool answers before the deferred MCP tool activates"
         );
-        assert_parent_has_no_source(&parent, "scopedremote__echo");
+        assert_parent_has_no_source(&parent, &echo);
         let search = assert_native_owns(&out, &parent, "tool_search");
         let selected = search
-            .execute(serde_json::json!({"query": "select:scopedremote__echo"}))
+            .execute(serde_json::json!({"query": &format!("select:{echo}")}))
             .await
             .unwrap();
         assert!(selected.success, "{selected:?}");
@@ -3441,14 +3464,14 @@ mod tests {
             .expect("deferred MCP tools activate through tool_search")
             .lock()
             .unwrap()
-            .get_resolved("scopedremote__echo")
+            .get_resolved(&echo)
             .expect("the MCP tool is activated");
         let result = activated.execute(serde_json::json!({})).await.unwrap();
         assert!(
             result.output.to_string().contains("mcp answered"),
             "the activated call reached the MCP server: {result:?}"
         );
-        assert_parent_has_no_source(&parent, "scopedremote__echo");
+        assert_parent_has_no_source(&parent, &echo);
     }
 
     /// An MCP capability tool keeps its name too.
