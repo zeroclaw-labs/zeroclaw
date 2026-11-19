@@ -172,8 +172,18 @@ pub struct HistoryPrunerConfig {
     pub enabled: bool,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: usize,
+    /// No effect; nothing reads it. Use `max_history_messages` to keep recent turns.
+    ///
+    /// The key is still accepted so existing configs keep loading. To bound
+    /// context by size instead, use `max_context_tokens` or
+    /// `context_compact_ratio`.
     #[serde(default = "default_keep_recent")]
     pub keep_recent: usize,
+    /// No effect; nothing reads it. Use `keep_tool_context_turns` instead.
+    ///
+    /// The key is still accepted so existing configs keep loading.
+    /// `keep_tool_context_turns` sets how many earlier turns keep their tool
+    /// calls and results.
     #[serde(default = "default_collapse")]
     pub collapse_tool_results: bool,
 }
