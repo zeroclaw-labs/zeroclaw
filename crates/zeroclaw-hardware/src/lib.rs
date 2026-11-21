@@ -1,6 +1,6 @@
 #![allow(clippy::to_string_in_format_args)]
 //! Hardware discovery — USB device enumeration and introspection.
-//! See `docs/hardware-peripherals-design.md` for the full design.
+//! See `docs/book/src/hardware/hardware-peripherals-design.md` for the full design.
 
 pub mod catalog;
 pub mod device;

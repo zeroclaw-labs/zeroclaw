@@ -160,8 +160,8 @@ pub(crate) async fn discord_edit_interaction_response(
 ) -> anyhow::Result<()> {
     let url = format!("{api_base}/webhooks/{app_id}/{interaction_token}/messages/@original");
     // No truncation: the caller chunks (deliver_interaction_answer) and this edit
-    // carries the first ≤2000-char chunk plus any embeds (EPIC C) and any
-    // interactive action rows (EPIC B). `to_rest_json` omits whichever are empty,
+    // carries the first ≤2000-char chunk plus any embeds and any
+    // interactive action rows. `to_rest_json` omits whichever are empty,
     // so a plain text reply stays byte-identical.
     let payload = DiscordOutgoing {
         content: Some(content.to_string()),
