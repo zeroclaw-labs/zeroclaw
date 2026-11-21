@@ -3688,6 +3688,8 @@ mod tests {
             suppress_voice: false,
             force_voice: false,
             unfurl: Default::default(),
+            allowed_mentions: None,
+            routed_peer: None,
         }
     }
 
