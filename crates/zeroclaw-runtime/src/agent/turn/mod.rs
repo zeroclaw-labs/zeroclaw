@@ -218,7 +218,8 @@ pub type ContextLimitsResolver =
 
 /// Default maximum agentic tool-use iterations per user message to prevent runaway loops.
 /// Used as a safe fallback when `max_tool_iterations` is unset or configured as zero.
-pub(crate) const DEFAULT_MAX_TOOL_ITERATIONS: usize = 10;
+pub(crate) const DEFAULT_MAX_TOOL_ITERATIONS: usize =
+    zeroclaw_config::runtime_defaults::MAX_TOOL_ITERATIONS;
 
 const PROVIDER_IMAGE_ROUTE_MAX_ENTRIES: usize = 8;
 const PROVIDER_IMAGE_ACCEPTED_MAX_ENTRIES: usize = 32;

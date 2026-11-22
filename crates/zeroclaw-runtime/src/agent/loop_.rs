@@ -2373,7 +2373,8 @@ async fn run_inner(
             // ingress origin (agent::memory_inject). Hardware RAG context
             // stays site-built; the engine prepends the memory block above
             // it, preserving the legacy mem -> hw -> [now] msg order.
-            let rag_limit = if eff_compact_context { 2 } else { 5 };
+            let rag_limit =
+                crate::agent::system_prompt::hardware_rag_chunk_limit(eff_compact_context);
             let hw_context = hardware_rag
                 .as_ref()
                 .map(|r| {
@@ -2992,7 +2993,8 @@ async fn run_inner(
                 // the ingress origin (agent::memory_inject). Hardware RAG
                 // stays site-built; the engine prepends the memory block
                 // above it.
-                let rag_limit = if eff_compact_context { 2 } else { 5 };
+                let rag_limit =
+                    crate::agent::system_prompt::hardware_rag_chunk_limit(eff_compact_context);
                 let hw_context = hardware_rag
                     .as_ref()
                     .map(|r| {
@@ -4307,7 +4309,7 @@ async fn process_message_inner(
         // root span (it runs before AgentStart) but carries the matching
         // zeroclaw.turn_id attribute; nesting it is a tracked follow-up.
         let turn_id = uuid::Uuid::new_v4().to_string();
-        let rag_limit = if eff_compact_context { 2 } else { 5 };
+        let rag_limit = crate::agent::system_prompt::hardware_rag_chunk_limit(eff_compact_context);
         let hw_context = hardware_rag
             .as_ref()
             .map(|r| {

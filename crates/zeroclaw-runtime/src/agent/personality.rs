@@ -4,8 +4,9 @@
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
-/// Maximum characters per personality file before truncation.
-pub const MAX_FILE_CHARS: usize = 20_000;
+/// Maximum characters per personality file before truncation: the same
+/// per-file cap the bootstrap prompt uses when `compact_context` is off.
+pub const MAX_FILE_CHARS: usize = crate::agent::system_prompt::BOOTSTRAP_MAX_CHARS;
 
 /// Well-known personality files loaded from the workspace root.
 pub const PERSONALITY_FILES: &[&str] = &[

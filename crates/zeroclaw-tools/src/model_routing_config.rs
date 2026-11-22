@@ -10,8 +10,8 @@ use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::schema::{ClassificationRule, Config, DelegateTargetConfig, ModelRouteConfig};
 use zeroclaw_providers::ProviderDispatch;
 
-const DEFAULT_AGENT_MAX_DEPTH: u32 = 3;
-const DEFAULT_AGENT_MAX_ITERATIONS: usize = 10;
+const DEFAULT_AGENT_MAX_DEPTH: u32 = zeroclaw_config::runtime_defaults::MAX_DELEGATION_DEPTH;
+const DEFAULT_AGENT_MAX_ITERATIONS: usize = zeroclaw_config::runtime_defaults::MAX_TOOL_ITERATIONS;
 const SCENARIO_REQUIRED_STRING_FIELDS: [&str; 3] = ["hint", "model_provider", "model"];
 
 /// Why a model probe failed.

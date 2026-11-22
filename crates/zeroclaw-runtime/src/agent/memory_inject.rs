@@ -36,8 +36,8 @@ use crate::agent::TurnMeta;
 use crate::observability::{Observer, ObserverEvent};
 use crate::util::truncate_with_ellipsis;
 
-/// Default recall limit per session (all legacy paths used 5).
-pub const DEFAULT_RECALL_LIMIT: usize = 5;
+/// Default recall limit per session: the runtime default `memory_recall_limit`.
+pub const DEFAULT_RECALL_LIMIT: usize = zeroclaw_config::runtime_defaults::MEMORY_RECALL_LIMIT;
 /// Default cap on rendered entries (from the channel renderer's budget).
 pub const DEFAULT_MAX_ENTRIES: usize = 4;
 /// Default per-entry character cap before ellipsis truncation.
