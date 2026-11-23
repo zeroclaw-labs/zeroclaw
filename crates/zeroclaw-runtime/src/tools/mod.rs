@@ -8765,6 +8765,60 @@ mod wrapper_spec_forwarding_tests {
              schema survives; the trait default deep-clones it every call"
         );
     }
+
+    struct DenyThisToolGate;
+
+    impl zeroclaw_api::dispatch_gate::DispatchGate for DenyThisToolGate {
+        fn check_tool(
+            &self,
+            tool_name: &str,
+        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
+            Err(zeroclaw_api::dispatch_gate::DispatchDenied::new(format!(
+                "{tool_name} is frozen"
+            )))
+        }
+
+        fn check_work(&self, _: &str) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
+            Ok(())
+        }
+    }
+
+    /// The gate is asked by the default `execute_with_context` of the tool
+    /// at the bottom of a wrapper chain, so a wrapper must forward
+    /// `execute_with_context`, not call `execute` itself.
+    #[tokio::test]
+    async fn delegating_wrappers_keep_the_dispatch_gate_in_the_chain() {
+        let context = zeroclaw_api::tool::ToolExecutionContext::default();
+        let wrappers: Vec<(&str, Box<dyn Tool>)> = vec![
+            (
+                "ArcToolRef",
+                Box::new(ArcToolRef(Arc::new(ArcSchemaTool::new()))),
+            ),
+            (
+                "ArcDelegatingTool",
+                ArcDelegatingTool::boxed(Arc::new(ArcSchemaTool::new())),
+            ),
+        ];
+
+        for (label, wrapper) in &wrappers {
+            let allowed = wrapper
+                .execute_with_context(serde_json::json!({}), &context)
+                .await;
+            assert!(allowed.is_ok(), "{label} without a gate must run the tool");
+
+            let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> =
+                Arc::new(DenyThisToolGate);
+            let denied = zeroclaw_api::dispatch_gate::with_scoped_gate(
+                gate,
+                wrapper.execute_with_context(serde_json::json!({}), &context),
+            )
+            .await;
+            assert!(
+                denied.is_err(),
+                "{label} must reach the dispatch gate and be refused"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, feature = "plugins-wasm-cranelift"))]

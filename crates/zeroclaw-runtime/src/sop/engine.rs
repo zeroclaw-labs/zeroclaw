@@ -5522,6 +5522,22 @@ impl SopEngine {
             }
         }
 
+        // Ask the stop before the attempt marker: the registry asks it again
+        // before the capability runs, but a refusal there would leave a
+        // "started" marker for a send that never happened, and the next run
+        // would refuse to replay it as an unconfirmed public send.
+        if let Err(denied) =
+            zeroclaw_api::dispatch_gate::check_work("SOP capability 'forge.comment'")
+        {
+            return self.record_forge_comment_failure(
+                run_id,
+                sop,
+                step,
+                denied.to_string(),
+                started_at,
+            );
+        }
+
         if let Err(e) = self.record_forge_comment_effect_marker(
             run_id,
             "capability_effect_started",
@@ -17742,6 +17758,59 @@ type = "manual"
             .last_finished_run("forge-approved")
             .expect("run reached the finished list");
         assert_eq!(run.status, SopRunStatus::Completed);
+    }
+
+    struct DenyAllWorkGate;
+
+    impl zeroclaw_api::dispatch_gate::DispatchGate for DenyAllWorkGate {
+        fn check_tool(&self, _: &str) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
+            Ok(())
+        }
+
+        fn check_work(
+            &self,
+            what: &str,
+        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
+            Err(zeroclaw_api::dispatch_gate::DispatchDenied::new(format!(
+                "{what}: refused by the emergency stop"
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn forge_comment_refused_by_the_stop_leaves_no_attempt_marker() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut engine = engine_with_sops(vec![checkpoint_forge_comment_sop("forge-stopped")])
+            .with_capabilities(forge_comment_registry(Arc::clone(&calls)));
+
+        let first = engine
+            .start_run("forge-stopped", forge_comment_event())
+            .unwrap();
+        let run_id = extract_run_id(&first).to_string();
+
+        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(DenyAllWorkGate);
+        // The shape of the result is not what is under test: the markers are.
+        let _ = zeroclaw_api::dispatch_gate::with_scoped_gate(gate, async {
+            engine.resolve_via_broker_inline(
+                &run_id,
+                super::super::approval::ApprovalDecision::Approve,
+                super::super::approval::ApprovalPrincipal::cli(None),
+            )
+        })
+        .await;
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a refused forge.comment must not reach the adapter"
+        );
+        let events = engine.run_events(&run_id).unwrap_or_default();
+        assert!(
+            !events
+                .iter()
+                .any(|ev| ev.kind == "capability_effect_started"),
+            "a refused send must not leave a started marker: {events:?}"
+        );
     }
 
     #[test]
