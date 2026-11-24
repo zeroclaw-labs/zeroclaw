@@ -3477,6 +3477,30 @@ pub async fn set_agent_provider_model(
     Ok(reference)
 }
 
+/// Gateway profile (allowed models, expiry) of the key the agent currently
+/// uses. `Ok(None)` when the agent is not on an `aiworkers` provider with a key.
+pub async fn agent_key_profile(
+    config: &Config,
+    agent: &str,
+) -> Result<Option<crate::aiworkers_onboard::KeyProfile>> {
+    let Some((ty, _, entry)) = config.resolved_model_provider_for_agent(agent) else {
+        return Ok(None);
+    };
+    if ty != "aiworkers" {
+        return Ok(None);
+    }
+    let Some(raw) = entry
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+    else {
+        return Ok(None);
+    };
+    let key = resolve_provider_api_key(config, raw)?;
+    crate::aiworkers_onboard::key_profile(&key).await.map(Some)
+}
+
 /// Verify Telegram Mini App `initData` against a bot token (HMAC-SHA256).
 ///
 /// Algorithm: <https://core.telegram.org/bots/webapps#validating-data-received-via-the-mini-app>

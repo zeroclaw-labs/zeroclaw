@@ -1397,6 +1397,9 @@ struct PendingMcpSecret {
     server: String,
     /// Only this user's message is taken as the secret.
     user_id: Option<String>,
+    /// Device-code login started for this prompt (confirmed in the AIWorkers
+    /// bot); polled when the operator taps «I confirmed».
+    device_code: Option<String>,
 }
 
 struct PendingUnassignedBot {
@@ -5085,8 +5088,6 @@ impl TelegramChannel {
                 Some(p) => (p.role, p.id),
                 None => return fail("Plan not found".into()).await,
             }
-        } else if let Some(role) = offer.strip_prefix("r.") {
-            (role.to_string(), String::new())
         } else {
             return fail("Unknown offer".into()).await;
         };
@@ -5236,8 +5237,11 @@ impl TelegramChannel {
             return;
         };
         let lang = self.resolve_ui_language();
+        let cfg = persist.read().clone();
+        let profile = neuro_runtime::ops::agent_key_profile(&cfg, agent)
+            .await
+            .unwrap_or(None);
         let page = {
-            let cfg = persist.read();
             let current = neuro_runtime::ops::agent_provider_ref(&cfg, agent);
             let (model, has_key) = current
                 .split_once('.')
@@ -5255,6 +5259,7 @@ impl TelegramChannel {
                 &model,
                 has_key,
                 &neuro_runtime::ops::keyed_providers(&cfg, agent),
+                profile.as_ref(),
                 lang,
             )
         };
@@ -9732,6 +9737,49 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
                     .await;
             }
+            AgentsAction::KeyModelPick { alias, idx } => {
+                answer("…").await;
+                let mut config = persist.snapshot_for_write();
+                let models = match neuro_runtime::ops::agent_key_profile(&config, &alias).await {
+                    Ok(Some(p)) => neuro_runtime::aiworkers_onboard::chat_models(&p.models),
+                    Ok(None) => Vec::new(),
+                    Err(e) => {
+                        self.send_ops_text(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            &format!(
+                                "⚠️ {}",
+                                Self::escape_html(&neuro_runtime::security::scrub(&format!(
+                                    "{e:#}"
+                                )))
+                            ),
+                        )
+                        .await;
+                        return true;
+                    }
+                };
+                let Some(model) = models.get(idx) else {
+                    self.show_keymodel_page(&chat_id, thread_id.as_deref(), message_id, &alias)
+                        .await;
+                    return true;
+                };
+                match neuro_runtime::ops::set_agent_provider_model(&mut config, &alias, model).await
+                {
+                    Ok(_) => {
+                        persist.publish(config).await;
+                        self.show_keymodel_page(&chat_id, thread_id.as_deref(), message_id, &alias)
+                            .await;
+                    }
+                    Err(e) => {
+                        self.send_ops_text(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                        )
+                        .await;
+                    }
+                }
+            }
             AgentsAction::KeyBuyMenu(alias) => {
                 answer("OK").await;
                 let plans = neuro_runtime::aiworkers_onboard::plan_catalog()
@@ -9747,7 +9795,12 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 period,
             } => {
                 answer("OK").await;
-                let (title, price) = if let Some(plan_id) = offer.strip_prefix("p.") {
+                let Some(plan_id) = offer.strip_prefix("p.") else {
+                    self.send_ops_text(&chat_id, thread_id.as_deref(), "⚠️ Unknown offer")
+                        .await;
+                    return true;
+                };
+                let (title, price) = {
                     let plans = neuro_runtime::aiworkers_onboard::plan_catalog()
                         .await
                         .unwrap_or_default();
@@ -9758,8 +9811,6 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     };
                     let price = plan.price(&period);
                     (plan.label, price)
-                } else {
-                    (agents_ui::manager_title(lang).to_string(), None)
                 };
                 let page =
                     agents_ui::keybuy_confirm_card(&alias, &title, &offer, &period, price, lang);
@@ -10005,24 +10056,135 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             }
             AgentsAction::McpKey { alias, server } => {
                 answer("OK").await;
+                let supports_login = neuro_config::builtin_mcp::builtin_by_name(
+                    &neuro_config::builtin_mcp::canonical_mcp_name(&server),
+                )
+                .is_some_and(|b| b.login_hint_url.is_some());
+                let login = if supports_login {
+                    neuro_runtime::aiworkers_onboard::device_start().await.ok()
+                } else {
+                    None
+                };
                 self.pending_mcp_secret.lock().await.insert(
                     chat_id.clone(),
                     PendingMcpSecret {
-                        agent: alias,
+                        agent: alias.clone(),
                         server: server.clone(),
                         user_id: user_id.clone(),
+                        device_code: login.as_ref().map(|l| l.device_code.clone()),
                     },
                 );
-                self.send_ops_text(
-                    &chat_id,
-                    thread_id.as_deref(),
-                    &format!(
-                        "🔑 Пришлите токен для MCP <code>{}</code> следующим сообщением. \
-                         Сообщение с токеном будет удалено. Отмена — любая команда, например /mcp.",
-                        Self::escape_html(&server)
-                    ),
-                )
-                .await;
+                if let Some(login) = login {
+                    let page = neuro_runtime::agents_ui::AgentsPage {
+                        text: format!(
+                            "🔑 Вход в MCP <code>{}</code>: откройте бота AIWorkers, подтвердите вход \
+                             (код <code>{}</code>) и вернитесь сюда, нажав «Я подтвердил». \
+                             Либо пришлите токен следующим сообщением — оно будет удалено. \
+                             Отмена — любая команда, например /mcp.",
+                            Self::escape_html(&server),
+                            Self::escape_html(&login.user_code)
+                        ),
+                        keyboard: serde_json::json!({ "inline_keyboard": [
+                            [{ "text": "📲 Подтвердить в боте", "url": login.verify_url }],
+                            [{ "text": "✅ Я подтвердил", "callback_data": format!("agents:mchk:{alias}:{server}") }],
+                        ] }),
+                    };
+                    self.send_agents_page(&chat_id, thread_id.as_deref(), &page)
+                        .await;
+                } else {
+                    self.send_ops_text(
+                        &chat_id,
+                        thread_id.as_deref(),
+                        &format!(
+                            "🔑 Пришлите токен для MCP <code>{}</code> следующим сообщением. \
+                             Сообщение с токеном будет удалено. Отмена — любая команда, например /mcp.",
+                            Self::escape_html(&server)
+                        ),
+                    )
+                    .await;
+                }
+            }
+            AgentsAction::McpLoginCheck { alias, server } => {
+                let device_code = self
+                    .pending_mcp_secret
+                    .lock()
+                    .await
+                    .get(&chat_id)
+                    .filter(|p| p.server == server)
+                    .and_then(|p| p.device_code.clone());
+                let Some(device_code) = device_code else {
+                    answer("⌛ Вход устарел — нажмите «Токен» ещё раз").await;
+                    return true;
+                };
+                match neuro_runtime::aiworkers_onboard::device_poll(&device_code).await {
+                    Ok(neuro_runtime::aiworkers_onboard::PairStatus::Pending) => {
+                        answer("Ещё не подтверждено в боте").await;
+                    }
+                    Ok(neuro_runtime::aiworkers_onboard::PairStatus::Confirmed {
+                        parent_token,
+                    }) => {
+                        answer("…").await;
+                        self.pending_mcp_secret.lock().await.remove(&chat_id);
+                        let mut config = persist.snapshot_for_write();
+                        match neuro_runtime::ops::connect_mcp_server_secret(
+                            &mut config,
+                            &server,
+                            &parent_token,
+                        )
+                        .await
+                        {
+                            Ok(name) => {
+                                persist.publish(config).await;
+                                self.send_ops_text(
+                                    &chat_id,
+                                    thread_id.as_deref(),
+                                    &format!(
+                                        "✅ Вход подтверждён, токен для MCP <code>{}</code> сохранён.",
+                                        Self::escape_html(&name)
+                                    ),
+                                )
+                                .await;
+                                self.show_mcp_page(
+                                    &chat_id,
+                                    thread_id.as_deref(),
+                                    message_id,
+                                    &alias,
+                                    user_id.as_deref(),
+                                )
+                                .await;
+                            }
+                            Err(e) => {
+                                self.send_ops_text(
+                                    &chat_id,
+                                    thread_id.as_deref(),
+                                    &format!(
+                                        "⚠️ {}",
+                                        Self::escape_html(&neuro_runtime::security::scrub(
+                                            &format!("{e:#}")
+                                        ))
+                                    ),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    Ok(neuro_runtime::aiworkers_onboard::PairStatus::Failed(why)) => {
+                        answer("…").await;
+                        self.pending_mcp_secret.lock().await.remove(&chat_id);
+                        self.send_ops_text(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            &format!(
+                                "⚠️ Вход не подтверждён ({}). Нажмите «Токен» ещё раз.",
+                                Self::escape_html(&why)
+                            ),
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        answer(&neuro_runtime::security::scrub(&format!("{e:#}"))).await;
+                    }
+                }
             }
             AgentsAction::McpUpdate { alias, server } => {
                 answer("…").await;

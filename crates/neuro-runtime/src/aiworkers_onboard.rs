@@ -664,6 +664,8 @@ fn parse_creator_id(data: &Value) -> Option<String> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KeyProfile {
     pub models: Vec<String>,
+    /// RFC 3339 expiry of the key; `None` means it does not expire.
+    pub expires: Option<String>,
     pub max_budget: Option<f64>,
     pub spend: Option<f64>,
     pub rpm_limit: Option<u64>,
@@ -694,6 +696,12 @@ fn parse_key_info(data: &Value) -> KeyProfile {
                     .collect()
             })
             .unwrap_or_default(),
+        expires: info
+            .get("expires")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(str::to_string),
         max_budget: info.get("max_budget").and_then(Value::as_f64),
         spend: info.get("spend").and_then(Value::as_f64),
         rpm_limit: info.get("rpm_limit").and_then(Value::as_u64),
@@ -718,9 +726,25 @@ pub async fn key_profile(llm_key: &str) -> Result<KeyProfile> {
     Ok(parse_key_info(&resp.json().await?))
 }
 
+/// `YYYY-MM-DD` part of an RFC 3339 timestamp, for display.
+pub fn expiry_date(expires: &str) -> &str {
+    expires.split(['T', ' ']).next().unwrap_or(expires)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_info_reads_expiry() {
+        let p = parse_key_info(
+            &serde_json::json!({"info": {"models": ["auto"], "expires": "2026-12-24T10:00:00+00:00"}}),
+        );
+        assert_eq!(p.expires.as_deref(), Some("2026-12-24T10:00:00+00:00"));
+        assert_eq!(expiry_date(p.expires.as_deref().unwrap()), "2026-12-24");
+        let p = parse_key_info(&serde_json::json!({"info": {"expires": null}}));
+        assert_eq!(p.expires, None);
+    }
 
     #[test]
     fn poll_parses_each_state() {

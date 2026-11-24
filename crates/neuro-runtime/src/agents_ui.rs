@@ -74,6 +74,8 @@ pub enum AgentsAction {
     /// Ask the operator to paste this server's secret as the next chat
     /// message (fallback when no HTTPS Mini App origin is available).
     McpKey { alias: String, server: String },
+    /// Check whether the Telegram-bot login for an MCP server was confirmed.
+    McpLoginCheck { alias: String, server: String },
     /// Profile → «Config»: page `n` of the agent's editable fields.
     ConfigTab { alias: String, page: usize },
     /// Open one config field for editing (toggle / variant list / text prompt).
@@ -96,6 +98,8 @@ pub enum AgentsAction {
     KeyNew(String),
     /// Set the model on the agent's pinned provider entry (sent next).
     KeyModelSet(String),
+    /// Pick the `idx`-th chat model the agent's key is allowed to use.
+    KeyModelPick { alias: String, idx: usize },
     /// Buy menu: roles and plans to issue an AIWorkers key from.
     KeyBuyMenu(String),
     /// Price confirmation for `offer` (`r.<role>` | `p.<plan id>`) / `period`.
@@ -427,6 +431,13 @@ pub fn parse_agents_callback(data: &str) -> Option<AgentsAction> {
                 AgentsAction::SecurityRemove { alias, key, idx: n }
             })
         }
+        "kmq" => {
+            let (alias, idx) = arg.rsplit_once(':')?;
+            Some(AgentsAction::KeyModelPick {
+                alias: alias.to_string(),
+                idx: idx.parse().ok()?,
+            })
+        }
         "kms" if !arg.is_empty() => Some(AgentsAction::KeyBuyMenu(arg.to_string())),
         "kmc" | "kmb" => {
             let mut parts = arg.splitn(3, ':');
@@ -483,10 +494,16 @@ pub fn parse_agents_callback(data: &str) -> Option<AgentsAction> {
                 server: server.to_string(),
             })
         }
-        "mkey" => {
+        "mkey" | "mchk" => {
             let mut parts = arg.splitn(2, ':');
             let alias = parts.next().filter(|s| !s.is_empty())?;
             let server = parts.next().filter(|s| !s.is_empty())?;
+            if kind == "mchk" {
+                return Some(AgentsAction::McpLoginCheck {
+                    alias: alias.to_string(),
+                    server: server.to_string(),
+                });
+            }
             Some(AgentsAction::McpKey {
                 alias: alias.to_string(),
                 server: server.to_string(),
@@ -922,7 +939,11 @@ pub fn build_mcp_card(alias: &str, rows: &[McpServerRow], lang: BotUiLanguage) -
             "text": toggle.chars().take(48).collect::<String>(),
             "callback_data": cb(&format!("mtg:{alias}:{}:{grant}", row.name)),
         })];
-        if let Some(url) = &row.secret_miniapp_url {
+        if let Some(url) = row
+            .secret_miniapp_url
+            .as_ref()
+            .filter(|_| row.login_hint_url.is_none())
+        {
             let label = if row.has_secret {
                 l.btn_mcp_token_change
             } else {
@@ -951,14 +972,6 @@ pub fn build_mcp_card(alias: &str, rows: &[McpServerRow], lang: BotUiLanguage) -
             }));
         }
         keyboard_rows.push(line);
-        if row.needs_secret
-            && let Some(hint) = &row.login_hint_url
-        {
-            keyboard_rows.push(vec![serde_json::json!({
-                "text": l.btn_mcp_login_hint,
-                "url": hint,
-            })]);
-        }
     }
     keyboard_rows.push(vec![serde_json::json!({
         "text": l.btn_back_to_card,
@@ -1593,6 +1606,9 @@ struct ConfigTexts {
     km_key_no: &'static str,
     km_pin_hint: &'static str,
     km_shared: &'static str,
+    km_expires: &'static str,
+    km_no_expiry: &'static str,
+    km_pick_model: &'static str,
     btn_new_key: &'static str,
     btn_set_model: &'static str,
     prompt_key: &'static str,
@@ -1607,10 +1623,8 @@ struct ConfigTexts {
     buy_confirm: &'static str,
     buy_price_unknown: &'static str,
     btn_buy_confirm: &'static str,
-    role_manager: &'static str,
     week: &'static str,
     month: &'static str,
-    per_month: &'static str,
     buying: &'static str,
     ack_bought: &'static str,
 }
@@ -1636,6 +1650,9 @@ fn config_texts(lang: BotUiLanguage) -> ConfigTexts {
             km_key_no: "нет ⚠️",
             km_pin_hint: "Закрепить ключ за агентом:",
             km_shared: "общий с",
+            km_expires: "Действует до",
+            km_no_expiry: "бессрочно",
+            km_pick_model: "Выбрать модель (доступны этому ключу):",
             btn_new_key: "🆕 Свой ключ для агента",
             btn_set_model: "✏️ Изменить модель",
             prompt_key: "Пришлите API-ключ следующим сообщением — оно будет удалено. Ключ сохранится отдельной записью только для этого агента.",
@@ -1650,10 +1667,8 @@ fn config_texts(lang: BotUiLanguage) -> ConfigTexts {
             buy_confirm: "Купить ключ и привязать к агенту?",
             buy_price_unknown: "цена по тарифу AIWorkers",
             btn_buy_confirm: "✅ Купить и привязать",
-            role_manager: "Менеджер",
             week: "неделя",
             month: "месяц",
-            per_month: "мес",
             buying: "Покупаю ключ…",
             ack_bought: "✅ Ключ куплен и закреплён за агентом.",
         },
@@ -1676,6 +1691,9 @@ fn config_texts(lang: BotUiLanguage) -> ConfigTexts {
             km_key_no: "немає ⚠️",
             km_pin_hint: "Закріпити ключ за агентом:",
             km_shared: "спільний з",
+            km_expires: "Діє до",
+            km_no_expiry: "безстроково",
+            km_pick_model: "Обрати модель (доступні цьому ключу):",
             btn_new_key: "🆕 Власний ключ для агента",
             btn_set_model: "✏️ Змінити модель",
             prompt_key: "Надішліть API-ключ наступним повідомленням — його буде видалено. Ключ збережеться окремим записом лише для цього агента.",
@@ -1690,10 +1708,8 @@ fn config_texts(lang: BotUiLanguage) -> ConfigTexts {
             buy_confirm: "Купити ключ і прив'язати до агента?",
             buy_price_unknown: "ціна за тарифом AIWorkers",
             btn_buy_confirm: "✅ Купити і прив'язати",
-            role_manager: "Менеджер",
             week: "тиждень",
             month: "місяць",
-            per_month: "міс",
             buying: "Купую ключ…",
             ack_bought: "✅ Ключ куплено і закріплено за агентом.",
         },
@@ -1716,6 +1732,9 @@ fn config_texts(lang: BotUiLanguage) -> ConfigTexts {
             km_key_no: "missing ⚠️",
             km_pin_hint: "Pin a key to this agent:",
             km_shared: "shared with",
+            km_expires: "Valid until",
+            km_no_expiry: "no expiry",
+            km_pick_model: "Pick a model (available to this key):",
             btn_new_key: "🆕 Own key for this agent",
             btn_set_model: "✏️ Change model",
             prompt_key: "Send the API key as your next message — it will be deleted. It is stored as its own entry used only by this agent.",
@@ -1730,10 +1749,8 @@ fn config_texts(lang: BotUiLanguage) -> ConfigTexts {
             buy_confirm: "Buy the key and attach it to the agent?",
             buy_price_unknown: "priced by the AIWorkers tariff",
             btn_buy_confirm: "✅ Buy & attach",
-            role_manager: "Manager",
             week: "week",
             month: "month",
-            per_month: "mo",
             buying: "Buying the key…",
             ack_bought: "✅ Key bought and pinned to the agent.",
         },
@@ -1913,6 +1930,7 @@ pub fn keymodel_card(
     current_model: &str,
     current_has_key: bool,
     providers: &[crate::ops::KeyedProvider],
+    profile: Option<&crate::aiworkers_onboard::KeyProfile>,
     lang: BotUiLanguage,
 ) -> AgentsPage {
     let k = config_texts(lang);
@@ -1936,6 +1954,36 @@ pub fn keymodel_card(
         },
     );
     let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    let mut models: Vec<String> = Vec::new();
+    if let Some(profile) = profile {
+        text.push_str(&format!(
+            "\n{}: <b>{}</b>",
+            k.km_expires,
+            profile.expires.as_deref().map_or_else(
+                || k.km_no_expiry.to_string(),
+                |e| html_escape(crate::aiworkers_onboard::expiry_date(e)),
+            )
+        ));
+        models = crate::aiworkers_onboard::chat_models(&profile.models);
+    }
+    if !models.is_empty() {
+        text.push_str(&format!("\n\n{}", k.km_pick_model));
+        for (chunk_idx, chunk) in models.chunks(2).enumerate() {
+            rows.push(
+                chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| {
+                        let mark = if m == current_model { "✅" } else { "▫️" };
+                        serde_json::json!({
+                            "text": truncate_chars(&format!("{mark} {m}"), 40),
+                            "callback_data": cb(&format!("kmq:{alias}:{}", chunk_idx * 2 + i)),
+                        })
+                    })
+                    .collect(),
+            );
+        }
+    }
     if !providers.is_empty() {
         text.push_str(&format!("\n\n{}", k.km_pin_hint));
     }
@@ -2368,37 +2416,36 @@ fn period_label(k: &ConfigTexts, period: &str) -> &'static str {
     }
 }
 
-/// Buy menu: the plain manager role plus the catalog's subscription plans.
+/// Buy menu: the live catalog's subscription plans, one row per plan with a
+/// button per available period.
 pub fn keybuy_menu_card(
     alias: &str,
     plans: &[crate::aiworkers_onboard::PlanOffer],
     lang: BotUiLanguage,
 ) -> AgentsPage {
     let k = config_texts(lang);
-    let mut rows: Vec<Vec<serde_json::Value>> = vec![
-        ["week", "month"]
+    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    for plan in plans.iter().take(30) {
+        let buttons: Vec<serde_json::Value> = ["week", "month"]
             .iter()
-            .map(|period| {
-                serde_json::json!({
-                    "text": format!("{} · {}", k.role_manager, period_label(&k, period)),
-                    "callback_data": cb(&format!("kmc:{alias}:r.manager:{period}")),
-                })
+            .filter_map(|period| {
+                let price = plan.price(period)?;
+                let data = cb(&format!("kmc:{alias}:p.{}:{period}", plan.id));
+                if data.len() > CALLBACK_MAX_BYTES {
+                    return None;
+                }
+                Some(serde_json::json!({
+                    "text": truncate_chars(
+                        &format!("{} · {} ${price:.2}", plan.label, period_label(&k, period)),
+                        56
+                    ),
+                    "callback_data": data,
+                }))
             })
-            .collect(),
-    ];
-    for plan in plans.iter().take(12) {
-        let data = cb(&format!("kmc:{alias}:p.{}:month", plan.id));
-        if data.len() > CALLBACK_MAX_BYTES {
-            continue;
+            .collect();
+        if !buttons.is_empty() {
+            rows.push(buttons);
         }
-        let Some(price) = plan.month else { continue };
-        rows.push(vec![serde_json::json!({
-            "text": truncate_chars(
-                &format!("{} · ${price:.2}/{}", plan.label, k.per_month),
-                56
-            ),
-            "callback_data": data,
-        })]);
     }
     rows.push(vec![serde_json::json!({
         "text": k.back,
@@ -2449,10 +2496,6 @@ pub fn ack_key_buying(lang: BotUiLanguage) -> String {
 
 pub fn ack_key_bought(lang: BotUiLanguage) -> String {
     config_texts(lang).ack_bought.to_string()
-}
-
-pub fn manager_title(lang: BotUiLanguage) -> &'static str {
-    config_texts(lang).role_manager
 }
 
 pub fn prompt_provider_key(alias: &str, lang: BotUiLanguage) -> AgentsPage {
@@ -2705,7 +2748,6 @@ struct Labels {
     btn_mcp_update: &'static str,
     btn_mcp_token: &'static str,
     btn_mcp_token_change: &'static str,
-    btn_mcp_login_hint: &'static str,
     btn_key_connect: &'static str,
     btn_key_change: &'static str,
     card_key_set: &'static str,
@@ -2834,7 +2876,6 @@ fn labels(lang: BotUiLanguage) -> Labels {
             btn_mcp_update: "⬆️ Обновить",
             btn_mcp_token: "🔑 Токен",
             btn_mcp_token_change: "🔑 Сменить токен",
-            btn_mcp_login_hint: "📲 Получить токен",
             btn_key_connect: "🔑 Подключить ключ",
             btn_key_change: "🔑 Сменить ключ",
             card_key_set: "🔑 Ключ задан (в конфиг не светится)",
@@ -2960,7 +3001,6 @@ fn labels(lang: BotUiLanguage) -> Labels {
             btn_mcp_update: "⬆️ Оновити",
             btn_mcp_token: "🔑 Токен",
             btn_mcp_token_change: "🔑 Змінити токен",
-            btn_mcp_login_hint: "📲 Отримати токен",
             btn_key_connect: "🔑 Підключити ключ",
             btn_key_change: "🔑 Змінити ключ",
             card_key_set: "🔑 Ключ задано (у конфіг не світиться)",
@@ -3086,7 +3126,6 @@ fn labels(lang: BotUiLanguage) -> Labels {
             btn_mcp_update: "⬆️ Update",
             btn_mcp_token: "🔑 Token",
             btn_mcp_token_change: "🔑 Change token",
-            btn_mcp_login_hint: "📲 Get token",
             btn_key_connect: "🔑 Connect key",
             btn_key_change: "🔑 Change key",
             card_key_set: "🔑 API key is set (not shown)",
@@ -3849,9 +3888,9 @@ mod tests {
         row.login_hint_url = Some("https://t.me/aiworkersbot?start=mcp".into());
         let page = build_mcp_card("n1", &[row], BotUiLanguage::Ru);
         let flat = page.keyboard.to_string();
-        assert!(flat.contains("/twa/mcp-key/aiworkers"));
-        assert!(flat.contains("web_app"));
-        assert!(flat.contains("t.me/aiworkersbot"));
+        // A login-capable server (aiworkers) confirms in the bot, not a Mini App.
+        assert!(!flat.contains("web_app"));
+        assert!(flat.contains("agents:mkey:n1:aiworkers"));
         assert!(page.text.contains("нужен токен"));
         assert!(
             !page.text.contains("/restart"),
@@ -3868,7 +3907,6 @@ mod tests {
         let flat = page.keyboard.to_string();
         assert!(!flat.contains("web_app"));
         assert!(flat.contains("agents:mkey:n1:aiworkers"));
-        assert!(flat.contains("t.me/aiworkersbot"));
         assert_eq!(
             parse_agents_callback("agents:mkey:n1:aiworkers"),
             Some(AgentsAction::McpKey {
