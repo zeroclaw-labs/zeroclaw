@@ -215,7 +215,9 @@ fn commands_that_run_tools_outside_the_daemon_refuse_to_start_while_estop_is_ena
         (&["agent", "--agent", "default"][..], "zeroclaw agent"),
         (&["gateway"][..], "zeroclaw gateway"),
         (&["gateway", "start"][..], "zeroclaw gateway"),
+        (&["gateway", "restart"][..], "zeroclaw gateway restart"),
         (&["channel", "start"][..], "zeroclaw channel start"),
+        (&["eval", "run"][..], "zeroclaw eval run"),
     ] {
         let output = run_command_with_timeout(dir.path(), args, std::time::Duration::from_secs(60));
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -236,4 +238,78 @@ fn commands_that_run_tools_outside_the_daemon_refuse_to_start_while_estop_is_ena
             "`zeroclaw {args:?}` must not create the state file"
         );
     }
+}
+
+/// A daemon of another version answers `initialize` and is then sent nothing.
+/// The CLI must say so, instead of the "may or may not have changed" message
+/// it gives when a request could have reached the daemon.
+#[cfg(unix)]
+#[test]
+fn estop_against_a_daemon_of_another_version_says_nothing_was_sent() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_file = dir.path().join("estop-state.json");
+    write_config(dir.path(), &state_file, true);
+    let socket = dir.path().join("other-version.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut initialize = String::new();
+        reader.read_line(&mut initialize).unwrap();
+        let reply = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "cli-initialize",
+            "result": { "server_version": "0.0.0-other" },
+        });
+        reader
+            .get_mut()
+            .write_all(format!("{reply}\n").as_bytes())
+            .unwrap();
+        // Whatever the client sends after the mismatch shows up here, until
+        // it hangs up.
+        let mut after = String::new();
+        reader.read_to_string(&mut after).unwrap();
+        after
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_zeroclaw"))
+        .env("RUST_LOG", "off")
+        .env_remove("ZEROCLAW_CONFIG_DIR")
+        .env_remove("ZEROCLAW_DATA_DIR")
+        .env_remove("ZEROCLAW_WORKSPACE")
+        .env("ZEROCLAW_SOCKET", &socket)
+        .arg("--config-dir")
+        .arg(dir.path())
+        .arg("estop")
+        .args(["--level", "kill-all"])
+        .output()
+        .expect("failed to run zeroclaw estop");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        !output.status.success(),
+        "a version mismatch must fail\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("0.0.0-other") && stderr.contains("nothing was sent"),
+        "the CLI must name the daemon version and say nothing was sent\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("may or may not have changed"),
+        "nothing reached the daemon, so the state is not unknown\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("Estop engaged"),
+        "the CLI must not report a stop\nstdout:\n{stdout}"
+    );
+    let after = server.join().unwrap();
+    assert!(
+        after.is_empty(),
+        "no request may follow the mismatch, got {after:?}"
+    );
 }
