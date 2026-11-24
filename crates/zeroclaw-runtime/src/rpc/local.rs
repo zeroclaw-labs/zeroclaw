@@ -181,6 +181,11 @@ pub enum LocalRpcCallError {
     },
     #[error("local daemon protocol failed: {0}")]
     Protocol(String),
+    /// The daemon answered `initialize` but runs another version than this
+    /// client. Nothing but `initialize` was sent, so the request itself did
+    /// not reach the daemon.
+    #[error("daemon version {daemon} does not match CLI {cli}")]
+    VersionMismatch { daemon: String, cli: String },
     #[error("local daemon rejected the request ({code}): {message}")]
     Remote {
         code: i64,
@@ -308,10 +313,10 @@ pub async fn call_local(
             LocalRpcCallError::Protocol("initialize response omitted server_version".to_string())
         })?;
     if server_version != env!("CARGO_PKG_VERSION") {
-        return Err(LocalRpcCallError::Protocol(format!(
-            "daemon version {server_version} does not match CLI {}",
-            env!("CARGO_PKG_VERSION")
-        )));
+        return Err(LocalRpcCallError::VersionMismatch {
+            daemon: server_version.to_string(),
+            cli: env!("CARGO_PKG_VERSION").to_string(),
+        });
     }
     request_response(&mut stream, "cli-request", method, params).await
 }
@@ -1633,6 +1638,57 @@ mod tests {
             .await
             .expect_err("absent endpoint must not look like a protocol failure");
         assert!(matches!(error, LocalRpcCallError::Unavailable { .. }));
+    }
+
+    /// A daemon of another version answers `initialize` and then must hear
+    /// nothing: the client reports the mismatch as its own error, and the
+    /// request itself is never sent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn call_local_reports_a_version_mismatch_without_sending_the_request() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config {
+            data_dir: tmp.path().to_path_buf(),
+            ..Config::default()
+        };
+        let listener = tokio::net::UnixListener::bind(socket_path(&config)).unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut initialize = String::new();
+            reader.read_line(&mut initialize).await.unwrap();
+            let reply = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "cli-initialize",
+                "result": { "server_version": "0.0.0-other" },
+            });
+            reader
+                .get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            // The client hangs up after the mismatch; anything it sent before
+            // that would show up here.
+            let mut after = String::new();
+            reader.read_line(&mut after).await.unwrap();
+            after
+        });
+
+        let error = call_local(&config, "estop/engage", serde_json::json!({}))
+            .await
+            .expect_err("a daemon of another version must be refused");
+        match &error {
+            LocalRpcCallError::VersionMismatch { daemon, cli } => {
+                assert_eq!(daemon, "0.0.0-other");
+                assert_eq!(cli, env!("CARGO_PKG_VERSION"));
+            }
+            other => panic!("expected VersionMismatch, got {other:?}"),
+        }
+        let after = server.await.unwrap();
+        assert!(
+            after.is_empty(),
+            "no request may follow the mismatch, got {after:?}"
+        );
     }
 
     #[cfg(unix)]
