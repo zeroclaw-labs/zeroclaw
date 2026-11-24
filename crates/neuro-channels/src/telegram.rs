@@ -8941,6 +8941,90 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         }
     }
 
+    /// `/settings` → «VPN»: Tailscale status, install, sign-in link, sign-out.
+    /// Root-level actions, so only allow-listed users may tap them.
+    async fn handle_vpn_callback(
+        &self,
+        cb: &serde_json::Value,
+        cb_id: &str,
+        cb_data: &str,
+    ) -> bool {
+        use neuro_runtime::vpn;
+        let Some(action) = cb_data.strip_prefix("vpn:") else {
+            return false;
+        };
+        let answer = |text: &str| {
+            let body = serde_json::json!({ "callback_query_id": cb_id, "text": text });
+            let client = self.http_client();
+            let url = self.api_url("answerCallbackQuery");
+            async move {
+                let _ = client.post(url).json(&body).send().await;
+            }
+        };
+        if !self.model_picker_callback_user_is_allowed(cb) {
+            answer("⛔").await;
+            return true;
+        }
+        let (chat_id, message_id) = Self::callback_chat_and_message(cb);
+        let thread_id = Self::callback_thread(cb);
+        let lang = self.resolve_ui_language();
+        let show = |page: neuro_runtime::agents_ui::AgentsPage| {
+            let thread_id = thread_id.clone();
+            let chat_id = chat_id.clone();
+            async move {
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+        };
+        let scrub = |e: &anyhow::Error| neuro_runtime::security::scrub(&format!("{e:#}"));
+
+        match action {
+            "install" | "logout" => {
+                answer("OK").await;
+                show(vpn::confirm_card(action, lang)).await;
+            }
+            "installok" => {
+                answer("…").await;
+                show(vpn::working_card(lang)).await;
+                let note = vpn::install().await.err().map(|e| scrub(&e));
+                let status = vpn::status().await.unwrap_or_default();
+                show(vpn::vpn_card(&status, note.as_deref(), lang)).await;
+            }
+            "login" => {
+                answer("…").await;
+                show(vpn::working_card(lang)).await;
+                match vpn::login().await {
+                    Ok(status) => show(vpn::vpn_card(&status, None, lang)).await,
+                    Err(e) => {
+                        let status = vpn::status().await.unwrap_or_default();
+                        show(vpn::vpn_card(&status, Some(&scrub(&e)), lang)).await;
+                    }
+                }
+            }
+            "logoutok" => {
+                answer("…").await;
+                let note = vpn::logout().await.err().map(|e| scrub(&e));
+                let status = vpn::status().await.unwrap_or_default();
+                show(vpn::vpn_card(&status, note.as_deref(), lang)).await;
+            }
+            _ => {
+                answer("OK").await;
+                match vpn::status().await {
+                    Ok(status) => show(vpn::vpn_card(&status, None, lang)).await,
+                    Err(e) => {
+                        show(vpn::vpn_card(
+                            &vpn::VpnStatus::default(),
+                            Some(&scrub(&e)),
+                            lang,
+                        ))
+                        .await;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     async fn handle_settings_callback(
         &self,
         cb: &serde_json::Value,
@@ -9720,6 +9804,22 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             }
             AgentsAction::KeyModelSet(alias) => {
                 answer("OK").await;
+                self.pending_agent_wizard.lock().await.remove(&chat_id);
+                let cfg = persist.read().clone();
+                let profile = neuro_runtime::ops::agent_key_profile(&cfg, &alias)
+                    .await
+                    .unwrap_or(None);
+                let model = neuro_runtime::ops::agent_provider_ref(&cfg, &alias)
+                    .split_once('.')
+                    .and_then(|(f, a)| cfg.providers.models.find(f, a))
+                    .and_then(|b| b.model.clone())
+                    .unwrap_or_default();
+                let page = agents_ui::models_card(&alias, &model, profile.as_ref(), lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::KeyModelCustom(alias) => {
+                answer("OK").await;
                 let shared = {
                     let cfg = persist.read();
                     let current = neuro_runtime::ops::agent_provider_ref(&cfg, &alias);
@@ -9786,6 +9886,19 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     .await
                     .unwrap_or_default();
                 let page = agents_ui::keybuy_menu_card(&alias, &plans, lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::KeyBuyRole {
+                alias,
+                role,
+                period,
+            } => {
+                answer("OK").await;
+                let plans = neuro_runtime::aiworkers_onboard::plan_catalog()
+                    .await
+                    .unwrap_or_default();
+                let page = agents_ui::keybuy_role_card(&alias, &role, &period, &plans, lang);
                 self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
                     .await;
             }
@@ -10183,6 +10296,59 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     }
                     Err(e) => {
                         answer(&neuro_runtime::security::scrub(&format!("{e:#}"))).await;
+                    }
+                }
+            }
+            AgentsAction::McpTokenDelete { alias, server } => {
+                answer("OK").await;
+                let page = agents_ui::mcp_token_delete_card(&alias, &server, lang);
+                self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                    .await;
+            }
+            AgentsAction::McpTokenDeleteConfirm { alias, server } => {
+                answer("…").await;
+                let mut config = persist.snapshot_for_write();
+                match neuro_runtime::ops::remove_mcp_server_token(&mut config, &server).await {
+                    Ok(outcome) => {
+                        persist.publish(config).await;
+                        let note = match outcome {
+                            neuro_runtime::ops::McpTokenRemoval::Revoked => {
+                                "токен отозван на сервере и удалён"
+                            }
+                            neuro_runtime::ops::McpTokenRemoval::AlreadyInvalid => {
+                                "сервер уже не принимал этот токен; удалён из конфига"
+                            }
+                            neuro_runtime::ops::McpTokenRemoval::ClearedLocal => {
+                                "токен удалён из конфига"
+                            }
+                        };
+                        self.send_ops_text(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            &format!("🗑 MCP <code>{}</code>: {note}.", Self::escape_html(&server)),
+                        )
+                        .await;
+                        self.show_mcp_page(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            message_id,
+                            &alias,
+                            user_id.as_deref(),
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        self.send_ops_text(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            &format!(
+                                "⚠️ {}",
+                                Self::escape_html(&neuro_runtime::security::scrub(&format!(
+                                    "{e:#}"
+                                )))
+                            ),
+                        )
+                        .await;
                     }
                 }
             }
@@ -12597,6 +12763,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             if Box::pin(self.handle_knopka_callback(cb, cb_id, cb_data, tx)).await
                 || Box::pin(self.handle_task_callback(cb, cb_id, cb_data)).await
                 || Box::pin(self.handle_settings_callback(cb, cb_id, cb_data)).await
+                || Box::pin(self.handle_vpn_callback(cb, cb_id, cb_data)).await
                 || Box::pin(self.handle_agents_callback(cb, cb_id, cb_data)).await
             {
                 if uid.is_some() {

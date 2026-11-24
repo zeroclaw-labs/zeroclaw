@@ -74,6 +74,10 @@ pub enum AgentsAction {
     /// Ask the operator to paste this server's secret as the next chat
     /// message (fallback when no HTTPS Mini App origin is available).
     McpKey { alias: String, server: String },
+    /// Ask to confirm deleting the stored MCP token.
+    McpTokenDelete { alias: String, server: String },
+    /// Delete the stored MCP token (revoked on the server when possible).
+    McpTokenDeleteConfirm { alias: String, server: String },
     /// Check whether the Telegram-bot login for an MCP server was confirmed.
     McpLoginCheck { alias: String, server: String },
     /// Profile → «Config»: page `n` of the agent's editable fields.
@@ -98,10 +102,18 @@ pub enum AgentsAction {
     KeyNew(String),
     /// Set the model on the agent's pinned provider entry (sent next).
     KeyModelSet(String),
+    /// Type a custom model id (sent next).
+    KeyModelCustom(String),
     /// Pick the `idx`-th chat model the agent's key is allowed to use.
     KeyModelPick { alias: String, idx: usize },
     /// Buy menu: roles and plans to issue an AIWorkers key from.
     KeyBuyMenu(String),
+    /// Plans of one role, filtered by billing period.
+    KeyBuyRole {
+        alias: String,
+        role: String,
+        period: String,
+    },
     /// Price confirmation for `offer` (`r.<role>` | `p.<plan id>`) / `period`.
     KeyBuyConfirm {
         alias: String,
@@ -431,6 +443,21 @@ pub fn parse_agents_callback(data: &str) -> Option<AgentsAction> {
                 AgentsAction::SecurityRemove { alias, key, idx: n }
             })
         }
+        "kmo" if !arg.is_empty() => Some(AgentsAction::KeyModelCustom(arg.to_string())),
+        "kmr" => {
+            let mut parts = arg.splitn(3, ':');
+            let alias = parts.next().filter(|s| !s.is_empty())?.to_string();
+            let role = parts.next().filter(|s| !s.is_empty())?.to_string();
+            let period = parts
+                .next()
+                .filter(|s| matches!(*s, "week" | "month"))?
+                .to_string();
+            Some(AgentsAction::KeyBuyRole {
+                alias,
+                role,
+                period,
+            })
+        }
         "kmq" => {
             let (alias, idx) = arg.rsplit_once(':')?;
             Some(AgentsAction::KeyModelPick {
@@ -492,6 +519,18 @@ pub fn parse_agents_callback(data: &str) -> Option<AgentsAction> {
             Some(AgentsAction::McpUpdate {
                 alias: alias.to_string(),
                 server: server.to_string(),
+            })
+        }
+        "mdel" | "mdelok" => {
+            let (alias, server) = arg.split_once(':')?;
+            if alias.is_empty() || server.is_empty() {
+                return None;
+            }
+            let (alias, server) = (alias.to_string(), server.to_string());
+            Some(if kind == "mdel" {
+                AgentsAction::McpTokenDelete { alias, server }
+            } else {
+                AgentsAction::McpTokenDeleteConfirm { alias, server }
             })
         }
         "mkey" | "mchk" => {
@@ -963,6 +1002,12 @@ pub fn build_mcp_card(alias: &str, rows: &[McpServerRow], lang: BotUiLanguage) -
             line.push(serde_json::json!({
                 "text": label,
                 "callback_data": cb(&format!("mkey:{alias}:{}", row.name)),
+            }));
+        }
+        if row.needs_secret && row.has_secret && row.login_hint_url.is_some() {
+            line.push(serde_json::json!({
+                "text": "🗑",
+                "callback_data": cb(&format!("mdel:{alias}:{}", row.name)),
             }));
         }
         if row.latest_version.is_some() && row.latest_version != row.installed_version {
@@ -1607,6 +1652,9 @@ struct ConfigTexts {
     km_pin_hint: &'static str,
     km_shared: &'static str,
     km_expires: &'static str,
+    btn_custom_model: &'static str,
+    buy_from: &'static str,
+    buy_period: &'static str,
     km_no_expiry: &'static str,
     km_pick_model: &'static str,
     btn_new_key: &'static str,
@@ -1651,6 +1699,9 @@ fn config_texts(lang: BotUiLanguage) -> ConfigTexts {
             km_pin_hint: "Закрепить ключ за агентом:",
             km_shared: "общий с",
             km_expires: "Действует до",
+            btn_custom_model: "⌨️ Свой ID модели",
+            buy_from: "от",
+            buy_period: "Период",
             km_no_expiry: "бессрочно",
             km_pick_model: "Выбрать модель (доступны этому ключу):",
             btn_new_key: "🆕 Свой ключ для агента",
@@ -1692,6 +1743,9 @@ fn config_texts(lang: BotUiLanguage) -> ConfigTexts {
             km_pin_hint: "Закріпити ключ за агентом:",
             km_shared: "спільний з",
             km_expires: "Діє до",
+            btn_custom_model: "⌨️ Власний ID моделі",
+            buy_from: "від",
+            buy_period: "Період",
             km_no_expiry: "безстроково",
             km_pick_model: "Обрати модель (доступні цьому ключу):",
             btn_new_key: "🆕 Власний ключ для агента",
@@ -1733,6 +1787,9 @@ fn config_texts(lang: BotUiLanguage) -> ConfigTexts {
             km_pin_hint: "Pin a key to this agent:",
             km_shared: "shared with",
             km_expires: "Valid until",
+            btn_custom_model: "⌨️ Custom model ID",
+            buy_from: "from",
+            buy_period: "Period",
             km_no_expiry: "no expiry",
             km_pick_model: "Pick a model (available to this key):",
             btn_new_key: "🆕 Own key for this agent",
@@ -1923,6 +1980,34 @@ pub fn ack_key_pinned(lang: BotUiLanguage) -> String {
     config_texts(lang).ack_pinned.to_string()
 }
 
+/// Confirmation before deleting an MCP token.
+pub fn mcp_token_delete_card(alias: &str, server: &str, lang: BotUiLanguage) -> AgentsPage {
+    let (text, yes, no) = match lang {
+        BotUiLanguage::Ru => (
+            "🗑 <b>Удалить токен MCP</b>\n\nТокен будет отозван на сервере (станет недействительным) и удалён из конфига. Чтобы вернуть доступ, нужен новый вход.",
+            "🗑 Удалить токен",
+            "◀️ Отмена",
+        ),
+        BotUiLanguage::Uk => (
+            "🗑 <b>Видалити токен MCP</b>\n\nТокен буде відкликано на сервері (стане недійсним) і видалено з конфігу. Щоб повернути доступ, потрібен новий вхід.",
+            "🗑 Видалити токен",
+            "◀️ Скасувати",
+        ),
+        BotUiLanguage::En => (
+            "🗑 <b>Delete MCP token</b>\n\nThe token will be revoked on the server (made invalid) and removed from the config. A new login is needed to restore access.",
+            "🗑 Delete token",
+            "◀️ Cancel",
+        ),
+    };
+    AgentsPage {
+        text: format!("{text}\n\n<code>{}</code>", html_escape(server)),
+        keyboard: serde_json::json!({ "inline_keyboard": [
+            [{ "text": yes, "callback_data": cb(&format!("mdelok:{alias}:{server}")) }],
+            [{ "text": no, "callback_data": cb(&format!("mcp:{alias}")) }],
+        ] }),
+    }
+}
+
 /// «Key & model» page: current pin plus the keyed entries to pin instead.
 pub fn keymodel_card(
     alias: &str,
@@ -1954,7 +2039,6 @@ pub fn keymodel_card(
         },
     );
     let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
-    let mut models: Vec<String> = Vec::new();
     if let Some(profile) = profile {
         text.push_str(&format!(
             "\n{}: <b>{}</b>",
@@ -1964,25 +2048,6 @@ pub fn keymodel_card(
                 |e| html_escape(crate::aiworkers_onboard::expiry_date(e)),
             )
         ));
-        models = crate::aiworkers_onboard::chat_models(&profile.models);
-    }
-    if !models.is_empty() {
-        text.push_str(&format!("\n\n{}", k.km_pick_model));
-        for (chunk_idx, chunk) in models.chunks(2).enumerate() {
-            rows.push(
-                chunk
-                    .iter()
-                    .enumerate()
-                    .map(|(i, m)| {
-                        let mark = if m == current_model { "✅" } else { "▫️" };
-                        serde_json::json!({
-                            "text": truncate_chars(&format!("{mark} {m}"), 40),
-                            "callback_data": cb(&format!("kmq:{alias}:{}", chunk_idx * 2 + i)),
-                        })
-                    })
-                    .collect(),
-            );
-        }
     }
     if !providers.is_empty() {
         text.push_str(&format!("\n\n{}", k.km_pin_hint));
@@ -2416,37 +2481,64 @@ fn period_label(k: &ConfigTexts, period: &str) -> &'static str {
     }
 }
 
-/// Buy menu: the live catalog's subscription plans, one row per plan with a
-/// button per available period.
+/// Accent emoji and display title for a catalog role id.
+fn role_style(role: &str) -> (&'static str, String) {
+    let (emoji, title) = match role {
+        "chatgpt" => ("🟢", "ChatGPT"),
+        "claude" => ("🟠", "Claude"),
+        "gemini" => ("🔵", "Gemini"),
+        "perplexity" => ("🟣", "Perplexity"),
+        "grok" => ("⚫", "Grok"),
+        "mistral" => ("🟡", "Mistral"),
+        "copilot" => ("🔷", "Copilot"),
+        "telegram" => ("✈️", "Telegram"),
+        "threads" => ("🧵", "Threads"),
+        _ => ("⚪", ""),
+    };
+    if title.is_empty() {
+        let mut c = role.chars();
+        let name = c
+            .next()
+            .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+            .unwrap_or_default();
+        (emoji, name)
+    } else {
+        (emoji, title.to_string())
+    }
+}
+
+/// Buy menu, level 1: one coloured button per role in the live catalog.
 pub fn keybuy_menu_card(
     alias: &str,
     plans: &[crate::aiworkers_onboard::PlanOffer],
     lang: BotUiLanguage,
 ) -> AgentsPage {
     let k = config_texts(lang);
-    let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
-    for plan in plans.iter().take(30) {
-        let buttons: Vec<serde_json::Value> = ["week", "month"]
-            .iter()
-            .filter_map(|period| {
-                let price = plan.price(period)?;
-                let data = cb(&format!("kmc:{alias}:p.{}:{period}", plan.id));
-                if data.len() > CALLBACK_MAX_BYTES {
-                    return None;
-                }
-                Some(serde_json::json!({
-                    "text": truncate_chars(
-                        &format!("{} · {} ${price:.2}", plan.label, period_label(&k, period)),
-                        56
-                    ),
-                    "callback_data": data,
-                }))
-            })
-            .collect();
-        if !buttons.is_empty() {
-            rows.push(buttons);
+    let mut roles: Vec<(&str, f64)> = Vec::new();
+    for plan in plans {
+        let Some(price) = plan.month.or(plan.week) else {
+            continue;
+        };
+        match roles.iter_mut().find(|(r, _)| *r == plan.role) {
+            Some((_, min)) => *min = min.min(price),
+            None => roles.push((&plan.role, price)),
         }
     }
+    let buttons: Vec<serde_json::Value> = roles
+        .iter()
+        .filter_map(|(role, min)| {
+            let data = cb(&format!("kmr:{alias}:{role}:month"));
+            if data.len() > CALLBACK_MAX_BYTES {
+                return None;
+            }
+            let (emoji, title) = role_style(role);
+            Some(serde_json::json!({
+                "text": truncate_chars(&format!("{emoji} {title} · {} ${min:.0}", k.buy_from), 40),
+                "callback_data": data,
+            }))
+        })
+        .collect();
+    let mut rows: Vec<Vec<serde_json::Value>> = buttons.chunks(2).map(<[_]>::to_vec).collect();
     rows.push(vec![serde_json::json!({
         "text": k.back,
         "callback_data": cb(&format!("km:{alias}")),
@@ -2457,6 +2549,58 @@ pub fn keybuy_menu_card(
             k.buy_title,
             html_escape(alias),
             k.buy_pick
+        ),
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
+    }
+}
+
+/// Buy menu, level 2: plans of one role, filtered by billing period.
+pub fn keybuy_role_card(
+    alias: &str,
+    role: &str,
+    period: &str,
+    plans: &[crate::aiworkers_onboard::PlanOffer],
+    lang: BotUiLanguage,
+) -> AgentsPage {
+    let k = config_texts(lang);
+    let (emoji, title) = role_style(role);
+    let mut rows: Vec<Vec<serde_json::Value>> = vec![
+        ["week", "month"]
+            .iter()
+            .map(|p| {
+                let mark = if *p == period { "🔘" } else { "⚪" };
+                serde_json::json!({
+                    "text": format!("{mark} {}", period_label(&k, p)),
+                    "callback_data": cb(&format!("kmr:{alias}:{role}:{p}")),
+                })
+            })
+            .collect(),
+    ];
+    for plan in plans.iter().filter(|p| p.role == role) {
+        let Some(price) = plan.price(period) else {
+            continue;
+        };
+        let data = cb(&format!("kmc:{alias}:p.{}:{period}", plan.id));
+        if data.len() > CALLBACK_MAX_BYTES {
+            continue;
+        }
+        rows.push(vec![serde_json::json!({
+            "text": truncate_chars(&format!("{emoji} {} · ${price:.2}", plan.plan), 56),
+            "callback_data": data,
+        })]);
+    }
+    rows.push(vec![serde_json::json!({
+        "text": k.back,
+        "callback_data": cb(&format!("kms:{alias}")),
+    })]);
+    AgentsPage {
+        text: format!(
+            "{} <b>{emoji} {}</b> · {}\n\n{}: {}",
+            k.buy_title,
+            html_escape(&title),
+            html_escape(alias),
+            k.buy_period,
+            period_label(&k, period)
         ),
         keyboard: serde_json::json!({ "inline_keyboard": rows }),
     }
@@ -2505,6 +2649,72 @@ pub fn prompt_provider_key(alias: &str, lang: BotUiLanguage) -> AgentsPage {
         keyboard: serde_json::json!({ "inline_keyboard": [
             [{ "text": k.back, "callback_data": cb(&format!("km:{alias}")) }],
         ] }),
+    }
+}
+
+/// Model picker behind «Change model»: the chat models the key may use.
+pub fn models_card(
+    alias: &str,
+    current_model: &str,
+    profile: Option<&crate::aiworkers_onboard::KeyProfile>,
+    lang: BotUiLanguage,
+) -> AgentsPage {
+    let k = config_texts(lang);
+    let models = profile
+        .map(|p| crate::aiworkers_onboard::chat_models(&p.models))
+        .unwrap_or_default();
+    let mut text = format!(
+        "{} <b>{}</b>\n\n{}: <code>{}</code>",
+        k.btn_set_model,
+        html_escape(alias),
+        k.km_model,
+        html_escape(if current_model.is_empty() {
+            "—"
+        } else {
+            current_model
+        }),
+    );
+    if let Some(profile) = profile {
+        text.push_str(&format!(
+            "\n{}: <b>{}</b>",
+            k.km_expires,
+            profile.expires.as_deref().map_or_else(
+                || k.km_no_expiry.to_string(),
+                |e| html_escape(crate::aiworkers_onboard::expiry_date(e)),
+            )
+        ));
+    }
+    if !models.is_empty() {
+        text.push_str(&format!("\n\n{}", k.km_pick_model));
+    }
+    let mut rows: Vec<Vec<serde_json::Value>> = models
+        .chunks(2)
+        .enumerate()
+        .map(|(chunk_idx, chunk)| {
+            chunk
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let mark = if m == current_model { "✅" } else { "▫️" };
+                    serde_json::json!({
+                        "text": truncate_chars(&format!("{mark} {m}"), 40),
+                        "callback_data": cb(&format!("kmq:{alias}:{}", chunk_idx * 2 + i)),
+                    })
+                })
+                .collect()
+        })
+        .collect();
+    rows.push(vec![serde_json::json!({
+        "text": k.btn_custom_model,
+        "callback_data": cb(&format!("kmo:{alias}")),
+    })]);
+    rows.push(vec![serde_json::json!({
+        "text": k.back,
+        "callback_data": cb(&format!("km:{alias}")),
+    })]);
+    AgentsPage {
+        text,
+        keyboard: serde_json::json!({ "inline_keyboard": rows }),
     }
 }
 
@@ -4184,6 +4394,47 @@ mod tests {
             .keyboard
             .to_string();
         assert!(flat.contains("agents:sec:a"));
+    }
+
+    #[test]
+    fn buy_menu_groups_by_role_and_filters_by_period() {
+        use crate::aiworkers_onboard::PlanOffer;
+        let plan = |id: &str, role: &str, name: &str, week: f64, month: f64| PlanOffer {
+            id: id.into(),
+            role: role.into(),
+            plan: name.into(),
+            label: format!("{role} {name}"),
+            week: Some(week),
+            month: Some(month),
+        };
+        let plans = [
+            plan("chatgpt-go", "chatgpt", "Go", 2.33, 8.0),
+            plan("chatgpt-plus", "chatgpt", "Plus", 5.83, 20.0),
+            plan("claude-pro", "claude", "Pro", 5.83, 20.0),
+        ];
+        let menu = keybuy_menu_card("n1", &plans, BotUiLanguage::Ru)
+            .keyboard
+            .to_string();
+        assert_eq!(
+            menu.matches("agents:kmr:n1:").count(),
+            2,
+            "one button per role"
+        );
+        assert!(menu.contains("🟢 ChatGPT"));
+        assert!(!menu.contains("manager"));
+        let page = keybuy_role_card("n1", "chatgpt", "week", &plans, BotUiLanguage::Ru);
+        let flat = page.keyboard.to_string();
+        assert!(flat.contains("agents:kmc:n1:p.chatgpt-go:week"));
+        assert!(!flat.contains("claude-pro"));
+        assert!(flat.contains("agents:kmr:n1:chatgpt:month"));
+        assert_eq!(
+            parse_agents_callback("agents:kmr:n1:chatgpt:week"),
+            Some(AgentsAction::KeyBuyRole {
+                alias: "n1".into(),
+                role: "chatgpt".into(),
+                period: "week".into()
+            })
+        );
     }
 
     #[test]

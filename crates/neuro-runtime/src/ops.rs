@@ -2746,6 +2746,62 @@ pub async fn connect_mcp_server_secret(
     Ok(canonical)
 }
 
+/// What happened to an MCP server's stored token.
+#[derive(Debug, PartialEq, Eq)]
+pub enum McpTokenRemoval {
+    /// Revoked on the server and cleared locally.
+    Revoked,
+    /// The server already rejected it; cleared locally.
+    AlreadyInvalid,
+    /// Not a parent token (nothing to revoke remotely); cleared locally.
+    ClearedLocal,
+}
+
+/// Delete the token stored for a builtin MCP: a parent `awp_` token is first
+/// invalidated on the server, then the local copy is cleared. The local copy is
+/// kept when the server refuses, so the operator can retry.
+pub async fn remove_mcp_server_token(config: &mut Config, server: &str) -> Result<McpTokenRemoval> {
+    let canonical = neuro_config::builtin_mcp::canonical_mcp_name(server);
+    let builtin = neuro_config::builtin_mcp::builtin_by_name(&canonical)
+        .with_context(|| format!("unknown builtin MCP '{server}'"))?;
+    let env_key = builtin
+        .required_env
+        .first()
+        .copied()
+        .with_context(|| format!("MCP '{canonical}' has no token"))?;
+    let raw = config
+        .mcp
+        .servers
+        .iter()
+        .find(|s| s.name == canonical)
+        .and_then(|s| s.env.get(env_key))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .with_context(|| format!("MCP '{canonical}' has no stored token"))?;
+    let token = resolve_provider_api_key(config, &raw)?;
+    let outcome = if canonical == "aiworkers" && token.starts_with("awp_") {
+        match crate::aiworkers_onboard::self_revoke(&token).await? {
+            crate::aiworkers_onboard::SelfRevoke::Revoked => McpTokenRemoval::Revoked,
+            crate::aiworkers_onboard::SelfRevoke::AlreadyInvalid => McpTokenRemoval::AlreadyInvalid,
+        }
+    } else {
+        McpTokenRemoval::ClearedLocal
+    };
+    let path = format!("mcp.servers.{canonical}.env.{env_key}");
+    config
+        .set_prop_persistent(&path, "")
+        .with_context(|| format!("failed to clear {path}"))?;
+    config
+        .save_dirty()
+        .await
+        .context("failed to persist MCP token removal")?;
+    sync_mcp_liveness(config).await;
+    if let Some(sup) = crate::tools::process_supervisor() {
+        sup.sleep_now(&canonical).await;
+    }
+    Ok(outcome)
+}
+
 /// Plaintext `api_key` of the first configured provider in `family`
 /// (`providers.models.<family>.<alias>.api_key`), decrypted at rest.
 ///

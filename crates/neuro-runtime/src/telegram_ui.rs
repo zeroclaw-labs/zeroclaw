@@ -725,6 +725,10 @@ pub fn settings_inline_keyboard(settings: &OpsSettings) -> serde_json::Value {
                 "callback_data": "settings:bot_lang:toggle"
             }],
             [{
+                "text": "🛡 VPN",
+                "callback_data": "vpn:menu"
+            }],
+            [{
                 "text": refresh,
                 "callback_data": "settings:refresh"
             }],

@@ -307,6 +307,43 @@ pub async fn role_price(role: &str) -> Result<RolePrice> {
     })
 }
 
+/// Result of retiring a parent token on the server.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SelfRevoke {
+    Revoked,
+    /// The server no longer accepts the token (already revoked or expired).
+    AlreadyInvalid,
+}
+
+/// Invalidate the parent `awp_` token `parent` on the server
+/// (`POST /api/mcp/identity/self-revoke`, authorised by the token itself).
+/// Child tokens, LLM keys and the wallet root key are not affected.
+pub async fn self_revoke(parent: &str) -> Result<SelfRevoke> {
+    let resp = client()?
+        .post(format!("{}/api/mcp/identity/self-revoke", api_base()))
+        .bearer_auth(parent)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .context("token revoke request failed")?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(SelfRevoke::Revoked);
+    }
+    match status.as_u16() {
+        401 => Ok(SelfRevoke::AlreadyInvalid),
+        404 | 405 => bail!(
+            "the server has no token self-revoke endpoint yet (HTTP {status}); \
+             revoke the token in the Mini App: {MINI_APP_URL}"
+        ),
+        _ => {
+            let data: Value = resp.json().await.unwrap_or(Value::Null);
+            let msg = data.get("message").and_then(Value::as_str).unwrap_or("");
+            bail!("token revoke refused (HTTP {status}) {msg}")
+        }
+    }
+}
+
 /// A freshly issued child key. `key` is shown by the gateway once.
 #[derive(Debug, Clone)]
 pub struct IssuedKey {
@@ -369,6 +406,8 @@ pub async fn issue_llm_key(
 pub struct PlanOffer {
     pub id: String,
     pub role: String,
+    /// Plan name within the role (`Plus`, `Max 5x`).
+    pub plan: String,
     pub label: String,
     pub week: Option<f64>,
     pub month: Option<f64>,
@@ -407,6 +446,7 @@ fn parse_plans(data: &Value) -> Vec<PlanOffer> {
                     Some(PlanOffer {
                         id: id.to_string(),
                         role: role.to_string(),
+                        plan: text("plan").to_string(),
                         label: format!("{} {}", text("provider"), text("plan"))
                             .trim()
                             .to_string(),

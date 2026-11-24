@@ -61,6 +61,7 @@ pub mod tools;
 pub mod trust;
 pub mod tunnel;
 pub mod verifiable_intent;
+pub mod vpn;
 
 pub use live_config_authority::{AgentExecutionCapability, LiveConfigAuthority};
 
