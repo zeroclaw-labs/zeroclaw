@@ -8862,7 +8862,30 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     Some(self.alias.as_str()),
                 );
                 let report = neuro_runtime::ops::format_telegram_stat_report(&config, lang).await;
-                self.send_ops_text(chat_id, thread_id, &report).await;
+                let mut body = serde_json::json!({
+                    "chat_id": chat_id,
+                    "text": report,
+                    "parse_mode": "HTML",
+                    "reply_markup": neuro_runtime::ops::stat_inline_keyboard(lang),
+                });
+                if let Some(tid) = thread_id {
+                    body["message_thread_id"] = serde_json::Value::String(tid.to_string());
+                }
+                if let Err(e) = self
+                    .http_client()
+                    .post(self.api_url("sendMessage"))
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    ::neuro_log::record!(
+                        WARN,
+                        ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                            .with_outcome(::neuro_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"error": neuro_runtime::security::scrub(&format!("{e}"))})),
+                        "send /stat card failed"
+                    );
+                }
                 true
             }
             "/help" => {
@@ -9150,6 +9173,54 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                     .await;
             }
         }
+        true
+    }
+
+    /// `stat:refresh` — re-render the `/stat` card in place.
+    async fn handle_stat_callback(
+        &self,
+        cb: &serde_json::Value,
+        cb_id: &str,
+        cb_data: &str,
+    ) -> bool {
+        if cb_data != "stat:refresh" {
+            return false;
+        }
+        let _ = self
+            .http_client()
+            .post(self.api_url("answerCallbackQuery"))
+            .json(&serde_json::json!({ "callback_query_id": cb_id }))
+            .send()
+            .await;
+        let Some(persist) = &self.persist else {
+            return true;
+        };
+        let Some(msg) = cb.get("message") else {
+            return true;
+        };
+        let chat_id = msg
+            .get("chat")
+            .and_then(|c| c.get("id"))
+            .and_then(serde_json::Value::as_i64);
+        let message_id = msg.get("message_id").and_then(serde_json::Value::as_i64);
+        let (Some(chat_id), Some(message_id)) = (chat_id, message_id) else {
+            return true;
+        };
+        let config = persist.read().clone();
+        let lang = neuro_runtime::telegram_ui::resolve_language(&config, Some(self.alias.as_str()));
+        let report = neuro_runtime::ops::format_telegram_stat_report(&config, lang).await;
+        let _ = self
+            .http_client()
+            .post(self.api_url("editMessageText"))
+            .json(&serde_json::json!({
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "text": report,
+                "parse_mode": "HTML",
+                "reply_markup": neuro_runtime::ops::stat_inline_keyboard(lang),
+            }))
+            .send()
+            .await;
         true
     }
 
@@ -12763,6 +12834,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             if Box::pin(self.handle_knopka_callback(cb, cb_id, cb_data, tx)).await
                 || Box::pin(self.handle_task_callback(cb, cb_id, cb_data)).await
                 || Box::pin(self.handle_settings_callback(cb, cb_id, cb_data)).await
+                || Box::pin(self.handle_stat_callback(cb, cb_id, cb_data)).await
                 || Box::pin(self.handle_vpn_callback(cb, cb_id, cb_data)).await
                 || Box::pin(self.handle_agents_callback(cb, cb_id, cb_data)).await
             {

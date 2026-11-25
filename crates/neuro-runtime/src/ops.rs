@@ -1959,29 +1959,239 @@ fn format_stat_report_with_language(config: &Config, lang: BotUiLanguage) -> Str
     )
 }
 
-/// Telegram `/stat` — session stats plus Knopka usage (localized).
+/// Telegram `/stat` — one compact card: key balance, usage, bot memory (localized).
 pub async fn format_telegram_stat_report(config: &Config, lang: BotUiLanguage) -> String {
     let labels = crate::telegram_ui::stat_field_labels(lang);
-    let mut out = format_stat_report_with_language(config, lang);
+    let remote = fetch_knopka_stat(config).await;
 
-    match fetch_knopka_usage(config).await {
-        Ok(Some(remote)) => {
-            out.push_str(&format!("\n\n<b>{}</b>\n", labels.knopka_heading));
-            out.push_str(&remote);
-        }
-        Ok(None) => {
-            out.push_str(&format!("\n\n{}", labels.knopka_404));
+    let mut out = String::from(crate::telegram_ui::stat_report_header(lang));
+    out.push_str("\n\n");
+
+    match &remote {
+        Ok(r) => {
+            out.push_str(&format_stat_balance(r.key.as_ref(), &labels));
+            out.push_str("\n\n");
+            out.push_str(&format_stat_period(labels.today, &r.day));
+            out.push_str("\n\n");
+            out.push_str(&format_stat_period(labels.month, &r.month));
         }
         Err(e) => {
             out.push_str(&format!(
-                "\n\n⚠️ {}: <code>{}</code>",
+                "⚠️ {}: <code>{}</code>",
                 labels.knopka_err_prefix,
                 html_escape(&e.to_string())
             ));
         }
     }
 
+    out.push_str("\n\n");
+    out.push_str(&format_stat_bot(config, &labels));
     out
+}
+
+/// Inline keyboard under the `/stat` card: top up + refresh in place.
+pub fn stat_inline_keyboard(lang: BotUiLanguage) -> serde_json::Value {
+    let labels = crate::telegram_ui::stat_field_labels(lang);
+    serde_json::json!({
+        "inline_keyboard": [[
+            { "text": labels.btn_topup, "url": crate::aiworkers_onboard::MINI_APP_URL },
+            { "text": labels.btn_refresh, "callback_data": "stat:refresh" },
+        ]]
+    })
+}
+
+/// Everything the remote half of `/stat` needs, fetched concurrently.
+struct KnopkaStat {
+    day: serde_json::Value,
+    month: serde_json::Value,
+    /// `None` when the key profile is unavailable — usage is still shown.
+    key: Option<crate::aiworkers_onboard::KeyProfile>,
+}
+
+fn knopka_base_url(config: &Config) -> String {
+    config
+        .providers
+        .models
+        .iter_entries()
+        .find(|(family, _, _)| *family == "aiworkers")
+        .map(|(_, _, base)| base)
+        .and_then(|entry| entry.uri.clone())
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| "https://api.knopka.click/v1".to_string())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// Day usage, month usage and key profile in parallel — latency is the slowest
+/// single call rather than their sum. The key profile is best-effort.
+async fn fetch_knopka_stat(config: &Config) -> Result<KnopkaStat> {
+    let api_key = provider_family_api_key(config, "aiworkers")?;
+    let base = knopka_base_url(config);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()?;
+
+    let day_url = format!("{base}/usage?period=day");
+    let month_url = format!("{base}/usage?period=month");
+    let (day, month, key) = tokio::join!(
+        knopka_get_usage_json(&client, &day_url, &api_key),
+        knopka_get_usage_json(&client, &month_url, &api_key),
+        crate::aiworkers_onboard::key_profile(&api_key),
+    );
+    Ok(KnopkaStat {
+        day: day.with_context(|| format!("knopka GET {day_url}"))?,
+        month: month.with_context(|| format!("knopka GET {month_url}"))?,
+        key: key.ok(),
+    })
+}
+
+/// `1234` → `1.2K`, `3_225_036` → `3.2M`.
+fn compact_count(n: u64) -> String {
+    let f = n as f64;
+    if n >= 1_000_000_000 {
+        format!("{:.1}B", f / 1e9)
+    } else if n >= 1_000_000 {
+        format!("{:.1}M", f / 1e6)
+    } else if n >= 10_000 {
+        format!("{:.0}K", f / 1e3)
+    } else if n >= 1_000 {
+        format!("{:.1}K", f / 1e3)
+    } else {
+        n.to_string()
+    }
+}
+
+fn human_bytes(b: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let f = b as f64;
+    if f >= 1024.0 * MB {
+        format!("{:.1} GB", f / (1024.0 * MB))
+    } else {
+        format!("{:.0} MB", f / MB)
+    }
+}
+
+/// `▓▓▓▓░░░░░░` for a 0..=1 fraction.
+fn bar(fraction: f64) -> String {
+    const CELLS: usize = 10;
+    let filled = ((fraction.clamp(0.0, 1.0) * CELLS as f64).round() as usize).min(CELLS);
+    format!("{}{}", "▓".repeat(filled), "░".repeat(CELLS - filled))
+}
+
+fn format_stat_balance(
+    key: Option<&crate::aiworkers_onboard::KeyProfile>,
+    labels: &crate::telegram_ui::StatFieldLabels,
+) -> String {
+    let mut lines = vec![format!("💰 <b>{}</b>", labels.balance)];
+    let Some(k) = key else {
+        lines.push(format!("<i>{}</i>", labels.balance_unknown));
+        return lines.join("\n");
+    };
+    match (k.max_budget, k.spend) {
+        (Some(max), spend) if max > 0.0 => {
+            let spent = spend.unwrap_or(0.0);
+            let left = (max - spent).max(0.0);
+            lines.push(format!(
+                "{}: <code>{}</code> / {}",
+                labels.left,
+                format_usd(left),
+                format_usd(max)
+            ));
+            lines.push(format!(
+                "<code>{}</code> {:.0}%",
+                bar(left / max),
+                left / max * 100.0
+            ));
+        }
+        (_, Some(spent)) => {
+            lines.push(format!(
+                "{}: <code>{}</code> ({})",
+                labels.spent,
+                format_usd(spent),
+                labels.no_limit
+            ));
+        }
+        _ => lines.push(format!("<i>{}</i>", labels.no_limit)),
+    }
+    if let Some(exp) = &k.expires {
+        lines.push(format!(
+            "{}: <code>{}</code>",
+            labels.expires,
+            crate::aiworkers_onboard::expiry_date(exp)
+        ));
+    }
+    lines.join("\n")
+}
+
+fn format_stat_period(title: &str, v: &serde_json::Value) -> String {
+    let num = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    let cost = v.get("cost_usd").and_then(|x| x.as_f64()).unwrap_or(0.0);
+    let mut lines = vec![format!(
+        "📈 <b>{title}</b> · <code>{}</code> · <code>{}</code> tok · <code>{}</code>",
+        compact_count(num("requests")),
+        compact_count(num("total_tokens")),
+        format_usd(cost),
+    )];
+    if let Some(models) = v.get("by_model").and_then(|x| x.as_array()) {
+        for m in models
+            .iter()
+            .filter(|m| {
+                m.get("model")
+                    .and_then(|x| x.as_str())
+                    .is_some_and(|n| !n.is_empty())
+                    && m.get("total_tokens").and_then(|x| x.as_u64()).unwrap_or(0) > 0
+            })
+            .take(3)
+        {
+            let name = m.get("model").and_then(|x| x.as_str()).unwrap_or("?");
+            let short = name.rsplit('/').next().unwrap_or(name);
+            lines.push(format!(
+                "  · {}: {} tok, {}",
+                html_escape(short),
+                compact_count(m.get("total_tokens").and_then(|x| x.as_u64()).unwrap_or(0)),
+                format_usd(m.get("cost_usd").and_then(|x| x.as_f64()).unwrap_or(0.0)),
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Uptime, session counters and memory of the bot process / host.
+fn format_stat_bot(config: &Config, labels: &crate::telegram_ui::StatFieldLabels) -> String {
+    let uptime = crate::cron::read_lifecycle_state(config)
+        .map(|l| {
+            let now = chrono::Utc::now().timestamp();
+            human_duration(u64::try_from((now - l.last_start_epoch).max(0)).unwrap_or(0))
+        })
+        .unwrap_or_else(|| "—".into());
+    let (requests, tokens, session_cost, _, _) = cost_rollups(config);
+    let mut lines = vec![
+        format!("🤖 <b>{}</b>", labels.bot),
+        format!(
+            "⏱ {}: <code>{uptime}</code> · 💬 <code>{requests}</code> · 🔢 <code>{}</code> · <code>{}</code>",
+            labels.uptime,
+            compact_count(tokens),
+            format_usd(session_cost),
+        ),
+    ];
+    let ps = crate::process_stats::sample();
+    if ps.rss_bytes > 0 {
+        let mut mem = format!(
+            "🧠 {}: <code>{}</code>",
+            labels.memory,
+            human_bytes(ps.rss_bytes)
+        );
+        if ps.system_ram_total_bytes > 0 {
+            mem.push_str(&format!(
+                " / {} ({:.1}%)",
+                human_bytes(ps.system_ram_total_bytes),
+                ps.rss_bytes as f64 / ps.system_ram_total_bytes as f64 * 100.0
+            ));
+        }
+        lines.push(mem);
+    }
+    lines.join("\n")
 }
 
 /// `/usage` card — local ledger plus optional Knopka billing snapshot.
@@ -2067,18 +2277,7 @@ fn resolve_provider_api_key(config: &Config, raw: &str) -> Result<String> {
 async fn fetch_knopka_usage(config: &Config) -> Result<Option<String>> {
     let api_key = provider_family_api_key(config, "aiworkers")?;
 
-    let base = config
-        .providers
-        .models
-        .iter_entries()
-        .find(|(family, _, _)| *family == "aiworkers")
-        .map(|(_, _, base)| base)
-        .and_then(|entry| entry.uri.clone())
-        .map(|u| u.trim().to_string())
-        .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| "https://api.knopka.click/v1".to_string())
-        .trim_end_matches('/')
-        .to_string();
+    let base = knopka_base_url(config);
 
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
@@ -3816,6 +4015,45 @@ fn from_hex_nibble(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stat_compact_numbers_and_bar() {
+        assert_eq!(compact_count(999), "999");
+        assert_eq!(compact_count(3_225_036), "3.2M");
+        assert_eq!(compact_count(276_025_941), "276.0M");
+        assert_eq!(bar(0.4), "▓▓▓▓░░░░░░");
+        assert_eq!(bar(2.0), "▓▓▓▓▓▓▓▓▓▓");
+    }
+
+    #[test]
+    fn stat_period_lists_top_models_without_empty_ones() {
+        let v = serde_json::json!({
+            "requests": 33, "total_tokens": 3225036, "cost_usd": 0.11,
+            "by_model": [
+                {"model": "deepseek/deepseek-v4-flash", "total_tokens": 3225036, "cost_usd": 0.11},
+                {"model": "", "total_tokens": 0, "cost_usd": 0.0},
+                {"model": "openai/dall-e-3", "total_tokens": 0, "cost_usd": 0.0}
+            ]
+        });
+        let out = format_stat_period("Today", &v);
+        assert!(out.contains("3.2M"));
+        assert!(out.contains("deepseek-v4-flash"));
+        assert!(!out.contains("dall-e"));
+    }
+
+    #[test]
+    fn stat_balance_shows_remaining_of_budget() {
+        let labels = crate::telegram_ui::stat_field_labels(BotUiLanguage::En);
+        let key = crate::aiworkers_onboard::KeyProfile {
+            max_budget: Some(10.0),
+            spend: Some(2.5),
+            ..Default::default()
+        };
+        let out = format_stat_balance(Some(&key), &labels);
+        assert!(out.contains("$7.50"));
+        assert!(out.contains("75%"));
+    }
+
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
