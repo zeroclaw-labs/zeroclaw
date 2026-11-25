@@ -7,8 +7,8 @@ setlocal enabledelayedexpansion
 :: Usage: setup.bat [--prebuilt | --minimal | --dist | --default | --all | --dry-run | --help]
 :: ============================================================================
 
-set "VERSION=1.1.26"
-set "RUST_MIN_VERSION=1.87"
+set "VERSION=1.2.4"
+set "RUST_MIN_VERSION=1.96.0"
 set "TARGET=x86_64-pc-windows-msvc"
 set "REPO=https://github.com/dimaneuron/neuro"
 

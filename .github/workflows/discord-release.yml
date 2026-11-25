@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       release_tag:
-        description: "Stable release tag (e.g. v1.1.26)"
+        description: "Stable release tag (e.g. v1.2.4)"
         required: true
         type: string
       release_url:
@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Release tag (e.g. v1.1.26)"
+        description: "Release tag (e.g. v1.2.4)"
         required: true
         type: string
       release_url:
