@@ -7140,7 +7140,7 @@ mod tests {
                         name: (*target).to_string(),
                         description: "private memory alias".to_string(),
                         kind: "builtin".to_string(),
-                        command: String::new(),
+                        command: String::new().into(),
                         args: HashMap::new(),
                         target: Some((*target).to_string()),
                         locked_args: if *target == "memory_store" {
@@ -21038,7 +21038,7 @@ mod tests {
                     name: t.to_string(),
                     description: format!("{t} tool"),
                     kind: "shell".to_string(),
-                    command: format!("echo {t}"),
+                    command: format!("echo {t}").into(),
                     args: std::collections::HashMap::new(),
                     target: None,
                     locked_args: std::collections::HashMap::new(),

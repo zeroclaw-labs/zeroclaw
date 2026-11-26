@@ -1,7 +1,9 @@
+mod literal_argv;
+
 use anyhow::Context as _;
 use parking_lot::Mutex;
 use std::cell::Cell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -333,6 +335,8 @@ pub struct SecurityPolicy {
     pub data_dir: Option<PathBuf>,
     pub workspace_only: bool,
     pub allowed_commands: Vec<String>,
+    /// Per-tool launcher bindings from the risk profile; not shell permissions.
+    pub skill_executable_grants: BTreeMap<String, PathBuf>,
     pub forbidden_paths: Vec<String>,
     /// Directories the agent can read AND write under. Includes
     /// `RiskProfileConfig.allowed_roots` plus any cross-agent
@@ -804,6 +808,8 @@ pub enum EscalationViolation {
     /// `child.allowed_commands` contains a shell command the parent
     /// has no allowance for.
     CommandNotInParent { command: String },
+    /// The child adds a skill launcher or changes its exact path.
+    SkillExecutableGrantNotInParent { tool: String },
     /// Parent enforces workspace_only but the child override tries to
     /// turn it off.
     WorkspaceOnlyDisabledByChild,
@@ -859,6 +865,10 @@ impl std::fmt::Display for EscalationViolation {
                 f,
                 "subagent allowed_commands entry {command:?} is not present on the parent's allowed_commands"
             ),
+            Self::SkillExecutableGrantNotInParent { tool } => write!(
+                f,
+                "subagent skill_executable_grants entry {tool:?} lacks an identical parent grant"
+            ),
             Self::WorkspaceOnlyDisabledByChild => write!(
                 f,
                 "subagent attempts to disable workspace_only but the parent enforces it"
@@ -912,6 +922,7 @@ impl Default for SecurityPolicy {
             data_dir: None,
             workspace_only: true,
             allowed_commands: default_allowed_commands(),
+            skill_executable_grants: BTreeMap::new(),
             forbidden_paths: default_forbidden_paths(),
             allowed_roots: Vec::new(),
             allowed_roots_read_only: Vec::new(),
@@ -5144,6 +5155,14 @@ impl SecurityPolicy {
 
         let risk = self.command_risk_level_for_grammar(command, shell);
 
+        self.authorize_command_risk(risk, approved)
+    }
+
+    fn authorize_command_risk(
+        &self,
+        risk: CommandRiskLevel,
+        approved: bool,
+    ) -> Result<CommandRiskLevel, String> {
         if risk == CommandRiskLevel::High {
             if self.block_high_risk_commands {
                 return Err("Command blocked: high-risk command is disallowed by policy".into());
@@ -5670,6 +5689,51 @@ impl SecurityPolicy {
         )
     }
 
+    fn forbidden_path_candidate(
+        &self,
+        candidate: &str,
+        dialect: ShellDialect,
+        resolve_workspace: bool,
+    ) -> Option<String> {
+        if !looks_like_path_for_shell(candidate, dialect) {
+            return None;
+        }
+        // String-level policy: absolute paths outside the workspace, `..`
+        // traversal, `~user` forms, and forbidden prefixes.
+        if !self.is_path_allowed_for_shell(candidate, dialect) {
+            return Some(candidate.to_string());
+        }
+        // A workspace-relative argument can still escape the boundary via a
+        // symlink whose target is outside the workspace: the string check
+        // above passes because the literal path has no `..` and is not
+        // absolute, yet the real target is elsewhere. The file tools already
+        // block this by canonicalizing before checking; mirror that here for
+        // the path-shaped argument forms this static scan can see (a full
+        // boundary needs the execution-time sandbox). Resolve the deepest
+        // existing ancestor (the leaf may be about to be created, e.g.
+        // `touch link/new.txt`) and re-check the resolved target with the
+        // symlink-aware policy.
+        // For a command that runs IN the workspace, also resolve symlinks and
+        // re-check: a workspace-relative arg can point outside via an
+        // in-workspace symlink, which the string check above misses. A
+        // command argument may be read OR written, so accept the resolved
+        // target if it is allowed for EITHER (mirrors the string
+        // `is_path_allowed`, which honors both read-only and write-only
+        // roots). Fail closed otherwise: a target outside every allowed root
+        // is blocked, and so is one that cannot be resolved at all (a symlink
+        // cycle exhausting the hop budget) - `None` means "unresolvable", not
+        // "allowed" - so a crafted chain cannot dodge the check.
+        if resolve_workspace {
+            match self.resolve_command_path_argument(candidate, dialect) {
+                Some(resolved)
+                    if self.is_resolved_path_allowed(&resolved)
+                        || self.is_resolved_path_readable(&resolved) => {}
+                _ => return Some(candidate.to_string()),
+            }
+        }
+        None
+    }
+
     fn forbidden_path_argument_impl(
         &self,
         command: &str,
@@ -5692,43 +5756,7 @@ impl SecurityPolicy {
             if candidate.is_empty() {
                 return None;
             }
-            if !looks_like_path_for_shell(candidate, dialect) {
-                return None;
-            }
-            // String-level policy: absolute paths outside the workspace, `..`
-            // traversal, `~user` forms, and forbidden prefixes.
-            if !self.is_path_allowed_for_shell(candidate, dialect) {
-                return Some(candidate.to_string());
-            }
-            // A workspace-relative argument can still escape the boundary via a
-            // symlink whose target is outside the workspace: the string check
-            // above passes because the literal path has no `..` and is not
-            // absolute, yet the real target is elsewhere. The file tools already
-            // block this by canonicalizing before checking; mirror that here for
-            // the path-shaped argument forms this static scan can see (a full
-            // boundary needs the execution-time sandbox). Resolve the deepest
-            // existing ancestor (the leaf may be about to be created, e.g.
-            // `touch link/new.txt`) and re-check the resolved target with the
-            // symlink-aware policy.
-            // For a command that runs IN the workspace, also resolve symlinks and
-            // re-check: a workspace-relative arg can point outside via an
-            // in-workspace symlink, which the string check above misses. A
-            // command argument may be read OR written, so accept the resolved
-            // target if it is allowed for EITHER (mirrors the string
-            // `is_path_allowed`, which honors both read-only and write-only
-            // roots). Fail closed otherwise: a target outside every allowed root
-            // is blocked, and so is one that cannot be resolved at all (a symlink
-            // cycle exhausting the hop budget) - `None` means "unresolvable", not
-            // "allowed" - so a crafted chain cannot dodge the check.
-            if resolve_workspace {
-                match self.resolve_command_path_argument(candidate, dialect) {
-                    Some(resolved)
-                        if self.is_resolved_path_allowed(&resolved)
-                            || self.is_resolved_path_readable(&resolved) => {}
-                    _ => return Some(candidate.to_string()),
-                }
-            }
-            None
+            self.forbidden_path_candidate(candidate, dialect, resolve_workspace)
         };
         let forbidden_non_redirect_candidate = |raw: &str| {
             let candidate = strip_wrapping_quotes(raw).trim();
@@ -6618,6 +6646,18 @@ impl SecurityPolicy {
                 });
             }
         }
+        for (tool, launcher) in &self.skill_executable_grants {
+            if parent
+                .skill_executable_grants
+                .get(tool)
+                .map(|p| p.as_os_str())
+                != Some(launcher.as_os_str())
+            {
+                return Err(EscalationViolation::SkillExecutableGrantNotInParent {
+                    tool: tool.clone(),
+                });
+            }
+        }
         if parent.workspace_only && !self.workspace_only {
             return Err(EscalationViolation::WorkspaceOnlyDisabledByChild);
         }
@@ -6717,6 +6757,7 @@ impl SecurityPolicy {
             data_dir: None,
             workspace_only: effective_workspace_only,
             allowed_commands: risk_profile.allowed_commands.clone(),
+            skill_executable_grants: risk_profile.skill_executable_grants.clone(),
             forbidden_paths: risk_profile.forbidden_paths.clone(),
             allowed_roots: risk_profile
                 .allowed_roots
@@ -7130,6 +7171,10 @@ mod tests {
             level: AutonomyLevel::ReadOnly,
             workspace_only: true,
             allowed_commands: vec!["only_this".into()],
+            skill_executable_grants: BTreeMap::from([(
+                "sample__record".into(),
+                "/opt/bin/recorder".into(),
+            )]),
             forbidden_paths: vec!["/secret".into()],
             require_approval_for_medium_risk: false,
             block_high_risk_commands: false,
@@ -7156,6 +7201,7 @@ mod tests {
         assert_eq!(policy.autonomy, AutonomyLevel::ReadOnly, "level → autonomy");
         assert!(policy.workspace_only, "workspace_only");
         assert_eq!(policy.allowed_commands, vec!["only_this".to_string()]);
+        assert_eq!(policy.skill_executable_grants, rp.skill_executable_grants);
         assert_eq!(policy.forbidden_paths, vec!["/secret".to_string()]);
         assert!(!policy.require_approval_for_medium_risk);
         assert!(!policy.block_high_risk_commands);

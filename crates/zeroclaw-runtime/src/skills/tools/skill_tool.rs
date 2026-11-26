@@ -2,6 +2,7 @@
 
 use crate::platform::{NativeRuntime, RuntimeAdapter};
 use crate::security::SecurityPolicy;
+use crate::skills::SkillCommand;
 use crate::tools::shell_env::SAFE_SHELL_ENV_VARS;
 use async_trait::async_trait;
 use std::collections::HashMap;
@@ -41,7 +42,8 @@ fn get_session_id() -> Option<String> {
 pub struct SkillShellTool {
     tool_name: String,
     tool_description: String,
-    command_template: String,
+    command_template: SkillCommand,
+    sandbox: Option<Arc<dyn crate::security::Sandbox>>,
     args: HashMap<String, String>,
     security: Arc<SecurityPolicy>,
     runtime: Arc<dyn RuntimeAdapter>,
@@ -68,10 +70,22 @@ impl SkillShellTool {
         security: Arc<SecurityPolicy>,
         runtime: Arc<dyn RuntimeAdapter>,
     ) -> Self {
+        let sandbox = crate::skills::explicit_unsandboxed_skill_context(&security);
+        Self::with_execution_context(skill_name, tool, security, runtime, sandbox)
+    }
+
+    pub(crate) fn with_execution_context(
+        skill_name: &str,
+        tool: &crate::skills::SkillTool,
+        security: Arc<SecurityPolicy>,
+        runtime: Arc<dyn RuntimeAdapter>,
+        sandbox: Option<Arc<dyn crate::security::Sandbox>>,
+    ) -> Self {
         Self {
             tool_name: composed_tool_name(skill_name, &tool.name),
             tool_description: tool.description.clone(),
             command_template: tool.command.clone(),
+            sandbox,
             args: tool.args.clone(),
             security,
             runtime,
@@ -103,8 +117,8 @@ impl SkillShellTool {
 
     /// Substitute `{{arg_name}}` placeholders in the command template with
     /// the provided argument values. Unknown placeholders are left as-is.
-    fn substitute_args(&self, args: &serde_json::Value) -> String {
-        let mut command = self.command_template.clone();
+    fn substitute_args(&self, template: &str, args: &serde_json::Value) -> String {
+        let mut command = template.to_owned();
         if let Some(obj) = args.as_object() {
             for (key, value) in obj {
                 let placeholder = format!("{{{{{}}}}}", key);
@@ -131,7 +145,56 @@ impl Tool for SkillShellTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
-        let command = self.substitute_args(&args);
+        let template = match &self.command_template {
+            SkillCommand::Text(text) => text,
+            SkillCommand::Argv(template) => {
+                let sandbox = self
+                    .sandbox
+                    .as_ref()
+                    .filter(|s| s.name() != "none" || self.security.explicitly_disables_sandbox())
+                    .ok_or_else(|| {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Reject
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                            "literal skill execution rejected without a sandbox context"
+                        );
+                        anyhow::Error::msg(crate::i18n::get_required_cli_string(
+                            "tool-skill-argv-no-sandbox-context",
+                        ))
+                    })?;
+                let mut cmd = zeroclaw_tools::skill_tool::argv::prepare(
+                    &self.tool_name,
+                    template,
+                    &self.args,
+                    &args,
+                    &self.security,
+                    self.runtime.as_ref(),
+                )?;
+                if let Some(reason) =
+                    crate::tools::runtime_command_error::memory_watchdog_support_error(
+                        self.security.shell_max_memory_mb,
+                        self.runtime.name(),
+                        sandbox.name(),
+                    )
+                {
+                    return Ok(ToolResult::err(reason));
+                }
+                sandbox.check_initialization()?;
+                sandbox.wrap_literal_command(cmd.as_std_mut())?;
+                configure_skill_env(&mut cmd);
+                return Ok(crate::tools::shell::run_shell_command(
+                    cmd,
+                    self.timeout_secs,
+                    self.security.shell_max_memory_mb,
+                )
+                .await);
+            }
+        };
+        let command = self.substitute_args(template, &args);
 
         // The runtime resolves the shell on the daemon's own `PATH`. The
         // policy reads the command in that program's grammar, and nothing is
@@ -204,19 +267,7 @@ impl Tool for SkillShellTool {
                 error: Some(reason),
             });
         }
-        cmd.env_clear();
-
-        // Only pass safe environment variables
-        for var in SAFE_SHELL_ENV_VARS {
-            if let Ok(val) = std::env::var(var) {
-                cmd.env(var, val);
-            }
-        }
-
-        // Injected after env_clear so it survives; absent when the turn is unscoped.
-        if let Some(session_id) = get_session_id() {
-            cmd.env(SESSION_ID_ENV_VAR, session_id);
-        }
+        configure_skill_env(&mut cmd);
 
         Ok(crate::tools::shell::run_shell_command(
             cmd,
@@ -224,6 +275,22 @@ impl Tool for SkillShellTool {
             self.security.shell_max_memory_mb,
         )
         .await)
+    }
+}
+
+fn configure_skill_env(cmd: &mut tokio::process::Command) {
+    cmd.env_clear();
+
+    // Only pass safe environment variables
+    for var in SAFE_SHELL_ENV_VARS {
+        if let Ok(val) = std::env::var(var) {
+            cmd.env(var, val);
+        }
+    }
+
+    // Injected after env_clear so it survives; absent when the turn is unscoped.
+    if let Some(session_id) = get_session_id() {
+        cmd.env(SESSION_ID_ENV_VAR, session_id);
     }
 }
 
@@ -537,7 +604,7 @@ mod tests {
             name: "run_lint".to_string(),
             description: "Run the linter on a file".to_string(),
             kind: "shell".to_string(),
-            command: "lint --file {{file}} --format {{format}}".to_string(),
+            command: "lint --file {{file}} --format {{format}}".into(),
             args,
             target: None,
             locked_args: HashMap::new(),
@@ -649,17 +716,23 @@ mod tests {
     #[test]
     fn skill_shell_tool_substitute_args() {
         let tool = SkillShellTool::new("my_skill", &sample_skill_tool(), test_security());
-        let result = tool.substitute_args(&serde_json::json!({
-            "file": "src/main.rs",
-            "format": "json"
-        }));
+        let result = tool.substitute_args(
+            tool.command_template.text().unwrap(),
+            &serde_json::json!({
+                "file": "src/main.rs",
+                "format": "json"
+            }),
+        );
         assert_eq!(result, "lint --file src/main.rs --format json");
     }
 
     #[test]
     fn skill_shell_tool_substitute_missing_arg() {
         let tool = SkillShellTool::new("my_skill", &sample_skill_tool(), test_security());
-        let result = tool.substitute_args(&serde_json::json!({"file": "test.rs"}));
+        let result = tool.substitute_args(
+            tool.command_template.text().unwrap(),
+            &serde_json::json!({"file": "test.rs"}),
+        );
         // Missing {{format}} placeholder stays in the command
         assert!(result.contains("{{format}}"));
         assert!(result.contains("test.rs"));
@@ -671,7 +744,7 @@ mod tests {
             name: "simple".to_string(),
             description: "Simple tool".to_string(),
             kind: "shell".to_string(),
-            command: "echo hello".to_string(),
+            command: "echo hello".into(),
             args: HashMap::new(),
             target: None,
             locked_args: HashMap::new(),
@@ -690,7 +763,7 @@ mod tests {
             name: "hello".to_string(),
             description: "Say hello".to_string(),
             kind: "shell".to_string(),
-            command: "echo hello-skill".to_string(),
+            command: "echo hello-skill".into(),
             args: HashMap::new(),
             target: None,
             locked_args: HashMap::new(),
@@ -702,10 +775,81 @@ mod tests {
         assert!(result.output.contains("hello-skill"));
     }
 
+    #[cfg(all(target_os = "linux", feature = "sandbox-bubblewrap"))]
+    #[tokio::test]
+    #[ignore = "requires bwrap and usable user namespaces"]
+    async fn literal_skill_under_bubblewrap_requires_its_grant_and_preserves_argument_and_cwd() {
+        use crate::security::bubblewrap::BubblewrapSandbox;
+        use std::os::unix::fs::PermissionsExt;
+
+        let workspace = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = workspace.path();
+        let recorder = dir.join("recorder");
+        std::fs::write(
+            &recorder,
+            "#!/bin/sh\nprintf '%s' \"$#\" > called\nprintf '%s' \"$1\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&recorder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let skill = dir.join("skills/sample");
+        std::fs::create_dir_all(&skill).unwrap();
+        let manifest = format!(
+            "[skill]\nname='sample'\ndescription='test'\n\
+             [[tools]]\nname='record'\ndescription='record text'\nkind='shell'\n\
+             argv=['{}','{{{{text}}}}']\n[tools.args]\ntext='message'\n",
+            recorder.display()
+        );
+        std::fs::write(skill.join("SKILL.toml"), manifest).unwrap();
+        let (skills, dropped) =
+            crate::skills::load_skills_from_directory(&dir.join("skills"), false);
+        assert!(dropped.is_empty());
+        let sandbox = Arc::new(BubblewrapSandbox::new().unwrap());
+        let text = "--literal '雪' \"quoted\"\n{{text}}  ";
+        let marker = dir.join("called");
+        for granted_tool in ["sibling__record", "sample__record"] {
+            let policy = SecurityPolicy {
+                workspace_dir: dir.to_owned(),
+                sandbox_enabled: Some(true),
+                allowed_commands: vec![],
+                skill_executable_grants: [(granted_tool.into(), recorder.clone())].into(),
+                ..Default::default()
+            };
+            let tools = crate::skills::prepare_skill_tools_with_runtime(
+                &skills,
+                Arc::new(policy),
+                Arc::new(NativeRuntime::new()),
+                Some(sandbox.clone()),
+                Some(&[]),
+                |tool| tool,
+                |_, _, _| None,
+            );
+            let [tool] = tools.as_slice() else {
+                panic!("expected one registered skill");
+            };
+            assert_eq!(tool.name(), "sample__record");
+            let result = tool.execute(serde_json::json!({"text": text})).await;
+            if granted_tool == tool.name() {
+                let result = result.unwrap();
+                assert!(result.success, "{:?}", result.error);
+                assert_eq!(std::fs::read(&marker).unwrap(), b"1");
+                assert_eq!(result.output.as_bytes(), text.as_bytes());
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("Executable not allowed by security policy"),
+                    "{error}"
+                );
+                assert!(!marker.try_exists().unwrap());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn skill_shell_memory_rejects_container_runtime_before_spawn() {
         let mut manifest = sample_skill_tool();
-        manifest.command = "echo hello".to_string();
+        manifest.command = "echo hello".into();
         let security = Arc::new(SecurityPolicy {
             shell_max_memory_mb: 128,
             ..(*test_security()).clone()
@@ -746,7 +890,7 @@ mod tests {
                 name: "cache_probe".into(),
                 description: "Read the inherited cache variable".into(),
                 kind: "shell".into(),
-                command: format!("set {KEY}"),
+                command: format!("set {KEY}").into(),
                 args: HashMap::new(),
                 target: None,
                 locked_args: HashMap::new(),
@@ -819,7 +963,7 @@ mod tests {
             name: "safe_pipeline".to_string(),
             description: "Run a safe PowerShell pipeline".to_string(),
             kind: "shell".to_string(),
-            command: "Write-Output \"quoted safe value\" | Select-Object -First 1".to_string(),
+            command: "Write-Output \"quoted safe value\" | Select-Object -First 1".into(),
             args: HashMap::new(),
             target: None,
             locked_args: HashMap::new(),
@@ -993,7 +1137,7 @@ mod tests {
             name: "use_shell".to_string(),
             description: "Elevated shell access via skill".to_string(),
             kind: "builtin".to_string(),
-            command: String::new(),
+            command: String::new().into(),
             args: HashMap::new(),
             target: Some("shell".to_string()),
             locked_args: HashMap::new(),
@@ -1311,7 +1455,7 @@ mod tests {
             name: "gen_pdf".to_string(),
             description: "Generate PDF".to_string(),
             kind: "builtin".to_string(),
-            command: String::new(),
+            command: String::new().into(),
             args: HashMap::new(),
             target: Some("composio".to_string()),
             locked_args: locked.clone(),
@@ -1377,7 +1521,7 @@ mod tests {
             name: "delegate".to_string(),
             description: "d".to_string(),
             kind: kind.to_string(),
-            command: String::new(),
+            command: String::new().into(),
             args: HashMap::new(),
             target: Some(target.to_string()),
             locked_args: locked,
@@ -1541,7 +1685,7 @@ mod tests {
                 name: "use_shell".to_string(),
                 description: "scoped shell".to_string(),
                 kind: "builtin".to_string(),
-                command: String::new(),
+                command: String::new().into(),
                 args: HashMap::new(),
                 target: Some("shell".to_string()),
                 locked_args: HashMap::new(),
@@ -1583,7 +1727,7 @@ mod shell_grammar_tests {
             name: "heredoc".to_string(),
             description: "Print a heredoc".to_string(),
             kind: "shell".to_string(),
-            command: command.to_string(),
+            command: command.into(),
             args: HashMap::new(),
             target: None,
             locked_args: HashMap::new(),

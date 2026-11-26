@@ -114,6 +114,7 @@ impl SkillRuntimePort for RecordingSkillPort {
         _skills: &[Skill],
         _security: Arc<SecurityPolicy>,
         _runtime: Arc<dyn RuntimeAdapter>,
+        _sandbox: Option<Arc<dyn zeroclaw_runtime::security::Sandbox>>,
         _nat64_prefixes: Option<&[Nat64Prefix]>,
         _resolve_elevation: &mut dyn FnMut(&str, &SkillTool, &str) -> Option<PreparedSkillEntry>,
     ) -> Vec<PreparedSkillEntry> {

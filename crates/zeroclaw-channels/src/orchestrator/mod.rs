@@ -53333,7 +53333,7 @@ api_key = "other-key"
                 name: name.into(),
                 description: "skill wrapper".into(),
                 kind: "builtin".into(),
-                command: String::new(),
+                command: String::new().into(),
                 args: HashMap::new(),
                 target: Some(target.into()),
                 locked_args: HashMap::new(),
