@@ -6,7 +6,6 @@ import {
   AgentChat,
   AgentWorkspaceExplorer,
   AgentsList,
-  Canvas,
   Config,
   Cron,
   Dashboard,
@@ -65,7 +64,6 @@ export const Router = () => (
         <Route path="/logs" element={<Logs />} />
         <Route path="/doctor" element={<Doctor />} />
         <Route path="/pairing" element={<Pairing />} />
-        <Route path="/canvas" element={<Canvas />} />
         <Route path="/acp-console" element={<AcpConsole />} />
         <Route path="/quickstart" element={<Quickstart />} />
         <Route path="*" element={<Navigate to="/" replace />} />

@@ -204,7 +204,6 @@ impl Gateway {
                 None,
                 None,
                 None,
-                None,
                 Some(readiness),
             )
         })
@@ -1478,7 +1477,6 @@ mod plugin_webhook {
                 config,
                 None,
                 Some(reload_controls),
-                None,
                 None,
                 None,
                 None,

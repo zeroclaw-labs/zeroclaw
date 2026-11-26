@@ -30,7 +30,6 @@ use zeroclaw_providers::turn_accounting::{
 use zeroclaw_runtime::agent::SteeringInput;
 use zeroclaw_runtime::agent::agent::{Agent, TurnEvent};
 use zeroclaw_runtime::cost::CostTracker;
-use zeroclaw_runtime::tools::CanvasStore;
 
 use super::acp_embedded;
 use super::consolidation::build_consolidation_model;
@@ -234,11 +233,6 @@ pub struct AcpServer {
     /// tiny and bounded by the distinct sessions seen.
     session_gates: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     store: Option<Arc<AcpSessionStore>>,
-    /// Shared canvas store from the gateway / daemon supervisor.  When set,
-    /// agents created by this server write canvas frames to the same store
-    /// that `/ws/canvas/:id` WebSocket subscribers read from.  `None` in
-    /// standalone `zeroclaw acp` mode where no gateway is running.
-    canvas_store: Option<CanvasStore>,
     /// Shared SOP engine from the daemon. `None` in standalone mode — agents
     /// build their own engine from config.
     sop_engine: Option<Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>>,
@@ -402,7 +396,6 @@ impl AcpServer {
             loading_sessions: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
             session_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
             store,
-            canvas_store: None,
             sop_engine: None,
             sop_audit: None,
             cost_tracker: None,
@@ -522,7 +515,6 @@ impl AcpServer {
             &capabilities,
             self.sop_engine.clone(),
             self.sop_audit.clone(),
-            self.canvas_store.clone(),
             self.store.clone(),
             live,
             execution,
@@ -577,14 +569,6 @@ impl AcpServer {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        self
-    }
-
-    /// Attach the shared gateway [`CanvasStore`] so that agents created by
-    /// this server write canvas frames to the same store that the
-    /// `/ws/canvas/:id` WebSocket endpoint serves.
-    pub fn with_canvas_store(mut self, canvas_store: CanvasStore) -> Self {
-        self.canvas_store = Some(canvas_store);
         self
     }
 
@@ -4055,8 +4039,8 @@ fn map_tool_kind(name: &str) -> &'static str {
         | "composio" | "delegate" | "escalate_to_human" | "execute_pipeline" | "jira"
         | "llm_task" | "opencode_cli" | "schedule" | "security_ops" | "shell" | "sop_advance"
         | "sop_approve" | "sop_execute" | "vi_verify" => "execute",
-        "backup" | "browser_open" | "canvas" | "cloud_ops" | "file_edit" | "file_write"
-        | "memory_export" | "memory_store" | "report_template" => "edit",
+        "backup" | "browser_open" | "cloud_ops" | "file_edit" | "file_write" | "memory_export"
+        | "memory_store" | "report_template" => "edit",
         "cron_add" | "poll" | "reaction" => "edit",
         "memory_forget" | "memory_purge" => "delete",
         // ACP clients often treat `read`/`search`/`fetch` calls as noisy

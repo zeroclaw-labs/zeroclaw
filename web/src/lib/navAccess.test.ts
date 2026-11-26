@@ -33,7 +33,6 @@ const operatorPaths = [
   "/logs",
   "/doctor",
   "/pairing",
-  "/canvas",
   "/quickstart",
 ];
 

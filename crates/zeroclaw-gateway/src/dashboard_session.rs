@@ -2149,20 +2149,7 @@ mod tests {
         inbound: Arc<GatewayInboundAuth>,
         sessions: Arc<DashboardSessions>,
     ) -> Fixture {
-        generation(config, pairing, inbound, sessions, None)
-    }
-
-    /// One gateway generation. A reload builds the next one over the same
-    /// process-shared session store and, as the daemon does, the same canvas
-    /// store.
-    fn generation(
-        config: Config,
-        pairing: Arc<PairingGuard>,
-        inbound: Arc<GatewayInboundAuth>,
-        sessions: Arc<DashboardSessions>,
-        canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
-    ) -> Fixture {
-        build_generation(config, pairing, inbound, sessions, canvas_store, None)
+        build_generation(config, pairing, inbound, sessions, None)
     }
 
     type SharedSopEngine = Arc<std::sync::Mutex<zeroclaw_runtime::sop::SopEngine>>;
@@ -2172,13 +2159,11 @@ mod tests {
         pairing: Arc<PairingGuard>,
         inbound: Arc<GatewayInboundAuth>,
         sessions: Arc<DashboardSessions>,
-        canvas_store: Option<zeroclaw_runtime::tools::CanvasStore>,
         sop_engine: Option<SharedSopEngine>,
     ) -> Fixture {
         let base = crate::api::tests::test_state(config);
         let state = AppState {
             pairing,
-            canvas_store: canvas_store.unwrap_or_else(|| base.canvas_store.clone()),
             sop_engine,
             ..base
         };
@@ -2193,7 +2178,6 @@ mod tests {
                 "/api/operator-probe",
                 get(operator_probe).post(operator_probe_after_body),
             )
-            .route("/ws/canvas/{id}", get(crate::canvas::handle_ws_canvas))
             .route("/api/events", get(crate::sse::handle_sse_events))
             .route("/ws/sop/runs", get(crate::ws_sop_runs::handle_ws_sop_runs))
             .with_state(state.clone())
@@ -5352,75 +5336,6 @@ mod tests {
         ))
     }
 
-    /// A socket opened in one gateway generation must not keep that
-    /// generation's grants after a reload: it closes when its generation
-    /// stops, a frame the next generation publishes never reaches it, and
-    /// reconnecting is judged by the new policy.
-    #[tokio::test]
-    async fn a_canvas_socket_does_not_outlive_its_gateway_generation() {
-        let server = idp(&["admins", "ops"], "gw").await;
-        let config = sign_in_config(&server.uri());
-        let sessions = Arc::new(DashboardSessions::default());
-        let pairing = pairing_for(&config);
-        let old = generation(
-            config.clone(),
-            Arc::clone(&pairing),
-            Arc::new(GatewayInboundAuth::from_config(&config, Arc::clone(&pairing)).unwrap()),
-            Arc::clone(&sessions),
-            None,
-        );
-        let (cookie, _) = old
-            .auth
-            .sign_in("corp", pin_for(&old, "corp"), "at-alice".to_string(), 3600)
-            .await
-            .expect("an administrator signs in");
-        let cookie = format!("{SESSION_COOKIE}={cookie}");
-        let (old_addr, old_server) = test_support::serve(old.router.clone()).await;
-        let mut socket = test_support::connect(old_addr, "/ws/canvas/c1", &cookie)
-            .await
-            .expect("an administrator opens the canvas feed");
-
-        // The reload: the old generation is told to stop, and the next one
-        // no longer maps the admin group. Both share the canvas store.
-        old.state.shutdown_tx.send_replace(true);
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let revoked = test_support::without_admin_mapping(&config);
-        let pairing = pairing_for(&revoked);
-        let new = generation(
-            revoked.clone(),
-            Arc::clone(&pairing),
-            Arc::new(GatewayInboundAuth::from_config(&revoked, pairing).unwrap()),
-            Arc::clone(&sessions),
-            Some(old.state.canvas_store.clone()),
-        );
-        new.state
-            .canvas_store
-            .render("c1", "text/plain", "published after the reload");
-
-        let (code, texts) = test_support::until_closed(&mut socket, Duration::from_secs(3)).await;
-        assert!(
-            !texts
-                .iter()
-                .any(|text| text.contains("published after the reload")),
-            "a frame published after the reload reached the old socket: {texts:?}"
-        );
-        assert_eq!(
-            code,
-            Some(WS_CLOSE_GOING_AWAY),
-            "the old generation's socket closes for its generation's stop"
-        );
-
-        let (new_addr, new_server) = test_support::serve(new.router.clone()).await;
-        let reconnect = test_support::connect(new_addr, "/ws/canvas/c1", &cookie).await;
-        assert_eq!(
-            reconnect.err(),
-            Some(403),
-            "the new policy no longer grants the canvas feed"
-        );
-        old_server.abort();
-        new_server.abort();
-    }
-
     #[tokio::test]
     async fn the_session_store_holds_the_token_in_a_zeroizing_buffer() {
         let server = idp(&["admins"], "gw").await;
@@ -6205,7 +6120,6 @@ mod tests {
                     pairing_for(&config),
                     inbound_for(&config),
                     Arc::new(DashboardSessions::default()),
-                    None,
                     Some(Arc::new(std::sync::Mutex::new(engine))),
                 );
                 let (cookie, session) = fixture
@@ -6300,22 +6214,6 @@ mod tests {
     /// The first snapshot can fill the transport before the client starts
     /// reading. Session cancellation must still release the socket's watch.
     #[tokio::test]
-    async fn a_stalled_initial_canvas_frame_releases_its_session_watch() {
-        let server = idp(&["admins"], "gw").await;
-        for end in ["sign-out", "reload"] {
-            let fixture = fixture(sign_in_config(&server.uri()));
-            // The accepted content limit is measured before JSON escaping.
-            // Control characters keep this legal while filling the transport.
-            fixture.state.canvas_store.render(
-                "initial",
-                "text",
-                &"\0".repeat(zeroclaw_runtime::tools::MAX_CONTENT_SIZE),
-            );
-            assert_stalled_initial_feed_releases_watch(fixture, "/ws/canvas/initial", end).await;
-        }
-    }
-
-    #[tokio::test]
     async fn a_stalled_initial_sop_snapshot_releases_its_session_watch() {
         use zeroclaw_runtime::sop::{
             Sop, SopEngine, SopEvent, SopExecutionMode, SopPriority, SopRunAction, SopStep,
@@ -6381,7 +6279,6 @@ mod tests {
                 pairing_for(&config),
                 inbound_for(&config),
                 Arc::new(DashboardSessions::default()),
-                None,
                 Some(Arc::new(std::sync::Mutex::new(engine))),
             );
             assert_stalled_initial_feed_releases_watch(fixture, "/ws/sop/runs", end).await;

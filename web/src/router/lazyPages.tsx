@@ -18,7 +18,6 @@ export const Config = lazyPage(() => import('../pages/Config'));
 export const Logs = lazyPage(() => import('../pages/Logs'));
 export const Doctor = lazyPage(() => import('../pages/Doctor'));
 export const Pairing = lazyPage(() => import('../pages/Pairing'));
-export const Canvas = lazyPage(() => import('../pages/Canvas'));
 export const AcpConsole = lazyPage(() => import('../pages/AcpConsole'));
 export const Quickstart = lazyPage(() => import('../pages/quickstart/Quickstart'));
 export const Skills = lazyPage(() => import('../pages/Skills'));

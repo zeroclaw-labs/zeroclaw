@@ -4333,7 +4333,6 @@ pub(crate) async fn assemble_owned_execution_with_capabilities(
         Some(recipe) => recipe(crate::composition::NativeRecipeInputs {
             request: &tool_request,
             workspace_dir: &config.data_dir,
-            canvas_store: None,
             is_subagent_caller: false,
             forwarded_environment: None,
             sop_engine: Some(sop_engine),

@@ -8,7 +8,6 @@ import {
   FolderTree,
   LayoutDashboard,
   MessageSquare,
-  Monitor,
   Puzzle,
   Search,
   Settings,
@@ -45,7 +44,6 @@ const DESTINATIONS: Destination[] = [
   { to: '/cron', icon: Clock, labelKey: 'nav.cron', groupKey: 'nav.group.configure' },
   { to: '/logs', icon: Activity, labelKey: 'nav.logs', groupKey: 'nav.group.operations' },
   { to: '/doctor', icon: Stethoscope, labelKey: 'nav.doctor', groupKey: 'nav.group.operations' },
-  { to: '/canvas', icon: Monitor, labelKey: 'nav.canvas', groupKey: 'nav.group.operations' },
   { to: '/acp-console', icon: Terminal, labelKey: 'nav.acp', groupKey: 'nav.group.operations' },
 ];
 

@@ -6,7 +6,6 @@ status: accepted
 relates-to:
   - https://github.com/zeroclaw-labs/zeroclaw/issues/4057
   - crates/zeroclaw-runtime/src/tools/mod.rs
-  - crates/zeroclaw-tools/src/canvas.rs
   - crates/zeroclaw-tools/src/reaction.rs
   - crates/zeroclaw-api/src/tool.rs
 ---
@@ -58,7 +57,6 @@ Examples in the current workspace include:
 | `DelegateParentToolsHandle` | `crates/zeroclaw-runtime/src/tools/mod.rs` | Parent-tool list for delegate agents |
 | `PerToolChannelHandle` | `crates/zeroclaw-runtime/src/tools/mod.rs` | Per-tool channel map handle |
 | `ChannelMapHandle` aliases | `crates/zeroclaw-tools/src/ask_user.rs`, `poll.rs`, `reaction.rs` | Tool-local channel maps |
-| `CanvasStore` | `crates/zeroclaw-tools/src/canvas.rs` | Shared canvas frames |
 
 Tools that need shared state must:
 
@@ -148,6 +146,5 @@ Negative consequences:
 - `crates/zeroclaw-tools/src/ask_user.rs`
 - `crates/zeroclaw-tools/src/poll.rs`
 - `crates/zeroclaw-tools/src/reaction.rs`
-- `crates/zeroclaw-tools/src/canvas.rs`
 - `crates/zeroclaw-api/src/tool.rs`
 - `crates/zeroclaw-gateway/src/lib.rs`

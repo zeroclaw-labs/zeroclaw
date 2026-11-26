@@ -334,8 +334,6 @@ pub struct NativeRecipeInputs<'a> {
     pub request: &'a ToolRequest<'a>,
     /// The workspace directory the native tools work in.
     pub workspace_dir: &'a std::path::Path,
-    /// The canvas store, for entry points that have one.
-    pub canvas_store: Option<crate::tools::CanvasStore>,
     /// Whether the build is for a spawned subagent.
     pub is_subagent_caller: bool,
     /// Environment the caller forwards to native shell tools.

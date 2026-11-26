@@ -17,7 +17,6 @@ const navPaths = [
   "/logs",
   "/pairing",
   "/doctor",
-  "/canvas",
   "/acp-console",
 ];
 

@@ -16,7 +16,6 @@ use crate::browser_delegate::BrowserDelegateTool;
 #[cfg(feature = "tools-external")]
 use crate::browser_open::BrowserOpenTool;
 use crate::calculator::CalculatorTool;
-use crate::canvas::CanvasTool;
 use crate::channel_room::ChannelRoomTool;
 #[cfg(feature = "tool-claude-code")]
 use crate::claude_code::ClaudeCodeTool;
@@ -103,7 +102,6 @@ tool_attribution!(BrowserDelegateTool, ToolKind::Plugin);
 #[cfg(feature = "tools-external")]
 tool_attribution!(BrowserOpenTool, ToolKind::Plugin);
 tool_attribution!(CalculatorTool, ToolKind::Plugin);
-tool_attribution!(CanvasTool, ToolKind::Plugin);
 tool_attribution!(ChannelRoomTool, ToolKind::Plugin);
 #[cfg(feature = "tool-claude-code")]
 tool_attribution!(ClaudeCodeTool, ToolKind::Plugin);

@@ -114,7 +114,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': '日志',
     'nav.doctor': '诊断',
-    'nav.canvas': '画布',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -551,29 +550,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'alias_prompt.name_this_prefix': "Name this ",
     'alias_prompt.name_this_suffix': " configuration",
     'alias_prompt.or': "or",
-    'canvas.active': "Active:",
-    'canvas.canvas_id_placeholder': "Canvas ID",
-    'canvas.clear_canvas': "Clear canvas",
-    'canvas.clear_failed': "Failed to clear canvas: ",
-    'canvas.confirm_clear': "Confirm clear",
-    'canvas.confirm_clear_canvas': "Confirm clear canvas",
-    'canvas.confirm_clear_prompt': "Confirm clear?",
-    'canvas.connected': "Connected",
-    'canvas.disconnected': "Disconnected",
-    'canvas.frame_history': "Frame History",
-    'canvas.frame_label': "Frame:",
-    'canvas.iframe_title_prefix': "Canvas: ",
-    'canvas.no_frames': "No frames yet",
-    'canvas.reconnect': "Reconnect",
-    'canvas.reconnect_failed': "Failed to reconnect: ",
-    'canvas.switch': "Switch",
-    'canvas.switch_failed': "Failed to switch canvas: ",
-    'canvas.title': "Live Canvas",
-    'canvas.toggle_history': "Toggle history",
-    'canvas.type_label': "Type:",
-    'canvas.unknown_error': "unknown error",
-    'canvas.waiting_hint': "The agent can push content here using the canvas tool",
-    'canvas.waiting_prefix': "Waiting for content on canvas",
     'combobox.close_list': "Close list",
     'combobox.no_matches': "No matches",
     'combobox.open_list': "Open list",
@@ -1396,7 +1372,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Logs',
     'nav.doctor': 'Doctor',
-    'nav.canvas': 'Canvas',
     'nav.acp': 'ACP',
     'nav.quickstart': 'Quickstart',
     'nav.group.home': 'Home',
@@ -2051,7 +2026,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Kayıtlar',
     'nav.doctor': 'Doktor',
-    'nav.canvas': 'Tuval',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -2407,7 +2381,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'السجلات',
     'nav.doctor': 'التشخيص',
-    'nav.canvas': 'اللوحة',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -2696,7 +2669,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'লগ',
     'nav.doctor': 'ডক্টর',
-    'nav.canvas': 'ক্যানভাস',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -2985,7 +2957,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Protokoly',
     'nav.doctor': 'Diagnostika',
-    'nav.canvas': 'Plátno',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -3274,7 +3245,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Logfiler',
     'nav.doctor': 'Diagnostik',
-    'nav.canvas': 'Lærred',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -3618,7 +3588,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Protokolle',
     'nav.doctor': 'Diagnose',
-    'nav.canvas': 'Leinwand',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -3907,7 +3876,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Αρχεία καταγραφής',
     'nav.doctor': 'Διαγνωστικά',
-    'nav.canvas': 'Καμβάς',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -4251,7 +4219,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Registros',
     'nav.doctor': 'Diagnóstico',
-    'nav.canvas': 'Lienzo',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -4540,7 +4507,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Lokit',
     'nav.doctor': 'Diagnostiikka',
-    'nav.canvas': 'Canvas',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -4884,7 +4850,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Journaux',
     'nav.doctor': 'Diagnostic',
-    'nav.canvas': 'Canvas',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -5187,7 +5152,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'יומנים',
     'nav.doctor': 'אבחון',
-    'nav.canvas': 'Canvas',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -5476,7 +5440,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'लॉग',
     'nav.doctor': 'डॉक्टर',
-    'nav.canvas': 'Canvas',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -5765,7 +5728,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Naplók',
     'nav.doctor': 'Diagnosztika',
-    'nav.canvas': 'Canvas',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -6054,7 +6016,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Log',
     'nav.doctor': 'Dokter',
-    'nav.canvas': 'Canvas',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -6398,7 +6359,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Log',
     'nav.doctor': 'Diagnostica',
-    'nav.canvas': 'Canvas',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -6742,7 +6702,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'ログ',
     'nav.doctor': '診断',
-    'nav.canvas': 'キャンバス',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -7045,7 +7004,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': '로그',
     'nav.doctor': '진단',
-    'nav.canvas': '캔버스',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -7334,7 +7292,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Logger',
     'nav.doctor': 'Diagnose',
-    'nav.canvas': 'Lerret',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -7623,7 +7580,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Logboeken',
     'nav.doctor': 'Diagnose',
-    'nav.canvas': 'Canvas',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -7912,7 +7868,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Logi',
     'nav.doctor': 'Diagnostyka',
-    'nav.canvas': 'Płótno',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -8281,7 +8236,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Logs',
     'nav.doctor': 'Diagnóstico',
-    'nav.canvas': 'Canvas',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -8572,7 +8526,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Jurnale',
     'nav.doctor': 'Diagnosticare',
-    'nav.canvas': 'Canvas',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -8916,7 +8869,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Журналы',
     'nav.doctor': 'Диагностика',
-    'nav.canvas': 'Холст',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -9219,7 +9171,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Loggar',
     'nav.doctor': 'Diagnostik',
-    'nav.canvas': 'Canvas',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -9508,7 +9459,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'บันทึก',
     'nav.doctor': 'วินิจฉัย',
-    'nav.canvas': 'แคนวาส',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -9797,7 +9747,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Mga Log',
     'nav.doctor': 'Diagnostiko',
-    'nav.canvas': 'Canvas',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -10086,7 +10035,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Журнали',
     'nav.doctor': 'Діагностика',
-    'nav.canvas': 'Полотно',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -10375,7 +10323,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'لاگز',
     'nav.doctor': 'تشخیص',
-    'nav.canvas': 'کینوس',
     'nav.acp': 'ACP',
 
     // Dashboard
@@ -10664,7 +10611,6 @@ const translations: Record<Locale, Record<string, string>> = {
     'nav.config': 'Config',
     'nav.logs': 'Nhật ký',
     'nav.doctor': 'Chẩn đoán',
-    'nav.canvas': 'Canvas',
     'nav.acp': 'ACP',
 
     // Dashboard

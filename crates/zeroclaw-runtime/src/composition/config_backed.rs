@@ -195,7 +195,6 @@ pub fn native_compat_registry(
     let super::NativeRecipeInputs {
         request,
         workspace_dir,
-        canvas_store,
         is_subagent_caller,
         forwarded_environment: tui_env,
         sop_engine,
@@ -236,7 +235,6 @@ pub fn native_compat_registry(
         &config.agents,
         fallback_key,
         config,
-        canvas_store,
         is_subagent_caller,
         tui_env,
         sop_engine,
