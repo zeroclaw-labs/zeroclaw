@@ -659,7 +659,14 @@ fn genesis_chain_state() -> ChainState {
 
 pub fn verify_chain(log_path: &Path) -> Result<u64> {
     let mut expected = Some(genesis_chain_state());
-    verify_chain_file(log_path, &mut expected, false, signing_key().as_deref())
+    let mut seen_signed = false;
+    verify_chain_file(
+        log_path,
+        &mut expected,
+        &mut seen_signed,
+        false,
+        signing_key().as_deref(),
+    )
 }
 
 /// Verify every retained generation and the active audit log as one chain.
@@ -670,11 +677,18 @@ pub fn verify_chain(log_path: &Path) -> Result<u64> {
 /// link to the preceding retained record.
 pub fn verify_rotated_chain(log_path: &Path) -> Result<u64> {
     let mut expected = None;
+    let mut seen_signed = false;
     let signing_key = signing_key();
     let mut verified = 0;
 
     for path in retained_log_paths(log_path) {
-        match verify_chain_file(&path, &mut expected, true, signing_key.as_deref()) {
+        match verify_chain_file(
+            &path,
+            &mut expected,
+            &mut seen_signed,
+            true,
+            signing_key.as_deref(),
+        ) {
             Ok(count) => verified += count,
             Err(error)
                 if error
@@ -688,7 +702,13 @@ pub fn verify_rotated_chain(log_path: &Path) -> Result<u64> {
         }
     }
 
-    match verify_chain_file(log_path, &mut expected, false, signing_key.as_deref()) {
+    match verify_chain_file(
+        log_path,
+        &mut expected,
+        &mut seen_signed,
+        false,
+        signing_key.as_deref(),
+    ) {
         Ok(count) => verified += count,
         Err(error)
             if error
@@ -714,13 +734,13 @@ fn signing_key() -> Option<Vec<u8>> {
 fn verify_chain_file(
     log_path: &Path,
     expected: &mut Option<ChainState>,
+    seen_signed: &mut bool,
     allow_retained_anchor: bool,
     signing_key: Option<&[u8]>,
 ) -> Result<u64> {
     let file = std::fs::File::open(log_path)?;
     let reader = BufReader::new(file);
     let mut verified = 0;
-    let mut seen_signed = false;
 
     for (line_idx, line) in reader.lines().enumerate() {
         let line = line?;
@@ -777,7 +797,7 @@ fn verify_chain_file(
         // the chain (while still allowing a historical unsigned prefix followed
         // by signed records).
         if let Some(ref signature) = entry.signature {
-            seen_signed = true;
+            *seen_signed = true;
             if let Some(key_bytes) = signing_key {
                 use hmac::{Hmac, Mac};
                 use sha2::Sha256;
@@ -803,7 +823,7 @@ fn verify_chain_file(
                     );
                 }
             }
-        } else if seen_signed && signing_key.is_some() {
+        } else if *seen_signed && signing_key.is_some() {
             bail!(
                 "missing signature after signed record at line {} (sequence {}): possible signature-stripping downgrade",
                 line_idx + 1,
@@ -1949,6 +1969,72 @@ mod tests {
         assert!(
             err.to_string().contains("sequence gap"),
             "expected a duplicated sequence, got: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rotated_chain_enforces_signing_continuity_across_rotation_boundary() -> Result<()> {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        let old_key = std::env::var_os("ZEROCLAW_AUDIT_SIGNING_KEY");
+        defer! {
+            if let Some(key) = old_key {
+                // SAFETY: test-only, guarded by ENV_MUTEX.
+                unsafe { std::env::set_var("ZEROCLAW_AUDIT_SIGNING_KEY", key) };
+            } else {
+                // SAFETY: test-only, guarded by ENV_MUTEX.
+                unsafe { std::env::remove_var("ZEROCLAW_AUDIT_SIGNING_KEY") };
+            }
+        }
+
+        let test_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        // SAFETY: test-only, guarded by ENV_MUTEX.
+        unsafe { std::env::set_var("ZEROCLAW_AUDIT_SIGNING_KEY", test_key) };
+
+        let tmp = TempDir::new()?;
+        let log_path = tmp.path().join("audit.log");
+        let rotated_path = rotated_log_path(&log_path, 1);
+
+        // Write a signed record in the active log, then rotate it to generation 1.
+        let signed_cfg = AuditConfig {
+            enabled: true,
+            sign_events: true,
+            max_size_mb: 10,
+            ..Default::default()
+        };
+        let signed_logger = AuditLogger::new(signed_cfg, tmp.path().to_path_buf())?;
+        signed_logger.log(
+            &AuditEvent::new(AuditEventType::CommandExecution).with_action(
+                "before-rotation".to_string(),
+                "low".to_string(),
+                false,
+                true,
+            ),
+        )?;
+        std::fs::rename(&log_path, &rotated_path)?;
+
+        // Append an unsigned record to the newly active log linked to the rotated tail.
+        let unsigned_cfg = AuditConfig {
+            enabled: true,
+            sign_events: false,
+            max_size_mb: 10,
+            ..Default::default()
+        };
+        let unsigned_logger = AuditLogger::new(unsigned_cfg, tmp.path().to_path_buf())?;
+        unsigned_logger.log(
+            &AuditEvent::new(AuditEventType::CommandExecution).with_action(
+                "after-rotation-unsigned".to_string(),
+                "low".to_string(),
+                false,
+                true,
+            ),
+        )?;
+
+        let err = verify_rotated_chain(&log_path)
+            .expect_err("unsigned record after a signed rotated segment must fail verification");
+        assert!(
+            format!("{err:#}").contains("signature-stripping downgrade"),
+            "unexpected error: {err:#}"
         );
         Ok(())
     }
