@@ -875,6 +875,18 @@ struct AdmittedKeyDir {
     key_name: std::ffi::CString,
 }
 
+#[cfg(unix)]
+impl AdmittedKeyDir {
+    fn sync(&self, key_path: &Path) -> Result<()> {
+        self.file.sync_all().with_context(|| {
+            format!(
+                "Failed to sync admitted key directory for {}",
+                key_path.display()
+            )
+        })
+    }
+}
+
 #[cfg(not(unix))]
 struct AdmittedKeyDir;
 
@@ -887,14 +899,19 @@ fn nonempty_dir(path: &Path) -> &Path {
 }
 
 fn prepare_key_dir(key_path: &Path, policy: &KeyDirPolicy) -> Result<AdmittedKeyDir> {
-    let parent = nonempty_dir(key_path.parent().context("Key file path has no parent")?);
+    let parent = nonempty_dir(
+        key_path
+            .parent()
+            .with_context(|| format!("Key file path {} has no parent", key_path.display()))?,
+    );
     let name = key_path
         .file_name()
-        .context("Key file path has no file name")?;
+        .with_context(|| format!("Key file path {} has no file name", key_path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
-        let key_name = std::ffi::CString::new(name.as_bytes())?;
+        let key_name = std::ffi::CString::new(name.as_bytes())
+            .with_context(|| format!("Key file path {} contains NUL", key_path.display()))?;
         // SAFETY: geteuid has no preconditions and does not mutate process state.
         let euid = unsafe { libc::geteuid() };
         let file = match policy {
@@ -929,7 +946,12 @@ fn prepare_operator_key_dir(parent: &Path, install_dir: &Path, euid: u32) -> Res
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let parent = nonempty_dir(parent);
     let install_dir = nonempty_dir(install_dir);
-    crate::schema::create_owner_only_dir(parent)?;
+    crate::schema::create_owner_only_dir(parent).with_context(|| {
+        format!(
+            "Failed to create operator key directory {}",
+            parent.display()
+        )
+    })?;
     let open_dir = |path: &Path| {
         fs::OpenOptions::new()
             .read(true)
@@ -938,21 +960,41 @@ fn prepare_operator_key_dir(parent: &Path, install_dir: &Path, euid: u32) -> Res
     };
     let file = open_dir(parent)
         .with_context(|| format!("Failed to open operator key directory {}", parent.display()))?;
-    let metadata = file.metadata()?;
+    let metadata = file.metadata().with_context(|| {
+        format!(
+            "Failed to inspect operator key directory {}",
+            parent.display()
+        )
+    })?;
     let install = match open_dir(install_dir) {
-        Ok(install) => Some(install.metadata()?),
+        Ok(install) => Some(install.metadata().with_context(|| {
+            format!(
+                "Failed to inspect install key directory {}",
+                install_dir.display()
+            )
+        })?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // A genuinely absent install root is distinct. A dangling alias
             // anywhere in that path cannot establish a distinct identity.
             for ancestor in install_dir.ancestors() {
                 match fs::symlink_metadata(nonempty_dir(ancestor)) {
                     Ok(_) => {
-                        fs::canonicalize(nonempty_dir(ancestor))?;
+                        fs::canonicalize(nonempty_dir(ancestor)).with_context(|| {
+                            format!(
+                                "Failed to resolve install key directory {}",
+                                install_dir.display()
+                            )
+                        })?;
                         break;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
-                        return Err(error).context("Failed to inspect install key directory");
+                        return Err(error).with_context(|| {
+                            format!(
+                                "Failed to inspect install key directory {}",
+                                install_dir.display()
+                            )
+                        });
                     }
                 }
             }
@@ -1057,9 +1099,10 @@ where
         let temp_name = std::ffi::CString::new(
             temp_path
                 .file_name()
-                .context("Temporary key path has no name")?
+                .with_context(|| format!("Temporary key path {} has no name", temp_path.display()))?
                 .as_bytes(),
-        )?;
+        )
+        .with_context(|| format!("Temporary key path {} contains NUL", temp_path.display()))?;
         // Inspect the entry without opening a possibly special file. No-replace
         // publication also refuses an entry installed after this observation.
         let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -1083,7 +1126,12 @@ where
         } else {
             let error = std::io::Error::last_os_error();
             if error.kind() != std::io::ErrorKind::NotFound {
-                return Err(error).context("Failed to inspect key file before publication");
+                return Err(error).with_context(|| {
+                    format!(
+                        "Failed to inspect key file {} before publication",
+                        key_path.display()
+                    )
+                });
             }
         }
         // SAFETY: directory fd and name are live; mode accompanies O_CREAT.
@@ -1104,11 +1152,17 @@ where
         let mut file = unsafe { fs::File::from_raw_fd(fd) };
         // Arm only after creation so a collision cannot remove someone else's file.
         let mut temp_guard = TempFileGuard::new(&parent.file, temp_name);
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| {
+                format!(
+                    "Failed to set temporary key permissions at {}",
+                    temp_path.display()
+                )
+            })?;
         write_fn(&mut file, hex_key.as_bytes()).context("Failed to write key data to temp file")?;
         drop(file);
 
-        parent.file.sync_all()?;
+        parent.sync(key_path)?;
 
         // The rename moves the temp name away, so nothing is left to remove.
         #[cfg(target_os = "android")]
@@ -1126,7 +1180,7 @@ where
                 }
                 Err(e) => return Err(e).context("Failed to atomically publish key file"),
             }
-            parent.file.sync_all()?;
+            parent.sync(key_path)?;
             Ok(())
         }
 
@@ -1157,10 +1211,10 @@ where
                 return Err(e).context("Failed to atomically publish key file");
             }
             // Persist the final link before removing the temp inode's other name.
-            parent.file.sync_all()?;
+            parent.sync(key_path)?;
             if temp_guard.remove().is_ok() {
                 temp_guard.disarm();
-                parent.file.sync_all()?;
+                parent.sync(key_path)?;
             }
             Ok(())
         }
@@ -1231,8 +1285,7 @@ fn sync_parent_dir(file_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write `key` as hex to `key_path` — thin wrapper around
-/// `write_key_file_atomic_publish` for the `initialize()` path.
+/// Preserve the supplied-key entry point used by initialization fixtures.
 #[cfg(test)]
 fn write_key_file(key_path: &Path, key: &[u8]) -> Result<()> {
     write_key_file_in(key_path, || key.to_vec(), &KeyDirPolicy::CredentialStore)
@@ -1243,6 +1296,7 @@ fn write_key_file_in(
     key: impl FnOnce() -> Vec<u8>,
     policy: &KeyDirPolicy,
 ) -> Result<()> {
+    // A lazy supplier keeps random key material behind directory admission.
     let parent = prepare_key_dir(key_path, policy)?;
     let key = key();
     publish_key_with(key_path, &key, &parent, write_and_sync_key)
@@ -3140,6 +3194,27 @@ mod operator_key_directory_tests {
             data_dir: data.to_owned(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn operator_key_invalid_path_errors_identify_path_before_creation() {
+        use std::os::unix::ffi::OsStringExt;
+        let root = tempfile::TempDir::new().unwrap();
+        let parent = root.path().join("not-created");
+        let path = parent.join(std::ffi::OsString::from_vec(b"invalid\0key".to_vec()));
+        let error = load_or_create_key_in(&path, &KeyDirPolicy::CredentialStore).unwrap_err();
+        // The initial read rejects NUL itself; preparation must also reject it
+        // with path context before making a directory or generating key bytes.
+        assert!(error.to_string().contains("Failed to read secret key file"));
+        let error = prepare_key_dir(&path, &KeyDirPolicy::CredentialStore)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(!parent.exists());
+        let error = prepare_key_dir(Path::new("/"), &KeyDirPolicy::CredentialStore)
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "Key file path / has no parent");
     }
 
     #[test]
