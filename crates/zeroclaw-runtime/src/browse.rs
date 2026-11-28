@@ -2,7 +2,10 @@
 //! (`src/browse.rs`), and the future TUI directory picker all reach the
 //! same canonical implementation here.
 
-use std::path::PathBuf;
+use cap_std::ambient_authority;
+use cap_std::fs::Dir;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
@@ -64,72 +67,83 @@ pub fn list_directory(config: &Config, raw: &str) -> Result<BrowseResult, Browse
     Ok(result)
 }
 
-/// Validate that a lexically resolved path stays canonically inside `root`
-/// (blocking symlinks that escape the root on both existing targets and
-/// existing ancestors of not-yet-created targets).
-fn verify_canonical_within_root(
-    root: &std::path::Path,
-    resolved: &std::path::Path,
-    raw: &str,
-) -> Result<(), BrowseError> {
-    let Ok(root_canon) = std::fs::canonicalize(root) else {
-        return Ok(());
-    };
-    let mut probe = resolved;
-    loop {
-        if probe.exists() {
-            let probe_canon = std::fs::canonicalize(probe)?;
-            if !probe_canon.starts_with(&root_canon) {
-                return Err(BrowseError::Escape(RootEscapeError {
-                    input: raw.to_string(),
-                    root: root_canon.display().to_string(),
-                }));
-            }
-            return Ok(());
-        }
-        match probe.parent() {
-            Some(parent) => probe = parent,
-            None => return Ok(()),
-        }
-    }
-}
-
-/// Normalize a path relative to `root` and return its slash-separated relative
-/// components (for protected-entry checks after `.` / `..` collapse).
-fn resolve_confined(root: &std::path::Path, raw: &str) -> Result<(PathBuf, String), BrowseError> {
-    let resolved = resolve_under(root, raw)?;
-    verify_canonical_within_root(root, &resolved, raw)?;
-    let root_norm = zeroclaw_config::paths::normalize_lexical(root);
-    let rel = resolved
-        .strip_prefix(&root_norm)
-        .unwrap_or_else(|_| std::path::Path::new(""));
-    let rel_str = rel
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/");
-    Ok((resolved, rel_str))
-}
-
-fn list_under_root(root: &std::path::Path, raw: &str) -> Result<BrowseResult, BrowseError> {
-    let (resolved, rel_str) = resolve_confined(root, raw)?;
-
-    let metadata = match std::fs::metadata(&resolved) {
-        Ok(m) => m,
+/// Open a verified capability-scoped directory handle to `root`.
+/// Fails closed if `root` does not exist, is inaccessible, or cannot be opened as a directory.
+fn open_confined_root(root: &Path, raw_for_err: &str) -> Result<Dir, BrowseError> {
+    match Dir::open_ambient_dir(root, ambient_authority()) {
+        Ok(dir) => Ok(dir),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(BrowseError::NotFound(raw.to_string()));
+            Err(BrowseError::NotFound(raw_for_err.to_string()))
         }
-        Err(err) => return Err(err.into()),
-    };
-    if !metadata.is_dir() {
-        return Err(BrowseError::NotADirectory(raw.to_string()));
+        Err(err) => Err(err.into()),
     }
+}
+
+/// Normalize `raw` relative to `root` without leaving `root` lexically, returning
+/// both the relative `PathBuf` (for capability-scoped `cap_std::fs::Dir` ops) and
+/// its slash-separated string form (for protected-entry checks).
+fn normalize_relative_under(root: &Path, raw: &str) -> Result<(PathBuf, String), BrowseError> {
+    let resolved = resolve_under(root, raw)?;
+    let root_norm = zeroclaw_config::paths::normalize_lexical(root);
+    let rel = resolved.strip_prefix(&root_norm).map_err(|_| {
+        BrowseError::Escape(RootEscapeError {
+            input: raw.to_string(),
+            root: root_norm.display().to_string(),
+        })
+    })?;
+    let mut rel_path = PathBuf::new();
+    let mut parts = Vec::new();
+    for c in rel.components() {
+        if let Component::Normal(s) = c {
+            rel_path.push(s);
+            parts.push(s.to_string_lossy().into_owned());
+        }
+    }
+    Ok((rel_path, parts.join("/")))
+}
+
+/// Map a `cap-std` I/O error onto `BrowseError`, translating sandbox escapes
+/// (`PermissionDenied` with escape diagnostics or `InvalidInput`) cleanly.
+fn map_cap_err(err: std::io::Error, root: &Path, raw: &str) -> BrowseError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return BrowseError::NotFound(raw.to_string());
+    }
+    let msg = err.to_string().to_ascii_lowercase();
+    if msg.contains("escape") || msg.contains("outside") || msg.contains("symlink") {
+        return BrowseError::Escape(RootEscapeError {
+            input: raw.to_string(),
+            root: root.display().to_string(),
+        });
+    }
+    BrowseError::Io(err)
+}
+
+fn list_under_root(root: &Path, raw: &str) -> Result<BrowseResult, BrowseError> {
+    let (rel_path, rel_str) = normalize_relative_under(root, raw)?;
+    let root_dir = open_confined_root(root, raw)?;
+
+    let target_dir = if rel_path.as_os_str().is_empty() {
+        root_dir
+    } else {
+        match root_dir.open_dir(&rel_path) {
+            Ok(dir) => dir,
+            Err(err) => {
+                if let Ok(meta) = root_dir.metadata(&rel_path)
+                    && !meta.is_dir()
+                {
+                    return Err(BrowseError::NotADirectory(raw.to_string()));
+                }
+                return Err(map_cap_err(err, root, raw));
+            }
+        }
+    };
 
     let mut entries: Vec<BrowseEntry> = Vec::new();
-    for child in std::fs::read_dir(&resolved)?.flatten() {
+    for child in target_dir
+        .entries()
+        .map_err(|err| map_cap_err(err, root, raw))?
+        .flatten()
+    {
         let Ok(file_type) = child.file_type() else {
             continue;
         };
@@ -161,20 +175,41 @@ fn list_under_root(root: &std::path::Path, raw: &str) -> Result<BrowseResult, Br
 
 const PROTECTED_SHARED_TOP_LEVEL: &[&str] = &["skills", "skill-bundles", "knowledge"];
 
-/// Create a new directory at `<install>/shared/<raw>`. Idempotent — if the
-/// path already exists as a directory, returns Ok without re-creating.
-/// Rejects path traversal and refuses to create over an existing file.
-pub fn make_directory(config: &Config, raw: &str) -> Result<(), BrowseError> {
-    let shared = config.shared_workspace_dir();
-    let (resolved, _) = resolve_confined(&shared, raw)?;
-    if let Ok(meta) = std::fs::metadata(&resolved) {
+/// Create a directory under a verified `cap_std::fs::Dir` handle so creation
+/// cannot follow symlinks or drift outside `root` between resolution and mutation.
+fn create_dir_under_handle(root: &Path, rel_path: &Path, raw: &str) -> Result<(), BrowseError> {
+    if rel_path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    // Create the root itself only when it genuinely does not exist yet (not when
+    // it is inaccessible or non-directory).
+    let root_dir = match Dir::open_ambient_dir(root, ambient_authority()) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(root)?;
+            Dir::open_ambient_dir(root, ambient_authority())?
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if let Ok(meta) = root_dir.metadata(rel_path) {
         if meta.is_dir() {
             return Ok(());
         }
         return Err(BrowseError::NotADirectory(raw.to_string()));
     }
-    std::fs::create_dir_all(&resolved)?;
+    root_dir
+        .create_dir_all(rel_path)
+        .map_err(|err| map_cap_err(err, root, raw))?;
     Ok(())
+}
+
+/// Create a new directory at `<install>/shared/<raw>`. Idempotent — if the
+/// path already exists as a directory, returns Ok without re-creating.
+/// Rejects path traversal and refuses to create over an existing file.
+pub fn make_directory(config: &Config, raw: &str) -> Result<(), BrowseError> {
+    let shared = config.shared_workspace_dir();
+    let (rel_path, _) = normalize_relative_under(&shared, raw)?;
+    create_dir_under_handle(&shared, &rel_path, raw)
 }
 
 /// Delete the directory at `<install>/shared/<raw>` recursively. Refuses
@@ -182,7 +217,7 @@ pub fn make_directory(config: &Config, raw: &str) -> Result<(), BrowseError> {
 /// knowledge/) or the shared root itself. Rejects path traversal.
 pub fn remove_directory(config: &Config, raw: &str) -> Result<(), BrowseError> {
     let shared = config.shared_workspace_dir();
-    let (resolved, rel_str) = resolve_confined(&shared, raw)?;
+    let (rel_path, rel_str) = normalize_relative_under(&shared, raw)?;
     if rel_str.is_empty() {
         return Err(BrowseError::Protected("shared".to_string()));
     }
@@ -190,17 +225,16 @@ pub fn remove_directory(config: &Config, raw: &str) -> Result<(), BrowseError> {
     if PROTECTED_SHARED_TOP_LEVEL.contains(&top) && !rel_str.contains('/') {
         return Err(BrowseError::Protected(format!("shared/{top}")));
     }
-    let metadata = match std::fs::symlink_metadata(&resolved) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(BrowseError::NotFound(raw.to_string()));
-        }
-        Err(err) => return Err(err.into()),
-    };
+    let root_dir = open_confined_root(&shared, raw)?;
+    let metadata = root_dir
+        .symlink_metadata(&rel_path)
+        .map_err(|err| map_cap_err(err, &shared, raw))?;
     if !metadata.is_dir() {
         return Err(BrowseError::NotADirectory(raw.to_string()));
     }
-    std::fs::remove_dir_all(&resolved)?;
+    root_dir
+        .remove_dir_all(&rel_path)
+        .map_err(|err| map_cap_err(err, &shared, raw))?;
     Ok(())
 }
 
@@ -280,21 +314,14 @@ pub fn make_agent_workspace_directory(
     raw: &str,
 ) -> Result<(), BrowseError> {
     let root = agent_root(config, agent_alias)?;
-    let (resolved, rel_str) = resolve_confined(&root, raw)?;
+    let (rel_path, rel_str) = normalize_relative_under(&root, raw)?;
     if rel_str.is_empty() {
         return Err(BrowseError::NotFound(raw.to_string()));
     }
     if protected_file(&rel_str) {
         return Err(BrowseError::ProtectedFile(rel_str));
     }
-    if let Ok(meta) = std::fs::metadata(&resolved) {
-        if meta.is_dir() {
-            return Ok(());
-        }
-        return Err(BrowseError::NotADirectory(raw.to_string()));
-    }
-    std::fs::create_dir_all(&resolved)?;
-    Ok(())
+    create_dir_under_handle(&root, &rel_path, raw)
 }
 
 /// Result of reading a file from the agent workspace.
@@ -308,22 +335,24 @@ pub struct FileReadResult {
     pub is_text: bool,
 }
 
-/// Read a file from the agent's workspace. Refuses paths that don't
-/// resolve to a regular file; enforces the size cap.
+/// Read a file from the agent's workspace through a capability-scoped handle.
+/// Refuses paths that don't resolve to a regular file; enforces the size cap
+/// on the opened handle itself.
 pub fn read_agent_workspace_file(
     config: &Config,
     agent_alias: &str,
     raw: &str,
 ) -> Result<FileReadResult, BrowseError> {
     let root = agent_root(config, agent_alias)?;
-    let (resolved, rel_str) = resolve_confined(&root, raw)?;
-    let metadata = match std::fs::metadata(&resolved) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(BrowseError::NotFound(raw.to_string()));
-        }
-        Err(err) => return Err(err.into()),
-    };
+    let (rel_path, rel_str) = normalize_relative_under(&root, raw)?;
+    if rel_path.as_os_str().is_empty() {
+        return Err(BrowseError::NotADirectory(raw.to_string()));
+    }
+    let root_dir = open_confined_root(&root, raw)?;
+    let file = root_dir
+        .open(&rel_path)
+        .map_err(|err| map_cap_err(err, &root, raw))?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(BrowseError::NotADirectory(raw.to_string()));
     }
@@ -333,11 +362,20 @@ pub fn read_agent_workspace_file(
             AGENT_WORKSPACE_READ_CAP,
         ));
     }
-    let bytes = std::fs::read(&resolved)?;
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(AGENT_WORKSPACE_READ_CAP + 1)
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > AGENT_WORKSPACE_READ_CAP {
+        return Err(BrowseError::TooLarge(
+            raw.to_string(),
+            AGENT_WORKSPACE_READ_CAP,
+        ));
+    }
+    let size = u64::try_from(bytes.len()).unwrap_or(metadata.len());
     let is_text = std::str::from_utf8(&bytes).is_ok();
     Ok(FileReadResult {
         path: rel_str,
-        size: metadata.len(),
+        size,
         bytes,
         is_text,
     })
@@ -352,7 +390,7 @@ pub fn delete_agent_workspace_path(
     raw: &str,
 ) -> Result<(), BrowseError> {
     let root = agent_root(config, agent_alias)?;
-    let (resolved, rel_str) = resolve_confined(&root, raw)?;
+    let (rel_path, rel_str) = normalize_relative_under(&root, raw)?;
     if rel_str.is_empty() {
         return Err(BrowseError::Protected(format!(
             "agents/{agent_alias}/workspace"
@@ -366,17 +404,18 @@ pub fn delete_agent_workspace_path(
             "agents/{agent_alias}/workspace/{rel_str}"
         )));
     }
-    let metadata = match std::fs::symlink_metadata(&resolved) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(BrowseError::NotFound(raw.to_string()));
-        }
-        Err(err) => return Err(err.into()),
-    };
+    let root_dir = open_confined_root(&root, raw)?;
+    let metadata = root_dir
+        .symlink_metadata(&rel_path)
+        .map_err(|err| map_cap_err(err, &root, raw))?;
     if metadata.is_dir() {
-        std::fs::remove_dir_all(&resolved)?;
+        root_dir
+            .remove_dir_all(&rel_path)
+            .map_err(|err| map_cap_err(err, &root, raw))?;
     } else {
-        std::fs::remove_file(&resolved)?;
+        root_dir
+            .remove_file(&rel_path)
+            .map_err(|err| map_cap_err(err, &root, raw))?;
     }
     Ok(())
 }
@@ -391,8 +430,8 @@ pub fn move_agent_workspace_path(
     to: &str,
 ) -> Result<(), BrowseError> {
     let root = agent_root(config, agent_alias)?;
-    let (src, from_rel) = resolve_confined(&root, from)?;
-    let (dst, to_rel) = resolve_confined(&root, to)?;
+    let (src_rel, from_rel) = normalize_relative_under(&root, from)?;
+    let (dst_rel, to_rel) = normalize_relative_under(&root, to)?;
     if from_rel.is_empty() || to_rel.is_empty() {
         return Err(BrowseError::NotFound(from.to_string()));
     }
@@ -413,18 +452,25 @@ pub fn move_agent_workspace_path(
             }
         )));
     }
-    if !src.exists() {
+    let root_dir = open_confined_root(&root, from)?;
+    if !root_dir.exists(&src_rel) {
         return Err(BrowseError::NotFound(from.to_string()));
     }
-    if dst.exists() {
+    if root_dir.exists(&dst_rel) {
         return Err(BrowseError::NotADirectory(format!(
             "target '{to_rel}' already exists"
         )));
     }
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)?;
+    if let Some(parent) = dst_rel.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        root_dir
+            .create_dir_all(parent)
+            .map_err(|err| map_cap_err(err, &root, to))?;
     }
-    std::fs::rename(&src, &dst)?;
+    root_dir
+        .rename(&src_rel, &root_dir, &dst_rel)
+        .map_err(|err| map_cap_err(err, &root, to))?;
     Ok(())
 }
 
@@ -883,6 +929,33 @@ mod tests {
                 read_agent_workspace_file(&cfg, "alpha", "escape.txt"),
                 Err(BrowseError::Escape(_))
             ));
+
+            // Directory symlink escape on create/move/remove must also fail closed
+            // through the capability-scoped Dir handle.
+            let outside_dir = dir.path().join("outside-dir");
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            let dir_link = dir.path().join("agents/alpha/workspace/escape_dir");
+            std::os::unix::fs::symlink(&outside_dir, &dir_link).unwrap();
+            assert!(
+                make_agent_workspace_directory(&cfg, "alpha", "escape_dir/sub").is_err(),
+                "create_dir_all through an escaping symlink must fail"
+            );
+            assert!(
+                !outside_dir.join("sub").exists(),
+                "escaping symlink must never be mutated outside root"
+            );
+            assert!(
+                move_agent_workspace_path(&cfg, "alpha", "notes/draft.md", "escape_dir/moved.md")
+                    .is_err(),
+                "move into an escaping symlink must fail"
+            );
+            assert!(!outside_dir.join("moved.md").exists());
+
+            // An invalid/non-directory root fails closed rather than silently succeeding.
+            let file_root = dir.path().join("agents/broken/workspace");
+            std::fs::create_dir_all(file_root.parent().unwrap()).unwrap();
+            std::fs::write(&file_root, b"not-a-dir").unwrap();
+            assert!(make_agent_workspace_directory(&cfg, "broken", "child").is_err());
         }
     }
 }
