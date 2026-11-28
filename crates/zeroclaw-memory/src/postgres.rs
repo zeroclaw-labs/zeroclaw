@@ -536,12 +536,14 @@ impl Memory for PostgresMemory {
     async fn forget(&self, key: &str) -> Result<bool> {
         let client = self.client.get().clone();
         let qualified_table = self.qualified_table.clone();
+        let qualified_agents = self.qualified_agents.clone();
         let key = key.to_string();
 
         run_on_os_thread(move || -> Result<bool> {
             let mut client = client.lock();
-            let stmt =
-                format!("DELETE FROM {qualified_table} WHERE key = $1 AND agent_id = 'default'");
+            let stmt = format!(
+                "DELETE FROM {qualified_table} WHERE key = $1 AND agent_id = (SELECT id FROM {qualified_agents} WHERE alias = 'default' LIMIT 1)"
+            );
             let deleted = client.execute(&stmt, &[&key])?;
             Ok(deleted > 0)
         })
