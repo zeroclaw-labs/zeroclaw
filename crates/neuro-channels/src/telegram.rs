@@ -8265,26 +8265,79 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         let persist = self.persist.as_ref()?;
         let config = persist.read().clone();
         let lang = neuro_runtime::telegram_ui::resolve_language(&config, Some(self.alias.as_str()));
-        let agents = neuro_runtime::ops::agents_snapshot(&config, Some(self.alias.as_str()));
+        let mut agents = neuro_runtime::ops::agents_snapshot(&config, Some(self.alias.as_str()));
         let dedicated = neuro_runtime::ops::is_dedicated_telegram_channel(&config, &self.alias);
-        let mut write_urls = std::collections::HashMap::new();
-        for a in agents.iter().filter(|a| a.bound) {
-            if let Some(token) =
-                neuro_runtime::ops::dedicated_telegram_token(&config, &a.alias, &self.alias)
-                && let Ok((_, username)) = self.get_me_for_token(&token).await
-                && !username.is_empty()
-            {
-                write_urls.insert(a.alias.clone(), format!("https://t.me/{username}"));
+        // `bound` / links are relative to the real operator bot, which is not
+        // this bot when we run as an agent's dedicated bot.
+        let operator = if dedicated {
+            neuro_runtime::ops::operator_telegram_alias(&config)
+        } else {
+            Some(self.alias.clone())
+        };
+        let own_agent = config
+            .agent_for_channel(&format!("telegram.{}", self.alias))
+            .map(str::to_string);
+        if let Some(op) = operator.as_deref() {
+            for a in &mut agents {
+                a.bound =
+                    neuro_runtime::ops::dedicated_telegram_alias(&config, &a.alias, op).is_some();
             }
         }
+        let mut write_urls = std::collections::HashMap::new();
+        if let Some(op) = operator.as_deref() {
+            for a in agents
+                .iter()
+                .filter(|a| a.bound && own_agent.as_deref() != Some(a.alias.as_str()))
+            {
+                if let Some(token) =
+                    neuro_runtime::ops::dedicated_telegram_token(&config, &a.alias, op)
+                    && let Some(username) = self.username_for_config_token(&config, &token).await
+                {
+                    write_urls.insert(a.alias.clone(), format!("https://t.me/{username}"));
+                }
+            }
+        }
+        let operator_url = if dedicated {
+            match operator
+                .as_deref()
+                .and_then(|op| config.channels.telegram.get(op))
+            {
+                Some(ch) => self
+                    .username_for_config_token(&config, &ch.bot_token)
+                    .await
+                    .map(|u| format!("https://t.me/{u}")),
+                None => None,
+            }
+        } else {
+            None
+        };
         Some(neuro_runtime::agents_ui::build_agents_list_with(
             &agents,
             lang,
             neuro_runtime::agents_ui::AgentsListOpts {
                 allow_activate: !dedicated,
                 write_urls,
+                external_bots: neuro_runtime::ops::external_bots_snapshot(&config),
+                operator_url,
             },
         ))
+    }
+
+    /// `getMe` username for a token read from config. The raw value is resolved
+    /// through `SecretStore::decrypt_if_encrypted` first; nothing is cached.
+    async fn username_for_config_token(
+        &self,
+        config: &neuro_config::schema::Config,
+        raw_token: &str,
+    ) -> Option<String> {
+        if raw_token.is_empty() {
+            return None;
+        }
+        let neuro_dir = config.config_path.parent()?;
+        let store = neuro_config::secrets::SecretStore::new(neuro_dir, config.secrets.encrypt);
+        let token = store.decrypt_if_encrypted(raw_token).ok()?;
+        let (_, username) = self.get_me_for_token(&token).await.ok()?;
+        (!username.is_empty()).then_some(username)
     }
 
     fn knopka_help_keyboard(lang: neuro_config::schema::BotUiLanguage) -> serde_json::Value {
@@ -9644,6 +9697,25 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
                     .await;
             }
+            AgentsAction::ExtRemove(alias) => {
+                answer("…").await;
+                let mut config = persist.snapshot_for_write();
+                match neuro_runtime::ops::remove_external_bot(&mut config, &alias).await {
+                    Ok(()) => persist.publish(config).await,
+                    Err(e) => {
+                        self.send_ops_text(
+                            &chat_id,
+                            thread_id.as_deref(),
+                            &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                        )
+                        .await;
+                    }
+                }
+                if let Some(page) = self.agents_list_page().await {
+                    self.show_agents_page(&chat_id, thread_id.as_deref(), message_id, &page)
+                        .await;
+                }
+            }
             AgentsAction::DeleteConfirm(alias) => {
                 answer("…").await;
                 self.delete_agent(&alias, &chat_id, thread_id.as_deref())
@@ -10865,6 +10937,35 @@ Allowlist Telegram username (without '@') or numeric user ID.",
 
         match step {
             WizardStep::AwaitName => {
+                if let Some(persist) = self.persist.as_ref()
+                    && neuro_runtime::ops::parse_external_bot_ref(text).is_some()
+                {
+                    let mut config = persist.snapshot_for_write();
+                    match neuro_runtime::ops::add_external_bot(&mut config, text).await {
+                        Ok(bot) => {
+                            persist.publish(config).await;
+                            self.pending_agent_wizard.lock().await.remove(chat_id);
+                            self.send_ops_text(
+                                chat_id,
+                                thread_id,
+                                &agents_ui::external_added_text(&bot.username, lang),
+                            )
+                            .await;
+                            if let Some(page) = self.agents_list_page().await {
+                                self.send_agents_page(chat_id, thread_id, &page).await;
+                            }
+                        }
+                        Err(e) => {
+                            self.send_ops_text(
+                                chat_id,
+                                thread_id,
+                                &format!("⚠️ {}", Self::escape_html(&e.to_string())),
+                            )
+                            .await;
+                        }
+                    }
+                    return;
+                }
                 let taken = self
                     .persist
                     .as_ref()

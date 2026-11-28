@@ -434,6 +434,13 @@ sections! {
                 Mutual opt-in: two agents become peers only when both appear in the \
                 same group's `agents` list.",
     },
+    ExternalBots => {
+        key:   "external_bots",
+        shape: OneTierAliasMap,
+        group: Agent,
+        help:  "Telegram bots listed next to agents that you can message but do \
+                not run: only a username, no token and no routing.",
+    },
     DecisionModels => {
         key:   "decision_models",
         shape: OneTierAliasMap,
@@ -542,6 +549,7 @@ pub fn section_has_signal(cfg: &crate::schema::Config, section: Section) -> bool
         | Section::PeerGroups
         | Section::Storage
         | Section::DecisionModels
+        | Section::ExternalBots
         | Section::Cron
         | Section::Mcp
         | Section::McpBundles
@@ -626,6 +634,7 @@ mod tests {
         let alias_map_sections = [
             Section::PeerGroups,
             Section::DecisionModels,
+            Section::ExternalBots,
             Section::Cron,
             Section::McpServers,
             Section::McpBundles,

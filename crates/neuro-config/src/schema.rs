@@ -567,6 +567,13 @@ pub struct Config {
     #[nested]
     pub agents: HashMap<String, AliasedAgentConfig>,
 
+    /// Telegram bots we can write to but do not run (`[external_bots.<alias>]`).
+    /// They are listed next to agents for convenience only: no token, no
+    /// channel, no routing, so they never reach the agent runtime.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub external_bots: HashMap<String, ExternalBotConfig>,
+
     /// Named risk/autonomy profiles (`[risk_profiles.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -22053,6 +22060,7 @@ impl Default for Config {
             peripherals: PeripheralsConfig::default(),
             delegate: DelegateToolConfig::default(),
             agents: HashMap::new(),
+            external_bots: HashMap::new(),
             risk_profiles: HashMap::new(),
             decision_models: HashMap::new(),
             oidc: HashMap::new(),
@@ -29021,6 +29029,21 @@ pub struct SopConfig {
     pub procedural_memory_enabled: bool,
 }
 
+/// `[external_bots.<alias>]` - a Telegram bot the operator can message but
+/// does not control. Holds no credential: the link is derived from `username`
+/// at display time.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "external_bot"]
+#[serde(default)]
+pub struct ExternalBotConfig {
+    /// Bot username without `@` (`https://t.me/<username>`).
+    pub username: String,
+    /// Optional display title shown in `/agents`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
 /// Which typed-decision service a `[decision_models.<alias>]` entry uses.
 /// All speak the "System One" API (`POST <base_url>/v1/systemone`); the
 /// provider only sets the defaults for `base_url` and `model`.
@@ -35425,6 +35448,7 @@ auto_save = true
                 );
                 m
             },
+            external_bots: HashMap::new(),
             decision_models: HashMap::new(),
             trust: crate::scattered_types::TrustConfig::default(),
             tools: crate::builtin_tools::BuiltinToolsConfig::default(),
@@ -36991,6 +37015,7 @@ default_temperature = 0.7
             peripherals: PeripheralsConfig::default(),
             delegate: DelegateToolConfig::default(),
             agents: HashMap::new(),
+            external_bots: HashMap::new(),
             risk_profiles: HashMap::new(),
             decision_models: HashMap::new(),
             oidc: HashMap::new(),

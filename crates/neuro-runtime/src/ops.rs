@@ -538,6 +538,112 @@ pub fn agents_snapshot(config: &Config, telegram_alias: Option<&str>) -> Vec<Age
     list
 }
 
+/// One external (not run by us) Telegram bot shown in the `/agents` list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExternalBotSummary {
+    pub alias: String,
+    pub username: String,
+    pub title: Option<String>,
+}
+
+impl ExternalBotSummary {
+    /// Link the operator taps to write to the bot; derived, never stored.
+    #[must_use]
+    pub fn url(&self) -> String {
+        format!("https://t.me/{}", self.username)
+    }
+}
+
+/// Extract a bot username from `@name`, `t.me/name` or
+/// `https://t.me/name[?start=..]`. A bare word is NOT accepted: it is a normal
+/// agent name ("salesbot"). Only public bot usernames pass: 5-32 chars of
+/// `[A-Za-z0-9_]` ending in `bot`; invite links are refused.
+#[must_use]
+pub fn parse_external_bot_ref(input: &str) -> Option<String> {
+    let s = input.trim();
+    let lower = s.to_ascii_lowercase();
+    let no_scheme = ["https://", "http://"]
+        .iter()
+        .find_map(|p| lower.strip_prefix(p).map(|_| &s[p.len()..]))
+        .unwrap_or(s);
+    let no_scheme_lower = no_scheme.to_ascii_lowercase();
+    let after_host = ["t.me/", "telegram.me/"].iter().find_map(|p| {
+        no_scheme_lower
+            .strip_prefix(p)
+            .map(|_| &no_scheme[p.len()..])
+    });
+    let name = match after_host {
+        Some(rest) => rest.strip_prefix('@').unwrap_or(rest),
+        None => s.strip_prefix('@')?,
+    };
+    let name = name.split(['?', '/', '#']).next().unwrap_or("");
+    let valid = (5..=32).contains(&name.len())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name.to_ascii_lowercase().ends_with("bot");
+    valid.then(|| name.to_string())
+}
+
+/// External bots sorted by alias. The only source is `[external_bots]`.
+#[must_use]
+pub fn external_bots_snapshot(config: &Config) -> Vec<ExternalBotSummary> {
+    let mut list: Vec<ExternalBotSummary> = config
+        .external_bots
+        .iter()
+        .filter(|(_, b)| !b.username.is_empty())
+        .map(|(alias, b)| ExternalBotSummary {
+            alias: alias.clone(),
+            username: b.username.clone(),
+            title: b.title.clone(),
+        })
+        .collect();
+    list.sort_by(|a, b| a.alias.cmp(&b.alias));
+    list
+}
+
+/// Register an external bot from user input and persist it. Returns the
+/// stored summary. Duplicate usernames (case-insensitive) are refused.
+pub async fn add_external_bot(config: &mut Config, input: &str) -> Result<ExternalBotSummary> {
+    let username = parse_external_bot_ref(input).context(
+        "not a bot username: expected @name or a t.me link to a bot (username ends in `bot`)",
+    )?;
+    if config
+        .external_bots
+        .values()
+        .any(|b| b.username.eq_ignore_ascii_case(&username))
+    {
+        bail!("@{username} is already in the list");
+    }
+    let alias = username.to_ascii_lowercase();
+    neuro_config::alias_refs::create_map_key_checked(config, "external_bots", &alias)
+        .map_err(|e| anyhow::Error::msg(e.to_string()))?;
+    config.set_prop_persistent(&format!("external_bots.{alias}.username"), &username)?;
+    config
+        .save_dirty()
+        .await
+        .context("failed to persist external bot")?;
+    Ok(ExternalBotSummary {
+        alias,
+        username,
+        title: None,
+    })
+}
+
+/// Drop an external bot from the list. Touches only `[external_bots]`.
+pub async fn remove_external_bot(config: &mut Config, alias: &str) -> Result<()> {
+    let removed = config
+        .delete_map_key("external_bots", alias)
+        .map_err(anyhow::Error::msg)?;
+    if !removed {
+        bail!("external bot `{alias}` not found");
+    }
+    config.mark_dirty("external_bots");
+    config
+        .save_dirty()
+        .await
+        .context("failed to persist external bot removal")?;
+    Ok(())
+}
+
 /// Enumerate configured model providers as `(dotted_ref, model)` pairs for the
 /// new-agent model picker. `dotted_ref` is `<type>.<alias>` (e.g.
 /// `anthropic.default`); `model` is the concrete model string (may be empty).
@@ -5541,5 +5647,69 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod external_bot_tests {
+    use super::*;
+
+    #[test]
+    fn parses_username_forms() {
+        for ok in [
+            "@Some_bot",
+            "t.me/Some_bot",
+            "https://t.me/Some_bot",
+            "http://telegram.me/Some_bot?start=x",
+            "https://t.me/@Some_bot/",
+            "  @Some_bot ",
+        ] {
+            assert_eq!(
+                parse_external_bot_ref(ok).as_deref(),
+                Some("Some_bot"),
+                "{ok}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_bots_and_invites() {
+        for bad in [
+            "salesbot",
+            "Маркетолог",
+            "@alice",
+            "@bot",
+            "@a b_bot",
+            "https://t.me/+AbCdEf",
+            "https://t.me/joinchat/xyz",
+            "https://example.com/some_bot",
+            "",
+        ] {
+            assert_eq!(parse_external_bot_ref(bad), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn add_list_remove_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            config_path: tmp.path().join("config.toml"),
+            ..Config::default()
+        };
+        let bot = add_external_bot(&mut config, "@Friend_Bot").await.unwrap();
+        assert_eq!(bot.url(), "https://t.me/Friend_Bot");
+        assert!(
+            add_external_bot(&mut config, "t.me/friend_bot")
+                .await
+                .is_err()
+        );
+        assert_eq!(external_bots_snapshot(&config).len(), 1);
+        assert!(
+            config.agents.is_empty(),
+            "external bot must not become an agent"
+        );
+        remove_external_bot(&mut config, &bot.alias).await.unwrap();
+        assert!(external_bots_snapshot(&config).is_empty());
+        assert!(remove_external_bot(&mut config, &bot.alias).await.is_err());
     }
 }

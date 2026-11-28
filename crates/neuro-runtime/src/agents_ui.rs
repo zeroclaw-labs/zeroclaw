@@ -158,6 +158,8 @@ pub enum AgentsAction {
     },
     /// Add entries to a policy list (sent next, comma-separated).
     SecurityAdd { alias: String, key: String },
+    /// Drop an external bot (by alias) from the list; the bot itself is untouched.
+    ExtRemove(String),
     /// Start the new-agent wizard.
     New,
     /// New-agent kind: own Telegram bot (bind, no activate).
@@ -563,6 +565,7 @@ pub fn parse_agents_callback(data: &str) -> Option<AgentsAction> {
             _ => None,
         },
         "model" if !arg.is_empty() => Some(AgentsAction::Model(arg.to_string())),
+        "extrm" if !arg.is_empty() => Some(AgentsAction::ExtRemove(arg.to_string())),
         "kind" => match arg {
             "dedicated" => Some(AgentsAction::KindDedicated),
             "interactive" => Some(AgentsAction::KindInteractive),
@@ -606,6 +609,11 @@ pub struct AgentsListOpts {
     /// `t.me` link per agent that owns its own bot. Such agents are reached by
     /// writing to that bot, not by switching the operator bot to them.
     pub write_urls: std::collections::HashMap<String, String>,
+    /// Bots we can write to but do not run (`[external_bots]`).
+    pub external_bots: Vec<crate::ops::ExternalBotSummary>,
+    /// `t.me` link of the operator bot. Set on a dedicated bot so the parent
+    /// (and the agents that live switchable on it) stays one tap away.
+    pub operator_url: Option<String>,
 }
 
 impl Default for AgentsListOpts {
@@ -613,6 +621,8 @@ impl Default for AgentsListOpts {
         Self {
             allow_activate: true,
             write_urls: std::collections::HashMap::new(),
+            external_bots: Vec::new(),
+            operator_url: None,
         }
     }
 }
@@ -662,7 +672,24 @@ pub fn build_agents_list_with(
         text.push_str(&format!("\n{}", hint));
     }
 
+    if !opts.external_bots.is_empty() {
+        text.push_str(&format!("\n\n{}\n", l.list_external_title));
+        for b in &opts.external_bots {
+            text.push_str(&format!("🔗 <b>@{}</b>", html_escape(&b.username)));
+            if let Some(t) = b.title.as_deref().filter(|t| !t.is_empty()) {
+                text.push_str(&format!(" — {}", html_escape(t)));
+            }
+            text.push('\n');
+        }
+        text.push_str(&format!("<i>{}</i>", l.list_external_hint));
+    }
+
     let mut rows: Vec<Vec<serde_json::Value>> = Vec::new();
+    if let Some(url) = &opts.operator_url {
+        rows.push(vec![
+            serde_json::json!({ "text": l.btn_operator, "url": url }),
+        ]);
+    }
     for a in agents {
         let label = if a.active {
             format!("✅ {}", a.alias)
@@ -676,18 +703,17 @@ pub fn build_agents_list_with(
         // With activation allowed the name itself selects the agent (the ✅
         // moves); everything else lives behind «🪪 Profile».
         let name_action = if allow_activate { "pick" } else { "card" };
-        let mut row = if allow_activate && a.bound {
-            // The agent has its own bot: no switching, write to it directly.
-            match opts.write_urls.get(&a.alias) {
-                Some(url) => vec![serde_json::json!({
-                    "text": format!("✉️ {label}"),
-                    "url": url,
-                })],
-                None => vec![serde_json::json!({
-                    "text": label,
-                    "callback_data": cb(&format!("editprofile:{}", a.alias)),
-                })],
-            }
+        let mut row = if let Some(url) = opts.write_urls.get(&a.alias) {
+            // The agent owns its own bot: no switching, write to it directly.
+            vec![serde_json::json!({ "text": format!("✉️ {label}"), "url": url })]
+        } else if let (false, false, Some(url)) = (allow_activate, a.bound, &opts.operator_url) {
+            // Dedicated bot, agent lives switchable on the operator bot.
+            vec![serde_json::json!({ "text": format!("✉️ {label}"), "url": url })]
+        } else if allow_activate && a.bound {
+            vec![serde_json::json!({
+                "text": label,
+                "callback_data": cb(&format!("editprofile:{}", a.alias)),
+            })]
         } else {
             vec![serde_json::json!({
                 "text": label,
@@ -700,6 +726,15 @@ pub fn build_agents_list_with(
             "callback_data": cb(&format!("editprofile:{}", a.alias)),
         }));
         rows.push(row);
+    }
+    for b in &opts.external_bots {
+        rows.push(vec![
+            serde_json::json!({ "text": format!("✉️ @{}", b.username), "url": b.url() }),
+            serde_json::json!({
+                "text": l.btn_ext_remove,
+                "callback_data": cb(&format!("extrm:{}", b.alias)),
+            }),
+        ]);
     }
     rows.push(vec![serde_json::json!({
         "text": l.btn_new,
@@ -1260,6 +1295,15 @@ pub fn kind_card(lang: BotUiLanguage) -> AgentsPage {
 }
 
 /// Step 1 prompt: ask for the new agent's name (free text).
+/// Confirmation after an external bot was added from the name prompt.
+pub fn external_added_text(username: &str, lang: BotUiLanguage) -> String {
+    format!(
+        "{} <b>@{}</b>",
+        labels(lang).ext_added,
+        html_escape(username)
+    )
+}
+
 pub fn prompt_name(lang: BotUiLanguage) -> AgentsPage {
     let l = labels(lang);
     AgentsPage {
@@ -2909,6 +2953,11 @@ struct Labels {
     list_empty: &'static str,
     list_hint: &'static str,
     list_hint_dedicated: &'static str,
+    list_external_title: &'static str,
+    list_external_hint: &'static str,
+    btn_operator: &'static str,
+    btn_ext_remove: &'static str,
+    ext_added: &'static str,
     list_bound: &'static str,
     btn_new: &'static str,
     btn_profile: &'static str,
@@ -3043,6 +3092,11 @@ fn labels(lang: BotUiLanguage) -> Labels {
             list_empty: "Пока нет агентов. Нажмите «➕ Новый агент», чтобы создать первого.",
             list_hint: "Нажмите на имя — агент станет активным (✅). «🪪 Профиль» — бот, ключ, MCP, имя и аватар, удаление этого агента.",
             list_hint_dedicated: "Это отдельный бот агента. Привязка и «по умолчанию» — в основном боте.",
+            list_external_title: "<b>Внешние боты</b>",
+            list_external_hint: "Мы можем им писать, но не управляем ими.",
+            btn_operator: "✉️ Основной бот",
+            btn_ext_remove: "🗑 Убрать",
+            ext_added: "🔗 Внешний бот добавлен в список:",
             list_bound: "бот привязан",
             btn_new: "➕ Новый агент",
             btn_profile: "🪪 Профиль бота",
@@ -3108,7 +3162,7 @@ fn labels(lang: BotUiLanguage) -> Labels {
             kind_prompt: "Как будет жить новый агент?\n\n🤖 <b>Отдельный бот</b> — свой Telegram-бот. Активировать на этом не нужно.\n🔀 <b>Интерактивный</b> — на этом боте, переключается кнопкой «По умолчанию».",
             btn_kind_dedicated: "🤖 Отдельный бот",
             btn_kind_interactive: "🔀 Интерактивный (переключаемый)",
-            prompt_name: "✍️ Пришлите <b>имя</b> нового агента одним сообщением.",
+            prompt_name: "✍️ Пришлите <b>имя</b> нового агента одним сообщением.\n\nИли пришлите ссылку / @username готового бота (даже чужого) — он появится в списке как внешний: мы сможем ему писать, но не управляем им.",
             persona_for: "🧬 Персона для",
             persona_prompt: "Выберите роль или задайте характер (SOUL.md):",
             btn_persona_default: "📄 Шаблон по умолчанию",
@@ -3168,6 +3222,11 @@ fn labels(lang: BotUiLanguage) -> Labels {
             list_empty: "Поки немає агентів. Натисніть «➕ Новий агент», щоб створити першого.",
             list_hint: "Натисніть на ім'я — агент стане активним (✅). «🪪 Профіль» — бот, ключ, MCP, ім'я та аватар, видалення цього агента.",
             list_hint_dedicated: "Це окремий бот агента. Прив'язка і «за замовчуванням» — в основному боті.",
+            list_external_title: "<b>Зовнішні боти</b>",
+            list_external_hint: "Ми можемо їм писати, але не керуємо ними.",
+            btn_operator: "✉️ Основний бот",
+            btn_ext_remove: "🗑 Прибрати",
+            ext_added: "🔗 Зовнішнього бота додано до списку:",
             list_bound: "бот прив'язаний",
             btn_new: "➕ Новий агент",
             btn_profile: "🪪 Профіль бота",
@@ -3233,7 +3292,7 @@ fn labels(lang: BotUiLanguage) -> Labels {
             kind_prompt: "Як житиме новий агент?\n\n🤖 <b>Окремий бот</b> — свій Telegram-бот. Активувати на цьому не потрібно.\n🔀 <b>Інтерактивний</b> — на цьому боті, перемикається кнопкою «За замовчуванням».",
             btn_kind_dedicated: "🤖 Окремий бот",
             btn_kind_interactive: "🔀 Інтерактивний (перемикається)",
-            prompt_name: "✍️ Надішліть <b>ім'я</b> нового агента одним повідомленням.",
+            prompt_name: "✍️ Надішліть <b>ім'я</b> нового агента одним повідомленням.\n\nАбо надішліть посилання / @username готового бота (навіть чужого) — він з'явиться в списку як зовнішній: ми зможемо йому писати, але не керуємо ним.",
             persona_for: "🧬 Персона для",
             persona_prompt: "Оберіть роль або задайте характер (SOUL.md):",
             btn_persona_default: "📄 Шаблон за замовчуванням",
@@ -3293,6 +3352,11 @@ fn labels(lang: BotUiLanguage) -> Labels {
             list_empty: "No agents yet. Tap “➕ New agent” to create your first one.",
             list_hint: "Tap a name to make that agent active (✅). «🪪 Profile» — bot, key, MCP, name and avatar, delete this agent.",
             list_hint_dedicated: "This is the agent’s dedicated bot. Bind and “use as default” live on the operator bot.",
+            list_external_title: "<b>External bots</b>",
+            list_external_hint: "We can message them but do not manage them.",
+            btn_operator: "✉️ Main bot",
+            btn_ext_remove: "🗑 Remove",
+            ext_added: "🔗 External bot added to the list:",
             list_bound: "bot bound",
             btn_new: "➕ New agent",
             btn_profile: "🪪 Bot profile",
@@ -3358,7 +3422,7 @@ fn labels(lang: BotUiLanguage) -> Labels {
             kind_prompt: "How should the new agent live?\n\n🤖 <b>Dedicated bot</b> — its own Telegram bot. No need to activate it here.\n🔀 <b>Interactive</b> — on this bot, switched with “Use as default”.",
             btn_kind_dedicated: "🤖 Dedicated bot",
             btn_kind_interactive: "🔀 Interactive (switchable)",
-            prompt_name: "✍️ Send the <b>name</b> of the new agent in one message.",
+            prompt_name: "✍️ Send the <b>name</b> of the new agent in one message.\n\nOr send a link / @username of an existing bot (even someone else’s) — it will be listed as external: we can message it but do not manage it.",
             persona_for: "🧬 Persona for",
             persona_prompt: "Pick a role or set the personality (SOUL.md):",
             btn_persona_default: "📄 Default template",
@@ -4464,5 +4528,86 @@ mod tests {
         let page = profile_card_with("a", BotUiLanguage::En, false);
         let flat = page.keyboard.to_string();
         assert!(flat.contains("agents:cfg:a") && flat.contains("agents:km:a"));
+    }
+}
+
+#[cfg(test)]
+mod external_list_tests {
+    use super::*;
+    use crate::ops::{AgentSummary, ExternalBotSummary};
+
+    fn agent(alias: &str, bound: bool) -> AgentSummary {
+        AgentSummary {
+            alias: alias.into(),
+            enabled: true,
+            active: false,
+            bound,
+            model_provider: String::new(),
+        }
+    }
+
+    fn buttons(page: &AgentsPage) -> Vec<serde_json::Value> {
+        page.keyboard["inline_keyboard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|r| r.as_array().unwrap().clone())
+            .collect()
+    }
+
+    #[test]
+    fn external_bot_has_link_and_remove_but_no_card() {
+        let opts = AgentsListOpts {
+            external_bots: vec![ExternalBotSummary {
+                alias: "friend_bot".into(),
+                username: "Friend_Bot".into(),
+                title: None,
+            }],
+            ..AgentsListOpts::default()
+        };
+        let page = build_agents_list_with(&[agent("a", false)], BotUiLanguage::En, opts);
+        let b = buttons(&page);
+        assert!(b.iter().any(|x| x["url"] == "https://t.me/Friend_Bot"));
+        assert!(
+            b.iter()
+                .any(|x| x["callback_data"] == cb("extrm:friend_bot"))
+        );
+        assert!(page.text.contains("@Friend_Bot"));
+    }
+
+    #[test]
+    fn dedicated_bot_links_to_operator_for_switchable_agents() {
+        let opts = AgentsListOpts {
+            allow_activate: false,
+            operator_url: Some("https://t.me/Main_bot".into()),
+            write_urls: [("b".to_string(), "https://t.me/B_bot".to_string())].into(),
+            ..AgentsListOpts::default()
+        };
+        let page = build_agents_list_with(
+            &[agent("a", false), agent("b", true)],
+            BotUiLanguage::En,
+            opts,
+        );
+        let urls: Vec<_> = buttons(&page)
+            .iter()
+            .filter_map(|x| x["url"].as_str().map(str::to_string))
+            .collect();
+        // parent link on top, switchable `a` -> operator, bound `b` -> own bot
+        assert_eq!(
+            urls,
+            [
+                "https://t.me/Main_bot",
+                "https://t.me/Main_bot",
+                "https://t.me/B_bot"
+            ]
+        );
+    }
+
+    #[test]
+    fn extrm_callback_parses() {
+        assert_eq!(
+            parse_agents_callback("agents:extrm:x_bot"),
+            Some(AgentsAction::ExtRemove("x_bot".into()))
+        );
     }
 }
