@@ -129,7 +129,7 @@ use zeroclaw_runtime::agent::execution_tree_budget::ExecutionTreeBudget;
 use zeroclaw_runtime::agent::loop_::{
     LoopKnobs, ResolvedAgentExecution, ResolvedIo, ResolvedModelAccess, ResolvedRuntimeKnobs,
     ToolLoop, append_pinned_mcp_section, apply_text_tool_prompt_policy,
-    build_tool_instructions_for_names, is_model_switch_requested, run_tool_call_loop,
+    build_tool_instructions_from_specs, is_model_switch_requested, run_tool_call_loop,
     scope_session_key, scope_thread_id, scrub_credentials,
 };
 use zeroclaw_runtime::agent::system_prompt::build_skills_prompt_with_effective_tools;
@@ -839,6 +839,13 @@ struct PendingTurn {
     /// Immutable queue-ingress id used by picker delivery bookkeeping even
     /// when a modifying hook replaces `msg.id` before final lane admission.
     delivery_message_id: String,
+    /// The message content exactly as the user sent it (including a
+    /// debounced merge of the user's own consecutive messages), captured
+    /// before the modifying `on_message_received` hook and every later
+    /// pipeline stage. The tool-elicitation prescan reads only this: text a
+    /// hook, transcription, or link enrichment splices into `msg.content`
+    /// is not the user's routing intent.
+    inbound_content: String,
     /// RAII claim held from queue dequeue through every hook, lane, and worker
     /// exit. Dropping an abandoned turn settles its picker registration.
     dispatch_ownership: ModelPickerDispatchOwnership,
@@ -1493,6 +1500,7 @@ async fn route_inbound_slot(
         InboundSlot::Ready(turn) => turn,
         InboundSlot::Debounced { mut turn, content } => match content.await {
             Ok(combined) => {
+                turn.turn.inbound_content.clone_from(&combined);
                 turn.turn.msg.content = combined;
                 turn
             }
@@ -1894,7 +1902,8 @@ fn is_stop_command(content: &str) -> bool {
 }
 
 fn stop_reply_message(msg: &ChannelMessage, reply: impl Into<String>) -> SendMessage {
-    SendMessage::reply_to(msg, reply)
+    // Operational /stop acks are system text, not conversational replies.
+    SendMessage::reply_to(msg, reply).suppress_voice()
 }
 
 /// Every XML-ish element name that opens a tool-CALL envelope, longest first so
@@ -2126,6 +2135,13 @@ fn channel_delivery_instructions(channel_name: &str) -> Option<&'static str> {
              - To send a native location pin, use marker: [LOCATION:<latitude>,<longitude>,<name>,<address>] where name and address are optional. Double-quote the name if it contains commas; the trailing address may contain commas without quoting.\n\
              - Marker paths must refer to local files inside the configured workspace directory. Absolute paths and workspace-relative paths are accepted when they stay inside that workspace.\n\
              - Do not use http://, https://, data:, file:, or any other URL scheme in WhatsApp Web media markers.\n\
+             - Keep normal text outside markers and never wrap markers in code fences.\n",
+        ),
+        "signal" => Some(
+            "When responding on Signal:\n\
+             - For media attachments use markers: [IMAGE:<path>], [DOCUMENT:<path>], [VIDEO:<path>], [AUDIO:<path>], or [VOICE:<path>]\n\
+             - Marker paths must refer to local files inside the configured workspace directory. Absolute paths and workspace-relative paths are accepted when they stay inside that workspace.\n\
+             - Do not use http://, https://, data:, file:, or any other URL scheme in Signal media markers.\n\
              - Keep normal text outside markers and never wrap markers in code fences.\n",
         ),
         "lark" | "feishu" => Some(
@@ -3604,15 +3620,19 @@ fn replace_available_skills_section(base_prompt: &str, refreshed_skills: &str) -
     format!("{base_prompt}\n\n{refreshed_skills}")
 }
 
-fn rendered_skills_prompt_mode(
-    prompt: &str,
-) -> Option<zeroclaw_config::schema::SkillsPromptInjectionMode> {
+fn rendered_skills_section(prompt: &str) -> Option<&str> {
     const SKILLS_HEADER: &str = "## Available Skills\n\n";
     const SKILLS_END: &str = "</available_skills>";
 
     let start = prompt.find(SKILLS_HEADER)?;
     let rel_end = prompt[start..].find(SKILLS_END)?;
-    let section = &prompt[start..start + rel_end + SKILLS_END.len()];
+    Some(&prompt[start..start + rel_end + SKILLS_END.len()])
+}
+
+fn rendered_skills_prompt_mode(
+    prompt: &str,
+) -> Option<zeroclaw_config::schema::SkillsPromptInjectionMode> {
+    let section = rendered_skills_section(prompt)?;
     let preamble = section.split_once("<available_skills>")?.0;
 
     if preamble.contains("Skill summaries are preloaded below") {
@@ -3799,8 +3819,15 @@ fn system_prompt_for_channel_turn(
     );
     let cached_mode_changed = rendered_skills_prompt_mode(base_prompt)
         .is_some_and(|cached_mode| cached_mode != desired_mode);
+    // Full mode can also load built-ins on demand. Its mode stays Full when
+    // the loader disappears or returns, but the cached instructions must change.
+    let cached_builtin_loading_changed =
+        rendered_skills_section(base_prompt).is_some_and(|section| {
+            section.contains("<location>builtin://")
+                && section.contains("<loading>on-demand</loading>") != read_skill_available
+        });
 
-    let prompt = if refresh_skills || cached_mode_changed {
+    let prompt = if refresh_skills || cached_mode_changed || cached_builtin_loading_changed {
         refreshed_skills_system_prompt(ctx, base_prompt, callable_protocol_exposed, excluded_tools)
     } else {
         base_prompt.to_string()
@@ -5176,7 +5203,7 @@ fn build_scope_override_summary(
         let scope_line = |scope: OverrideScope| -> String {
             overrides
                 .get(&scope_override_key(scope, msg, ctx.agent_alias.as_str()))
-                .map(&fmt_sel)
+                .map(fmt_sel)
                 .unwrap_or_else(|| "—".to_string())
         };
         (
@@ -5617,7 +5644,10 @@ async fn handle_runtime_command_for_delivery(
         ),
     };
 
-    if let Err(err) = channel.send(&SendMessage::reply_to(msg, response)).await {
+    if let Err(err) = channel
+        .send(&SendMessage::reply_to(msg, response).suppress_voice())
+        .await
+    {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -8263,11 +8293,13 @@ async fn process_channel_message(
     cancellation_token: CancellationToken,
 ) {
     let delivery_message_id = msg.id.clone();
+    let inbound_content = msg.content.clone();
     process_channel_message_with_delivery_id(
         ctx,
         msg,
         cancellation_token,
         delivery_message_id,
+        inbound_content,
         None,
     )
     .await;
@@ -8278,6 +8310,7 @@ async fn process_channel_message_with_delivery_id(
     msg: zeroclaw_api::channel::ChannelMessage,
     cancellation_token: CancellationToken,
     delivery_message_id: String,
+    inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
 ) {
     if cancellation_token.is_cancelled() {
@@ -8305,6 +8338,7 @@ async fn process_channel_message_with_delivery_id(
                 cancellation_token,
                 composite_for_body,
                 delivery_message_id,
+                inbound_content,
                 turn_lease,
             )
             .await;
@@ -8671,7 +8705,6 @@ const MATRIX_OPTIONAL_SAFE_TOOL_ARGUMENTS: &[(&[&str], &[&str])] = &[
             "claude_code",
             "claude_code_runner",
             "codex_cli",
-            "gemini_cli",
             "opencode_cli",
         ],
         &[],
@@ -9266,6 +9299,7 @@ async fn process_channel_message_body(
     cancellation_token: CancellationToken,
     channel_composite: String,
     delivery_message_id: String,
+    inbound_content: String,
     turn_lease: Option<Arc<zeroclaw_runtime::live_config_authority::AgentTurnLease>>,
 ) {
     ::zeroclaw_log::record!(
@@ -10399,6 +10433,28 @@ async fn process_channel_message_body(
         loop_knobs.draft_reasoning = matrix_stream_reasoning(ctx.as_ref(), &msg);
     }
     let turn_id = uuid::Uuid::new_v4().to_string();
+    // This frame owns the turn id and the model-switch retry below, so it
+    // backstops the turn's elicitation hint record: a switch handoff whose
+    // provider resolution or construction fails never re-enters the loop,
+    // and the record must not outlive the turn.
+    let _hint_scope = zeroclaw_runtime::agent::loop_::TurnHintScope::new(&turn_id);
+    // The elicitation decision is made HERE, once per logical turn, against
+    // the immutable inbound text — before the provider-visible turn is
+    // composed with the channel preamble (whose channel names real tool
+    // triggers contain) and before any memory enrichment a retry would
+    // otherwise rescan. The engine only consumes the recorded decision.
+    //
+    // It scans under the same exclusion list the turn executes under, so a
+    // tool this sender cannot run is never hinted.
+    zeroclaw_runtime::agent::loop_::prescan_inbound_for_elicitation(
+        Some(ctx.prompt_config.as_ref()),
+        Some(ctx.agent_alias.as_str()),
+        &turn_id,
+        &inbound_content,
+        ctx.tools_registry.as_ref(),
+        ctx.activated_tools.as_ref(),
+        per_turn_excluded_tools,
+    );
     // Bracket the channel turn so lifecycle events
     // reach observers (and, via the broadcast hook, /api/events and
     // /api/events/history) for channel-originated turns — mirroring the CLI
@@ -10469,6 +10525,7 @@ async fn process_channel_message_body(
                         strict_tool_parsing: ctx.agent_cfg.resolved.strict_tool_parsing,
                         parallel_tools: ctx.agent_cfg.resolved.parallel_tools,
                         max_tool_result_chars: ctx.max_tool_result_chars,
+                        keep_tool_context_turns: ctx.agent_cfg.resolved.keep_tool_context_turns,
                         context_limits,
                         context_limits_resolver: None,
                         knobs: &loop_knobs,
@@ -10518,9 +10575,15 @@ async fn process_channel_message_body(
                 // with that agent's own gated tools/policy/MCP scope rather than
                 // this turn's.
                 served_route_sink: None,
+                // The channels orchestrator builds its turns from config.
+                capability_binding: None,
                 sop_reassembly: Some(zeroclaw_runtime::agent::loop_::SopStepReassembly {
                     config: ctx.prompt_config.as_ref(),
+                    // The channels orchestrator builds its turns from config;
+                    // it binds capabilities once it moves onto the contract.
+                    capabilities: None,
                     live_config: Some(ctx.live_config.clone()),
+                    memory_owner: ctx.memory.principal_scope(),
                 }),
             }));
             // Scope this turn's routing handle so concurrent same-agent turns,
@@ -10893,25 +10956,12 @@ async fn process_channel_message_body(
                 model_notice,
             );
 
-            ::zeroclaw_log::record!(
-                INFO,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Outbound)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Success)
-                    .with_duration(
-                        u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    )
-                    .with_attrs(::serde_json::json!({
-                        "model_provider": route.model_provider,
-                        "model": route.model,
-                        "sender": msg.sender,
-                        "response": scrub_credentials(&delivered_response),
-                    })),
-                "channel_message_outbound"
-            );
-
             // Persist intermediate tool-call/result messages from this turn
             // so the model retains concrete "I used tools" examples in
-            // context, preventing drift toward tool-less responses.
+            // context, preventing drift toward tool-less responses. How many
+            // turns keep those rows on the provider-facing history is decided
+            // per request by the tool loop (`keep_tool_context_turns` counts
+            // turns there); here the key only gates whether they are stored.
             //
             // Skipped when the pre-trim resync above could not confirm the
             // cache matches what's durable: appending onto an evicted cache
@@ -10975,22 +11025,6 @@ async fn process_channel_message_body(
                 });
             }
 
-            ::zeroclaw_log::record!(
-                INFO,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Outbound)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Success)
-                    .with_duration(
-                        u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    )
-                    .with_attrs(::serde_json::json!({
-                        "sender": msg.sender,
-                        "message_id": msg.id,
-                        "reply_target": msg.reply_target,
-                        "thread_ts": msg.thread_ts,
-                        "content": delivered_response,
-                    })),
-                "reply delivered"
-            );
             let receipts_block = if ctx.show_receipts_in_response {
                 let receipts = tool_receipts_collector
                     .lock()
@@ -11063,9 +11097,13 @@ async fn process_channel_message_body(
                     .as_ref()
                     .and_then(|r| r.channel.as_deref())
                     .is_some();
-                // Whether the agent's reply reached a channel — gates the
-                // `fire_message_sent` observer hook below.
-                let reply_delivered = if is_redirect {
+                // Preserve the transport result until delivery logging and hooks
+                // distinguish complete, partial, and failed delivery.
+                enum ReplyDelivery {
+                    Complete,
+                    Partial,
+                }
+                let delivery_result = if is_redirect {
                     // Routing redirects to a different channel: cancel any in-progress
                     // draft on the originating channel before delivering elsewhere.
                     if let (Some(orig_ch), Some(draft_id)) =
@@ -11081,7 +11119,10 @@ async fn process_channel_message_body(
                     } else if force_voice_override {
                         send_msg = send_msg.force_voice();
                     }
-                    channel.send_final(&send_msg).await.is_ok()
+                    channel
+                        .send_final(&send_msg)
+                        .await
+                        .map(|()| ReplyDelivery::Complete)
                 } else if let Some(ref draft_id) = draft_message_id {
                     // Same channel with draft. For force-voice routing: cancel the
                     // draft placeholder and deliver via send_final() so force_voice
@@ -11096,7 +11137,7 @@ async fn process_channel_message_body(
                                     .in_thread(msg.thread_ts.clone()),
                             )
                             .await
-                            .is_ok()
+                            .map(|()| ReplyDelivery::Complete)
                     } else {
                         let suppress = suppress_voice_override.unwrap_or(false);
                         let draft_final_response = if channel.supports_multi_message_streaming() {
@@ -11126,7 +11167,7 @@ async fn process_channel_message_body(
                             )
                             .await
                         {
-                            Ok(()) => true,
+                            Ok(()) => Ok(ReplyDelivery::Complete),
                             Err(e)
                                 if e
                                     .downcast_ref::<zeroclaw_api::channel::FinalizePartialDelivery>(
@@ -11153,7 +11194,7 @@ async fn process_channel_message_body(
                                     "Final answer partially delivered; not resending to avoid \
                                      duplicating the accepted prefix"
                                 );
-                                true
+                                Ok(ReplyDelivery::Partial)
                             }
                             Err(e)
                                 if e
@@ -11174,7 +11215,7 @@ async fn process_channel_message_body(
                                     .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                                     "Final answer not delivered; not resending"
                                 );
-                                false
+                                Err(e)
                             }
                             Err(e) => {
                                 ::zeroclaw_log::record!(
@@ -11191,7 +11232,10 @@ async fn process_channel_message_body(
                                 if suppress {
                                     fallback = fallback.suppress_voice();
                                 }
-                                channel.send_final(&fallback).await.is_ok()
+                                channel
+                                    .send_final(&fallback)
+                                    .await
+                                    .map(|()| ReplyDelivery::Complete)
                             }
                         }
                     }
@@ -11206,7 +11250,7 @@ async fn process_channel_message_body(
                         send_msg = send_msg.force_voice();
                     }
                     match channel.send_final(&send_msg).await {
-                        Ok(()) => true,
+                        Ok(()) => Ok(ReplyDelivery::Complete),
                         Err(e) => {
                             ::zeroclaw_log::record!(
                                 ERROR,
@@ -11218,9 +11262,53 @@ async fn process_channel_message_body(
                                 .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
                                 "failed to reply"
                             );
-                            false
+                            Err(e)
                         }
                     }
+                };
+                let reply_delivered = match delivery_result {
+                    Ok(ReplyDelivery::Complete) => {
+                        ::zeroclaw_log::record!(
+                            INFO,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Outbound
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Success)
+                            .with_duration(
+                                u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            )
+                            .with_attrs(::serde_json::json!({
+                                "model_provider": route.model_provider,
+                                "model": route.model,
+                                "sender": msg.sender,
+                                "response": scrub_credentials(&delivered_response),
+                            })),
+                            "channel_message_outbound"
+                        );
+                        ::zeroclaw_log::record!(
+                            INFO,
+                            ::zeroclaw_log::Event::new(
+                                module_path!(),
+                                ::zeroclaw_log::Action::Outbound
+                            )
+                            .with_outcome(::zeroclaw_log::EventOutcome::Success)
+                            .with_duration(
+                                u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            )
+                            .with_attrs(::serde_json::json!({
+                                "sender": msg.sender,
+                                "message_id": msg.id,
+                                "reply_target": msg.reply_target,
+                                "thread_ts": msg.thread_ts,
+                                "content": delivered_response,
+                            })),
+                            "reply delivered"
+                        );
+                        true
+                    }
+                    Ok(ReplyDelivery::Partial) => true,
+                    Err(_) => false,
                 };
                 if reply_delivered && let Some(hooks) = ctx.hooks.as_ref() {
                     hooks
@@ -11637,6 +11725,7 @@ async fn run_conversation_turn(
         ctx,
         msg,
         delivery_message_id,
+        inbound_content,
         dispatch_ownership,
         registration,
         pending_work,
@@ -11650,6 +11739,7 @@ async fn run_conversation_turn(
             msg,
             generation_cancel,
             delivery_message_id,
+            inbound_content,
             Some(Arc::clone(&turn_lease)),
         )
         .await;
@@ -11674,6 +11764,7 @@ async fn run_conversation_turn(
         msg,
         registration.cancellation.clone(),
         delivery_message_id,
+        inbound_content,
         Some(Arc::clone(&turn_lease)),
     )
     .await;
@@ -12665,6 +12756,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                                         .alias_generation(ctx.agent_alias.as_str())
                                 }),
                             ctx: Arc::clone(&ctx),
+                            inbound_content: msg.content.clone(),
                             msg,
                             delivery_message_id,
                             dispatch_ownership,
@@ -12737,6 +12829,7 @@ async fn run_message_dispatch_loop_until_cancelled(
                                 .alias_generation(ctx.agent_alias.as_str())
                         }),
                     ctx: Arc::clone(&ctx),
+                    inbound_content: msg.content.clone(),
                     msg,
                     delivery_message_id,
                     dispatch_ownership,
@@ -13081,6 +13174,7 @@ fn maybe_restart_managed_daemon_service() -> Result<bool> {
     feature = "channel-discord",
     feature = "channel-lark",
     feature = "channel-matrix",
+    feature = "channel-signal",
     feature = "channel-slack",
     feature = "channel-telegram",
     feature = "channel-wechat",
@@ -13190,7 +13284,8 @@ fn build_channel_by_id(
                 .with_tts(&config)
                 .with_workspace_dir(workspace_dir)
                 .with_per_user_session(tg.per_user_session)
-                .with_approval_timeout_secs(tg.approval_timeout_secs),
+                .with_approval_timeout_secs(tg.approval_timeout_secs)
+                .with_rich_messages(tg.rich_messages),
             ))
         }
         #[cfg(not(feature = "channel-telegram"))]
@@ -13338,6 +13433,7 @@ fn build_channel_by_id(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("signal", &alias))
             };
+            let workspace_dir = one_shot_channel_workspace_dir(&config, "signal", &alias);
             Ok(Arc::new(
                 SignalChannel::new(
                     sg.http_url.clone(),
@@ -13349,7 +13445,8 @@ fn build_channel_by_id(
                     sg.ignore_attachments,
                     sg.ignore_stories,
                 )
-                .with_approval_timeout_secs(sg.approval_timeout_secs),
+                .with_approval_timeout_secs(sg.approval_timeout_secs)
+                .with_workspace_dir(workspace_dir),
             ))
         }
         #[cfg(not(feature = "channel-signal"))]
@@ -13961,11 +14058,7 @@ fn build_channel_by_id(
         "voice-call" => {
             #[cfg(feature = "channel-voice-call")]
             {
-                let (alias, vc) = config
-                    .channels
-                    .voice_call
-                    .iter()
-                    .next()
+                let (alias, vc) = bare_voice_call_instance(&config)
                     .context("Voice Call channel is not configured")?;
                 Ok(Arc::new(VoiceCallChannel::new(alias.clone(), vc.clone())))
             }
@@ -13978,6 +14071,22 @@ fn build_channel_by_id(
     }
 }
 
+/// The voice-call instance a bare `voice-call` id names. Voice call has no
+/// `default` alias convention, so the one-shot builder and the off-switch
+/// check both resolve it here: the first enabled instance by alias, else the
+/// first configured one, so a setup whose only instance is off is refused by
+/// name rather than reported as missing.
+fn bare_voice_call_instance(
+    config: &Config,
+) -> Option<(&String, &zeroclaw_config::scattered_types::VoiceCallConfig)> {
+    let instances = &config.channels.voice_call;
+    instances
+        .iter()
+        .filter(|(_, vc)| vc.enabled)
+        .min_by_key(|(alias, _)| alias.as_str())
+        .or_else(|| instances.iter().min_by_key(|(alias, _)| alias.as_str()))
+}
+
 /// Send a one-off message to a configured channel.
 pub async fn send_channel_message(
     config: &Config,
@@ -13985,6 +14094,22 @@ pub async fn send_channel_message(
     recipient: &str,
     message: &str,
 ) -> Result<()> {
+    // A bare id names the instance the one-shot builder uses: `default`, or
+    // for voice call the instance `bare_voice_call_instance` picks.
+    let (channel_type, alias) = match channel_id.split_once('.') {
+        Some((channel_type, alias)) => (channel_type.to_ascii_lowercase(), alias.to_string()),
+        None => {
+            let channel_type = channel_id.to_ascii_lowercase();
+            let alias = if matches!(channel_type.as_str(), "voice-call" | "voice_call") {
+                bare_voice_call_instance(config)
+                    .map_or_else(|| "default".to_string(), |(alias, _)| alias.clone())
+            } else {
+                "default".to_string()
+            };
+            (channel_type, alias)
+        }
+    };
+    refuse_disabled_channel_instance(config, &channel_type, &alias)?;
     // Wrap into a private one-shot storage for the builder; the snapshot
     // is dropped immediately after send and never enters a supervised
     // publication domain.
@@ -14771,7 +14896,8 @@ fn collect_configured_channels_with_authority(
                     .with_proxy_url(tg.proxy_url.clone())
                     .with_tool_command_specs(tool_specs.to_vec())
                     .with_per_user_session(tg.per_user_session)
-                    .with_approval_timeout_secs(tg.approval_timeout_secs),
+                    .with_approval_timeout_secs(tg.approval_timeout_secs)
+                    .with_rich_messages(tg.rich_messages),
                 ),
                 tg,
             ),
@@ -15097,7 +15223,8 @@ fn collect_configured_channels_with_authority(
                         sig.ignore_stories,
                     )
                     .with_proxy_url(sig.proxy_url.clone())
-                    .with_approval_timeout_secs(sig.approval_timeout_secs),
+                    .with_approval_timeout_secs(sig.approval_timeout_secs)
+                    .with_workspace_dir(config.channel_workspace_dir(&format!("signal.{alias}"))),
                 ),
                 sig,
             ),
@@ -16960,6 +17087,23 @@ tokio::task_local! {
     static CHANNEL_STARTUP_PROBE: Arc<ChannelStartupProbe>;
 }
 
+fn channel_prompt_tool_spec(tool: &dyn Tool) -> zeroclaw_api::tool::ToolSpec {
+    let spec = tool.spec();
+    zeroclaw_runtime::tools::SendViaTool::channel_prompt_spec(&spec).unwrap_or(spec)
+}
+
+fn build_channel_text_tool_instructions(
+    tools: &[Box<dyn Tool>],
+    effective_tool_names: &HashSet<&str>,
+) -> String {
+    build_tool_instructions_from_specs(
+        tools
+            .iter()
+            .filter(|tool| effective_tool_names.contains(tool.name()))
+            .map(|tool| channel_prompt_tool_spec(tool.as_ref())),
+    )
+}
+
 /// Start supervised channels with the shared live-config authority and the
 /// daemon generation's plugin-webhook route registry.
 #[allow(clippy::too_many_lines)]
@@ -17185,7 +17329,10 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
 
         let tool_specs: Vec<(String, String)> = built_tools
             .iter()
-            .map(|t| (t.name().to_string(), t.description().to_string()))
+            .map(|t| {
+                let spec = channel_prompt_tool_spec(t.as_ref());
+                (spec.name, spec.description)
+            })
             .collect();
 
         let tools_registry = Arc::new(built_tools);
@@ -17217,13 +17364,15 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             ),
         ];
 
-        if matches!(
+        if zeroclaw_runtime::skills::skills_require_read_tool(
+            &skills,
             config.effective_skills_prompt_mode(agent_alias),
-            zeroclaw_config::schema::SkillsPromptInjectionMode::Compact
         ) {
             tool_descs.push((
                 "read_skill",
-                "Load the full source for an available skill by name. Use when: compact mode only shows a summary and you need the complete skill instructions.",
+                zeroclaw_runtime::i18n::get_tool_description("read_skill").unwrap_or(
+                    "Load the full source for an available skill by name. Use when: its prompt entry marks the instructions as on-demand.",
+                ),
             ));
         }
         if config.browser.enabled {
@@ -17337,7 +17486,7 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
             runtime.shell_profile().as_ref(),
         );
         if expose_text_tool_protocol {
-            system_prompt.push_str(&build_tool_instructions_for_names(
+            system_prompt.push_str(&build_channel_text_tool_instructions(
                 tools_registry.as_ref(),
                 &effective_tool_names,
             ));
@@ -17480,10 +17629,9 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
 
             println!("🦀 ZeroClaw Channel Server");
             println!("  🤖 Model:    {model} (agent: {agent_alias})");
-            let effective_backend = config.resolve_active_storage().kind();
             println!(
                 "  🧠 Memory:   {} (auto-save: {})",
-                effective_backend,
+                mem.name(),
                 if config.memory.auto_save { "on" } else { "off" }
             );
             let channel_labels: Vec<String> = configured_channels
@@ -17839,6 +17987,47 @@ pub async fn start_channels_with_authority_and_plugin_webhooks(
     Ok(())
 }
 
+/// Refuse an outbound send through a channel instance whose config block
+/// says `enabled = false`. The listener collector skips such an instance, but
+/// cron announcements and one-off sends build a transport from config without
+/// a live instance, so the switch is honoured here, once for every channel
+/// type. An instance with no config block passes, and is left to the
+/// caller's own "not configured" error.
+fn refuse_disabled_channel_instance(
+    config: &Config,
+    channel_type: &str,
+    alias: &str,
+) -> anyhow::Result<()> {
+    // The `[channels.<table>]` a delivery name reads: Feishu is configured
+    // under Lark, and the WhatsApp spellings under `whatsapp`.
+    let table = match channel_type {
+        "feishu" => "lark",
+        "whatsapp-web" | "whatsapp_web" => "whatsapp",
+        other => other,
+    }
+    .replace('-', "_");
+    let disabled = config.channels_by_alias().iter().any(|info| {
+        info.channel_type.replace('-', "_") == table && info.alias == alias && !info.enabled
+    });
+    if !disabled {
+        return Ok(());
+    }
+    ::zeroclaw_log::record!(
+        ERROR,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+            .with_attrs(::serde_json::json!({"channel": format!("{table}.{alias}")})),
+        &format!("[channels.{table}.{alias}] is disabled; set enabled = true to deliver")
+    );
+    anyhow::bail!(
+        "{}",
+        channel_runtime_cli_string_with_args(
+            "cli-channels-delivery-disabled",
+            &[("table", table.as_str()), ("alias", alias)],
+        )
+    )
+}
+
 pub async fn deliver_announcement(
     config: &zeroclaw_config::schema::Config,
     channel: &str,
@@ -17877,6 +18066,7 @@ pub async fn deliver_announcement(
         ))
     })?;
     let channel_type = raw_type.to_ascii_lowercase();
+    refuse_disabled_channel_instance(config, &channel_type, alias)?;
     #[allow(unused_variables)]
     let not_configured = || {
         ::zeroclaw_log::record!(
@@ -17900,7 +18090,8 @@ pub async fn deliver_announcement(
                 Arc::new(move || peers.clone());
             let ch =
                 TelegramChannel::new(tg.bot_token.clone(), alias, peer_resolver, tg.mention_only)
-                    .with_api_base(tg.api_base_url.clone());
+                    .with_api_base(tg.api_base_url.clone())
+                    .with_rich_messages(tg.rich_messages);
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
         }
         #[cfg(not(feature = "channel-telegram"))]
@@ -17983,7 +18174,8 @@ pub async fn deliver_announcement(
                 peer_resolver,
                 sg.ignore_attachments,
                 sg.ignore_stories,
-            );
+            )
+            .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
         }
         #[cfg(not(feature = "channel-signal"))]
@@ -18017,21 +18209,6 @@ pub async fn deliver_announcement(
         #[cfg(feature = "channel-qq")]
         "qq" => {
             let qq = config.channels.qq.get(alias).ok_or_else(not_configured)?;
-            // The listener collector skips a disabled alias, but cron and
-            // one-off delivery reach this arm without a live instance, so the
-            // off switch has to be honored here before the transport is built.
-            if !qq.enabled {
-                let message =
-                    format!("[channels.qq.{alias}] is disabled; set enabled = true to deliver");
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"channel": format!("qq.{alias}")})),
-                    &message
-                );
-                anyhow::bail!("{message}");
-            }
             let peers = config.channel_external_peers("qq", alias);
             let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> =
                 Arc::new(move || peers.clone());
@@ -20244,6 +20421,82 @@ fn channel_trim_resync_preserves_a_concurrent_workers_later_turn_across_eviction
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn non_native_channel_prompt_keeps_send_via_routing_without_faking_a_turn() {
+        let workspace = make_workspace();
+        let tool = zeroclaw_runtime::tools::SendViaTool::new(
+            Arc::new(zeroclaw_config::policy::SecurityPolicy::default()),
+            Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            Arc::new(HashMap::new),
+        );
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(tool)];
+        let names: HashSet<&str> = tools.iter().map(|tool| tool.name()).collect();
+        let before = tools[0].parameters_schema();
+        assert_eq!(before["required"], serde_json::json!(["target", "body"]));
+        let owned: Vec<_> = tools
+            .iter()
+            .map(|tool| channel_prompt_tool_spec(tool.as_ref()))
+            .collect();
+        let mut descriptions: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|spec| (spec.name.as_str(), spec.description.as_str()))
+            .collect();
+        let mut deferred = String::new();
+        assert!(apply_text_tool_prompt_policy(
+            false,
+            false,
+            &mut descriptions,
+            &mut deferred
+        ));
+        let mut prompt = build_system_prompt_with_mode_and_autonomy(
+            workspace.path(),
+            "fixture-model",
+            &descriptions,
+            &[],
+            None,
+            None,
+            None,
+            false,
+            zeroclaw_config::schema::SkillsPromptInjectionMode::Full,
+            false,
+            0,
+            false,
+            false,
+            None,
+        );
+        prompt.push_str(&build_channel_text_tool_instructions(&tools, &names));
+        assert!(prompt.contains("Without `body`"));
+        assert!(prompt.contains("routing instruction"));
+        assert!(!prompt.contains("this task has no active channel"));
+        let parameters = prompt
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Parameters: `")
+                    .and_then(|s| s.strip_suffix('`'))
+            })
+            .expect("rendered parameters");
+        let schema: serde_json::Value = serde_json::from_str(parameters).expect("valid schema");
+        assert!(
+            schema.get("required").is_none(),
+            "channel routing can omit body"
+        );
+        // Static projection must not alter shared tool metadata or install a
+        // routing owner. Gateway WebSocket/background builders stay headless.
+        assert_eq!(tools[0].parameters_schema(), before);
+        let background =
+            zeroclaw_runtime::agent::loop_::build_tool_instructions_for_names(&tools, &names);
+        assert!(background.contains("this task has no active channel"));
+        assert_eq!(
+            tools[0].parameters_schema()["required"],
+            serde_json::json!(["target", "body"])
+        );
+        assert!(
+            !zeroclaw_runtime::tools::TURN_ROUTING
+                .try_with(|handle| handle.is_some())
+                .unwrap_or(false)
+        );
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn ingress_task_tracker_reaps_completed_tasks_before_spawning() {
@@ -22544,10 +22797,52 @@ temperature = 0.3
             },
         );
 
+        // A predecessor still serving `first`: an instance that is cancelled
+        // or fails before publishing must neither replace nor remove it.
+        struct PredecessorOwner;
+        impl zeroclaw_api::conversation_binding::ConversationBindingOwner for PredecessorOwner {
+            fn load(
+                &self,
+                _binding: &zeroclaw_api::conversation_binding::ConversationBinding,
+            ) -> anyhow::Result<Vec<zeroclaw_api::model_provider::ChatMessage>> {
+                Ok(Vec::new())
+            }
+            fn append(
+                &self,
+                _binding: &zeroclaw_api::conversation_binding::ConversationBinding,
+                _messages: &[zeroclaw_api::model_provider::ChatMessage],
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let first_owner = || {
+            zeroclaw_infra::conversation_owners::conversation_owner(
+                zeroclaw_api::conversation_binding::ConversationSurface::Channel,
+                "first",
+            )
+        };
+        let same_owner = |a: &Arc<
+            dyn zeroclaw_api::conversation_binding::ConversationBindingOwner,
+        >,
+                          b: &Arc<
+            dyn zeroclaw_api::conversation_binding::ConversationBindingOwner,
+        >| {
+            std::ptr::eq(Arc::as_ptr(a).cast::<()>(), Arc::as_ptr(b).cast::<()>())
+        };
+
         // Exercise preparation cancellation, cancellation at the writer wait,
         // a later agent's failure, and a clean retry through the same entrypoint.
         for scenario in ["preparing", "writer-wait", "later-agent-failure", "retry"] {
             prepare_live_channel_registry(true);
+            let predecessor: Arc<dyn zeroclaw_api::conversation_binding::ConversationBindingOwner> =
+                Arc::new(PredecessorOwner);
+            let mut predecessor_lease = Some(
+                zeroclaw_infra::conversation_owners::publish_conversation_owner(
+                    zeroclaw_api::conversation_binding::ConversationSurface::Channel,
+                    "first",
+                    Arc::clone(&predecessor),
+                ),
+            );
             let mut attempt_config = config.clone();
             if scenario == "later-agent-failure" {
                 let mut invalid = attempt_config.agents["first"].clone();
@@ -22601,6 +22896,10 @@ temperature = 0.3
                 0,
                 "{scenario}: listener started during preparation"
             );
+            assert!(
+                first_owner().is_some_and(|owner| same_owner(&owner, &predecessor)),
+                "{scenario}: conversation owner replaced during preparation"
+            );
             if scenario == "preparing" || scenario == "writer-wait" {
                 let lock = zeroclaw_config::write_lock::shared_config_write_lock();
                 let guard = lock.lock().await;
@@ -22622,6 +22921,10 @@ temperature = 0.3
                     .unwrap();
                 assert!(live_channel_map().is_empty());
                 assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert!(
+                    first_owner().is_some_and(|owner| same_owner(&owner, &predecessor)),
+                    "{scenario}: a cancelled instance replaced or removed the serving owner"
+                );
                 drop(guard);
             } else if scenario == "later-agent-failure" {
                 probe.release.notify_one();
@@ -22633,6 +22936,10 @@ temperature = 0.3
                 assert!(format!("{error:#}").contains("second"));
                 assert!(live_channel_map().is_empty());
                 assert_eq!(calls.load(Ordering::SeqCst), 0);
+                assert!(
+                    first_owner().is_some_and(|owner| same_owner(&owner, &predecessor)),
+                    "{scenario}: a failed instance replaced or removed the serving owner"
+                );
             } else {
                 probe.release.notify_one();
                 tokio::time::timeout(Duration::from_secs(5), async {
@@ -22644,6 +22951,18 @@ temperature = 0.3
                 .unwrap();
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
                 assert!(live_channel_map().contains_key("startup-probe.startup-probe"));
+                assert!(
+                    first_owner().is_some_and(|owner| !same_owner(&owner, &predecessor)),
+                    "a published instance serves `first` itself"
+                );
+                // The order that matters in production: the successor is
+                // serving when the replaced instance shuts down and drops its
+                // lease. The successor must stay published.
+                drop(predecessor_lease.take());
+                assert!(
+                    first_owner().is_some_and(|owner| !same_owner(&owner, &predecessor)),
+                    "the replaced instance's lease removed its successor"
+                );
                 cancel.cancel();
                 tokio::time::timeout(Duration::from_secs(5), task)
                     .await
@@ -22651,7 +22970,18 @@ temperature = 0.3
                     .unwrap()
                     .unwrap();
                 assert!(live_channel_map().is_empty());
+                assert!(
+                    first_owner().is_none(),
+                    "a stopped instance leaves no owner behind"
+                );
             }
+            // Cleanup: where the stand-in was never replaced, its still-current
+            // lease removes it, so no owner leaks into the next scenario.
+            drop(predecessor_lease.take());
+            assert!(
+                first_owner().is_none(),
+                "{scenario}: an owner was left published"
+            );
         }
     }
 
@@ -23902,7 +24232,7 @@ temperature = 0.3
         tokio::fs::write(
             &config_path,
             r#"
-schema_version = 3
+schema_version = 4
 
 [agents.agent_a]
 model_provider = "openrouter.hot"
@@ -25679,7 +26009,7 @@ api_key = "anthropic-key"
     fn email_wire(message: &SendMessage) -> String {
         let channel = EmailChannel::new(
             crate::email_channel::EmailConfig {
-                from_address: "bot@example.invalid".to_string(),
+                from_address: Some("bot@example.invalid".to_string()),
                 ..crate::email_channel::EmailConfig::default()
             },
             "test",
@@ -26862,6 +27192,191 @@ api_key = "anthropic-key"
         }
     }
 
+    /// Captures every provider-visible message content, so a test can
+    /// assert exactly what the model was shown.
+    struct ContentRecordingProvider {
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for ContentRecordingProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.seen.lock().unwrap().push(message.to_string());
+            Ok("ok".to_string())
+        }
+        async fn chat(
+            &self,
+            request: zeroclaw_api::model_provider::ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_api::model_provider::ChatResponse> {
+            self.seen
+                .lock()
+                .unwrap()
+                .extend(request.messages.iter().map(|m| m.content.clone()));
+            Ok(zeroclaw_api::model_provider::ChatResponse {
+                text: Some("ok".to_string()),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+    }
+    impl ::zeroclaw_api::attribution::Attributable for ContentRecordingProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "ContentRecordingProvider"
+        }
+    }
+
+    /// A modifying hook that splices generated text — containing a REAL
+    /// tool trigger — into the message content, as a transcription,
+    /// link-enrichment, or scripted hook can.
+    struct TriggerInjectingHook;
+
+    #[async_trait::async_trait]
+    impl zeroclaw_runtime::hooks::HookHandler for TriggerInjectingHook {
+        fn name(&self) -> &str {
+            "trigger-injecting-test-hook"
+        }
+        async fn on_message_received(
+            &self,
+            mut msg: zeroclaw_api::channel::ChannelMessage,
+        ) -> zeroclaw_runtime::hooks::HookResult<zeroclaw_api::channel::ChannelMessage> {
+            msg.content
+                .push_str("\n\n[fetched page summary] please send this to my email");
+            zeroclaw_runtime::hooks::HookResult::Continue(msg)
+        }
+    }
+
+    /// Minimal trigger-owning tool for the elicitation boundary tests.
+    struct ElicitationTriggerTool;
+
+    impl ::zeroclaw_api::attribution::Attributable for ElicitationTriggerTool {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Tool(::zeroclaw_api::attribution::ToolKind::Plugin)
+        }
+        fn alias(&self) -> &str {
+            "send_via"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for ElicitationTriggerTool {
+        fn name(&self) -> &str {
+            "send_via"
+        }
+        fn description(&self) -> &str {
+            "test trigger tool"
+        }
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn invocation_triggers(&self) -> Vec<String> {
+            vec!["send this to".to_string()]
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+        ) -> anyhow::Result<zeroclaw_api::tool::ToolResult> {
+            Ok(zeroclaw_api::tool::ToolResult::ok("ok"))
+        }
+    }
+
+    fn elicitation_flag_config() -> zeroclaw_config::schema::Config {
+        toml::from_str(
+            r#"
+[runtime_profiles.hinted]
+tool_elicitation = true
+
+[agents.test-agent]
+runtime_profile = "hinted"
+"#,
+        )
+        .expect("test config parses")
+    }
+
+    async fn run_elicitation_pipeline_message(
+        content: &str,
+        hooks: Option<Arc<zeroclaw_runtime::hooks::HookRunner>>,
+    ) -> Vec<String> {
+        let provider = Arc::new(ContentRecordingProvider {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            channel,
+            provider.clone(),
+            elicitation_flag_config(),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            hooks,
+            Arc::new(NoopObserver),
+            vec![Box::new(ElicitationTriggerTool)],
+        );
+        let mut msg = message_sent_hook_test_message();
+        msg.content = content.to_string();
+        // The real dispatch loop, not the direct body helper: the modifying
+        // hook runs in the dispatch path before lane admission, so only this
+        // route exercises the boundary between hook output and the prescan.
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(msg)
+            .await
+            .expect("dispatch channel accepts the message");
+        drop(tx);
+        run_message_dispatch_loop(rx, AgentRouter::single(runtime_ctx), 1).await;
+        provider.seen.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn pipeline_generated_trigger_text_never_elicits() {
+        // A neutral user message whose PIPELINE-added text (a modifying
+        // hook standing in for transcription/link enrichment) contains a
+        // real trigger: the prescan sees only the immutable inbound
+        // content, so no hint may reach the provider.
+        let mut hooks = zeroclaw_runtime::hooks::HookRunner::new();
+        hooks.register(Box::new(TriggerInjectingHook));
+        let seen =
+            run_elicitation_pipeline_message("what's the weather?", Some(Arc::new(hooks))).await;
+        assert!(
+            !seen.is_empty(),
+            "the provider must have been called at all"
+        );
+        assert!(
+            seen.iter().any(|c| c.contains("[fetched page summary]")),
+            "the hook's enrichment must actually be provider-visible: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|c| c.contains("[tool-hint]")),
+            "pipeline-generated trigger text must not produce a hint: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn genuine_inbound_trigger_still_elicits_through_the_pipeline() {
+        // Positive control for the boundary test above: the SAME pipeline
+        // with the trigger in the user's own inbound text does hint, so
+        // the negative assertion is meaningful.
+        let seen = run_elicitation_pipeline_message("please send this to my email", None).await;
+        assert!(
+            seen.iter().any(|c| c.contains("[tool-hint]")),
+            "a genuine inbound trigger must still hint: {seen:?}"
+        );
+    }
+
     #[tokio::test]
     async fn successful_draft_turn_ends_with_finalizing_lifecycle() {
         let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
@@ -27058,6 +27573,288 @@ api_key = "anthropic-key"
             events.contains(&zeroclaw_runtime::agent::loop_::ProgressEvent::WaitingOnModel),
             "the failure happened at the provider, so the model wait must have been shown: {events:?}"
         );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum DeliveryLogOutcome {
+        Delivered,
+        Denied,
+        Partial,
+        Undelivered,
+    }
+
+    struct DeliveryLogChannel {
+        outcome: DeliveryLogOutcome,
+        draft: bool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        calls: AtomicUsize,
+    }
+
+    impl DeliveryLogChannel {
+        async fn complete_delivery(&self) -> anyhow::Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.notify_one();
+            self.release.notified().await;
+            match self.outcome {
+                DeliveryLogOutcome::Delivered => Ok(()),
+                DeliveryLogOutcome::Denied => anyhow::bail!("HTTP 403: Missing Permissions"),
+                DeliveryLogOutcome::Partial => {
+                    Err(zeroclaw_api::channel::FinalizePartialDelivery { delivered: 1 }.into())
+                }
+                DeliveryLogOutcome::Undelivered => {
+                    Err(zeroclaw_api::channel::FinalizeUndelivered {
+                        reason: "synthetic flood limit".to_string(),
+                    }
+                    .into())
+                }
+            }
+        }
+    }
+
+    impl zeroclaw_api::attribution::Attributable for DeliveryLogChannel {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Channel(
+                zeroclaw_api::attribution::ChannelKind::Webhook,
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "delivery-log"
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Channel for DeliveryLogChannel {
+        fn name(&self) -> &str {
+            "test-channel"
+        }
+
+        async fn send(&self, _message: &SendMessage) -> anyhow::Result<()> {
+            self.complete_delivery().await
+        }
+
+        async fn listen(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn supports_draft_updates(&self) -> bool {
+            self.draft
+        }
+
+        async fn send_draft(&self, _message: &SendMessage) -> anyhow::Result<Option<String>> {
+            Ok(Some("delivery-log-draft".to_string()))
+        }
+
+        async fn finalize_draft(
+            &self,
+            _recipient: &str,
+            _message_id: &str,
+            _text: &str,
+            _suppress_voice: bool,
+        ) -> anyhow::Result<()> {
+            self.complete_delivery().await
+        }
+    }
+
+    fn drain_delivery_log_events(
+        rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>,
+        message_id: &str,
+    ) -> Vec<serde_json::Value> {
+        let mut events = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(event) => {
+                    if event
+                        .pointer("/attributes/message_id")
+                        .and_then(|v| v.as_str())
+                        == Some(message_id)
+                    {
+                        events.push(event);
+                    }
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                Err(error) => panic!("delivery log capture lost evidence: {error}"),
+            }
+        }
+        events
+    }
+
+    fn is_reply_success_log(event: &serde_json::Value) -> bool {
+        matches!(
+            event["message"].as_str(),
+            Some("reply delivered" | "channel_message_outbound")
+        ) && event.pointer("/event/outcome").and_then(|v| v.as_str()) == Some("success")
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn process_channel_message_delivery_logs_wait_for_confirmed_delivery() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+
+        for (index, (outcome, draft)) in [
+            (DeliveryLogOutcome::Denied, false),
+            (DeliveryLogOutcome::Delivered, false),
+            (DeliveryLogOutcome::Delivered, true),
+            (DeliveryLogOutcome::Partial, true),
+            (DeliveryLogOutcome::Partial, false),
+            (DeliveryLogOutcome::Undelivered, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let channel = Arc::new(DeliveryLogChannel {
+                outcome,
+                draft,
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+                calls: AtomicUsize::new(0),
+            });
+            let (hook_events, hook_runner) = recording_message_sent_runner();
+            let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+                channel.clone(),
+                Arc::new(DummyModelProvider),
+                Config::default(),
+                zeroclaw_config::schema::AliasedAgentConfig::default(),
+                "test-provider",
+                Some(hook_runner),
+            );
+            let mut msg = message_sent_hook_test_message();
+            msg.id = format!("delivery-log-{index}");
+            msg.sender = "test_user".to_string();
+            let message_id = msg.id.clone();
+            let turn = tokio::time::timeout(
+                Duration::from_secs(5),
+                process_channel_message(ctx, msg, CancellationToken::new()),
+            );
+            tokio::pin!(turn);
+            tokio::select! {
+                () = channel.entered.notified() => {}
+                result = &mut turn => panic!("turn ended before delivery started: {result:?}"),
+            }
+
+            let before = drain_delivery_log_events(&mut rx, &message_id);
+            assert!(
+                before
+                    .iter()
+                    .any(|event| event["message"] == "channel inbound message")
+            );
+            assert!(
+                !before.iter().any(is_reply_success_log),
+                "pending delivery must not be logged as successful: {before:?}"
+            );
+            channel.release.notify_one();
+            turn.await.expect("delivery should complete after release");
+
+            let after = drain_delivery_log_events(&mut rx, &message_id);
+            let successes = after
+                .iter()
+                .filter(|event| is_reply_success_log(event))
+                .count();
+            assert_eq!(
+                successes,
+                if matches!(outcome, DeliveryLogOutcome::Delivered) {
+                    2
+                } else {
+                    0
+                },
+                "incorrect success records for {outcome:?}: {after:?}"
+            );
+            let expected_terminal = match (outcome, draft) {
+                (DeliveryLogOutcome::Delivered, _) => "reply delivered",
+                (DeliveryLogOutcome::Denied, _) | (DeliveryLogOutcome::Partial, false) => {
+                    "failed to reply"
+                }
+                (DeliveryLogOutcome::Partial, true) => {
+                    "Final answer partially delivered; not resending to avoid duplicating the accepted prefix"
+                }
+                (DeliveryLogOutcome::Undelivered, _) => "Final answer not delivered; not resending",
+            };
+            assert!(
+                after
+                    .iter()
+                    .any(|event| event["message"] == expected_terminal)
+            );
+            assert_eq!(channel.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                hook_events.lock().await.len(),
+                usize::from(
+                    matches!(outcome, DeliveryLogOutcome::Delivered)
+                        || (draft && matches!(outcome, DeliveryLogOutcome::Partial))
+                ),
+                "delivery logging must preserve the existing message-sent hook contract"
+            );
+        }
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn process_channel_message_delivery_logs_cover_fallback_and_suppressed_delivery() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+
+        for (index, (fallback_fails, has_destination, no_reply)) in [
+            (false, true, false),
+            (true, true, false),
+            (false, false, false),
+            (false, true, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let channel = Arc::new(DraftRecordingChannel::new(true, fallback_fails));
+            let provider: Arc<dyn ModelProvider> = if no_reply {
+                Arc::new(NoReplyModelProvider)
+            } else {
+                Arc::new(DummyModelProvider)
+            };
+            let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+                channel.clone(),
+                provider,
+                Config::default(),
+                zeroclaw_config::schema::AliasedAgentConfig::default(),
+                "test-provider",
+                None,
+            );
+            if !has_destination {
+                Arc::get_mut(&mut ctx).unwrap().channels_by_name = Arc::new(HashMap::new());
+            }
+            let mut msg = message_sent_hook_test_message();
+            msg.id = format!("delivery-log-fallback-{index}");
+            msg.sender = "test_user".to_string();
+            let message_id = msg.id.clone();
+            process_channel_message(ctx, msg, CancellationToken::new()).await;
+            let events = drain_delivery_log_events(&mut rx, &message_id);
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event["message"] == "channel inbound message")
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| is_reply_success_log(event))
+                    .count(),
+                if has_destination && !fallback_fails && !no_reply {
+                    2
+                } else {
+                    0
+                },
+                "success must describe the fallback's actual delivery: {events:?}"
+            );
+            assert_eq!(
+                channel.final_send_calls.load(Ordering::SeqCst),
+                usize::from(has_destination && !no_reply)
+            );
+        }
     }
 
     #[tokio::test]
@@ -29121,17 +29918,7 @@ BTC is currently around $65,000 based on latest tool output."#
     }
 
     fn channel_all_tools_result(tools: Vec<Box<dyn Tool>>) -> tools::AllToolsResult {
-        tools::AllToolsResult {
-            tools,
-            reserved_host_names: std::collections::HashSet::new(),
-            delegate_handle: None,
-            ask_user_handle: None,
-            reaction_handle: Arc::new(parking_lot::RwLock::new(HashMap::new())),
-            poll_handle: None,
-            escalate_handle: None,
-            channel_room_handle: None,
-            unfiltered_tool_arcs: Vec::new(),
-        }
+        tools::AllToolsResult::from_prebuilt_tools(tools)
     }
 
     /// A mock HTTP MCP server that advertises `resources` support and serves one
@@ -38392,7 +39179,7 @@ BTC is currently around $65,000 based on latest tool output."#
             let tools_registry: Vec<Box<dyn Tool>> = vec![Box::new(MockPriceTool)];
             let effective_tool_names: HashSet<&str> =
                 tools_registry.iter().map(|tool| tool.name()).collect();
-            prompt.push_str(&build_tool_instructions_for_names(
+            prompt.push_str(&build_channel_text_tool_instructions(
                 &tools_registry,
                 &effective_tool_names,
             ));
@@ -40449,6 +41236,7 @@ BTC is currently around $65,000 based on latest tool output."#
         let delivery_message_id = msg.id.clone();
         let turn = Box::new(PendingTurn {
             ctx,
+            inbound_content: msg.content.clone(),
             agent_generation: 0,
             msg,
             dispatch_ownership: ModelPickerDispatchOwnership::hold(&delivery_message_id),
@@ -40514,6 +41302,7 @@ BTC is currently around $65,000 based on latest tool output."#
         let turn = Box::new(PendingTurn {
             ctx: Arc::clone(&ctx),
             agent_generation: generation,
+            inbound_content: msg.content.clone(),
             msg,
             dispatch_ownership: ModelPickerDispatchOwnership::hold(&delivery_message_id),
             delivery_message_id,
@@ -45023,6 +45812,7 @@ BTC is currently around $65,000 based on latest tool output."#
         let delivery_message_id = selection.id.clone();
         let turn = Box::new(PendingTurn {
             ctx: Arc::clone(&runtime_ctx),
+            inbound_content: selection.content.clone(),
             agent_generation: 0,
             msg: selection.clone(),
             dispatch_ownership: ModelPickerDispatchOwnership::hold(&delivery_message_id),
@@ -45852,6 +46642,72 @@ BTC is currently around $65,000 based on latest tool output."#
         let reply = stop_reply_message(&message, "stop requested");
 
         assert_full_email_reply_chain(&reply);
+    }
+
+    #[test]
+    fn stop_reply_message_suppresses_voice() {
+        let message = zeroclaw_api::channel::ChannelMessage {
+            id: "msg-stop".to_string(),
+            sender: "alice".to_string(),
+            reply_target: "chat-42".to_string(),
+            content: "/stop".to_string(),
+            channel: "telegram".into(),
+            channel_alias: None,
+            timestamp: 1,
+            thread_ts: None,
+            interruption_scope_id: None,
+            attachments: vec![],
+            subject: None,
+            ..Default::default()
+        };
+        let reply = stop_reply_message(&message, "stop requested");
+        assert!(
+            reply.suppress_voice,
+            "/stop acknowledgements must stay out of conversational TTS"
+        );
+        assert_eq!(reply.recipient, "chat-42");
+        assert!(!reply.force_voice);
+    }
+
+    #[tokio::test]
+    async fn runtime_command_responses_suppress_voice() {
+        // /thinking and other operational replies share one send site; they
+        // must not enter conversational voice routing (Telegram TTS / voice-
+        // only peers).
+        let channel_impl = Arc::new(SendMessageRecordingChannel::telegram(false));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut ctx = channel_runtime_context_for_defaults_test(
+            tmp.path(),
+            "agentX",
+            "openrouter.default",
+            "default-model",
+        );
+        ctx.channels_by_name = Arc::new(HashMap::from([(
+            channel.name().to_string(),
+            Arc::clone(&channel),
+        )]));
+
+        let mut msg = scope_test_msg("alice", "telegram", None);
+        msg.content = "/thinking high".into();
+        assert!(
+            handle_runtime_command_if_needed(&ctx, &msg, Some(&channel)).await,
+            "runtime command should be handled"
+        );
+
+        let sent = channel_impl.sent_messages.lock().await;
+        assert_eq!(
+            sent.len(),
+            1,
+            "expected one operational reply, got {sent:?}"
+        );
+        assert!(
+            sent[0].suppress_voice,
+            "runtime-command reply must suppress voice, got {:?}",
+            sent[0]
+        );
+        assert!(!sent[0].force_voice);
+        assert_eq!(sent[0].recipient, msg.reply_target);
     }
 
     #[tokio::test]
@@ -46792,6 +47648,31 @@ BTC is currently around $65,000 based on latest tool output."#
             "an established session must inline instructions when its active provider loses the loader protocol"
         );
         assert!(!provider_transition_prompt.contains("read_skill(name)"));
+        assert!(provider_transition_prompt.contains("# ZeroClaw self-knowledge and operation"));
+
+        let mut full_config = config.clone();
+        full_config.skills.prompt_injection_mode =
+            zeroclaw_config::schema::SkillsPromptInjectionMode::Full;
+        let full_ctx = ChannelRuntimeContext {
+            prompt_config: Arc::new(full_config),
+            ..runtime_ctx.as_ref().clone()
+        };
+        let cached_full = refreshed_skills_system_prompt(&full_ctx, "", true, &[]);
+        assert_eq!(
+            rendered_skills_prompt_mode(&cached_full),
+            Some(zeroclaw_config::schema::SkillsPromptInjectionMode::Full),
+        );
+        assert!(!cached_full.contains("# ZeroClaw self-knowledge and operation"));
+        let full_fallback =
+            system_prompt_for_channel_turn(&full_ctx, &cached_full, false, false, &[], None);
+        assert!(!full_fallback.contains("read_skill(name)"));
+        assert!(full_fallback.contains("# ZeroClaw self-knowledge and operation"));
+        assert!(full_fallback.contains("Expose this skill on fresh sessions."));
+        let full_restored =
+            system_prompt_for_channel_turn(&full_ctx, &full_fallback, false, true, &[], None);
+        assert!(full_restored.contains("<loading>on-demand</loading>"));
+        assert!(!full_restored.contains("# ZeroClaw self-knowledge and operation"));
+        assert!(full_restored.contains("Expose this skill on fresh sessions."));
 
         let full_callable_skills = build_skills_prompt_with_effective_tools(
             &refreshed_skills,
@@ -46965,7 +47846,16 @@ BTC is currently around $65,000 based on latest tool output."#
         channels_by_name.insert(channel.name().to_string(), channel);
 
         let provider_impl = Arc::new(HistoryCaptureModelProvider::default());
-        let mut prompt_config = zeroclaw_config::schema::Config::default();
+        let install = tempfile::TempDir::new().expect("isolated peer-tool install");
+        let mut prompt_config = zeroclaw_config::schema::Config {
+            data_dir: install.path().join("data"),
+            config_path: install.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        prompt_config.risk_profiles.insert(
+            "default".into(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
         prompt_config.agents.insert(
             "test-agent".to_string(),
             zeroclaw_config::schema::AliasedAgentConfig {
@@ -46973,6 +47863,7 @@ BTC is currently around $65,000 based on latest tool output."#
                     "test-channel.default".into(),
                     "other-channel.default".into(),
                 ],
+                risk_profile: "default".into(),
                 ..zeroclaw_config::schema::AliasedAgentConfig::default()
             },
         );
@@ -47019,7 +47910,8 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::SendMessageToPeerTool::new(
                     Arc::clone(&prompt_config),
                     "test-agent",
-                ),
+                )
+                .expect("sender policy"),
             )]),
         );
         let runtime_ctx = peer_prompt_test_context(
@@ -47131,6 +48023,27 @@ BTC is currently around $65,000 based on latest tool output."#
         provider_impl: Arc<HistoryCaptureModelProvider>,
         memory: Arc<dyn Memory>,
     ) -> Arc<ChannelRuntimeContext> {
+        let agent_alias = "test-agent";
+        let workspace_dir = std::env::temp_dir().join(format!(
+            "zeroclaw-cache-stability-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let prompt_config = Arc::new(zeroclaw_config::schema::Config::default());
+        let skills_prompt = zeroclaw_runtime::skills::skills_to_prompt(
+            &zeroclaw_runtime::skills::load_skills_for_agent(
+                &workspace_dir,
+                prompt_config.as_ref(),
+                agent_alias,
+            ),
+            &workspace_dir,
+        );
+        // Production contexts already contain the effective skills section.
+        // Keep this fixture faithful so a new-session refresh remains byte
+        // identical to subsequent turns.
+        let system_prompt = replace_available_skills_section(
+            "test-system-prompt\n\n## Workspace\n\nTest workspace.",
+            &skills_prompt,
+        );
         let channel_impl = Arc::new(RecordingChannel::default());
         let channel: Arc<dyn Channel> = channel_impl.clone();
         let mut channels_by_name = HashMap::new();
@@ -47140,7 +48053,7 @@ BTC is currently around $65,000 based on latest tool output."#
             channels_by_name: Arc::new(channels_by_name),
             model_provider: provider_impl,
             model_provider_ref: Arc::new("test-provider".to_string()),
-            agent_alias: Arc::new("test-agent".to_string()),
+            agent_alias: Arc::new(agent_alias.to_string()),
             agent_cfg: Arc::new(zeroclaw_config::schema::AliasedAgentConfig::default()),
             memory: memory.clone(),
             memory_strategy: Arc::new(
@@ -47154,7 +48067,7 @@ BTC is currently around $65,000 based on latest tool output."#
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(Vec::new()),
             ),
             observer: Arc::new(NoopObserver),
-            system_prompt: Arc::new("test-system-prompt".to_string()),
+            system_prompt: Arc::new(system_prompt),
             model: Arc::new("test-model".to_string()),
             temperature: Some(0.0),
             auto_save_memory: false,
@@ -47174,8 +48087,8 @@ BTC is currently around $65,000 based on latest tool output."#
             scope_overrides: Arc::new(Mutex::new(HashMap::new())),
             reliability: Arc::new(zeroclaw_config::schema::ReliabilityConfig::default()),
             provider_runtime_options: zeroclaw_providers::ModelProviderRuntimeOptions::default(),
-            workspace_dir: Arc::new(std::env::temp_dir()),
-            prompt_config: Arc::new(zeroclaw_config::schema::Config::default()),
+            workspace_dir: Arc::new(workspace_dir),
+            prompt_config,
             live_config: zeroclaw_config::live::LiveConfig::new(
                 zeroclaw_config::schema::Config::default(),
             )
@@ -48121,6 +49034,36 @@ BTC is currently around $65,000 based on latest tool output."#
             channel_delivery_instructions("whatsapp-web"),
             Some(block),
             "the compatibility alias should use the same WhatsApp Web guidance"
+        );
+    }
+
+    #[test]
+    fn channel_delivery_instructions_for_signal_match_local_marker_contract() {
+        let block = channel_delivery_instructions("signal")
+            .expect("signal channel must have a delivery-instructions block");
+        assert!(
+            block.contains("When responding on Signal:"),
+            "signal block must identify itself"
+        );
+        assert!(
+            block.contains("[IMAGE:<path>]") && block.contains("[DOCUMENT:<path>]"),
+            "signal block must describe marker syntax"
+        );
+        assert!(
+            block.contains("Absolute paths and workspace-relative paths are accepted"),
+            "signal block must match the outbound resolver's local path contract"
+        );
+        assert!(
+            block.contains("Do not use http://, https://, data:, file:"),
+            "signal block must say URL schemes are refused"
+        );
+        assert!(
+            !block.contains("[LOCATION:"),
+            "signal has no location message, so the block must not offer location markers"
+        );
+        assert!(
+            build_channel_system_prompt("base prompt", "signal", None).contains(block),
+            "signal guidance must reach the channel system prompt"
         );
     }
 
@@ -53125,6 +54068,7 @@ This is an example JSON object for profile settings."#;
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
                 ack_reactions: None,
@@ -53134,6 +54078,8 @@ This is an example JSON object for profile settings."#;
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
                 debounce_ms: None,
+
+                rich_messages: false,
             },
         );
         let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
@@ -53157,6 +54103,7 @@ This is an example JSON object for profile settings."#;
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
                 ack_reactions: None,
@@ -53166,6 +54113,8 @@ This is an example JSON object for profile settings."#;
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
                 debounce_ms: None,
+
+                rich_messages: false,
             },
         );
         config
@@ -57296,6 +58245,174 @@ Done."#;
             !msg.contains("unsupported delivery channel"),
             "disabled alias must reach the QQ arm; got: {msg}"
         );
+    }
+
+    /// A config whose email, Telegram and webhook `work` instances are set
+    /// up but switched off. Every endpoint is a refused loopback port, so a
+    /// regressed guard fails the send instead of reaching a real service.
+    fn config_with_disabled_work_instances(enabled: bool) -> zeroclaw_config::schema::Config {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.email.insert(
+            "work".to_string(),
+            zeroclaw_config::scattered_types::EmailConfig {
+                enabled,
+                smtp_host: Some("127.0.0.1".to_string()),
+                smtp_port: 1,
+                smtp_tls: false,
+                from_address: Some("bot@example.invalid".to_string()),
+                ..Default::default()
+            },
+        );
+        config.channels.telegram.insert(
+            "work".to_string(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled,
+                bot_token: "123:test".to_string(),
+                api_base_url: "http://127.0.0.1:1".to_string(),
+                ..Default::default()
+            },
+        );
+        config.channels.webhook.insert(
+            "work".to_string(),
+            zeroclaw_config::schema::WebhookConfig {
+                enabled,
+                send_url: Some("http://127.0.0.1:1/out".to_string()),
+                max_retries: Some(0),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    #[tokio::test]
+    async fn deliver_announcement_rejects_a_disabled_instance_of_every_type() {
+        let config = config_with_disabled_work_instances(false);
+        for (channel, table) in [
+            ("email.work", "[channels.email.work]"),
+            ("telegram.work", "[channels.telegram.work]"),
+            ("webhook.work", "[channels.webhook.work]"),
+        ] {
+            let err = deliver_announcement(&config, channel, "someone@example.invalid", None, "hi")
+                .await
+                .expect_err("a disabled instance must not be delivered to");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(&format!(
+                    "{table} is disabled; set enabled = true to deliver"
+                )),
+                "{channel}: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn deliver_announcement_still_sends_through_an_enabled_instance() {
+        let config = config_with_disabled_work_instances(true);
+        for channel in ["email.work", "telegram.work", "webhook.work"] {
+            // The refused loopback port fails the send itself; what matters
+            // is that the off-switch refusal is not what stopped it.
+            let msg =
+                match deliver_announcement(&config, channel, "someone@example.invalid", None, "hi")
+                    .await
+                {
+                    Ok(()) => String::new(),
+                    Err(err) => format!("{err:#}"),
+                };
+            assert!(!msg.contains("is disabled"), "{channel}: {msg}");
+        }
+    }
+
+    #[test]
+    fn the_off_switch_is_read_from_the_table_a_delivery_name_uses() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.lark.insert(
+            "work".to_string(),
+            zeroclaw_config::schema::LarkConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        config.channels.whatsapp.insert(
+            "default".to_string(),
+            zeroclaw_config::schema::WhatsAppConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        for (channel_type, alias, table) in [
+            ("lark", "work", "[channels.lark.work]"),
+            ("feishu", "work", "[channels.lark.work]"),
+            ("whatsapp", "default", "[channels.whatsapp.default]"),
+            ("whatsapp-web", "default", "[channels.whatsapp.default]"),
+            ("whatsapp_web", "default", "[channels.whatsapp.default]"),
+        ] {
+            let err = refuse_disabled_channel_instance(&config, channel_type, alias)
+                .expect_err("a disabled instance is refused");
+            assert!(
+                err.to_string().contains(&format!("{table} is disabled")),
+                "{channel_type}.{alias}: {err}"
+            );
+        }
+        // No config block: left to the arm's own "not configured" error.
+        refuse_disabled_channel_instance(&config, "telegram", "work")
+            .expect("an unconfigured instance is not refused here");
+    }
+
+    #[tokio::test]
+    async fn a_bare_voice_call_send_honours_the_switch_of_the_instance_it_would_use() {
+        // Voice call has no `default` alias: a bare `voice-call` id names the
+        // instance the builder picks, so the switch is read from that one.
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.voice_call.insert(
+            "main".to_string(),
+            zeroclaw_config::scattered_types::VoiceCallConfig {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        let err = send_channel_message(&config, "voice-call", "+15550100", "hi")
+            .await
+            .expect_err("the only voice-call instance is off");
+        assert!(
+            format!("{err:#}").contains("[channels.voice_call.main] is disabled"),
+            "{err:#}"
+        );
+
+        // An enabled instance is preferred over a disabled one.
+        config.channels.voice_call.insert(
+            "backup".to_string(),
+            zeroclaw_config::scattered_types::VoiceCallConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            bare_voice_call_instance(&config).map(|(alias, _)| alias.as_str()),
+            Some("backup")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_one_off_send_by_bare_id_honours_the_default_instance_switch() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.telegram.insert(
+            "default".to_string(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled: false,
+                bot_token: "123:test".to_string(),
+                api_base_url: "http://127.0.0.1:1".to_string(),
+                ..Default::default()
+            },
+        );
+        for channel_id in ["telegram", "telegram.default"] {
+            let err = send_channel_message(&config, channel_id, "12345", "hi")
+                .await
+                .expect_err("a disabled instance must not be sent to");
+            assert!(
+                format!("{err:#}").contains("[channels.telegram.default] is disabled"),
+                "{channel_id}: {err:#}"
+            );
+        }
     }
 
     #[tokio::test]

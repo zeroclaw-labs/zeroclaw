@@ -60,7 +60,7 @@ image = { version = "0.25", default-features = false, features = [
   "png",
   "webp",
 ], optional = true }
-lettre = { version = "0.11.22", default-features = false, features = [
+lettre = { version = "0.11.24", default-features = false, features = [
   "builder",
   "rustls-tls",
   "smtp-transport",
@@ -253,7 +253,7 @@ whatsapp-web = [
 # Channels with no optional deps (cfg gate only)
 channel-discord = ["ws-transport"]
 channel-slack = ["ws-transport"]
-channel-signal = []
+channel-signal = ["dep:mime_guess"]
 channel-mattermost = ["ws-transport"]
 channel-irc = ["tls-client"]
 channel-twitch = ["channel-irc"]
