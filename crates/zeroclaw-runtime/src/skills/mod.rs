@@ -896,6 +896,8 @@ fn load_skills_from_directory_uncached(
         }
     }
 
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    dropped.sort_by(|a, b| a.name.cmp(&b.name));
     (skills, dropped)
 }
 
@@ -1024,6 +1026,8 @@ fn load_open_skills_from_directory_uncached(
         }
     }
 
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    dropped.sort_by(|a, b| a.name.cmp(&b.name));
     (skills, dropped)
 }
 
@@ -1116,6 +1120,8 @@ fn load_open_skills(repo_dir: &Path, allow_scripts: bool) -> (Vec<Skill>, Vec<Dr
         }
     }
 
+    skills.sort_by(|a, b| a.name.cmp(&b.name));
+    dropped.sort_by(|a, b| a.name.cmp(&b.name));
     (skills, dropped)
 }
 
