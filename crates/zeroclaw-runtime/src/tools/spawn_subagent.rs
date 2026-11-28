@@ -353,10 +353,17 @@ impl Tool for SpawnSubagentTool {
 
         // A bound parent passes its capabilities and principal to the child,
         // so the child cannot reach a provider or memory store the parent's
-        // sources would not have returned.
+        // sources would not have returned. Bound execution with a wall-clock
+        // timeout so a stalled child cannot hang a parallel tool batch forever.
+        const SUBAGENT_DEFAULT_TIMEOUT_SECS: u64 = 600;
         let bound = self.capabilities.get().cloned();
         let config = (*config).clone();
-        let run_result = Box::pin(scope!(
+        let timeout_secs = config
+            .model_provider_for_agent(&self.parent_alias)
+            .and_then(|e| e.timeout_secs)
+            .map(|t| t.saturating_mul(4).clamp(60, 1800))
+            .unwrap_or(SUBAGENT_DEFAULT_TIMEOUT_SECS);
+        let run_future = Box::pin(scope!(
             agent_alias: parent_alias,
             session_key: run_id,
             =>
@@ -400,8 +407,28 @@ impl Tool for SpawnSubagentTool {
                     }
                 }
             }
-        ))
-        .await;
+        ));
+        let run_result =
+            match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), run_future)
+                .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Timeout)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({
+                                "parent_alias": self.parent_alias,
+                                "timeout_secs": timeout_secs,
+                            })),
+                        "spawn_subagent: subagent execution timed out"
+                    );
+                    Err(anyhow::Error::msg(format!(
+                        "subagent timed out after {timeout_secs}s"
+                    )))
+                }
+            };
 
         // EPIC-A supervision: mirror the subagent's terminal state into the control-plane.
         if let Some(cp) = crate::control_plane::control_plane() {
