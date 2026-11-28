@@ -117,9 +117,31 @@ impl AuthRateLimiter {
             return;
         }
 
+        const MAX_TRACKED_KEYS: usize = 10_000;
         let now = Instant::now();
         let mut inner = self.inner.lock();
-        inner.attempts.entry(key.to_owned()).or_default().push(now);
+        Self::maybe_sweep(&mut inner, now);
+        if !inner.attempts.contains_key(key) && inner.attempts.len() >= MAX_TRACKED_KEYS {
+            Self::force_sweep(&mut inner, now);
+            if inner.attempts.len() >= MAX_TRACKED_KEYS {
+                // Evict one oldest non-locked-out entry to prevent unbounded memory growth.
+                if let Some(evict_key) = inner
+                    .attempts
+                    .iter()
+                    .filter(|(k, _)| !inner.lockouts.contains_key(*k))
+                    .min_by_key(|(_, ts)| ts.last().copied())
+                    .map(|(k, _)| k.clone())
+                {
+                    inner.attempts.remove(&evict_key);
+                } else {
+                    return;
+                }
+            }
+        }
+        let entries = inner.attempts.entry(key.to_owned()).or_default();
+        if entries.len() <= (MAX_ATTEMPTS as usize).saturating_mul(2) {
+            entries.push(now);
+        }
     }
 
     /// Check whether `key` is currently locked out, without recording anything.
@@ -141,6 +163,10 @@ impl AuthRateLimiter {
         if inner.last_sweep.elapsed() < Duration::from_secs(SWEEP_INTERVAL_SECS) {
             return;
         }
+        Self::force_sweep(inner, now);
+    }
+
+    fn force_sweep(inner: &mut Inner, now: Instant) {
         inner.last_sweep = now;
 
         let lockout_dur = Duration::from_secs(LOCKOUT_SECS);

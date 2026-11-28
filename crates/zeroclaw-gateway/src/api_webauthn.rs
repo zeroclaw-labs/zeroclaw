@@ -17,13 +17,30 @@ use zeroclaw_runtime::security::webauthn::{
     RegistrationState, WebAuthnManager,
 };
 
+use std::time::{Duration, Instant};
+
+const WEBAUTHN_CHALLENGE_TTL: Duration = Duration::from_secs(300);
+const WEBAUTHN_MAX_PENDING: usize = 1024;
+
 /// Shared WebAuthn state for the gateway.
 pub struct WebAuthnState {
     pub manager: WebAuthnManager,
-    /// Pending registration states keyed by challenge.
-    pub pending_registrations: Mutex<HashMap<String, RegistrationState>>,
-    /// Pending authentication states keyed by challenge.
-    pub pending_authentications: Mutex<HashMap<String, AuthenticationState>>,
+    /// Pending registration states keyed by challenge with creation timestamp.
+    pub pending_registrations: Mutex<HashMap<String, (RegistrationState, Instant)>>,
+    /// Pending authentication states keyed by challenge with creation timestamp.
+    pub pending_authentications: Mutex<HashMap<String, (AuthenticationState, Instant)>>,
+}
+
+fn prune_and_cap_pending<T>(map: &mut HashMap<String, (T, Instant)>, now: Instant) {
+    map.retain(|_, (_, created)| now.duration_since(*created) < WEBAUTHN_CHALLENGE_TTL);
+    if map.len() >= WEBAUTHN_MAX_PENDING
+        && let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, (_, created))| *created)
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest_key);
+    }
 }
 
 // ── Request bodies ──────────────────────────────────────────────
@@ -86,10 +103,10 @@ pub async fn handle_register_start(
         .start_registration(&body.user_id, &body.user_name)
     {
         Ok((creation, reg_state)) => {
-            webauthn
-                .pending_registrations
-                .lock()
-                .insert(reg_state.challenge.clone(), reg_state);
+            let now = Instant::now();
+            let mut pending = webauthn.pending_registrations.lock();
+            prune_and_cap_pending(&mut pending, now);
+            pending.insert(reg_state.challenge.clone(), (reg_state, now));
             Json(serde_json::json!(creation)).into_response()
         }
         Err(e) => (
@@ -121,18 +138,21 @@ pub async fn handle_register_finish(
         }
     };
 
-    let reg_state = match webauthn
-        .pending_registrations
-        .lock()
-        .remove(&body.challenge)
-    {
-        Some(s) => s,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "No pending registration for this challenge"})),
-            )
-                .into_response();
+    let reg_state = {
+        let now = Instant::now();
+        let mut pending = webauthn.pending_registrations.lock();
+        pending.retain(|_, (_, created)| now.duration_since(*created) < WEBAUTHN_CHALLENGE_TTL);
+        match pending.remove(&body.challenge) {
+            Some((s, _)) => s,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(
+                        serde_json::json!({"error": "No pending registration for this challenge"}),
+                    ),
+                )
+                    .into_response();
+            }
         }
     };
 
@@ -177,10 +197,10 @@ pub async fn handle_auth_start(
 
     match webauthn.manager.start_authentication(&body.user_id) {
         Ok((request, auth_state)) => {
-            webauthn
-                .pending_authentications
-                .lock()
-                .insert(auth_state.challenge.clone(), auth_state);
+            let now = Instant::now();
+            let mut pending = webauthn.pending_authentications.lock();
+            prune_and_cap_pending(&mut pending, now);
+            pending.insert(auth_state.challenge.clone(), (auth_state, now));
             Json(serde_json::json!(request)).into_response()
         }
         Err(e) => (
@@ -212,18 +232,19 @@ pub async fn handle_auth_finish(
         }
     };
 
-    let auth_state = match webauthn
-        .pending_authentications
-        .lock()
-        .remove(&body.challenge)
-    {
-        Some(s) => s,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": "No pending authentication for this challenge"})),
-            )
-                .into_response();
+    let auth_state = {
+        let now = Instant::now();
+        let mut pending = webauthn.pending_authentications.lock();
+        pending.retain(|_, (_, created)| now.duration_since(*created) < WEBAUTHN_CHALLENGE_TTL);
+        match pending.remove(&body.challenge) {
+            Some((s, _)) => s,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "No pending authentication for this challenge"})),
+                )
+                    .into_response();
+            }
         }
     };
 
