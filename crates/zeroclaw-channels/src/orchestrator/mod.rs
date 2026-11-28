@@ -28664,10 +28664,15 @@ runtime_profile = "hinted"
 
         async fn chat(
             &self,
-            _request: zeroclaw_providers::ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
+            request: zeroclaw_providers::ChatRequest<'_>,
+            model: &str,
+            temperature: Option<f64>,
         ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            if let Some(verdict) =
+                answer_reply_intent_precheck_chat(self, &request, model, temperature).await
+            {
+                return verdict;
+            }
             if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 Ok(zeroclaw_providers::ChatResponse {
                     text: Some("Понял, запускаю инструмент".to_string()),
@@ -28749,10 +28754,15 @@ runtime_profile = "hinted"
 
         async fn chat(
             &self,
-            _request: zeroclaw_providers::ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
+            request: zeroclaw_providers::ChatRequest<'_>,
+            model: &str,
+            temperature: Option<f64>,
         ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            if let Some(verdict) =
+                answer_reply_intent_precheck_chat(self, &request, model, temperature).await
+            {
+                return verdict;
+            }
             if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 Ok(zeroclaw_providers::ChatResponse {
                     text: Some(format!(
@@ -29265,9 +29275,14 @@ BTC is currently around $65,000 based on latest tool output."#
         async fn chat_with_history(
             &self,
             messages: &[ChatMessage],
-            _model: &str,
-            _temperature: Option<f64>,
+            model: &str,
+            temperature: Option<f64>,
         ) -> anyhow::Result<String> {
+            if let Some(verdict) =
+                answer_reply_intent_precheck(self, messages, model, temperature).await
+            {
+                return verdict;
+            }
             let snapshot = messages
                 .iter()
                 .map(|m| (m.role.clone(), m.content.clone()))
@@ -29511,9 +29526,14 @@ BTC is currently around $65,000 based on latest tool output."#
         async fn chat_with_history(
             &self,
             messages: &[ChatMessage],
-            _model: &str,
-            _temperature: Option<f64>,
+            model: &str,
+            temperature: Option<f64>,
         ) -> anyhow::Result<String> {
+            if let Some(verdict) =
+                answer_reply_intent_precheck(self, messages, model, temperature).await
+            {
+                return verdict;
+            }
             let snapshot = messages
                 .iter()
                 .map(|m| (m.role.clone(), m.content.clone()))
@@ -29573,10 +29593,15 @@ BTC is currently around $65,000 based on latest tool output."#
 
         async fn chat_with_history(
             &self,
-            _messages: &[ChatMessage],
+            messages: &[ChatMessage],
             model: &str,
-            _temperature: Option<f64>,
+            temperature: Option<f64>,
         ) -> anyhow::Result<String> {
+            if let Some(verdict) =
+                answer_reply_intent_precheck(self, messages, model, temperature).await
+            {
+                return verdict;
+            }
             self.call_count.fetch_add(1, Ordering::SeqCst);
             self.models
                 .lock()
@@ -29628,10 +29653,15 @@ BTC is currently around $65,000 based on latest tool output."#
 
         async fn chat(
             &self,
-            _request: zeroclaw_providers::ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
+            request: zeroclaw_providers::ChatRequest<'_>,
+            model: &str,
+            temperature: Option<f64>,
         ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            if let Some(verdict) =
+                answer_reply_intent_precheck_chat(self, &request, model, temperature).await
+            {
+                return verdict;
+            }
             let call_index = self.call_count.fetch_add(1, Ordering::SeqCst);
             if call_index == 0 {
                 Ok(zeroclaw_providers::ChatResponse {
@@ -29677,6 +29707,48 @@ BTC is currently around $65,000 based on latest tool output."#
         fn alias(&self) -> &str {
             "ModelSwitchRequestProvider"
         }
+    }
+
+    /// A mock that overrides `chat_with_history` or `chat` counts each call as
+    /// an agent turn, so a reply-intent precheck arriving there would take a
+    /// scripted turn. Such mocks answer it first from their own
+    /// `chat_with_system`, the classifier path they script.
+    async fn answer_reply_intent_precheck(
+        provider: &dyn ModelProvider,
+        messages: &[ChatMessage],
+        model: &str,
+        temperature: Option<f64>,
+    ) -> Option<anyhow::Result<String>> {
+        let prompt = messages.iter().rfind(|m| m.role == "user").filter(|m| {
+            m.content
+                .starts_with("Decide whether the assistant should send any visible reply")
+        })?;
+        let system = messages
+            .iter()
+            .find(|m| m.role == "system")
+            .map(|m| m.content.as_str());
+        Some(
+            provider
+                .chat_with_system(system, &prompt.content, model, temperature)
+                .await,
+        )
+    }
+
+    /// [`answer_reply_intent_precheck`] for mocks that override `chat`.
+    async fn answer_reply_intent_precheck_chat(
+        provider: &dyn ModelProvider,
+        request: &zeroclaw_providers::ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+    ) -> Option<anyhow::Result<zeroclaw_providers::ChatResponse>> {
+        let verdict =
+            answer_reply_intent_precheck(provider, request.messages, model, temperature).await?;
+        Some(verdict.map(|text| zeroclaw_providers::ChatResponse {
+            text: Some(text),
+            tool_calls: Vec::new(),
+            usage: None,
+            reasoning_content: None,
+        }))
     }
 
     #[derive(Default)]
@@ -30605,10 +30677,15 @@ BTC is currently around $65,000 based on latest tool output."#
 
         async fn chat_with_history(
             &self,
-            _messages: &[ChatMessage],
-            _model: &str,
-            _temperature: Option<f64>,
+            messages: &[ChatMessage],
+            model: &str,
+            temperature: Option<f64>,
         ) -> anyhow::Result<String> {
+            if let Some(verdict) =
+                answer_reply_intent_precheck(self, messages, model, temperature).await
+            {
+                return verdict;
+            }
             self.declared.lock().unwrap().push(
                 zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION
                     .try_with(Clone::clone)
@@ -34923,9 +35000,14 @@ BTC is currently around $65,000 based on latest tool output."#
         async fn chat_with_history(
             &self,
             messages: &[ChatMessage],
-            _model: &str,
-            _temperature: Option<f64>,
+            model: &str,
+            temperature: Option<f64>,
         ) -> anyhow::Result<String> {
+            if let Some(verdict) =
+                answer_reply_intent_precheck(self, messages, model, temperature).await
+            {
+                return verdict;
+            }
             let snapshot = messages
                 .iter()
                 .map(|m| (m.role.clone(), m.content.clone()))
