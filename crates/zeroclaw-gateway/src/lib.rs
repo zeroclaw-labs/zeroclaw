@@ -6237,6 +6237,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gateway_boot_with_a_blank_oauth_endpoint_stays_unconfigured() {
+        use zeroclaw_api::attribution::Attributable;
+        use zeroclaw_config::schema::{AnthropicAuthMode, AnthropicModelProviderConfig};
+        let mut config = Config::default();
+        config.providers.models.anthropic.insert(
+            "subscription".into(),
+            AnthropicModelProviderConfig {
+                base: zeroclaw_config::schema::ModelProviderConfig {
+                    uri: Some("   ".into()),
+                    model: Some("claude-sonnet-4-6".into()),
+                    ..Default::default()
+                },
+                auth_mode: Some(AnthropicAuthMode::OAuth),
+                ..Default::default()
+            },
+        );
+        let state = initialize_gateway_boot_state(&config, "127.0.0.1:42617").await;
+        assert_eq!(state.model_provider.alias(), "unconfigured");
+        assert!(state.model.is_empty());
+        assert_eq!(
+            state
+                .fallback
+                .expect("rejected seed retained for reload diagnostics")
+                .model
+                .as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+    }
+
+    #[tokio::test]
     async fn gateway_boot_ignores_a_seed_fallback_that_is_not_auth_ready() {
         use zeroclaw_api::attribution::Attributable;
         use zeroclaw_config::providers::ModelProviderRef;

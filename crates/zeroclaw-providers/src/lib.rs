@@ -1570,6 +1570,7 @@ fn apply_factory_leaf_metadata(
 /// bypass its typed stored-profile implementation. Config loading records
 /// validation failures but continues, so every alias-aware construction path
 /// must preserve the schema's presence-based admission rules.
+/// This includes rejecting a present blank `uri` before normalization.
 fn reject_anthropic_oauth_config_conflicts(
     config: &zeroclaw_config::schema::Config,
     family: &str,
@@ -1593,6 +1594,13 @@ fn reject_anthropic_oauth_config_conflicts(
     if entry.base.kind.is_some() {
         anyhow::bail!(
             "providers.models.anthropic.{alias}: auth_mode = \"oauth\" must not be combined with kind"
+        );
+    }
+    if !zeroclaw_config::schema::AnthropicModelProviderConfig::has_official_oauth_endpoint(
+        entry.base.uri.as_deref(),
+    ) {
+        anyhow::bail!(
+            "providers.models.anthropic.{alias}: auth_mode = \"oauth\" requires the official https://api.anthropic.com endpoint"
         );
     }
     Ok(())
@@ -4416,6 +4424,123 @@ mod tests {
             error.to_string().contains("must not be combined with kind"),
             "unexpected construction error: {error}"
         );
+    }
+
+    #[test]
+    fn alias_construction_rejects_blank_anthropic_oauth_endpoints_before_normalization() {
+        use zeroclaw_config::schema::{
+            AnthropicAuthMode, AnthropicModelProviderConfig, Config, ModelProviderConfig,
+        };
+        for uri in [
+            Some(""),
+            Some("   "),
+            None,
+            Some(" https://api.anthropic.com "),
+        ] {
+            let mut config = Config::default();
+            config.providers.models.anthropic.insert(
+                "subscription".into(),
+                AnthropicModelProviderConfig {
+                    base: ModelProviderConfig {
+                        uri: uri.map(str::to_string),
+                        ..Default::default()
+                    },
+                    auth_mode: Some(AnthropicAuthMode::OAuth),
+                    ..Default::default()
+                },
+            );
+            let result = create_model_provider_from_ref(&config, "anthropic.subscription");
+            if uri.is_some_and(|value| value.trim().is_empty()) {
+                let error = result
+                    .err()
+                    .expect("a present blank OAuth endpoint must be rejected");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("official https://api.anthropic.com"),
+                    "{error}"
+                );
+            } else {
+                assert!(
+                    result.is_ok(),
+                    "an omitted or full official endpoint must remain valid"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_chain_rejects_blank_anthropic_oauth_endpoint() {
+        use zeroclaw_config::schema::{
+            AnthropicAuthMode, AnthropicModelProviderConfig, Config, ModelProviderConfig,
+            OpenAIModelProviderConfig,
+        };
+        let mut config = Config::default();
+        config.providers.models.openai.insert(
+            "primary".into(),
+            OpenAIModelProviderConfig {
+                base: ModelProviderConfig {
+                    api_key: Some("synthetic-primary-key".into()),
+                    model: Some("gpt-4o".into()),
+                    fallback: vec![zeroclaw_config::providers::ModelProviderRef::new(
+                        "anthropic.subscription",
+                    )],
+                    ..Default::default()
+                },
+            },
+        );
+        config.providers.models.anthropic.insert(
+            "subscription".into(),
+            AnthropicModelProviderConfig {
+                base: ModelProviderConfig {
+                    uri: Some("   ".into()),
+                    model: Some("claude-sonnet-4-6".into()),
+                    ..Default::default()
+                },
+                auth_mode: Some(AnthropicAuthMode::OAuth),
+                ..Default::default()
+            },
+        );
+        let error = create_resilient_model_provider_for_alias(
+            &config,
+            "openai",
+            "primary",
+            Some("synthetic-primary-key"),
+            None,
+            &zeroclaw_config::schema::ReliabilityConfig::default(),
+            &ModelProviderRuntimeOptions::default(),
+        )
+        .err()
+        .expect("an invalid fallback must abort construction");
+        let message = format!("{error:#}");
+        assert!(message.contains("failed to build"), "{message}");
+        assert!(
+            message.contains("official https://api.anthropic.com"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn legacy_anthropic_alias_keeps_blank_and_custom_uri_behavior() {
+        use zeroclaw_config::schema::{AnthropicModelProviderConfig, Config, ModelProviderConfig};
+        for uri in ["", "https://anthropic-proxy.example/v1"] {
+            let mut config = Config::default();
+            config.providers.models.anthropic.insert(
+                "legacy".into(),
+                AnthropicModelProviderConfig {
+                    base: ModelProviderConfig {
+                        uri: Some(uri.into()),
+                        api_key: Some("synthetic-key".into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            assert!(
+                create_model_provider_from_ref(&config, "anthropic.legacy").is_ok(),
+                "legacy endpoint {uri:?}"
+            );
+        }
     }
 
     #[test]
