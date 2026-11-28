@@ -19,6 +19,7 @@
 // Migration: values with the legacy `enc:` prefix (XOR cipher) are decrypted
 // using the old algorithm for backward compatibility. New encryptions always
 // produce `enc2:` (ChaCha20-Poly1305).
+// Key creation verifies the parent directory before publishing any key bytes.
 
 use anyhow::{Context, Result};
 use chacha20poly1305::aead::{Aead, Generate, KeyInit};
@@ -52,6 +53,106 @@ const KEYED_DIGEST_DOMAIN: &[u8] = b"zeroclaw.secret-store.keyed-digest.v1\0";
 const KEYED_DIGEST_SUBKEY_INFO: &[u8] = b"zeroclaw.secret-store.keyed-digest-subkey.v1";
 
 const ONEPASSWORD_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Prepare the parent shared by `.secret_key` and the auth-profile store.
+///
+/// On Unix, the directory must belong to the running user. Group/other write
+/// access is removed and verified on the opened directory; sticky shared
+/// directories are refused unchanged. Read/search access is preserved for
+/// operator-managed service layouts. Missing directories are created `0700`.
+/// Non-Unix platforms only create missing directories.
+///
+/// ACLs and ancestor permissions are not evaluated. Operator-selected symlinks
+/// are resolved, but later pathname operations cannot prevent a principal with
+/// write access to an ancestor from replacing or retargeting the directory.
+pub fn ensure_credential_store_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no preconditions and does not mutate process state.
+        let euid = unsafe { libc::geteuid() };
+        ensure_credential_store_dir_with(dir, euid, |file, mode| {
+            file.set_permissions(fs::Permissions::from_mode(mode))
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create credential directory {}", dir.display()))
+    }
+}
+
+#[cfg(unix)]
+fn ensure_credential_store_dir_with(
+    dir: &Path,
+    euid: u32,
+    tighten: impl FnOnce(&fs::File, u32) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    crate::schema::create_owner_only_dir(dir)
+        .with_context(|| format!("Failed to create credential directory {}", dir.display()))?;
+    let resolved = fs::canonicalize(dir)
+        .with_context(|| format!("Failed to resolve credential directory {}", dir.display()))?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&resolved)
+        .with_context(|| {
+            format!(
+                "Failed to open credential directory {} (must be a directory)",
+                dir.display()
+            )
+        })?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("Failed to inspect credential directory {}", dir.display()))?;
+    anyhow::ensure!(
+        metadata.is_dir(),
+        "Credential path {} is not a directory",
+        dir.display()
+    );
+    anyhow::ensure!(
+        metadata.uid() == euid,
+        "Credential directory {} is owned by uid {}, not effective uid {euid}",
+        dir.display(),
+        metadata.uid()
+    );
+    let mode = metadata.mode() & 0o7777;
+    if mode & 0o022 != 0 {
+        anyhow::ensure!(
+            mode & 0o1000 == 0,
+            "Credential directory {} is sticky and shared-writable (mode {mode:o}); refusing to change it",
+            dir.display()
+        );
+        tighten(&file, mode & !0o022)
+            .with_context(|| format!("Failed to tighten credential directory {}", dir.display()))?;
+        let verified = file
+            .metadata()
+            .with_context(|| format!("Failed to verify credential directory {}", dir.display()))?;
+        anyhow::ensure!(
+            verified.uid() == euid,
+            "Credential directory {} changed owner after tightening",
+            dir.display()
+        );
+        anyhow::ensure!(
+            verified.mode() & 0o022 == 0,
+            "Credential directory {} is still writable by group or others after tightening (mode {:o})",
+            dir.display(),
+            verified.mode() & 0o7777
+        );
+    }
+    Ok(())
+}
 
 /// Maps a backend to its provisioning lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -713,7 +814,7 @@ where
     F: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 {
     if let Some(parent) = key_path.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_credential_store_dir(parent)?;
     }
     if is_symlink_like(key_path) {
         anyhow::bail!("Key file path is a symlink — refusing to write");
@@ -1020,6 +1121,163 @@ mod tests {
     #[cfg(unix)]
     use std::ffi::OsString;
     use tempfile::TempDir;
+
+    #[test]
+    fn credential_dir_preflight_creates_missing_dir() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("credentials");
+        ensure_credential_store_dir(&dir).unwrap();
+        assert!(dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    mod credential_directory {
+        use super::*;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        fn set_mode(path: &Path, mode: u32) {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        fn mode(path: &Path) -> u32 {
+            fs::metadata(path).unwrap().mode() & 0o7777
+        }
+
+        #[test]
+        fn credential_dir_preflight_removes_group_and_other_write() {
+            for original in [0o777, 0o775] {
+                let tmp = TempDir::new().unwrap();
+                set_mode(tmp.path(), original);
+                ensure_credential_store_dir(tmp.path()).unwrap();
+                assert_eq!(mode(tmp.path()), 0o755);
+            }
+        }
+
+        #[test]
+        fn credential_dir_preflight_preserves_group_read_without_chmod() {
+            for original in [0o700, 0o750, 0o755] {
+                let tmp = TempDir::new().unwrap();
+                set_mode(tmp.path(), original);
+                let uid = fs::metadata(tmp.path()).unwrap().uid();
+                ensure_credential_store_dir_with(tmp.path(), uid, |_, _| {
+                    panic!("safe directories must not be chmodded")
+                })
+                .unwrap();
+                assert_eq!(mode(tmp.path()), original);
+            }
+        }
+
+        #[test]
+        fn credential_dir_preflight_rejects_foreign_owner_before_mutation() {
+            let tmp = TempDir::new().unwrap();
+            set_mode(tmp.path(), 0o777);
+            let uid = fs::metadata(tmp.path()).unwrap().uid();
+            let error =
+                ensure_credential_store_dir_with(tmp.path(), uid.wrapping_add(1), |_, _| {
+                    panic!("must reject ownership before chmod")
+                })
+                .unwrap_err();
+            assert!(error.to_string().contains("owned by uid"));
+            assert_eq!(mode(tmp.path()), 0o777);
+        }
+
+        #[test]
+        fn credential_dir_preflight_propagates_tightening_failure() {
+            let tmp = TempDir::new().unwrap();
+            set_mode(tmp.path(), 0o777);
+            let uid = fs::metadata(tmp.path()).unwrap().uid();
+            let error = ensure_credential_store_dir_with(tmp.path(), uid, |_, _| {
+                Err(std::io::Error::other("synthetic chmod failure"))
+            })
+            .unwrap_err();
+            assert!(format!("{error:#}").contains("synthetic chmod failure"));
+            assert_eq!(mode(tmp.path()), 0o777);
+        }
+
+        #[test]
+        fn credential_dir_preflight_rejects_bits_that_survive_tightening() {
+            let tmp = TempDir::new().unwrap();
+            set_mode(tmp.path(), 0o777);
+            let uid = fs::metadata(tmp.path()).unwrap().uid();
+            let error =
+                ensure_credential_store_dir_with(tmp.path(), uid, |_, _| Ok(())).unwrap_err();
+            assert!(error.to_string().contains("still writable"));
+        }
+
+        #[test]
+        fn credential_dir_preflight_refuses_sticky_shared_dir_without_chmod() {
+            let tmp = TempDir::new().unwrap();
+            set_mode(tmp.path(), 0o1777);
+            let uid = fs::metadata(tmp.path()).unwrap().uid();
+            let error = ensure_credential_store_dir_with(tmp.path(), uid, |_, _| {
+                panic!("sticky shared directory must remain unchanged")
+            })
+            .unwrap_err();
+            assert!(error.to_string().contains("sticky"));
+            assert_eq!(mode(tmp.path()), 0o1777);
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn credential_dir_preflight_accepts_symlinked_root_and_checks_target() {
+            let tmp = TempDir::new().unwrap();
+            let target = tmp.path().join("target");
+            fs::create_dir(&target).unwrap();
+            let link = tmp.path().join("link");
+            symlink(&target, &link).unwrap();
+            set_mode(&target, 0o777);
+            ensure_credential_store_dir(&link).unwrap();
+            assert_eq!(mode(&target), 0o755);
+            set_mode(&target, 0o1777);
+            assert!(ensure_credential_store_dir(&link).is_err());
+            assert_eq!(mode(&target), 0o1777);
+        }
+
+        #[test]
+        fn credential_dir_preflight_rejects_non_directory() {
+            let tmp = TempDir::new().unwrap();
+            let path = tmp.path().join("file");
+            fs::write(&path, b"fixture").unwrap();
+            assert!(ensure_credential_store_dir(&path).is_err());
+            assert_eq!(fs::read(path).unwrap(), b"fixture");
+        }
+
+        #[test]
+        fn key_creation_fails_closed_in_refused_dir_without_key_or_temp() {
+            let tmp = TempDir::new().unwrap();
+            set_mode(tmp.path(), 0o1777);
+            let error = SecretStore::new(tmp.path(), true)
+                .encrypt("synthetic-token")
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("sticky"));
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+            assert_eq!(mode(tmp.path()), 0o1777);
+        }
+
+        #[test]
+        fn key_creation_tightens_writable_parent_then_reuses_existing_key() {
+            let tmp = TempDir::new().unwrap();
+            set_mode(tmp.path(), 0o777);
+            let store = SecretStore::new(tmp.path(), true);
+            let encrypted = store.encrypt("first").unwrap();
+            let key_path = tmp.path().join(".secret_key");
+            let key = fs::read(&key_path).unwrap();
+            assert_eq!(mode(tmp.path()), 0o755);
+            assert_eq!(mode(&key_path), 0o600);
+            let second = store.encrypt("second").unwrap();
+            assert_eq!(fs::read(key_path).unwrap(), key);
+            assert_eq!(store.decrypt(&encrypted).unwrap(), "first");
+            assert_eq!(store.decrypt(&second).unwrap(), "second");
+        }
+    }
 
     #[cfg(unix)]
     struct EnvValueGuard {

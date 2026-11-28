@@ -2100,6 +2100,21 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn get_profile_by_name_refuses_unsafe_state_dir_before_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let auth = AuthService::new(temp.path(), true);
+        let error = auth
+            .get_profile_by_name("anthropic", "work")
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("sticky"));
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
     #[tokio::test]
     async fn email_oauth_refresh_retries_transient_failure() {
         let attempts = Arc::new(AtomicUsize::new(0));
