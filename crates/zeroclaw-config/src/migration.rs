@@ -2028,18 +2028,21 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
     let backup_path = parent.join(format!("{file_name}.backup"));
     let temp_path = parent.join(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
 
-    // 1. Write migrated content to temp + fsync.
+    // 1. Write migrated content to temp with owner-only permissions + fsync.
     {
-        let mut temp = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp_path)
-            .with_context(|| {
-                format!(
-                    "failed to create temporary migrated config at {}",
-                    temp_path.display()
-                )
-            })?;
+        let mut temp_opts = std::fs::OpenOptions::new();
+        temp_opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            temp_opts.mode(0o600);
+        }
+        let mut temp = temp_opts.open(&temp_path).with_context(|| {
+            format!(
+                "failed to create temporary migrated config at {}",
+                temp_path.display()
+            )
+        })?;
         std::io::Write::write_all(&mut temp, migrated.as_bytes()).with_context(|| {
             format!(
                 "failed to write migrated config to {}",
@@ -2062,6 +2065,11 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
             temp_path.display().to_string(),
         )
     })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&backup_path, std::fs::Permissions::from_mode(0o600));
+    }
 
     // 3. Atomic rename. On failure, restore from backup so the operator
     //    never observes a partial write.
