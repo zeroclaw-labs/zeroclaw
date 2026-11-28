@@ -226,12 +226,17 @@ export default function Canvas() {
     }
 
     if (currentFrame.content_type === 'html') {
-      // Scripts allowed inside opaque-origin sandbox, with strict CSP blocking
-      // outbound/local network fetches, WebSockets, plugins, and base-URI overrides.
-      if (/<head\b[^>]*>/i.test(currentFrame.content)) {
-        return currentFrame.content.replace(/<head\b[^>]*>/i, (m) => `${m}${htmlFrameCsp}`);
-      }
-      return `<!DOCTYPE html><html><head>${htmlFrameCsp}</head><body>${currentFrame.content}</body></html>`;
+      // Build the policy-bearing document under application control so the CSP
+      // <meta> is ALWAYS parsed first in <head> before any supplied HTML bytes
+      // are processed (CSP §3.3). Do not regex-search for `<head>` inside
+      // untrusted HTML, which could be spoofed inside comments/scripts or
+      // preceded by early resource-fetching elements.
+      const stripped = currentFrame.content
+        .replace(/<!DOCTYPE[^>]*>/gi, '')
+        .replace(/<\/?html\b[^>]*>/gi, '')
+        .replace(/<\/?head\b[^>]*>/gi, '')
+        .replace(/<\/?body\b[^>]*>/gi, '');
+      return `<!DOCTYPE html><html><head>${htmlFrameCsp}</head><body>${stripped}</body></html>`;
     }
 
     // Unrecognised content_type — render inert rather than defaulting to
