@@ -89,6 +89,8 @@ Alibaba's enterprise messenger.
 
 Build with `channel-lark` for either Lark or Feishu. The root `channel-feishu` feature is an alias for `channel-lark`; runtime selection still happens through `use_feishu = true`.
 
+Quickstart asks for the app's `app_id` and `app_secret` before it stages the alias, and offers `use_feishu` so a Feishu (China) app is pointed at `open.feishu.cn` instead of the international `open.larksuite.com` endpoint.
+
 ## QQ
 
 Tencent's consumer messenger. Bot API access requires developer registration; `[channels.qq.<alias>]` takes the console's `app_id` and `app_secret`.
