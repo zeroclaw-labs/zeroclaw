@@ -5443,28 +5443,40 @@ async fn handle_gmail_push_webhook(
         );
     }
 
-    // Authenticate the webhook request using a shared secret.
-    let secret = gmail_push.config.webhook_secret.clone();
-    if !secret.is_empty() {
-        let provided = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|auth| auth.strip_prefix("Bearer "))
-            .unwrap_or("");
+    // Authenticate the webhook request using a shared secret (fail closed when unconfigured).
+    let secret = gmail_push.config.webhook_secret.trim().to_string();
+    if secret.is_empty() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({"channel": "gmail_push"})),
+            "webhook: rejected because webhook_secret is not configured"
+        );
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "Gmail push webhook_secret is not configured"})),
+        );
+    }
 
-        if !gmail_bearer_matches(provided, &secret) {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"channel": "gmail_push"})),
-                "webhook: unauthorized request"
-            );
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({"error": "Unauthorized"})),
-            );
-        }
+    let provided = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|auth| auth.strip_prefix("Bearer "))
+        .unwrap_or("");
+
+    if !gmail_bearer_matches(provided, &secret) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"channel": "gmail_push"})),
+            "webhook: unauthorized request"
+        );
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "Unauthorized"})),
+        );
     }
 
     let body_str = String::from_utf8_lossy(&body);
@@ -5567,8 +5579,17 @@ fn require_gateway_admin_token(
 async fn handle_admin_shutdown(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    require_localhost(&peer)?;
+    let trust_forwarded = state.config.read().gateway.trust_forwarded_headers;
+    if !request_is_local(Some(peer), &headers, trust_forwarded) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Admin endpoints are restricted to localhost"
+            })),
+        ));
+    }
     ::zeroclaw_log::record!(
         INFO,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
@@ -5629,12 +5650,19 @@ async fn handle_admin_reload(
     // unless the operator opted in via `gateway.allow_remote_admin`, and even
     // then must pass pairing auth — which requires pairing to be enabled, so
     // opting in without pairing is rejected rather than left unauthenticated.
-    let allow_remote = state.config.read().gateway.allow_remote_admin;
+    let (allow_remote, trust_forwarded) = {
+        let cfg = state.config.read();
+        (
+            cfg.gateway.allow_remote_admin,
+            cfg.gateway.trust_forwarded_headers,
+        )
+    };
     // Source pairing status from the guard `require_auth` consults, not the
     // raw config field, so the gate's `RequireAuth` decision can never
     // diverge from what `require_auth` will actually enforce.
     let require_pairing = state.pairing.require_pairing();
-    match admin_reload_gate(peer.ip().is_loopback(), allow_remote, require_pairing) {
+    let is_local = request_is_local(Some(peer), &headers, trust_forwarded);
+    match admin_reload_gate(is_local, allow_remote, require_pairing) {
         AdminReloadGate::Allow => {}
         AdminReloadGate::RequireAuth => api::require_auth(&state, &headers)?,
         AdminReloadGate::Forbidden => {
