@@ -1948,12 +1948,19 @@ mod tests {
 
     #[tokio::test]
     async fn pinned_upload_client_connects_directly_via_pinned_address() {
-        use axum::{Router, routing::put};
-        let app = Router::new().route("/upload", put(|| async { "uploaded" }));
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = zeroclaw_spawn::spawn!(async move {
-            let _ = axum::serve(listener, app).await;
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let response =
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nuploaded";
+                let _ = stream.write_all(response).await;
+                let _ = stream.shutdown().await;
+            }
         });
 
         let disabled_proxy = zeroclaw_config::schema::ProxyConfig::default();

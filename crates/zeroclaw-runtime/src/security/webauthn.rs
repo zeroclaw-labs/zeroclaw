@@ -1490,7 +1490,7 @@ mod tests {
             credential_id: id.to_string(),
             public_key: URL_SAFE_NO_PAD.encode([0x04u8; 65]),
             sign_count: 0,
-            label: None,
+            label: "test-key".to_string(),
             registered_at: "2026-11-28T00:00:00Z".to_string(),
             algorithm: COSE_ALG_ES256,
             user_id: user.to_string(),
