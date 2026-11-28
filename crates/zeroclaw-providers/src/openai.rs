@@ -665,15 +665,6 @@ impl ModelProvider for OpenAiModelProvider {
         Ok(result)
     }
 
-    fn capabilities(&self) -> ProviderCapabilities {
-        ProviderCapabilities {
-            native_tool_calling: true,
-            vision: true,
-            prompt_caching: false,
-            extended_thinking: false,
-        }
-    }
-
     fn supports_native_tools(&self) -> bool {
         true
     }
