@@ -2887,12 +2887,66 @@ async fn normalize_data_uri(
     Ok(format!("data:{mime};base64,{}", STANDARD.encode(decoded)))
 }
 
+const MULTIMODAL_REMOTE_PROXY_SERVICE_KEY: &str = "tool.http_request";
+const MULTIMODAL_PROXY_PINNING_ERROR: &str = "remote image fetch cannot use a configured runtime proxy while enforcing validated DNS pinning; disable proxy for this service or disable multimodal.allow_remote_fetch";
+
+fn build_pinned_remote_image_client(
+    source: &str,
+    host: &str,
+    resolved_addrs: &[std::net::SocketAddr],
+    proxy_config: &zeroclaw_config::schema::ProxyConfig,
+) -> Result<Client, MultimodalError> {
+    if proxy_config.should_apply_to_service(MULTIMODAL_REMOTE_PROXY_SERVICE_KEY) {
+        return Err(MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: MULTIMODAL_PROXY_PINNING_ERROR.to_string(),
+        });
+    }
+
+    if let Some(variable) = zeroclaw_config::schema::environment_proxy_for_url(source) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"proxy_variable": variable})),
+            "multimodal: environment proxy ignored to preserve validated DNS pin"
+        );
+    }
+
+    // Select direct transport explicitly (`.no_proxy()`) so reqwest never routes
+    // past the validated DNS pin through an independently resolving proxy.
+    let builder = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none());
+    let builder = if host.parse::<std::net::IpAddr>().is_ok() {
+        builder
+    } else {
+        builder.resolve_to_addrs(host, resolved_addrs)
+    };
+    builder
+        .build()
+        .map_err(|error| MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("failed to build pinned HTTP client: {error}"),
+        })
+}
+
 async fn normalize_remote_image(
     source: &str,
     max_bytes: usize,
     _remote_client: &Client,
     remaining_budget: &mut u64,
 ) -> anyhow::Result<String> {
+    let proxy_config = zeroclaw_config::schema::runtime_proxy_config();
+    if proxy_config.should_apply_to_service(MULTIMODAL_REMOTE_PROXY_SERVICE_KEY) {
+        return Err(MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: MULTIMODAL_PROXY_PINNING_ERROR.to_string(),
+        }
+        .into());
+    }
     let parsed =
         reqwest::Url::parse(source).map_err(|error| MultimodalError::RemoteFetchFailed {
             input: source.to_string(),
@@ -2950,18 +3004,8 @@ async fn normalize_remote_image(
         },
     )?;
 
-    // Pin resolved public addresses and disable redirects so a remote image URL
-    // cannot rebind or redirect to loopback, private networks, or cloud metadata.
-    let pinned_client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(host, &resolved_addrs)
-        .build()
-        .map_err(|error| MultimodalError::RemoteFetchFailed {
-            input: source.to_string(),
-            reason: format!("failed to build pinned HTTP client: {error}"),
-        })?;
+    let pinned_client =
+        build_pinned_remote_image_client(source, host, &resolved_addrs, &proxy_config)?;
 
     let mut response = pinned_client.get(source).send().await.map_err(|error| {
         MultimodalError::RemoteFetchFailed {
@@ -12906,5 +12950,54 @@ mod tests {
 
         assert_eq!(prepared.messages[2].content, "thanks");
         assert!(prepared.messages[4].content.contains("data:image"));
+    }
+
+    #[test]
+    fn pinned_remote_image_client_rejects_conflicting_runtime_proxy() {
+        let proxy = zeroclaw_config::schema::ProxyConfig {
+            enabled: true,
+            http_proxy: Some("http://127.0.0.1:8888".into()),
+            scope: zeroclaw_config::schema::ProxyScope::Zeroclaw,
+            ..Default::default()
+        };
+        let addr: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let err = build_pinned_remote_image_client(
+            "https://example.com/img.png",
+            "example.com",
+            &[addr],
+            &proxy,
+        )
+        .expect_err("configured runtime proxy must be refused to preserve DNS pin");
+        assert!(err.to_string().contains("DNS pinning"));
+    }
+
+    #[tokio::test]
+    async fn pinned_remote_image_client_uses_direct_transport_ignoring_system_proxy() {
+        use axum::{Router, routing::get};
+        let app = Router::new().route("/img.png", get(|| async { "direct-ok" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let disabled_proxy = zeroclaw_config::schema::ProxyConfig::default();
+        let client = build_pinned_remote_image_client(
+            "http://example.invalid/img.png",
+            "example.invalid",
+            &[addr],
+            &disabled_proxy,
+        )
+        .unwrap();
+        let body = client
+            .get(format!("http://example.invalid:{}/img.png", addr.port()))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "direct-ok");
+        server.abort();
     }
 }

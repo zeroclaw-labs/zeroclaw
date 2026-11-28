@@ -164,6 +164,40 @@ impl LinkedInClient {
         )
     }
 
+    fn build_pinned_upload_client(
+        upload_url: &str,
+        upload_host: &str,
+        upload_addrs: &[std::net::SocketAddr],
+        proxy_config: &zeroclaw_config::schema::ProxyConfig,
+    ) -> anyhow::Result<reqwest::Client> {
+        if proxy_config.should_apply_to_service("tool.linkedin") {
+            anyhow::bail!(
+                "LinkedIn media upload cannot use a configured runtime proxy for tool.linkedin while enforcing validated DNS pinning"
+            );
+        }
+        if let Some(variable) = zeroclaw_config::schema::environment_proxy_for_url(upload_url) {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({"proxy_variable": variable})),
+                "linkedin_client: environment proxy ignored to preserve validated DNS pin"
+            );
+        }
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(
+                LINKEDIN_REQUEST_TIMEOUT_SECS,
+            ))
+            .connect_timeout(std::time::Duration::from_secs(
+                LINKEDIN_CONNECT_TIMEOUT_SECS,
+            ))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(upload_host, upload_addrs)
+            .build()
+            .context("Failed to build pinned LinkedIn upload HTTP client")
+    }
+
     fn api_headers(&self, token: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
         let bearer = format!("Bearer {}", token);
@@ -691,17 +725,13 @@ impl LinkedInClient {
         zeroclaw_infra::net_guard::validate_resolved_ips_are_public(upload_host, &upload_ips, &[])
             .context("LinkedIn uploadUrl resolved to a non-public address")?;
 
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(
-                LINKEDIN_REQUEST_TIMEOUT_SECS,
-            ))
-            .connect_timeout(std::time::Duration::from_secs(
-                LINKEDIN_CONNECT_TIMEOUT_SECS,
-            ))
-            .redirect(reqwest::redirect::Policy::none())
-            .resolve_to_addrs(upload_host, &upload_addrs)
-            .build()
-            .context("Failed to build pinned LinkedIn upload HTTP client")?;
+        let proxy_config = zeroclaw_config::schema::runtime_proxy_config();
+        let client = Self::build_pinned_upload_client(
+            &upload_url,
+            upload_host,
+            &upload_addrs,
+            &proxy_config,
+        )?;
         let mut upload_headers = HeaderMap::new();
         upload_headers.insert(
             reqwest::header::AUTHORIZATION,
@@ -1895,5 +1925,57 @@ mod tests {
         assert_eq!(config.providers[3], "flux");
         assert!(config.fallback_card);
         assert!(!config.enabled);
+    }
+
+    #[test]
+    fn pinned_upload_client_rejects_conflicting_runtime_proxy() {
+        let proxy = zeroclaw_config::schema::ProxyConfig {
+            enabled: true,
+            https_proxy: Some("http://127.0.0.1:8888".into()),
+            scope: zeroclaw_config::schema::ProxyScope::Zeroclaw,
+            ..Default::default()
+        };
+        let addr: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let err = LinkedInClient::build_pinned_upload_client(
+            "https://api.linkedin.com/mediaUpload/x",
+            "api.linkedin.com",
+            &[addr],
+            &proxy,
+        )
+        .expect_err("configured runtime proxy must be refused to preserve DNS pin");
+        assert!(err.to_string().contains("DNS pinning"));
+    }
+
+    #[tokio::test]
+    async fn pinned_upload_client_connects_directly_via_pinned_address() {
+        use axum::{Router, routing::put};
+        let app = Router::new().route("/upload", put(|| async { "uploaded" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let disabled_proxy = zeroclaw_config::schema::ProxyConfig::default();
+        let client = LinkedInClient::build_pinned_upload_client(
+            "http://media.linkedin.invalid/upload",
+            "media.linkedin.invalid",
+            &[addr],
+            &disabled_proxy,
+        )
+        .unwrap();
+        let body = client
+            .put(format!(
+                "http://media.linkedin.invalid:{}/upload",
+                addr.port()
+            ))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "uploaded");
+        server.abort();
     }
 }
