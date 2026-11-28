@@ -505,6 +505,7 @@ fn picker_items_for(
         // `<section>.<alias>` (operator-named keys, no closed kind set).
         Section::PeerGroups
         | Section::DecisionModels
+        | Section::ExternalBots
         | Section::Cron
         | Section::McpServers
         | Section::McpBundles
@@ -979,6 +980,7 @@ async fn select_section(
         Section::Agents
         | Section::PeerGroups
         | Section::DecisionModels
+        | Section::ExternalBots
         | Section::Cron
         | Section::McpServers
         | Section::McpBundles
