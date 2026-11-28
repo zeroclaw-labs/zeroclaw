@@ -47,12 +47,18 @@ struct LoadedPlugin {
 #[derive(Clone)]
 pub struct AdmittedComponent {
     bytes: Arc<[u8]>,
+    #[cfg(all(feature = "plugins-wasmtime", not(feature = "plugins-wasm-cranelift")))]
+    signature_verified: bool,
 }
 
 impl AdmittedComponent {
-    fn new(bytes: Vec<u8>) -> Self {
+    fn new(bytes: Vec<u8>, signature_verified: bool) -> Self {
+        #[cfg(not(all(feature = "plugins-wasmtime", not(feature = "plugins-wasm-cranelift"))))]
+        let _ = signature_verified;
         Self {
             bytes: Arc::from(bytes),
+            #[cfg(all(feature = "plugins-wasmtime", not(feature = "plugins-wasm-cranelift")))]
+            signature_verified,
         }
     }
 
@@ -60,12 +66,17 @@ impl AdmittedComponent {
         &self.bytes
     }
 
+    #[cfg(all(feature = "plugins-wasmtime", not(feature = "plugins-wasm-cranelift")))]
+    pub(crate) fn is_signature_verified(&self) -> bool {
+        self.signature_verified
+    }
+
     // Gated exactly like its callers: every use lives in a `tests` module
     // inside a `plugins-wasmtime` module, so under default features the
     // helper would otherwise be dead code and fail the deny-warnings check.
     #[cfg(all(test, feature = "plugins-wasmtime"))]
     pub(crate) fn test_component(bytes: &[u8]) -> Self {
-        Self::new(bytes.to_vec())
+        Self::new(bytes.to_vec(), false)
     }
 }
 
@@ -347,7 +358,7 @@ impl PluginHost {
                     // Verify the manifest, then retain the executable bytes that
                     // match its declared package policy.
                     match self.verify_plugin_signature(&manifest.name, &manifest_toml, &manifest) {
-                        Ok(()) => {
+                        Ok(signature_verified) => {
                             if let Err(e) = validate_manifest_config(&manifest) {
                                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"plugin": path.display().to_string(), "error": format!("{}", e)})), "skipping plugin due to invalid config schema");
                                 continue;
@@ -375,8 +386,12 @@ impl PluginHost {
                             }
                             #[cfg(all(test, unix))]
                             discovery_step(DiscoveryStep::BeforeComponentAdmission);
-                            let component = match admit_component(&path, &manifest, &manifest_toml)
-                            {
+                            let component = match admit_component(
+                                &path,
+                                &manifest,
+                                &manifest_toml,
+                                signature_verified,
+                            ) {
                                 Ok(component) => component,
                                 Err(e) => {
                                     ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"plugin": path.display().to_string(), "error": format!("{}", e)})), "skipping plugin due to executable artifact admission failure");
@@ -418,13 +433,16 @@ impl PluginHost {
     }
 
     /// Verify a plugin's signature against configured policy.
+    /// Returns `Ok(true)` only when the manifest signature verified against a
+    /// trusted publisher key AND `wasm_sha256` is present on any WASM payload
+    /// (the prerequisite for admitting precompiled `.cwasm` artifacts).
     fn verify_plugin_signature(
         &self,
         name: &str,
         manifest_toml: &str,
         manifest: &PluginManifest,
-    ) -> Result<(), PluginError> {
-        signature::enforce_signature_policy(
+    ) -> Result<bool, PluginError> {
+        let verification = signature::enforce_signature_policy(
             name,
             manifest_toml,
             manifest.signature.as_deref(),
@@ -438,7 +456,8 @@ impl PluginHost {
         {
             return Err(PluginError::PayloadDigestRequired(name.to_string()));
         }
-        Ok(())
+        let trusted_payload = verification.is_valid() && manifest.wasm_sha256.is_some();
+        Ok(trusted_payload)
     }
 
     /// List all discovered plugins.
@@ -588,9 +607,10 @@ impl PluginHost {
             }
             AdmissionTarget::NewPackage | AdmissionTarget::Replacement(_) => {}
         }
-        self.verify_plugin_signature(&manifest.name, &manifest_toml, &manifest)?;
+        let signature_verified =
+            self.verify_plugin_signature(&manifest.name, &manifest_toml, &manifest)?;
         validate_manifest_config(&manifest)?;
-        let component = admit_component_in(dir, &manifest)?;
+        let component = admit_component_in(dir, &manifest, signature_verified)?;
         Ok((manifest, manifest_toml, component))
     }
 
@@ -1744,7 +1764,8 @@ impl PluginHost {
         if !same_manifest {
             return Err(changed());
         }
-        let component = admit_component_in(&claimed, &loaded.manifest).map_err(|_| changed())?;
+        let component =
+            admit_component_in(&claimed, &loaded.manifest, false).map_err(|_| changed())?;
         if component.as_ref().map(AdmittedComponent::bytes)
             != loaded.component.as_ref().map(AdmittedComponent::bytes)
         {
@@ -1979,6 +2000,7 @@ fn admit_component(
     plugin_dir: &Path,
     manifest: &PluginManifest,
     manifest_toml: &str,
+    signature_verified: bool,
 ) -> Result<Option<AdmittedComponent>, PluginError> {
     let Some(relative) = manifest.wasm_path.as_deref() else {
         return Ok(None);
@@ -2001,7 +2023,7 @@ fn admit_component(
     if let Some(expected) = manifest.wasm_sha256.as_deref() {
         signature::verify_payload_digest(&bytes, expected)?;
     }
-    Ok(Some(AdmittedComponent::new(bytes)))
+    Ok(Some(AdmittedComponent::new(bytes, signature_verified)))
 }
 
 /// Admit the component of the package `dir` holds, reading it through that
@@ -2013,6 +2035,7 @@ fn admit_component(
 fn admit_component_in(
     dir: &Dir,
     manifest: &PluginManifest,
+    signature_verified: bool,
 ) -> Result<Option<AdmittedComponent>, PluginError> {
     manifest
         .wasm_path
@@ -2030,7 +2053,7 @@ fn admit_component_in(
             if let Some(expected) = manifest.wasm_sha256.as_deref() {
                 signature::verify_payload_digest(&bytes, expected)?;
             }
-            Ok(AdmittedComponent::new(bytes))
+            Ok(AdmittedComponent::new(bytes, signature_verified))
         })
         .transpose()
 }
@@ -6327,7 +6350,7 @@ capabilities = ["tool"]
             "the replacement must publish another manifest"
         );
 
-        let admitted = admit_component(&package, &manifest, &manifest_toml);
+        let admitted = admit_component(&package, &manifest, &manifest_toml, false);
 
         assert!(
             matches!(admitted, Err(PluginError::NamespaceChanged(_))),
@@ -6346,7 +6369,7 @@ capabilities = ["tool"]
         let manifest_toml = std::fs::read_to_string(package.join("manifest.toml")).unwrap();
         let manifest: PluginManifest = toml::from_str(&manifest_toml).unwrap();
 
-        let admitted = admit_component(&package, &manifest, &manifest_toml)
+        let admitted = admit_component(&package, &manifest, &manifest_toml, false)
             .unwrap()
             .expect("the package names a component");
 

@@ -828,8 +828,14 @@ fn load_inner(component: &AdmittedComponent) -> wasmtime::Result<Component> {
 
 #[cfg(not(feature = "plugins-wasm-cranelift"))]
 fn load_inner(component: &AdmittedComponent) -> wasmtime::Result<Component> {
-    // SAFETY: the file is a wasmtime-produced `.cwasm` for this engine; a
-    // mismatched artifact is rejected by deserialize's version check.
+    if !component.is_signature_verified() {
+        return Err(wasmtime::Error::msg(
+            "refusing to deserialize precompiled .cwasm artifact without a verified trusted-publisher signature and payload sha256 digest",
+        ));
+    }
+    // SAFETY: `component.is_signature_verified()` guarantees the manifest was
+    // cryptographically verified against a configured trusted publisher key and
+    // the exact artifact bytes matched the signed `wasm_sha256` digest.
     unsafe { Component::deserialize(engine(), component.bytes()) }
 }
 
@@ -2181,6 +2187,18 @@ mod tests {
         assert!(
             rendered.contains(WIT_DRIFT_HINT),
             "must append the wit/v0 drift hint: {rendered}"
+        );
+    }
+
+    #[cfg(not(feature = "plugins-wasm-cranelift"))]
+    #[test]
+    fn load_component_refuses_unsigned_cwasm_without_cranelift() {
+        let unsigned = AdmittedComponent::test_component(b"unverified-cwasm-bytes");
+        let err = load_component(&unsigned).expect_err("unsigned .cwasm must be refused");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("trusted-publisher signature"),
+            "unexpected error: {rendered}"
         );
     }
 }
