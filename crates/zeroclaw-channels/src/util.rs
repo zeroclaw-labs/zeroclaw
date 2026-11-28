@@ -137,11 +137,32 @@ pub fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     feature = "channel-telegram",
     feature = "channel-wechat"
 ))]
-pub(crate) fn resolve_workspace_attachment_path(
+pub(crate) struct OpenedWorkspaceAttachment {
+    pub file_name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Open a local attachment strictly relative to `workspace_dir` using a
+/// capability-scoped `cap_std::fs::Dir` handle, verify it is a regular file on
+/// the opened handle, and read its bytes directly from that handle while
+/// enforcing `max_bytes`. Keeps validation and reading bound to the same open
+/// inode so a concurrent workspace swap/symlink change cannot escape or exceed
+/// the size cap.
+#[cfg(any(
+    test,
+    feature = "channel-qq",
+    feature = "channel-telegram",
+    feature = "channel-wechat"
+))]
+pub(crate) fn read_workspace_attachment_limited(
     workspace_dir: Option<&std::path::Path>,
     raw_target: &str,
-) -> anyhow::Result<std::path::PathBuf> {
+    max_bytes: u64,
+) -> anyhow::Result<OpenedWorkspaceAttachment> {
     use anyhow::Context;
+    use cap_std::ambient_authority;
+    use cap_std::fs::Dir;
+    use std::io::Read;
     use std::path::{Component, Path, PathBuf};
 
     fn normalize_lexical(path: &Path) -> PathBuf {
@@ -169,12 +190,18 @@ pub(crate) fn resolve_workspace_attachment_path(
             workspace_dir.display()
         )
     })?;
+    let root_dir =
+        Dir::open_ambient_dir(&workspace_canon, ambient_authority()).with_context(|| {
+            format!(
+                "workspace_dir {} could not be opened",
+                workspace_canon.display()
+            )
+        })?;
 
     let target = raw_target.trim();
     let target = target.strip_prefix("file://").unwrap_or(target);
 
-    // `/workspace/...` is interpreted as relative to the workspace root.
-    let candidate = if let Some(rel) = target.strip_prefix("/workspace/") {
+    let candidate_abs = if let Some(rel) = target.strip_prefix("/workspace/") {
         normalize_lexical(&workspace_canon.join(rel))
     } else {
         let raw_path = Path::new(target);
@@ -185,20 +212,56 @@ pub(crate) fn resolve_workspace_attachment_path(
         }
     };
 
-    if !candidate.exists() {
-        anyhow::bail!("attachment path not found: {raw_target}");
-    }
-
-    let candidate_canon = std::fs::canonicalize(&candidate)
-        .with_context(|| format!("attachment path {raw_target} could not be canonicalized"))?;
-    if !candidate_canon.starts_with(&workspace_canon) {
-        anyhow::bail!(
+    let rel_path = candidate_abs.strip_prefix(&workspace_canon).map_err(|_| {
+        anyhow::Error::msg(format!(
             "attachment path {raw_target} resolves outside workspace {}",
             workspace_canon.display()
+        ))
+    })?;
+    if rel_path.as_os_str().is_empty() {
+        anyhow::bail!("attachment path is not a regular file: {raw_target}");
+    }
+
+    // Open strictly through the capability-scoped Dir handle (`cap-std` rejects
+    // symlinks or traversals escaping `root_dir`), then verify metadata and read
+    // bounded bytes directly from that exact file handle.
+    let file = root_dir.open(rel_path).with_context(|| {
+        format!("attachment path {raw_target} cannot be opened within workspace")
+    })?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("failed to stat attachment handle for {raw_target}"))?;
+    if !metadata.is_file() {
+        anyhow::bail!("attachment path is not a regular file: {raw_target}");
+    }
+    if metadata.len() > max_bytes {
+        anyhow::bail!(
+            "attachment too large ({} bytes, max {}): {raw_target}",
+            metadata.len(),
+            max_bytes
         );
     }
 
-    Ok(candidate_canon)
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read attachment handle for {raw_target}"))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_bytes {
+        anyhow::bail!(
+            "attachment grew past limit ({} bytes, max {}): {raw_target}",
+            bytes.len(),
+            max_bytes
+        );
+    }
+
+    let file_name = rel_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("file")
+        .to_string();
+
+    Ok(OpenedWorkspaceAttachment { file_name, bytes })
 }
 
 #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
@@ -1847,43 +1910,62 @@ mod tests {
     }
 
     #[test]
-    fn resolve_workspace_attachment_path_confines_to_workspace() {
+    fn read_workspace_attachment_limited_confines_handle_and_bounds_size() {
         let root = tempfile::tempdir().unwrap();
         let ws = root.path().join("workspace");
         std::fs::create_dir_all(ws.join("sub")).unwrap();
         let inside = ws.join("sub/report.txt");
-        std::fs::write(&inside, b"ok").unwrap();
+        std::fs::write(&inside, b"hello").unwrap();
         let outside = root.path().join("secret.txt");
         std::fs::write(&outside, b"secret").unwrap();
 
         // No workspace configured -> fail closed
-        assert!(resolve_workspace_attachment_path(None, inside.to_str().unwrap()).is_err());
+        assert!(read_workspace_attachment_limited(None, inside.to_str().unwrap(), 64).is_err());
 
-        // Inside workspace (relative, /workspace/, absolute) -> accepted
-        let canon_inside = std::fs::canonicalize(&inside).unwrap();
-        assert_eq!(
-            resolve_workspace_attachment_path(Some(&ws), "sub/report.txt").unwrap(),
-            canon_inside
-        );
-        assert_eq!(
-            resolve_workspace_attachment_path(Some(&ws), "/workspace/sub/report.txt").unwrap(),
-            canon_inside
-        );
-        assert_eq!(
-            resolve_workspace_attachment_path(Some(&ws), inside.to_str().unwrap()).unwrap(),
-            canon_inside
-        );
+        // Inside workspace (relative, /workspace/, absolute) -> read from handle
+        for target in [
+            "sub/report.txt",
+            "/workspace/sub/report.txt",
+            inside.to_str().unwrap(),
+        ] {
+            let opened = read_workspace_attachment_limited(Some(&ws), target, 5).unwrap();
+            assert_eq!(opened.file_name, "report.txt");
+            assert_eq!(opened.bytes, b"hello");
+        }
+
+        // Exact size boundary: 5 bytes passes at max=5, fails at max=4.
+        assert!(read_workspace_attachment_limited(Some(&ws), "sub/report.txt", 4).is_err());
+
+        // Directory is not a regular file -> rejected
+        assert!(read_workspace_attachment_limited(Some(&ws), "sub", 64).is_err());
 
         // Outside workspace (absolute and traversal) -> rejected
-        assert!(resolve_workspace_attachment_path(Some(&ws), outside.to_str().unwrap()).is_err());
-        assert!(resolve_workspace_attachment_path(Some(&ws), "../secret.txt").is_err());
-        assert!(resolve_workspace_attachment_path(Some(&ws), "/workspace/../secret.txt").is_err());
+        assert!(
+            read_workspace_attachment_limited(Some(&ws), outside.to_str().unwrap(), 64).is_err()
+        );
+        assert!(read_workspace_attachment_limited(Some(&ws), "../secret.txt", 64).is_err());
+        assert!(
+            read_workspace_attachment_limited(Some(&ws), "/workspace/../secret.txt", 64).is_err()
+        );
 
         #[cfg(unix)]
         {
             let link = ws.join("escape.txt");
             std::os::unix::fs::symlink(&outside, &link).unwrap();
-            assert!(resolve_workspace_attachment_path(Some(&ws), "escape.txt").is_err());
+            assert!(read_workspace_attachment_limited(Some(&ws), "escape.txt", 64).is_err());
+
+            // Replacing a workspace file with an escaping symlink before read fails closed.
+            let swapped = ws.join("swap.txt");
+            std::fs::write(&swapped, b"safe").unwrap();
+            assert_eq!(
+                read_workspace_attachment_limited(Some(&ws), "swap.txt", 64)
+                    .unwrap()
+                    .bytes,
+                b"safe"
+            );
+            std::fs::remove_file(&swapped).unwrap();
+            std::os::unix::fs::symlink(&outside, &swapped).unwrap();
+            assert!(read_workspace_attachment_limited(Some(&ws), "swap.txt", 64).is_err());
         }
     }
 }
