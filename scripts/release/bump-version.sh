@@ -47,7 +47,7 @@ MSRV="$(awk '
     exit
   }
 ' "$REPO_ROOT/Cargo.toml")"
-if [[ ! "$MSRV" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+if [[ ! "$MSRV" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
   echo "error: invalid or missing [workspace.package] rust-version: $MSRV" >&2
   exit 1
 fi
