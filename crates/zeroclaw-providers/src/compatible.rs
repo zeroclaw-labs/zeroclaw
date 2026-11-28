@@ -2780,6 +2780,54 @@ fn parse_sse_line(line: &str) -> StreamResult<Option<StreamChunk>> {
     Ok(None)
 }
 
+/// Drain every decodable byte (and replace any invalid UTF-8 sequences with
+/// `U+FFFD`) from `utf8_buf` in one pass, retaining only a genuinely incomplete
+/// trailing multi-byte UTF-8 sequence for the next network read.
+fn drain_utf8_stream_buffer(utf8_buf: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    let mut offset = 0;
+
+    while offset < utf8_buf.len() {
+        match std::str::from_utf8(&utf8_buf[offset..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                offset = utf8_buf.len();
+                break;
+            }
+            Err(e) => {
+                let valid_up_to = e.valid_up_to();
+                if valid_up_to > 0 {
+                    // SAFETY: `from_utf8` proved `offset..offset + valid_up_to` is valid UTF-8.
+                    out.push_str(
+                        std::str::from_utf8(&utf8_buf[offset..offset + valid_up_to])
+                            .unwrap_or_default(),
+                    );
+                    offset += valid_up_to;
+                }
+                match e.error_len() {
+                    Some(bad_len) => {
+                        out.push('\u{FFFD}');
+                        offset += bad_len;
+                    }
+                    None => {
+                        // Incomplete trailing multi-byte sequence; leave `utf8_buf[offset..]`
+                        // for the next chunk.
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if offset == utf8_buf.len() {
+        utf8_buf.clear();
+    } else if offset > 0 {
+        utf8_buf.drain(..offset);
+    }
+
+    out
+}
+
 /// Convert SSE byte stream to text chunks.
 /// Convert an SSE byte stream into structured chunks. `idle_timeout` is the
 /// streaming client's read-idle bound; it names the bound that fired in
@@ -2813,38 +2861,7 @@ fn sse_bytes_to_chunks(
             match item {
                 Ok(bytes) => {
                     utf8_buf.extend_from_slice(&bytes);
-                    let text = match std::str::from_utf8(&utf8_buf) {
-                        Ok(s) => {
-                            let owned = s.to_string();
-                            utf8_buf.clear();
-                            owned
-                        }
-                        Err(e) => {
-                            let valid_up_to = e.valid_up_to();
-                            match e.error_len() {
-                                None => {
-                                    // Incomplete trailing multi-byte sequence: emit the valid
-                                    // prefix (if any) and retain only the incomplete suffix.
-                                    if valid_up_to == 0 {
-                                        continue;
-                                    }
-                                    let valid = String::from_utf8_lossy(&utf8_buf[..valid_up_to])
-                                        .into_owned();
-                                    utf8_buf.drain(..valid_up_to);
-                                    valid
-                                }
-                                Some(bad_len) => {
-                                    // Truly invalid UTF-8 byte sequence: emit valid prefix plus
-                                    // U+FFFD and drain past the invalid bytes so we never stall.
-                                    let mut out = String::from_utf8_lossy(&utf8_buf[..valid_up_to])
-                                        .into_owned();
-                                    out.push('\u{FFFD}');
-                                    utf8_buf.drain(..valid_up_to + bad_len);
-                                    out
-                                }
-                            }
-                        }
-                    };
+                    let text = drain_utf8_stream_buffer(&mut utf8_buf);
                     if text.is_empty() {
                         continue;
                     }
@@ -2945,34 +2962,7 @@ fn sse_bytes_to_events_for_contract(
             match item {
                 Ok(bytes) => {
                     utf8_buf.extend_from_slice(&bytes);
-                    let text = match std::str::from_utf8(&utf8_buf) {
-                        Ok(s) => {
-                            let owned = s.to_string();
-                            utf8_buf.clear();
-                            owned
-                        }
-                        Err(e) => {
-                            let valid_up_to = e.valid_up_to();
-                            match e.error_len() {
-                                None => {
-                                    if valid_up_to == 0 {
-                                        continue;
-                                    }
-                                    let valid = String::from_utf8_lossy(&utf8_buf[..valid_up_to])
-                                        .into_owned();
-                                    utf8_buf.drain(..valid_up_to);
-                                    valid
-                                }
-                                Some(bad_len) => {
-                                    let mut out = String::from_utf8_lossy(&utf8_buf[..valid_up_to])
-                                        .into_owned();
-                                    out.push('\u{FFFD}');
-                                    utf8_buf.drain(..valid_up_to + bad_len);
-                                    out
-                                }
-                            }
-                        }
-                    };
+                    let text = drain_utf8_stream_buffer(&mut utf8_buf);
                     if text.is_empty() {
                         continue;
                     }
@@ -18141,5 +18131,94 @@ mod tests {
             !text.contains("[Tool attachments: 1]"),
             "the declared count header must not ride the delivered text: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn sse_decoders_drain_final_events_after_invalid_utf8_and_split_multibyte() {
+        use axum::{Router, body::Body, routing::get};
+        use futures_util::StreamExt;
+
+        // Build two network chunks:
+        // Chunk 1: a malformed 0xFF byte, followed immediately in the SAME read by a
+        // complete SSE event, followed by the first 2 bytes of a 3-byte UTF-8 char ('中' = E4 B8 AD).
+        // Chunk 2: the final byte (0xAD) completing '中' and closing the SSE event + [DONE].
+        let mut chunk1 = Vec::new();
+        chunk1.push(0xFF);
+        chunk1.extend_from_slice(
+            b"\ndata: {\"choices\":[{\"delta\":{\"content\":\"after-bad\"}}]}\n",
+        );
+        chunk1.extend_from_slice(b"data: {\"choices\":[{\"delta\":{\"content\":\"");
+        chunk1.extend_from_slice(&[0xE4, 0xB8]); // first 2 bytes of '中'
+
+        let mut chunk2 = Vec::new();
+        chunk2.push(0xAD); // final byte of '中'
+        chunk2.extend_from_slice(b"\"}}]}\ndata: [DONE]\n");
+
+        let c1 = chunk1.clone();
+        let c2 = chunk2.clone();
+        let app = Router::new().route(
+            "/sse",
+            get(move || {
+                let c1 = c1.clone();
+                let c2 = c2.clone();
+                async move {
+                    let s = futures_util::stream::iter(vec![
+                        Ok::<_, std::io::Error>(c1),
+                        Ok::<_, std::io::Error>(c2),
+                    ]);
+                    Body::from_stream(s)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let bound = crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT);
+
+        // 1. Verify sse_bytes_to_chunks
+        let resp = client
+            .get(format!("http://{addr}/sse"))
+            .send()
+            .await
+            .unwrap();
+        let chunks: Vec<String> = sse_bytes_to_chunks(resp, false, bound)
+            .filter_map(|item| async move {
+                let c = item.ok()?;
+                (!c.is_final && !c.delta.is_empty()).then_some(c.delta)
+            })
+            .collect()
+            .await;
+        assert_eq!(chunks, vec!["after-bad".to_string(), "中".to_string()]);
+
+        // 2. Verify sse_bytes_to_events_for_contract
+        let resp2 = client
+            .get(format!("http://{addr}/sse"))
+            .send()
+            .await
+            .unwrap();
+        let events: Vec<String> = sse_bytes_to_events_for_contract(resp2, false, false, bound)
+            .filter_map(|item| async move {
+                match item.ok()? {
+                    StreamEvent::TextDelta(c) if !c.delta.is_empty() => Some(c.delta),
+                    _ => None,
+                }
+            })
+            .collect()
+            .await;
+        assert_eq!(events, vec!["after-bad".to_string(), "中".to_string()]);
+
+        // 3. Single final read containing invalid UTF-8 followed by a valid SSE event
+        let mut single_buf = vec![0xFF, b'\n'];
+        single_buf.extend_from_slice(b"data: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}\n");
+        let drained = drain_utf8_stream_buffer(&mut single_buf);
+        assert!(single_buf.is_empty());
+        assert!(drained.contains('\u{FFFD}'));
+        assert!(drained.contains("\"tail\""));
+
+        server.abort();
     }
 }
