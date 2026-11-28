@@ -853,9 +853,11 @@ impl AnthropicBuilder {
 
     /// Resolve the stored Anthropic auth profile named after this provider's
     /// alias at request time.
-    /// This is intentionally separate from `credential`: aliases with no
-    /// explicit OAuth mode must never consult the profile store.
-    pub fn auth_profile(mut self, auth_service: AuthService) -> Self {
+    /// This crate-private seam is selected only by the typed Anthropic factory
+    /// after canonical-alias, inline-key and official-endpoint admission. It is
+    /// never combined with `credential`; aliases without explicit OAuth mode
+    /// must not consult the profile store.
+    pub(crate) fn auth_profile(mut self, auth_service: AuthService) -> Self {
         self.auth_service = Some(auth_service);
         self
     }
@@ -1003,7 +1005,7 @@ impl AnthropicModelProvider {
     }
 
     /// Keep stored setup tokens on Anthropic's exact public root at every
-    /// construction path, including callers of the public builder that bypass
+    /// construction path, including crate-internal builder callers that bypass
     /// the typed config factory. Static API-key aliases deliberately remain
     /// free to use custom endpoints.
     fn ensure_profile_auth_official_endpoint(&self) -> anyhow::Result<()> {
