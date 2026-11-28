@@ -2780,52 +2780,25 @@ fn parse_sse_line(line: &str) -> StreamResult<Option<StreamChunk>> {
     Ok(None)
 }
 
-/// Drain every decodable byte (and replace any invalid UTF-8 sequences with
-/// `U+FFFD`) from `utf8_buf` in one pass, retaining only a genuinely incomplete
-/// trailing multi-byte UTF-8 sequence for the next network read.
-fn drain_utf8_stream_buffer(utf8_buf: &mut Vec<u8>) -> String {
-    let mut out = String::new();
-    let mut offset = 0;
-
-    while offset < utf8_buf.len() {
-        match std::str::from_utf8(&utf8_buf[offset..]) {
-            Ok(valid) => {
-                out.push_str(valid);
-                offset = utf8_buf.len();
-                break;
-            }
-            Err(e) => {
-                let valid_up_to = e.valid_up_to();
-                if valid_up_to > 0 {
-                    // SAFETY: `from_utf8` proved `offset..offset + valid_up_to` is valid UTF-8.
-                    out.push_str(
-                        std::str::from_utf8(&utf8_buf[offset..offset + valid_up_to])
-                            .unwrap_or_default(),
-                    );
-                    offset += valid_up_to;
-                }
-                match e.error_len() {
-                    Some(bad_len) => {
-                        out.push('\u{FFFD}');
-                        offset += bad_len;
-                    }
-                    None => {
-                        // Incomplete trailing multi-byte sequence; leave `utf8_buf[offset..]`
-                        // for the next chunk.
-                        break;
-                    }
-                }
-            }
-        }
+/// Decode a complete SSE line from raw bytes. An HTTP read may split a UTF-8
+/// code point across reads, but the ASCII newline delimiter (`0x0A`) cannot
+/// occur inside any multi-byte UTF-8 sequence. Buffering raw bytes until `\n`
+/// avoids quadratic buffer shifting and decodes every complete line in one pass.
+fn decode_sse_line<'a>(
+    partial: &mut Vec<u8>,
+    segment: &'a [u8],
+) -> Option<std::borrow::Cow<'a, str>> {
+    let Some(line) = segment.strip_suffix(b"\n") else {
+        partial.extend_from_slice(segment);
+        return None;
+    };
+    if partial.is_empty() {
+        return Some(String::from_utf8_lossy(line));
     }
-
-    if offset == utf8_buf.len() {
-        utf8_buf.clear();
-    } else if offset > 0 {
-        utf8_buf.drain(..offset);
-    }
-
-    out
+    partial.extend_from_slice(line);
+    let text = String::from_utf8_lossy(partial).into_owned();
+    partial.clear();
+    Some(std::borrow::Cow::Owned(text))
 }
 
 /// Convert SSE byte stream to text chunks.
@@ -2840,7 +2813,7 @@ fn sse_bytes_to_chunks(
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamChunk>>(100);
 
     let handle = ::zeroclaw_spawn::spawn!(async move {
-        let mut buffer = String::new();
+        let mut partial_line = Vec::new();
 
         match response.error_for_status_ref() {
             Ok(_) => {}
@@ -2853,24 +2826,14 @@ fn sse_bytes_to_chunks(
         }
 
         let mut bytes_stream = response.bytes_stream();
-        // Accumulate partial UTF-8 sequences that may be split across
-        // HTTP/1.1 chunked transfer boundaries (e.g. 3-byte CJK chars).
-        let mut utf8_buf: Vec<u8> = Vec::new();
 
         'stream: while let Some(item) = bytes_stream.next().await {
             match item {
                 Ok(bytes) => {
-                    utf8_buf.extend_from_slice(&bytes);
-                    let text = drain_utf8_stream_buffer(&mut utf8_buf);
-                    if text.is_empty() {
-                        continue;
-                    }
-
-                    buffer.push_str(&text);
-
-                    while let Some(pos) = buffer.find('\n') {
-                        let line = buffer[..pos].to_string();
-                        buffer.drain(..=pos);
+                    for segment in bytes.split_inclusive(|&byte| byte == b'\n') {
+                        let Some(line) = decode_sse_line(&mut partial_line, segment) else {
+                            continue;
+                        };
 
                         if line.trim().strip_prefix("data:").map(str::trim) == Some("[DONE]") {
                             break 'stream;
@@ -2939,7 +2902,7 @@ fn sse_bytes_to_events_for_contract(
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
     let handle = ::zeroclaw_spawn::spawn!(async move {
-        let mut buffer = String::new();
+        let mut partial_line = Vec::new();
         let mut tool_calls: Vec<StreamToolCallAccumulator> = Vec::new();
         let mut used_tool_call_ids = std::collections::HashSet::new();
         let mut emitted_tool_calls = false;
@@ -2956,22 +2919,13 @@ fn sse_bytes_to_events_for_contract(
         }
 
         let mut bytes_stream = response.bytes_stream();
-        // Accumulate partial UTF-8 sequences split across chunk boundaries.
-        let mut utf8_buf: Vec<u8> = Vec::new();
         'stream: while let Some(item) = bytes_stream.next().await {
             match item {
                 Ok(bytes) => {
-                    utf8_buf.extend_from_slice(&bytes);
-                    let text = drain_utf8_stream_buffer(&mut utf8_buf);
-                    if text.is_empty() {
-                        continue;
-                    }
-
-                    buffer.push_str(&text);
-
-                    while let Some(pos) = buffer.find('\n') {
-                        let line = buffer[..pos].to_string();
-                        buffer.drain(..=pos);
+                    for segment in bytes.split_inclusive(|&byte| byte == b'\n') {
+                        let Some(line) = decode_sse_line(&mut partial_line, segment) else {
+                            continue;
+                        };
 
                         // Custom proxy events for pre-executed tool calls
                         // (e.g. claude-max-api-proxy streaming x_tool_start/x_tool_result)
@@ -3082,7 +3036,12 @@ fn sse_bytes_to_events_for_contract(
         // Some compatible endpoints close after a complete terminal sentinel
         // without a final newline. Do not infer completion from an unfinished
         // JSON response, partial sentinel, or trailing incomplete UTF-8 bytes.
-        if utf8_buf.is_empty() && buffer.strip_prefix("data:").map(str::trim) == Some("[DONE]") {
+        if std::str::from_utf8(&partial_line)
+            .ok()
+            .and_then(|line| line.strip_prefix("data:"))
+            .map(str::trim)
+            == Some("[DONE]")
+        {
             saw_completion = true;
         }
 
@@ -18211,13 +18170,44 @@ mod tests {
             .await;
         assert_eq!(events, vec!["after-bad".to_string(), "中".to_string()]);
 
-        // 3. Single final read containing invalid UTF-8 followed by a valid SSE event
-        let mut single_buf = vec![0xFF, b'\n'];
-        single_buf.extend_from_slice(b"data: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}\n");
-        let drained = drain_utf8_stream_buffer(&mut single_buf);
-        assert!(single_buf.is_empty());
-        assert!(drained.contains('\u{FFFD}'));
-        assert!(drained.contains("\"tail\""));
+        // 3. Verify single-read, 1-byte, and 7-byte chunking across mixed invalid UTF-8 + valid
+        // multi-byte chars + completion sentinel on both streaming APIs.
+        {
+            use futures_util::TryStreamExt as _;
+            const WIRE: &[u8] =
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"a\xff\xc3\xa9\xfez\"}}]}\r\n\
+                \r\ndata: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}\n\ndata: [DONE]\n\n";
+            for width in [WIRE.len(), 1, 7] {
+                let response = || {
+                    let reads = stream::iter(WIRE.chunks(width).map(Ok::<_, std::io::Error>));
+                    let body = reqwest::Body::wrap_stream(reads);
+                    reqwest::Response::from(axum::http::Response::new(body))
+                };
+                let chunks: Vec<_> = sse_bytes_to_chunks(
+                    response(),
+                    false,
+                    crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+                )
+                .try_collect()
+                .await
+                .unwrap();
+                assert!(
+                    matches!(chunks.as_slice(), [first, tail, end]
+                        if first.delta == "a\u{FFFD}é\u{FFFD}z" && !first.is_final
+                            && tail.delta == "tail" && !tail.is_final && end.is_final),
+                    "width {width}: {chunks:?}"
+                );
+                let events: Vec<_> = sse_bytes_to_events(response(), false)
+                    .try_collect()
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(events.as_slice(), [StreamEvent::TextDelta(first), StreamEvent::TextDelta(tail), StreamEvent::Final]
+                        if first.delta == "a\u{FFFD}é\u{FFFD}z" && tail.delta == "tail"),
+                    "width {width}: {events:?}"
+                );
+            }
+        }
 
         server.abort();
     }
