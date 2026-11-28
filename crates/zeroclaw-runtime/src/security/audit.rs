@@ -495,11 +495,15 @@ impl AuditLogger {
             }
         }
 
-        // Write
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)?;
+        // Write with owner-only permissions on Unix.
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&self.log_path)?;
 
         // One `write_all` of the complete line, so the append is a single
         // syscall rather than `writeln!`'s multi-write formatting path.
@@ -716,6 +720,7 @@ fn verify_chain_file(
     let file = std::fs::File::open(log_path)?;
     let reader = BufReader::new(file);
     let mut verified = 0;
+    let mut seen_signed = false;
 
     for (line_idx, line) in reader.lines().enumerate() {
         let line = line?;
@@ -767,35 +772,44 @@ fn verify_chain_file(
             );
         }
 
-        // Verify signature if present and key is available
-        if let Some(ref signature) = entry.signature
-            && let Some(key_bytes) = signing_key
-        {
-            use hmac::{Hmac, Mac};
-            use sha2::Sha256;
+        // Verify signatures in constant time when present, and forbid
+        // signature-stripping downgrades once a signed record has been seen in
+        // the chain (while still allowing a historical unsigned prefix followed
+        // by signed records).
+        if let Some(ref signature) = entry.signature {
+            seen_signed = true;
+            if let Some(key_bytes) = signing_key {
+                use hmac::{Hmac, Mac};
+                use sha2::Sha256;
 
-            let mut mac = Hmac::<Sha256>::new_from_slice(key_bytes).map_err(|e| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"error": format!("{e}")})),
-                    "audit log: HMAC-SHA256 verify rejected key length"
-                );
-                anyhow::Error::msg(format!("Invalid HMAC key length during verification: {e}"))
-            })?;
-            mac.update(entry.entry_hash.as_bytes());
-            let expected_sig = hex::encode(mac.finalize().into_bytes());
+                let mut mac = Hmac::<Sha256>::new_from_slice(key_bytes).map_err(|e| {
+                    ::zeroclaw_log::record!(
+                        ERROR,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"error": format!("{e}")})),
+                        "audit log: HMAC-SHA256 verify rejected key length"
+                    );
+                    anyhow::Error::msg(format!("Invalid HMAC key length during verification: {e}"))
+                })?;
+                mac.update(entry.entry_hash.as_bytes());
+                let expected_sig = hex::encode(mac.finalize().into_bytes());
 
-            if signature != &expected_sig {
-                bail!(
-                    "signature verification failed at line {} (sequence {}): signature mismatch",
-                    line_idx + 1,
-                    entry.sequence
-                );
+                if !zeroclaw_config::pairing::constant_time_eq(signature, &expected_sig) {
+                    bail!(
+                        "signature verification failed at line {} (sequence {}): signature mismatch",
+                        line_idx + 1,
+                        entry.sequence
+                    );
+                }
             }
+        } else if seen_signed && signing_key.is_some() {
+            bail!(
+                "missing signature after signed record at line {} (sequence {}): possible signature-stripping downgrade",
+                line_idx + 1,
+                entry.sequence
+            );
         }
-        // If signature present but key not available, skip verification (backward compat)
 
         expected.prev_hash = entry.entry_hash.clone();
         expected.sequence = expected
