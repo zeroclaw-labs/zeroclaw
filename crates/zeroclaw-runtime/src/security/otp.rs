@@ -93,11 +93,15 @@ impl OtpValidator {
         });
 
         if let Some(matched) = matched_counter {
-            // Keep the used code recorded until after its time-step skew window expires.
-            let expiry = matched
+            // Keep the used code recorded until after its time-step skew window
+            // (and at least `cache_valid_secs`, retained as a replay-retention floor
+            // for compatibility with existing configs) expires. Replay protection
+            // is in-memory per `OtpValidator` instance lifetime.
+            let skew_expiry = matched
                 .saturating_add(2)
                 .saturating_mul(step)
                 .max(now_secs.saturating_add(step));
+            let expiry = skew_expiry.max(now_secs.saturating_add(self.config.cache_valid_secs));
             used.insert(normalized.to_string(), expiry);
             Ok(true)
         } else {

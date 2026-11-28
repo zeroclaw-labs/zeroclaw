@@ -351,7 +351,7 @@ impl ProxyConfigTool {
         let env_restart_required = (proxy.enabled && proxy.scope == ProxyScope::Environment)
             || previous_scope == ProxyScope::Environment;
         let message = if env_restart_required {
-            "Proxy configuration updated (process environment variables cannot be mutated safely on a live multi-threaded runtime; restart the daemon or export HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY in the service environment)"
+            "Proxy configuration updated (process environment variables cannot be mutated safely on a live multi-threaded runtime; update HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY in your service manager or shell environment before restarting the daemon, or switch to scope 'zeroclaw' / 'services' for live routing)"
         } else {
             "Proxy configuration updated"
         };
@@ -383,7 +383,7 @@ impl ProxyConfigTool {
             .and_then(Value::as_bool)
             .unwrap_or(clear_env_default);
         let message = if clear_env_requested {
-            "Proxy disabled (process environment variables cannot be mutated safely on a live multi-threaded runtime; restart the daemon to clear inherited env vars)"
+            "Proxy disabled (process environment variables cannot be mutated safely on a live multi-threaded runtime; unset HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY in your service manager or shell environment before restarting the daemon)"
         } else {
             "Proxy disabled"
         };

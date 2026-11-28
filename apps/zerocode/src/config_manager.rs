@@ -6540,21 +6540,34 @@ fn safe_editor_suffix(filename_hint: &str) -> String {
 }
 
 /// Split an `$EDITOR` / `$VISUAL` string into program + arguments without invoking a shell.
+/// Preserves Windows path backslashes (e.g. `"C:\Program Files\Code\code.exe" --wait`)
+/// by treating `\` as an escape only before `"` or `\` inside double quotes, or before
+/// whitespace/quotes outside quotes when not looking like a Windows drive path.
 fn parse_editor_command(editor: &str) -> Result<(String, Vec<String>), String> {
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
     let mut in_double = false;
-    let mut escape = false;
+    let mut chars = editor.chars().peekable();
 
-    for ch in editor.chars() {
-        if escape {
-            current.push(ch);
-            escape = false;
-            continue;
-        }
+    while let Some(ch) = chars.next() {
         match ch {
-            '\\' if !in_single => escape = true,
+            '\\' if in_double => {
+                // Inside double quotes, only escape `"` or `\\` before `"`, so Windows
+                // paths like `"C:\Program Files\Code\code.exe"` retain their separators.
+                if matches!(chars.peek(), Some('"')) {
+                    current.push(chars.next().unwrap());
+                } else {
+                    current.push('\\');
+                }
+            }
+            '\\' if !in_single && !in_double => {
+                if matches!(chars.peek(), Some(' ' | '\t' | '"' | '\'')) {
+                    current.push(chars.next().unwrap());
+                } else {
+                    current.push('\\');
+                }
+            }
             '\'' if !in_double => in_single = !in_single,
             '"' if !in_single => in_double = !in_double,
             c if c.is_whitespace() && !in_single && !in_double => {
@@ -6565,8 +6578,8 @@ fn parse_editor_command(editor: &str) -> Result<(String, Vec<String>), String> {
             c => current.push(c),
         }
     }
-    if escape || in_single || in_double {
-        return Err("unterminated quote or escape in EDITOR/VISUAL".to_string());
+    if in_single || in_double {
+        return Err("unterminated quote in EDITOR/VISUAL".to_string());
     }
     if !current.is_empty() {
         parts.push(current);
@@ -6678,6 +6691,14 @@ mod tests {
             parse_editor_command("\"/Applications/Visual Studio Code.app/code\" --wait").unwrap(),
             (
                 "/Applications/Visual Studio Code.app/code".to_string(),
+                vec!["--wait".to_string()]
+            )
+        );
+        assert_eq!(
+            parse_editor_command("\"C:\\Program Files\\Microsoft VS Code\\Code.exe\" --wait")
+                .unwrap(),
+            (
+                "C:\\Program Files\\Microsoft VS Code\\Code.exe".to_string(),
                 vec!["--wait".to_string()]
             )
         );
