@@ -540,7 +540,8 @@ impl Memory for PostgresMemory {
 
         run_on_os_thread(move || -> Result<bool> {
             let mut client = client.lock();
-            let stmt = format!("DELETE FROM {qualified_table} WHERE key = $1");
+            let stmt =
+                format!("DELETE FROM {qualified_table} WHERE key = $1 AND agent_id = 'default'");
             let deleted = client.execute(&stmt, &[&key])?;
             Ok(deleted > 0)
         })
