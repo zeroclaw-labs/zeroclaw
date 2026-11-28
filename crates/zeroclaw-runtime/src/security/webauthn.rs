@@ -396,12 +396,11 @@ impl WebAuthnManager {
             "Credential ID not in allowed list"
         );
 
-        // 2. Load the credential
+        // 2. Load the credential scoped strictly to the authenticating user
         let mut all_credentials = self.load_all_credentials()?;
         let credential = all_credentials
-            .values()
-            .flatten()
-            .find(|c| c.credential_id == response.id)
+            .get(&auth_state.user_id)
+            .and_then(|creds| creds.iter().find(|c| c.credential_id == response.id))
             .cloned()
             .ok_or_else(|| {
                 ::zeroclaw_log::record!(
@@ -528,6 +527,15 @@ impl WebAuthnManager {
 
     fn store_credential(&self, credential: &WebAuthnCredential) -> Result<()> {
         let mut all = self.load_all_credentials()?;
+        let duplicate = all
+            .values()
+            .flatten()
+            .any(|existing| existing.credential_id == credential.credential_id);
+        anyhow::ensure!(
+            !duplicate,
+            "Credential '{}' is already registered",
+            credential.credential_id
+        );
         all.entry(credential.user_id.clone())
             .or_default()
             .push(credential.clone());
