@@ -25,6 +25,11 @@ pub struct PluginHost {
     loaded: HashMap<String, LoadedPlugin>,
     signature_mode: SignatureMode,
     trusted_publisher_keys: Vec<String>,
+    /// Separate allowlist of builder keys explicitly trusted to attest native
+    /// Wasmtime-precompiled `.cwasm` artifacts (distinct from ordinary plugin
+    /// publisher keys). Empty by default so runtime-only builds fail closed on
+    /// `.cwasm` deserialization unless native compiler provenance is configured.
+    trusted_native_builder_keys: Vec<String>,
 }
 
 struct LoadedPlugin {
@@ -48,17 +53,17 @@ struct LoadedPlugin {
 pub struct AdmittedComponent {
     bytes: Arc<[u8]>,
     #[cfg(all(feature = "plugins-wasmtime", not(feature = "plugins-wasm-cranelift")))]
-    signature_verified: bool,
+    trusted_native_builder: bool,
 }
 
 impl AdmittedComponent {
-    fn new(bytes: Vec<u8>, signature_verified: bool) -> Self {
+    fn new(bytes: Vec<u8>, trusted_native_builder: bool) -> Self {
         #[cfg(not(all(feature = "plugins-wasmtime", not(feature = "plugins-wasm-cranelift"))))]
-        let _ = signature_verified;
+        let _ = trusted_native_builder;
         Self {
             bytes: Arc::from(bytes),
             #[cfg(all(feature = "plugins-wasmtime", not(feature = "plugins-wasm-cranelift")))]
-            signature_verified,
+            trusted_native_builder,
         }
     }
 
@@ -66,9 +71,14 @@ impl AdmittedComponent {
         &self.bytes
     }
 
+    /// True only when this artifact was cryptographically signed by a key
+    /// explicitly authorized in `trusted_native_builder_keys` (separate from
+    /// ordinary plugin publisher keys) and matched the signed `wasm_sha256`
+    /// digest — establishing Wasmtime compiler provenance before native
+    /// `Component::deserialize`.
     #[cfg(all(feature = "plugins-wasmtime", not(feature = "plugins-wasm-cranelift")))]
-    pub(crate) fn is_signature_verified(&self) -> bool {
-        self.signature_verified
+    pub(crate) fn has_trusted_native_builder_provenance(&self) -> bool {
+        self.trusted_native_builder
     }
 
     // Gated exactly like its callers: every use lives in a `tests` module
@@ -258,6 +268,33 @@ impl PluginHost {
             loaded: HashMap::new(),
             signature_mode,
             trusted_publisher_keys,
+            trusted_native_builder_keys: Vec::new(),
+        };
+
+        host.discover()?;
+        Ok(host)
+    }
+
+    /// [`Self::from_plugins_dir_with_security`] with an explicit allowlist of
+    /// native-artifact builder keys that may attest Wasmtime-precompiled
+    /// `.cwasm` payloads in runtime-only builds.
+    pub fn from_plugins_dir_with_native_builders(
+        plugins_dir: &Path,
+        signature_mode: SignatureMode,
+        trusted_publisher_keys: Vec<String>,
+        trusted_native_builder_keys: Vec<String>,
+    ) -> Result<Self, PluginError> {
+        if !plugins_dir.exists() {
+            std::fs::create_dir_all(plugins_dir)?;
+        }
+
+        let mut host = Self {
+            plugins_dir: plugins_dir.to_path_buf(),
+            recovery_root: std::sync::OnceLock::new(),
+            loaded: HashMap::new(),
+            signature_mode,
+            trusted_publisher_keys,
+            trusted_native_builder_keys,
         };
 
         host.discover()?;
@@ -434,8 +471,9 @@ impl PluginHost {
 
     /// Verify a plugin's signature against configured policy.
     /// Returns `Ok(true)` only when the manifest signature verified against a
-    /// trusted publisher key AND `wasm_sha256` is present on any WASM payload
-    /// (the prerequisite for admitting precompiled `.cwasm` artifacts).
+    /// key explicitly listed in `trusted_native_builder_keys` (establishing
+    /// Wasmtime compiler provenance, separate from ordinary publisher trust)
+    /// AND `wasm_sha256` is present on the payload.
     fn verify_plugin_signature(
         &self,
         name: &str,
@@ -456,8 +494,17 @@ impl PluginHost {
         {
             return Err(PluginError::PayloadDigestRequired(name.to_string()));
         }
-        let trusted_payload = verification.is_valid() && manifest.wasm_sha256.is_some();
-        Ok(trusted_payload)
+        let trusted_native_builder = match verification {
+            signature::VerificationResult::Valid { publisher_key } => {
+                manifest.wasm_sha256.is_some()
+                    && self
+                        .trusted_native_builder_keys
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(&publisher_key))
+            }
+            _ => false,
+        };
+        Ok(trusted_native_builder)
     }
 
     /// List all discovered plugins.
