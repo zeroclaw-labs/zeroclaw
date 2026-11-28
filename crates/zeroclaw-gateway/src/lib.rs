@@ -1315,6 +1315,12 @@ async fn accept_backoff(
     }
 }
 
+/// Build the operator-data key store without changing directory permissions.
+#[cfg(feature = "webauthn")]
+fn webauthn_secret_store(config: &Config) -> Arc<zeroclaw_runtime::security::SecretStore> {
+    Arc::new(zeroclaw_runtime::security::SecretStore::for_operator_data_dir(config, true))
+}
+
 /// Resolves when the gateway is told to stop; never, if it no longer can be.
 async fn gateway_stop_requested(stopping: &mut tokio::sync::watch::Receiver<bool>) {
     if stopping.changed().await.is_err() {
@@ -2626,10 +2632,7 @@ pub async fn run_gateway_with_plugin_webhooks(
         sop_driver_handles,
         #[cfg(feature = "webauthn")]
         webauthn: if config.security.webauthn.enabled {
-            let secret_store = Arc::new(zeroclaw_runtime::security::SecretStore::new(
-                &config.data_dir,
-                true,
-            ));
+            let secret_store = webauthn_secret_store(&config);
             let wa_config = zeroclaw_runtime::security::webauthn::WebAuthnConfig {
                 enabled: true,
                 rp_id: config.security.webauthn.rp_id.clone(),
@@ -17043,5 +17046,170 @@ mod gmail_bearer_tests {
     #[test]
     fn missing_bearer_never_matches_a_configured_secret() {
         assert!(!gmail_bearer_matches("", "s3cret-token"));
+    }
+}
+
+#[cfg(all(test, unix, feature = "webauthn"))]
+mod webauthn_key_directory_tests {
+    use super::*;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use zeroclaw_runtime::security::webauthn::{
+        RegisterCredentialResponse, WebAuthnConfig, WebAuthnManager,
+    };
+
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path).unwrap().mode() & 0o7777
+    }
+
+    fn manager(config: &Config) -> WebAuthnManager {
+        WebAuthnManager::new(
+            WebAuthnConfig {
+                enabled: true,
+                rp_id: "localhost".into(),
+                rp_origin: "http://localhost:42617".into(),
+                rp_name: "Synthetic fixture".into(),
+            },
+            webauthn_secret_store(config),
+            &config.data_dir,
+        )
+    }
+
+    fn register(manager: &WebAuthnManager, id: &str) -> anyhow::Result<String> {
+        let (_, state) = manager.start_registration("fixture-user", "Fixture")?;
+        // Registration stores the public key; authentication verifies its curve.
+        let mut public_key = [1u8; 65];
+        public_key[0] = 4;
+        let response = RegisterCredentialResponse {
+            id: URL_SAFE_NO_PAD.encode(id),
+            attestation_object: URL_SAFE_NO_PAD.encode(serde_json::to_vec(&serde_json::json!({
+                "public_key": URL_SAFE_NO_PAD.encode(public_key), "sign_count": 0,
+            }))?),
+            client_data_json: URL_SAFE_NO_PAD.encode(serde_json::to_vec(&serde_json::json!({
+                "type": "webauthn.create", "challenge": state.challenge,
+                "origin": "http://localhost:42617",
+            }))?),
+            label: Some("Synthetic credential".into()),
+        };
+        Ok(manager
+            .finish_registration(&state, &response)?
+            .credential_id)
+    }
+
+    #[test]
+    fn webauthn_operator_data_preserves_shared_modes_across_registration_reload_and_removal() {
+        for original in [0o775, 0o777, 0o1777] {
+            let root = tempfile::TempDir::new().unwrap();
+            let install = root.path().join("install");
+            let data = root.path().join("data");
+            std::fs::create_dir(&install).unwrap();
+            std::fs::create_dir(&data).unwrap();
+            set_mode(&install, 0o700);
+            set_mode(&data, original);
+            let config = Config {
+                config_path: install.join("config.toml"),
+                data_dir: data.clone(),
+                ..Default::default()
+            };
+            let first = register(&manager(&config), "first").unwrap();
+            let key_path = data.join(".secret_key");
+            let key = std::fs::read(&key_path).unwrap();
+            let ino = std::fs::metadata(&key_path).unwrap().ino();
+            assert_eq!(
+                manager(&config)
+                    .list_credentials("fixture-user")
+                    .unwrap()
+                    .len(),
+                1
+            );
+            register(&manager(&config), "second").unwrap();
+            assert_eq!(
+                manager(&config)
+                    .list_credentials("fixture-user")
+                    .unwrap()
+                    .len(),
+                2
+            );
+            manager(&config)
+                .remove_credential("fixture-user", &first)
+                .unwrap();
+            assert_eq!(
+                manager(&config)
+                    .list_credentials("fixture-user")
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(mode(&data), original);
+            assert_eq!(mode(&install), 0o700);
+            assert!(!install.join(".secret_key").exists());
+            assert_eq!(mode(&key_path), 0o600);
+            assert_eq!(std::fs::read(&key_path).unwrap(), key);
+            assert_eq!(std::fs::metadata(&key_path).unwrap().ino(), ino);
+        }
+    }
+
+    #[test]
+    fn webauthn_install_colocation_refuses_unsafe_creation_and_accepts_guarded_reuse() {
+        for alias in [false, true] {
+            for original in [0o755, 0o775, 0o777, 0o1777] {
+                let root = tempfile::TempDir::new().unwrap();
+                let install = root.path().join("install");
+                std::fs::create_dir(&install).unwrap();
+                set_mode(&install, original);
+                let data = if alias {
+                    let data = root.path().join("data");
+                    symlink(&install, &data).unwrap();
+                    data
+                } else {
+                    install.clone()
+                };
+                let config = Config {
+                    config_path: install.join("config.toml"),
+                    data_dir: data,
+                    ..Default::default()
+                };
+                if original & 0o022 != 0 {
+                    assert!(register(&manager(&config), "refused").is_err());
+                    assert_eq!(mode(&install), original);
+                    assert_eq!(std::fs::read_dir(&install).unwrap().count(), 0);
+                    if original == 0o1777 {
+                        continue;
+                    }
+                    // An ordinary install consumer retains its own preflight.
+                    zeroclaw_config::secrets::SecretStore::new(&install, true)
+                        .encrypt("install fixture")
+                        .unwrap();
+                    assert_eq!(mode(&install), 0o755);
+                }
+                register(&manager(&config), "accepted").unwrap();
+                let key_path = install.join(".secret_key");
+                let key = std::fs::read(&key_path).unwrap();
+                assert_eq!(
+                    manager(&config)
+                        .list_credentials("fixture-user")
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                let ciphertext =
+                    std::fs::read_to_string(install.join("webauthn_credentials.json")).unwrap();
+                let plain = zeroclaw_config::secrets::SecretStore::new(&install, true)
+                    .decrypt(&ciphertext)
+                    .unwrap();
+                assert!(
+                    serde_json::from_str::<serde_json::Value>(&plain)
+                        .unwrap()
+                        .get("fixture-user")
+                        .is_some()
+                );
+                assert_eq!(mode(&install), 0o755);
+                assert_eq!(std::fs::read(&key_path).unwrap(), key);
+            }
+        }
     }
 }

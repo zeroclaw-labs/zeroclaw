@@ -19,7 +19,9 @@
 // Migration: values with the legacy `enc:` prefix (XOR cipher) are decrypted
 // using the old algorithm for backward compatibility. New encryptions always
 // produce `enc2:` (ChaCha20-Poly1305).
-// Key creation verifies the parent directory before publishing any key bytes.
+// Install-key creation verifies its directory before publishing key bytes.
+// WebAuthn key provisioning preserves existing directory permissions and refuses
+// unsafe install colocation without chmod.
 
 use anyhow::{Context, Result};
 use chacha20poly1305::aead::{Aead, Generate, KeyInit};
@@ -74,6 +76,7 @@ pub fn ensure_credential_store_dir(dir: &Path) -> Result<()> {
         ensure_credential_store_dir_with(dir, euid, |file, mode| {
             file.set_permissions(fs::Permissions::from_mode(mode))
         })
+        .map(|_| ())
     }
     #[cfg(not(unix))]
     {
@@ -92,7 +95,7 @@ fn ensure_credential_store_dir_with(
     dir: &Path,
     euid: u32,
     tighten: impl FnOnce(&fs::File, u32) -> std::io::Result<()>,
-) -> Result<()> {
+) -> Result<fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
@@ -151,7 +154,7 @@ fn ensure_credential_store_dir_with(
             verified.mode() & 0o7777
         );
     }
-    Ok(())
+    Ok(file)
 }
 
 /// Maps a backend to its provisioning lifecycle.
@@ -199,17 +202,35 @@ pub trait KeySource: Debug + Send + Sync {
 #[derive(Debug, Clone)]
 pub struct FileKeySource {
     key_path: PathBuf,
+    dir_policy: KeyDirPolicy,
+}
+
+/// The install key is guarded; operator data directories preserve their mode.
+#[derive(Debug, Clone)]
+enum KeyDirPolicy {
+    CredentialStore,
+    OperatorDataDir { install_dir: PathBuf },
 }
 
 impl FileKeySource {
     pub fn new(key_path: PathBuf) -> Self {
-        Self { key_path }
+        Self {
+            key_path,
+            dir_policy: KeyDirPolicy::CredentialStore,
+        }
+    }
+
+    fn in_operator_data_dir(key_path: PathBuf, install_dir: PathBuf) -> Self {
+        Self {
+            key_path,
+            dir_policy: KeyDirPolicy::OperatorDataDir { install_dir },
+        }
     }
 }
 
 impl KeySource for FileKeySource {
     fn with_key(&self, f: &mut dyn FnMut(&[u8; 32]) -> Result<()>) -> Result<()> {
-        let key_bytes = load_or_create_key(&self.key_path)?;
+        let key_bytes = load_or_create_key_in(&self.key_path, &self.dir_policy)?;
         // load_or_create_key always returns 32 bytes.
         let mut key = [0u8; 32];
         key.copy_from_slice(&key_bytes);
@@ -238,8 +259,7 @@ impl KeySource for FileKeySource {
     }
 
     fn initialize(&self) -> Result<()> {
-        let key = generate_random_key();
-        write_key_file(&self.key_path, &key)
+        write_key_file_in(&self.key_path, generate_random_key, &self.dir_policy)
     }
 }
 
@@ -258,6 +278,21 @@ impl SecretStore {
     pub fn new(zeroclaw_dir: &Path, enabled: bool) -> Self {
         Self {
             key_source: Arc::new(FileKeySource::new(zeroclaw_dir.join(".secret_key"))),
+            enabled,
+        }
+    }
+
+    /// Use the operator data directory for encrypted data such as WebAuthn.
+    /// Existing directory permissions are never changed. If the directory is
+    /// also the install root, first-time key creation requires an already safe
+    /// parent or fails unchanged. This governs key provisioning, not the
+    /// caller's ciphertext-file writes.
+    pub fn for_operator_data_dir(config: &crate::schema::Config, enabled: bool) -> Self {
+        Self {
+            key_source: Arc::new(FileKeySource::in_operator_data_dir(
+                config.data_dir.join(".secret_key"),
+                config.install_root_dir(),
+            )),
             enabled,
         }
     }
@@ -601,31 +636,44 @@ fn temp_path_for(key_path: &Path) -> PathBuf {
 /// successful publication, so a failed initialization never leaves key
 /// material behind or lets a stale PID/sequence name block a later attempt.
 #[cfg(unix)]
-struct TempFileGuard {
-    path: Option<PathBuf>,
+struct TempFileGuard<'a> {
+    dir: &'a fs::File,
+    name: Option<std::ffi::CString>,
 }
 
 #[cfg(unix)]
-impl TempFileGuard {
-    fn new(path: &Path) -> Self {
-        TempFileGuard {
-            path: Some(path.to_path_buf()),
+impl<'a> TempFileGuard<'a> {
+    fn new(dir: &'a fs::File, name: std::ffi::CString) -> Self {
+        Self {
+            dir,
+            name: Some(name),
+        }
+    }
+
+    fn remove(&self) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let Some(name) = &self.name else {
+            return Ok(());
+        };
+        // SAFETY: the borrowed directory fd and child name outlive unlinkat.
+        if unsafe { libc::unlinkat(self.dir.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
         }
     }
 
     /// Call after successful publication so drop does not remove anything:
     /// the temp name was already removed by hand.
     fn disarm(&mut self) {
-        self.path = None;
+        self.name = None;
     }
 }
 
 #[cfg(unix)]
-impl Drop for TempFileGuard {
+impl Drop for TempFileGuard<'_> {
     fn drop(&mut self) {
-        if let Some(p) = &self.path {
-            let _ = std::fs::remove_file(p);
-        }
+        let _ = self.remove();
     }
 }
 
@@ -640,13 +688,6 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 /// `FileType::is_symlink()`, which only recognises symlinks and would miss
 /// junctions / mount points — matching the read-path check in `open_no_follow`
 /// so both paths reject the same set of objects.
-#[cfg(unix)]
-fn is_symlink_like(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-}
-
 #[cfg(windows)]
 fn is_symlink_like(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -743,7 +784,12 @@ fn read_key_file_no_follow(key_path: &Path) -> std::io::Result<String> {
 /// uses atomic no-replace publication (write-to-temp then `hard_link` on Unix,
 /// `renameat2(RENAME_NOREPLACE)` on Android, handle-based no-replace rename on
 /// Windows) so readers never observe empty or partial key material.
+#[cfg(test)]
 fn load_or_create_key(key_path: &Path) -> Result<Vec<u8>> {
+    load_or_create_key_in(key_path, &KeyDirPolicy::CredentialStore)
+}
+
+fn load_or_create_key_in(key_path: &Path, policy: &KeyDirPolicy) -> Result<Vec<u8>> {
     let validate_key = |bytes: Vec<u8>| {
         anyhow::ensure!(
             bytes.len() == 32,
@@ -756,8 +802,9 @@ fn load_or_create_key(key_path: &Path) -> Result<Vec<u8>> {
     match read_key_file_no_follow(key_path) {
         Ok(hex) => validate_key(hex_decode(hex.trim()).context("Secret key file is corrupt")?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let parent = prepare_key_dir(key_path, policy)?;
             let key = generate_random_key();
-            match write_key_file_atomic_publish(key_path, &key) {
+            match publish_key_with(key_path, &key, &parent, write_and_sync_key) {
                 Ok(()) => Ok(key),
                 Err(write_err) => {
                     // Only recover if another process won the race.
@@ -770,7 +817,7 @@ fn load_or_create_key(key_path: &Path) -> Result<Vec<u8>> {
                     // Fall back to reading the winner's key.  Because the
                     // winner used atomic publication, the file content is
                     // guaranteed complete at this point.
-                    let hex = read_key_file_no_follow(key_path)
+                    let hex = read_admitted_key(&parent, key_path)
                         .with_context(|| {
                             format!(
                                 "Failed to read key file at {} (created by concurrent process); initial publication error: {write_err:#}",
@@ -799,23 +846,197 @@ fn is_already_exists_error(err: &anyhow::Error) -> bool {
 
 /// Write and sync the complete key before no-replace publication.
 /// Windows retains the exclusive, restrictive-at-creation handle through rename.
+#[cfg(test)]
 fn write_key_file_atomic_publish(key_path: &Path, key: &[u8]) -> Result<()> {
-    write_key_file_atomic_publish_with(key_path, key, |f, bytes| {
-        f.write_all(bytes)?;
-        f.flush()?;
-        f.sync_all()
-    })
+    write_key_file_atomic_publish_with(key_path, key, write_and_sync_key)
 }
 
 /// The write-stage callback lets tests fail after partial writes or before sync
 /// while exercising production creation, publication, and cleanup.
+#[cfg(test)]
 fn write_key_file_atomic_publish_with<F>(key_path: &Path, key: &[u8], write_fn: F) -> Result<()>
 where
     F: FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
 {
-    if let Some(parent) = key_path.parent() {
-        ensure_credential_store_dir(parent)?;
+    let parent = prepare_key_dir(key_path, &KeyDirPolicy::CredentialStore)?;
+    publish_key_with(key_path, key, &parent, write_fn)
+}
+
+fn write_and_sync_key(file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.sync_all()
+}
+
+/// An admitted key parent, retained through publication and concurrent reuse.
+#[cfg(unix)]
+struct AdmittedKeyDir {
+    file: fs::File,
+    key_name: std::ffi::CString,
+}
+
+#[cfg(not(unix))]
+struct AdmittedKeyDir;
+
+fn nonempty_dir(path: &Path) -> &Path {
+    if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
     }
+}
+
+fn prepare_key_dir(key_path: &Path, policy: &KeyDirPolicy) -> Result<AdmittedKeyDir> {
+    let parent = nonempty_dir(key_path.parent().context("Key file path has no parent")?);
+    let name = key_path
+        .file_name()
+        .context("Key file path has no file name")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+        let key_name = std::ffi::CString::new(name.as_bytes())?;
+        // SAFETY: geteuid has no preconditions and does not mutate process state.
+        let euid = unsafe { libc::geteuid() };
+        let file = match policy {
+            KeyDirPolicy::CredentialStore => {
+                ensure_credential_store_dir_with(parent, euid, |f, mode| {
+                    f.set_permissions(fs::Permissions::from_mode(mode))
+                })?
+            }
+            KeyDirPolicy::OperatorDataDir { install_dir } => {
+                prepare_operator_key_dir(parent, install_dir, euid)?
+            }
+        };
+        Ok(AdmittedKeyDir { file, key_name })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = name;
+        match policy {
+            KeyDirPolicy::CredentialStore => ensure_credential_store_dir(parent)?,
+            KeyDirPolicy::OperatorDataDir { install_dir } => {
+                prepare_operator_key_dir(parent, install_dir)?
+            }
+        }
+        Ok(AdmittedKeyDir)
+    }
+}
+
+/// The operator owns data-directory permissions. Compare opened directory
+/// identities so aliases of the install root cannot bypass key admission.
+#[cfg(unix)]
+fn prepare_operator_key_dir(parent: &Path, install_dir: &Path, euid: u32) -> Result<fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let parent = nonempty_dir(parent);
+    let install_dir = nonempty_dir(install_dir);
+    crate::schema::create_owner_only_dir(parent)?;
+    let open_dir = |path: &Path| {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+            .open(path)
+    };
+    let file = open_dir(parent)
+        .with_context(|| format!("Failed to open operator key directory {}", parent.display()))?;
+    let metadata = file.metadata()?;
+    let install = match open_dir(install_dir) {
+        Ok(install) => Some(install.metadata()?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A genuinely absent install root is distinct. A dangling alias
+            // anywhere in that path cannot establish a distinct identity.
+            for ancestor in install_dir.ancestors() {
+                match fs::symlink_metadata(nonempty_dir(ancestor)) {
+                    Ok(_) => {
+                        fs::canonicalize(nonempty_dir(ancestor))?;
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(error).context("Failed to inspect install key directory");
+                    }
+                }
+            }
+            None
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Failed to inspect install key directory {}",
+                    install_dir.display()
+                )
+            });
+        }
+    };
+    if install
+        .is_some_and(|install| install.dev() == metadata.dev() && install.ino() == metadata.ino())
+    {
+        anyhow::ensure!(
+            metadata.uid() == euid,
+            "Operator key directory {} is owned by uid {}, not effective uid {euid}",
+            parent.display(),
+            metadata.uid()
+        );
+        anyhow::ensure!(
+            metadata.mode() & 0o022 == 0,
+            "Operator key directory {} is shared-writable (mode {:o}); refusing key creation without changing permissions",
+            parent.display(),
+            metadata.mode() & 0o7777
+        );
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn prepare_operator_key_dir(parent: &Path, _install_dir: &Path) -> Result<()> {
+    ensure_credential_store_dir(parent)
+}
+
+#[cfg(unix)]
+fn open_admitted_key(parent: &AdmittedKeyDir) -> std::io::Result<fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: the live directory fd and NUL-terminated child name outlive openat.
+    let fd = unsafe {
+        libc::openat(
+            parent.file.as_raw_fd(),
+            parent.key_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: successful openat transferred a fresh owned descriptor to us.
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+fn read_admitted_key(parent: &AdmittedKeyDir, key_path: &Path) -> std::io::Result<String> {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let _ = key_path;
+        let mut data = String::new();
+        open_admitted_key(parent)?.read_to_string(&mut data)?;
+        Ok(data)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        read_key_file_no_follow(key_path)
+    }
+}
+
+fn publish_key_with<F>(
+    key_path: &Path,
+    key: &[u8],
+    parent: &AdmittedKeyDir,
+    write_fn: F,
+) -> Result<()>
+where
+    F: FnOnce(&mut fs::File, &[u8]) -> std::io::Result<()>,
+{
+    #[cfg(not(unix))]
+    let _ = parent;
+    #[cfg(not(unix))]
     if is_symlink_like(key_path) {
         anyhow::bail!("Key file path is a symlink — refusing to write");
     }
@@ -829,28 +1050,74 @@ where
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp_path)
-            .with_context(|| {
+        use std::os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::{ffi::OsStrExt, fs::PermissionsExt},
+        };
+        let temp_name = std::ffi::CString::new(
+            temp_path
+                .file_name()
+                .context("Temporary key path has no name")?
+                .as_bytes(),
+        )?;
+        // Inspect the entry without opening a possibly special file. No-replace
+        // publication also refuses an entry installed after this observation.
+        let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: live directory/name and a valid output pointer; success
+        // initializes the complete stat structure before assume_init below.
+        let inspected = unsafe {
+            libc::fstatat(
+                parent.file.as_raw_fd(),
+                parent.key_name.as_ptr(),
+                metadata.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if inspected == 0 {
+            // SAFETY: fstatat returned success, so metadata is initialized.
+            let metadata = unsafe { metadata.assume_init() };
+            anyhow::ensure!(
+                metadata.st_mode & libc::S_IFMT != libc::S_IFLNK,
+                "Key file path is a symlink — refusing to write"
+            );
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error).context("Failed to inspect key file before publication");
+            }
+        }
+        // SAFETY: directory fd and name are live; mode accompanies O_CREAT.
+        let fd = unsafe {
+            libc::openat(
+                parent.file.as_raw_fd(),
+                temp_name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600 as libc::c_uint,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
                 format!("Failed to create temp key file at {}", temp_path.display())
-            })?;
+            });
+        }
+        // SAFETY: successful openat returned a fresh descriptor owned by us.
+        let mut file = unsafe { fs::File::from_raw_fd(fd) };
         // Arm only after creation so a collision cannot remove someone else's file.
-        let mut temp_guard = TempFileGuard::new(&temp_path);
+        let mut temp_guard = TempFileGuard::new(&parent.file, temp_name);
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
         write_fn(&mut file, hex_key.as_bytes()).context("Failed to write key data to temp file")?;
         drop(file);
 
-        sync_parent_dir(&temp_path)?;
-        let _ = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600));
+        parent.file.sync_all()?;
 
         // The rename moves the temp name away, so nothing is left to remove.
         #[cfg(target_os = "android")]
         {
-            match rename_no_replace(&temp_path, key_path) {
+            match rename_no_replace_at(
+                parent.file.as_raw_fd(),
+                temp_guard.name.as_ref().expect("armed temporary key"),
+                &parent.key_name,
+            ) {
                 Ok(()) => temp_guard.disarm(),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     return Err(e).context(
@@ -859,26 +1126,41 @@ where
                 }
                 Err(e) => return Err(e).context("Failed to atomically publish key file"),
             }
-            sync_parent_dir(key_path)?;
+            parent.file.sync_all()?;
             Ok(())
         }
 
         #[cfg(not(target_os = "android"))]
         {
-            match std::fs::hard_link(&temp_path, key_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // SAFETY: both relative names and the admitted directory fd live
+            // through linkat; flags=0 never follows a destination symlink.
+            let linked = unsafe {
+                libc::linkat(
+                    parent.file.as_raw_fd(),
+                    temp_guard
+                        .name
+                        .as_ref()
+                        .expect("armed temporary key")
+                        .as_ptr(),
+                    parent.file.as_raw_fd(),
+                    parent.key_name.as_ptr(),
+                    0,
+                )
+            };
+            if linked != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
                     return Err(e).context(
                         "Key file already exists — another process created it concurrently",
                     );
                 }
-                Err(e) => return Err(e).context("Failed to atomically publish key file"),
+                return Err(e).context("Failed to atomically publish key file");
             }
             // Persist the final link before removing the temp inode's other name.
-            sync_parent_dir(key_path)?;
-            if std::fs::remove_file(&temp_path).is_ok() {
+            parent.file.sync_all()?;
+            if temp_guard.remove().is_ok() {
                 temp_guard.disarm();
-                sync_parent_dir(key_path)?;
+                parent.file.sync_all()?;
             }
             Ok(())
         }
@@ -893,7 +1175,7 @@ where
 /// `renameat2` wrapper at every supported API level. A kernel without
 /// `RENAME_NOREPLACE` fails (ENOSYS/EINVAL) rather than falling back to a
 /// rename that could replace the key.
-#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+#[cfg(all(test, any(target_os = "android", target_os = "linux")))]
 fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -903,14 +1185,23 @@ fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))
     };
     let (src, dst) = (c_path(src)?, c_path(dst)?);
+    rename_no_replace_at(libc::AT_FDCWD, &src, &dst)
+}
+
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+fn rename_no_replace_at(
+    dir_fd: libc::c_int,
+    src: &std::ffi::CStr,
+    dst: &std::ffi::CStr,
+) -> std::io::Result<()> {
     const RENAME_NOREPLACE: libc::c_uint = 1;
     // SAFETY: both strings are NUL-terminated and outlive the call.
     let result = unsafe {
         libc::syscall(
             libc::SYS_renameat2,
-            libc::AT_FDCWD,
+            dir_fd,
             src.as_ptr(),
-            libc::AT_FDCWD,
+            dir_fd,
             dst.as_ptr(),
             RENAME_NOREPLACE,
         )
@@ -923,7 +1214,7 @@ fn rename_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 /// Sync the parent directory so the new name is crash-durable.
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn sync_parent_dir(file_path: &Path) -> Result<()> {
     if let Some(parent) = file_path.parent() {
         std::fs::OpenOptions::new()
@@ -942,8 +1233,19 @@ fn sync_parent_dir(file_path: &Path) -> Result<()> {
 
 /// Write `key` as hex to `key_path` — thin wrapper around
 /// `write_key_file_atomic_publish` for the `initialize()` path.
+#[cfg(test)]
 fn write_key_file(key_path: &Path, key: &[u8]) -> Result<()> {
-    write_key_file_atomic_publish(key_path, key)
+    write_key_file_in(key_path, || key.to_vec(), &KeyDirPolicy::CredentialStore)
+}
+
+fn write_key_file_in(
+    key_path: &Path,
+    key: impl FnOnce() -> Vec<u8>,
+    policy: &KeyDirPolicy,
+) -> Result<()> {
+    let parent = prepare_key_dir(key_path, policy)?;
+    let key = key();
+    publish_key_with(key_path, &key, &parent, write_and_sync_key)
 }
 
 /// XOR cipher with repeating key. Same function for encrypt and decrypt.
@@ -2816,5 +3118,226 @@ exit 65
 
         let result = store.decrypt(tampered);
         assert!(result.is_err(), "Tampered frozen fixture must be rejected");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod operator_key_directory_tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().mode() & 0o7777
+    }
+
+    fn config(install: &Path, data: &Path) -> crate::schema::Config {
+        crate::schema::Config {
+            config_path: install.join("config.toml"),
+            data_dir: data.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn operator_key_distinct_shared_directories_preserve_permissions_and_reuse() {
+        for original in [0o775, 0o777, 0o1777] {
+            let root = tempfile::TempDir::new().unwrap();
+            let install = root.path().join("install");
+            let data = root.path().join("data");
+            fs::create_dir(&install).unwrap();
+            fs::create_dir(&data).unwrap();
+            set_mode(&install, 0o700);
+            set_mode(&data, original);
+            let config = config(&install, &data);
+            let store = SecretStore::for_operator_data_dir(&config, true);
+            let encrypted = store.encrypt("synthetic operator fixture").unwrap();
+            let key_path = data.join(".secret_key");
+            let key = fs::read(&key_path).unwrap();
+            let ino = fs::metadata(&key_path).unwrap().ino();
+            assert_eq!(mode(&data), original);
+            assert_eq!(mode(&key_path), 0o600);
+            assert_eq!(mode(&install), 0o700);
+            assert!(!install.join(".secret_key").exists());
+            let fresh = SecretStore::for_operator_data_dir(&config, true);
+            assert_eq!(
+                fresh.decrypt(&encrypted).unwrap(),
+                "synthetic operator fixture"
+            );
+            fresh.encrypt("second fixture").unwrap();
+            assert_eq!(fs::read(&key_path).unwrap(), key);
+            assert_eq!(fs::metadata(&key_path).unwrap().ino(), ino);
+            assert!(fresh.key_source.initialize().is_err());
+            assert_eq!(mode(&data), original);
+            assert_eq!(fs::read(&key_path).unwrap(), key);
+        }
+    }
+
+    #[test]
+    fn operator_key_initialize_preserves_distinct_shared_directory() {
+        let root = tempfile::TempDir::new().unwrap();
+        let data = root.path().join("data");
+        fs::create_dir(&data).unwrap();
+        set_mode(&data, 0o775);
+        let store = SecretStore::for_operator_data_dir(
+            &config(&root.path().join("absent-install"), &data),
+            true,
+        );
+        store.key_source.initialize().unwrap();
+        assert_eq!(mode(&data), 0o775);
+        assert_eq!(mode(&data.join(".secret_key")), 0o600);
+    }
+
+    #[test]
+    fn operator_key_colocation_rejects_unsafe_creation_without_chmod() {
+        for alias in [false, true] {
+            for original in [0o775, 0o777, 0o1777] {
+                let root = tempfile::TempDir::new().unwrap();
+                let install = root.path().join("install");
+                fs::create_dir(&install).unwrap();
+                set_mode(&install, original);
+                let data = if alias {
+                    let alias = root.path().join("data");
+                    symlink(&install, &alias).unwrap();
+                    alias
+                } else {
+                    install.clone()
+                };
+                let store = SecretStore::for_operator_data_dir(&config(&install, &data), true);
+                assert!(
+                    store
+                        .encrypt("fixture")
+                        .unwrap_err()
+                        .to_string()
+                        .contains("shared-writable")
+                );
+                assert!(store.key_source.initialize().is_err());
+                assert_eq!(mode(&install), original);
+                assert_eq!(fs::read_dir(&install).unwrap().count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn operator_key_colocation_rejects_foreign_owner_read_only() {
+        let root = tempfile::TempDir::new().unwrap();
+        set_mode(root.path(), 0o755);
+        let owner = fs::metadata(root.path()).unwrap().uid();
+        let error =
+            prepare_operator_key_dir(root.path(), root.path(), owner.wrapping_add(1)).unwrap_err();
+        assert!(error.to_string().contains("owned by uid"));
+        assert_eq!(mode(root.path()), 0o755);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn operator_key_safe_colocation_round_trip_and_existing_key_mode_preservation() {
+        for alias in [false, true] {
+            for original in [0o750, 0o755] {
+                let root = tempfile::TempDir::new().unwrap();
+                let install = root.path().join("install");
+                fs::create_dir(&install).unwrap();
+                set_mode(&install, original);
+                let data = if alias {
+                    let alias = root.path().join("data");
+                    symlink(&install, &alias).unwrap();
+                    alias
+                } else {
+                    install.clone()
+                };
+                let config = config(&install, &data);
+                let operator = SecretStore::for_operator_data_dir(&config, true);
+                let ciphertext = operator.encrypt("shared key fixture").unwrap();
+                let ordinary = SecretStore::new(&install, true);
+                assert_eq!(ordinary.decrypt(&ciphertext).unwrap(), "shared key fixture");
+                assert_eq!(mode(&install), original);
+                let key_path = install.join(".secret_key");
+                let key = fs::read(&key_path).unwrap();
+                let ino = fs::metadata(&key_path).unwrap().ino();
+                for changed in [0o775, 0o777, 0o1777] {
+                    set_mode(&install, changed);
+                    let fresh = SecretStore::for_operator_data_dir(&config, true);
+                    assert_eq!(fresh.decrypt(&ciphertext).unwrap(), "shared key fixture");
+                    fresh.encrypt("reuse fixture").unwrap();
+                    assert!(fresh.key_source.initialize().is_err());
+                    assert_eq!(mode(&install), changed);
+                    assert_eq!(fs::read(&key_path).unwrap(), key);
+                    assert_eq!(fs::metadata(&key_path).unwrap().ino(), ino);
+                    assert_eq!(mode(&key_path), 0o600);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn operator_key_missing_data_is_private_and_dangling_install_alias_is_refused() {
+        let root = tempfile::TempDir::new().unwrap();
+        let data = root.path().join("data");
+        let install = root.path().join("install");
+        let config = config(&install, &data);
+        SecretStore::for_operator_data_dir(&config, true)
+            .encrypt("fixture")
+            .unwrap();
+        assert_eq!(mode(&data), 0o700);
+        assert!(!install.exists());
+        fs::remove_file(data.join(".secret_key")).unwrap();
+        symlink(root.path().join("missing"), &install).unwrap();
+        assert!(
+            SecretStore::for_operator_data_dir(&config, true)
+                .encrypt("fixture")
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(&data).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn operator_key_admitted_parent_survives_alias_retarget_for_publish_reuse_and_cleanup() {
+        for fail_write in [false, true] {
+            let root = tempfile::TempDir::new().unwrap();
+            let data = root.path().join("data");
+            let retained = root.path().join("retained");
+            let install = root.path().join("install");
+            fs::create_dir(&data).unwrap();
+            fs::create_dir(&install).unwrap();
+            set_mode(&data, 0o777);
+            set_mode(&install, 0o700);
+            let path = data.join(".secret_key");
+            let parent = prepare_key_dir(
+                &path,
+                &KeyDirPolicy::OperatorDataDir {
+                    install_dir: install.clone(),
+                },
+            )
+            .unwrap();
+            fs::rename(&data, &retained).unwrap();
+            symlink(&install, &data).unwrap();
+            let key = generate_random_key();
+            let result = publish_key_with(&path, &key, &parent, |file, bytes| {
+                if fail_write {
+                    file.write_all(&bytes[..4])?;
+                    return Err(std::io::Error::other("injected write failure"));
+                }
+                write_and_sync_key(file, bytes)
+            });
+            assert_eq!(result.is_err(), fail_write);
+            assert_eq!(fs::read_dir(&install).unwrap().count(), 0);
+            assert_eq!(mode(&retained), 0o777);
+            if fail_write {
+                assert_eq!(fs::read_dir(&retained).unwrap().count(), 0);
+            } else {
+                let error =
+                    publish_key_with(&path, &generate_random_key(), &parent, write_and_sync_key)
+                        .unwrap_err();
+                assert!(is_already_exists_error(&error));
+                assert_eq!(
+                    hex_decode(read_admitted_key(&parent, &path).unwrap().trim()).unwrap(),
+                    key
+                );
+                assert_eq!(fs::read_dir(&retained).unwrap().count(), 1);
+            }
+        }
     }
 }
