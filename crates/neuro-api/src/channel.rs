@@ -477,6 +477,10 @@ pub struct SendMessage {
     /// a voice note even if the peer's default modality is text.
     /// Ignored when `suppress_voice` is also `true`.
     pub force_voice: bool,
+    /// Short replies the user may send next. Channels with a native quick-reply
+    /// surface (Telegram reply keyboard) present them; sending one is an
+    /// ordinary inbound message. Channels without one ignore this field.
+    pub suggested_replies: Vec<String>,
 }
 
 /// A native poll to post in a chat.
@@ -633,12 +637,19 @@ impl SendMessage {
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
+            suggested_replies: Vec::new(),
         }
     }
 
     /// Prevent TTS channels from voicing this message.
     pub fn suppress_voice(mut self) -> Self {
         self.suppress_voice = true;
+        self
+    }
+
+    /// Offer quick replies the user can send back with one tap.
+    pub fn with_suggested_replies(mut self, replies: Vec<String>) -> Self {
+        self.suggested_replies = replies;
         self
     }
 
@@ -665,6 +676,7 @@ impl SendMessage {
             references: Vec::new(),
             suppress_voice: false,
             force_voice: false,
+            suggested_replies: Vec::new(),
         }
     }
 
@@ -1064,6 +1076,13 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
     /// Callers check this before offering one, so a channel without native
     /// polls keeps whatever fallback the caller already had.
     fn supports_native_polls(&self) -> bool {
+        false
+    }
+
+    /// Whether this channel renders [`SendMessage::suggested_replies`] as a
+    /// native quick-reply surface. Callers check this before sending a
+    /// message whose only purpose is to carry replies.
+    fn supports_suggested_replies(&self) -> bool {
         false
     }
 

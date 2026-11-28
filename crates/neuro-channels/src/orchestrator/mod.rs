@@ -4798,6 +4798,40 @@ fn augment_outbound_with_image_gen_delivery(
     }
 }
 
+/// Offer quick replies after a turn stopped early, on channels that render
+/// them natively. Best effort: a failed send only costs the shortcut, so it is
+/// logged and dropped. The replies are ordinary inbound messages when tapped.
+async fn offer_interruption_replies(
+    channel: &dyn Channel,
+    recipient: &str,
+    thread_ts: Option<String>,
+    lang: neuro_config::schema::BotUiLanguage,
+    model_replies: &[String],
+) {
+    if !channel.supports_suggested_replies() {
+        return;
+    }
+    let message = SendMessage::new(
+        neuro_runtime::telegram_ui::interruption_prompt(lang),
+        recipient,
+    )
+    .in_thread(thread_ts)
+    .suppress_voice()
+    .with_suggested_replies(neuro_runtime::telegram_ui::interruption_replies(
+        lang,
+        model_replies,
+    ));
+    if let Err(e) = channel.send(&message).await {
+        ::neuro_log::record!(
+            WARN,
+            ::neuro_log::Event::new(module_path!(), ::neuro_log::Action::Note)
+                .with_outcome(::neuro_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+            "failed to send interruption quick replies"
+        );
+    }
+}
+
 fn rollback_orphan_user_turn(
     ctx: &ChannelRuntimeContext,
     sender_key: &str,
@@ -11021,9 +11055,11 @@ async fn process_channel_message_body(
         };
         let fb = take_last_provider_fallback();
         let safeguard = take_last_safeguard_fallback();
-        (llm_result, fb, safeguard)
+        let checkpoint = neuro_runtime::agent::checkpoint::take();
+        (llm_result, fb, safeguard, checkpoint)
     }));
-    let (llm_result, fallback_info, safeguard_notice) = scope_safeguard_fallback(scoped_turn).await;
+    let (llm_result, fallback_info, safeguard_notice, turn_checkpoint) =
+        neuro_runtime::agent::checkpoint::scope(scope_safeguard_fallback(scoped_turn)).await;
 
     if matches!(llm_result, LlmExecutionResult::Completed(Ok(Ok(_))))
         && let Some(tx) = delta_tx.as_ref()
@@ -11225,6 +11261,12 @@ async fn process_channel_message_body(
             // The runtime commits this candidate only after semantic acceptance.
             // This renderer must therefore receive only the final accepted route.
             let history_response = delivered_response.clone();
+            // An interrupted turn is stored with its checkpoint note so the
+            // next message resumes from it; the user never sees the note.
+            let history_entry = match turn_checkpoint.as_ref() {
+                Some(checkpoint) => format!("{}\n\n{history_response}", checkpoint.history_note()),
+                None => history_response.clone(),
+            };
             let model_notice = ctx.live_config.read().channels.model_fallback_notice;
             delivered_response = append_provider_fallback_footer(
                 delivered_response,
@@ -11261,7 +11303,7 @@ async fn process_channel_message_body(
                 append_sender_turn(
                     ctx.as_ref(),
                     &history_key,
-                    ChatMessage::assistant(&history_response),
+                    ChatMessage::assistant(&history_entry),
                 );
             }
 
@@ -11603,6 +11645,20 @@ async fn process_channel_message_body(
                         "failed to send tool receipts block"
                     );
                 }
+                if reply_delivered && let Some(checkpoint) = turn_checkpoint.as_ref() {
+                    let lang = neuro_runtime::telegram_ui::resolve_language(
+                        runtime_config,
+                        msg.channel_alias.as_deref(),
+                    );
+                    offer_interruption_replies(
+                        channel.as_ref(),
+                        &delivery_recipient,
+                        msg.thread_ts.clone(),
+                        lang,
+                        &checkpoint.suggested_replies,
+                    )
+                    .await;
+                }
             }
         }
         LlmExecutionResult::Completed(Ok(Err(e))) => {
@@ -11756,12 +11812,23 @@ async fn process_channel_message_body(
                 // entry the resync failure was trying to avoid, from this
                 // turn's own unverified working buffer.
                 if !rolled_back && !history_resync_failed {
-                    // Close the orphan user turn so subsequent messages don't
-                    // inherit this failed request as unfinished context.
+                    // Close the orphan user turn with a checkpoint: what was
+                    // being done and how far it got, so a follow-up such as
+                    // "continue" resumes instead of starting from nothing.
+                    let code = neuro_api::turn_stop::turn_stop(&e).map_or(
+                        neuro_api::turn_stop::TurnStopCode::ProviderUnavailable,
+                        |s| s.code,
+                    );
+                    let checkpoint = neuro_runtime::agent::checkpoint::TurnCheckpoint::from_history(
+                        code,
+                        &history,
+                        None,
+                        Vec::new(),
+                    );
                     append_sender_turn(
                         ctx.as_ref(),
                         &history_key,
-                        ChatMessage::assistant("[Task failed — not continuing this request]"),
+                        ChatMessage::assistant(checkpoint.history_note()),
                     );
                 }
                 if let Some(channel) = target_channel.as_ref() {
@@ -11788,6 +11855,20 @@ async fn process_channel_message_body(
                     let _ = channel
                         .send(&SendMessage::reply_to(&msg, user_msg).suppress_voice())
                         .await;
+                    if !rolled_back && !history_resync_failed {
+                        let lang = neuro_runtime::telegram_ui::resolve_language(
+                            runtime_config,
+                            msg.channel_alias.as_deref(),
+                        );
+                        offer_interruption_replies(
+                            channel.as_ref(),
+                            &msg.reply_target,
+                            msg.thread_ts.clone(),
+                            lang,
+                            &[],
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -11827,7 +11908,15 @@ async fn process_channel_message_body(
                 append_sender_turn(
                     ctx.as_ref(),
                     &history_key,
-                    ChatMessage::assistant("[Task timed out — not continuing this request]"),
+                    ChatMessage::assistant(
+                        neuro_runtime::agent::checkpoint::TurnCheckpoint::from_history(
+                            neuro_api::turn_stop::TurnStopCode::TurnTimeout,
+                            &history,
+                            None,
+                            Vec::new(),
+                        )
+                        .history_note(),
+                    ),
                 );
             }
             if let Some(channel) = target_channel.as_ref() {
@@ -11842,6 +11931,20 @@ async fn process_channel_message_body(
                 let _ = channel
                     .send(&SendMessage::reply_to(&msg, error_text).suppress_voice())
                     .await;
+                if !history_resync_failed {
+                    let lang = neuro_runtime::telegram_ui::resolve_language(
+                        runtime_config,
+                        msg.channel_alias.as_deref(),
+                    );
+                    offer_interruption_replies(
+                        channel.as_ref(),
+                        &msg.reply_target,
+                        msg.thread_ts.clone(),
+                        lang,
+                        &[],
+                    )
+                    .await;
+                }
             }
         }
     }

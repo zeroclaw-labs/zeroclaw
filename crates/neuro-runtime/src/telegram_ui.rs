@@ -438,6 +438,42 @@ pub fn new_session_ack(lang: BotUiLanguage) -> String {
     }
 }
 
+/// Prompt shown above the quick-reply keyboard after an interrupted turn.
+pub fn interruption_prompt(lang: BotUiLanguage) -> String {
+    match lang {
+        BotUiLanguage::Ru => "Работа прервана. Выбери, как продолжить, или напиши своё.".into(),
+        BotUiLanguage::En => {
+            "The work was interrupted. Pick how to continue, or type your own.".into()
+        }
+        BotUiLanguage::Uk => "Роботу перервано. Обери, як продовжити, або напиши своє.".into(),
+    }
+}
+
+/// Quick replies for an interrupted turn: "continue" first, up to two
+/// model-proposed contextual replies, then the fixed fallbacks. Duplicates
+/// (case-insensitive) are dropped, so a model that already offered "continue"
+/// does not produce two buttons.
+pub fn interruption_replies(lang: BotUiLanguage, model_replies: &[String]) -> Vec<String> {
+    let (resume, status, restart) = match lang {
+        BotUiLanguage::Ru => ("Продолжай", "Что уже сделано?", "Начни заново"),
+        BotUiLanguage::En => ("Continue", "What is done so far?", "Start over"),
+        BotUiLanguage::Uk => ("Продовжуй", "Що вже зроблено?", "Почни спочатку"),
+    };
+    let mut out: Vec<String> = vec![resume.to_string()];
+    let candidates = model_replies
+        .iter()
+        .take(3)
+        .map(String::as_str)
+        .chain([status, restart]);
+    for reply in candidates {
+        if !out.iter().any(|r| r.to_lowercase() == reply.to_lowercase()) {
+            out.push(reply.to_string());
+        }
+    }
+    out.truncate(5);
+    out
+}
+
 /// User-friendly one-liner for a provider error category, shown to channel
 /// users when `[channels].verbose_errors` is `false` (the default).
 ///
@@ -830,6 +866,36 @@ pub struct StatFieldLabels {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interruption_replies_lead_with_continue_and_dedupe_model_replies() {
+        let model = vec![
+            "продолжай".to_string(),
+            "Проверь тесты".to_string(),
+            "Запусти деплой".to_string(),
+            "Лишнее".to_string(),
+        ];
+        let replies = interruption_replies(BotUiLanguage::Ru, &model);
+        assert_eq!(
+            replies,
+            vec![
+                "Продолжай",
+                "Проверь тесты",
+                "Запусти деплой",
+                "Что уже сделано?",
+                "Начни заново"
+            ]
+        );
+    }
+
+    #[test]
+    fn interruption_replies_without_model_input_are_the_fixed_set() {
+        let replies = interruption_replies(BotUiLanguage::En, &[]);
+        assert_eq!(
+            replies,
+            vec!["Continue", "What is done so far?", "Start over"]
+        );
+    }
     use crate::ops::UpdateProgressEvent;
 
     #[test]

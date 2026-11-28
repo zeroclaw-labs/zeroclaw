@@ -170,7 +170,11 @@ pub(crate) async fn finish_after_max_iterations(
     };
     let summary_prompt = ChatMessage::user(format!(
         "{exhaustion}. Please provide your best answer based on the work completed so far. \
-         Summarize what you accomplished and what remains to be done."
+         Summarize what you accomplished and what remains to be done. \
+         Then, inside {open} and {close} tags, list 2-3 short replies (under 40 characters \
+         each, one per line, in the user's language) that the user could send to continue.",
+        open = crate::agent::checkpoint::REPLIES_OPEN,
+        close = crate::agent::checkpoint::REPLIES_CLOSE,
     ));
     let summary_prompt_mirror = summary_prompt.clone();
 
@@ -476,7 +480,10 @@ pub(crate) async fn finish_after_max_iterations(
         }
     };
 
-    let raw_text = resp.text.unwrap_or_default();
+    // The quick replies are a delivery hint, not part of the summary: split
+    // them off before the text reaches history or any display sink.
+    let (raw_text, model_replies) =
+        crate::agent::checkpoint::split_suggested_replies(&resp.text.unwrap_or_default());
     if raw_text.is_empty() {
         return Err(limit.stop().into());
     }
@@ -516,6 +523,14 @@ pub(crate) async fn finish_after_max_iterations(
     }
     // History and result payloads keep the unmodified provider text; only the
     // display path is normalized, matching the final-response contract.
+    // Record before the synthetic prompt joins history so the checkpoint
+    // reads the real request; the turn boundary decides how to deliver it.
+    crate::agent::checkpoint::record(crate::agent::checkpoint::TurnCheckpoint::from_history(
+        TurnStopCode::MaxIterations,
+        history,
+        Some(display_text.clone()),
+        model_replies,
+    ));
     history.push(summary_prompt);
     let summary_msg = ChatMessage::assistant(raw_text.clone());
     if let Some(out) = &mut new_messages_out {

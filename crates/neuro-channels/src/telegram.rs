@@ -13955,6 +13955,10 @@ impl Channel for TelegramChannel {
         Ok(())
     }
 
+    fn supports_suggested_replies(&self) -> bool {
+        true
+    }
+
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
         // Strip tool_call tags before processing to prevent Markdown parsing failures
         let content = strip_tool_call_tags(&message.content);
@@ -13993,6 +13997,41 @@ impl Channel for TelegramChannel {
                 let status = resp.status();
                 let err = resp.text().await.unwrap_or_default();
                 anyhow::bail!("Telegram UI send failed ({status}): {err}");
+            }
+            return Ok(());
+        }
+
+        // Quick replies go out as a reply keyboard (not inline buttons): a tap
+        // is sent as an ordinary user message, so the agent needs no callback
+        // handling. Plain text so the prompt needs no markup escaping.
+        if !message.suggested_replies.is_empty() {
+            let keyboard: Vec<Vec<serde_json::Value>> = message
+                .suggested_replies
+                .iter()
+                .map(|reply| vec![serde_json::json!({ "text": reply })])
+                .collect();
+            let mut body = serde_json::json!({
+                "chat_id": chat_id,
+                "text": content,
+                "reply_markup": {
+                    "keyboard": keyboard,
+                    "resize_keyboard": true,
+                    "one_time_keyboard": true,
+                },
+            });
+            if let Some(tid) = thread_id {
+                body["message_thread_id"] = serde_json::Value::String(tid.to_string());
+            }
+            let resp = self
+                .http_client()
+                .post(self.api_url("sendMessage"))
+                .json(&body)
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let err = resp.text().await.unwrap_or_default();
+                anyhow::bail!("Telegram quick-reply send failed ({status}): {err}");
             }
             return Ok(());
         }

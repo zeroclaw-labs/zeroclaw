@@ -4905,6 +4905,7 @@ mod tests {
             references: Vec::new(),
             force_voice: false,
             suppress_voice: false,
+            suggested_replies: Vec::new(),
         };
         let err = ch.send(&msg).await.unwrap_err();
         assert!(err.to_string().contains("unknown or expired"));
