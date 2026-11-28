@@ -5844,13 +5844,19 @@ impl AssistantChannelOutcome {
     }
 }
 
+/// What one precheck billed, summed over its provider attempts.
+#[derive(Debug)]
+struct PrecheckUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cost_usd: Option<f64>,
+}
+
 async fn classify_channel_reply_intent(
-    model_provider: &dyn ModelProvider,
+    model_access: &ResolvedModelAccess<'_>,
     system_prompt: &str,
     history: &[ChatMessage],
-    model: &str,
-    temperature: Option<f64>,
-) -> anyhow::Result<AssistantChannelOutcome> {
+) -> anyhow::Result<(AssistantChannelOutcome, PrecheckUsage)> {
     let mut convo = String::from(
         "Decide whether the assistant should send any visible reply to the latest inbound \
          channel message, and if not, which kind of non-reply it is.\n\nReturn exactly one of:\n\
@@ -5889,10 +5895,31 @@ async fn classify_channel_reply_intent(
         let _ = writeln!(convo, "[{role}] {safe_content}");
     }
 
-    let response = ProviderDispatch::from_ref(model_provider)
-        .chat_with_system(Some(system_prompt), &convo, model, temperature)
-        .await?;
-    Ok(parse_reply_intent(&response))
+    // The metered seam bills every provider attempt, accepted or not, to
+    // the cost scope the caller installs.
+    let messages = [ChatMessage::system(system_prompt), ChatMessage::user(convo)];
+    let request = zeroclaw_providers::ChatRequest {
+        messages: &messages,
+        tools: None,
+        thinking: None,
+    };
+    let mut settled = Vec::new();
+    let response = model_access.run_model_query(request, &mut settled).await?;
+    let usage = PrecheckUsage {
+        input_tokens: settled
+            .iter()
+            .filter_map(|a| a.input_tokens)
+            .reduce(u64::saturating_add),
+        output_tokens: settled
+            .iter()
+            .filter_map(|a| a.output_tokens)
+            .reduce(u64::saturating_add),
+        cost_usd: settled
+            .iter()
+            .filter_map(|a| a.cost_usd)
+            .reduce(|a, b| a + b),
+    };
+    Ok((parse_reply_intent(response.text_or_empty()), usage))
 }
 
 /// Parse the classifier's raw output into an `AssistantChannelOutcome`. Pure
@@ -5937,7 +5964,7 @@ async fn resolve_classifier_route(
     ctx: &ChannelRuntimeContext,
     provider_ref: &zeroclaw_config::providers::ModelProviderRef,
     defaults_snapshot: &ChannelRuntimeDefaultsSnapshot,
-) -> Option<(Arc<dyn ModelProvider>, String, Option<f64>)> {
+) -> Option<(Arc<dyn ModelProvider>, String, String, Option<f64>)> {
     let provider_str = provider_ref.as_str().trim();
     if provider_str.is_empty() {
         return None;
@@ -6018,7 +6045,7 @@ async fn resolve_classifier_route(
         "classifier_provider override active"
     );
 
-    Some((provider, model, temperature))
+    Some((provider, provider_str.to_string(), model, temperature))
 }
 
 fn outcome_for_no_reply(reason: &str, kind: NoReplyKind) -> AssistantChannelOutcome {
@@ -9956,6 +9983,16 @@ async fn process_channel_message_body(
         None
     };
 
+    // Built before the precheck so it bills under the same cost scope as the
+    // tool loop below.
+    let cost_tracking_context = ctx.cost_tracking.clone().map(|state| {
+        zeroclaw_runtime::agent::loop_::ToolLoopCostTrackingContext::new(
+            state.tracker,
+            state.model_provider_pricing,
+        )
+        .with_agent_alias(state.agent_alias.as_str())
+    });
+
     // ── Reply-intent precheck ────────────────────────────────────────
     let direct_message = target_channel
         .as_ref()
@@ -10007,34 +10044,50 @@ async fn process_channel_message_body(
                 } else {
                     None
                 };
-                let (classifier_provider_arc, classifier_model_owned, classifier_temperature): (
-                    Arc<dyn ModelProvider>,
-                    String,
-                    Option<f64>,
-                ) = configured_classifier.unwrap_or_else(|| {
-                    (
-                        Arc::clone(&active_model_provider),
-                        route.model.clone(),
-                        None,
-                    )
-                });
+                // The provider name keys the cost record's pricing, as
+                // `route.model_provider` does for the tool loop's calls.
+                let (
+                    classifier_provider_arc,
+                    classifier_provider_name,
+                    classifier_model_owned,
+                    classifier_temperature,
+                ): (Arc<dyn ModelProvider>, String, String, Option<f64>) =
+                    configured_classifier.unwrap_or_else(|| {
+                        (
+                            Arc::clone(&active_model_provider),
+                            route.model_provider.clone(),
+                            route.model.clone(),
+                            None,
+                        )
+                    });
 
                 let started = Instant::now();
+                let classifier_access = ResolvedModelAccess {
+                    model_provider: classifier_provider_arc.as_ref(),
+                    provider_name: classifier_provider_name.as_str(),
+                    model: classifier_model_owned.as_str(),
+                    dispatch_model: classifier_model_owned.as_str(),
+                    temperature: classifier_temperature.or(runtime_defaults.defaults.temperature),
+                };
+                let precheck_future = classify_channel_reply_intent(
+                    &classifier_access,
+                    history[0].content.as_str(),
+                    &history,
+                );
                 let precheck_future =
                     zeroclaw_providers::reliable::scope_provider_attempt_allowlist(
                         attempt_allowlist.clone(),
-                        classify_channel_reply_intent(
-                            classifier_provider_arc.as_ref(),
-                            history[0].content.as_str(),
-                            &history,
-                            classifier_model_owned.as_str(),
-                            classifier_temperature.or(runtime_defaults.defaults.temperature),
-                        ),
-                );
+                        precheck_future,
+                    );
+                let precheck_future =
+                    scope_session_key(Some(history_key.clone()), precheck_future);
+                let precheck_future =
+                    zeroclaw_runtime::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT
+                        .scope(cost_tracking_context.clone(), precheck_future);
                 match tokio::time::timeout(Duration::from_secs(precheck.timeout_secs), precheck_future)
                     .await
                 {
-                    Ok(Ok(outcome)) => {
+                    Ok(Ok((outcome, usage))) => {
                         ::zeroclaw_log::record!(
                             INFO,
                             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -10044,10 +10097,37 @@ async fn process_channel_message_body(
                                 .with_attrs(::serde_json::json!({
                                     "classifier_model": classifier_model_owned.as_str(),
                                     "phase": "precheck",
+                                    "input_tokens": usage.input_tokens,
+                                    "output_tokens": usage.output_tokens,
+                                    "cost_usd": usage.cost_usd,
                                 })),
                             "reply-intent precheck completed"
                         );
                         outcome
+                    }
+                    // A spent budget refuses the classifier, and the turn would
+                    // stop on it too. Failing open would post that refusal into
+                    // the channel for every unaddressed message, chatter
+                    // included, so leave the message unanswered.
+                    Ok(Err(e))
+                        if zeroclaw_api::turn_stop::turn_stop(&e).is_some_and(|stop| {
+                            stop.code == zeroclaw_api::turn_stop::TurnStopCode::BudgetExhausted
+                        }) =>
+                    {
+                        ::zeroclaw_log::record!(
+                            INFO,
+                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Skip)
+                                .with_attrs(::serde_json::json!({
+                                    "classifier_model": classifier_model_owned.as_str(),
+                                    "phase": "precheck",
+                                    "reason": "budget_exhausted",
+                                })),
+                            "reply-intent precheck skipped"
+                        );
+                        AssistantChannelOutcome::NoReply {
+                            kind: NoReplyKind::Informational,
+                            reason: None,
+                        }
                     }
                     Ok(Err(e)) => {
                         let safe_err = zeroclaw_providers::sanitize_api_error(&e.to_string());
@@ -10460,13 +10540,6 @@ async fn process_channel_message_body(
         ctx.max_tool_iterations,
         scale_cap,
     );
-    let cost_tracking_context = ctx.cost_tracking.clone().map(|state| {
-        zeroclaw_runtime::agent::loop_::ToolLoopCostTrackingContext::new(
-            state.tracker,
-            state.model_provider_pricing,
-        )
-        .with_agent_alias(state.agent_alias.as_str())
-    });
     let llm_call_start = Instant::now();
     #[allow(clippy::cast_possible_truncation)]
     let elapsed_before_llm_ms = started_at.elapsed().as_millis() as u64;
@@ -23621,7 +23694,7 @@ temperature = 0.3
         )
         .await;
 
-        let (_, _, temp) = result.expect("must resolve to alias");
+        let (_, _, _, temp) = result.expect("must resolve to alias");
         assert_eq!(
             temp,
             Some(0.0),
@@ -34291,6 +34364,267 @@ BTC is currently around $65,000 based on latest tool output."#
         assert_eq!(
             sent_messages.as_slice(),
             ["chat-precheck-timeout:visible reply"]
+        );
+    }
+
+    /// A classifier that reports provider usage only on the structured
+    /// `chat` path, as real providers do; the string paths carry none.
+    #[derive(Default)]
+    struct UsageReportingClassifier {
+        chat_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for UsageReportingClassifier {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok("NO_REPLY[INFO]: background chatter".to_string())
+        }
+
+        async fn chat(
+            &self,
+            _request: zeroclaw_providers::ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            self.chat_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(zeroclaw_providers::ChatResponse {
+                text: Some("NO_REPLY[INFO]: background chatter".to_string()),
+                tool_calls: Vec::new(),
+                usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    input_tokens: Some(100),
+                    output_tokens: Some(10),
+                    ..Default::default()
+                }),
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for UsageReportingClassifier {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "UsageReportingClassifier"
+        }
+    }
+
+    /// A runtime context whose agent `test-agent` bills to `tracker` and routes
+    /// its precheck to a [`UsageReportingClassifier`] serving `fast-intent`,
+    /// priced at $1 per million input and $2 per million output tokens.
+    fn precheck_cost_ctx(
+        tracker: Arc<zeroclaw_runtime::cost::CostTracker>,
+    ) -> (
+        Arc<ChannelRuntimeContext>,
+        Arc<RecordingChannel>,
+        Arc<UsageReportingClassifier>,
+        Arc<PrecheckProbeModelProvider>,
+    ) {
+        let channel_impl = Arc::new(RecordingChannel::default());
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let main_provider_impl = Arc::new(PrecheckProbeModelProvider::default());
+        let main_provider: Arc<dyn ModelProvider> = main_provider_impl.clone();
+        let classifier_impl = Arc::new(UsageReportingClassifier::default());
+        let classifier: Arc<dyn ModelProvider> = classifier_impl.clone();
+        let mut prompt_config = zeroclaw_config::schema::Config::default();
+        prompt_config.providers.models.openai.insert(
+            "my-classifier".to_string(),
+            zeroclaw_config::schema::OpenAIModelProviderConfig {
+                base: zeroclaw_config::schema::ModelProviderConfig {
+                    model: Some("fast-intent".to_string()),
+                    ..Default::default()
+                },
+            },
+        );
+        let agent_cfg = zeroclaw_config::schema::AliasedAgentConfig {
+            classifier_provider: zeroclaw_config::providers::ModelProviderRef::from(
+                "openai.my-classifier",
+            ),
+            ..Default::default()
+        };
+        let base_ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            channel,
+            main_provider,
+            prompt_config,
+            agent_cfg,
+            "test-provider",
+            None,
+        );
+        base_ctx
+            .provider_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("openai.my-classifier".to_string(), classifier);
+        let mut runtime_ctx = (*base_ctx).clone();
+        let pricing = HashMap::from([(
+            "openai".to_string(),
+            HashMap::from([
+                ("fast-intent.input".to_string(), 1.0),
+                ("fast-intent.output".to_string(), 2.0),
+            ]),
+        )]);
+        runtime_ctx.cost_tracking = Some(ChannelCostTrackingState {
+            tracker,
+            model_provider_pricing: Arc::new(pricing),
+            agent_alias: Arc::new("test-agent".to_string()),
+        });
+        (
+            Arc::new(runtime_ctx),
+            channel_impl,
+            classifier_impl,
+            main_provider_impl,
+        )
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn the_reply_intent_precheck_records_its_usage() {
+        let _writer_guard = zeroclaw_log::__private_test_writer_lock();
+        let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+        zeroclaw_log::try_install_capture_subscriber();
+        let mut rx = zeroclaw_log::subscribe_or_install();
+        while rx.try_recv().is_ok() {}
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tracker = Arc::new(
+            zeroclaw_runtime::cost::CostTracker::new(
+                zeroclaw_config::schema::CostConfig::default(),
+                tmp.path(),
+            )
+            .expect("cost tracker"),
+        );
+        let (runtime_ctx, _channel, classifier_impl, main_provider_impl) =
+            precheck_cost_ctx(Arc::clone(&tracker));
+
+        let msg = zeroclaw_api::channel::ChannelMessage {
+            id: "msg-precheck-usage".to_string(),
+            sender: "alice".to_string(),
+            reply_target: "chat-precheck".to_string(),
+            content: "background chatter".to_string(),
+            channel: "test-channel".into(),
+            timestamp: 1,
+            ..Default::default()
+        };
+        process_channel_message(runtime_ctx, msg, CancellationToken::new()).await;
+
+        assert_eq!(classifier_impl.chat_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(main_provider_impl.main_calls.load(Ordering::SeqCst), 0);
+        let ledger = std::fs::read_to_string(tmp.path().join("state").join("costs.jsonl"))
+            .expect("cost ledger");
+        let records: Vec<serde_json::Value> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("ledger record"))
+            .collect();
+        assert_eq!(records.len(), 1, "{ledger}");
+        let record = &records[0];
+        assert_eq!(record["agent_alias"], "test-agent", "{record}");
+        assert_eq!(
+            record["conversation_id"], "test-channel_chat-precheck_alice",
+            "{record}"
+        );
+        assert_eq!(record["usage"]["model"], "fast-intent", "{record}");
+        assert_eq!(record["usage"]["input_tokens"], 100, "{record}");
+        assert_eq!(record["usage"]["output_tokens"], 10, "{record}");
+        // 100 * $1/M + 10 * $2/M
+        let cost_usd = record["usage"]["cost_usd"].as_f64().expect("cost_usd");
+        assert!((cost_usd - 0.000_12).abs() < 1e-12, "{record}");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut precheck_event = None;
+        while std::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(50), rx.recv()).await {
+                Ok(Ok(value)) => {
+                    if value
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|m| m == "reply-intent precheck completed")
+                        && value
+                            .pointer("/attributes/message_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|id| id == "msg-precheck-usage")
+                    {
+                        precheck_event = Some(value);
+                        break;
+                    }
+                }
+                Ok(Err(_)) => break,
+                Err(_) => continue,
+            }
+        }
+        let value = precheck_event.expect("reply-intent precheck log should be emitted");
+        assert_eq!(value["attributes"]["input_tokens"], 100, "{value}");
+        assert_eq!(value["attributes"]["output_tokens"], 10, "{value}");
+        let cost_usd = value["attributes"]["cost_usd"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("cost_usd on the precheck event: {value}"));
+        assert!((cost_usd - 0.000_12).abs() < 1e-12, "{value}");
+    }
+
+    #[tokio::test]
+    async fn a_spent_budget_leaves_an_unaddressed_message_unanswered() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tracker = Arc::new(
+            zeroclaw_runtime::cost::CostTracker::new(
+                zeroclaw_config::schema::CostConfig {
+                    daily_limit_usd: 0.01,
+                    ..Default::default()
+                },
+                tmp.path(),
+            )
+            .expect("cost tracker"),
+        );
+        // One million tokens at $1 per million: $1 spent against a $0.01 limit.
+        tracker
+            .record_usage(zeroclaw_config::cost::TokenUsage::new(
+                "earlier-model",
+                1_000_000,
+                0,
+                0,
+                1.0,
+                0.0,
+                0.0,
+            ))
+            .expect("seed the ledger");
+        let (runtime_ctx, channel_impl, classifier_impl, main_provider_impl) =
+            precheck_cost_ctx(Arc::clone(&tracker));
+
+        process_channel_message(
+            runtime_ctx,
+            zeroclaw_api::channel::ChannelMessage {
+                id: "msg-precheck-budget".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-precheck".to_string(),
+                content: "background chatter".to_string(),
+                channel: "test-channel".into(),
+                timestamp: 1,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert_eq!(classifier_impl.chat_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(main_provider_impl.main_calls.load(Ordering::SeqCst), 0);
+        let sent_messages = channel_impl.sent_messages.lock().await;
+        assert!(
+            sent_messages.is_empty(),
+            "a spent budget must not post its refusal: {sent_messages:?}"
+        );
+        let ledger = std::fs::read_to_string(tmp.path().join("state").join("costs.jsonl"))
+            .expect("cost ledger");
+        assert_eq!(
+            ledger.lines().count(),
+            1,
+            "only the seeded record: {ledger}"
         );
     }
 
