@@ -852,7 +852,7 @@ pub struct FieldDescriptor {
 /// filters to the per-section "essential" allowlist.
 pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor> {
     const SYNTHETIC_ALIAS: &str = "qs0probe";
-    let (section_path, essentials, codex_auth_preselected) = match section {
+    let (section_path, essentials, extras, codex_auth_preselected) = match section {
         FieldSection::ModelProvider => {
             let Some((provider_type, codex_auth_preselected)) =
                 resolve_model_provider_type(type_key)
@@ -862,6 +862,7 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
             (
                 format!("providers.models.{provider_type}"),
                 MODEL_PROVIDER_ESSENTIALS,
+                NO_ESSENTIAL_EXTRAS,
                 codex_auth_preselected,
             )
         }
@@ -871,9 +872,15 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
             } else {
                 CHANNEL_ESSENTIALS
             };
-            (format!("channels.{type_key}"), essentials, false)
+            let extras = channel_essential_extras(type_key);
+            (format!("channels.{type_key}"), essentials, extras, false)
         }
-        FieldSection::PeerGroup => ("peer_groups".to_string(), PEER_GROUP_ESSENTIALS, false),
+        FieldSection::PeerGroup => (
+            "peer_groups".to_string(),
+            PEER_GROUP_ESSENTIALS,
+            NO_ESSENTIAL_EXTRAS,
+            false,
+        ),
     };
 
     // A throwaway Config we can mutate freely. Inject one default
@@ -893,7 +900,7 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
         let Some(field_path) = info.name.strip_prefix(&leaf_prefix) else {
             continue;
         };
-        if !essentials.contains(&field_path) {
+        if !essentials.contains(&field_path) && !extras.contains(&field_path) {
             continue;
         }
         let default = if section_path == "channels.webhook" && field_path == "port" {
@@ -962,6 +969,42 @@ const WEBHOOK_CHANNEL_ESSENTIALS: &[&str] = &[
     "secret",
 ];
 const PEER_GROUP_ESSENTIALS: &[&str] = &["channel", "external_peers", "agents", "ignore"];
+
+/// Channel families whose required credential leaves are not shared with the
+/// bot-token family above. Without these rows Quickstart advertises zero
+/// credential fields for the family, stages an alias with only `enabled`, and
+/// the next load drops the section because `prune_empty_leaves` removed a
+/// required leaf. `use_feishu` rides along as a regional choice, not a
+/// credential.
+const CHANNEL_ESSENTIAL_EXTRAS: &[(&str, &[&str])] = &[
+    ("lark", &["app_id", "app_secret", "use_feishu"]),
+    ("qq", &["app_id", "app_secret"]),
+    ("dingtalk", &["client_id", "client_secret"]),
+    ("wecom", &["webhook_key"]),
+    ("wecom_ws", &["bot_id", "secret"]),
+    ("matrix", &["homeserver"]),
+];
+
+/// Advertised extras that are choices rather than required credentials.
+const CHANNEL_OPTIONAL_EXTRAS: &[&str] = &["use_feishu"];
+
+const NO_ESSENTIAL_EXTRAS: &[&str] = &[];
+
+fn channel_essential_extras(channel_type: &str) -> &'static [&'static str] {
+    CHANNEL_ESSENTIAL_EXTRAS
+        .iter()
+        .find_map(|(kind, fields)| (*kind == channel_type).then_some(*fields))
+        .unwrap_or(NO_ESSENTIAL_EXTRAS)
+}
+
+/// The advertised extras a fresh alias cannot be staged without. Derived from
+/// the same table so a field cannot be required without also being collectable.
+fn channel_required_credentials(channel_type: &str) -> impl Iterator<Item = &'static str> {
+    channel_essential_extras(channel_type)
+        .iter()
+        .copied()
+        .filter(|field| !CHANNEL_OPTIONAL_EXTRAS.contains(field))
+}
 
 const QUICKSTART_AUTH_MODE_FIELD: &str = "auth_mode";
 const QUICKSTART_AUTH_MODE_API_KEY: &str = "api_key";
@@ -1741,6 +1784,29 @@ fn apply_channels(
                         format!("channel field `{key}` is not available in Quickstart"),
                         "cli-quickstart-error-channel-field-not-advertised",
                         &[("field", key.as_str())],
+                    ));
+                    continue;
+                }
+                let channel_reference = format!("{config_channel_type}.{alias}");
+                if let Some(missing) =
+                    channel_required_credentials(config_channel_type).find(|field| {
+                        entry
+                            .fields
+                            .get(*field)
+                            .and_then(|value| usable_quickstart_value(value))
+                            .is_none()
+                    })
+                {
+                    errors.push(QuickstartError::for_surface(
+                        ctx,
+                        QuickstartStep::Channels,
+                        format!("channels[{idx}].fields.{missing}"),
+                        format!("channel `{channel_reference}` requires `{missing}`"),
+                        "cli-quickstart-error-channel-credentials-required",
+                        &[
+                            ("reference", channel_reference.as_str()),
+                            ("field", missing),
+                        ],
                     ));
                     continue;
                 }
@@ -3125,6 +3191,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn channel_quickstart_fields_include_required_credentials() {
+        let cases: &[(&str, &[&str])] = &[
+            ("lark", &["app_id", "app_secret", "use_feishu"]),
+            ("qq", &["app_id", "app_secret"]),
+            ("dingtalk", &["client_id", "client_secret"]),
+            ("wecom", &["webhook_key"]),
+            ("wecom_ws", &["bot_id", "secret"]),
+            ("matrix", &["homeserver"]),
+        ];
+        for (channel_type, expected) in cases {
+            let keys: Vec<String> = super::field_shape(super::FieldSection::Channel, channel_type)
+                .into_iter()
+                .map(|row| row.key)
+                .collect();
+            for key in *expected {
+                assert!(
+                    keys.iter().any(|candidate| candidate == key),
+                    "{channel_type} Quickstart fields must include `{key}`; got {keys:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn channel_required_credentials_are_all_advertised() {
+        for (channel_type, _) in super::CHANNEL_ESSENTIAL_EXTRAS {
+            let advertised: Vec<&str> = super::channel_essential_extras(channel_type).to_vec();
+            for field in super::channel_required_credentials(channel_type) {
+                assert!(
+                    advertised.contains(&field),
+                    "{channel_type} requires `{field}` without advertising it"
+                );
+            }
+        }
+    }
+
     async fn apply_to_temp(submission: BuilderSubmission) -> (tempfile::TempDir, Config) {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
@@ -3324,6 +3427,106 @@ mod tests {
             "123:ABC"
         );
         assert!(reloaded.channels.telegram["ops"].enabled);
+    }
+
+    #[tokio::test]
+    async fn lark_channel_fields_persist_credentials_and_region() {
+        let mut submission = fresh_submission("bot");
+        submission.channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "lark",
+            "feishu",
+            &[
+                ("app_id", "cli_test_app"),
+                ("app_secret", "lark-secret"),
+                ("use_feishu", "true"),
+            ],
+        ))];
+
+        let (dir, _) = apply_to_temp(submission).await;
+        let reloaded = reload(&dir);
+        let lark = &reloaded.channels.lark["feishu"];
+        assert_eq!(lark.app_id, "cli_test_app");
+        assert!(lark.use_feishu);
+        assert!(lark.enabled);
+        let store = zeroclaw_config::secrets::SecretStore::new(dir.path(), true);
+        assert_eq!(store.decrypt(&lark.app_secret).unwrap(), "lark-secret");
+    }
+
+    #[test]
+    fn channel_apply_rejects_missing_required_credentials() {
+        let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+            ("lark", vec![]),
+            ("lark", vec![("app_id", "cli_test")]),
+            ("qq", vec![("app_id", "qq-id")]),
+            ("dingtalk", vec![("client_id", "ding-id")]),
+            ("wecom", vec![]),
+            ("wecom_ws", vec![("bot_id", "bot-id")]),
+            ("matrix", vec![]),
+        ];
+
+        for (channel_type, fields) in cases {
+            let mut cfg = Config::default();
+            let channels = vec![SelectorChoice::Fresh(fresh_channel(
+                channel_type,
+                "probe",
+                &fields,
+            ))];
+            let mut errors = Vec::new();
+
+            let refs = apply_channels(&mut cfg, &channels, &mut errors, None);
+
+            assert!(
+                refs.is_empty(),
+                "{channel_type} with {fields:?} must not stage an alias"
+            );
+            assert!(
+                errors.iter().any(|error| {
+                    error.field.starts_with("channels[0].fields.")
+                        && error.message.contains("requires")
+                }),
+                "{channel_type} with {fields:?} must report the missing credential; got {errors:?}"
+            );
+            assert!(
+                !channel_exists(&cfg, channel_type, "probe"),
+                "{channel_type} must not leave a partial alias behind"
+            );
+        }
+    }
+
+    #[test]
+    fn channel_apply_accepts_complete_required_credentials() {
+        let cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+            (
+                "lark",
+                vec![("app_id", "cli_test"), ("app_secret", "secret")],
+            ),
+            ("qq", vec![("app_id", "qq-id"), ("app_secret", "qq-secret")]),
+            (
+                "dingtalk",
+                vec![("client_id", "ding-id"), ("client_secret", "ding-secret")],
+            ),
+            ("wecom", vec![("webhook_key", "hook-key")]),
+            (
+                "wecom_ws",
+                vec![("bot_id", "bot-id"), ("secret", "bot-secret")],
+            ),
+            ("matrix", vec![("homeserver", "matrix.example.org")]),
+        ];
+
+        for (channel_type, fields) in cases {
+            let mut cfg = Config::default();
+            let channels = vec![SelectorChoice::Fresh(fresh_channel(
+                channel_type,
+                "probe",
+                &fields,
+            ))];
+            let mut errors = Vec::new();
+
+            let refs = apply_channels(&mut cfg, &channels, &mut errors, None);
+
+            assert!(errors.is_empty(), "{channel_type} apply errors: {errors:?}");
+            assert_eq!(refs, [format!("{channel_type}.probe")]);
+        }
     }
 
     #[tokio::test]

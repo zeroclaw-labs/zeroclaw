@@ -12237,6 +12237,28 @@ pub(crate) fn validate_required_field(
     Ok(())
 }
 
+/// Apply [`validate_required_field`] to every required credential of one
+/// channel alias. Channel families whose credential leaves are not named
+/// `bot_token` cannot use [`validate_required_bot_token`]'s suffix-derived
+/// enabled path, so they call this with their explicit leaf names.
+pub(crate) fn validate_required_credentials(
+    channel: &str,
+    alias: &str,
+    enabled: bool,
+    fields: &[(&str, &str)],
+) -> Result<()> {
+    let enabled_path = format!("channels.{channel}.{alias}.enabled");
+    for (name, value) in fields {
+        validate_required_field(
+            &format!("channels.{channel}.{alias}.{name}"),
+            &enabled_path,
+            enabled,
+            value,
+        )?;
+    }
+    Ok(())
+}
+
 unsafe fn set_proxy_env_pair(key: &str, value: Option<&str>) {
     let lowercase_key = key.to_ascii_lowercase();
     if let Some(value) = value.and_then(|candidate| normalize_proxy_url_option(Some(candidate))) {
@@ -18832,7 +18854,13 @@ pub struct MatrixConfig {
     /// Matrix server name or homeserver URL (e.g. `"matrix.org"` or
     /// `"https://matrix.example.org"`). Server names use standard
     /// `/.well-known/matrix/client` discovery.
+    ///
+    /// `#[serde(default)]` so a freshly created alias whose empty value is
+    /// stripped by `prune_empty_leaves` still deserializes instead of being
+    /// dropped. An enabled alias must still carry a real value; see
+    /// `Config::validate`.
     #[tab(Connection)]
+    #[serde(default)]
     pub homeserver: String,
     /// Matrix access token for the bot account. When unset, the channel
     /// falls back to password login using `user_id` + `password`.
@@ -18984,12 +19012,12 @@ pub struct MatrixConfig {
 }
 
 impl Default for MatrixConfig {
-    /// Built by deserializing an object supplying only `homeserver`, the one
-    /// field with no serde default - a Matrix channel must always name a
-    /// homeserver, so it stays required rather than gaining one. Every other
-    /// field either declares a serde default or is an `Option`, so this is
-    /// the minimal object that makes the deserialize total; those defaults
-    /// stay the only source of truth for everything but `homeserver`.
+    /// Deserialized from an empty homeserver object rather than derived, for
+    /// the same reason as `LarkConfig::default`: the distinct serde defaults
+    /// must stay the only source of truth. `homeserver` defaults to an empty
+    /// string so a freshly created alias survives `prune_empty_leaves`; an
+    /// enabled alias still needs a real homeserver, which Quickstart requires
+    /// before staging it.
     fn default() -> Self {
         serde_json::from_str(r#"{"homeserver":""}"#)
             .expect("every other MatrixConfig field declares a serde default or is Option")
@@ -20487,11 +20515,21 @@ pub struct LarkConfig {
     #[serde(default)]
     pub enabled: bool,
     /// App ID from Lark/Feishu developer console
+    ///
+    /// `#[serde(default)]` so a freshly created alias whose empty value is
+    /// stripped by `prune_empty_leaves` before the incremental write still
+    /// deserializes, instead of failing with `missing field 'app_id'` and
+    /// being dropped by the resilient salvage pass. An enabled alias must
+    /// still carry a real value; see `Config::validate`.
     #[tab(Connection)]
+    #[serde(default)]
     pub app_id: String,
     /// App Secret from Lark/Feishu developer console
+    ///
+    /// Same `prune_empty_leaves` accommodation as `app_id`.
     #[secret]
     #[tab(Connection)]
+    #[serde(default)]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub app_secret: String,
     /// Encrypt key for webhook message decryption and signed event-subscription
@@ -20579,13 +20617,14 @@ pub struct LarkConfig {
 }
 
 impl Default for LarkConfig {
-    /// Built by deserializing an object supplying only `app_id` and
-    /// `app_secret`, the two fields with no serde default - a Lark channel
-    /// must always name its app credentials, so they stay required rather
-    /// than gaining one. Every other field either declares a serde default
-    /// or is an `Option`, so this is the minimal object that makes the
-    /// deserialize total; those defaults stay the only source of truth for
-    /// everything but `app_id` and `app_secret`.
+    /// Deserialized from an empty credential object rather than derived:
+    /// a derived `Default` zeroes `approval_timeout_secs` too, which would
+    /// turn a Rust-constructed alias into one that denies every approval.
+    /// Every field declares a serde default or is an `Option`, so this is a
+    /// total deserialize and those defaults stay the only source of truth.
+    /// `app_id` / `app_secret` default to empty strings so a freshly created
+    /// alias survives `prune_empty_leaves`; an enabled alias still needs
+    /// real credentials, which Quickstart requires before staging it.
     fn default() -> Self {
         serde_json::from_str(r#"{"app_id":"","app_secret":""}"#)
             .expect("every other LarkConfig field declares a serde default or is Option")
@@ -21194,11 +21233,18 @@ pub struct DingTalkConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Client ID (AppKey) from DingTalk developer console
+    ///
+    /// `#[serde(default)]` so a freshly created alias whose empty value is
+    /// stripped by `prune_empty_leaves` still deserializes instead of being
+    /// dropped. An enabled alias must still carry a real value; see
+    /// `Config::validate`.
     #[tab(Connection)]
+    #[serde(default)]
     pub client_id: String,
     /// Client Secret (AppSecret) from DingTalk developer console
     #[secret]
     #[tab(Connection)]
+    #[serde(default)]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub client_secret: String,
     /// Per-channel proxy URL (http, https, socks5, socks5h).
@@ -21236,8 +21282,14 @@ pub struct WeComConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Webhook key from WeCom Bot configuration
+    ///
+    /// `#[serde(default)]` so a freshly created alias whose empty value is
+    /// stripped by `prune_empty_leaves` still deserializes instead of being
+    /// dropped. An enabled alias must still carry a real value; see
+    /// `Config::validate`.
     #[secret]
     #[tab(Connection)]
+    #[serde(default)]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub webhook_key: String,
 
@@ -21284,9 +21336,16 @@ pub struct WeComWsConfig {
     #[serde(default)]
     pub enabled: bool,
     /// Bot ID for WeCom WebSocket subscription.
+    ///
+    /// `#[serde(default)]` so a freshly created alias whose empty value is
+    /// stripped by `prune_empty_leaves` still deserializes instead of being
+    /// dropped. An enabled alias must still carry a real value; see
+    /// `Config::validate`.
+    #[serde(default)]
     pub bot_id: String,
     /// Secret for WeCom WebSocket subscription authentication.
     #[secret]
+    #[serde(default)]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub secret: String,
     /// Allowed WeCom user IDs. Empty = deny all, "*" = allow all users.
@@ -21406,11 +21465,18 @@ pub struct QQConfig {
     #[serde(default)]
     pub enabled: bool,
     /// App ID from QQ Bot developer console
+    ///
+    /// `#[serde(default)]` so a freshly created alias whose empty value is
+    /// stripped by `prune_empty_leaves` still deserializes instead of being
+    /// dropped. An enabled alias must still carry a real value; see
+    /// `Config::validate`.
     #[tab(Connection)]
+    #[serde(default)]
     pub app_id: String,
     /// App Secret from QQ Bot developer console
     #[secret]
     #[tab(Connection)]
+    #[serde(default)]
     #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
     pub app_secret: String,
     /// Per-channel proxy URL (http, https, socks5, socks5h).
@@ -25543,6 +25609,12 @@ impl Config {
             matrix.validate_stream_tool_arguments().with_context(|| {
                 format!("invalid channels.matrix.{alias}.stream_tool_arguments")
             })?;
+            validate_required_credentials(
+                "matrix",
+                alias,
+                matrix.enabled,
+                &[("homeserver", &matrix.homeserver)],
+            )?;
         }
 
         for (alias, slack) in &self.channels.slack {
@@ -25559,6 +25631,59 @@ impl Config {
 
         for (alias, dc) in &self.channels.discord {
             dc.validate_bot_token(alias)?;
+        }
+
+        // Lark/Feishu, QQ, DingTalk, and WeCom name their required
+        // credentials differently from the bot-token family, so each family
+        // states its leaves explicitly. Same crashloop rationale as Signal
+        // and Voice Call below: an enabled alias with an empty credential
+        // never connects, and its supervisor would restart it forever.
+        for (alias, lk) in &self.channels.lark {
+            validate_required_credentials(
+                "lark",
+                alias,
+                lk.enabled,
+                &[("app_id", &lk.app_id), ("app_secret", &lk.app_secret)],
+            )?;
+        }
+
+        for (alias, qq) in &self.channels.qq {
+            validate_required_credentials(
+                "qq",
+                alias,
+                qq.enabled,
+                &[("app_id", &qq.app_id), ("app_secret", &qq.app_secret)],
+            )?;
+        }
+
+        for (alias, ding) in &self.channels.dingtalk {
+            validate_required_credentials(
+                "dingtalk",
+                alias,
+                ding.enabled,
+                &[
+                    ("client_id", &ding.client_id),
+                    ("client_secret", &ding.client_secret),
+                ],
+            )?;
+        }
+
+        for (alias, wecom) in &self.channels.wecom {
+            validate_required_credentials(
+                "wecom",
+                alias,
+                wecom.enabled,
+                &[("webhook_key", &wecom.webhook_key)],
+            )?;
+        }
+
+        for (alias, wecom) in &self.channels.wecom_ws {
+            validate_required_credentials(
+                "wecom_ws",
+                alias,
+                wecom.enabled,
+                &[("bot_id", &wecom.bot_id), ("secret", &wecom.secret)],
+            )?;
         }
 
         // Signal and Voice Call: like Telegram/Discord's bot_token, these
@@ -52217,6 +52342,77 @@ model = "gpt-4o"
             reloaded.channels.discord.contains_key("myalias"),
             "created discord alias must survive save_dirty + reload; got:\n{written}"
         );
+    }
+
+    /// Required-credential twins of the Telegram/Discord alias tests: a fresh
+    /// alias created with `create_map_key` + `mark_dirty` has every required
+    /// leaf emptied by `prune_empty_leaves`, so the family's credential
+    /// fields must carry `#[serde(default)]` or the alias is salvage-dropped
+    /// on reload.
+    #[test]
+    async fn required_credential_channel_aliases_survive_incremental_save() {
+        for section in [
+            "channels.lark",
+            "channels.qq",
+            "channels.dingtalk",
+            "channels.wecom",
+            "channels.wecom_ws",
+            "channels.matrix",
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let config_path = tmp.path().join("config.toml");
+            std::fs::write(
+                &config_path,
+                format!(
+                    "schema_version = {}\n\n[observability]\nbackend = \"none\"\n",
+                    crate::migration::CURRENT_SCHEMA_VERSION
+                ),
+            )
+            .unwrap();
+
+            let mut config = Config {
+                config_path: config_path.clone(),
+                ..Default::default()
+            };
+            assert!(
+                config
+                    .create_map_key(section, "myalias")
+                    .expect("map-keyed section accepts a new alias")
+            );
+            config.mark_dirty(&format!("{section}.myalias"));
+            config.save_dirty().await.unwrap();
+
+            let written = std::fs::read_to_string(&config_path).unwrap();
+            let reloaded: Config = toml::from_str(&written).unwrap_or_else(|e| {
+                panic!("rewritten {section} config must reparse: {e}\n---\n{written}")
+            });
+            let survived = match section {
+                "channels.lark" => reloaded.channels.lark.contains_key("myalias"),
+                "channels.qq" => reloaded.channels.qq.contains_key("myalias"),
+                "channels.dingtalk" => reloaded.channels.dingtalk.contains_key("myalias"),
+                "channels.wecom" => reloaded.channels.wecom.contains_key("myalias"),
+                "channels.wecom_ws" => reloaded.channels.wecom_ws.contains_key("myalias"),
+                "channels.matrix" => reloaded.channels.matrix.contains_key("myalias"),
+                other => panic!("unexpected section {other}"),
+            };
+            assert!(
+                survived,
+                "created alias under {section} must survive save_dirty + reload; got:\n{written}"
+            );
+        }
+    }
+
+    #[test]
+    async fn enabled_lark_alias_requires_app_credentials() {
+        let mut config = Config::default();
+        config.channels.lark.insert(
+            "probe".into(),
+            LarkConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        assert!(config.channels.lark.contains_key("probe"));
     }
 
     #[test]
