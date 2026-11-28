@@ -665,6 +665,15 @@ impl ModelProvider for OpenAiModelProvider {
         Ok(result)
     }
 
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            native_tool_calling: true,
+            vision: true,
+            prompt_caching: false,
+            extended_thinking: false,
+        }
+    }
+
     fn supports_native_tools(&self) -> bool {
         true
     }
@@ -949,7 +958,7 @@ pub(crate) async fn run_responses_sse(
 
         while let Some(idx) = chunk_buf.find("\n\n") {
             let chunk_str = chunk_buf[..idx].to_string();
-            chunk_buf = chunk_buf[idx + 2..].to_string();
+            chunk_buf.drain(..idx + 2);
 
             match process_sse_chunk(&chunk_str, &mut state) {
                 Ok(events) => {
@@ -1299,7 +1308,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             native_tool_calling: true,
-            vision: false,
+            vision: true,
             prompt_caching: false,
             extended_thinking: false,
         }

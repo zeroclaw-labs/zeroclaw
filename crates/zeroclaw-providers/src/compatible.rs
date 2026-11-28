@@ -1136,7 +1136,7 @@ impl OpenAiCompatibleModelProvider {
             let builder = self.add_tls_cert_to_builder(builder);
             let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
                 builder,
-                "provider.compatible",
+                "model_provider.compatible",
             );
             return builder.build().unwrap_or_else(|error| {
                 ::zeroclaw_log::record!(
@@ -1156,8 +1156,10 @@ impl OpenAiCompatibleModelProvider {
             .connect_timeout(std::time::Duration::from_secs(10))
             .read_timeout(super::stream_idle_timeout(self.timeout_secs).duration());
         let builder = crate::opencode_session::restrict_redirects(builder, &endpoint);
-        let builder =
-            zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "provider.compatible");
+        let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
+            builder,
+            "model_provider.compatible",
+        );
         builder.build().unwrap_or_else(|error| {
             ::zeroclaw_log::record!(
                 WARN,
@@ -2819,14 +2821,28 @@ fn sse_bytes_to_chunks(
                         }
                         Err(e) => {
                             let valid_up_to = e.valid_up_to();
-                            if valid_up_to == 0 && utf8_buf.len() < 4 {
-                                // Could still be an incomplete multi-byte char; wait for more data
-                                continue;
+                            match e.error_len() {
+                                None => {
+                                    // Incomplete trailing multi-byte sequence: emit the valid
+                                    // prefix (if any) and retain only the incomplete suffix.
+                                    if valid_up_to == 0 {
+                                        continue;
+                                    }
+                                    let valid = String::from_utf8_lossy(&utf8_buf[..valid_up_to])
+                                        .into_owned();
+                                    utf8_buf.drain(..valid_up_to);
+                                    valid
+                                }
+                                Some(bad_len) => {
+                                    // Truly invalid UTF-8 byte sequence: emit valid prefix plus
+                                    // U+FFFD and drain past the invalid bytes so we never stall.
+                                    let mut out = String::from_utf8_lossy(&utf8_buf[..valid_up_to])
+                                        .into_owned();
+                                    out.push('\u{FFFD}');
+                                    utf8_buf.drain(..valid_up_to + bad_len);
+                                    out
+                                }
                             }
-                            let valid =
-                                String::from_utf8_lossy(&utf8_buf[..valid_up_to]).into_owned();
-                            utf8_buf.drain(..valid_up_to);
-                            valid
                         }
                     };
                     if text.is_empty() {
@@ -2937,13 +2953,24 @@ fn sse_bytes_to_events_for_contract(
                         }
                         Err(e) => {
                             let valid_up_to = e.valid_up_to();
-                            if valid_up_to == 0 && utf8_buf.len() < 4 {
-                                continue;
+                            match e.error_len() {
+                                None => {
+                                    if valid_up_to == 0 {
+                                        continue;
+                                    }
+                                    let valid = String::from_utf8_lossy(&utf8_buf[..valid_up_to])
+                                        .into_owned();
+                                    utf8_buf.drain(..valid_up_to);
+                                    valid
+                                }
+                                Some(bad_len) => {
+                                    let mut out = String::from_utf8_lossy(&utf8_buf[..valid_up_to])
+                                        .into_owned();
+                                    out.push('\u{FFFD}');
+                                    utf8_buf.drain(..valid_up_to + bad_len);
+                                    out
+                                }
                             }
-                            let valid =
-                                String::from_utf8_lossy(&utf8_buf[..valid_up_to]).into_owned();
-                            utf8_buf.drain(..valid_up_to);
-                            valid
                         }
                     };
                     if text.is_empty() {
