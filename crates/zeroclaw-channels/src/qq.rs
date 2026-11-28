@@ -1003,11 +1003,12 @@ impl QQChannel {
             self.send_media_message(recipient, &file_info, in_reply_to)
                 .await?;
         } else {
-            // Local file upload
-            let path = Path::new(target);
-            if !path.exists() {
-                anyhow::bail!("QQ attachment path not found: {target}");
-            }
+            // Local file upload — confine strictly to configured workspace_dir
+            let resolved_path = crate::util::resolve_workspace_attachment_path(
+                self.workspace_dir.as_deref(),
+                target,
+            )?;
+            let path = resolved_path.as_path();
 
             let metadata = tokio::fs::metadata(path).await?;
             if metadata.len() > QQ_MAX_UPLOAD_BYTES {

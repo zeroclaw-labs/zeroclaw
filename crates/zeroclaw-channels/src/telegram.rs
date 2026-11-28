@@ -8027,25 +8027,18 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             return Ok(());
         }
 
-        // Remap Docker container workspace path (/workspace/...) to the host
-        // workspace directory so files written by the containerised runtime
-        // can be found and sent by the host-side Telegram sender.
-        let remapped;
-        let target = if let Some(rel) = target.strip_prefix("/workspace/") {
-            if let Some(ws) = &self.workspace_dir {
-                remapped = ws.join(rel);
-                remapped.to_str().unwrap_or(target)
-            } else {
-                target
-            }
-        } else {
-            target
-        };
-
-        let path = Path::new(target);
-        if !path.exists() {
-            anyhow::bail!("Telegram attachment path not found: {target}");
+        let resolved_path =
+            crate::util::resolve_workspace_attachment_path(self.workspace_dir.as_deref(), target)?;
+        let metadata = tokio::fs::metadata(&resolved_path).await?;
+        const TELEGRAM_MAX_LOCAL_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
+        if metadata.len() > TELEGRAM_MAX_LOCAL_UPLOAD_BYTES {
+            anyhow::bail!(
+                "Telegram attachment too large ({} bytes, max {}): {target}",
+                metadata.len(),
+                TELEGRAM_MAX_LOCAL_UPLOAD_BYTES
+            );
         }
+        let path = resolved_path.as_path();
 
         match attachment.kind {
             TelegramAttachmentKind::Image => self.send_photo(chat_id, thread_id, path, None).await,

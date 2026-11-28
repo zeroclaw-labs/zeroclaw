@@ -131,6 +131,76 @@ pub fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     s.floor_char_boundary(max_bytes)
 }
 
+#[cfg(any(
+    test,
+    feature = "channel-qq",
+    feature = "channel-telegram",
+    feature = "channel-wechat"
+))]
+pub(crate) fn resolve_workspace_attachment_path(
+    workspace_dir: Option<&std::path::Path>,
+    raw_target: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    use anyhow::Context;
+    use std::path::{Component, Path, PathBuf};
+
+    fn normalize_lexical(path: &Path) -> PathBuf {
+        let mut normalized = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+        normalized
+    }
+
+    let workspace_dir = workspace_dir.ok_or_else(|| {
+        anyhow::Error::msg(
+            "workspace directory is not configured; cannot send local attachment path",
+        )
+    })?;
+    let workspace_canon = std::fs::canonicalize(workspace_dir).with_context(|| {
+        format!(
+            "workspace_dir {} could not be canonicalized",
+            workspace_dir.display()
+        )
+    })?;
+
+    let target = raw_target.trim();
+    let target = target.strip_prefix("file://").unwrap_or(target);
+
+    // `/workspace/...` is interpreted as relative to the workspace root.
+    let candidate = if let Some(rel) = target.strip_prefix("/workspace/") {
+        normalize_lexical(&workspace_canon.join(rel))
+    } else {
+        let raw_path = Path::new(target);
+        if raw_path.is_absolute() {
+            normalize_lexical(raw_path)
+        } else {
+            normalize_lexical(&workspace_canon.join(raw_path))
+        }
+    };
+
+    if !candidate.exists() {
+        anyhow::bail!("attachment path not found: {raw_target}");
+    }
+
+    let candidate_canon = std::fs::canonicalize(&candidate)
+        .with_context(|| format!("attachment path {raw_target} could not be canonicalized"))?;
+    if !candidate_canon.starts_with(&workspace_canon) {
+        anyhow::bail!(
+            "attachment path {raw_target} resolves outside workspace {}",
+            workspace_canon.display()
+        );
+    }
+
+    Ok(candidate_canon)
+}
+
 #[cfg(any(feature = "channel-mattermost", feature = "channel-qq"))]
 pub(crate) async fn read_response_body_limited(
     mut response: reqwest::Response,
@@ -1774,5 +1844,46 @@ mod tests {
             "a consumed approval must not fall through after its receiver closes"
         );
         assert!(pending.lock().await.is_empty());
+    }
+
+    #[test]
+    fn resolve_workspace_attachment_path_confines_to_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let ws = root.path().join("workspace");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        let inside = ws.join("sub/report.txt");
+        std::fs::write(&inside, b"ok").unwrap();
+        let outside = root.path().join("secret.txt");
+        std::fs::write(&outside, b"secret").unwrap();
+
+        // No workspace configured -> fail closed
+        assert!(resolve_workspace_attachment_path(None, inside.to_str().unwrap()).is_err());
+
+        // Inside workspace (relative, /workspace/, absolute) -> accepted
+        let canon_inside = std::fs::canonicalize(&inside).unwrap();
+        assert_eq!(
+            resolve_workspace_attachment_path(Some(&ws), "sub/report.txt").unwrap(),
+            canon_inside
+        );
+        assert_eq!(
+            resolve_workspace_attachment_path(Some(&ws), "/workspace/sub/report.txt").unwrap(),
+            canon_inside
+        );
+        assert_eq!(
+            resolve_workspace_attachment_path(Some(&ws), inside.to_str().unwrap()).unwrap(),
+            canon_inside
+        );
+
+        // Outside workspace (absolute and traversal) -> rejected
+        assert!(resolve_workspace_attachment_path(Some(&ws), outside.to_str().unwrap()).is_err());
+        assert!(resolve_workspace_attachment_path(Some(&ws), "../secret.txt").is_err());
+        assert!(resolve_workspace_attachment_path(Some(&ws), "/workspace/../secret.txt").is_err());
+
+        #[cfg(unix)]
+        {
+            let link = ws.join("escape.txt");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(resolve_workspace_attachment_path(Some(&ws), "escape.txt").is_err());
+        }
     }
 }
