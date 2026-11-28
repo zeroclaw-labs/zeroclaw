@@ -1946,7 +1946,12 @@ async fn prepare_messages_inner(
     // budget further bounds total work, (2) most images that pass the
     // encoded-byte check will decode successfully, and (3) preventing the
     // resource exhaustion hazard takes precedence over the marginal UX loss.
-    let remote_client = build_runtime_proxy_client_with_timeouts("model_provider.ollama", 30, 10);
+    let remote_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| build_runtime_proxy_client_with_timeouts("tool.http_request", 30, 10));
     // First pass: apply age-based trimming when configured.
     let age_trimmed = if config.max_image_turns > 0 {
         let before = count_image_markers_with_current_turn_tool_results(
@@ -2885,10 +2890,80 @@ async fn normalize_data_uri(
 async fn normalize_remote_image(
     source: &str,
     max_bytes: usize,
-    remote_client: &Client,
+    _remote_client: &Client,
     remaining_budget: &mut u64,
 ) -> anyhow::Result<String> {
-    let response = remote_client.get(source).send().await.map_err(|error| {
+    let parsed =
+        reqwest::Url::parse(source).map_err(|error| MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("invalid URL: {error}"),
+        })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("unsupported URL scheme: {}", parsed.scheme()),
+        }
+        .into());
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: "URL missing host".to_string(),
+        })?;
+    if zeroclaw_infra::net_guard::is_private_or_local_host(host) {
+        return Err(MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("blocked local or private host: {host}"),
+        }
+        .into());
+    }
+    let port =
+        parsed
+            .port_or_known_default()
+            .ok_or_else(|| MultimodalError::RemoteFetchFailed {
+                input: source.to_string(),
+                reason: "URL missing known port".to_string(),
+            })?;
+    let resolved_addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|error| MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("DNS resolution failed: {error}"),
+        })?
+        .collect();
+    if resolved_addrs.is_empty() {
+        return Err(MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("DNS returned no addresses for {host}"),
+        }
+        .into());
+    }
+    let resolved_ips: Vec<std::net::IpAddr> = resolved_addrs
+        .iter()
+        .map(std::net::SocketAddr::ip)
+        .collect();
+    zeroclaw_infra::net_guard::validate_resolved_ips_are_public(host, &resolved_ips, &[]).map_err(
+        |error| MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("blocked non-public address: {error}"),
+        },
+    )?;
+
+    // Pin resolved public addresses and disable redirects so a remote image URL
+    // cannot rebind or redirect to loopback, private networks, or cloud metadata.
+    let pinned_client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host, &resolved_addrs)
+        .build()
+        .map_err(|error| MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("failed to build pinned HTTP client: {error}"),
+        })?;
+
+    let mut response = pinned_client.get(source).send().await.map_err(|error| {
         MultimodalError::RemoteFetchFailed {
             input: source.to_string(),
             reason: error.to_string(),
@@ -2915,13 +2990,20 @@ async fn normalize_remote_image(
         .and_then(|value| value.to_str().ok())
         .map(ToString::to_string);
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| MultimodalError::RemoteFetchFailed {
-            input: source.to_string(),
-            reason: error.to_string(),
-        })?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) =
+        response
+            .chunk()
+            .await
+            .map_err(|error| MultimodalError::RemoteFetchFailed {
+                input: source.to_string(),
+                reason: error.to_string(),
+            })?
+    {
+        let next_len = bytes.len().saturating_add(chunk.len());
+        validate_size(source, next_len, max_bytes)?;
+        bytes.extend_from_slice(&chunk);
+    }
 
     validate_size(source, bytes.len(), max_bytes)?;
 

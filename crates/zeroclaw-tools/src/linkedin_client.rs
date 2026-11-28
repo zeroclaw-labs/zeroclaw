@@ -650,8 +650,58 @@ impl LinkedInClient {
             })?
             .to_string();
 
-        // Step 2: Upload binary
-        let client = Self::client();
+        // Step 2: Validate server-supplied uploadUrl before attaching the Bearer token.
+        // Restrict to HTTPS LinkedIn hosts, block private/metadata IPs, pin DNS, and
+        // disable redirects so credentials cannot be forwarded to arbitrary origins.
+        let parsed_upload = reqwest::Url::parse(&upload_url)
+            .context("LinkedIn register response returned an invalid uploadUrl")?;
+        if parsed_upload.scheme() != "https" {
+            anyhow::bail!(
+                "LinkedIn uploadUrl must use https scheme, got '{}'",
+                parsed_upload.scheme()
+            );
+        }
+        let upload_host = parsed_upload
+            .host_str()
+            .ok_or_else(|| anyhow::Error::msg("LinkedIn uploadUrl missing host"))?;
+        let upload_host_lower = upload_host.trim_end_matches('.').to_ascii_lowercase();
+        let is_linkedin_host = upload_host_lower == "linkedin.com"
+            || upload_host_lower.ends_with(".linkedin.com")
+            || upload_host_lower == "licdn.com"
+            || upload_host_lower.ends_with(".licdn.com");
+        if !is_linkedin_host {
+            anyhow::bail!(
+                "LinkedIn uploadUrl host '{upload_host}' is not an allowed LinkedIn upload domain"
+            );
+        }
+        if zeroclaw_infra::net_guard::is_private_or_local_host(upload_host) {
+            anyhow::bail!("LinkedIn uploadUrl host '{upload_host}' is private or local");
+        }
+        let upload_port = parsed_upload.port_or_known_default().unwrap_or(443);
+        let upload_addrs: Vec<std::net::SocketAddr> =
+            tokio::net::lookup_host((upload_host, upload_port))
+                .await
+                .context("LinkedIn uploadUrl DNS resolution failed")?
+                .collect();
+        if upload_addrs.is_empty() {
+            anyhow::bail!("LinkedIn uploadUrl DNS returned no addresses for '{upload_host}'");
+        }
+        let upload_ips: Vec<std::net::IpAddr> =
+            upload_addrs.iter().map(std::net::SocketAddr::ip).collect();
+        zeroclaw_infra::net_guard::validate_resolved_ips_are_public(upload_host, &upload_ips, &[])
+            .context("LinkedIn uploadUrl resolved to a non-public address")?;
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(
+                LINKEDIN_REQUEST_TIMEOUT_SECS,
+            ))
+            .connect_timeout(std::time::Duration::from_secs(
+                LINKEDIN_CONNECT_TIMEOUT_SECS,
+            ))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(upload_host, &upload_addrs)
+            .build()
+            .context("Failed to build pinned LinkedIn upload HTTP client")?;
         let mut upload_headers = HeaderMap::new();
         upload_headers.insert(
             reqwest::header::AUTHORIZATION,
