@@ -2254,6 +2254,56 @@ fn range_hits_rejected_span(rejected: &[std::ops::Range<usize>], start: usize, e
         .any(|span| !span.is_empty() && start < span.end && span.start < end)
 }
 
+/// Locate `close_tag` in `input` while skipping over JSON string literals when
+/// `input` begins like a JSON object or array.
+///
+/// This prevents a close tag literal inside a JSON tool-call argument (e.g.
+/// `file_write` content containing `</tool_call><tool_call>shell>...`) from
+/// prematurely terminating the outer wrapper and exposing nested markup to the
+/// parser as a separate tool call. Falls back to `input.find(close_tag)` when
+/// the payload is not JSON-shaped or contains an unterminated string literal.
+fn find_close_tag_json_aware(input: &str, close_tag: &str) -> Option<usize> {
+    let trimmed = input.trim_start();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return input.find(close_tag);
+    }
+
+    let mut in_string = false;
+    let mut escaped = false;
+    let bytes = input.as_bytes();
+    let tag_bytes = close_tag.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+
+        if bytes[i..].starts_with(tag_bytes) {
+            return Some(i);
+        }
+        i += 1;
+    }
+
+    // Fallback for malformed/unterminated JSON strings so existing recovery paths still run.
+    input.find(close_tag)
+}
+
 pub fn parse_tool_calls(response: &str) -> (String, Vec<ParsedToolCall>) {
     // Strip `<think>...</think>` blocks before parsing.  Qwen and other
     // reasoning models embed chain-of-thought inline in the response text;
@@ -2361,7 +2411,7 @@ pub fn parse_tool_calls(response: &str) -> (String, Vec<ParsedToolCall>) {
         };
 
         let after_open = &remaining[start + open_tag.len()..];
-        if let Some(close_idx) = after_open.find(close_tag) {
+        if let Some(close_idx) = find_close_tag_json_aware(after_open, close_tag) {
             let inner = &after_open[..close_idx];
             let mut parsed_any = false;
 
@@ -3021,10 +3071,9 @@ mod tools_wrapper_body_boundary_tests {
     /// behaviour of tags this change does not otherwise touch, so it is left as a
     /// ready repro rather than folded in here.
     ///
-    /// The assertions describe the DESIRED behaviour and the test is ignored,
-    /// so it starts passing the moment the scanner becomes string-aware.
+    /// A `</tool_call>` inside JSON string content must not terminate the outer
+    /// wrapper or expose nested markup as a separate tool call.
     #[test]
-    #[ignore = "pre-existing defect of the textual tag scanner, outside the <tools> alias"]
     fn close_alias_inside_arguments_should_not_expose_nested_call() {
         let payload = concat!(
             "<tool_call>{\"name\":\"file_write\",\"arguments\":",
