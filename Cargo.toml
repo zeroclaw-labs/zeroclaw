@@ -4,7 +4,7 @@ exclude = ["vendor/crossterm-0.29.0"]
 resolver = "2"
 
 [workspace.package]
-version = "1.2.4"
+version = "1.2.5"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/dimaneuron/neuro"
@@ -12,32 +12,32 @@ homepage = "https://github.com/dimaneuron/neuro"
 rust-version = "1.96"
 
 [workspace.dependencies]
-neuro-api = { path = "crates/neuro-api", version = "1.2.4" }
-neuro-buildinfo = { path = "crates/neuro-buildinfo", version = "1.2.4" }
-neuro-infra = { path = "crates/neuro-infra", version = "1.2.4" }
-neuro-config = { path = "crates/neuro-config", version = "1.2.4", default-features = false }
-neuro-dist = { path = "crates/neuro-dist", version = "1.2.4" }
-neuro-log = { path = "crates/neuro-log", version = "1.2.4" }
-neuro-tls = { path = "crates/neuro-tls", version = "1.2.4" }
-neuro-relay-proto = { path = "crates/neuro-relay-proto", version = "1.2.4" }
-neuro-rpc-proto = { path = "crates/neuro-rpc-proto", version = "1.2.4" }
-neuro-rpc-client = { path = "crates/neuro-rpc-client", version = "1.2.4" }
-zerorelay = { path = "apps/zerorelay", version = "1.2.4" }
-neuro-spawn = { path = "crates/neuro-spawn", version = "1.2.4" }
-neuro-commands = { path = "crates/neuro-commands", version = "1.2.4" }
-neuro-providers = { path = "crates/neuro-providers", version = "1.2.4" }
-neuro-memory = { path = "crates/neuro-memory", version = "1.2.4" }
-neuro-channels = { path = "crates/neuro-channels", version = "1.2.4", default-features = false }
-neuro-tools = { path = "crates/neuro-tools", version = "1.2.4" }
-neuro-sop-graph = { path = "crates/neuro-sop-graph", version = "1.2.4", default-features = false }
-neuro-runtime = { path = "crates/neuro-runtime", version = "1.2.4", default-features = false }
-neuro-eval = { path = "crates/neuro-eval", version = "1.2.4" }
-neuro-plugins = { path = "crates/neuro-plugins", version = "1.2.4" }
-neuro-gateway = { path = "crates/neuro-gateway", version = "1.2.4" }
-neuro-hardware = { path = "crates/neuro-hardware", version = "1.2.4" }
-neuro-tool-call-parser = { path = "crates/neuro-tool-call-parser", version = "1.2.4" }
-neuro-macros = { path = "crates/neuro-macros", version = "1.2.4" }
-zerocode = { path = "apps/zerocode", version = "1.2.4" }
+neuro-api = { path = "crates/neuro-api", version = "1.2.5" }
+neuro-buildinfo = { path = "crates/neuro-buildinfo", version = "1.2.5" }
+neuro-infra = { path = "crates/neuro-infra", version = "1.2.5" }
+neuro-config = { path = "crates/neuro-config", version = "1.2.5", default-features = false }
+neuro-dist = { path = "crates/neuro-dist", version = "1.2.5" }
+neuro-log = { path = "crates/neuro-log", version = "1.2.5" }
+neuro-tls = { path = "crates/neuro-tls", version = "1.2.5" }
+neuro-relay-proto = { path = "crates/neuro-relay-proto", version = "1.2.5" }
+neuro-rpc-proto = { path = "crates/neuro-rpc-proto", version = "1.2.5" }
+neuro-rpc-client = { path = "crates/neuro-rpc-client", version = "1.2.5" }
+zerorelay = { path = "apps/zerorelay", version = "1.2.5" }
+neuro-spawn = { path = "crates/neuro-spawn", version = "1.2.5" }
+neuro-commands = { path = "crates/neuro-commands", version = "1.2.5" }
+neuro-providers = { path = "crates/neuro-providers", version = "1.2.5" }
+neuro-memory = { path = "crates/neuro-memory", version = "1.2.5" }
+neuro-channels = { path = "crates/neuro-channels", version = "1.2.5", default-features = false }
+neuro-tools = { path = "crates/neuro-tools", version = "1.2.5" }
+neuro-sop-graph = { path = "crates/neuro-sop-graph", version = "1.2.5", default-features = false }
+neuro-runtime = { path = "crates/neuro-runtime", version = "1.2.5", default-features = false }
+neuro-eval = { path = "crates/neuro-eval", version = "1.2.5" }
+neuro-plugins = { path = "crates/neuro-plugins", version = "1.2.5" }
+neuro-gateway = { path = "crates/neuro-gateway", version = "1.2.5" }
+neuro-hardware = { path = "crates/neuro-hardware", version = "1.2.5" }
+neuro-tool-call-parser = { path = "crates/neuro-tool-call-parser", version = "1.2.5" }
+neuro-macros = { path = "crates/neuro-macros", version = "1.2.5" }
+zerocode = { path = "apps/zerocode", version = "1.2.5" }
 directories = "6.0"
 sys-locale = "0.3"
 hmac = "0.12"
