@@ -200,7 +200,8 @@ test("mounted Canvas iframe preserves HTML/style and enforces CSP in headless Ch
   });
 
   const htmlIframe = renderer!.root.findByType("iframe");
-  assert.equal(htmlIframe.props.sandbox, "allow-scripts");
+  const htmlSandbox = String(htmlIframe.props.sandbox);
+  assert.equal(htmlSandbox, "allow-scripts");
   const htmlSrcDoc = String(htmlIframe.props.srcDoc);
   assert.ok(
     htmlSrcDoc.startsWith('<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy"'),
@@ -236,7 +237,7 @@ test("mounted Canvas iframe preserves HTML/style and enforces CSP in headless Ch
     }
     return;
   }
-  const observed = runIframeInChromium(chromiumBin, htmlIframe.props.sandbox, htmlSrcDoc);
+  const observed = runIframeInChromium(chromiumBin, htmlSandbox, htmlSrcDoc);
   assert.deepEqual(observed, {
     directive: "connect-src",
     value: "<body>example</body>",
