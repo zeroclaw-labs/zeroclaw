@@ -8027,35 +8027,110 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             return Ok(());
         }
 
-        // Remap Docker container workspace path (/workspace/...) to the host
-        // workspace directory so files written by the containerised runtime
-        // can be found and sent by the host-side Telegram sender.
-        let remapped;
-        let target = if let Some(rel) = target.strip_prefix("/workspace/") {
-            if let Some(ws) = &self.workspace_dir {
-                remapped = ws.join(rel);
-                remapped.to_str().unwrap_or(target)
-            } else {
-                target
-            }
-        } else {
-            target
-        };
-
-        let path = Path::new(target);
-        if !path.exists() {
-            anyhow::bail!("Telegram attachment path not found: {target}");
-        }
+        const TELEGRAM_MAX_LOCAL_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
+        let ws = self.workspace_dir.clone();
+        let target_owned = target.to_string();
+        let opened = tokio::task::spawn_blocking(move || {
+            crate::util::read_workspace_attachment_limited(
+                ws.as_deref(),
+                &target_owned,
+                TELEGRAM_MAX_LOCAL_UPLOAD_BYTES,
+            )
+        })
+        .await
+        .map_err(|e| anyhow::Error::msg(format!("attachment read task failed: {e}")))??;
 
         match attachment.kind {
-            TelegramAttachmentKind::Image => self.send_photo(chat_id, thread_id, path, None).await,
-            TelegramAttachmentKind::Document => {
-                self.send_document(chat_id, thread_id, path, None).await
+            TelegramAttachmentKind::Image => {
+                self.send_photo_bytes(chat_id, thread_id, opened.bytes, &opened.file_name, None)
+                    .await
             }
-            TelegramAttachmentKind::Video => self.send_video(chat_id, thread_id, path, None).await,
-            TelegramAttachmentKind::Audio => self.send_audio(chat_id, thread_id, path, None).await,
-            TelegramAttachmentKind::Voice => self.send_voice(chat_id, thread_id, path, None).await,
+            TelegramAttachmentKind::Document => {
+                self.send_document_bytes(chat_id, thread_id, opened.bytes, &opened.file_name, None)
+                    .await
+            }
+            TelegramAttachmentKind::Video => {
+                self.send_media_bytes(
+                    chat_id,
+                    thread_id,
+                    opened.bytes,
+                    &opened.file_name,
+                    "video",
+                    "sendVideo",
+                    None,
+                )
+                .await
+            }
+            TelegramAttachmentKind::Audio => {
+                self.send_media_bytes(
+                    chat_id,
+                    thread_id,
+                    opened.bytes,
+                    &opened.file_name,
+                    "audio",
+                    "sendAudio",
+                    None,
+                )
+                .await
+            }
+            TelegramAttachmentKind::Voice => {
+                self.send_media_bytes(
+                    chat_id,
+                    thread_id,
+                    opened.bytes,
+                    &opened.file_name,
+                    "voice",
+                    "sendVoice",
+                    None,
+                )
+                .await
+            }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_media_bytes(
+        &self,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        file_bytes: Vec<u8>,
+        file_name: &str,
+        part_name: &'static str,
+        api_method: &'static str,
+        caption: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let part = Part::bytes(file_bytes).file_name(file_name.to_string());
+        let mut form = Form::new()
+            .text("chat_id", chat_id.to_string())
+            .part(part_name, part);
+
+        if let Some(tid) = thread_id {
+            form = form.text("message_thread_id", tid.to_string());
+        }
+        if let Some(cap) = caption {
+            form = form.text("caption", cap.to_string());
+        }
+
+        let resp = self
+            .http_client()
+            .post(self.api_url(api_method))
+            .multipart(form)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let err = resp.text().await?;
+            anyhow::bail!("Telegram {api_method} failed: {err}");
+        }
+
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
+                ::serde_json::json!({"chat_id": chat_id, "file_name": file_name, "part": part_name})
+            ),
+            "media sent to"
+        );
+        Ok(())
     }
 
     /// Send a document/file to a Telegram chat
