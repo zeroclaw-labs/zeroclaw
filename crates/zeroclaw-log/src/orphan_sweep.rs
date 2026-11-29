@@ -25,16 +25,20 @@ use crate::temp_guard::parse_temp_sibling;
 
 /// A temp file younger than this may belong to a live trim or migration, so it
 /// is kept. Two readings must both reach it: the creation time in the file name
-/// (known without a system call, checked first for every entry), and the time
-/// of the file's last modification (read only for entries that already look
-/// old). A migration writes as it reads, so it keeps refreshing the second. A
+/// (known from the name alone, once the entry is known to be a regular file),
+/// and the time of the file's last modification (read only for entries whose
+/// name already looks old). A migration writes as it reads, so it keeps refreshing the second. A
 /// trim writes nothing while it reads the lines it discards, so a trim that
 /// spends the whole threshold there is not protected by it. Writing to the file
 /// delays its removal; a file whose modification time was set back by hand
 /// (`touch -d`, `cp -p`) is judged by that time.
 ///
-/// Neither reading helps when the sweeping clock itself is ahead of the clock
-/// that stamped the file: both are compared with the sweeper's "now".
+/// Both readings say only that nothing has written to the file for this long,
+/// not that the process that made it is gone. Neither helps when the sweeping
+/// clock is ahead of the clock that stamped the file (both are compared with the
+/// sweeper's "now"), or when the process that owns the file has been stopped for
+/// this long, for instance by a suspended machine, while another one sweeps.
+/// Then the owner's rename fails and the log it was replacing is left intact.
 ///
 /// Not a config key: nothing here needs an operator to tune it.
 pub(crate) const ORPHAN_MIN_AGE: Duration = Duration::from_secs(30 * 60);
@@ -48,9 +52,11 @@ pub(crate) struct Throttle {
 }
 
 /// Pause 1 ms after every 256 removals. Measured once, on one machine (a virtual
-/// disk, 100000 empty files), before the modification-time check existed: a
-/// sweep took about 1.5 s, and the tail latency of a concurrent synced write
-/// stayed well below what it reaches without the pauses. Other disks may want
+/// disk, 100000 empty files), on an earlier version of the sweep: it took about
+/// 1.5 s, and the tail latency of a concurrent synced write stayed well below
+/// what it reaches without the pauses. The version here also reads the
+/// modification time of every orphan whose name is old, which that measurement
+/// did not include, and it has not been measured again. Other disks may want
 /// other values.
 const SWEEP_THROTTLE: Throttle = Throttle {
     every: 256,
@@ -79,7 +85,8 @@ pub(crate) struct SweepReport {
     pub(crate) errors: usize,
     /// The first of those errors, for the log.
     pub(crate) first_error: Option<String>,
-    /// Age of the oldest and of the newest orphan-shaped regular file seen.
+    /// Age by name of the oldest and of the newest orphan-shaped regular file
+    /// whose name stamp is usable (not `0`, not in the future).
     pub(crate) oldest_age: Option<Duration>,
     pub(crate) newest_age: Option<Duration>,
 }
@@ -435,8 +442,10 @@ mod tests {
     use crate::temp_guard::parse_temp_sibling;
     use crate::test_support::{CapturedWarnings, set_modified};
 
-    /// A fixed "now" (2027-01-15 UTC), so ages are exact. It does not need to
-    /// differ from the real clock: nothing here reads the real one.
+    /// A fixed "now" (2027-01-15 UTC), so ages are exact. A file's real
+    /// modification time has nothing to do with it, so a test that seeds a file
+    /// sets that time itself; one left at the real time would count as modified
+    /// in the future once the real clock passes this date.
     const NOW: i64 = 1_800_000_000_000_000_000;
     const STEM: &str = "runtime-trace";
     const NO_PAUSE: Throttle = Throttle {
@@ -724,7 +733,11 @@ mod tests {
         fs::write(&active, "log\n").unwrap();
         for name in &untouched {
             if name != "runtime-trace.jsonl" {
-                seed(tmp.path(), name);
+                // `seed` sets the time only for a name it recognizes, and the
+                // names here are not. Old enough that, were one taken for an
+                // orphan, the sweep would remove it.
+                let path = seed(tmp.path(), name);
+                set_modified(&path, modified_at(nanos_ago(ORPHAN_MIN_AGE * 4)));
             }
             assert!(
                 parse_temp_sibling(STEM, name).is_none(),
@@ -1116,8 +1129,35 @@ mod tests {
 
         handle
             .join()
-            .expect("a failed listing must be logged, not panic");
+            .expect("a failed listing must not panic the sweep thread");
         assert!(try_begin_sweep().is_some());
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_listed_is_reported_as_a_warning() {
+        // The thread above cannot show it: a subscriber is per thread, so the
+        // sweep runs here, on this one.
+        let _guard = crate::writer::WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let not_a_dir = tmp.path().join("state");
+        fs::write(&not_a_dir, "a file where the log directory should be").unwrap();
+        let active = not_a_dir.join("runtime-trace.jsonl");
+        let slot = try_begin_sweep().expect("no sweep is running yet");
+        let warnings = CapturedWarnings::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(warnings.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || run_sweep(&active, slot));
+
+        let warned = warnings.text();
+        assert!(
+            warned.contains("orphan temp-file sweep failed"),
+            "an unlistable directory must be reported: {warned:?}"
+        );
+        assert!(try_begin_sweep().is_some(), "and the slot must be free");
     }
 
     #[test]
