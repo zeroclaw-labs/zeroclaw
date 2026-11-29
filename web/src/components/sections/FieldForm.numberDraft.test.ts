@@ -23,7 +23,7 @@ const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 async function fixture(
   t: TestContext,
-  firstToken: number | null = 500,
+  firstToken: number | string | null = 500,
   outcome: "clean" | "warn" | "reject" = "clean",
 ) {
   const restores: (() => void)[] = [];
@@ -104,7 +104,10 @@ async function fixture(
       return Response.json({ code: "validation_failed", message: "Synthetic rejection", path: token }, { status: 400 });
     }
     for (const op of ops) {
-      if (op.op !== "comment") values.set(op.path, typeof op.value === "number" ? op.value : null);
+      if (op.op !== "comment") {
+        const value = op.value;
+        values.set(op.path, typeof value === "number" || typeof value === "string" ? value : null);
+      }
     }
     const warnings = outcome === "warn"
       ? [{ code: "pre_existing_validation_error", path: "fixture.previous", message: retainedWarning }]
@@ -240,6 +243,22 @@ test("an initially unset number can become invalid without changing its DOM valu
   assert.equal(f.button("Save all"), undefined);
   assert.deepEqual(f.patches, []);
 });
+
+for (const [control, input, exact] of [
+  ["Save", "9007199254740993", "9007199254740993"],
+  ["Save all", "9.223372036854775807e18", "9223372036854775807"],
+] as const) {
+  test(`${control} submits and reloads the exact large token limit`, async (t) => {
+    const f = await fixture(t);
+    await f.show();
+    await f.enter(token, input);
+    await f.click(control);
+    assert.deepEqual(f.patches, [[{ op: "replace", path: token, value: exact }]]);
+    await f.show("away");
+    await f.show();
+    assert.equal(f.input(token).props.value, exact);
+  });
+}
 
 for (const control of ["Save", "Save all"]) {
   for (const outcome of ["warn", "reject"] as const) {
