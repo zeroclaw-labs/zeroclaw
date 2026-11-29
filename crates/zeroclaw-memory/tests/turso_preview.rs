@@ -58,6 +58,88 @@ async fn owner_recalls_stored_note_after_reopen_but_neighbor_does_not() -> Resul
     Ok(())
 }
 
+#[test]
+fn journal_mode_defaults_to_mvcc_and_rejects_unknown_values() -> Result<()> {
+    use zeroclaw_config::schema::{MemoryConfig, TursoJournalMode};
+    assert_eq!(
+        MemoryConfig::default().turso_journal_mode,
+        TursoJournalMode::Mvcc
+    );
+    assert_eq!(
+        toml::from_str::<MemoryConfig>("")?.turso_journal_mode,
+        TursoJournalMode::Mvcc
+    );
+    assert!(toml::from_str::<MemoryConfig>(r#"turso_journal_mode = "off""#).is_err());
+    Ok(())
+}
+
+#[cfg(feature = "memory-turso")]
+#[tokio::test]
+async fn configured_journal_is_used_for_writes_and_checked_on_reopen() -> Result<()> {
+    use zeroclaw_config::schema::MemoryConfig;
+    use zeroclaw_memory::MemoryCategory::Core;
+    for (mode, other) in [("wal", "mvcc"), ("mvcc", "wal")] {
+        let dir = tempdir()?;
+        let mut cfg = fixture(&dir);
+        let memory_config = |journal: &str| {
+            toml::from_str::<MemoryConfig>(&format!(
+                "backend = 'turso'\nturso_journal_mode = '{journal}'"
+            ))
+        };
+        cfg.memory = memory_config(mode)?;
+        let owner = create_memory_for_agent(&cfg, "alpha", None).await?;
+        owner.store("shelf", "blue spruce", Core, None).await?;
+        let id = owner.get("shelf").await?.unwrap().id;
+        owner.store("shelf", "copper lantern", Core, None).await?;
+        drop(owner);
+
+        cfg.memory = memory_config(other)?;
+        let err = zeroclaw_memory::open_required_service_memory(&cfg)
+            .await
+            .err()
+            .expect("mismatch");
+        assert!(format!("{err:#}").contains(&format!(
+            "store uses journal_mode={mode}, but memory.turso_journal_mode={other}"
+        )));
+        {
+            // Check the engine itself, not the configured or requested value.
+            let path = cfg.data_dir.join("turso-memory/memory.db");
+            let engine = turso::Builder::new_local(path.to_str().unwrap())
+                .experimental_index_method(true)
+                .build()
+                .await?;
+            let actual: String = engine
+                .connect()?
+                .prepare("PRAGMA journal_mode")
+                .await?
+                .query_row(())
+                .await?
+                .get(0)?;
+            assert!(actual.eq_ignore_ascii_case(mode));
+        }
+        cfg.memory = memory_config(mode)?;
+        let owner = create_memory_for_agent(&cfg, "alpha", None).await?;
+        let neighbor = create_memory_for_agent(&cfg, "beta", None).await?;
+        assert_eq!(
+            owner.recall("lantern", 1, None, None, None).await?[0].id,
+            id
+        );
+        assert!(
+            owner
+                .recall("spruce", 1, None, None, None)
+                .await?
+                .is_empty()
+        );
+        assert!(
+            neighbor
+                .recall("lantern", 1, None, None, None)
+                .await?
+                .is_empty()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(feature = "memory-turso")]
 #[tokio::test]
 async fn markdown_is_search_text_and_a_bare_token_can_still_request_a_prefix() -> Result<()> {
