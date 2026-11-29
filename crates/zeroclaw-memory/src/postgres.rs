@@ -536,11 +536,14 @@ impl Memory for PostgresMemory {
     async fn forget(&self, key: &str) -> Result<bool> {
         let client = self.client.get().clone();
         let qualified_table = self.qualified_table.clone();
+        let qualified_agents = self.qualified_agents.clone();
         let key = key.to_string();
 
         run_on_os_thread(move || -> Result<bool> {
             let mut client = client.lock();
-            let stmt = format!("DELETE FROM {qualified_table} WHERE key = $1");
+            let stmt = format!(
+                "DELETE FROM {qualified_table} WHERE key = $1 AND agent_id = (SELECT id FROM {qualified_agents} WHERE alias = 'default' LIMIT 1)"
+            );
             let deleted = client.execute(&stmt, &[&key])?;
             Ok(deleted > 0)
         })
@@ -1094,7 +1097,37 @@ mod tests {
             assert_eq!(stored.content, "PostgreSQL CI value");
             assert_eq!(memory.count().await.unwrap(), 1);
             assert!(memory.health_check().await);
+
+            // Store a sibling-agent row with the exact same key and verify unscoped
+            // `forget("ci_key")` deletes only the default agent's row.
+            let sibling_id = memory.ensure_agent_uuid("sibling").await.unwrap();
+            memory
+                .store_with_agent(
+                    "ci_key",
+                    "Sibling agent value",
+                    MemoryCategory::Core,
+                    Some("ci_session"),
+                    None,
+                    None,
+                    Some(&sibling_id),
+                )
+                .await
+                .unwrap();
+            assert_eq!(memory.count().await.unwrap(), 2);
             assert!(memory.forget("ci_key").await.unwrap());
+            assert_eq!(memory.count().await.unwrap(), 1);
+            let sibling_row = memory
+                .get_for_agent("ci_key", &sibling_id)
+                .await
+                .unwrap()
+                .expect("sibling agent row with same key must survive default forget");
+            assert_eq!(sibling_row.content, "Sibling agent value");
+            assert!(
+                memory
+                    .forget_for_agent("ci_key", &sibling_id)
+                    .await
+                    .unwrap()
+            );
             assert_eq!(memory.count().await.unwrap(), 0);
         });
     }
