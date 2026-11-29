@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::fs::{self, OpenOptions};
+#[cfg(unix)]
 use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
 use zeroclaw_config::secrets::SecretStore;
@@ -458,33 +459,19 @@ impl AuthProfilesStore {
         let tmp_path = self.path.with_file_name(tmp_name);
 
         #[cfg(unix)]
-        let write_result = async {
-            let mut file = OpenOptions::new()
+        {
+            let file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&tmp_path)
-                .await?;
-            file.write_all(&json).await
+                .await;
+            write_profile_and_replace(file, &json, &tmp_path, &self.path).await
         }
-        .await;
         #[cfg(not(unix))]
-        let write_result = fs::write(&tmp_path, &json).await;
-        write_result.with_context(|| {
-            format!(
-                "Failed to write temporary auth profile file at {}",
-                tmp_path.display()
-            )
-        })?;
-
-        fs::rename(&tmp_path, &self.path).await.with_context(|| {
-            format!(
-                "Failed to replace auth profile store at {}",
-                self.path.display()
-            )
-        })?;
-
-        Ok(())
+        {
+            replace_profile_file(fs::write(&tmp_path, &json).await, &tmp_path, &self.path).await
+        }
     }
 
     fn encrypt_optional(&self, value: Option<&str>) -> Result<Option<String>> {
@@ -580,6 +567,42 @@ impl AuthProfilesStore {
             }
         }
     }
+}
+
+/// Keep write completion and replacement in one path for real files and tests.
+#[cfg(unix)]
+async fn write_profile_and_replace<W: tokio::io::AsyncWrite + Unpin>(
+    file: std::io::Result<W>,
+    json: &[u8],
+    tmp_path: &Path,
+    path: &Path,
+) -> Result<()> {
+    let write_result = async {
+        let mut file = file?;
+        file.write_all(json).await?;
+        // Tokio may accept the last buffer before its backing write finishes.
+        // Join that write and propagate its error before publishing the file.
+        file.flush().await
+    }
+    .await;
+    replace_profile_file(write_result, tmp_path, path).await
+}
+
+async fn replace_profile_file(
+    write_result: std::io::Result<()>,
+    tmp_path: &Path,
+    path: &Path,
+) -> Result<()> {
+    write_result.with_context(|| {
+        format!(
+            "Failed to write temporary auth profile file at {}",
+            tmp_path.display()
+        )
+    })?;
+    fs::rename(tmp_path, path)
+        .await
+        .with_context(|| format!("Failed to replace auth profile store at {}", path.display()))?;
+    Ok(())
 }
 
 struct AuthProfileLockGuard {
@@ -694,6 +717,147 @@ mod tests {
     use tempfile::TempDir;
 
     #[cfg(unix)]
+    mod publication {
+        use super::*;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context as TaskContext, Poll};
+        use tokio::io::AsyncWrite;
+        use tokio::sync::oneshot;
+
+        // Gate final completion, not the caller's acceptance of the write buffer.
+        struct GatedFile {
+            file: fs::File,
+            entered: Option<oneshot::Sender<()>>,
+            release: oneshot::Receiver<()>,
+            released: bool,
+            fail_completion: bool,
+        }
+
+        impl AsyncWrite for GatedFile {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+                bytes: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Pin::new(&mut self.file).poll_write(cx, bytes)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if let Some(entered) = self.entered.take() {
+                    entered.send(()).unwrap();
+                }
+                if !self.released {
+                    match Pin::new(&mut self.release).poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(result) => {
+                            result.unwrap();
+                            self.released = true;
+                        }
+                    }
+                }
+                if self.fail_completion {
+                    return Poll::Ready(Err(std::io::Error::other(
+                        "synthetic profile completion failure",
+                    )));
+                }
+                Pin::new(&mut self.file).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut TaskContext<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.file).poll_shutdown(cx)
+            }
+        }
+
+        async fn assert_completion_before_publication(fail_completion: bool) {
+            let tmp = TempDir::new().unwrap();
+            let store = AuthProfilesStore::new(tmp.path(), false);
+            let previous = serde_json::to_vec(&PersistedAuthProfiles::default()).unwrap();
+            fs::write(store.path(), &previous).await.unwrap();
+            let tmp_path = tmp.path().join("synthetic-profile.tmp");
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .await
+                .unwrap();
+            let (entered, observed) = oneshot::channel();
+            let (release, receiver) = oneshot::channel();
+            let file = GatedFile {
+                file,
+                entered: Some(entered),
+                release: receiver,
+                released: false,
+                fail_completion,
+            };
+            let persisted = PersistedAuthProfiles {
+                updated_at: "2026-01-01T00:00:00Z".into(),
+                ..PersistedAuthProfiles::default()
+            };
+            let replacement = serde_json::to_vec(&persisted).unwrap();
+            let publication =
+                write_profile_and_replace(Ok(file), &replacement, &tmp_path, store.path());
+            tokio::pin!(publication);
+            tokio::select! {
+                result = &mut publication => {
+                    assert_eq!(fs::read(store.path()).await.unwrap(), previous);
+                    panic!("publication returned before final completion: {result:?}");
+                }
+                result = observed => result.expect("publisher must reach final completion"),
+            }
+            assert_eq!(fs::read(store.path()).await.unwrap(), previous);
+            assert!(tmp_path.exists());
+            release.send(()).unwrap();
+            let result = publication.await;
+            if fail_completion {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "Failed to write temporary auth profile file at {}",
+                        tmp_path.display(),
+                    )
+                );
+                assert!(
+                    error
+                        .chain()
+                        .any(|cause| cause.to_string() == "synthetic profile completion failure")
+                );
+                assert_eq!(fs::read(store.path()).await.unwrap(), previous);
+                assert!(
+                    tmp_path.exists(),
+                    "existing failed-temp policy is unchanged"
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(fs::read(store.path()).await.unwrap(), replacement);
+                assert!(!tmp_path.exists());
+                assert_eq!(
+                    store.load().await.unwrap().updated_at,
+                    parse_datetime(&persisted.updated_at).unwrap()
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn profile_publication_waits_for_completed_write_before_rename() {
+            assert_completion_before_publication(false).await;
+        }
+
+        #[tokio::test]
+        async fn profile_publication_preserves_committed_bytes_on_completion_error() {
+            assert_completion_before_publication(true).await;
+        }
+    }
+
+    #[cfg(unix)]
     mod credential_directory {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
@@ -783,6 +947,57 @@ mod tests {
             let error = store.load().await.unwrap_err();
             assert!(format!("{error:#}").contains("sticky"));
             assert_eq!(std::fs::read(store.path()).unwrap(), raw);
+            assert_eq!(
+                std::fs::read(tmp.path().join(".secret_key")).unwrap(),
+                key_hex.as_bytes()
+            );
+            assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 2);
+        }
+
+        #[tokio::test]
+        async fn store_migrates_legacy_entries_before_returning_and_reuses_key() {
+            let tmp = TempDir::new().unwrap();
+            set_mode(tmp.path(), 0o700);
+            let key = [0x42u8; 32];
+            let key_hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+            let encrypted: String = b"synthetic-legacy"
+                .iter()
+                .enumerate()
+                .map(|(i, b)| format!("{:02x}", b ^ key[i % key.len()]))
+                .collect();
+            std::fs::write(tmp.path().join(".secret_key"), key_hex.as_bytes()).unwrap();
+            let store = AuthProfilesStore::new(tmp.path(), true);
+            let raw = serde_json::to_vec(&serde_json::json!({
+                "profiles": {"anthropic:work": {
+                    "model_provider":"anthropic", "profile_name":"work",
+                    "kind":"token", "token":format!("enc:{encrypted}")
+                }}
+            }))
+            .unwrap();
+            std::fs::write(store.path(), &raw).unwrap();
+            let migrated = store.load().await.unwrap();
+            assert_eq!(
+                migrated.profiles["anthropic:work"].token.as_deref(),
+                Some("synthetic-legacy")
+            );
+            let bytes = std::fs::read(store.path()).unwrap();
+            let persisted: PersistedAuthProfiles = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                persisted.profiles["anthropic:work"]
+                    .token
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("enc2:")
+            );
+            let reloaded = AuthProfilesStore::new(tmp.path(), true)
+                .load()
+                .await
+                .unwrap();
+            assert_eq!(
+                reloaded.profiles["anthropic:work"].token,
+                migrated.profiles["anthropic:work"].token
+            );
+            assert_eq!(std::fs::read(store.path()).unwrap(), bytes);
             assert_eq!(
                 std::fs::read(tmp.path().join(".secret_key")).unwrap(),
                 key_hex.as_bytes()
