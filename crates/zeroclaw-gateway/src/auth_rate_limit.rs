@@ -42,6 +42,10 @@ pub(crate) fn is_loopback_key(key: &str) -> bool {
 
 /// Maximum number of distinct non-loopback client keys tracked simultaneously.
 const DEFAULT_MAX_TRACKED_KEYS: usize = 10_000;
+/// Bounded per-key fingerprinted history retained across ordinary evictions so
+/// an evicted client's unexpired failures remain accounted for without ever
+/// imposing a cooldown on unrelated zero-failure clients.
+const EVICTED_HISTORY_MAX_KEYS: usize = 1024;
 const OVERFLOW_SHARDS: usize = 32;
 type OverflowWindows = [[VecDeque<Instant>; OVERFLOW_SHARDS]; 2];
 
@@ -58,6 +62,11 @@ struct Inner {
     attempts: HashMap<String, Vec<Instant>>,
     /// Key = IP string, value = instant when lockout was triggered.
     lockouts: HashMap<String, Instant>,
+    /// Bounded 64-bit fingerprinted history of unexpired failures from
+    /// ordinarily evicted keys (`attempts` -> `evicted`). Keyed by full 64-bit
+    /// process-randomized hash so eviction churn never penalizes unrelated
+    /// zero-failure clients.
+    evicted: HashMap<u64, Vec<Instant>>,
     last_sweep: Instant,
     // Allocated only if every exact slot is locked. Each bank counts failures
     // by a separate part of the process-randomized key hash. An unseen client
@@ -75,6 +84,7 @@ impl AuthRateLimiter {
             inner: Mutex::new(Inner {
                 attempts: HashMap::new(),
                 lockouts: HashMap::new(),
+                evicted: HashMap::new(),
                 last_sweep: Instant::now(),
                 overflow: None,
             }),
@@ -126,7 +136,7 @@ impl AuthRateLimiter {
         }
 
         // Prune old timestamps for this key and combine with any unexpired
-        // failures retained in overflow shards after an earlier eviction.
+        // per-key failures retained in `evicted` after an earlier eviction.
         let window = Duration::from_secs(WINDOW_SECS);
         let exact_count = if let Some(timestamps) = inner.attempts.get_mut(key) {
             timestamps.retain(|t| now.duration_since(*t) < window);
@@ -147,7 +157,57 @@ impl AuthRateLimiter {
             0
         };
 
-        if let Some(wait) = inner.combined_overflow_wait(key, exact_count, now) {
+        let fp = inner.key_fingerprint(key);
+        let evicted_count = if let Some(timestamps) = inner.evicted.get_mut(&fp) {
+            timestamps.retain(|t| now.saturating_duration_since(*t) < window);
+            if timestamps.is_empty() {
+                inner.evicted.remove(&fp);
+                0
+            } else {
+                timestamps.len()
+            }
+        } else {
+            0
+        };
+
+        if exact_count + evicted_count >= MAX_ATTEMPTS as usize {
+            inner.evicted.remove(&fp);
+            // If promoting an evicted-only key into `lockouts` would exceed
+            // `max_tracked_keys`, free a non-locked-out slot from `attempts` first.
+            if !inner.attempts.contains_key(key)
+                && !inner.lockouts.contains_key(key)
+                && Self::tracked_key_count(&inner) >= self.max_tracked_keys
+            {
+                Self::force_sweep(&mut inner, now);
+                if Self::tracked_key_count(&inner) >= self.max_tracked_keys
+                    && let Some(evict_key) = inner
+                        .attempts
+                        .iter()
+                        .filter(|(k, _)| !inner.lockouts.contains_key(*k))
+                        .min_by_key(|(_, ts)| ts.last().copied())
+                        .map(|(k, _)| k.clone())
+                    && let Some(evicted_ts) = inner.attempts.remove(&evict_key)
+                {
+                    inner.retain_evicted_failures(&evict_key, evicted_ts, now);
+                }
+            }
+            if inner.attempts.contains_key(key)
+                || inner.lockouts.contains_key(key)
+                || Self::tracked_key_count(&inner) < self.max_tracked_keys
+            {
+                inner.lockouts.insert(key.to_owned(), now);
+            }
+            return Err(RateLimitError {
+                retry_after_secs: LOCKOUT_SECS,
+            });
+        }
+
+        // Shared overflow windows are ONLY populated when every exact slot holds
+        // an active lockout, and ONLY apply to untracked keys (never penalizing
+        // keys already tracked in `attempts` or during ordinary eviction churn).
+        if exact_count == 0
+            && let Some(wait) = inner.overflow_wait(key, now)
+        {
             return Ok(Some(RateLimitError {
                 retry_after_secs: wait,
             }));
@@ -201,14 +261,11 @@ impl AuthRateLimiter {
                     .map(|(k, _)| k.clone())
                 {
                     if let Some(evicted_ts) = inner.attempts.remove(&evict_key) {
-                        // Preserve unexpired failures in the bounded overflow shards so
-                        // ordinary eviction never erases a client's active failure history.
-                        let window = Duration::from_secs(WINDOW_SECS);
-                        for ts in evicted_ts {
-                            if now.saturating_duration_since(ts) < window {
-                                inner.record_overflow(&evict_key, ts);
-                            }
-                        }
+                        // Retain unexpired per-key failures in the bounded fingerprinted
+                        // `evicted` cache (NOT the shared all-locked overflow shards),
+                        // so ordinary eviction preserves this client's failure history
+                        // without ever imposing a cooldown on unrelated zero-failure clients.
+                        inner.retain_evicted_failures(&evict_key, evicted_ts, now);
                     }
                 } else {
                     // Every tracked slot is an active lockout; keep lockouts sticky
@@ -218,8 +275,19 @@ impl AuthRateLimiter {
                 }
             }
         }
+        // Rehydrate any unexpired per-key failures if this key was previously
+        // evicted so its full active window is contiguous in `attempts`.
+        let fp = inner.key_fingerprint(key);
+        let restored = inner.evicted.remove(&fp).unwrap_or_default();
         let entries = inner.attempts.entry(key.to_owned()).or_default();
-        if entries.len() <= (MAX_ATTEMPTS as usize).saturating_mul(2) {
+        let window = Duration::from_secs(WINDOW_SECS);
+        let cap = (MAX_ATTEMPTS as usize).saturating_mul(2);
+        for ts in restored {
+            if now.saturating_duration_since(ts) < window && entries.len() < cap {
+                entries.push(ts);
+            }
+        }
+        if entries.len() <= cap {
             entries.push(now);
         }
     }
@@ -269,12 +337,61 @@ impl AuthRateLimiter {
             timestamps.retain(|t| now.duration_since(*t) < window_dur);
             !timestamps.is_empty()
         });
+
+        inner.evicted.retain(|_, timestamps| {
+            timestamps.retain(|t| now.saturating_duration_since(*t) < window_dur);
+            !timestamps.is_empty()
+        });
     }
 }
 
 impl Inner {
+    fn key_fingerprint(&self, key: &str) -> u64 {
+        self.attempts.hasher().hash_one(key)
+    }
+
+    fn retain_evicted_failures(&mut self, key: &str, timestamps: Vec<Instant>, now: Instant) {
+        let window_dur = Duration::from_secs(WINDOW_SECS);
+        let active: Vec<Instant> = timestamps
+            .into_iter()
+            .filter(|t| now.saturating_duration_since(*t) < window_dur)
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+        let fp = self.key_fingerprint(key);
+        if !self.evicted.contains_key(&fp) && self.evicted.len() >= EVICTED_HISTORY_MAX_KEYS {
+            // Sweep expired entries first; if still at cap, evict the entry with
+            // the fewest/oldest failures so multi-failure clients stay prioritized.
+            self.evicted.retain(|_, ts| {
+                ts.retain(|t| now.saturating_duration_since(*t) < window_dur);
+                !ts.is_empty()
+            });
+            if self.evicted.len() >= EVICTED_HISTORY_MAX_KEYS
+                && let Some(&drop_fp) = self
+                    .evicted
+                    .iter()
+                    .min_by_key(|(_, ts)| (ts.len(), ts.last().copied()))
+                    .map(|(k, _)| k)
+            {
+                let drop_len = self.evicted.get(&drop_fp).map_or(0, Vec::len);
+                if active.len() < drop_len {
+                    return;
+                }
+                self.evicted.remove(&drop_fp);
+            }
+        }
+        let entry = self.evicted.entry(fp).or_default();
+        let cap = (MAX_ATTEMPTS as usize).saturating_mul(2);
+        for ts in active {
+            if entry.len() < cap {
+                entry.push(ts);
+            }
+        }
+    }
+
     fn overflow_slots(&self, key: &str) -> [usize; 2] {
-        let hash = self.attempts.hasher().hash_one(key);
+        let hash = self.key_fingerprint(key);
         [
             hash as usize % OVERFLOW_SHARDS,
             (hash >> 32) as usize % OVERFLOW_SHARDS,
@@ -293,31 +410,17 @@ impl Inner {
         }
     }
 
-    fn combined_overflow_wait(&self, key: &str, exact_count: usize, now: Instant) -> Option<u64> {
+    fn overflow_wait(&self, key: &str, now: Instant) -> Option<u64> {
         let banks = self.overflow.as_ref()?;
-        let window_dur = Duration::from_secs(WINDOW_SECS);
-        let needed = (MAX_ATTEMPTS as usize).saturating_sub(exact_count);
-        if needed == 0 {
-            return Some(WINDOW_SECS);
-        }
         let mut retry = WINDOW_SECS;
         for (bank, slot) in banks.iter().zip(self.overflow_slots(key)) {
             let window = &bank[slot];
-            let mut active = 0usize;
-            let mut oldest_active: Option<Instant> = None;
-            for &ts in window {
-                if now.saturating_duration_since(ts) < window_dur {
-                    active += 1;
-                    oldest_active = Some(match oldest_active {
-                        Some(prev) => prev.min(ts),
-                        None => ts,
-                    });
-                }
-            }
-            if active < needed {
+            if window.len() < MAX_ATTEMPTS as usize {
                 return None;
             }
-            let elapsed = now.saturating_duration_since(oldest_active?).as_secs();
+            let elapsed = now
+                .saturating_duration_since(*window.iter().min()?)
+                .as_secs();
             if elapsed >= WINDOW_SECS {
                 return None;
             }
@@ -470,27 +573,62 @@ mod tests {
         limiter.record_attempt_at("203.0.113.3", t1);
 
         // The locked-out attacker remains sticky while the stalest non-locked-out key was evicted
-        // and its unexpired failure was rolled into the bounded overflow shards.
+        // into the per-key fingerprinted `evicted` cache (leaving shared `overflow` unallocated).
         assert!(limiter.check_rate_limit_at("203.0.113.1", t1).is_err());
         {
             let inner = limiter.inner.lock();
             assert!(inner.lockouts.contains_key("203.0.113.1"));
             assert!(!inner.attempts.contains_key("203.0.113.2"));
             assert!(inner.attempts.contains_key("203.0.113.3"));
-            assert!(inner.overflow.is_some());
+            assert!(inner.overflow.is_none());
+            assert_eq!(inner.evicted.len(), 1);
             assert!(AuthRateLimiter::tracked_key_count(&inner) <= 2);
         }
 
-        // Key 2 already had 1 failure preserved in overflow before eviction; 9 more
-        // failures (total = MAX_ATTEMPTS) must trigger rate-limiting without needing 10 fresh ones.
+        // Key 2 already had 1 failure preserved in `evicted` before eviction; 9 more
+        // failures (total = MAX_ATTEMPTS) must trigger an exact lockout without needing 10 fresh ones.
         for _ in 0..(MAX_ATTEMPTS - 1) {
             assert!(limiter.check_rate_limit_at("203.0.113.2", t1).is_ok());
             limiter.record_attempt_at("203.0.113.2", t1);
         }
         assert!(
             limiter.check_rate_limit_at("203.0.113.2", t1).is_err(),
-            "evicted key's prior failure must count toward MAX_ATTEMPTS across exact + overflow"
+            "evicted key's prior failure must count toward MAX_ATTEMPTS"
         );
+    }
+
+    #[test]
+    fn fresh_zero_failure_clients_stay_admitted_after_heavy_eviction_churn() {
+        let limiter = AuthRateLimiter::with_max_keys(8);
+        let now = Instant::now();
+
+        // Spray 2,000 distinct single-failure keys to force heavy ordinary eviction
+        // churn (well past both max_tracked_keys and EVICTED_HISTORY_MAX_KEYS).
+        for i in 0..2_000 {
+            limiter.record_attempt_at(&format!("2001:db8::{i:x}"), now);
+        }
+
+        // Shared overflow must NOT have been allocated by ordinary eviction churn,
+        // and bounded memory caps must hold.
+        {
+            let inner = limiter.inner.lock();
+            assert!(
+                inner.overflow.is_none(),
+                "ordinary eviction churn must never populate shared overflow cooldowns"
+            );
+            assert!(AuthRateLimiter::tracked_key_count(&inner) <= 8);
+            assert!(inner.evicted.len() <= EVICTED_HISTORY_MAX_KEYS);
+        }
+
+        // Fresh zero-failure legitimate clients must remain completely unaffected.
+        for j in 0..64 {
+            assert!(
+                limiter
+                    .check_rate_limit_at(&format!("198.51.100.{j}"), now)
+                    .is_ok(),
+                "fresh zero-failure client {j} must not be rate-limited by eviction churn"
+            );
+        }
     }
 
     #[test]
