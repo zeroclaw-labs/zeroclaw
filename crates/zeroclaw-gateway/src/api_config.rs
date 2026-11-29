@@ -413,7 +413,10 @@ fn scoped_validate(
                 api_err.message
             )
         );
+        let retained_goal_error =
+            retained_goal_error.filter(|error| !same_reported_error(error, &api_err));
         return Ok(std::iter::once(api_err)
+            .chain(retained_goal_error)
             .chain(retired_error)
             .map(|error| {
                 zeroclaw_config::validation_warnings::ValidationWarning::new(
@@ -5163,6 +5166,112 @@ mod tests {
             assert_eq!(json["path"], "goal.verifier.model_provider", "{json}");
             assert_eq!(goal_config_write_snapshot(&state), before);
         }
+    }
+
+    #[tokio::test]
+    async fn goal_patch_rejects_missing_custom_verifier_uri_without_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.goal.verifier.model_provider = "custom.fixture".into();
+        let mut verifier = zeroclaw_config::schema::CustomModelProviderConfig::default();
+        verifier.base.model = Some("fixture-model".into());
+        config
+            .providers
+            .models
+            .custom
+            .insert("fixture".into(), verifier);
+        config
+            .validate()
+            .expect("a disabled draft can omit the URI");
+        config.save().await.unwrap();
+        let path = config.config_path.clone();
+        let state = test_state(config);
+        let before = goal_config_write_snapshot(&state);
+        let enable = serde_json::json!({
+            "op": "replace", "path": "/goal/enabled", "value": true
+        });
+        let set_uri = serde_json::json!({
+            "op": "replace", "path": "/providers/models/custom/fixture/uri",
+            "value": "https://verifier.invalid/v1"
+        });
+
+        let (status, json) = goal_test_patch(&state, serde_json::json!([enable.clone()])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["code"], "required_field_empty", "{json}");
+        assert_eq!(json["path"], "goal.verifier.model_provider", "{json}");
+        assert_eq!(goal_config_write_snapshot(&state), before);
+
+        let (status, json) = goal_test_patch(&state, serde_json::json!([enable, set_uri])).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["saved"], true, "{json}");
+        let saved = goal_read_saved_config(&path);
+        for config in [&*state.config.read(), &saved] {
+            assert!(config.goal.enabled);
+            assert_eq!(
+                config.providers.models.custom["fixture"]
+                    .base
+                    .uri
+                    .as_deref(),
+                Some("https://verifier.invalid/v1")
+            );
+            config.validate().expect("the repaired verifier is valid");
+        }
+        let before = goal_config_write_snapshot(&state);
+        for operation in [
+            serde_json::json!({
+                "op": "remove", "path": "/providers/models/custom/fixture/uri"
+            }),
+            serde_json::json!({
+                "op": "replace", "path": "/providers/models/custom/fixture/uri", "value": " "
+            }),
+        ] {
+            let (status, json) = goal_test_patch(&state, serde_json::json!([operation])).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+            assert_eq!(json["code"], "required_field_empty", "{json}");
+            assert_eq!(json["path"], "goal.verifier.model_provider", "{json}");
+            assert_eq!(goal_config_write_snapshot(&state), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_patch_keeps_retained_goal_warning_after_an_earlier_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        goal_configure_dangling_test_verifier(&mut config);
+        config.delegate.timeout_secs = 0;
+        config.save().await.unwrap();
+        let path = config.config_path.clone();
+        let state = test_state(config);
+        let (status, json) = goal_test_patch(
+            &state,
+            serde_json::json!([{
+                "op": "replace", "path": "/gateway/websocket_ping_interval_secs",
+                "value": 45
+            }]),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["saved"], true, "{json}");
+        let paths: Vec<_> = json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|warning| warning["code"] == "pre_existing_validation_error")
+            .map(|warning| warning["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            ["delegate.timeout_secs", "goal.verifier.model_provider"],
+            "{json}"
+        );
+        let saved = goal_read_saved_config(&path);
+        assert_eq!(saved.gateway.websocket_ping_interval_secs, 45);
+        assert_eq!(saved.delegate.timeout_secs, 0);
+        assert_eq!(
+            saved.goal.verifier.model_provider.as_str(),
+            "openai.missing"
+        );
     }
 
     #[tokio::test]
