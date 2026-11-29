@@ -467,26 +467,33 @@ impl AuthProfilesStore {
                 tmp_path.display()
             )
         })?;
-        tmp_file.write_all(&json).await.with_context(|| {
-            format!(
-                "Failed to write temporary auth profile file at {}",
-                tmp_path.display()
-            )
-        })?;
-        tmp_file.sync_all().await.with_context(|| {
-            format!(
-                "Failed to sync temporary auth profile file at {}",
-                tmp_path.display()
-            )
-        })?;
-        drop(tmp_file);
+        let write_result = async {
+            tmp_file.write_all(&json).await.with_context(|| {
+                format!(
+                    "Failed to write temporary auth profile file at {}",
+                    tmp_path.display()
+                )
+            })?;
+            tmp_file.sync_all().await.with_context(|| {
+                format!(
+                    "Failed to sync temporary auth profile file at {}",
+                    tmp_path.display()
+                )
+            })?;
+            drop(tmp_file);
 
-        fs::rename(&tmp_path, &self.path).await.with_context(|| {
-            format!(
-                "Failed to replace auth profile store at {}",
-                self.path.display()
-            )
-        })?;
+            fs::rename(&tmp_path, &self.path).await.with_context(|| {
+                format!(
+                    "Failed to replace auth profile store at {}",
+                    self.path.display()
+                )
+            })
+        }
+        .await;
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(err);
+        }
 
         Ok(())
     }
