@@ -419,7 +419,7 @@ function parseInput(entry: ListResponseEntry, raw: string): unknown {
     }
     case "number": {
       // Section Save and Save all parse here; optional clears must stay `null`.
-      return parseNumberDraft(entry.type_hint, raw);
+      return parseNumberDraft(entry.type_hint, raw, entry.kind === "integer");
     }
     default:
       return raw;
