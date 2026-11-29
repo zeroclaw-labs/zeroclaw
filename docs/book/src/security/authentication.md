@@ -706,9 +706,9 @@ Turning it on needs:
 
 - `gateway.require_pairing = true`. With pairing off every dashboard
   route is open to whoever reaches the gateway, so the config is refused.
-  New installations using the official Docker image already require pairing.
-  If an existing volume or mounted config disables it, set
-  `gateway.require_pairing = true` there or set
+  On a new Docker volume, the initial value comes from the image. On an
+  existing volume or with a mounted config, check the saved value. If
+  pairing is disabled, set `gateway.require_pairing = true` there or set
   `ZEROCLAW_gateway__require_pairing=true` in the container environment.
 - HTTPS (`[gateway.tls]`, a reverse proxy with
   `trust_forwarded_headers`, or a relay-served dashboard with
