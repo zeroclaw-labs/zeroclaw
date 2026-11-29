@@ -58267,25 +58267,23 @@ Done."#;
     #[tokio::test]
     #[cfg(feature = "channel-telegram")]
     async fn deliver_announcement_telegram_sends_workspace_attachment() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let received_req = Arc::new(tokio::sync::Mutex::new(String::new()));
-        let req_sink = Arc::clone(&received_req);
-        let server = zeroclaw_spawn::spawn!(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 4096];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                *req_sink.lock().await = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"ok\":true,\"result\":{}}";
-                let _ = stream.write_all(resp).await;
-                let _ = stream.shutdown().await;
-            }
-        });
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/bot123:test-token/sendDocument"))
+            .and(body_string_contains("report-body"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":{}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
 
         let mut config = zeroclaw_config::schema::Config {
             data_dir: data_dir.clone(),
@@ -58297,7 +58295,7 @@ Done."#;
             zeroclaw_config::schema::TelegramConfig {
                 enabled: true,
                 bot_token: "123:test-token".to_string(),
-                api_base_url: format!("http://{addr}"),
+                api_base_url: server.uri(),
                 ..Default::default()
             },
         );
@@ -58315,12 +58313,7 @@ Done."#;
         .await
         .expect("deliver_announcement must wire workspace_dir for Telegram attachments");
 
-        server.abort();
-        let req = received_req.lock().await;
-        assert!(
-            req.contains("sendDocument") && req.contains("report-body"),
-            "expected multipart sendDocument upload with workspace attachment bytes, got: {req}"
-        );
+        server.verify().await;
     }
 
     #[tokio::test]

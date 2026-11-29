@@ -246,19 +246,19 @@ pub(crate) fn read_workspace_attachment_limited(
         anyhow::bail!("attachment path is not a regular file: {raw_target}");
     }
 
-    // Check file type through the confined handle BEFORE `open()` so a FIFO or
-    // special device inside the workspace cannot block the worker thread.
-    let pre_meta = root_dir.metadata(&rel_path).with_context(|| {
-        format!("attachment path {raw_target} cannot be accessed within workspace")
-    })?;
-    if !pre_meta.is_file() {
-        anyhow::bail!("attachment path is not a regular file: {raw_target}");
-    }
-
     // Open strictly through the capability-scoped Dir handle (`cap-std` rejects
-    // symlinks or traversals escaping `root_dir`), then re-verify metadata and
+    // symlinks or traversals escaping `root_dir`) using `O_NONBLOCK` on Unix so
+    // a pre-existing or concurrently swapped FIFO/special file always returns
+    // promptly without blocking a worker thread, then verify `is_file()` and
     // read bounded bytes directly from that exact file handle.
-    let file = root_dir.open(&rel_path).with_context(|| {
+    let mut open_opts = cap_std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = root_dir.open_with(&rel_path, &open_opts).with_context(|| {
         format!("attachment path {raw_target} cannot be opened within workspace")
     })?;
     let metadata = file
@@ -2022,14 +2022,27 @@ mod tests {
                 b"hello"
             );
 
-            // FIFO inside workspace must fail promptly as non-regular-file without blocking.
+            // FIFO inside workspace must fail promptly via O_NONBLOCK open
+            // rather than blocking indefinitely (assert bounded completion time).
             let fifo = ws.join("pipe.fifo");
             let status = std::process::Command::new("mkfifo")
                 .arg(&fifo)
                 .status()
                 .expect("mkfifo should exist on unix");
             assert!(status.success());
-            assert!(read_workspace_attachment_limited(Some(&ws), "pipe.fifo", 64).is_err());
+            let ws_for_fifo = ws.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let res = read_workspace_attachment_limited(Some(&ws_for_fifo), "pipe.fifo", 64);
+                let _ = tx.send(res.is_err());
+            });
+            let is_err = rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("opening a workspace FIFO must return promptly without blocking");
+            assert!(
+                is_err,
+                "workspace FIFO must be rejected as non-regular file"
+            );
         }
     }
 }
