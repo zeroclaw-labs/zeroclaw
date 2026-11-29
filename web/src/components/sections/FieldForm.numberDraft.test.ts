@@ -33,6 +33,13 @@ async function fixture(t: TestContext, firstToken: number | null = 500) {
   t.after(async () => {
     await act(async () => tree?.unmount());
     tree = undefined;
+    // A failed assertion must not leave a coalesced GET hanging into the
+    // next fixture or an older PATCH blocked on its test-controlled response.
+    await act(async () => {
+      finishPatch?.();
+      finishList?.();
+      await flush();
+    });
     restores.reverse().forEach((restore) => restore());
   });
 
@@ -40,13 +47,28 @@ async function fixture(t: TestContext, firstToken: number | null = 500) {
   const values = new Map([[token, firstToken], [cost, 2.5]]);
   let finishPatch: (() => void) | undefined;
   let holdPatch = false;
+  let rejectPatch = false;
+  let finishList: (() => void) | undefined;
+  let holdList = false;
+  let rejectList = false;
+  let listRequests = 0;
   t.mock.method(globalThis, "fetch", async (input: unknown, init?: RequestInit) => {
     const url = String(input);
     if (init?.method === "OPTIONS" || url === "/api/config/schema") return Response.json({});
     if (url === "/api/config/sections") return Response.json({ sections: [] });
     if (url === "/api/config/list?prefix=goal") {
+      listRequests += 1;
+      if (rejectList) {
+        rejectList = false;
+        return Response.json({ code: "fixture_read_failed", message: "Synthetic readback failure" }, { status: 500 });
+      }
+      const captured = [...values];
+      if (holdList) {
+        holdList = false;
+        await new Promise<void>((resolve) => { finishList = resolve; });
+      }
       return Response.json({
-        entries: [...values].map(([path, value]) => ({
+        entries: captured.map(([path, value]) => ({
           path,
           value: value === null ? "<unset>" : String(value),
           populated: value !== null,
@@ -64,7 +86,13 @@ async function fixture(t: TestContext, firstToken: number | null = 500) {
       holdPatch = false;
       await new Promise<void>((resolve) => { finishPatch = resolve; });
     }
-    for (const op of ops) values.set(op.path, typeof op.value === "number" ? op.value : null);
+    if (rejectPatch) {
+      rejectPatch = false;
+      return Response.json({ code: "validation_failed", message: "Synthetic rejection", path: token }, { status: 400 });
+    }
+    for (const op of ops) {
+      if (op.op !== "comment") values.set(op.path, typeof op.value === "number" ? op.value : null);
+    }
     return Response.json({ saved: true, results: ops, warnings: [] });
   });
 
@@ -75,6 +103,7 @@ async function fixture(t: TestContext, firstToken: number | null = 500) {
   const { ConfigDraftProvider, useConfigDraft } = await jiti.import<
     typeof import("../../lib/draftStore.tsx")
   >("../../lib/draftStore.tsx");
+  const { listProps } = await jiti.import<typeof import("../../lib/api.ts")>("../../lib/api.ts");
   let store: ReturnType<typeof useConfigDraftType>;
   function Drafts() {
     store = useConfigDraft();
@@ -113,15 +142,31 @@ async function fixture(t: TestContext, firstToken: number | null = 500) {
   const click = (label: string) => act(async () => {
     const control = button(label);
     assert.ok(control);
-    assert.equal(control.props.disabled, false);
+    assert.equal(Boolean(control.props.disabled), false);
     control.props.onClick();
     await flush();
   });
-  return { show, input, enter, button, click, patches, ref, store: () => store,
+  const edit = (apply: (current: ReturnType<typeof useConfigDraftType>) => void) =>
+    act(async () => apply(store));
+  const staged = (path: string) => {
+    const draft = store.drafts[path];
+    return draft?.invalidNumber ? undefined : draft?.value;
+  };
+  return { show, input, enter, button, click, patches, ref, edit, staged, store: () => store,
+    listRequests: () => listRequests,
+    list: () => listProps("goal"),
     hold: () => { holdPatch = true; },
+    reject: () => { rejectPatch = true; },
     finish: async () => act(async () => {
       assert.ok(finishPatch);
       finishPatch();
+      await flush();
+    }),
+    holdRefresh: () => { holdList = true; },
+    rejectRefresh: () => { rejectList = true; },
+    finishRefresh: () => act(async () => {
+      assert.ok(finishList);
+      finishList();
       await flush();
     }),
   };
@@ -191,3 +236,192 @@ for (const control of ["Save", "Save all"]) {
     assert.deepEqual(f.patches, [[{ op: "replace", path: cost, value: 3 }]]);
   });
 }
+
+for (const control of ["Save", "Save all"]) {
+  test(`a corrected same-path edit made while ${control} is pending remains saveable`, async (t) => {
+    const f = await fixture(t);
+    await f.show();
+    await f.enter(token, "600");
+    f.hold();
+    await f.click(control);
+    assert.notEqual(f.input(token).props.disabled, true);
+    await f.enter(token, "", true);
+    await f.enter(token, "650");
+    assert.equal(f.staged(token), 650);
+    await f.finish();
+    assert.deepEqual(f.patches, [[{ op: "replace", path: token, value: 600 }]]);
+    assert.equal(f.staged(token), 650, "the later edit should still be pending");
+    assert.equal(f.input(token).props.value, "650");
+    await f.show("away");
+    await f.show();
+    assert.equal(f.input(token).props.value, "650");
+    await f.click(control);
+    assert.deepEqual(f.patches[1], [{ op: "replace", path: token, value: 650 }]);
+  });
+
+  test(`a different-path correction remains visible and saveable after ${control} refreshes`, async (t) => {
+    const f = await fixture(t);
+    await f.show();
+    await f.enter(cost, "3");
+    f.hold();
+    await f.click(control);
+    await f.enter(token, "", true);
+    await f.enter(token, "750");
+    await f.finish();
+    assert.deepEqual(f.patches, [[{ op: "replace", path: cost, value: 3 }]]);
+    assert.equal(f.store().drafts[cost], undefined);
+    assert.equal(f.input(cost).props.value, "3");
+    assert.equal(f.staged(token), 750);
+    assert.equal(f.input(token).props.value, "750");
+    await f.show("away");
+    await f.show();
+    assert.equal(f.input(token).props.value, "750");
+    await f.click(control);
+    assert.deepEqual(f.patches[1], [{ op: "replace", path: token, value: 750 }]);
+  });
+
+  test(`a change to the former baseline during ${control} is not treated as a no-op`, async (t) => {
+    const f = await fixture(t);
+    await f.show();
+    await f.enter(token, "600");
+    f.hold();
+    f.holdRefresh();
+    await f.click(control);
+    await f.finish();
+    // The PATCH succeeded but the GET that supplies the new baseline is
+    // outstanding. Returning to 500 is a newer write, not a revert to 600.
+    await f.enter(token, "500");
+    await f.finishRefresh();
+    assert.equal(f.input(token).props.value, "500");
+    assert.equal(f.staged(token), 500);
+    assert.deepEqual(f.patches, [[{ op: "replace", path: token, value: 600 }]]);
+    await f.click(control);
+    assert.deepEqual(f.patches[1], [{ op: "replace", path: token, value: 500 }]);
+  });
+
+  test(`a failed ${control} preserves the newer edit and does not adopt the rejected value`, async (t) => {
+    const f = await fixture(t);
+    await f.show();
+    await f.enter(token, "600");
+    f.hold();
+    f.reject();
+    await f.click(control);
+    await f.enter(token, "650");
+    await f.finish();
+    assert.deepEqual(f.patches, [[{ op: "replace", path: token, value: 600 }]]);
+    assert.equal(f.input(token).props.value, "650");
+    assert.equal(f.staged(token), 650);
+    await f.click("Discard all");
+    assert.equal(f.input(token).props.value, "500");
+  });
+
+  test(`blank and zero both become the authoritative visible baseline through ${control}`, async (t) => {
+    const f = await fixture(t);
+    await f.show();
+    for (const [input, value] of [["", null], ["0", 0]] as const) {
+      await f.enter(token, input);
+      await f.click(control);
+      assert.equal(f.input(token).props.value, input);
+      await f.enter(token, "", true);
+      await f.click("Discard all");
+      assert.equal(f.input(token).props.value, input);
+      assert.deepEqual(f.patches[f.patches.length - 1], [{ op: "replace", path: token, value }]);
+    }
+    assert.equal(f.patches.length, 2);
+  });
+}
+
+test("a form remounted before Save all completes cannot refresh from the older coalesced list", async (t) => {
+  const f = await fixture(t);
+  await f.show();
+  await f.enter(token, "600");
+  f.hold();
+  await f.click("Save all");
+  await f.show("away");
+  f.holdRefresh();
+  await f.show();
+  assert.equal(f.input(token), undefined, "the precommit list is still pending");
+  assert.equal(f.listRequests(), 2);
+  await f.finish();
+  assert.equal(f.listRequests(), 3, "the committed write requires a fresh list");
+  assert.equal(f.input(token).props.value, "600");
+  await f.finishRefresh();
+  assert.equal(f.input(token).props.value, "600", "the older list must not replace the accepted baseline");
+  assert.deepEqual(f.patches, [[{ op: "replace", path: token, value: 600 }]]);
+});
+
+test("a refused PATCH still coalesces overlapping property lists", async (t) => {
+  const f = await fixture(t);
+  await f.show();
+  await f.enter(token, "600");
+  f.holdRefresh();
+  const first = f.list();
+  f.reject();
+  await f.click("Save all");
+  const second = f.list();
+  assert.equal(f.listRequests(), 2, "the unsuccessful write did not break the in-flight list");
+  await f.finishRefresh();
+  assert.deepEqual(await first, await second);
+  assert.equal((await second).entries.find((entry) => entry.path === token)?.value, "500");
+});
+
+test("after a successful write with failed readback, Retry restores the baseline without resubmitting", async (t) => {
+  const f = await fixture(t);
+  await f.show();
+  await f.enter(token, "600");
+  f.rejectRefresh();
+  await f.click("Save all");
+  assert.equal(f.input(token), undefined, "the old value cannot be displayed as saved");
+  assert.ok(tree!.root.findAllByProps({ role: "alert" }).some((node) => node.children.includes("[fixture_read_failed] Synthetic readback failure")));
+  assert.equal(f.staged(token), undefined);
+  await f.click("Retry");
+  assert.equal(f.input(token).props.value, "600");
+  assert.deepEqual(f.patches, [[{ op: "replace", path: token, value: 600 }]]);
+});
+
+test("scoped Save only acknowledges sent paths, preserving unrelated sections, comments and tombstones", async (t) => {
+  const f = await fixture(t);
+  await f.show("scoped");
+  await f.enter(cost, "3");
+  await f.edit((store) => {
+    store.setComment(cost, "Only the scoped comment should be submitted.");
+    store.setDraft("fixture.other", "1", 1);
+    store.stageTombstone(token);
+  });
+  f.hold();
+  await f.click("Save");
+  await f.edit((store) => store.setComment(cost, "A newer comment."));
+  await f.finish();
+  assert.deepEqual(f.patches, [[{
+    op: "replace", path: cost, value: 3, comment: "Only the scoped comment should be submitted.",
+  }]]);
+  assert.equal(f.store().drafts[cost], undefined);
+  assert.ok(f.store().comments[cost]);
+  assert.equal(f.staged("fixture.other"), 1);
+  assert.equal(f.store().tombstones.has(token), true);
+  await f.click("Save");
+  assert.deepEqual(f.patches[1], [{ op: "replace", path: cost, value: 3, comment: "A newer comment." }]);
+});
+
+test("discard after Save all restores the latest saved number in the still-mounted form", async (t) => {
+  const f = await fixture(t);
+  await f.show();
+  await f.enter(token, "600");
+  await f.click("Save all");
+  assert.deepEqual(f.patches, [[{ op: "replace", path: token, value: 600 }]]);
+  await f.enter(token, "", true);
+  await f.click("Discard all");
+  assert.equal(f.input(token).props.value, "600", "the last accepted value should be displayed");
+});
+
+test("the value from before Save all can be deliberately saved again without remounting", async (t) => {
+  const f = await fixture(t);
+  await f.show();
+  await f.enter(token, "600");
+  await f.click("Save all");
+  await f.enter(token, "", true);
+  await f.enter(token, "500");
+  assert.equal(f.staged(token), 500, "500 differs from the saved value 600");
+  await f.click("Save all");
+  assert.deepEqual(f.patches[1], [{ op: "replace", path: token, value: 500 }]);
+});
