@@ -14,6 +14,8 @@ import { ApiError, getSections, type ValidationWarning } from '@/lib/api';
 import { captureConfigWarningAuthority, subscribeConfigWarningAuthority, subscribeConfigWarnings } from '@/lib/configWarningEvents';
 import ConfigSaveWarnings from '@/components/ConfigSaveWarnings';
 import {
+  invalidNumberDraftMessage,
+  invalidNumberDraftPath,
   useConfigDirtyCount,
   useConfigDirtySections,
   useConfigDraft,
@@ -28,7 +30,8 @@ function humanize(key: string): string {
 export default function UnsavedChangesBanner() {
   const dirtyCount = useConfigDirtyCount();
   const dirtySections = useConfigDirtySections();
-  const { saveAll, discardAll } = useConfigDraft();
+  const { drafts, saveAll, discardAll } = useConfigDraft();
+  const invalidPath = invalidNumberDraftPath(drafts);
 
   const [labels, setLabels] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
@@ -38,11 +41,9 @@ export default function UnsavedChangesBanner() {
   const previousDirtyCount = useRef(dirtyCount);
 
   useEffect(() => subscribeConfigWarnings((incoming, announce) => {
-    const remains = (warning: ValidationWarning) => incoming.some((item) =>
-      item.code === warning.code && item.path === warning.path && item.message === warning.message,
-    );
-    setOtherWarnings((previous) => announce ? incoming : previous.filter(remains));
-    setWarnings((previous) => previous.filter(remains));
+    // A local writer replaces the previous notice on its own surface.
+    setOtherWarnings(announce ? incoming : []);
+    setWarnings([]);
   }), []);
 
   useEffect(() => {
@@ -109,8 +110,9 @@ export default function UnsavedChangesBanner() {
     setWarnings([]);
     const authority = captureConfigWarningAuthority();
     try {
-      const resp = await saveAll();
-      setWarnings(authority.isCurrent() ? (resp.warnings ?? []) : []);
+      await saveAll((response) => {
+        setWarnings(authority.isCurrent() ? (response.warnings ?? []) : []);
+      });
     } catch (e) {
       if (e instanceof ApiError) {
         const env = e.envelope as { code?: string; message?: string; path?: string };
@@ -154,7 +156,7 @@ export default function UnsavedChangesBanner() {
             size="sm"
             variant="primary"
             onClick={() => void onSave()}
-            disabled={saving}
+            disabled={saving || invalidPath !== undefined}
           >
             <Save className="h-3.5 w-3.5" />
             {saving ? t('unsaved_banner.saving') : t('unsaved_banner.save_all')}
@@ -164,6 +166,11 @@ export default function UnsavedChangesBanner() {
       {error && (
         <p className="text-xs text-status-error">
           {error}
+        </p>
+      )}
+      {invalidPath !== undefined && (
+        <p className="text-xs text-status-error" role="alert">
+          {invalidNumberDraftMessage(invalidPath)}
         </p>
       )}
       <ConfigSaveWarnings warnings={visibleWarnings} onDismiss={dismissWarnings} />
