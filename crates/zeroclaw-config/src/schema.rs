@@ -27580,7 +27580,8 @@ impl Config {
     }
 
     /// Validate local `[goal]` configuration and, when Goal Mode is enabled,
-    /// resolve its verifier through `providers.models`.
+    /// resolve its verifier through `providers.models` and check any required
+    /// custom endpoint.
     ///
     /// This returns the same structured error used by [`Config::validate`].
     /// Goal execution admission calls this against the current config at each
@@ -27636,16 +27637,31 @@ impl Config {
                 "goal.verifier.model_provider cannot use the retired `gemini_cli` model provider; select a supported provider"
             );
         }
-        if self
-            .providers
-            .models
-            .find(provider_type, provider_alias)
-            .is_none()
-        {
+        let providers = &self.providers.models;
+        let Some(profile) = providers.find(provider_type, provider_alias) else {
             validation_bail!(
                 DanglingReference,
                 "goal.verifier.model_provider",
                 "goal.verifier.model_provider has no matching configured providers.models entry"
+            );
+        };
+        let kind = profile
+            .kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty())
+            .unwrap_or(provider_type);
+        if kind == "custom"
+            && profile
+                .uri
+                .as_deref()
+                .or_else(|| providers.resolved_endpoint_uri(provider_type, provider_alias))
+                .is_none_or(|uri| uri.trim().is_empty())
+        {
+            validation_bail!(
+                RequiredFieldEmpty,
+                "goal.verifier.model_provider",
+                "goal.verifier.model_provider requires a non-empty uri on its custom provider entry"
             );
         }
         Ok(())
