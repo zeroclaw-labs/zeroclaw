@@ -44,6 +44,8 @@ pub mod sqlite;
 mod sqlite_permissions;
 pub mod threat;
 pub mod traits;
+#[cfg(feature = "memory-turso")]
+mod turso;
 pub mod vector;
 
 pub use agent_scoped::{AgentMemoryGrant, AgentScopedMemory};
@@ -76,6 +78,7 @@ pub use traits::{
     normalize_recent_recall_query,
 };
 pub use zeroclaw_api::embedding::EmbeddingIdentity;
+use zeroclaw_config::memory_backend::AgentMemorySource;
 use zeroclaw_config::providers::ModelProviders;
 use zeroclaw_config::schema::{
     ActiveStorage, Config, EmbeddingRouteConfig, MemoryConfig, MemoryPolicyConfig,
@@ -166,6 +169,7 @@ where
                 audit_enabled,
             )
         }
+        MemoryBackendKind::Turso => anyhow::bail!("Turso requires the configured memory factory"),
         MemoryBackendKind::Postgres => {
             anyhow::bail!(
                 "postgres backend requires storage config; \
@@ -202,15 +206,7 @@ where
     }
 }
 
-/// Extract the backend kind from a V3 dotted reference (`<kind>.<alias>`).
-/// Bare names (`"sqlite"`) are returned as-is. Returned lowercase.
-pub fn backend_kind_from_dotted(memory_backend: &str) -> String {
-    memory_backend
-        .trim()
-        .split_once('.')
-        .map_or(memory_backend.trim(), |(kind, _)| kind)
-        .to_ascii_lowercase()
-}
+pub use zeroclaw_config::memory_backend::backend_kind_from_dotted;
 
 /// Legacy auto-save key used for model-authored assistant summaries.
 /// These entries are treated as untrusted context and should not be re-injected.
@@ -525,6 +521,56 @@ pub fn create_memory_from_config(
     )
 }
 
+/// Gateway and RPC use the install-wide handle even if every named agent
+/// uses Markdown or disables memory. An empty installation is still in setup.
+pub async fn open_required_service_memory(
+    config: &Config,
+) -> anyhow::Result<Option<Box<dyn Memory>>> {
+    if config.agents.is_empty()
+        || config.checked_memory_backend(cfg!(feature = "memory-turso"))? != "turso"
+    {
+        return Ok(None);
+    }
+    #[cfg(feature = "memory-turso")]
+    {
+        let mem = configured_turso_memory(
+            &config.memory,
+            &config.embedding_routes,
+            &config.data_dir,
+            None,
+            Some(&config.providers.models),
+        )?;
+        mem.open()
+            .await
+            .context("opening the configured Turso memory store")?;
+        wrap_scanned_and_audit(
+            mem,
+            &config.memory.policy,
+            &config.data_dir,
+            config.memory.audit_enabled,
+        )
+        .map(Some)
+    }
+    // checked_memory_backend above rejects Turso in a feature-off build.
+    #[cfg(not(feature = "memory-turso"))]
+    Ok(None)
+}
+
+#[cfg(feature = "memory-turso")]
+fn configured_turso_memory(
+    config: &MemoryConfig,
+    embedding_routes: &[EmbeddingRouteConfig],
+    workspace_dir: &Path,
+    api_key: Option<&str>,
+    providers: Option<&ModelProviders>,
+) -> anyhow::Result<turso::TursoMemory> {
+    let resolved = resolve_embedding_config(config, embedding_routes, api_key, providers);
+    let mut mem = turso::TursoMemory::new(workspace_dir);
+    mem.search = turso::semantic::Search::from_config(config, &resolved)?;
+    run_memory_hygiene(config, workspace_dir);
+    Ok(mem)
+}
+
 fn build_lucid_memory(
     workspace_dir: &Path,
     local: SqliteMemory,
@@ -552,18 +598,7 @@ fn build_lucid_memory(
     )
 }
 
-pub fn create_memory_with_storage_and_routes(
-    config: &MemoryConfig,
-    embedding_routes: &[EmbeddingRouteConfig],
-    active_storage: ActiveStorage<'_>,
-    workspace_dir: &Path,
-    api_key: Option<&str>,
-    providers: Option<&ModelProviders>,
-) -> anyhow::Result<Box<dyn Memory>> {
-    let backend_name = backend_kind_from_dotted(&config.backend);
-    let backend_kind = classify_memory_backend(&backend_name);
-    let resolved_embedding = resolve_embedding_config(config, embedding_routes, api_key, providers);
-
+fn run_memory_hygiene(config: &MemoryConfig, workspace_dir: &Path) {
     // Best-effort memory hygiene/retention pass (throttled by state file).
     if let Err(e) = hygiene::run_if_due(config, workspace_dir) {
         ::zeroclaw_log::record!(
@@ -574,6 +609,27 @@ pub fn create_memory_with_storage_and_routes(
             "memory hygiene skipped"
         );
     }
+}
+
+pub fn create_memory_with_storage_and_routes(
+    config: &MemoryConfig,
+    embedding_routes: &[EmbeddingRouteConfig],
+    active_storage: ActiveStorage<'_>,
+    workspace_dir: &Path,
+    api_key: Option<&str>,
+    providers: Option<&ModelProviders>,
+) -> anyhow::Result<Box<dyn Memory>> {
+    let backend_name = config.checked_backend_kind(cfg!(feature = "memory-turso"))?;
+    let backend_kind = classify_memory_backend(&backend_name);
+    #[cfg(feature = "memory-turso")]
+    if backend_kind == MemoryBackendKind::Turso {
+        let mem =
+            configured_turso_memory(config, embedding_routes, workspace_dir, api_key, providers)?;
+        return wrap_scanned_and_audit(mem, &config.policy, workspace_dir, config.audit_enabled);
+    }
+    let resolved_embedding = resolve_embedding_config(config, embedding_routes, api_key, providers);
+
+    run_memory_hygiene(config, workspace_dir);
 
     // If snapshot_on_hygiene is enabled, export core memories during hygiene.
     if config.snapshot_enabled
@@ -927,10 +983,18 @@ fn spawn_auto_reindex(mem: &SqliteMemory) {
 }
 
 pub fn create_memory_for_migration(config: &Config) -> anyhow::Result<Box<dyn Memory>> {
-    let backend = backend_kind_from_dotted(&config.memory.backend);
+    let backend = config
+        .memory
+        .checked_backend_kind(cfg!(feature = "memory-turso"))?;
     if matches!(classify_memory_backend(&backend), MemoryBackendKind::None) {
         anyhow::bail!(
             "memory backend 'none' disables persistence; choose sqlite, lucid, or markdown before migration"
+        );
+    }
+
+    if classify_memory_backend(&backend) == MemoryBackendKind::Turso {
+        anyhow::bail!(
+            "bulk import and unscoped memory management are not supported by the Turso preview"
         );
     }
 
@@ -995,26 +1059,6 @@ fn wrap_in_retrieval_pipeline(memory: Arc<dyn Memory>, config: &MemoryConfig) ->
     ))
 }
 
-/// Local Markdown and disabled agents bypass the install-wide backend.
-enum AgentMemorySource {
-    WorkspaceMarkdown,
-    Disabled,
-    InstallWide,
-}
-
-impl AgentMemorySource {
-    fn for_backend(backend: zeroclaw_config::multi_agent::MemoryBackendKind) -> Self {
-        use zeroclaw_config::multi_agent::MemoryBackendKind as Backend;
-        match backend {
-            Backend::Markdown => Self::WorkspaceMarkdown,
-            Backend::None => Self::Disabled,
-            Backend::Sqlite | Backend::Postgres | Backend::Qdrant | Backend::Lucid => {
-                Self::InstallWide
-            }
-        }
-    }
-}
-
 /// Describe the backend selected for an agent without opening its store or running maintenance.
 pub fn configured_memory_backend(config: &Config, agent_alias: Option<&str>) -> String {
     let source = agent_alias
@@ -1064,6 +1108,10 @@ pub async fn create_memory_for_agent(
         .get(agent_alias)
         .with_context(|| format!("agents.{agent_alias} is not configured"))?;
     let backend_kind = agent_cfg.memory.backend;
+    let global_kind = config
+        .memory
+        .checked_backend_kind(cfg!(feature = "memory-turso"))?;
+    backend_kind.check_install_store(agent_alias, &global_kind)?;
 
     // Config::validate rejects duplicate source grants, but boot deliberately
     // remains validation-resilient so operators can repair malformed config
@@ -1093,7 +1141,6 @@ pub async fn create_memory_for_agent(
         } else {
             "memory.consolidation_extract_facts"
         };
-        let global_kind = backend_kind_from_dotted(&config.memory.backend);
         if global_kind != "sqlite" {
             anyhow::bail!(
                 "{flag} = true requires memory.backend = \"sqlite\" (typed memory storage is SQLite-only), but memory.backend = {:?}",

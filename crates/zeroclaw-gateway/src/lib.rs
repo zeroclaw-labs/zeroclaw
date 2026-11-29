@@ -1502,6 +1502,7 @@ pub async fn run_gateway_with_plugin_webhooks(
             zeroclaw_infra::fallback_gateway_bind_socket_addr(port)
         }
     };
+    let required_memory = zeroclaw_memory::open_required_service_memory(&config).await?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let actual_addr = listener.local_addr()?;
     let actual_port = actual_addr.port();
@@ -1585,7 +1586,9 @@ pub async fn run_gateway_with_plugin_webhooks(
     // here would clobber the "let the provider decide" intent for models
     // (e.g. claude-opus-4-7) that reject `temperature`.
     let temperature: Option<f64> = fallback.and_then(|e| e.temperature);
-    let mem: Arc<dyn Memory> = if config.agents.is_empty() {
+    let mem: Arc<dyn Memory> = if let Some(memory) = required_memory {
+        Arc::from(memory)
+    } else if config.agents.is_empty() {
         Arc::new(zeroclaw_memory::NoneMemory::new("none"))
     } else {
         match zeroclaw_memory::create_memory_from_config(

@@ -581,6 +581,13 @@ impl Memory for AgentScopedMemory {
     }
 
     async fn reindex(&self) -> Result<usize> {
+        if self.inner.role()
+            == ::zeroclaw_api::attribution::Role::Memory(
+                ::zeroclaw_api::attribution::MemoryKind::Turso,
+            )
+        {
+            anyhow::bail!("install-wide Turso embedding repair requires an operator memory handle");
+        }
         // Reindex is an admin-shaped op (rebuilds FTS / re-embeds
         // missing vectors). Touching the inner backend here is
         // contained: it does not mutate row attribution or expose

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 static PREPARATION: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 #[cfg(unix)]
-fn ensure_owner_only_dir(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn ensure_owner_only_dir(path: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
@@ -47,7 +47,7 @@ fn tighten_directory(dir: &std::fs::File) -> anyhow::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn ensure_owner_only_dir(path: &Path) -> anyhow::Result<()> {
+pub(crate) fn ensure_owner_only_dir(path: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(path)?;
     Ok(())
 }

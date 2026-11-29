@@ -654,6 +654,7 @@ cli-sop-step-tools = Tools: {$tools}
 
 # ── memory (zeroclaw memory) ──
 cli-memory-reindexing = Reindexing memory backend...
+cli-memory-turso-reindex-result = Missing embeddings repaired: {$count}. Full-text index unchanged.
 cli-memory-none = No memory entries found.
 cli-memory-none-at-offset = No entries at offset {$offset} (total: {$total}).
 cli-memory-next-page = Use --offset {$offset} to see the next page.

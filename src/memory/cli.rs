@@ -71,7 +71,17 @@ async fn handle_reindex(config: &Config) -> Result<()> {
         mt("cli-memory-reindexing", "Reindexing memory backend...")
     );
     let count = mem.reindex().await?;
-    if count == 0 {
+    if mem.name() == "turso" {
+        println!(
+            "{} {}",
+            style("✓").green(),
+            mt_args(
+                "cli-memory-turso-reindex-result",
+                &[("count", &count.to_string())],
+                &format!("Missing embeddings repaired: {count}. Full-text index unchanged."),
+            )
+        );
+    } else if count == 0 {
         println!(
             "{} FTS rebuilt. No embeddings to fill in (either everything is already embedded or the backend has no embedder configured).",
             style("✓").green()

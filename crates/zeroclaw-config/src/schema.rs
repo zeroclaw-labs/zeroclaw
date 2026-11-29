@@ -25754,6 +25754,7 @@ impl Config {
                 "channels.max_in_flight_messages must be at most 128"
             );
         }
+        let backend_kind = self.checked_memory_backend(cfg!(feature = "memory-turso"))?;
         // Typed-memory producers are a SQLite-only slice: the enabled write
         // path stores through `store_with_options_and_agent`, and only the
         // SQLite backend persists the full typed StoreOptions surface. Any
@@ -25766,17 +25767,6 @@ impl Config {
             } else {
                 "memory.consolidation_extract_facts"
             };
-            // Mirror the runtime's backend classification
-            // (`backend_kind_from_dotted`): trim, take the prefix before the
-            // first dot, compare case-insensitively.
-            let backend_kind = self
-                .memory
-                .backend
-                .trim()
-                .split('.')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
             if backend_kind != "sqlite" {
                 validation_bail!(
                     InvalidFormat,

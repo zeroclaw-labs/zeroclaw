@@ -69,6 +69,7 @@ zeroclaw-spawn.workspace = true
 default = ["schema-export", "clap"]
 schema-export = ["dep:schemars", "zeroclaw-api/schema-export"]
 clap = ["dep:clap"]
+memory-turso = []
 memory-postgres = ["dep:postgres"]
 ws-transport = [
   "dep:rustls",
