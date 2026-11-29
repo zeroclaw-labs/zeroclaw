@@ -9,10 +9,10 @@
 //   4. non-HTML frames (e.g. SVG) render with empty sandbox="" (scripts disabled).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import test from "node:test";
 import React, { createElement } from "react";
 import { act, create, type ReactTestRenderer } from "react-test-renderer";
@@ -108,11 +108,11 @@ function findChromium(): string | null {
   return null;
 }
 
-function runIframeInChromium(
+async function runIframeInChromium(
   chromiumBin: string,
   sandbox: string,
   srcDoc: string,
-): { directive: string; value: string; color: string } {
+): Promise<{ directive: string; value: string; color: string }> {
   // Pass sandbox + srcdoc via JSON inside a script block and assign DOM
   // properties directly — avoids manual HTML entity escaping while exercising
   // the exact iframe attributes produced by the mounted Canvas component.
@@ -123,6 +123,7 @@ function runIframeInChromium(
       const frame = document.querySelector('iframe');
       if (frame && source === frame.contentWindow) {
         document.querySelector('output').textContent = JSON.stringify(data);
+        fetch('/result', { method: 'POST', body: JSON.stringify(data) }).catch(() => {});
       }
     });
     const iframe = document.createElement('iframe');
@@ -132,39 +133,74 @@ function runIframeInChromium(
   </script></body></html>`;
 
   const dir = mkdtempSync(join(tmpdir(), "canvas-html-"));
-  try {
-    const fixture = join(dir, "frame.html");
-    writeFileSync(fixture, page);
-    const args = [
-      "--headless=new",
-      "--disable-gpu",
-      "--disable-dev-shm-usage",
-      "--disable-background-networking",
-      "--no-first-run",
-      "--no-default-browser-check",
-      `--user-data-dir=${dir}/profile`,
-      "--virtual-time-budget=3000",
-      "--dump-dom",
-      pathToFileURL(fixture).href,
-    ];
-    if (process.env.CI === "true") {
-      args.unshift("--no-sandbox");
+  let resolveResult!: (value: { directive: string; value: string; color: string }) => void;
+  const resultPromise = new Promise<{ directive: string; value: string; color: string }>(
+    (resolve) => {
+      resolveResult = resolve;
+    },
+  );
+  const server = createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/result") {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        res.writeHead(204);
+        res.end();
+        try {
+          resolveResult(JSON.parse(body));
+        } catch {
+          // ignore malformed body; timeout will fail the test
+        }
+      });
+      return;
     }
-    const dom = execFileSync(chromiumBin, args, {
-      encoding: "utf8",
-      timeout: 60000,
-    });
-    const match = /<output id="result">([^]*?)<\/output>/.exec(dom);
-    assert.ok(match, `missing result from mounted Canvas frame; dom=${dom}`);
-    const decoded = match[1]
-      .split("&lt;")
-      .join("<")
-      .split("&gt;")
-      .join(">")
-      .split("&amp;")
-      .join("&");
-    return JSON.parse(decoded);
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(page);
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  assert.ok(address && typeof address === "object", "ephemeral server address");
+  const url = `http://127.0.0.1:${address.port}/`;
+
+  const args = [
+    "--headless=new",
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    "--disable-background-networking",
+    "--no-first-run",
+    "--no-default-browser-check",
+    `--user-data-dir=${dir}/profile`,
+    url,
+  ];
+  if (process.env.CI === "true") {
+    args.unshift("--no-sandbox");
+  }
+
+  const { spawn } = await import("node:child_process");
+  const child = spawn(chromiumBin, args, { stdio: ["ignore", "pipe", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => {
+    stderr += String(chunk);
+  });
+
+  try {
+    const observed = await Promise.race([
+      resultPromise,
+      new Promise<never>((_, reject) =>
+        setTimeout(
+          () => reject(new Error(`Chromium did not report Canvas iframe result within 20s. stderr=${stderr}`)),
+          20000,
+        ),
+      ),
+    ]);
+    return observed;
   } finally {
+    child.kill("SIGKILL");
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -240,7 +276,7 @@ test("mounted Canvas iframe preserves HTML/style and enforces CSP in headless Ch
     }
     return;
   }
-  const observed = runIframeInChromium(chromiumBin, htmlSandbox, htmlSrcDoc);
+  const observed = await runIframeInChromium(chromiumBin, htmlSandbox, htmlSrcDoc);
   assert.deepEqual(observed, {
     directive: "connect-src",
     value: "<body>example</body>",
