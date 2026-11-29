@@ -28046,6 +28046,20 @@ enum PostReplaceSync {
     Real,
     #[cfg(any(test, feature = "test-helpers"))]
     FailForTest,
+    #[cfg(test)]
+    FailBackupDirForTest,
+}
+
+async fn sync_backup_directory(parent_dir: &Path, mode: PostReplaceSync) -> Result<()> {
+    match mode {
+        PostReplaceSync::Real => sync_directory(parent_dir).await,
+        #[cfg(any(test, feature = "test-helpers"))]
+        PostReplaceSync::FailForTest => sync_directory(parent_dir).await,
+        #[cfg(test)]
+        PostReplaceSync::FailBackupDirForTest => {
+            anyhow::bail!("injected backup-directory sync failure")
+        }
+    }
 }
 
 /// Test-only fault injection: when armed for a specific config path, the
@@ -28171,6 +28185,12 @@ async fn write_config_atomically_with_sync(
                 backup_path.display()
             )
         })?;
+        // Preserve the Windows-aware directory durability check after publishing
+        // the backup entry and before replacing the canonical config file.
+        if let Err(err) = sync_backup_directory(parent_dir, post_replace_sync).await {
+            let _ = fs::remove_file(&temp_path).await;
+            return Err(err);
+        }
     }
 
     if let Err(e) = fs::rename(&temp_path, config_path).await {
@@ -28216,6 +28236,8 @@ async fn write_config_atomically_with_sync(
         PostReplaceSync::FailForTest => Err(anyhow::Error::msg(
             "injected post-replace directory sync failure",
         )),
+        #[cfg(test)]
+        PostReplaceSync::FailBackupDirForTest => sync_directory(parent_dir).await,
     };
     if let Err(err) = post_replace_sync_result {
         // The rename is already visible and the replacement file itself was
@@ -37289,6 +37311,44 @@ default_temperature = 0.7
         assert!(
             !backup_path.exists(),
             "a fully durable save consumes the backup rather than leaving it behind"
+        );
+
+        let _ = fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn backup_directory_sync_failure_propagates_before_replacing_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "zeroclaw_test_backup_dir_sync_fail_{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).await.unwrap();
+        let config_path = dir.join("config.toml");
+        let backup_path = dir.join("config.toml.bak");
+        fs::write(&config_path, "schema_version = 1\n")
+            .await
+            .unwrap();
+
+        let err = write_config_atomically_with_sync(
+            &config_path,
+            "schema_version = 2\n",
+            PostReplaceSync::FailBackupDirForTest,
+        )
+        .await
+        .expect_err("directory sync failure after backup rename must propagate");
+        assert!(
+            err.to_string().contains("backup-directory sync failure"),
+            "unexpected error: {err}"
+        );
+        // The canonical config must remain untouched because the error propagated
+        // before the second rename.
+        assert_eq!(
+            fs::read_to_string(&config_path).await.unwrap(),
+            "schema_version = 1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&backup_path).await.unwrap(),
+            "schema_version = 1\n"
         );
 
         let _ = fs::remove_dir_all(&dir).await;

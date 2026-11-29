@@ -2408,7 +2408,9 @@ fn hard_link_for_backup(original: &Path, link: &Path) -> std::io::Result<()> {
 }
 
 /// Fsync the directory entry so a subsequent rename inside it is durable.
-/// No-op on platforms where directory fsync isn't a meaningful primitive.
+/// Uses `FILE_FLAG_BACKUP_SEMANTICS` on Windows, tolerating the expected
+/// `ERROR_ACCESS_DENIED` (5) from `FlushFileBuffers` on directory handles while
+/// propagating directory-open and all other flush errors.
 #[allow(clippy::unused_async)] // kept sync to mirror Config::save()'s helper
 fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
@@ -2423,12 +2425,36 @@ fn sync_directory(path: &Path) -> Result<()> {
             format!("failed to fsync directory: {}", path.display().to_string())
         })?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Best-effort: open + drop. Windows doesn't provide a portable
-        // directory-fsync primitive in std; the rename itself is durable
-        // on NTFS.
-        let _ = std::fs::File::open(path);
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .with_context(|| {
+                format!(
+                    "failed to open directory for fsync: {}",
+                    path.display().to_string()
+                )
+            })?;
+        if let Err(e) = dir.sync_all() {
+            if e.raw_os_error() != Some(5) {
+                return Err(e).with_context(|| {
+                    format!("failed to fsync directory: {}", path.display().to_string())
+                });
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = std::fs::File::open(path).with_context(|| {
+            format!(
+                "failed to open directory for fsync: {}",
+                path.display().to_string()
+            )
+        })?;
     }
     Ok(())
 }
