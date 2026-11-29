@@ -1603,7 +1603,7 @@ mod machine {
 
         let leader_harness = Arc::clone(&harness);
         let leader_script = Arc::clone(&script);
-        let leader = tokio::spawn(async move {
+        let leader = zeroclaw_spawn::spawn!(async move {
             leader_harness
                 .refresher
                 .refresh(leader_script.as_ref(), &AcceptAll, "corp", "dev_a")
@@ -1612,7 +1612,7 @@ mod machine {
         entered_rx.await.unwrap();
         let waiter_harness = Arc::clone(&harness);
         let waiter_script = Arc::clone(&script);
-        let waiter = tokio::spawn(async move {
+        let waiter = zeroclaw_spawn::spawn!(async move {
             waiter_harness
                 .refresher
                 .refresh(waiter_script.as_ref(), &AcceptAll, "corp", "dev_a")
