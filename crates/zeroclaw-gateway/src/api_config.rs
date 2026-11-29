@@ -387,7 +387,7 @@ fn scoped_validate(
         if reported_error_rejects(working, &api_err) {
             return Err(api_err);
         }
-        if retained_goal_error
+        let retired_error = if retained_goal_error
             .as_ref()
             .is_some_and(|goal_error| same_reported_error(goal_error, &api_err))
             && let Err(error) = working.validate_retired_gemini_cli()
@@ -396,7 +396,10 @@ fn scoped_validate(
             if reported_error_rejects(working, &error) {
                 return Err(error);
             }
-        }
+            Some(error)
+        } else {
+            None
+        };
 
         let err_path = api_err.path.as_deref().unwrap_or("");
         ::zeroclaw_log::record!(
@@ -410,13 +413,16 @@ fn scoped_validate(
                 api_err.message
             )
         );
-        return Ok(vec![
-            zeroclaw_config::validation_warnings::ValidationWarning::new(
-                "pre_existing_validation_error",
-                api_err.message,
-                err_path.to_string(),
-            ),
-        ]);
+        return Ok(std::iter::once(api_err)
+            .chain(retired_error)
+            .map(|error| {
+                zeroclaw_config::validation_warnings::ValidationWarning::new(
+                    "pre_existing_validation_error",
+                    error.message,
+                    error.path.unwrap_or_default(),
+                )
+            })
+            .collect());
     }
     Ok(Vec::new())
 }
@@ -5129,6 +5135,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn goal_patch_retired_verifier_rejects_goal_only_edit() {
+        for preselected in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = temp_config(&tmp);
+            goal_add_retired_gemini_alias(&mut config);
+            let mut operations = vec![serde_json::json!({
+                "op": "replace", "path": "/goal/enabled", "value": true
+            })];
+            if preselected {
+                config.goal.verifier.model_provider = "gemini_cli.home".into();
+            } else {
+                operations.push(serde_json::json!({
+                    "op": "replace",
+                    "path": "/goal/verifier/model_provider",
+                    "value": "gemini_cli.home"
+                }));
+            }
+            config.save().await.unwrap();
+            let state = test_state(config);
+            let before = goal_config_write_snapshot(&state);
+
+            let (status, json) = goal_test_patch(&state, operations.into()).await;
+
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+            assert_eq!(json["code"], "validation_failed", "{json}");
+            assert_eq!(json["path"], "goal.verifier.model_provider", "{json}");
+            assert_eq!(goal_config_write_snapshot(&state), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_patch_unrelated_save_keeps_both_retained_migration_and_goal_warnings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        goal_configure_dangling_test_verifier(&mut config);
+        goal_add_retired_gemini_alias(&mut config);
+        config.save().await.unwrap();
+        let path = config.config_path.clone();
+        let state = test_state(config);
+        let revision = state.config.revision();
+        let (status, json) = goal_test_patch(
+            &state,
+            serde_json::json!([{
+                "op": "replace",
+                "path": "/gateway/websocket_ping_interval_secs",
+                "value": 45
+            }]),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["saved"], true, "{json}");
+        let paths: Vec<_> = json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|warning| warning["code"] == "pre_existing_validation_error")
+            .map(|warning| warning["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "goal.verifier.model_provider",
+                "providers.models.gemini_cli.home"
+            ],
+            "{json}"
+        );
+        assert!(state.config.revision().succeeds_within_epoch(&revision));
+        let saved = goal_read_saved_config(&path);
+        for config in [&*state.config.read(), &saved] {
+            assert_eq!(config.gateway.websocket_ping_interval_secs, 45);
+            assert_eq!(
+                config.goal.verifier.model_provider.as_str(),
+                "openai.missing"
+            );
+            assert!(config.providers.models.gemini_cli.contains_key("home"));
+        }
+    }
+
+    #[tokio::test]
     async fn goal_patch_disables_retired_gemini_and_preserves_goal_warning() {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = temp_config(&tmp);
@@ -5343,11 +5429,9 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
         assert_eq!(json["code"], "dangling_reference", "{json}");
         assert_eq!(json["path"], "goal.verifier.model_provider", "{json}");
-        assert!(
-            json["message"].as_str().is_some_and(|message| {
-                message.contains("goal.verifier.model_provider")
-                    && message.contains("openai.missing")
-            }),
+        assert_eq!(
+            json["message"],
+            "goal.verifier.model_provider has no matching configured providers.models entry",
             "{json}"
         );
         assert_eq!(state.config.revision(), revision_before);

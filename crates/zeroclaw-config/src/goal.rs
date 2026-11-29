@@ -465,15 +465,15 @@ mod tests {
         for (reference, expected) in [
             (
                 "openai",
-                "goal.verifier.model_provider must use `<type>.<alias>` format (got \"openai\")",
+                "goal.verifier.model_provider must use `<type>.<alias>` format",
             ),
             (
                 ".default",
-                "goal.verifier.model_provider must use non-empty `<type>.<alias>` components (got \".default\")",
+                "goal.verifier.model_provider must use non-empty `<type>.<alias>` components",
             ),
             (
                 "openai.",
-                "goal.verifier.model_provider must use non-empty `<type>.<alias>` components (got \"openai.\")",
+                "goal.verifier.model_provider must use non-empty `<type>.<alias>` components",
             ),
         ] {
             let mut config = Config::default();
@@ -494,7 +494,7 @@ mod tests {
             config,
             ConfigApiCode::DanglingReference,
             "goal.verifier.model_provider",
-            "goal.verifier.model_provider = \"openai.missing\" but no matching providers.models entry is configured",
+            "goal.verifier.model_provider has no matching configured providers.models entry",
         );
     }
 

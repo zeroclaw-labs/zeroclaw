@@ -27351,19 +27351,25 @@ impl Config {
             return Ok(());
         }
 
-        let (verifier, components) = self.goal_verifier_reference();
-        let Some((provider_type, provider_alias)) = components else {
+        let Some((provider_type, provider_alias)) = self.goal_verifier_reference() else {
             validation_bail!(
                 InvalidFormat,
                 "goal.verifier.model_provider",
-                "goal.verifier.model_provider must use `<type>.<alias>` format (got {verifier:?})"
+                "goal.verifier.model_provider must use `<type>.<alias>` format"
             );
         };
         if provider_type.is_empty() || provider_alias.is_empty() {
             validation_bail!(
                 InvalidFormat,
                 "goal.verifier.model_provider",
-                "goal.verifier.model_provider must use non-empty `<type>.<alias>` components (got {verifier:?})"
+                "goal.verifier.model_provider must use non-empty `<type>.<alias>` components"
+            );
+        }
+        if provider_type == "gemini_cli" {
+            validation_bail!(
+                ValidationFailed,
+                "goal.verifier.model_provider",
+                "goal.verifier.model_provider cannot use the retired `gemini_cli` model provider; select a supported provider"
             );
         }
         if self
@@ -27375,15 +27381,19 @@ impl Config {
             validation_bail!(
                 DanglingReference,
                 "goal.verifier.model_provider",
-                "goal.verifier.model_provider = {verifier:?} but no matching providers.models entry is configured"
+                "goal.verifier.model_provider has no matching configured providers.models entry"
             );
         }
         Ok(())
     }
 
-    fn goal_verifier_reference(&self) -> (&str, Option<(&str, &str)>) {
-        let verifier = self.goal.verifier.model_provider.as_str().trim();
-        (verifier, verifier.split_once('.'))
+    fn goal_verifier_reference(&self) -> Option<(&str, &str)> {
+        self.goal
+            .verifier
+            .model_provider
+            .as_str()
+            .trim()
+            .split_once('.')
     }
 
     /// Return the paths whose values decide [`Config::validate_goal_config`].
@@ -27392,14 +27402,12 @@ impl Config {
     /// compare against all of them.
     pub fn goal_validation_input_paths(&self) -> Vec<String> {
         let mut paths = vec!["goal".to_owned()];
-        if self.goal.enabled {
-            let (_, components) = self.goal_verifier_reference();
-            if let Some((provider_type, provider_alias)) = components
-                && !provider_type.is_empty()
-                && !provider_alias.is_empty()
-            {
-                paths.push(format!("providers.models.{provider_type}.{provider_alias}"));
-            }
+        if self.goal.enabled
+            && let Some((provider_type, provider_alias)) = self.goal_verifier_reference()
+            && !provider_type.is_empty()
+            && !provider_alias.is_empty()
+        {
+            paths.push(format!("providers.models.{provider_type}.{provider_alias}"));
         }
         paths
     }
