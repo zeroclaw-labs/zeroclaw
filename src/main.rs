@@ -2427,10 +2427,11 @@ async fn run_quickstart_cli(
                 }
             }
             QuickstartChecklistAction::Memory => {
-                let kinds: [MemoryChoice; 6] = [
+                let kinds: [MemoryChoice; 7] = [
                     MemoryChoice::Sqlite,
                     MemoryChoice::Markdown,
                     MemoryChoice::Postgres,
+                    MemoryChoice::Mariadb,
                     MemoryChoice::Qdrant,
                     MemoryChoice::Lucid,
                     MemoryChoice::None,
@@ -2440,6 +2441,7 @@ async fn run_quickstart_cli(
                     MemoryChoice::Sqlite
                     | MemoryChoice::Markdown
                     | MemoryChoice::Postgres
+                    | MemoryChoice::Mariadb
                     | MemoryChoice::Qdrant
                     | MemoryChoice::Lucid
                     | MemoryChoice::None => (),

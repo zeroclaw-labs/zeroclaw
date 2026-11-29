@@ -728,6 +728,7 @@ fn memory_kind_keys() -> Vec<String> {
         M::Sqlite,
         M::Markdown,
         M::Postgres,
+        M::Mariadb,
         M::Qdrant,
         M::Lucid,
         M::None,
@@ -738,7 +739,9 @@ fn memory_kind_keys() -> Vec<String> {
         // to compile until the contributor decides whether the new backend
         // belongs in the quickstart picker.
         match k {
-            M::Sqlite | M::Markdown | M::Postgres | M::Qdrant | M::Lucid | M::None => (),
+            M::Sqlite | M::Markdown | M::Postgres | M::Mariadb | M::Qdrant | M::Lucid | M::None => {
+                ()
+            }
         }
         serde_json::to_value(k)
             .ok()
@@ -2437,6 +2440,18 @@ mod tests {
         QuickstartPersonalityFile, SelectorChoice,
     };
     use zeroclaw_config::schema::Config;
+
+    #[test]
+    fn memory_kind_keys_include_mariadb() {
+        let kinds = memory_kind_keys();
+        let expected: Vec<String> = [
+            "sqlite", "markdown", "postgres", "mariadb", "qdrant", "lucid", "none",
+        ]
+        .iter()
+        .map(|kind| (*kind).to_string())
+        .collect();
+        assert_eq!(kinds, expected);
+    }
 
     #[test]
     fn channel_type_options_cover_every_schema_channel() {
