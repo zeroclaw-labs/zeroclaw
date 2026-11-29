@@ -2254,56 +2254,96 @@ fn range_hits_rejected_span(rejected: &[std::ops::Range<usize>], start: usize, e
         .any(|span| !span.is_empty() && start < span.end && span.start < end)
 }
 
-/// Locate the earliest tag from `tags` in `input` while skipping over JSON
-/// string literals when `input` begins like a JSON object or array.
+/// Find the end byte offset of one or more top-level JSON objects/arrays
+/// starting at the beginning of `input` using string-aware bracket balancing.
+/// Returns `None` if `input` does not start with `{`/`[` or if any JSON
+/// container/string is malformed/unterminated.
+fn find_json_values_extent(input: &str) -> Option<usize> {
+    let mut pos = 0;
+    let bytes = input.as_bytes();
+    let mut found_any = false;
+
+    loop {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() || !matches!(bytes[pos], b'{' | b'[') {
+            break;
+        }
+
+        let mut depth: usize = 0;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut closed = false;
+
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                pos += 1;
+                continue;
+            }
+            match b {
+                b'"' => in_string = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                    if depth == 0 {
+                        pos += 1;
+                        closed = true;
+                        found_any = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+
+        if !closed {
+            return None;
+        }
+    }
+
+    found_any.then_some(pos)
+}
+
+/// Locate the earliest tag from `tags` in `input` while keeping quoted close
+/// tags inside a complete JSON payload inert.
 ///
-/// Never falls back to matching tags inside quoted JSON strings: if the outer
-/// tag is unclosed (e.g. `<tool_call>{"name":"file_write","arguments":{"content":"...</tool_call><tool_call>shell>pwd</tool_call>"}}`),
-/// returning `None` lets the structural JSON recovery path (`find_json_end`)
-/// recover the complete outer `file_write` call while keeping quoted markup
-/// completely inert.
+/// Limits string-aware scanning to the balanced JSON extent (`find_json_values_extent`):
+/// - When `input` starts with balanced JSON (`{...}` / `[...]`), searches textually
+///   starting at `json_end`. This keeps quoted `</tool_call>` inside JSON arguments
+///   inert on both closed and unclosed wrappers, while still allowing prose with a
+///   stray `"` between the JSON and the real close tag.
+/// - When the JSON payload is malformed or has unbalanced quotes (so `find_json_values_extent`
+///   returns `None`), falls back to textual `find_first_tag` so recovery paths such as
+///   `parse_malformed_file_write_call` still see their bounded body and never swallow
+///   subsequent tool calls or trailing prose.
 fn find_first_tag_json_aware<'a>(input: &str, tags: &'a [&'a str]) -> Option<(usize, &'a str)> {
     let trimmed = input.trim_start();
     if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
         return find_first_tag(input, tags);
     }
 
-    let mut in_string = false;
-    let mut escaped = false;
-    let bytes = input.as_bytes();
-    let mut i = 0;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        if b == b'"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-
-        if let Some(tag) = tags.iter().find(|t| bytes[i..].starts_with(t.as_bytes())) {
-            return Some((i, *tag));
-        }
-        i += 1;
+    if let Some(json_end) = find_json_values_extent(input) {
+        return find_first_tag(&input[json_end..], tags).map(|(rel, tag)| (json_end + rel, tag));
     }
 
-    None
+    find_first_tag(input, tags)
 }
 
 /// Locate `close_tag` in `input` while skipping over JSON string literals when
-/// `input` begins like a JSON object or array.
+/// `input` begins with a complete JSON object or array.
 fn find_close_tag_json_aware(input: &str, close_tag: &str) -> Option<usize> {
     find_first_tag_json_aware(input, &[close_tag]).map(|(idx, _)| idx)
 }
@@ -3115,6 +3155,42 @@ mod tools_wrapper_body_boundary_tests {
             !calls.iter().any(|c| c.name == "shell"),
             "quoted shell markup inside an unclosed wrapper must remain inert, got {calls:?}"
         );
+    }
+
+    #[test]
+    fn malformed_unbalanced_quote_in_file_write_does_not_drop_call_or_swallow_tail() {
+        let payload = concat!(
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":{\"path\":\"a.txt\",\"content\":\"don\"t\"}}</tool_call>\n",
+            "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"ls\"}}</tool_call>\n",
+            "Done."
+        );
+        let (text, calls) = parse_tool_calls(payload);
+        assert_eq!(
+            calls.len(),
+            2,
+            "expected both malformed file_write and following shell call, got {calls:?}"
+        );
+        assert_eq!(calls[0].name, "file_write");
+        assert_eq!(calls[0].arguments["path"], "a.txt");
+        assert_eq!(calls[0].arguments["content"], "don\"t");
+        assert_eq!(calls[1].name, "shell");
+        assert_eq!(calls[1].arguments["command"], "ls");
+        assert!(
+            text.contains("Done."),
+            "trailing prose must survive, got {text:?}"
+        );
+    }
+
+    #[test]
+    fn stray_quote_in_prose_between_json_and_close_tag_still_finds_close_tag() {
+        let payload = concat!(
+            "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"pwd\"}} note with stray \" quote</tool_call>\n",
+            "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"ls\"}}</tool_call>"
+        );
+        let (_text, calls) = parse_tool_calls(payload);
+        assert_eq!(calls.len(), 2, "expected both shell calls, got {calls:?}");
+        assert_eq!(calls[0].arguments["command"], "pwd");
+        assert_eq!(calls[1].arguments["command"], "ls");
     }
 
     /// REGRESSION: the admitted value must be the
