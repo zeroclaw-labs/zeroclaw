@@ -69,3 +69,32 @@ test("cleared optional draft keeps an explicit null in the PATCH body", () => {
     '{"op":"replace","path":"goal.default_token_limit","value":null}',
   );
 });
+
+test("integer drafts preserve the exact signed 64-bit range across JSON", () => {
+  const parse = (raw: string) => parseNumberDraft("Option<u64>", raw, true);
+  assert.strictEqual(parse("9007199254740991"), Number.MAX_SAFE_INTEGER);
+  for (const raw of [
+    "9007199254740992",
+    "9007199254740993",
+    "9223372036854775807",
+    "-9223372036854775808",
+  ]) {
+    assert.strictEqual(JSON.stringify(parse(raw)), JSON.stringify(raw));
+  }
+  assert.strictEqual(parse(" 9.007199254740993e15 "), "9007199254740993");
+  assert.strictEqual(parse("900719925474099300e-2"), "9007199254740993");
+  assert.strictEqual(parse(".5e2"), 50);
+  assert.strictEqual(parse("0.0"), 0);
+  assert.strictEqual(parse(""), null);
+});
+
+test("nonintegral or out-of-range integer drafts are forwarded without rounding", () => {
+  for (const raw of [
+    "9007199254740991.1",
+    "1e-999999",
+    "1e999999",
+    "9223372036854775808",
+  ]) {
+    assert.strictEqual(parseNumberDraft("i64", raw, true), raw);
+  }
+});
