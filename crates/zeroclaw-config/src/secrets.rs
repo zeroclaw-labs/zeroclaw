@@ -80,11 +80,7 @@ pub fn ensure_credential_store_dir(dir: &Path) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let dir = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir
-        };
+        let dir = nonempty_dir(dir);
         fs::create_dir_all(dir)
             .with_context(|| format!("Failed to create credential directory {}", dir.display()))
     }
@@ -97,11 +93,7 @@ fn ensure_credential_store_dir_with(
     tighten: impl FnOnce(&fs::File, u32) -> std::io::Result<()>,
 ) -> Result<fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let dir = if dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        dir
-    };
+    let dir = nonempty_dir(dir);
     crate::schema::create_owner_only_dir(dir)
         .with_context(|| format!("Failed to create credential directory {}", dir.display()))?;
     let resolved = fs::canonicalize(dir)
@@ -638,12 +630,12 @@ fn temp_path_for(key_path: &Path) -> PathBuf {
 #[cfg(unix)]
 struct TempFileGuard<'a> {
     dir: &'a fs::File,
-    name: Option<std::ffi::CString>,
+    name: Option<&'a std::ffi::CStr>,
 }
 
 #[cfg(unix)]
 impl<'a> TempFileGuard<'a> {
-    fn new(dir: &'a fs::File, name: std::ffi::CString) -> Self {
+    fn new(dir: &'a fs::File, name: &'a std::ffi::CStr) -> Self {
         Self {
             dir,
             name: Some(name),
@@ -652,7 +644,7 @@ impl<'a> TempFileGuard<'a> {
 
     fn remove(&self) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
-        let Some(name) = &self.name else {
+        let Some(name) = self.name else {
             return Ok(());
         };
         // SAFETY: the borrowed directory fd and child name outlive unlinkat.
@@ -1151,7 +1143,7 @@ where
         // SAFETY: successful openat returned a fresh descriptor owned by us.
         let mut file = unsafe { fs::File::from_raw_fd(fd) };
         // Arm only after creation so a collision cannot remove someone else's file.
-        let mut temp_guard = TempFileGuard::new(&parent.file, temp_name);
+        let mut temp_guard = TempFileGuard::new(&parent.file, &temp_name);
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .with_context(|| {
                 format!(
@@ -1167,11 +1159,7 @@ where
         // The rename moves the temp name away, so nothing is left to remove.
         #[cfg(target_os = "android")]
         {
-            match rename_no_replace_at(
-                parent.file.as_raw_fd(),
-                temp_guard.name.as_ref().expect("armed temporary key"),
-                &parent.key_name,
-            ) {
+            match rename_no_replace_at(parent.file.as_raw_fd(), &temp_name, &parent.key_name) {
                 Ok(()) => temp_guard.disarm(),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     return Err(e).context(
@@ -1191,11 +1179,7 @@ where
             let linked = unsafe {
                 libc::linkat(
                     parent.file.as_raw_fd(),
-                    temp_guard
-                        .name
-                        .as_ref()
-                        .expect("armed temporary key")
-                        .as_ptr(),
+                    temp_name.as_ptr(),
                     parent.file.as_raw_fd(),
                     parent.key_name.as_ptr(),
                     0,
