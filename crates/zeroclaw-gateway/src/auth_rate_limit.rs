@@ -8,7 +8,8 @@
 //! ledger in `principal_gate::BearerVerificationLimits`.
 
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::BuildHasher;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,8 @@ pub(crate) fn is_loopback_key(key: &str) -> bool {
 
 /// Maximum number of distinct non-loopback client keys tracked simultaneously.
 const DEFAULT_MAX_TRACKED_KEYS: usize = 10_000;
+const OVERFLOW_SHARDS: usize = 32;
+type OverflowWindows = [[VecDeque<Instant>; OVERFLOW_SHARDS]; 2];
 
 /// Per-IP auth attempt tracker with sliding window and lockout.
 #[derive(Debug)]
@@ -56,6 +59,10 @@ struct Inner {
     /// Key = IP string, value = instant when lockout was triggered.
     lockouts: HashMap<String, Instant>,
     last_sweep: Instant,
+    // Allocated only if every exact slot is locked. Each bank counts failures
+    // by a separate part of the process-randomized key hash. An unseen client
+    // shares a cooldown only when both of its windows are exhausted.
+    overflow: Option<Box<OverflowWindows>>,
 }
 
 impl AuthRateLimiter {
@@ -69,6 +76,7 @@ impl AuthRateLimiter {
                 attempts: HashMap::new(),
                 lockouts: HashMap::new(),
                 last_sweep: Instant::now(),
+                overflow: None,
             }),
             max_tracked_keys: max_tracked_keys.max(1),
         }
@@ -87,8 +95,18 @@ impl AuthRateLimiter {
     }
 
     fn check_rate_limit_at(&self, key: &str, now: Instant) -> Result<(), RateLimitError> {
+        self.check_budgets_at(key, now)?.map_or(Ok(()), Err)
+    }
+
+    /// An exact lockout denies admission. A shared cooldown may be cleared by
+    /// a locally verified native bearer on routes that support it.
+    fn check_budgets_at(
+        &self,
+        key: &str,
+        now: Instant,
+    ) -> Result<Option<RateLimitError>, RateLimitError> {
         if Self::is_loopback(key) {
-            return Ok(());
+            return Ok(None);
         }
 
         let mut inner = self.inner.lock();
@@ -123,7 +141,29 @@ impl AuthRateLimiter {
             }
         }
 
-        Ok(())
+        if !inner.attempts.contains_key(key)
+            && let Some(wait) = inner.overflow_wait(key, now)
+        {
+            return Ok(Some(RateLimitError {
+                retry_after_secs: wait,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Existing native bearer credentials can establish their identity locally
+    /// during a shared overload. Never waive an exact per-client lockout.
+    pub(crate) fn check_paired_bearer(
+        &self,
+        key: &str,
+        verify: impl FnOnce() -> bool,
+    ) -> Result<bool, RateLimitError> {
+        let shared = self.check_budgets_at(key, Instant::now())?;
+        let verified = verify();
+        if !verified && let Some(cooldown) = shared {
+            return Err(cooldown);
+        }
+        Ok(verified)
     }
 
     /// Record a new authentication attempt for `key`.
@@ -160,6 +200,7 @@ impl AuthRateLimiter {
                 } else {
                     // Every tracked slot is an active lockout; keep lockouts sticky
                     // rather than evicting them or growing memory unboundedly.
+                    inner.record_overflow(key, now);
                     return;
                 }
             }
@@ -215,6 +256,47 @@ impl AuthRateLimiter {
             timestamps.retain(|t| now.duration_since(*t) < window_dur);
             !timestamps.is_empty()
         });
+    }
+}
+
+impl Inner {
+    fn overflow_slots(&self, key: &str) -> [usize; 2] {
+        let hash = self.attempts.hasher().hash_one(key);
+        [
+            hash as usize % OVERFLOW_SHARDS,
+            (hash >> 32) as usize % OVERFLOW_SHARDS,
+        ]
+    }
+
+    fn record_overflow(&mut self, key: &str, now: Instant) {
+        let slots = self.overflow_slots(key);
+        let banks = self.overflow.get_or_insert_with(Default::default);
+        for (bank, slot) in banks.iter_mut().zip(slots) {
+            let window = &mut bank[slot];
+            if window.len() == MAX_ATTEMPTS as usize {
+                window.pop_front();
+            }
+            window.push_back(now);
+        }
+    }
+
+    fn overflow_wait(&self, key: &str, now: Instant) -> Option<u64> {
+        let banks = self.overflow.as_ref()?;
+        let mut retry = WINDOW_SECS;
+        for (bank, slot) in banks.iter().zip(self.overflow_slots(key)) {
+            let window = &bank[slot];
+            if window.len() < MAX_ATTEMPTS as usize {
+                return None;
+            }
+            let elapsed = now
+                .saturating_duration_since(*window.iter().min()?)
+                .as_secs();
+            if elapsed >= WINDOW_SECS {
+                return None;
+            }
+            retry = retry.min(WINDOW_SECS - elapsed);
+        }
+        Some(retry)
     }
 }
 
@@ -310,6 +392,33 @@ mod tests {
         let err = limiter.check_rate_limit(key).unwrap_err();
         // The triggering check sets retry_after to the full lockout window.
         assert_eq!(err.retry_after_secs, LOCKOUT_SECS);
+    }
+
+    #[test]
+    fn full_lockout_table_accounts_for_overflow_and_accepts_verified_bearers() {
+        let limiter = AuthRateLimiter::with_max_keys(1);
+        let now = Instant::now();
+        for _ in 0..MAX_ATTEMPTS {
+            limiter.record_attempt_at("first", now);
+        }
+        assert!(limiter.check_rate_limit_at("first", now).is_err());
+        assert!(limiter.check_rate_limit_at("second", now).is_ok());
+        for _ in 0..MAX_ATTEMPTS {
+            limiter.record_attempt_at("second", now);
+        }
+        assert!(limiter.check_paired_bearer("second", || false).is_err());
+        assert!(limiter.check_paired_bearer("second", || true).unwrap());
+        assert!(
+            limiter
+                .check_paired_bearer("first", || panic!(
+                    "exact lockout must precede verification"
+                ))
+                .is_err()
+        );
+        let after_window = now + Duration::from_secs(WINDOW_SECS);
+        assert!(limiter.check_rate_limit_at("second", after_window).is_ok());
+        assert!(limiter.check_rate_limit_at("first", after_window).is_err());
+        assert_eq!(AuthRateLimiter::tracked_key_count(&limiter.inner.lock()), 1);
     }
 
     #[test]

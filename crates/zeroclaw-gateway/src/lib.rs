@@ -3961,26 +3961,32 @@ fn authorize_webhook_request(
     let mut secret_verified = false;
 
     if require_pairing {
-        if let Err(e) = state.auth_limiter.check_rate_limit(&rate_key) {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"rate_key": rate_key})),
-                "webhook: auth rate limit exceeded for"
-            );
-            let err = serde_json::json!({
-                "error": format!("Too many auth attempts. Try again in {}s.", e.retry_after_secs),
-                "retry_after": e.retry_after_secs,
-            });
-            return Err((StatusCode::TOO_MANY_REQUESTS, Json(err)));
-        }
         let auth = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         let token = auth.strip_prefix("Bearer ").unwrap_or("");
-        if !state.pairing.is_authenticated(token) {
+        let authenticated = match state
+            .auth_limiter
+            .check_paired_bearer(&rate_key, || state.pairing.token_is_paired(token))
+        {
+            Ok(authenticated) => authenticated,
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({"rate_key": rate_key})),
+                    "webhook: auth rate limit exceeded for"
+                );
+                let err = serde_json::json!({
+                    "error": format!("Too many auth attempts. Try again in {}s.", e.retry_after_secs),
+                    "retry_after": e.retry_after_secs,
+                });
+                return Err((StatusCode::TOO_MANY_REQUESTS, Json(err)));
+            }
+        };
+        if !authenticated {
             state.auth_limiter.record_attempt(&rate_key);
             ::zeroclaw_log::record!(
                 WARN,
@@ -13343,6 +13349,31 @@ data: [DONE]\n\n";
         // Rejected outright — a matching SOP with no configured credential
         // must never silently fall back to the chat/model path.
         assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn shared_overflow_preserves_verified_webhook_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = admin_paircode_state(&tmp, false, false);
+        let token = format!("zc_{}", generate_test_secret());
+        state.pairing = Arc::new(PairingGuard::new(
+            true,
+            std::slice::from_ref(&token),
+            PairingCodePolicy::default(),
+        ));
+        state.auth_limiter = Arc::new(auth_rate_limit::AuthRateLimiter::with_max_keys(1));
+        let peer: SocketAddr = "192.0.2.2:1234".parse().unwrap();
+        for _ in 0..auth_rate_limit::MAX_ATTEMPTS {
+            state.auth_limiter.record_attempt("192.0.2.1");
+        }
+        assert!(state.auth_limiter.check_rate_limit("192.0.2.1").is_err());
+        for _ in 0..auth_rate_limit::MAX_ATTEMPTS {
+            state.auth_limiter.record_attempt("192.0.2.2");
+        }
+        let rejected = authorize_webhook_request(&state, peer, &HeaderMap::new()).unwrap_err();
+        assert_eq!(rejected.0, StatusCode::TOO_MANY_REQUESTS);
+        let valid = authorize_webhook_request(&state, peer, &bearer_headers(&token)).unwrap();
+        assert!(valid.pairing_verified);
     }
 
     #[tokio::test]

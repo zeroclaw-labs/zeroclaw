@@ -31,16 +31,32 @@ pub struct WebAuthnState {
     pub pending_authentications: Mutex<HashMap<String, (AuthenticationState, Instant)>>,
 }
 
-fn prune_and_cap_pending<T>(map: &mut HashMap<String, (T, Instant)>, now: Instant) {
+/// Prune expired pending challenges and reserve capacity without evicting a
+/// live ceremony. Returns `Err(retry_after_secs)` when `max_pending` active
+/// ceremonies are already in flight so callers can return HTTP 429.
+fn insert_pending_bounded<T>(
+    map: &mut HashMap<String, (T, Instant)>,
+    challenge: String,
+    state: T,
+    now: Instant,
+    max_pending: usize,
+) -> Result<(), u64> {
     map.retain(|_, (_, created)| now.duration_since(*created) < WEBAUTHN_CHALLENGE_TTL);
-    if map.len() >= WEBAUTHN_MAX_PENDING
-        && let Some(oldest_key) = map
-            .iter()
-            .min_by_key(|(_, (_, created))| *created)
-            .map(|(k, _)| k.clone())
-    {
-        map.remove(&oldest_key);
+    if map.len() >= max_pending {
+        let retry_after = map
+            .values()
+            .map(|(_, created)| {
+                WEBAUTHN_CHALLENGE_TTL
+                    .as_secs()
+                    .saturating_sub(now.duration_since(*created).as_secs())
+            })
+            .min()
+            .unwrap_or(WEBAUTHN_CHALLENGE_TTL.as_secs())
+            .max(1);
+        return Err(retry_after);
     }
+    map.insert(challenge, (state, now));
+    Ok(())
 }
 
 // ── Request bodies ──────────────────────────────────────────────
@@ -105,8 +121,22 @@ pub async fn handle_register_start(
         Ok((creation, reg_state)) => {
             let now = Instant::now();
             let mut pending = webauthn.pending_registrations.lock();
-            prune_and_cap_pending(&mut pending, now);
-            pending.insert(reg_state.challenge.clone(), (reg_state, now));
+            if let Err(retry_after) = insert_pending_bounded(
+                &mut pending,
+                reg_state.challenge.clone(),
+                reg_state,
+                now,
+                WEBAUTHN_MAX_PENDING,
+            ) {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "error": format!("Too many pending WebAuthn registrations. Try again in {retry_after}s."),
+                        "retry_after": retry_after,
+                    })),
+                )
+                    .into_response();
+            }
             Json(serde_json::json!(creation)).into_response()
         }
         Err(e) => (
@@ -199,8 +229,22 @@ pub async fn handle_auth_start(
         Ok((request, auth_state)) => {
             let now = Instant::now();
             let mut pending = webauthn.pending_authentications.lock();
-            prune_and_cap_pending(&mut pending, now);
-            pending.insert(auth_state.challenge.clone(), (auth_state, now));
+            if let Err(retry_after) = insert_pending_bounded(
+                &mut pending,
+                auth_state.challenge.clone(),
+                auth_state,
+                now,
+                WEBAUTHN_MAX_PENDING,
+            ) {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(serde_json::json!({
+                        "error": format!("Too many pending WebAuthn authentications. Try again in {retry_after}s."),
+                        "retry_after": retry_after,
+                    })),
+                )
+                    .into_response();
+            }
             Json(serde_json::json!(request)).into_response()
         }
         Err(e) => (
@@ -337,5 +381,44 @@ pub async fn handle_delete_credential(
             Json(serde_json::json!({"error": format!("{}", e)})),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_challenge_cap_preserves_live_ceremonies_and_returns_retry_after() {
+        let mut map: HashMap<String, (u32, Instant)> = HashMap::new();
+        let t0 = Instant::now();
+        assert!(insert_pending_bounded(&mut map, "c1".into(), 1, t0, 2).is_ok());
+        assert!(
+            insert_pending_bounded(&mut map, "c2".into(), 2, t0 + Duration::from_secs(10), 2)
+                .is_ok()
+        );
+
+        // At capacity with live ceremonies: reject with retryable delay and do NOT evict c1.
+        let retry = insert_pending_bounded(
+            &mut map,
+            "c3".into(),
+            3,
+            t0 + Duration::from_secs(20),
+            2,
+        )
+        .expect_err(
+            "saturated pending challenge map must reject rather than evicting a live ceremony",
+        );
+        assert!(retry > 0 && retry <= WEBAUTHN_CHALLENGE_TTL.as_secs());
+        assert!(map.contains_key("c1"));
+        assert!(map.contains_key("c2"));
+        assert!(!map.contains_key("c3"));
+
+        // Once c1 expires, pruning frees a slot and c3 is accepted.
+        let after_ttl = t0 + WEBAUTHN_CHALLENGE_TTL + Duration::from_secs(1);
+        assert!(insert_pending_bounded(&mut map, "c3".into(), 3, after_ttl, 2).is_ok());
+        assert!(!map.contains_key("c1"));
+        assert!(map.contains_key("c2"));
+        assert!(map.contains_key("c3"));
     }
 }
