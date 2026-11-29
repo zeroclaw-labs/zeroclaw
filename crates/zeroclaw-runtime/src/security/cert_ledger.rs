@@ -32,8 +32,10 @@
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::path::Path;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::audit::{AuditEvent, AuditEventType, AuditLogger};
 use super::auth_provider::enrollment::ClientAuthentication;
@@ -348,8 +350,32 @@ pub struct CertLedger {
     /// Where revocations are materialized for the WSS verifier to read
     /// (`<data_dir>/tls/revoked`). `None` for an in-memory ledger.
     revoked_path: Option<std::path::PathBuf>,
+    refresh_ownership: RefreshOwnership,
     #[cfg(test)]
     pub(crate) hooks: LedgerTestHooks,
+}
+
+// The file lock (not a persisted process ID or a timeout) is the authority
+// for whether another refresher can still be live. Use an atomic for in-memory
+// ledgers, which cannot be opened through a second connection.
+enum RefreshOwnership {
+    File(PathBuf),
+    InMemory(Arc<AtomicBool>),
+}
+
+pub(crate) struct RefreshOwner(RefreshOwnerGuard);
+
+enum RefreshOwnerGuard {
+    File { _file: File },
+    InMemory(Arc<AtomicBool>),
+}
+
+impl Drop for RefreshOwner {
+    fn drop(&mut self) {
+        if let RefreshOwnerGuard::InMemory(owned) = &self.0 {
+            owned.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// The revoked-fingerprint list the daemon's WSS mTLS verifier reads for
@@ -397,9 +423,16 @@ impl CertLedger {
         let db_path = tls_dir.join("ledger.db");
         let conn = Connection::open(&db_path)
             .with_context(|| format!("open cert ledger DB: {}", db_path.display()))?;
+        // Resolve aliases before deriving the lock path: opening through a
+        // symlink must not create a second owner for the same database.
+        let canonical_db = db_path
+            .canonicalize()
+            .with_context(|| format!("resolve cert ledger DB: {}", db_path.display()))?;
+        let refresh_ownership =
+            RefreshOwnership::File(canonical_db.with_extension("db.refresh.lock"));
         // Name the file: a migration or reconciliation error is only actionable
         // if the operator knows which ledger to look at.
-        Self::init(conn, audit, Some(revoked_path))
+        Self::init(conn, audit, Some(revoked_path), refresh_ownership)
             .with_context(|| format!("initialize cert ledger DB: {}", db_path.display()))
     }
 
@@ -409,13 +442,71 @@ impl CertLedger {
             Connection::open_in_memory().context("open in-memory cert ledger")?,
             audit,
             None,
+            RefreshOwnership::InMemory(Arc::default()),
         )
+    }
+
+    /// Reserve the sole refresher for this backing ledger. Ordinary ledger
+    /// handles can still open and revoke or replace grants while it is held.
+    pub(crate) fn claim_refresh_owner(&self) -> Result<RefreshOwner> {
+        let guard = match &self.refresh_ownership {
+            RefreshOwnership::File(path) => {
+                let mut options = OpenOptions::new();
+                options.read(true).write(true).create(true).truncate(false);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+                }
+                let file = options.open(path).with_context(|| {
+                    format!("open cert ledger refresh lock: {}", path.display())
+                })?;
+                match file.try_lock() {
+                    Ok(()) => {
+                        let locked = file
+                            .metadata()
+                            .context("inspect cert ledger refresh lock")?;
+                        anyhow::ensure!(locked.is_file(), "cert ledger refresh lock is not a file");
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt as _;
+                            let current = std::fs::symlink_metadata(path)
+                                .context("confirm cert ledger refresh lock")?;
+                            anyhow::ensure!(
+                                locked.dev() == current.dev() && locked.ino() == current.ino(),
+                                "cert ledger refresh lock was replaced during acquisition"
+                            );
+                        }
+                        RefreshOwnerGuard::File { _file: file }
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        bail!("cert ledger already has a refresh owner")
+                    }
+                    Err(TryLockError::Error(error)) => {
+                        return Err(error).with_context(|| {
+                            format!("lock cert ledger refresh owner: {}", path.display())
+                        });
+                    }
+                }
+            }
+            RefreshOwnership::InMemory(owned) => {
+                if owned
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    bail!("cert ledger already has a refresh owner");
+                }
+                RefreshOwnerGuard::InMemory(Arc::clone(owned))
+            }
+        };
+        Ok(RefreshOwner(guard))
     }
 
     fn init(
         mut conn: Connection,
         audit: Option<Arc<AuditLogger>>,
         revoked_path: Option<std::path::PathBuf>,
+        refresh_ownership: RefreshOwnership,
     ) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -431,6 +522,7 @@ impl CertLedger {
             conn: Mutex::new(conn),
             audit,
             revoked_path,
+            refresh_ownership,
             #[cfg(test)]
             hooks: LedgerTestHooks::default(),
         };
@@ -4633,6 +4725,7 @@ mod tests {
                      created_at    INTEGER NOT NULL,
                      PRIMARY KEY (alias, device_id)
                  );
+                 CREATE INDEX idx_refresh_grants_device ON refresh_grants(device_id);
                  PRAGMA user_version = 3;",
             )
             .unwrap();
@@ -4667,6 +4760,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(delivered, None, "migration must not backfill delivery");
+        let index_column: String = led
+            .conn
+            .lock()
+            .query_row("PRAGMA index_info(idx_refresh_grants_device)", [], |r| {
+                r.get(2)
+            })
+            .unwrap();
+        assert_eq!(index_column, "device_id");
         let (token, grant_id, version, in_flight, uncertain): (String, String, i64, i64, i64) = led
             .conn
             .lock()

@@ -38,7 +38,7 @@ use super::enrollment::{
     ClientAuthentication, Enrollment, RefreshFailure, RefreshOutcome, RevocationOutcome,
 };
 use crate::security::SecretStore;
-use crate::security::cert_ledger::CertLedger;
+use crate::security::cert_ledger::{CertLedger, RefreshOwner};
 
 /// The longest a pending grant is held, whatever the access token's or the
 /// device code's advertised lifetime. RFC 8628 sets no ceiling on a device
@@ -247,8 +247,8 @@ pub(crate) enum RefreshBegin {
     Fresh,
     /// The previous outcome was unknown. This is the one retry.
     Retry,
-    /// A previous process wrote the in-flight marker and never settled. This
-    /// attempt is that unknown outcome's one retry.
+    /// A previous attempt left an in-flight marker without settling. The
+    /// exclusive owner and per-grant flight prove it is not still running.
     Takeover,
 }
 
@@ -355,13 +355,13 @@ fn token_key(access_token: &str) -> [u8; 32] {
     Sha256::digest(access_token.as_bytes()).into()
 }
 
-/// Redeems a stored refresh grant at the IdP. The daemon is the only caller;
-/// the refresh token never leaves this process except as the token-endpoint
-/// request itself.
+/// Redeems a stored refresh grant at the IdP. Share one refresher across all
+/// requests for its ledger; ownership lasts until the refresher is dropped.
 pub struct GrantRefresher {
     ledger: Arc<CertLedger>,
     secrets: Arc<SecretStore>,
     flights: Mutex<HashMap<FlightKey, FlightSlot>>,
+    _owner: RefreshOwner,
 }
 
 /// An access token released only after its refresh token was stored and the
@@ -395,11 +395,14 @@ impl std::fmt::Debug for RefreshedAccess {
 /// [`RefreshAttempt::Released`], and that variant's `Debug` redacts it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RefreshAttempt {
-    /// The access token may be presented. The refresh token it came with is
-    /// already durable, or the IdP kept the previous one.
+    /// The access token may be presented. Its refresh token is already
+    /// committed to the ledger, or the IdP kept the previous one.
     Released(RefreshedAccess),
-    /// No grant, or deletion won before release. Nothing was stored or released.
+    /// No grant, or deletion won before release. No access token was released.
     Gone,
+    /// The leader did not finish. Check the grant again on a later call;
+    /// cancellation does not itself mean the grant is gone.
+    Interrupted,
     /// The refresh token provably never reached the IdP. The grant is unchanged
     /// apart from an attempt version, and the caller may retry.
     NotSent,
@@ -496,25 +499,39 @@ struct FlightGuard<'a> {
 
 impl Drop for FlightGuard<'_> {
     fn drop(&mut self) {
-        let result = self.result.take().unwrap_or(Ok(RefreshAttempt::Gone));
+        let result = self
+            .result
+            .take()
+            .unwrap_or(Ok(RefreshAttempt::Interrupted));
         self.refresher.finish_flight(&self.key, result);
     }
 }
 
 impl GrantRefresher {
-    pub fn new(ledger: Arc<CertLedger>, secrets: Arc<SecretStore>) -> Self {
-        Self {
+    /// Claim refresh ownership for the ledger. Fails if it already has a
+    /// refresher, even through another on-disk connection or process. Construct
+    /// this once at the daemon lifetime boundary, not in a request handler.
+    pub fn new(
+        ledger: Arc<CertLedger>,
+        secrets: Arc<SecretStore>,
+    ) -> Result<Self, RefreshGrantError> {
+        let owner = ledger.claim_refresh_owner().map_err(grant_error)?;
+        Ok(Self {
             ledger,
             secrets,
             flights: Mutex::new(HashMap::new()),
-        }
+            _owner: owner,
+        })
     }
 
     /// Refresh the grant `device_id` holds for `alias`.
     ///
-    /// Concurrent calls for the same grant share one IdP request. The access
-    /// token is released only when the grant is still the attempt's grant
-    /// after the rotated refresh token has been stored.
+    /// Concurrent calls for the same grant share the leader's result; waiters'
+    /// `client` and `check` arguments are not used. The access token is released
+    /// only when the grant is still the attempt's grant after storing rotation.
+    ///
+    /// Ledger transitions (including drop cleanup) use synchronous SQLite with
+    /// a busy timeout. Account for that when wiring this into the async RPC path.
     pub async fn refresh<C, V>(
         &self,
         client: &C,
@@ -547,18 +564,16 @@ impl GrantRefresher {
             }
         };
         if let Some(rx) = waiting {
-            return match rx.await {
-                Ok(result) => result,
-                Err(_) => Ok(RefreshAttempt::Gone),
-            };
+            return rx.await.unwrap_or(Ok(RefreshAttempt::Interrupted));
         }
         let mut flight = FlightGuard {
             refresher: self,
             key: key.clone(),
             result: None,
         };
-        flight.result = Some(self.refresh_leader(client, check, &key).await);
-        flight.result.clone().unwrap_or(Ok(RefreshAttempt::Gone))
+        let result = self.refresh_leader(client, check, &key).await;
+        flight.result = Some(result.clone());
+        result
     }
 
     async fn refresh_leader<C, V>(
@@ -578,8 +593,11 @@ impl GrantRefresher {
         else {
             return Ok(RefreshAttempt::Gone);
         };
+        // We hold the ledger's exclusive refresh ownership and this grant's
+        // flight. Any remaining marker is from an attempt that stopped.
         if stored.in_flight() && stored.uncertain() {
-            self.ledger
+            let deleted = self
+                .ledger
                 .delete_refresh_grant_at(
                     &key.alias,
                     &key.device_id,
@@ -587,6 +605,22 @@ impl GrantRefresher {
                     stored.version(),
                 )
                 .map_err(grant_error)?;
+            if !deleted {
+                return Ok(RefreshAttempt::Gone);
+            }
+            match stored.sealed().unseal(&self.secrets) {
+                Ok(token) => {
+                    revoke_best_effort(client, token.as_str(), stored.sealed().client_auth()).await;
+                }
+                Err(_) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                        "could not unseal exhausted refresh grant for revocation"
+                    );
+                }
+            }
             return Ok(RefreshAttempt::Unknown { exhausted: true });
         }
         let kind = if stored.in_flight() {
@@ -635,10 +669,7 @@ impl GrantRefresher {
     {
         let presented = stored.sealed().unseal(&self.secrets).map_err(grant_error)?;
         if presented.trim().is_empty() {
-            self.discard_attempt(attempt);
-            return Ok(RefreshAttempt::Refused {
-                error: "empty_refresh_token".to_owned(),
-            });
+            return Ok(refusal(attempt.discard()?, "empty_refresh_token"));
         }
         let auth = stored.sealed().client_auth();
         attempt.sent = true;
@@ -661,26 +692,31 @@ impl GrantRefresher {
                     RefreshAttempt::Gone
                 })
             }
-            Err(RefreshFailure::Unknown(_)) => self.unknown_outcome(attempt),
-            Ok(RefreshOutcome::Refused(refusal)) => {
-                self.discard_attempt(attempt);
-                revoke_best_effort(client, presented.as_str(), auth).await;
-                Ok(RefreshAttempt::Refused {
-                    error: safe_oauth_error(&refusal.error),
-                })
+            Err(RefreshFailure::Unknown(_)) => {
+                let result = self.unknown_outcome(attempt)?;
+                if result == (RefreshAttempt::Unknown { exhausted: true }) {
+                    revoke_best_effort(client, presented.as_str(), auth).await;
+                }
+                Ok(result)
             }
-            Ok(RefreshOutcome::Granted(mut token)) => {
+            Ok(RefreshOutcome::Refused(answer)) => {
+                let deleted = attempt.discard();
+                revoke_best_effort(client, presented.as_str(), auth).await;
+                Ok(refusal(deleted?, &safe_oauth_error(&answer.error)))
+            }
+            Ok(RefreshOutcome::Granted(token)) => {
+                let access_token = Zeroizing::new(token.access_token);
                 let rotated = token
                     .refresh_token
-                    .take()
-                    .filter(|value| !value.trim().is_empty())
-                    .map(Zeroizing::new);
+                    .map(Zeroizing::new)
+                    .filter(|value| !value.trim().is_empty());
                 let sealed_token = if let Some(rotated) = rotated.as_ref() {
                     match seal_rotated(stored.sealed(), rotated.as_str(), &self.secrets) {
                         Ok(sealed) => sealed,
                         Err(error) => {
-                            self.discard_attempt(attempt);
+                            let deleted = attempt.discard();
                             revoke_best_effort(client, rotated.as_str(), auth).await;
+                            deleted?;
                             return Err(error);
                         }
                     }
@@ -703,32 +739,27 @@ impl GrantRefresher {
                     revoke_best_effort(client, live.as_str(), auth).await;
                     return Ok(RefreshAttempt::Gone);
                 };
-                // The rotation is durable. A drop from here must not mark the
-                // grant uncertain or delete it; a later refusal deletes explicitly.
+                // The rotation is committed. A drop from here must not mark
+                // the grant uncertain; a later refusal deletes explicitly.
                 attempt.settled = true;
                 attempt.version = committed;
-                if token.access_token.trim().is_empty() {
-                    self.delete_committed(attempt);
+                let rejection = if access_token.trim().is_empty() {
+                    Some("empty_access_token")
+                } else {
+                    match check
+                        .accept_refreshed_access(stored.sealed().binding(), &access_token)
+                        .await
+                    {
+                        Ok(true) => None,
+                        Ok(false) => Some("access_token_rejected"),
+                        Err(_) => return Ok(RefreshAttempt::Unverified),
+                    }
+                };
+                if let Some(reason) = rejection {
+                    let deleted = attempt.discard();
                     let live = rotated.as_ref().unwrap_or(&presented);
                     revoke_best_effort(client, live.as_str(), auth).await;
-                    return Ok(RefreshAttempt::Refused {
-                        error: "empty_access_token".to_owned(),
-                    });
-                }
-                match check
-                    .accept_refreshed_access(stored.sealed().binding(), &token.access_token)
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        self.delete_committed(attempt);
-                        let live = rotated.as_ref().unwrap_or(&presented);
-                        revoke_best_effort(client, live.as_str(), auth).await;
-                        return Ok(RefreshAttempt::Refused {
-                            error: "access_token_rejected".to_owned(),
-                        });
-                    }
-                    Err(_) => return Ok(RefreshAttempt::Unverified),
+                    return Ok(refusal(deleted?, reason));
                 }
                 let still_ours = self
                     .ledger
@@ -743,7 +774,7 @@ impl GrantRefresher {
                     return Ok(RefreshAttempt::Gone);
                 }
                 Ok(RefreshAttempt::Released(RefreshedAccess {
-                    access_token: Zeroizing::new(token.access_token),
+                    access_token,
                     expires_in: token.expires_in,
                 }))
             }
@@ -755,16 +786,11 @@ impl GrantRefresher {
         attempt: &mut AttemptGuard,
     ) -> Result<RefreshAttempt, RefreshGrantError> {
         if attempt.retrying {
-            self.ledger
-                .delete_refresh_grant_at(
-                    &attempt.alias,
-                    &attempt.device_id,
-                    &attempt.grant_id,
-                    attempt.version,
-                )
-                .map_err(grant_error)?;
-            attempt.settled = true;
-            return Ok(RefreshAttempt::Unknown { exhausted: true });
+            return Ok(if attempt.discard()? {
+                RefreshAttempt::Unknown { exhausted: true }
+            } else {
+                RefreshAttempt::Gone
+            });
         }
         let marked = self
             .ledger
@@ -781,30 +807,6 @@ impl GrantRefresher {
         } else {
             RefreshAttempt::Gone
         })
-    }
-
-    fn discard_attempt(&self, attempt: &mut AttemptGuard) {
-        if self
-            .ledger
-            .delete_refresh_grant_at(
-                &attempt.alias,
-                &attempt.device_id,
-                &attempt.grant_id,
-                attempt.version,
-            )
-            .is_ok()
-        {
-            attempt.settled = true;
-        }
-    }
-
-    fn delete_committed(&self, attempt: &mut AttemptGuard) {
-        let _ = self.ledger.delete_refresh_grant_at(
-            &attempt.alias,
-            &attempt.device_id,
-            &attempt.grant_id,
-            attempt.version,
-        );
     }
 
     #[cfg(test)]
@@ -844,33 +846,64 @@ struct AttemptGuard {
     settled: bool,
 }
 
+impl AttemptGuard {
+    fn discard(&mut self) -> Result<bool, RefreshGrantError> {
+        let deleted = self
+            .ledger
+            .delete_refresh_grant_at(&self.alias, &self.device_id, &self.grant_id, self.version)
+            .map_err(grant_error)?;
+        self.settled = true;
+        Ok(deleted)
+    }
+}
+
 impl Drop for AttemptGuard {
     fn drop(&mut self) {
         if self.settled {
             return;
         }
-        if !self.sent {
-            let _ = self.ledger.clear_refresh_in_flight(
+        let cleanup = if !self.sent {
+            self.ledger.clear_refresh_in_flight(
                 &self.alias,
                 &self.device_id,
                 &self.grant_id,
                 self.version,
-            );
+            )
         } else if self.retrying {
-            let _ = self.ledger.delete_refresh_grant_at(
+            // Cancellation cannot await an IdP revocation through the
+            // borrowed exchange. Still remove the local grant synchronously.
+            self.ledger.delete_refresh_grant_at(
                 &self.alias,
                 &self.device_id,
                 &self.grant_id,
                 self.version,
-            );
+            )
         } else {
-            let _ = self.ledger.mark_refresh_uncertain(
+            self.ledger.mark_refresh_uncertain(
                 &self.alias,
                 &self.device_id,
                 &self.grant_id,
                 self.version,
+            )
+        };
+        if cleanup.is_err() {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                "could not settle interrupted refresh attempt; its marker remains for recovery"
             );
         }
+    }
+}
+
+fn refusal(deleted: bool, error: &str) -> RefreshAttempt {
+    if deleted {
+        RefreshAttempt::Refused {
+            error: error.to_owned(),
+        }
+    } else {
+        RefreshAttempt::Gone
     }
 }
 
@@ -1238,6 +1271,20 @@ mod machine {
         }
     }
 
+    struct DeleteDuringCheck(Arc<CertLedger>);
+
+    #[async_trait::async_trait]
+    impl RefreshedAccessCheck for DeleteDuringCheck {
+        async fn accept_refreshed_access(
+            &self,
+            _binding: &GrantBinding,
+            _access_token: &str,
+        ) -> Result<bool> {
+            assert!(self.0.delete_refresh_grant("corp", "dev_a")?);
+            Ok(true)
+        }
+    }
+
     struct CheckFails;
 
     #[async_trait::async_trait]
@@ -1286,17 +1333,28 @@ mod machine {
     }
 
     struct Harness {
-        _keys: tempfile::TempDir,
         ledger: Arc<CertLedger>,
         secrets: Arc<SecretStore>,
         refresher: GrantRefresher,
+        root: tempfile::TempDir,
     }
 
     impl Harness {
         fn new(refresh_token: &str) -> Self {
             let keys = tempfile::tempdir().unwrap();
+            let ledger = CertLedger::open_in_memory(None).unwrap();
+            Self::with_ledger(refresh_token, keys, ledger)
+        }
+
+        fn on_disk(refresh_token: &str) -> Self {
+            let keys = tempfile::tempdir().unwrap();
+            let ledger = CertLedger::open(keys.path(), None).unwrap();
+            Self::with_ledger(refresh_token, keys, ledger)
+        }
+
+        fn with_ledger(refresh_token: &str, keys: tempfile::TempDir, ledger: CertLedger) -> Self {
             let secrets = Arc::new(SecretStore::new(keys.path(), true));
-            let ledger = Arc::new(CertLedger::open_in_memory(None).unwrap());
+            let ledger = Arc::new(ledger);
             let grant = PendingGrant::new(
                 GrantBinding {
                     alias: "corp".into(),
@@ -1327,12 +1385,12 @@ mod machine {
                     &grant,
                 )
                 .unwrap();
-            let refresher = GrantRefresher::new(Arc::clone(&ledger), Arc::clone(&secrets));
+            let refresher = GrantRefresher::new(Arc::clone(&ledger), Arc::clone(&secrets)).unwrap();
             Self {
-                _keys: keys,
                 ledger,
                 secrets,
                 refresher,
+                root: keys,
             }
         }
 
@@ -1495,6 +1553,7 @@ mod machine {
             .unwrap();
         assert_eq!(second, RefreshAttempt::Unknown { exhausted: true });
         assert!(harness.stored_token().is_none());
+        assert_eq!(script.revoked.lock().unwrap().as_slice(), ["rt-old"]);
 
         let third = harness
             .refresher
@@ -1551,14 +1610,16 @@ mod machine {
 
     #[tokio::test]
     async fn a_restarted_in_flight_marker_is_one_retry() {
-        let harness = Harness::new("rt-old");
+        let harness = Harness::on_disk("rt-old");
         harness
             .ledger
             .testing_set_refresh_attempt_flags("corp", "dev_a", true, false)
             .unwrap();
+        drop(harness.refresher);
+        let reopened = Arc::new(CertLedger::open(harness.root.path(), None).unwrap());
+        let refresher = GrantRefresher::new(reopened, Arc::clone(&harness.secrets)).unwrap();
         let script = Script::new(vec![granted("at-new", Some("rt-new"))]);
-        let attempt = harness
-            .refresher
+        let attempt = refresher
             .refresh(&script, &AcceptAll, "corp", "dev_a")
             .await
             .unwrap();
@@ -1590,6 +1651,125 @@ mod machine {
         assert_eq!(attempt, RefreshAttempt::Unknown { exhausted: true });
         assert!(script.calls().is_empty());
         assert!(harness.stored_token().is_none());
+        assert_eq!(script.revoked.lock().unwrap().as_slice(), ["rt-old"]);
+    }
+
+    #[tokio::test]
+    async fn a_second_refresh_owner_cannot_take_over_a_live_attempt() {
+        for (in_flight, uncertain) in [(false, false), (false, true), (true, false)] {
+            let harness = Harness::on_disk("rt-old");
+            harness
+                .ledger
+                .testing_set_refresh_attempt_flags("corp", "dev_a", in_flight, uncertain)
+                .unwrap();
+            let script = Script::new(vec![granted("at-new", Some("rt-new"))]);
+            let (release, hold) = tokio::sync::oneshot::channel();
+            *script.hold.lock().unwrap() = Some(hold);
+            let mut first = Box::pin(
+                harness
+                    .refresher
+                    .refresh(&script, &AcceptAll, "corp", "dev_a"),
+            );
+            assert!(futures_util::poll!(&mut first).is_pending());
+            assert_eq!(script.calls().len(), 1);
+
+            // A request-scoped open is still allowed; it cannot claim refresh
+            // ownership, even if its handle differs from the current owner's.
+            let reopened = Arc::new(CertLedger::open(harness.root.path(), None).unwrap());
+            for ledger in [&harness.ledger, &reopened] {
+                let rival = GrantRefresher::new(Arc::clone(ledger), Arc::clone(&harness.secrets));
+                assert!(
+                    matches!(rival, Err(error) if error.to_string().contains("already has a refresh owner"))
+                );
+            }
+            assert_eq!(harness.stored_token().as_deref(), Some("rt-old"));
+            release.send(()).unwrap();
+            assert!(matches!(first.await.unwrap(), RefreshAttempt::Released(_)));
+            assert_eq!(script.calls().len(), 1);
+            assert!(script.revoked.lock().unwrap().is_empty());
+            assert_eq!(harness.stored_token().as_deref(), Some("rt-new"));
+
+            drop(harness.refresher);
+            assert!(GrantRefresher::new(reopened, Arc::clone(&harness.secrets)).is_ok());
+        }
+    }
+
+    #[test]
+    fn dropping_an_unsent_attempt_clears_only_the_in_flight_marker() {
+        let harness = Harness::new("rt-old");
+        let rival = GrantRefresher::new(Arc::clone(&harness.ledger), Arc::clone(&harness.secrets));
+        assert!(
+            rival.is_err(),
+            "an in-memory ledger also admits only one owner"
+        );
+        for uncertain in [false, true] {
+            harness
+                .ledger
+                .testing_set_refresh_attempt_flags("corp", "dev_a", true, uncertain)
+                .unwrap();
+            let stored = harness
+                .ledger
+                .load_refresh_grant("corp", "dev_a")
+                .unwrap()
+                .unwrap();
+            drop(AttemptGuard {
+                ledger: Arc::clone(&harness.ledger),
+                alias: "corp".into(),
+                device_id: "dev_a".into(),
+                grant_id: stored.grant_id().into(),
+                version: stored.version(),
+                retrying: uncertain,
+                sent: false,
+                settled: false,
+            });
+            let stored = harness
+                .ledger
+                .load_refresh_grant("corp", "dev_a")
+                .unwrap()
+                .unwrap();
+            assert!(!stored.in_flight());
+            assert_eq!(stored.uncertain(), uncertain);
+            assert_eq!(harness.stored_token().as_deref(), Some("rt-old"));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_leader_settles_the_marker_and_notifies_waiters() {
+        for retry in [false, true] {
+            let harness = Harness::new("rt-old");
+            harness
+                .ledger
+                .testing_set_refresh_attempt_flags("corp", "dev_a", false, retry)
+                .unwrap();
+            let script = Script::new(vec![granted("at-new", Some("rt-new"))]);
+            let (_release, hold) = tokio::sync::oneshot::channel();
+            *script.hold.lock().unwrap() = Some(hold);
+            let mut leader = Box::pin(
+                harness
+                    .refresher
+                    .refresh(&script, &AcceptAll, "corp", "dev_a"),
+            );
+            assert!(futures_util::poll!(&mut leader).is_pending());
+            let unused = Script::new(vec![]);
+            let mut waiter = Box::pin(
+                harness
+                    .refresher
+                    .refresh(&unused, &RejectAll, "corp", "dev_a"),
+            );
+            assert!(futures_util::poll!(&mut waiter).is_pending());
+            drop(leader);
+            assert_eq!(waiter.await.unwrap(), RefreshAttempt::Interrupted);
+            assert!(unused.calls().is_empty());
+            let stored = harness.ledger.load_refresh_grant("corp", "dev_a").unwrap();
+            if retry {
+                assert!(stored.is_none());
+            } else {
+                let stored = stored.unwrap();
+                assert!(!stored.in_flight());
+                assert!(stored.uncertain());
+                assert_eq!(harness.stored_token().as_deref(), Some("rt-old"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -1652,6 +1832,44 @@ mod machine {
         assert!(harness.stored_token().is_none());
         assert_eq!(script.revoked.lock().unwrap().as_slice(), ["rt-rotated"]);
         assert!(!format!("{attempt:?}").contains("at-foreign"));
+    }
+
+    #[tokio::test]
+    async fn deletion_during_access_check_prevents_release_after_commit() {
+        let harness = Harness::new("rt-old");
+        let script = Script::new(vec![granted("at-new", Some("rt-rotated"))]);
+        let check = DeleteDuringCheck(Arc::clone(&harness.ledger));
+        let attempt = harness
+            .refresher
+            .refresh(&script, &check, "corp", "dev_a")
+            .await
+            .unwrap();
+        assert_eq!(attempt, RefreshAttempt::Gone);
+        assert!(harness.stored_token().is_none());
+        assert_eq!(script.revoked.lock().unwrap().as_slice(), ["rt-rotated"]);
+    }
+
+    #[tokio::test]
+    async fn a_delete_error_is_not_reported_as_a_settled_refusal() {
+        for response in [refused("invalid_grant"), granted("at-new", Some("rt-new"))] {
+            let harness = Harness::on_disk("rt-old");
+            let conn =
+                rusqlite::Connection::open(harness.root.path().join("tls/ledger.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TRIGGER reject_refresh_delete BEFORE DELETE ON refresh_grants
+                 BEGIN SELECT RAISE(ABORT, 'test delete failure'); END;",
+            )
+            .unwrap();
+            let script = Script::new(vec![response]);
+            let error = harness
+                .refresher
+                .refresh(&script, &RejectAll, "corp", "dev_a")
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("compare-and-set refresh grant"));
+            assert!(harness.stored_token().is_some());
+            assert_eq!(script.revoked.lock().unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
