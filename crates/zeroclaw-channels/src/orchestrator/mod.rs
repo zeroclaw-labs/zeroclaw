@@ -34420,22 +34420,21 @@ BTC is currently around $65,000 based on latest tool output."#
     }
 
     /// A runtime context whose agent `test-agent` bills to `tracker` and routes
-    /// its precheck to a [`UsageReportingClassifier`] serving `fast-intent`,
-    /// priced at $1 per million input and $2 per million output tokens.
+    /// its precheck to `classifier`, as `openai.my-classifier` serving
+    /// `fast-intent` at $1 per million input and $2 per million output tokens.
     fn precheck_cost_ctx(
         tracker: Arc<zeroclaw_runtime::cost::CostTracker>,
+        classifier: Arc<dyn ModelProvider>,
+        precheck: zeroclaw_config::scattered_types::ChannelPrecheckConfig,
     ) -> (
         Arc<ChannelRuntimeContext>,
         Arc<RecordingChannel>,
-        Arc<UsageReportingClassifier>,
         Arc<PrecheckProbeModelProvider>,
     ) {
         let channel_impl = Arc::new(RecordingChannel::default());
         let channel: Arc<dyn Channel> = channel_impl.clone();
         let main_provider_impl = Arc::new(PrecheckProbeModelProvider::default());
         let main_provider: Arc<dyn ModelProvider> = main_provider_impl.clone();
-        let classifier_impl = Arc::new(UsageReportingClassifier::default());
-        let classifier: Arc<dyn ModelProvider> = classifier_impl.clone();
         let mut prompt_config = zeroclaw_config::schema::Config::default();
         prompt_config.providers.models.openai.insert(
             "my-classifier".to_string(),
@@ -34450,6 +34449,7 @@ BTC is currently around $65,000 based on latest tool output."#
             classifier_provider: zeroclaw_config::providers::ModelProviderRef::from(
                 "openai.my-classifier",
             ),
+            precheck,
             ..Default::default()
         };
         let base_ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
@@ -34478,12 +34478,7 @@ BTC is currently around $65,000 based on latest tool output."#
             model_provider_pricing: Arc::new(pricing),
             agent_alias: Arc::new("test-agent".to_string()),
         });
-        (
-            Arc::new(runtime_ctx),
-            channel_impl,
-            classifier_impl,
-            main_provider_impl,
-        )
+        (Arc::new(runtime_ctx), channel_impl, main_provider_impl)
     }
 
     #[allow(clippy::await_holding_lock)]
@@ -34502,8 +34497,12 @@ BTC is currently around $65,000 based on latest tool output."#
             )
             .expect("cost tracker"),
         );
-        let (runtime_ctx, _channel, classifier_impl, main_provider_impl) =
-            precheck_cost_ctx(Arc::clone(&tracker));
+        let classifier_impl = Arc::new(UsageReportingClassifier::default());
+        let (runtime_ctx, _channel, main_provider_impl) = precheck_cost_ctx(
+            Arc::clone(&tracker),
+            classifier_impl.clone(),
+            Default::default(),
+        );
 
         let msg = zeroclaw_api::channel::ChannelMessage {
             id: "msg-precheck-usage".to_string(),
@@ -34569,6 +34568,128 @@ BTC is currently around $65,000 based on latest tool output."#
         assert!((cost_usd - 0.000_12).abs() < 1e-12, "{value}");
     }
 
+    /// Answers empty once (billed, then retried by Reliable), and never
+    /// answers the retry.
+    struct EmptyThenHangClassifier {
+        chat_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for EmptyThenHangClassifier {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("the precheck goes through chat")
+        }
+
+        async fn chat(
+            &self,
+            _request: zeroclaw_providers::ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<zeroclaw_providers::ChatResponse> {
+            if self.chat_calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                std::future::pending::<()>().await;
+            }
+            Ok(zeroclaw_providers::ChatResponse {
+                text: None,
+                tool_calls: Vec::new(),
+                usage: Some(zeroclaw_providers::traits::TokenUsage {
+                    input_tokens: Some(80),
+                    output_tokens: Some(5),
+                    ..Default::default()
+                }),
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for EmptyThenHangClassifier {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "EmptyThenHangClassifier"
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_precheck_still_bills_the_attempts_it_finished() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let tracker = Arc::new(
+            zeroclaw_runtime::cost::CostTracker::new(
+                zeroclaw_config::schema::CostConfig::default(),
+                tmp.path(),
+            )
+            .expect("cost tracker"),
+        );
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let classifier: Arc<dyn ModelProvider> =
+            Arc::new(zeroclaw_providers::reliable::ReliableModelProvider::new(
+                "reliable",
+                vec![(
+                    "openai.my-classifier".to_string(),
+                    Box::new(EmptyThenHangClassifier {
+                        chat_calls: Arc::clone(&chat_calls),
+                    }) as Box<dyn ModelProvider>,
+                )],
+                1,
+                1,
+            ));
+        let (runtime_ctx, _channel, _main_provider) = precheck_cost_ctx(
+            Arc::clone(&tracker),
+            classifier,
+            zeroclaw_config::scattered_types::ChannelPrecheckConfig {
+                timeout_secs: 1,
+                ..Default::default()
+            },
+        );
+
+        process_channel_message(
+            runtime_ctx,
+            zeroclaw_api::channel::ChannelMessage {
+                id: "msg-precheck-dropped".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "chat-precheck".to_string(),
+                content: "background chatter".to_string(),
+                channel: "test-channel".into(),
+                timestamp: 1,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert_eq!(chat_calls.load(Ordering::SeqCst), 2);
+        let ledger = std::fs::read_to_string(tmp.path().join("state").join("costs.jsonl"))
+            .expect("cost ledger");
+        let records: Vec<serde_json::Value> = ledger
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("ledger record"))
+            .collect();
+        assert_eq!(records.len(), 1, "{ledger}");
+        let record = &records[0];
+        assert_eq!(record["agent_alias"], "test-agent", "{record}");
+        assert_eq!(
+            record["conversation_id"], "test-channel_chat-precheck_alice",
+            "{record}"
+        );
+        assert_eq!(record["usage"]["model"], "fast-intent", "{record}");
+        assert_eq!(record["usage"]["input_tokens"], 80, "{record}");
+        assert_eq!(record["usage"]["output_tokens"], 5, "{record}");
+        // 80 * $1/M + 5 * $2/M
+        let cost_usd = record["usage"]["cost_usd"].as_f64().expect("cost_usd");
+        assert!((cost_usd - 0.000_09).abs() < 1e-12, "{record}");
+    }
+
     #[tokio::test]
     async fn a_spent_budget_leaves_an_unaddressed_message_unanswered() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
@@ -34594,8 +34715,12 @@ BTC is currently around $65,000 based on latest tool output."#
                 0.0,
             ))
             .expect("seed the ledger");
-        let (runtime_ctx, channel_impl, classifier_impl, main_provider_impl) =
-            precheck_cost_ctx(Arc::clone(&tracker));
+        let classifier_impl = Arc::new(UsageReportingClassifier::default());
+        let (runtime_ctx, channel_impl, main_provider_impl) = precheck_cost_ctx(
+            Arc::clone(&tracker),
+            classifier_impl.clone(),
+            Default::default(),
+        );
 
         process_channel_message(
             runtime_ctx,
