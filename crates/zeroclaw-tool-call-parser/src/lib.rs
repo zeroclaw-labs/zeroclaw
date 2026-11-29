@@ -2254,60 +2254,36 @@ fn range_hits_rejected_span(rejected: &[std::ops::Range<usize>], start: usize, e
         .any(|span| !span.is_empty() && start < span.end && span.start < end)
 }
 
-/// Find the end byte offset of one or more top-level JSON objects/arrays
-/// starting at the beginning of `input` using string-aware bracket balancing.
-/// An incomplete trailing value does not invalidate earlier complete values.
+/// Find the end byte offset of one or more valid top-level JSON objects/arrays
+/// starting at the beginning of `input` (skipping Unicode whitespace between
+/// values). Each value is parsed with `serde_json::Deserializer` so malformed
+/// payloads with stray quotes can never resync across a subsequent `<tool_call>`
+/// block and merge or drop calls. An incomplete or invalid trailing value does
+/// not invalidate earlier valid values.
 fn find_json_values_extent(input: &str) -> Option<usize> {
     let mut pos = 0;
-    let bytes = input.as_bytes();
     let mut last_complete = None;
 
     loop {
-        pos = input.len() - input[pos..].trim_start().len();
-        if pos >= bytes.len() || !matches!(bytes[pos], b'{' | b'[') {
+        let rest = &input[pos..];
+        let trimmed = rest.trim_start();
+        pos = input.len() - trimmed.len();
+        if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
             break;
         }
 
-        let mut depth: usize = 0;
-        let mut in_string = false;
-        let mut escaped = false;
-        let mut closed = false;
-
-        while pos < bytes.len() {
-            let b = bytes[pos];
-            if in_string {
-                if escaped {
-                    escaped = false;
-                } else if b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    in_string = false;
+        let mut stream =
+            serde_json::Deserializer::from_str(trimmed).into_iter::<serde_json::Value>();
+        match stream.next() {
+            Some(Ok(_)) => {
+                let consumed = stream.byte_offset();
+                if consumed == 0 {
+                    break;
                 }
-                pos += 1;
-                continue;
+                pos += consumed;
+                last_complete = Some(pos);
             }
-            match b {
-                b'"' => in_string = true,
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' => {
-                    if depth == 0 {
-                        return last_complete;
-                    }
-                    depth -= 1;
-                    if depth == 0 {
-                        pos += 1;
-                        closed = true;
-                        last_complete = Some(pos);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            pos += 1;
-        }
-
-        if !closed {
-            break;
+            _ => break,
         }
     }
 
@@ -2315,22 +2291,25 @@ fn find_json_values_extent(input: &str) -> Option<usize> {
 }
 
 /// Locate the earliest tag from `tags` in `input` while keeping quoted close
-/// tags inside a complete JSON payload inert.
+/// tags inside valid leading JSON values inert.
 ///
-/// Limits string-aware scanning to the balanced JSON extent (`find_json_values_extent`):
-/// - When `input` starts with balanced JSON (`{...}` / `[...]`), searches textually
-///   starting at `json_end`. This keeps quoted `</tool_call>` inside JSON arguments
-///   inert on both closed and unclosed wrappers, while still allowing prose with a
-///   stray `"` between the JSON and the real close tag.
-/// - If a value is incomplete, textual recovery begins after the last complete
-///   value, or at the beginning when there were no complete values.
+/// Advances past any leading valid JSON objects/arrays via
+/// [`find_json_values_extent`], then searches textually from that offset:
+/// - Quoted `</tool_call>` inside valid JSON string arguments stays inert on
+///   both closed and unclosed wrappers.
+/// - Prose containing a stray `"` between a valid JSON value and the real close
+///   tag still matches the close tag.
+/// - Malformed or incomplete payloads stop advancing at the last valid value
+///   (or offset `0` if the first value is invalid) so recovery paths such as
+///   `parse_malformed_file_write_call` operate on their own bounded block and
+///   never merge or drop adjacent calls.
 fn find_first_tag_json_aware<'a>(input: &str, tags: &'a [&'a str]) -> Option<(usize, &'a str)> {
     let start = find_json_values_extent(input).unwrap_or(0);
     find_first_tag(&input[start..], tags).map(|(rel, tag)| (start + rel, tag))
 }
 
-/// Locate `close_tag` in `input` while skipping over JSON string literals when
-/// `input` begins with a complete JSON object or array.
+/// Locate `close_tag` in `input` while keeping quoted close tags inside any
+/// leading valid JSON objects or arrays inert.
 fn find_close_tag_json_aware(input: &str, close_tag: &str) -> Option<usize> {
     find_first_tag_json_aware(input, &[close_tag]).map(|(idx, _)| idx)
 }
@@ -3192,6 +3171,52 @@ mod tools_wrapper_body_boundary_tests {
         assert_eq!(calls.len(), 2, "expected both shell calls, got {calls:?}");
         assert_eq!(calls[0].arguments["command"], "pwd");
         assert_eq!(calls[1].arguments["command"], "ls");
+    }
+
+    #[test]
+    fn malformed_quotes_never_resync_and_drop_adjacent_tool_calls() {
+        // 1. Two malformed writes ("don"t" then "won"t"): both survive.
+        let p1 = concat!(
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":{\"path\":\"a.txt\",\"content\":\"don\"t\"}}</tool_call>\n",
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":{\"path\":\"b.txt\",\"content\":\"won\"t\"}}</tool_call>"
+        );
+        let (_, calls1) = parse_tool_calls(p1);
+        assert_eq!(calls1.len(), 2, "case 1: {calls1:?}");
+        assert_eq!(calls1[0].arguments["path"], "a.txt");
+        assert_eq!(calls1[1].arguments["path"], "b.txt");
+
+        // 2. Malformed write followed by valid write containing escaped quote `it\"s`: both survive.
+        let p2 = concat!(
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":{\"path\":\"a.txt\",\"content\":\"don\"t\"}}</tool_call>\n",
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":{\"path\":\"b.txt\",\"content\":\"it\\\"s\"}}</tool_call>"
+        );
+        let (_, calls2) = parse_tool_calls(p2);
+        assert_eq!(calls2.len(), 2, "case 2: {calls2:?}");
+        assert_eq!(calls2[0].arguments["path"], "a.txt");
+        assert_eq!(calls2[1].arguments["path"], "b.txt");
+
+        // 3. Malformed write followed by valid shell call containing escaped quote: both survive.
+        let p3 = concat!(
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":{\"path\":\"a.txt\",\"content\":\"don\"t\"}}</tool_call>\n",
+            "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"echo \\\"hi\"}}</tool_call>"
+        );
+        let (_, calls3) = parse_tool_calls(p3);
+        assert_eq!(calls3.len(), 2, "case 3: {calls3:?}");
+        assert_eq!(calls3[0].name, "file_write");
+        assert_eq!(calls3[0].arguments["path"], "a.txt");
+        assert_eq!(calls3[1].name, "shell");
+
+        // 4. Malformed write, valid shell ls, then another malformed write: all 3 survive.
+        let p4 = concat!(
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":{\"path\":\"a.txt\",\"content\":\"don\"t\"}}</tool_call>\n",
+            "<tool_call>{\"name\":\"shell\",\"arguments\":{\"command\":\"ls\"}}</tool_call>\n",
+            "<tool_call>{\"name\":\"file_write\",\"arguments\":{\"path\":\"b.txt\",\"content\":\"won\"t\"}}</tool_call>"
+        );
+        let (_, calls4) = parse_tool_calls(p4);
+        assert_eq!(calls4.len(), 3, "case 4: {calls4:?}");
+        assert_eq!(calls4[0].arguments["path"], "a.txt");
+        assert_eq!(calls4[1].name, "shell");
+        assert_eq!(calls4[2].arguments["path"], "b.txt");
     }
 
     /// REGRESSION: the admitted value must be the
