@@ -429,17 +429,16 @@ pub async fn handle_api_status(
     let agent_alias = query.agent.as_deref().filter(|s| !s.trim().is_empty());
     let (model_provider, model, temperature, memory_backend) =
         match agent_alias.and_then(|alias| config.agent(alias).map(|a| (alias, a))) {
-            Some((alias, agent)) => {
+            Some((alias, _)) => {
                 let AgentModel {
                     provider_ref,
                     model,
                     temperature,
                 } = agent_model(&config, alias).unwrap_or_default();
-                let backend_kind = agent.memory.backend;
-                let backend = serde_json::to_value(backend_kind)
-                    .ok()
-                    .and_then(|v| v.as_str().map(String::from))
-                    .unwrap_or_else(|| format!("{backend_kind:?}").to_lowercase());
+                // Report the effective backend, not the per-agent selector:
+                // only markdown and none override the install-wide
+                // `[memory].backend`.
+                let backend = zeroclaw_memory::configured_memory_backend(&config, Some(alias));
                 (provider_ref, model, temperature, backend)
             }
             None => (

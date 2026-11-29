@@ -115,6 +115,17 @@ export default function AgentDrawer({
   const mcpCount = agent.mcpBundles.length;
   const cronCount = agent.cronJobs.length;
   const peerCount = agent.peerGroups.length;
+  const perAgentBackend = agent.memoryBackend.trim();
+  const agentOwnsBackend =
+    perAgentBackend === 'markdown' || perAgentBackend === 'none';
+  const backendKind = (reference: string) =>
+    reference.split('.')[0]?.trim() || 'sqlite';
+  const effectiveMemoryBackend = agentOwnsBackend
+    ? backendKind(perAgentBackend)
+    : backendKind(agent.defaultMemoryBackend || 'sqlite');
+  const memoryBackendLabel = agentOwnsBackend
+    ? effectiveMemoryBackend
+    : `${effectiveMemoryBackend} (${t('agent.memory_backend_inherited')})`;
 
   return (
     <div
@@ -237,13 +248,13 @@ export default function AgentDrawer({
               id=""
               className="inline-flex items-center gap-1 hover:text-pc-text hover:underline"
               title={
-                agent.memoryBackend
-                  ? `${t('agent.memory_backend_title_prefix')} ${agent.memoryBackend}`
-                  : t('agent.memory_backend_default_title')
+                agentOwnsBackend
+                  ? `${t('agent.memory_backend_title_prefix')} ${effectiveMemoryBackend}`
+                  : `${t('agent.memory_backend_default_title')} ${effectiveMemoryBackend}`
               }
             >
               <Database className="h-3 w-3 flex-shrink-0" />
-              {agent.memoryBackend || t('agent.memory_backend_default')}
+              {memoryBackendLabel}
             </EntityLink>
             {agent.runtimeProfile && (
               <>

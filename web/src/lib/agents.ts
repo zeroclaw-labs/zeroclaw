@@ -8,8 +8,11 @@ export interface AgentSummary {
   riskProfile: string;
   runtimeProfile: string;
   /** Memory backend kind from `[agents.<alias>.memory].backend`. Empty
-   * string when unset (the agent inherits the default — sqlite). */
+   * string when unset (the agent inherits the install-wide backend). */
   memoryBackend: string;
+  /** Install-wide `[memory].backend` dotted reference, used when this agent
+   * has no per-agent override. */
+  defaultMemoryBackend: string;
   skillBundles: string[];
   knowledgeBundles: string[];
   mcpBundles: string[];
@@ -77,6 +80,13 @@ export async function loadAgentSummaries(): Promise<AgentSummary[]> {
   const costPromise = getCost(monthStart, nextMonthStart).catch(() => null);
   const costConfigPromise = listProps('cost').then(({ entries }) => entries).catch(() => []);
   const memoriesPromise = getMemory().catch(() => []);
+  const defaultMemoryBackendPromise = listProps('memory')
+    .then(({ entries }) => {
+      const entry = entries.find((e) => e.path === 'memory.backend');
+      const raw = entryValue(entry ?? { populated: false });
+      return typeof raw === 'string' && raw.trim() ? raw : 'sqlite';
+    })
+    .catch(() => 'sqlite');
 
   // Reverse-build agent → peer_groups in parallel with the per-agent walks.
   // listProps('peer_groups.<alias>.agents') is the field that names members.
@@ -117,6 +127,7 @@ export async function loadAgentSummaries(): Promise<AgentSummary[]> {
         riskProfile: stringField('risk_profile'),
         runtimeProfile: stringField('runtime_profile'),
         memoryBackend: stringField('memory.backend'),
+        defaultMemoryBackend: '',
         skillBundles: entryAsStringArray(lookup('skill_bundles')),
         knowledgeBundles: entryAsStringArray(lookup('knowledge_bundles')),
         mcpBundles: entryAsStringArray(lookup('mcp_bundles')),
@@ -130,13 +141,15 @@ export async function loadAgentSummaries(): Promise<AgentSummary[]> {
     }),
   );
 
-  const [sessions, cost, costConfig, peerGroups, memories] = await Promise.all([
-    sessionsPromise,
-    costPromise,
-    costConfigPromise,
-    peerGroupsPromise,
-    memoriesPromise,
-  ]);
+  const [sessions, cost, costConfig, peerGroups, memories, defaultMemoryBackend] =
+    await Promise.all([
+      sessionsPromise,
+      costPromise,
+      costConfigPromise,
+      peerGroupsPromise,
+      memoriesPromise,
+      defaultMemoryBackendPromise,
+    ]);
   const costEnabled = costConfig.find((entry) => entry.path === 'cost.enabled')?.value;
   const trackPerAgent = costConfig.find((entry) => entry.path === 'cost.track_per_agent')?.value;
   const tracksAgentCost = costEnabled === 'true' && trackPerAgent === 'true';
@@ -160,6 +173,7 @@ export async function loadAgentSummaries(): Promise<AgentSummary[]> {
     }
     summary.peerGroups = peerGroups[summary.alias] ?? [];
     summary.memoryCount = memoriesByAgent[summary.alias] ?? 0;
+    summary.defaultMemoryBackend = defaultMemoryBackend;
   }
 
   return summaries;
