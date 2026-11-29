@@ -614,7 +614,6 @@ pub const WORKSPACE_BOUND_TOOL_NAMES_BEYOND_DEFAULT: &[&str] = &[
     "claude_code",
     "claude_code_runner",
     "codex_cli",
-    "gemini_cli",
     "opencode_cli",
 ];
 
@@ -2114,27 +2113,6 @@ pub(crate) fn codex_cli_tool(
         CodexCliTool::new_with_executor(
             security.clone(),
             root_config.codex_cli.clone(),
-            executor.clone(),
-        ),
-        security,
-    )))
-}
-
-/// Rebuilds `gemini_cli` - see [`claude_code_tool`] above.
-#[cfg(feature = "tool-gemini-cli")]
-pub(crate) fn gemini_cli_tool(
-    security: Arc<SecurityPolicy>,
-    root_config: &zeroclaw_config::schema::Config,
-    register_coding_cli_tools: bool,
-    executor: &Arc<dyn zeroclaw_tools::coding_cli::CodingCliExecutor>,
-) -> Option<Arc<dyn Tool>> {
-    if !(register_coding_cli_tools && root_config.gemini_cli.enabled) {
-        return None;
-    }
-    Some(Arc::new(RateLimitedTool::new(
-        GeminiCliTool::new_with_executor(
-            security.clone(),
-            root_config.gemini_cli.clone(),
             executor.clone(),
         ),
         security,
@@ -9319,7 +9297,6 @@ permissions = ["http_client"]
         feature = "tool-claude-code",
         feature = "tool-claude-code-runner",
         feature = "tool-codex-cli",
-        feature = "tool-gemini-cli",
         feature = "tool-opencode-cli",
         feature = "tool-notion",
         feature = "tool-jira",
@@ -9359,7 +9336,6 @@ permissions = ["http_client"]
         cfg.claude_code.enabled = true;
         cfg.claude_code_runner.enabled = true;
         cfg.codex_cli.enabled = true;
-        cfg.gemini_cli.enabled = true;
         cfg.opencode_cli.enabled = true;
         cfg.file_upload.url = Some("https://example.com/upload".into());
         cfg.file_upload_bundle.url = Some("https://example.com/upload-bundle".into());
@@ -9507,7 +9483,6 @@ permissions = ["http_client"]
         // filesystem access, which `NativeRuntime` does.
         cfg.claude_code.enabled = true;
         cfg.codex_cli.enabled = true;
-        cfg.gemini_cli.enabled = true;
         cfg.opencode_cli.enabled = true;
         // Graph needs a tenant and a client to register at all.
         cfg.microsoft365.enabled = true;
@@ -9625,7 +9600,6 @@ permissions = ["http_client"]
         feature = "tool-claude-code",
         feature = "tool-claude-code-runner",
         feature = "tool-codex-cli",
-        feature = "tool-gemini-cli",
         feature = "tool-opencode-cli",
         feature = "tool-notion",
         feature = "tool-jira",
@@ -9805,7 +9779,7 @@ permissions = ["http_client"]
     /// be added without this guard (and the `cfg(all(...))` lists) learning of it.
     #[test]
     fn opt_in_tool_features_are_all_on_or_all_off() {
-        let gates: [(&str, bool); 13] = [
+        let gates: [(&str, bool); 12] = [
             ("tools-external", cfg!(feature = "tools-external")),
             ("tool-linkedin", cfg!(feature = "tool-linkedin")),
             ("tool-claude-code", cfg!(feature = "tool-claude-code")),
@@ -9814,7 +9788,6 @@ permissions = ["http_client"]
                 cfg!(feature = "tool-claude-code-runner"),
             ),
             ("tool-codex-cli", cfg!(feature = "tool-codex-cli")),
-            ("tool-gemini-cli", cfg!(feature = "tool-gemini-cli")),
             ("tool-opencode-cli", cfg!(feature = "tool-opencode-cli")),
             ("tool-notion", cfg!(feature = "tool-notion")),
             ("tool-jira", cfg!(feature = "tool-jira")),

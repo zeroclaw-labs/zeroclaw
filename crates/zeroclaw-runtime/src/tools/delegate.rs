@@ -6205,7 +6205,6 @@ impl DelegateTool {
                         #[cfg(any(
                             feature = "tool-claude-code",
                             feature = "tool-codex-cli",
-                            feature = "tool-gemini-cli",
                             feature = "tool-opencode-cli"
                         ))]
                         let register_coding_cli_tools =
@@ -6213,12 +6212,11 @@ impl DelegateTool {
                         #[cfg(any(
                             feature = "tool-claude-code",
                             feature = "tool-codex-cli",
-                            feature = "tool-gemini-cli",
                             feature = "tool-opencode-cli"
                         ))]
                         let needs_shared_coding_cli_executor = {
                             let parent_tools = self.parent_tools.tools.read();
-                            ["claude_code", "codex_cli", "gemini_cli", "opencode_cli"]
+                            ["claude_code", "codex_cli", "opencode_cli"]
                                 .iter()
                                 .any(|name| {
                                     parent_tools.iter().any(|tool| {
@@ -6234,7 +6232,6 @@ impl DelegateTool {
                         #[cfg(any(
                             feature = "tool-claude-code",
                             feature = "tool-codex-cli",
-                            feature = "tool-gemini-cli",
                             feature = "tool-opencode-cli"
                         ))]
                         if needs_shared_coding_cli_executor {
@@ -6291,18 +6288,6 @@ impl DelegateTool {
                             ) {
                                 target_workspace_bound_tools.insert(
                                     "codex_cli".to_string(),
-                                    Box::new(ToolArcRef::new(tool)),
-                                );
-                            }
-                            #[cfg(feature = "tool-gemini-cli")]
-                            if let Some(tool) = crate::tools::gemini_cli_tool(
-                                Arc::clone(&target_policy),
-                                root_config,
-                                register_coding_cli_tools,
-                                &executor,
-                            ) {
-                                target_workspace_bound_tools.insert(
-                                    "gemini_cli".to_string(),
                                     Box::new(ToolArcRef::new(tool)),
                                 );
                             }
@@ -23724,7 +23709,7 @@ target = "memory_recall"
     /// coding-CLI tools) shells out to a real external binary via this trait -
     /// unlike `git_operations`/`backup`/`data_management` above, a real executor
     /// (`DirectCodingCliExecutor`/`RuntimeCodingCliExecutor`) would risk actually
-    /// invoking a real `claude`/`codex`/`gemini`/`opencode` process once the
+    /// invoking a real `claude`/`codex`/`opencode` process once the
     /// containment check below passes. This fake just records the working
     /// directory it was asked to run in and returns a canned success - it never
     /// spawns anything, so this test stays safe both BEFORE and AFTER the
