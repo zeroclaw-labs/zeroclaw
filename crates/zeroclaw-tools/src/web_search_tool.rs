@@ -428,20 +428,20 @@ impl WebSearchTool {
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("Codex search requires [web_search] codex_model"))?;
+            .ok_or_else(|| anyhow::Error::msg("Codex search requires [web_search] codex_model"))?;
         let profile = self
             .codex_auth_profile
             .as_deref()
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .ok_or_else(|| {
-                anyhow::anyhow!("Codex search requires [web_search] codex_auth_profile")
+                anyhow::Error::msg("Codex search requires [web_search] codex_auth_profile")
             })?;
         let dir = self
             .config_path
             .parent()
             .filter(|p| p.is_absolute())
-            .ok_or_else(|| anyhow::anyhow!("Codex search requires the configured auth store"))?;
+            .ok_or_else(|| anyhow::Error::msg("Codex search requires the configured auth store"))?;
         let options = ModelProviderRuntimeOptions {
             auth_profile_override: Some(profile.to_owned()),
             zeroclaw_dir: Some(dir.to_owned()),
@@ -2808,7 +2808,16 @@ impl Tool for WebSearchTool {
 
         let result = match resolution.route {
             WebSearchProviderRoute::DuckDuckGo => self.search_duckduckgo(query).await?,
-            WebSearchProviderRoute::Codex => self.search_codex(query).await?,
+            WebSearchProviderRoute::Codex => self.search_codex(query).await.inspect_err(|_| {
+                // Record the failure once without exposing the query, profile, or upstream body.
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({"search_provider": "codex"})),
+                    "web_search: Codex lookup failed"
+                );
+            })?,
             WebSearchProviderRoute::Brave => self.search_brave(query).await?,
             WebSearchProviderRoute::Tavily => self.search_tavily(query).await?,
             WebSearchProviderRoute::SearXNG => self.search_searxng(query).await?,

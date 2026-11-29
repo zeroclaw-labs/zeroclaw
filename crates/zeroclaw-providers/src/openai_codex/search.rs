@@ -4,7 +4,7 @@ use super::{
     usage::{CodexUsageError, subscription_client},
     uses_developer_prompt_input,
 };
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Error, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -83,11 +83,11 @@ impl OpenAiCodexModelProvider {
             "Codex search requires an explicit OAuth profile"
         );
         let credentials = self.read_subscription_credentials().await.map_err(|err| match err {
-            CodexUsageError::TokenExpired => anyhow!("Codex search: the selected token is expired; run `zeroclaw auth refresh --model-provider openai-codex --profile NAME` with NAME set to your codex_auth_profile"),
-            other => anyhow!("Codex search: {other}"),
+            CodexUsageError::TokenExpired => Error::msg("Codex search: the selected token is expired; run `zeroclaw auth refresh --model-provider openai-codex --profile NAME` with NAME set to your codex_auth_profile"),
+            other => Error::msg(format!("Codex search: {other}")),
         })?;
         let mut response = subscription_client(timeout)
-            .map_err(|_| anyhow!("Codex search client unavailable"))?
+            .map_err(|_| Error::msg("Codex search client unavailable"))?
             .post(url)
             .bearer_auth(credentials.access_token)
             .header("chatgpt-account-id", credentials.account_id)
@@ -97,7 +97,7 @@ impl OpenAiCodexModelProvider {
             .json(&request_body(model, query))
             .send()
             .await
-            .map_err(|_| anyhow!("Codex search request failed or timed out"))?;
+            .map_err(|_| Error::msg("Codex search request failed or timed out"))?;
         ensure!(
             response.status().is_success(),
             "Codex search returned HTTP {}",
@@ -107,7 +107,7 @@ impl OpenAiCodexModelProvider {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|_| anyhow!("Codex search stream interrupted"))?
+            .map_err(|_| Error::msg("Codex search stream interrupted"))?
         {
             ensure!(
                 bytes.len().saturating_add(chunk.len()) <= BODY_LIMIT,
@@ -116,7 +116,7 @@ impl OpenAiCodexModelProvider {
             bytes.extend_from_slice(&chunk);
         }
         parse_stream(
-            std::str::from_utf8(&bytes).map_err(|_| anyhow!("Invalid Codex search stream"))?,
+            std::str::from_utf8(&bytes).map_err(|_| Error::msg("Invalid Codex search stream"))?,
             max_sources.clamp(1, 10),
         )
     }
@@ -157,7 +157,7 @@ fn parse_stream(body: &str, limit: usize) -> Result<SearchAnswer> {
             continue;
         }
         let mut event: Value =
-            serde_json::from_str(data).map_err(|_| anyhow!("Invalid Codex search event"))?;
+            serde_json::from_str(data).map_err(|_| Error::msg("Invalid Codex search event"))?;
         match event["type"].as_str() {
             Some("response.output_item.done") if !completed => {
                 done_items.push(event["item"].take())
