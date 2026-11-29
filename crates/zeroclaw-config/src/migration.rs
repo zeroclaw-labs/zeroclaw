@@ -2057,20 +2057,14 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
         })?;
     }
 
-    // 2. Backup original BEFORE touching the destination. Copy gets a fresh inode.
-    std::fs::copy(path, &backup_path).with_context(|| {
+    // 2. Publish a private backup before touching the destination.
+    replace_private_backup(path, &backup_path).with_context(|| {
         format!(
             "failed to write backup {} before migration (temp file intact at {})",
             backup_path.display().to_string(),
             temp_path.display().to_string(),
         )
     })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&backup_path, std::fs::Permissions::from_mode(0o600));
-    }
-
     // 3. Atomic rename. On failure, restore from backup so the operator
     //    never observes a partial write.
     if let Err(rename_err) = std::fs::rename(&temp_path, path) {
@@ -2312,6 +2306,18 @@ struct PrivateCopy {
 }
 
 impl PrivateCopy {
+    fn create(path: std::path::PathBuf) -> std::io::Result<(Self, std::fs::File)> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path)?;
+        Ok((Self { path }, file))
+    }
+
     fn write(config_path: &Path, version: u32, original: &[u8]) -> Result<Self> {
         use std::io::Write as _;
         let file_name = config_file_name(config_path)?;
@@ -2320,15 +2326,7 @@ impl PrivateCopy {
             uuid::Uuid::new_v4()
         ));
         let failed = || backup_failed(config_path, &path);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&path).with_context(failed)?;
-        let copy = Self { path: path.clone() };
+        let (copy, mut file) = Self::create(path.clone()).with_context(failed)?;
         #[cfg(test)]
         tests::run_version_backup_hook(config_path, tests::BackupStage::Copying);
         file.write_all(original)
@@ -2336,6 +2334,18 @@ impl PrivateCopy {
             .with_context(failed)?;
         Ok(copy)
     }
+}
+
+/// Publish a durable backup without inheriting the source file's permissions.
+pub(crate) fn replace_private_backup(source: &Path, backup: &Path) -> Result<()> {
+    let temp_path = backup.with_extension(format!("backup.tmp-{}", uuid::Uuid::new_v4()));
+    let mut original = std::fs::File::open(source)?;
+    let (copy, mut file) = PrivateCopy::create(temp_path)?;
+    std::io::copy(&mut original, &mut file)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&copy.path, backup)?;
+    sync_parent(backup)
 }
 
 impl Drop for PrivateCopy {
@@ -5786,10 +5796,28 @@ enabled = "not-a-bool"
         // Minimal V1 input (no schema_version) so migration runs.
         std::fs::write(&path, "default_model_provider = \"openai\"\nfoo = 1\n").unwrap();
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
         let report = migrate_file_in_place(&path)
             .expect("migration succeeds")
             .expect("migration ran (V1 input)");
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&report.backup_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
         // Backup retains the original content verbatim.
         let backup = std::fs::read_to_string(&report.backup_path).unwrap();
         assert!(
