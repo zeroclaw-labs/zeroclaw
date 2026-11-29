@@ -1,4 +1,6 @@
-import { memo, useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { displayMessageText } from '@/lib/chatMessageText';
+import BrowserVoiceControls from '@/components/BrowserVoiceControls';
+import { memo, useState, useEffect, useRef, useCallback, useMemo, useId } from 'react';
 import { Link, Navigate, useParams } from 'react-router-dom';
 import { Send, Square, Bot, User, AlertCircle, Copy, Check, X, Trash2, Minimize2, Maximize2, ChevronDown, Wrench, Brain, BarChart2, FolderOpen, ImagePlus, Loader2 } from 'lucide-react';
 import ReactMarkdown, { type Components } from 'react-markdown';
@@ -24,6 +26,7 @@ import ToolCallCard from '@/components/ToolCallCard';
 import ApprovalBanner from '@/components/ApprovalBanner';
 import { resolveContextBarState } from '@/lib/contextBar';
 import SessionPicker from '@/components/SessionPicker';
+import { isNearBottom } from './agentChatScroll';
 
 const DRAFT_KEY_PREFIX = 'agent-chat';
 
@@ -44,10 +47,11 @@ function fmtTokens(n: number): string {
 }
 
 /** Context bar component showing context window usage. */
-function ContextBar({ contextMaxTokens, contextModelWindow, contextInputTokens }: {
+function ContextBar({ contextMaxTokens, contextModelWindow, contextInputTokens, contextInputTokensSource }: {
   contextMaxTokens: number | null;
   contextModelWindow: number | null;
   contextInputTokens: number | null;
+  contextInputTokensSource: string | null;
 }) {
   const state = resolveContextBarState(
     contextMaxTokens,
@@ -56,7 +60,9 @@ function ContextBar({ contextMaxTokens, contextModelWindow, contextInputTokens }
   );
   if (!state) return null;
 
-  const label = `${t('agent.context_usage')}: ${fmtTokens(state.used).padStart(7)} / ${fmtTokens(state.denominator).padStart(7)}  [${state.cells}]  ${state.percent.toFixed(0)}%`;
+  // Reuse the separator cells so measured and derived labels have equal width.
+  const approx = contextInputTokensSource === 'estimate' || contextInputTokensSource === 'calibrated' ? '~' : ' ';
+  const label = `${t('agent.context_usage')}:${approx}${fmtTokens(state.used).padStart(7)} / ${fmtTokens(state.denominator).padStart(7)}  [${state.cells}] ${approx}${state.percent.toFixed(0)}%`;
 
   return (
     <div className="px-4 py-1.5 border-b text-[11px] font-mono flex items-center gap-2" style={{ borderColor: 'var(--pc-border)', background: 'var(--pc-bg-surface)' }}>
@@ -193,6 +199,7 @@ export function AgentChatInner({
     contextMaxTokens,
     contextModelWindow,
     contextInputTokens,
+    contextInputTokensSource,
   } = useAgent();
   // A signed-in account without the operator dashboard can't switch the
   // agent's model (that rewrites its config for everyone), upload, or open the
@@ -267,9 +274,19 @@ export function AgentChatInner({
     try { return localStorage.getItem('zeroclaw_keep_thinking_collapsed') === '1'; } catch { return false; }
   });
 
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
+  // Follow the live tail until the reader deliberately moves away from it.
+  // The decision is based on the pane's current distance from the bottom, not
+  // on the input gesture that produced it, so wheel, touch, keyboard, and
+  // native scrollbar drags all behave the same — and the component's own
+  // scroll-to-bottom cannot be mistaken for a manual scroll-up (#9562).
+  const followTailRef = useRef(true);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const modelDropdownRef = useRef<HTMLDivElement>(null);
+  const modelButtonRef = useRef<HTMLButtonElement>(null);
+  const modelMenuId = useId();
+  // The menu renders only when there are models to pick from.
+  const modelMenuOpen = showModelDropdown && availableModels.length > 0;
 
   // AgentChatInner stays mounted while the selected conversation changes.
   // Load that conversation's draft explicitly; useState's initializer only ran
@@ -294,13 +311,42 @@ export function AgentChatInner({
     onStatus?.({ typing, messageCount: messages.length });
   }, [typing, messages.length, onStatus]);
 
-  // Scroll to bottom on new messages / streaming.
+  const scrollToTail = useCallback(() => {
+    const pane = messagesContainerRef.current;
+    if (!pane) return;
+    // Assign scrollTop instead of scrollIntoView({ behavior: 'smooth' }): an
+    // animated follow lags a fast stream and emits intermediate scroll events,
+    // while this lands at the tail in one step.
+    pane.scrollTop = pane.scrollHeight;
+  }, []);
+
+  const handleMessagesScroll = useCallback(() => {
+    const pane = messagesContainerRef.current;
+    if (!pane) return;
+    followTailRef.current = isNearBottom({
+      scrollHeight: pane.scrollHeight,
+      scrollTop: pane.scrollTop,
+      clientHeight: pane.clientHeight,
+    });
+  }, []);
+
+  // Scroll to the tail on new messages / streaming, but only while the reader
+  // is following. Reading the position instead of tracking gestures is what
+  // lets a manual scroll-up survive the stream (#9562).
   // Note: WebSocket lifecycle, hydration, and tool_call/tool_result handling
   // moved to AgentContext (PR #6101). Tool activity is filtered at render
   // time below using `showToolActivity`, not at the message-handler layer.
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, typing, streamingContent]);
+    if (!followTailRef.current) return;
+    scrollToTail();
+  }, [messages, typing, streamingContent, scrollToTail]);
+
+  // A conversation switch is a fresh transcript; follow its tail again even
+  // if the reader had scrolled up in the previous one.
+  useEffect(() => {
+    followTailRef.current = true;
+    scrollToTail();
+  }, [sessionId, scrollToTail]);
 
   // Close model dropdown when clicking outside
   useEffect(() => {
@@ -312,6 +358,26 @@ export function AgentChatInner({
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
+
+  // Escape closes the model menu, as it does the conversation picker's, so
+  // keyboard users can dismiss it. An Escape that a React handler or an
+  // earlier `document` listener already took (`preventDefault`), or one that
+  // ends an IME composition, is left alone; dialogs listen on `window`, which
+  // runs after this. Focus goes back to the button only if it was in the
+  // picker (or nowhere), so Escape in the composer doesn't pull focus away.
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    function handleEscape(e: KeyboardEvent) {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+      setShowModelDropdown(false);
+      const active = document.activeElement;
+      if (!active || active === document.body || modelDropdownRef.current?.contains(active)) {
+        modelButtonRef.current?.focus();
+      }
+    }
+    document.addEventListener('keydown', handleEscape);
+    return () => document.removeEventListener('keydown', handleEscape);
+  }, [modelMenuOpen]);
 
   /**
    * Slash-command dispatcher (#7137). Returns true when `trimmed` was handled
@@ -403,15 +469,23 @@ export function AgentChatInner({
     }
   }, [addLocalMessage, clearAllMessages, startNewSession, currentModel, availableModels, switchModel, modelLoading, operator, commands]);
 
+  const [voiceSubmitRequested, setVoiceSubmitRequested] = useState<string | null>(null);
+  const cancelVoiceCapture = useRef<(() => void) | null>(null);
   const handleSend = () => {
     const trimmed = input.trim();
     if (!trimmed) return;
+    const command = isSlashCommand(trimmed);
+    if (!command && !canSend) return;
+    cancelVoiceCapture.current?.();
+
+    // Sending is an explicit return to the live end of the conversation.
+    followTailRef.current = true;
 
     // Slash commands are dispatched BEFORE the connectivity check so purely
     // local commands like /help still work during transient disconnects.
     // Network-dependent commands (/clear, /model) self-recover via their own
     // reconnect paths inside the context. #7137
-    if (isSlashCommand(trimmed)) {
+    if (command) {
       runCommand(trimmed);
     } else {
       if (!canSend) return;
@@ -428,10 +502,19 @@ export function AgentChatInner({
     }
   };
 
+  useEffect(() => {
+    if (!voiceSubmitRequested) return;
+    setVoiceSubmitRequested(null);
+    // A voice timeout submits a normal ready draft, never a local slash command.
+    if (voiceSubmitRequested === draftKey && canSend && (hydrated || startsConversationOnSend) && !typing && input.trim() && !isSlashCommand(input.trim())) handleSend();
+  });
+
   const isComposingRef = useRef(false);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape' && showCommandHint) {
+      // Taken here, so the same Escape doesn't also close the model menu.
+      e.preventDefault();
       setShowCommandHint(false);
       return;
     }
@@ -696,9 +779,11 @@ export function AgentChatInner({
           {operator ? (
             <div className="relative min-w-0" ref={modelDropdownRef}>
               <button
+                ref={modelButtonRef}
                 type="button"
                 onClick={() => setShowModelDropdown((v) => !v)}
-                aria-expanded={showModelDropdown && availableModels.length > 0}
+                aria-expanded={modelMenuOpen}
+                aria-controls={modelMenuOpen ? modelMenuId : undefined}
                 disabled={modelLoading || typing || (availableModels.length === 0 && currentModel === null)}
                 className="flex items-center gap-2 px-3 h-7 max-w-full rounded-[var(--radius-md)] text-xs font-medium border border-pc-border bg-pc-elevated text-pc-text-secondary transition-colors hover:text-pc-text hover:border-pc-border-strong disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--pc-focus)]"
               >
@@ -710,8 +795,8 @@ export function AgentChatInner({
                 <ChevronDown className="h-3 w-3 shrink-0" />
               </button>
 
-              {showModelDropdown && availableModels.length > 0 && (
-                <div className="absolute end-0 mt-1.5 rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated shadow-[var(--pc-shadow-md)] z-50 py-1 min-w-[200px] max-h-60 overflow-y-auto">
+              {modelMenuOpen && (
+                <div id={modelMenuId} className="absolute end-0 mt-1.5 rounded-[var(--radius-md)] border border-pc-border bg-pc-elevated shadow-[var(--pc-shadow-md)] z-50 py-1 min-w-[200px] max-h-60 overflow-y-auto">
                   {availableModels.map((model) => {
                     const isActive = model === currentModel;
                     return (
@@ -793,6 +878,9 @@ export function AgentChatInner({
             aria-pressed={keepThinkingCollapsed}
             className="aria-pressed:border-pc-accent aria-pressed:bg-pc-accent/10"
           >
+            {/* A check while on, so the pressed state doesn't rely on the
+                accent colour alone. */}
+            {keepThinkingCollapsed && <Check className="h-3 w-3" />}
             <Brain className="h-3 w-3" />
             {t('agent.thinking_keep_collapsed')}
           </Button>
@@ -808,8 +896,12 @@ export function AgentChatInner({
         </div>
       )}
 
-      {/* Messages area. */}
+      {/* Messages area. The onScroll handler only records whether the pane is
+          still near the tail; it never treats scroll events as a gesture, so
+          the component's own scroll-to-bottom keeps following intact. */}
       <div
+        ref={messagesContainerRef}
+        onScroll={handleMessagesScroll}
         className={`flex-1 overflow-y-auto p-4 ${compact ? 'space-y-1.5' : 'space-y-4'}`}
       >
         {messages.length === 0 && (
@@ -875,8 +967,6 @@ export function AgentChatInner({
             )}
           </div>
         )}
-
-        <div ref={messagesEndRef} />
       </div>
 
       {/* Tool approval banner — supervised-mode consent prompt (#6522). */}
@@ -917,6 +1007,7 @@ export function AgentChatInner({
           </div>
         )}
         <div className="flex items-end gap-3 max-w-4xl mx-auto">
+          <BrowserVoiceControls key={draftKey} captureRef={cancelVoiceCapture} onSilence={() => setVoiceSubmitRequested(draftKey)} messages={messages} hydrated={hydrated} typing={typing} onTranscript={text => applyInput(prev => `${prev}${prev && !/\s$/.test(prev) ? ' ' : ''}${text}`)} />
           {operator && (
             <>
               <input
@@ -1012,23 +1103,11 @@ export function AgentChatInner({
                     : t('agent.disconnected_status')}
             </span>
           </div>
-          <ContextBar contextMaxTokens={contextMaxTokens} contextModelWindow={contextModelWindow} contextInputTokens={contextInputTokens} />
+          <ContextBar contextMaxTokens={contextMaxTokens} contextModelWindow={contextModelWindow} contextInputTokens={contextInputTokens} contextInputTokensSource={contextInputTokensSource} />
         </div>
       </div>
     </div>
   );
-}
-
-// Channel-user (and some agent) messages arrive with a leading
-// `[YYYY-MM-DD HH:MM:SS TZ] ` prefix the gateway prepends. The zone is a chrono
-// `%Z` abbreviation (e.g. CEST) that JS `Date` can't reliably parse, so we
-// don't try — we just strip the prefix for display and copy; the bubble shows
-// its own wall-clock caption separately. Anchored to the start so a bracketed
-// datetime appearing mid-message (a log line, an error report) is left intact.
-const SERVER_TIMESTAMP_RE = /^\s*\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [^\]]+\]\s*/;
-
-function stripServerTimestamp(content: string): string {
-  return content.replace(SERVER_TIMESTAMP_RE, '');
 }
 
 // Each chat message is rendered through this memoized component so that
@@ -1057,7 +1136,7 @@ const MessageItem = memo(function MessageItem({
   // verbatim and never carry the gateway's `[timestamp]` prefix, so don't strip
   // them (that would clip a message starting with a bracketed datetime). Only
   // server-sourced messages can be prefixed.
-  const cleanContent = msg.local || msg.ephemeral ? msg.content : stripServerTimestamp(msg.content);
+  const cleanContent = displayMessageText(msg);
 
   return (
     <div
