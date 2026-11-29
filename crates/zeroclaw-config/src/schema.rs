@@ -13362,6 +13362,20 @@ pub enum SearchMode {
     Hybrid,
 }
 
+/// Journal mode for the installation's embedded Turso memory store.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum TursoJournalMode {
+    /// Allow concurrent write transactions (the preview default).
+    #[default]
+    Mvcc,
+    /// Serialize writers using the write-ahead log.
+    Wal,
+}
+
 /// Memory backend configuration (`[memory]` section).
 ///
 /// Controls conversation memory storage, embeddings, hybrid search, response
@@ -13380,6 +13394,9 @@ pub struct MemoryConfig {
     /// disable persistence entirely.
     #[serde(default = "default_memory_backend")]
     pub backend: String,
+    /// Journal mode for native Turso only: `mvcc` (default) or `wal`. Choose when creating the store; a mismatch on reopen is rejected, not migrated.
+    #[serde(default)]
+    pub turso_journal_mode: TursoJournalMode,
     /// Auto-save what *you* tell ZeroClaw into memory as conversation history — the agent's own replies are not saved. Turn off if you want memory to only hold things you explicitly record via the memory tool.
     #[serde(default = "default_auto_save")]
     pub auto_save: bool,
@@ -14024,6 +14041,7 @@ impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             backend: "sqlite".into(),
+            turso_journal_mode: TursoJournalMode::default(),
             auto_save: true,
             hygiene_enabled: default_hygiene_enabled(),
             consolidation_extract_facts: false,

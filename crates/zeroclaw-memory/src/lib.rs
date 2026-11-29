@@ -565,7 +565,7 @@ fn configured_turso_memory(
     providers: Option<&ModelProviders>,
 ) -> anyhow::Result<turso::TursoMemory> {
     let resolved = resolve_embedding_config(config, embedding_routes, api_key, providers);
-    let mut mem = turso::TursoMemory::new(workspace_dir);
+    let mut mem = turso::TursoMemory::new(workspace_dir, config.turso_journal_mode);
     mem.search = turso::semantic::Search::from_config(config, &resolved)?;
     run_memory_hygiene(config, workspace_dir);
     Ok(mem)

@@ -92,7 +92,13 @@ To check a fresh install, have `scribe` store a note with a distinctive word.
 Exit, start a new `scribe` process, and recall that word. The original note
 should come back; a second Turso agent without a read grant should get no hit.
 
-This preview pins native Turso `0.9.0-pre.6`, enables MVCC and native full-text
+The same binary can create either Turso journal mode. Under `[memory]`, omit
+`turso_journal_mode` or set it to `"mvcc"` for overlapping writes; set it to
+`"wal"` for a single writer at a time. Both use `synchronous=FULL`. To compare
+them, use separate fresh data directories. Reopen each store with its original
+mode: changing the setting does not convert a store or change SQLite's journal.
+
+This preview pins native Turso `0.9.0-pre.6`, enables native full-text
 search, and stores data under `<data_dir>/turso-memory/`. It is for one running
 ZeroClaw process at a time. The normal build still defaults to SQLite. No
 storage alias, remote service, or session-backend change is needed. A binary

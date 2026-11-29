@@ -7,8 +7,10 @@ use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use uuid::Uuid;
 use zeroclaw_api::attribution::{Attributable, MemoryKind, Role};
+use zeroclaw_config::schema::TursoJournalMode;
 
 pub(crate) struct TursoMemory {
+    journal_mode: TursoJournalMode,
     root: std::path::PathBuf,
     pub(super) search: Option<semantic::Search>,
     db: tokio::sync::OnceCell<Database>,
@@ -162,8 +164,9 @@ async fn has_preview_schema(conn: &Connection, search: Option<&semantic::Search>
 }
 
 impl TursoMemory {
-    pub(crate) fn new(root: &std::path::Path) -> Self {
+    pub(crate) fn new(root: &std::path::Path, journal_mode: TursoJournalMode) -> Self {
         Self {
+            journal_mode,
             root: root.to_owned(),
             search: None,
             db: tokio::sync::OnceCell::new(),
@@ -216,7 +219,11 @@ impl TursoMemory {
                 c.execute("PRAGMA synchronous=FULL", ()).await?;
                 let mut mode = c.prepare("PRAGMA journal_mode").await?;
                 let current: String = mode.query_row(()).await?.get(0)?;
-                if !current.eq_ignore_ascii_case("mvcc") {
+                let requested = match self.journal_mode {
+                    TursoJournalMode::Mvcc => "mvcc",
+                    TursoJournalMode::Wal => "wal",
+                };
+                if !current.eq_ignore_ascii_case(requested) {
                     let existing: i64 = c
                         .prepare(USER_OBJECT_COUNT)
                         .await?
@@ -225,17 +232,17 @@ impl TursoMemory {
                         .get(0)?;
                     ensure!(
                         existing == 0,
-                        "refusing to adopt an existing non-preview Turso database"
+                        "Turso store uses journal_mode={current}, but memory.turso_journal_mode={requested}; use its original mode or a fresh data directory"
                     );
                     let enabled: String = c
-                        .prepare("PRAGMA journal_mode=mvcc")
+                        .prepare(format!("PRAGMA journal_mode={requested}"))
                         .await?
                         .query_row(())
                         .await?
                         .get(0)?;
                     ensure!(
-                        enabled.eq_ignore_ascii_case("mvcc"),
-                        "Turso MVCC unavailable"
+                        enabled.eq_ignore_ascii_case(requested),
+                        "Turso requested journal_mode={requested}, engine returned {enabled}"
                     );
                 }
                 let probe = c.transaction().await?;
@@ -490,7 +497,10 @@ impl Memory for TursoMemory {
         ];
         let mut c = self.connection().await?;
         let tx = c
-            .transaction_with_behavior(::turso::transaction::TransactionBehavior::Concurrent)
+            .transaction_with_behavior(match self.journal_mode {
+                TursoJournalMode::Mvcc => ::turso::transaction::TransactionBehavior::Concurrent,
+                TursoJournalMode::Wal => ::turso::transaction::TransactionBehavior::Immediate,
+            })
             .await?;
         if let Some(search) = &self.search {
             tx.execute(format!("{SHARED_UPSERT}{}", semantic::ON_EDIT), args)
@@ -860,7 +870,7 @@ mod tests {
     #[tokio::test]
     async fn warm_keyword_reader_rebinds_scope_and_observes_commits() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let db = TursoMemory::new(dir.path());
+        let db = TursoMemory::new(dir.path(), TursoJournalMode::Mvcc);
         let alpha = db.ensure_agent_uuid("alpha").await?;
         let beta = db.ensure_agent_uuid("beta").await?;
         for (owner, key, room) in [(&alpha, "oak", "east"), (&beta, "elm", "west")] {
