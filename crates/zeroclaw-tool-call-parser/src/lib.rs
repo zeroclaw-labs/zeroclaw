@@ -2256,17 +2256,14 @@ fn range_hits_rejected_span(rejected: &[std::ops::Range<usize>], start: usize, e
 
 /// Find the end byte offset of one or more top-level JSON objects/arrays
 /// starting at the beginning of `input` using string-aware bracket balancing.
-/// Returns `None` if `input` does not start with `{`/`[` or if any JSON
-/// container/string is malformed/unterminated.
+/// An incomplete trailing value does not invalidate earlier complete values.
 fn find_json_values_extent(input: &str) -> Option<usize> {
     let mut pos = 0;
     let bytes = input.as_bytes();
-    let mut found_any = false;
+    let mut last_complete = None;
 
     loop {
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
+        pos = input.len() - input[pos..].trim_start().len();
         if pos >= bytes.len() || !matches!(bytes[pos], b'{' | b'[') {
             break;
         }
@@ -2294,13 +2291,13 @@ fn find_json_values_extent(input: &str) -> Option<usize> {
                 b'{' | b'[' => depth += 1,
                 b'}' | b']' => {
                     if depth == 0 {
-                        return None;
+                        return last_complete;
                     }
                     depth -= 1;
                     if depth == 0 {
                         pos += 1;
                         closed = true;
-                        found_any = true;
+                        last_complete = Some(pos);
                         break;
                     }
                 }
@@ -2310,11 +2307,11 @@ fn find_json_values_extent(input: &str) -> Option<usize> {
         }
 
         if !closed {
-            return None;
+            break;
         }
     }
 
-    found_any.then_some(pos)
+    last_complete
 }
 
 /// Locate the earliest tag from `tags` in `input` while keeping quoted close
@@ -2325,21 +2322,11 @@ fn find_json_values_extent(input: &str) -> Option<usize> {
 ///   starting at `json_end`. This keeps quoted `</tool_call>` inside JSON arguments
 ///   inert on both closed and unclosed wrappers, while still allowing prose with a
 ///   stray `"` between the JSON and the real close tag.
-/// - When the JSON payload is malformed or has unbalanced quotes (so `find_json_values_extent`
-///   returns `None`), falls back to textual `find_first_tag` so recovery paths such as
-///   `parse_malformed_file_write_call` still see their bounded body and never swallow
-///   subsequent tool calls or trailing prose.
+/// - If a value is incomplete, textual recovery begins after the last complete
+///   value, or at the beginning when there were no complete values.
 fn find_first_tag_json_aware<'a>(input: &str, tags: &'a [&'a str]) -> Option<(usize, &'a str)> {
-    let trimmed = input.trim_start();
-    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
-        return find_first_tag(input, tags);
-    }
-
-    if let Some(json_end) = find_json_values_extent(input) {
-        return find_first_tag(&input[json_end..], tags).map(|(rel, tag)| (json_end + rel, tag));
-    }
-
-    find_first_tag(input, tags)
+    let start = find_json_values_extent(input).unwrap_or(0);
+    find_first_tag(&input[start..], tags).map(|(rel, tag)| (start + rel, tag))
 }
 
 /// Locate `close_tag` in `input` while skipping over JSON string literals when
@@ -3003,6 +2990,20 @@ pub fn build_native_assistant_history_from_parsed_calls(
 #[cfg(test)]
 mod tools_wrapper_body_boundary_tests {
     use super::*;
+
+    #[test]
+    fn preserves_complete_values_before_an_incomplete_tail() {
+        let value = r#"{"caption":"literal </tool_call> text"}"#;
+        for padding in [" ", "\u{2003}"] {
+            let prefix = format!("{padding}{value}{padding}{value}");
+            let body = format!("{prefix} {{unfinished </tool_call>");
+            assert_eq!(find_json_values_extent(&body), Some(prefix.len()));
+            assert_eq!(
+                find_close_tag_json_aware(&body, "</tool_call>"),
+                body.rfind("</tool_call>")
+            );
+        }
+    }
 
     /// REGRESSION: explanatory prose inside `<tools>` around an
     /// invocation-shaped example became an EXECUTABLE call.
