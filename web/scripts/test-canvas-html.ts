@@ -117,7 +117,7 @@ function runIframeInChromium(
   // properties directly — avoids manual HTML entity escaping while exercising
   // the exact iframe attributes produced by the mounted Canvas component.
   const payload = JSON.stringify({ sandbox, srcDoc }).split("<").join("\\u003c");
-  const page = `<!doctype html><output id="result">waiting</output><script>
+  const page = `<!doctype html><html><body><output id="result">waiting</output><script>
     const cfg = ${payload};
     addEventListener('message', ({ data, source }) => {
       const frame = document.querySelector('iframe');
@@ -129,16 +129,19 @@ function runIframeInChromium(
     iframe.setAttribute('sandbox', cfg.sandbox);
     iframe.srcdoc = cfg.srcDoc;
     document.body.appendChild(iframe);
-  </script>`;
+  </script></body></html>`;
 
   const dir = mkdtempSync(join(tmpdir(), "canvas-html-"));
   try {
     const fixture = join(dir, "frame.html");
     writeFileSync(fixture, page);
     const args = [
-      "--headless",
+      "--headless=new",
       "--disable-gpu",
+      "--disable-dev-shm-usage",
       "--disable-background-networking",
+      "--no-first-run",
+      "--no-default-browser-check",
       `--user-data-dir=${dir}/profile`,
       "--virtual-time-budget=3000",
       "--dump-dom",
@@ -149,7 +152,7 @@ function runIframeInChromium(
     }
     const dom = execFileSync(chromiumBin, args, {
       encoding: "utf8",
-      timeout: 20000,
+      timeout: 60000,
     });
     const match = /<output id="result">([^]*?)<\/output>/.exec(dom);
     assert.ok(match, `missing result from mounted Canvas frame; dom=${dom}`);
