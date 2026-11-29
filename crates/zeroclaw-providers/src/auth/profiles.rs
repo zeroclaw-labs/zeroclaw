@@ -457,12 +457,29 @@ impl AuthProfilesStore {
         );
         let tmp_path = self.path.with_file_name(tmp_name);
 
-        fs::write(&tmp_path, &json).await.with_context(|| {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut tmp_file = opts.open(&tmp_path).await.with_context(|| {
+            format!(
+                "Failed to create temporary auth profile file at {}",
+                tmp_path.display()
+            )
+        })?;
+        tmp_file.write_all(&json).await.with_context(|| {
             format!(
                 "Failed to write temporary auth profile file at {}",
                 tmp_path.display()
             )
         })?;
+        tmp_file.sync_all().await.with_context(|| {
+            format!(
+                "Failed to sync temporary auth profile file at {}",
+                tmp_path.display()
+            )
+        })?;
+        drop(tmp_file);
 
         fs::rename(&tmp_path, &self.path).await.with_context(|| {
             format!(
@@ -515,7 +532,7 @@ impl AuthProfilesStore {
                     if let Err(e) = file.write_all(&buffer).await {
                         fs::remove_file(&self.lock_path)
                             .await
-                            .inspect(|e| {
+                            .inspect_err(|e| {
                                 ::zeroclaw_log::record!(
                                     ERROR,
                                     ::zeroclaw_log::Event::new(
