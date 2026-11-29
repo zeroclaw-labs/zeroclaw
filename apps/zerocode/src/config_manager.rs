@@ -6546,11 +6546,20 @@ fn safe_editor_suffix(filename_hint: &str) -> String {
 fn parse_editor_command(editor: &str) -> Result<(String, Vec<String>), String> {
     let mut parts = Vec::new();
     let mut current = String::new();
+    let mut token_started = false;
     let mut in_single = false;
     let mut in_double = false;
     let mut chars = editor.chars().peekable();
 
     while let Some(ch) = chars.next() {
+        if ch.is_whitespace() && !in_single && !in_double {
+            if token_started {
+                parts.push(std::mem::take(&mut current));
+                token_started = false;
+            }
+            continue;
+        }
+        token_started = true;
         match ch {
             '\\' if in_double => {
                 // Inside double quotes, only escape `"` or `\\` before `"`, so Windows
@@ -6570,23 +6579,19 @@ fn parse_editor_command(editor: &str) -> Result<(String, Vec<String>), String> {
             }
             '\'' if !in_double => in_single = !in_single,
             '"' if !in_single => in_double = !in_double,
-            c if c.is_whitespace() && !in_single && !in_double => {
-                if !current.is_empty() {
-                    parts.push(std::mem::take(&mut current));
-                }
-            }
             c => current.push(c),
         }
     }
     if in_single || in_double {
         return Err("unterminated quote in EDITOR/VISUAL".to_string());
     }
-    if !current.is_empty() {
+    if token_started {
         parts.push(current);
     }
     let mut iter = parts.into_iter();
     let program = iter
         .next()
+        .filter(|program| !program.is_empty())
         .ok_or_else(|| "empty EDITOR/VISUAL command".to_string())?;
     Ok((program, iter.collect()))
 }
@@ -6680,6 +6685,13 @@ mod tests {
 
     #[test]
     fn parse_editor_command_splits_flags_without_shell() {
+        assert_eq!(
+            parse_editor_command(r#"editor --label '' --title """#)
+                .unwrap()
+                .1,
+            ["--label", "", "--title", ""]
+        );
+        assert!(parse_editor_command("'' --wait").is_err());
         assert_eq!(
             parse_editor_command("vim -u NONE").unwrap(),
             (

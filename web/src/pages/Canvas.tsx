@@ -7,6 +7,7 @@ import { AUTH_EVENTS, getToken } from '@/lib/auth';
 import { routeSessionClose } from '@/lib/ws';
 import { Badge, Button, Card, PageHeader } from '@/components/ui';
 import { t } from '@/lib/i18n';
+import { canvasHtmlDocument } from './canvasHtmlDocument';
 
 interface CanvasFrame {
   frame_id: string;
@@ -183,8 +184,6 @@ export default function Canvas() {
     // <embed>, and <applet> to load external content from these frames.
     const noScriptCsp =
       '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; script-src \'none\'; object-src \'none\'">';
-    const htmlFrameCsp =
-      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; connect-src \'none\'; object-src \'none\'; frame-src \'none\'; base-uri \'none\'">';
 
     // Inert placeholder document.  Used for `eval` (where iframe rendering
     // is intentionally a no-op and execution happens out of band) and as
@@ -226,17 +225,7 @@ export default function Canvas() {
     }
 
     if (currentFrame.content_type === 'html') {
-      // Build the policy-bearing document under application control so the CSP
-      // <meta> is ALWAYS parsed first in <head> before any supplied HTML bytes
-      // are processed (CSP §3.3). Do not regex-search for `<head>` inside
-      // untrusted HTML, which could be spoofed inside comments/scripts or
-      // preceded by early resource-fetching elements.
-      const stripped = currentFrame.content
-        .replace(/<!DOCTYPE[^>]*>/gi, '')
-        .replace(/<\/?html\b[^>]*>/gi, '')
-        .replace(/<\/?head\b[^>]*>/gi, '')
-        .replace(/<\/?body\b[^>]*>/gi, '');
-      return `<!DOCTYPE html><html><head>${htmlFrameCsp}</head><body>${stripped}</body></html>`;
+      return canvasHtmlDocument(currentFrame.content);
     }
 
     // Unrecognised content_type — render inert rather than defaulting to
