@@ -1182,6 +1182,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_or_expired_search_profile_sends_zero_requests_despite_active_chat() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _proxy = crate::RuntimeProxyTestGuard::acquire().await;
+        let dir = tempfile::tempdir().unwrap();
+        store_profile(&dir, "chat", FAKE_ACCOUNT, true).await;
+        store_profile(&dir, "research", FAKE_OTHER_ACCOUNT, false).await;
+        edit_store(&dir, |doc| {
+            doc["profiles"]["openai-codex:research"]["expires_at"] = json!("2000-01-01T00:00:00Z");
+        });
+        let store = dir.path().join("auth-profiles.json");
+        let before = std::fs::read(&store).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().fallback({
+            let hits = hits.clone();
+            move || async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/responses", listener.local_addr().unwrap());
+        let server =
+            zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await.unwrap() });
+        for (name, expected) in [("missing", "not found"), ("research", "--profile NAME")] {
+            let err = provider_in(&dir, Some(name))
+                .search_web_at(
+                    &url,
+                    "test-model",
+                    "example query",
+                    2,
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{err}");
+            assert_eq!(hits.load(Ordering::SeqCst), 0);
+        }
+        server.abort();
+        assert_eq!(std::fs::read(store).unwrap(), before);
+    }
+
+    #[tokio::test]
     async fn explicit_search_does_not_change_the_active_usage_account() {
         let _proxy = crate::RuntimeProxyTestGuard::acquire().await;
         let dir = tempfile::tempdir().unwrap();
@@ -1209,8 +1253,7 @@ mod tests {
         let url = format!("http://{}/responses", listener.local_addr().unwrap());
         let server =
             zeroclaw_spawn::spawn!(async move { axum::serve(listener, search).await.unwrap() });
-        let search_for = |name| provider_in(&dir, Some(name));
-        search_for("research")
+        provider_in(&dir, Some("research"))
             .search_web_at(
                 &url,
                 "test-model",
@@ -1220,18 +1263,6 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(
-            search_for("missing")
-                .search_web_at(
-                    &url,
-                    "test-model",
-                    "example query",
-                    2,
-                    Duration::from_secs(5)
-                )
-                .await
-                .is_err()
-        );
         server.abort();
         assert_eq!(lookup().fetch_usage_from(&quota.base).await.unwrap(), a);
         let seen = quota.seen.lock().unwrap();
