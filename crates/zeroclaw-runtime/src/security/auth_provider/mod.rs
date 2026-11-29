@@ -40,8 +40,9 @@ pub use native::NativeAuthProvider;
 pub use oidc::OidcAuthProvider;
 pub use peercred::{PeercredAuthProvider, UidRoster};
 pub use refresh_grant::{
-    GrantBinding, MAX_PENDING_GRANT_LIFETIME, MAX_PENDING_GRANTS, PendingGrant, PendingGrants,
-    SealedRefreshGrant, pending_lifetime,
+    GrantBinding, GrantRefresher, MAX_PENDING_GRANT_LIFETIME, MAX_PENDING_GRANTS, PendingGrant,
+    PendingGrants, RefreshAttempt, RefreshExchange, RefreshGrantError, RefreshedAccess,
+    RefreshedAccessCheck, SealedRefreshGrant, pending_lifetime,
 };
 
 use std::collections::HashMap;
