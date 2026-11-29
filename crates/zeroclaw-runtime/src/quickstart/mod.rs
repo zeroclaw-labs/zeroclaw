@@ -740,7 +740,6 @@ fn memory_kind_keys() -> Vec<String> {
         // belongs in the quickstart picker.
         match k {
             M::Sqlite | M::Markdown | M::Postgres | M::Mariadb | M::Qdrant | M::Lucid | M::None => {
-                ()
             }
         }
         serde_json::to_value(k)
