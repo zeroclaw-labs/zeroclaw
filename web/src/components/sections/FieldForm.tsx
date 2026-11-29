@@ -21,9 +21,11 @@
 
 import {
   forwardRef,
+  useCallback,
   useEffect,
   useImperativeHandle,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
@@ -70,7 +72,11 @@ import {
   type PatchOp,
   type ValidationWarning,
 } from "../../lib/api";
-import { useConfigDraft } from "../../lib/draftStore";
+import {
+  invalidNumberDraftMessage,
+  invalidNumberDraftPath,
+  useConfigDraft,
+} from "../../lib/draftStore";
 import { fuzzyFilter } from "../../lib/fuzzy";
 import {
   SECRET_MAP_KIND,
@@ -82,7 +88,7 @@ import { isOptionTypeHint, parseNumberDraft } from "./numberInput.logic";
 import { isLocalModelProviderName, primeModelProviderCatalog } from "../../lib/modelProviders";
 import EntityEnabledToggle from "../EntityEnabledToggle";
 import ConfigSaveWarnings from "../ConfigSaveWarnings";
-import { captureConfigWarningAuthority, subscribeConfigWarningAuthority } from "../../lib/configWarningEvents";
+import { captureConfigWarningAuthority, subscribeConfigWarningAuthority, subscribeConfigWarnings } from "../../lib/configWarningEvents";
 
 function entryValue(entry: ListResponseEntry): unknown {
   return entry.populated ? entry.value : undefined;
@@ -211,6 +217,10 @@ function rendererFor(
     default:
       return "text";
   }
+}
+
+function isOptionalNumber(entry: ListResponseEntry): boolean {
+  return rendererFor(entry) === "number" && isOptionTypeHint(entry.type_hint);
 }
 
 // The dotted path's LAST segment, de-kebab/de-snake'd into space-separated
@@ -970,16 +980,22 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     ref,
   ) {
     const configDraft = useConfigDraft();
+    const { subscribeToSave } = configDraft;
     const [entries, setEntries] = useState<ListResponseEntry[]>([]);
-    const [draft, setDraft] = useState<Record<string, string>>({});
-    const [comments, setComments] = useState<Record<string, string>>({});
+    const loadVersion = useRef(0);
     const [fieldErrors, setFieldErrors] = useState<
       Record<string, ConfigApiError>
     >({});
     const [topError, setTopError] = useState<string | null>(null);
+    const [loadError, setLoadError] = useState<string | null>(null);
     const [savedAt, setSavedAt] = useState<string | null>(null);
     const [saveWarnings, setSaveWarnings] = useState<ValidationWarning[]>([]);
-    useEffect(() => subscribeConfigWarningAuthority(() => setSaveWarnings([])), []);
+    useEffect(() => {
+      const clear = () => setSaveWarnings([]);
+      const unsubscribeAuthority = subscribeConfigWarningAuthority(clear);
+      const unsubscribeWarnings = subscribeConfigWarnings(clear);
+      return () => { unsubscribeAuthority(); unsubscribeWarnings(); };
+    }, []);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
     const [schema, setSchema] = useState<Record<string, unknown> | undefined>(
@@ -1039,39 +1055,53 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       [schema],
     );
 
-    const reload = async () => {
-      setLoading(true);
-      setTopError(null);
+    const reload = useCallback(async (showLoading = true) => {
+      const version = ++loadVersion.current;
+      if (showLoading) setLoading(true);
       try {
         const resp = await listProps(prefix);
-        setEntries(resp.entries);
-        const seed: Record<string, string> = {};
-        const commentSeed: Record<string, string> = {};
-        for (const e of resp.entries) {
-          const staged = configDraft.drafts[e.path];
-          seed[e.path] = staged?.input ?? defaultInputValue(e);
-          const stagedComment = configDraft.comments[e.path];
-          if (stagedComment) commentSeed[e.path] = stagedComment;
+        if (version === loadVersion.current) {
+          setEntries(resp.entries);
+          setLoadError(null);
         }
-        setDraft(seed);
-        setComments(commentSeed);
       } catch (e) {
+        if (version !== loadVersion.current) return;
         if (e instanceof ApiError) {
-          setTopError(`[${e.envelope.code}] ${e.envelope.message}`);
+          setLoadError(`[${e.envelope.code}] ${e.envelope.message}`);
         } else {
-          setTopError(
+          setLoadError(
             `${t("fieldform.load_failed_prefix")}${prefix}: ${e instanceof Error ? e.message : String(e)}`,
           );
         }
       } finally {
-        setLoading(false);
+        if (version === loadVersion.current) setLoading(false);
       }
-    };
+    }, [prefix]);
 
     useEffect(() => {
       void reload();
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [prefix]);
+      const unsubscribe = subscribeToSave(async (paths) => {
+        if ([...paths].some((path) => !prefix || path === prefix ||
+            path.startsWith(prefix.endsWith(".") ? prefix : `${prefix}.`))) {
+          await reload(false);
+        }
+      });
+      return () => {
+        unsubscribe();
+        loadVersion.current += 1;
+      };
+    }, [prefix, reload, subscribeToSave]);
+
+    // The form is a view of the saved list plus current cross-section edits.
+    // Never copy a render's draft snapshot into local state after a GET.
+    const draft = useMemo(() => {
+      const inputs: Record<string, string> = {};
+      for (const entry of entries) {
+        const staged = configDraft.drafts[entry.path];
+        inputs[entry.path] = !staged || staged.invalidNumber ? defaultInputValue(entry) : staged.input;
+      }
+      return inputs;
+    }, [entries, configDraft.drafts]);
 
     const actionableEntries = useMemo(() => {
       if (!scopeActionsToIncludedPaths || !includePath) return entries;
@@ -1082,11 +1112,15 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       () => actionableEntries.map((e) => e.path),
       [actionableEntries],
     );
+    const invalidPath = invalidNumberDraftPath(configDraft.drafts, (path) =>
+      actionablePaths.includes(path),
+    );
 
     // Returns true when nothing was dirty or the save succeeded; false on
     // any error so callers (e.g. the wizard's Next button) can refuse to
     // advance past a broken state.
     const handleSave = async (): Promise<boolean> => {
+      if (loading || loadError || invalidPath !== undefined) return false;
       setSaving(true);
       setSavedAt(null);
       setSaveWarnings([]);
@@ -1118,10 +1152,8 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
           continue;
         }
         const raw = draft[e.path] ?? "";
-        const original = defaultInputValue(e);
-        const valueChanged =
-          !(e.is_secret && raw.length === 0) && raw !== original;
-        const comment = comments[e.path] ?? "";
+        const valueChanged = configDraft.drafts[e.path] !== undefined;
+        const comment = configDraft.comments[e.path]?.text ?? "";
         const commentChanged = comment.length > 0;
         if (!valueChanged && !commentChanged) continue;
         if (!valueChanged && commentChanged) {
@@ -1156,15 +1188,11 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
 
       const authority = captureConfigWarningAuthority();
       try {
-        const resp = await patchConfig(ops, { warningsHandledLocally: true });
+        const resp = await configDraft.saveOps(ops, (committed) => {
+          setSaveWarnings(authority.isCurrent() ? (committed.warnings ?? []) : []);
+        });
+        if (!resp.saved) return false;
         setSavedAt(`${t("fieldform.saved_prefix")}${resp.results.length}${t("fieldform.saved_suffix")}`);
-        setSaveWarnings(authority.isCurrent() ? (resp.warnings ?? []) : []);
-        if (scopeActionsToIncludedPaths && includePath) {
-          configDraft.discardPaths(actionablePaths);
-        } else {
-          configDraft.discardSection(prefix);
-        }
-        await reload();
         onSaved?.();
         return true;
       } catch (e) {
@@ -1207,10 +1235,17 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
     // grouped ToolPermissionGrid below — same draft representation, so the
     // save path (parseInput → parseStringArrayValue) never sees a difference
     // between a field edited via its own row and one edited via the grid.
-    const applyFieldValue = (f: ListResponseEntry, v: string) => {
-      setDraft((d) => ({ ...d, [f.path]: v }));
+    const applyFieldValue = (f: ListResponseEntry, v: string, badNumberInput = false) => {
       const baseline = defaultInputValue(f);
-      if (v === baseline || (f.is_secret && v.length === 0)) {
+      if (isOptionalNumber(f)) {
+        setSavedAt(null);
+        if (badNumberInput) {
+          configDraft.setInvalidNumberDraft(f.path);
+          return;
+        }
+      }
+      if ((v === baseline && !configDraft.isSavingPath(f.path)) ||
+          (f.is_secret && v.length === 0)) {
         configDraft.clearDraft(f.path);
       } else {
         let parsed: unknown;
@@ -1304,8 +1339,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
 
     // Add one entry to a secret map. Committed immediately (not staged in the
     // save bar): the new `<container>.<KEY>` path has no row to hold a draft
-    // until it exists. `reload` re-seeds drafts from the shared draft store,
-    // so other unsaved edits in this form survive.
+    // until it exists. Refresh the saved list; other edits stay in the draft store.
     const addSecretMapEntry = async (
       containerPath: string,
       key: string,
@@ -1380,26 +1414,20 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
       );
     }, [sortedEntries, filter, includePath, enabledEntry, groupedPaths]);
 
-    // Count of fields whose draft value differs from the saved display value.
+    // Count of fields with a staged edit in this form's scope.
     // Drives the unsaved-changes counter in the sticky save bar. Must be
     // declared above the conditional render so hook count stays stable
     // across the loading / loaded transition (React error #310).
     const unsavedCount = useMemo(() => {
       let n = 0;
       for (const e of actionableEntries) {
-        if (configDraft.tombstones.has(e.path)) {
+        if (configDraft.tombstones.has(e.path) || configDraft.drafts[e.path] ||
+            configDraft.comments[e.path]) {
           n += 1;
-          continue;
         }
-        const raw = draft[e.path] ?? "";
-        const original = defaultInputValue(e);
-        const valueChanged =
-          !(e.is_secret && raw.length === 0) && raw !== original;
-        const commentChanged = (comments[e.path] ?? "").length > 0;
-        if (valueChanged || commentChanged) n += 1;
       }
       return n;
-    }, [actionableEntries, draft, comments, configDraft.tombstones]);
+    }, [actionableEntries, configDraft.comments, configDraft.drafts, configDraft.tombstones]);
 
     // Warn user before navigating away with unsaved changes.
     useEffect(() => {
@@ -1422,6 +1450,20 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
               borderTopColor: "var(--pc-accent)",
             }}
           />
+        </div>
+      );
+    }
+
+    // The write may already have succeeded. If its readback failed, don't
+    // present an older value as saved or allow another edit against it.
+    if (loadError) {
+      return (
+        <div className="surface-panel p-4 space-y-2">
+          <div className="flex items-center gap-3">
+            <p role="alert" className="text-sm text-status-error">{loadError}</p>
+            <Button size="sm" onClick={() => void reload(false)}>{t("common.retry")}</Button>
+          </div>
+          <ConfigSaveWarnings warnings={saveWarnings} />
         </div>
       );
     }
@@ -1449,11 +1491,11 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
         toolAgent={toolAgent}
         mcpTransport={resolveMcpTransport(f.path, entries, draft)}
         requiredByTransport={requiredByTransport}
-        value={draft[f.path] ?? ""}
-        onChange={(v) => applyFieldValue(f, v)}
-        comment={comments[f.path] ?? ""}
+        value={configDraft.drafts[f.path]?.invalidNumber ? "" : draft[f.path] ?? ""}
+        invalidNumber={configDraft.drafts[f.path]?.invalidNumber}
+        onChange={(v, badNumberInput) => applyFieldValue(f, v, badNumberInput)}
+        comment={configDraft.comments[f.path]?.text ?? ""}
         onCommentChange={(v) => {
-          setComments((c) => ({ ...c, [f.path]: v }));
           if (v.length > 0) {
             configDraft.setComment(f.path, v);
           } else {
@@ -1515,7 +1557,6 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
                         : e,
                     ),
                   );
-                  setDraft((d) => ({ ...d, [enabledEntry.path]: nextStr }));
                   configDraft.clearDraft(enabledEntry.path);
                 }}
               />
@@ -1664,11 +1705,16 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
           >
             <div className="flex items-center justify-between gap-3">
               <div className="flex-1 min-w-0 text-sm">
+                {invalidPath !== undefined && (
+                  <div className="text-status-error">
+                    {invalidNumberDraftMessage(invalidPath)}
+                  </div>
+                )}
                 {topError ? (
                   <span style={{ color: "var(--color-status-error)" }}>
                     ⚠ {topError}
                   </span>
-                ) : savedAt ? (
+                ) : invalidPath !== undefined ? null : savedAt && unsavedCount === 0 ? (
                   <span style={{ color: "var(--color-status-success)" }}>
                     ✓ {savedAt}
                   </span>
@@ -1689,7 +1735,7 @@ const FieldForm = forwardRef<FieldFormHandle, FieldFormProps>(
                 variant="primary"
                 size="md"
                 onClick={() => void handleSave()}
-                disabled={saving || unsavedCount === 0}
+                disabled={saving || unsavedCount === 0 || invalidPath !== undefined}
                 className="flex-shrink-0"
               >
                 <Save className="h-4 w-4" />
@@ -1848,7 +1894,8 @@ function SecretMapBlock({
 interface FieldRowProps {
   entry: ListResponseEntry;
   value: string;
-  onChange: (v: string) => void;
+  invalidNumber?: boolean;
+  onChange: (v: string, badNumberInput?: boolean) => void;
   comment: string;
   onCommentChange: (v: string) => void;
   error: ConfigApiError | undefined;
@@ -1881,6 +1928,7 @@ interface FieldRowProps {
 function FieldRow({
   entry,
   value,
+  invalidNumber,
   onChange,
   comment,
   onCommentChange,
@@ -1896,6 +1944,16 @@ function FieldRow({
   requiredByTransport,
 }: FieldRowProps) {
   const renderer = rendererFor(entry);
+  const optionalNumber = isOptionalNumber(entry);
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    // A discard on an originally blank field may leave the sanitised DOM
+    // value unchanged; restore the value explicitly if malformed text remains.
+    const input = inputRef.current;
+    if (optionalNumber && !invalidNumber && input?.validity.badInput) {
+      input.value = value;
+    }
+  }, [optionalNumber, invalidNumber, value]);
   const requirement = setupRequirement(entry, mcpTransport, requiredByTransport);
   // Display-only inline validation derived from this entry's schema metadata.
   // Pure read of `value` — it does not feed the save/PATCH path in any way.
@@ -1914,9 +1972,9 @@ function FieldRow({
     mcpTransport,
     requiredByTransport,
   );
-  // Suppress the local hint while a server-side error is already bound to this
-  // field so the two don't stack; the authoritative server message wins.
-  const showValidation = validationMessage !== null && !error;
+  // An incomplete number blocks the next save; other hints yield to errors
+  // already returned by the server.
+  const showValidation = invalidNumber || (validationMessage !== null && !error);
   // The per-row "why?" comment is gated behind a reveal so it doesn't add a
   // permanent second input to every row. Open it automatically when a
   // comment value is already staged so the operator sees their own note.
@@ -2377,9 +2435,18 @@ function FieldRow({
         ) : renderer === "number" ? (
           <input
             id={entry.path}
+            ref={inputRef}
             type="number"
             value={value}
-            onChange={(e) => onChange(e.target.value)}
+            aria-invalid={invalidNumber || undefined}
+            // React's onChange can miss edits whose sanitised value stays "".
+            onInput={optionalNumber
+              ? (e) => {
+                  const input = e.currentTarget;
+                  onChange(input.value, input.validity.badInput);
+                }
+              : undefined}
+            onChange={optionalNumber ? undefined : (e) => onChange(e.target.value)}
             className="input-electric w-full px-3 py-2 text-sm"
           />
         ) : showPicker ? (
@@ -2442,7 +2509,7 @@ function FieldRow({
 
         {showValidation && (
           <p className="text-xs text-status-error" role="alert">
-            {validationMessage}
+            {invalidNumber ? t("cfg.field.validation.mustBeNumber") : validationMessage}
           </p>
         )}
 
