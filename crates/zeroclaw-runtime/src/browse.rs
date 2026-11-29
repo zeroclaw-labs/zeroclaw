@@ -349,6 +349,15 @@ pub fn read_agent_workspace_file(
         return Err(BrowseError::NotADirectory(raw.to_string()));
     }
     let root_dir = open_confined_root(&root, raw)?;
+    // Verify via metadata before `open()` so a FIFO/special file inside the
+    // workspace cannot block a worker thread indefinitely on `open(O_RDONLY)`.
+    // Keep the post-open `file.metadata()` check as the TOCTOU backstop.
+    let pre_meta = root_dir
+        .metadata(&rel_path)
+        .map_err(|err| map_cap_err(err, &root, raw))?;
+    if !pre_meta.is_file() {
+        return Err(BrowseError::NotADirectory(raw.to_string()));
+    }
     let file = root_dir
         .open(&rel_path)
         .map_err(|err| map_cap_err(err, &root, raw))?;
@@ -956,6 +965,19 @@ mod tests {
             std::fs::create_dir_all(file_root.parent().unwrap()).unwrap();
             std::fs::write(&file_root, b"not-a-dir").unwrap();
             assert!(make_agent_workspace_directory(&cfg, "broken", "child").is_err());
+
+            // Reading a FIFO in the workspace must return promptly as non-file
+            // rather than blocking indefinitely in open().
+            let fifo_path = dir.path().join("agents/alpha/workspace/pipe.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .expect("mkfifo should be available on unix");
+            assert!(status.success(), "mkfifo failed");
+            assert!(matches!(
+                read_agent_workspace_file(&cfg, "alpha", "pipe.fifo"),
+                Err(BrowseError::NotADirectory(_))
+            ));
         }
     }
 }
