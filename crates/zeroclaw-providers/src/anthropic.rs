@@ -154,6 +154,25 @@ struct PreparedStreamRequest {
     cache_ttl: CacheTtl,
 }
 
+impl PreparedStreamRequest {
+    fn into_native_request(self, stream: Option<bool>) -> NativeChatRequest {
+        NativeChatRequest {
+            model: self.model,
+            max_tokens: self.max_tokens,
+            system: self.system,
+            messages: self.messages,
+            temperature: self.temperature,
+            tools: self.tools,
+            tool_choice: self.tool_choice,
+            stream,
+            thinking: self.thinking,
+            // Both SSE and its native-thinking fallback exclude server-side fallback.
+            fallbacks: None,
+            output_config: self.output_config,
+        }
+    }
+}
+
 /// Request-scoped transport values that are safe to move into a stream.
 struct StreamTransport {
     alias: String,
@@ -3726,21 +3745,7 @@ impl AnthropicModelProvider {
                 "native thinking without display beta; using non-streaming fallback to preserve signed thinking blocks"
             );
             let requested_model = prepared.model.clone();
-            let native_request = NativeChatRequest {
-                model: prepared.model,
-                max_tokens: prepared.max_tokens,
-                system: prepared.system,
-                messages: prepared.messages,
-                temperature: prepared.temperature,
-                tools: prepared.tools,
-                tool_choice: prepared.tool_choice,
-                stream: None,
-                thinking: prepared.thinking,
-                // Streaming path (incl. this thinking `stream: None` request):
-                // never opts into server-side fallback.
-                fallbacks: None,
-                output_config: prepared.output_config,
-            };
+            let native_request = prepared.into_native_request(None);
             let body = Self::serialize_request(&native_request)
                 .expect("NativeChatRequest should serialize to JSON");
             return stream::once(async move {
@@ -3855,20 +3860,7 @@ impl AnthropicModelProvider {
             );
         }
         let requested_model = prepared.model.clone();
-        let native_request = NativeChatRequest {
-            model: prepared.model,
-            max_tokens: prepared.max_tokens,
-            system: prepared.system,
-            messages: prepared.messages,
-            temperature: prepared.temperature,
-            tools: prepared.tools,
-            tool_choice: prepared.tool_choice,
-            stream: Some(true),
-            thinking: prepared.thinking,
-            // Streaming never opts into server-side fallback.
-            fallbacks: None,
-            output_config: prepared.output_config,
-        };
+        let native_request = prepared.into_native_request(Some(true));
         let body = match Self::serialize_request(&native_request) {
             Ok(body) => body,
             Err(error) => {
@@ -5333,6 +5325,65 @@ data: {\"type\":\"message_stop\"}\n\n";
             events.as_slice(),
             [Err(StreamError::ModelProvider(message))] if message.contains("credentials not set")
         ));
+    }
+
+    #[test]
+    fn prepared_stream_native_mapping_preserves_all_fields_for_both_stream_modes() {
+        for stream in [None, Some(true)] {
+            let prepared = PreparedStreamRequest {
+                model: "synthetic-model".to_string(),
+                max_tokens: 8192,
+                system: Some(SystemPrompt::String("synthetic system".to_string())),
+                messages: vec![NativeMessage {
+                    role: "user".to_string(),
+                    content: vec![NativeContentOut::Text {
+                        text: "synthetic message".to_string(),
+                        cache_control: Some(CacheControl::ephemeral()),
+                    }],
+                }],
+                temperature: Some(0.25),
+                tools: Some(vec![NativeToolSpec {
+                    name: "fixture_tool".to_string(),
+                    description: "Fixture tool".to_string(),
+                    input_schema: std::sync::Arc::new(serde_json::json!({"type":"object"})),
+                    cache_control: Some(CacheControl::ephemeral()),
+                }]),
+                tool_choice: Some(serde_json::json!({
+                    "type":"auto", "disable_parallel_tool_use":true
+                })),
+                thinking: Some(NativeThinkingConfig {
+                    kind: "enabled",
+                    budget_tokens: Some(4096),
+                    display: None,
+                    block_binding: None,
+                    implicit: false,
+                }),
+                output_config: Some(OutputConfig {
+                    effort: "high".to_string(),
+                }),
+                cache_ttl: CacheTtl::FiveMinutes,
+            };
+            let body = serde_json::to_value(prepared.into_native_request(stream)).unwrap();
+            let mut expected = serde_json::json!({
+                "model":"synthetic-model", "max_tokens":8192,
+                "system":"synthetic system",
+                "messages":[{"role":"user","content":[{
+                    "type":"text", "text":"synthetic message",
+                    "cache_control":{"type":"ephemeral"}
+                }]}],
+                "temperature":0.25,
+                "tools":[{"name":"fixture_tool", "description":"Fixture tool",
+                    "input_schema":{"type":"object"},
+                    "cache_control":{"type":"ephemeral"}}],
+                "tool_choice":{"type":"auto", "disable_parallel_tool_use":true},
+                "thinking":{"type":"enabled", "budget_tokens":4096},
+                "output_config":{"effort":"high"}
+            });
+            if let Some(stream) = stream {
+                expected["stream"] = serde_json::json!(stream);
+            }
+            assert_eq!(body, expected);
+        }
     }
 
     #[test]

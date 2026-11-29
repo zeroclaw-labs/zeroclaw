@@ -195,17 +195,7 @@ impl AuthService {
         let Some(profile_id) = select_profile_id(&data, &model_provider, profile_override) else {
             return Ok(None);
         };
-        let Some(profile) = data.profiles.remove(&profile_id) else {
-            return Ok(None);
-        };
-        if profile.model_provider != model_provider {
-            anyhow::bail!(
-                "Profile {profile_id} belongs to model_provider {}, not {}",
-                profile.model_provider,
-                model_provider
-            );
-        }
-        Ok(Some(profile))
+        take_profile_for_provider(&mut data, &profile_id, &model_provider)
     }
 
     /// Return the profile with this provider-local name exactly as written.
@@ -228,16 +218,10 @@ impl AuthService {
         }
         let profile_id = profile_id(&model_provider, profile_name);
         let mut data = self.store.load().await?;
-        let Some(profile) = data.profiles.remove(&profile_id) else {
+        let Some(profile) = take_profile_for_provider(&mut data, &profile_id, &model_provider)?
+        else {
             return Ok(None);
         };
-        if profile.model_provider != model_provider {
-            anyhow::bail!(
-                "Profile {profile_id} belongs to model_provider {}, not {}",
-                profile.model_provider,
-                model_provider
-            );
-        }
         if profile.profile_name != profile_name {
             anyhow::bail!(
                 "Profile {profile_id} records profile name {:?}, not {profile_name:?}; store the token again using the exact alias as the profile name",
@@ -738,6 +722,24 @@ fn resolve_requested_profile_id(model_provider: &str, requested: &str) -> String
     } else {
         profile_id(model_provider, requested)
     }
+}
+
+fn take_profile_for_provider(
+    data: &mut AuthProfilesData,
+    profile_id: &str,
+    model_provider: &str,
+) -> Result<Option<AuthProfile>> {
+    let Some(profile) = data.profiles.remove(profile_id) else {
+        return Ok(None);
+    };
+    if profile.model_provider != model_provider {
+        anyhow::bail!(
+            "Profile {profile_id} belongs to model_provider {}, not {}",
+            profile.model_provider,
+            model_provider
+        );
+    }
+    Ok(Some(profile))
 }
 
 pub fn select_profile_id(
@@ -2081,6 +2083,44 @@ mod tests {
             .await
             .expect_err("cross-provider profile lookup must fail closed");
         assert!(error.to_string().contains("belongs to model_provider"));
+    }
+
+    #[tokio::test]
+    async fn get_profile_readers_preserve_owner_error_before_name_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let raw = serde_json::json!({"profiles":{"anthropic:subscription":{
+            "model_provider":"openai-codex", "profile_name":"other", "kind":"token", "token":"synthetic-private-token"
+        }}});
+        std::fs::write(
+            temp.path().join("auth-profiles.json"),
+            serde_json::to_vec(&raw).unwrap(),
+        )
+        .unwrap();
+        let auth = AuthService::new(temp.path(), false);
+        let general = auth
+            .get_profile("anthropic", Some("subscription"))
+            .await
+            .unwrap_err();
+        let exact = auth
+            .get_profile_by_name("anthropic", "subscription")
+            .await
+            .unwrap_err();
+        let expected =
+            "Profile anthropic:subscription belongs to model_provider openai-codex, not anthropic";
+        assert_eq!(general.to_string(), expected);
+        assert_eq!(exact.to_string(), expected);
+        assert!(
+            auth.get_profile("anthropic", Some("absent"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            auth.get_profile_by_name("anthropic", "absent")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
