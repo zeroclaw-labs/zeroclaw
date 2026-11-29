@@ -1982,15 +1982,17 @@ pub(crate) fn schedule_tool(
 pub(crate) fn send_message_to_peer_tool(
     config: Arc<zeroclaw_config::schema::Config>,
     agent_alias: &str,
+    security: Arc<SecurityPolicy>,
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     execution_capability: Option<AgentExecutionCapability>,
     caller_ceiling: Option<caller_ceiling::CallerCeiling>,
     binding: Option<&crate::composition::BoundCapabilities>,
 ) -> Arc<dyn Tool> {
-    let tool = SendMessageToPeerTool::new_with_live_config_and_capability(
+    let tool = SendMessageToPeerTool::new_with_live_config_security_and_capability(
         config,
         agent_alias.to_string(),
         live_config,
+        security,
         execution_capability,
     )
     .with_caller_ceiling(caller_ceiling);

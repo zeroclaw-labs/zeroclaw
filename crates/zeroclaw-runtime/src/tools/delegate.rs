@@ -6091,6 +6091,9 @@ impl DelegateTool {
                         Box::new(ToolArcRef::new(crate::tools::send_message_to_peer_tool(
                             Arc::clone(root_config),
                             agent_name,
+                            // The target's own policy, as for `spawn_subagent`
+                            // below: the relay is checked against it.
+                            Arc::clone(&target_policy),
                             self.live_config.clone(),
                             // The caller's lifecycle authority, so the relayed
                             // turn is admitted against the recipient exactly as
