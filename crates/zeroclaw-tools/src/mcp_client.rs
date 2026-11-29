@@ -417,8 +417,8 @@ impl McpServer {
         self.inner.lock().await.capabilities.clone()
     }
 
-    /// Health-check the underlying transport without sending a real request.
-    /// Returns `true` when the transport is alive, `false` otherwise.
+    /// Check whether this connection can accept requests without sending one.
+    /// Returns `false` if the transport is dead or a failed recovery poisoned it.
     ///
     /// This reads transport-owned atomic connection state and does not acquire
     /// the async server metadata lock.

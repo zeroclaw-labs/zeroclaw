@@ -1270,12 +1270,15 @@ impl SharedMcpTransportConn for HttpTransport {
         req = self.apply_session_header(req);
         lifecycle.mark_outcome_unknown(epoch_guard.epoch());
         let resp = req.send().await.map_err(|error| {
-            if error.is_connect() {
+            let connect_failed = error.is_connect();
+            let error = anyhow::Error::new(error);
+            let error = if connect_failed {
                 lifecycle.mark_connect_failed();
-                return anyhow::Error::new(McpTransportError::TransportClosed)
-                    .context("HTTP request to MCP server failed");
-            }
-            anyhow::Error::new(error).context("HTTP request to MCP server failed")
+                error.context(McpTransportError::TransportClosed)
+            } else {
+                error
+            };
+            error.context("HTTP request to MCP server failed")
         })?;
         drop(epoch_guard);
 
@@ -2082,12 +2085,15 @@ impl SharedMcpTransportConn for SseTransport {
 
         lifecycle.mark_outcome_unknown(epoch_guard.epoch());
         let resp = req.send().await.map_err(|error| {
-            if error.is_connect() {
+            let connect_failed = error.is_connect();
+            let error = anyhow::Error::new(error.without_url());
+            let error = if connect_failed {
                 lifecycle.mark_connect_failed();
-                return anyhow::Error::new(McpTransportError::TransportClosed)
-                    .context("SSE POST to MCP server failed");
-            }
-            anyhow::Error::new(error.without_url()).context("SSE POST to MCP server failed")
+                error.context(McpTransportError::TransportClosed)
+            } else {
+                error
+            };
+            error.context("SSE POST to MCP server failed")
         })?;
         let status = resp.status();
         let mut got_direct = None;
@@ -4530,6 +4536,42 @@ data: /messages\n\n",
         );
         server.await.unwrap();
         transport.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_connect_failure_is_pre_write_and_retains_its_cause() {
+        // A bound, non-listening socket reserves a unique port and refuses connects.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let config = McpServerConfig {
+            name: "refused".into(),
+            transport: McpTransport::Http,
+            url: Some(format!("http://{}/mcp", socket.local_addr().unwrap())),
+            ..Default::default()
+        };
+        let transport = HttpTransport::new(&config).unwrap();
+        let request = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
+        let lifecycle = McpRequestLifecycle::uncoordinated(3);
+
+        let error = SharedMcpTransportConn::send_and_recv(&transport, &request, &lifecycle)
+            .await
+            .expect_err("a refused connection must fail");
+
+        assert!(
+            matches!(
+                error.downcast_ref::<McpTransportError>(),
+                Some(McpTransportError::TransportClosed)
+            ),
+            "{error:#}"
+        );
+        assert!(
+            error.chain().any(|cause| cause
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_connect)),
+            "{error:#}"
+        );
+        assert_eq!(lifecycle.pre_write_epoch(), Some(3));
+        assert!(lifecycle.outcome_unknown_epoch().is_none());
     }
 
     #[tokio::test]
