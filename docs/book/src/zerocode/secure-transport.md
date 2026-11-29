@@ -898,9 +898,11 @@ rather than half-migrated, and the error names the file. No operator action is
 required, and enrolled devices do not need to re-enroll.
 
 Schema version 3 adds the `refresh_grants` table, which holds device sign-in
-refresh tokens encrypted with the secrets key. A daemon older than the ledger it
-opens refuses to start rather than misread it. To go back to a release that
-expects schema version 2, stop the daemon and run:
+refresh tokens encrypted with the secrets key. Schema version 4 adds the
+attempt state on that table: a grant identity, a version, an in-flight marker,
+and an uncertain flag. A daemon older than the ledger it opens refuses to start
+rather than misread it. To go back to a release that expects schema version 2,
+stop the daemon and run:
 
 ```bash
 sqlite3 <data_dir>/tls/ledger.db \
