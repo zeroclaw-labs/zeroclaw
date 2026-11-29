@@ -52,17 +52,26 @@ struct LoadedPlugin {
 #[derive(Clone)]
 pub struct AdmittedComponent {
     bytes: Arc<[u8]>,
-    #[cfg(all(feature = "plugins-wasmtime", not(feature = "plugins-wasm-cranelift")))]
+    #[cfg(all(
+        feature = "plugins-wasmtime",
+        any(test, not(feature = "plugins-wasm-cranelift"))
+    ))]
     trusted_native_builder: bool,
 }
 
 impl AdmittedComponent {
     fn new(bytes: Vec<u8>, trusted_native_builder: bool) -> Self {
-        #[cfg(not(all(feature = "plugins-wasmtime", not(feature = "plugins-wasm-cranelift"))))]
+        #[cfg(not(all(
+            feature = "plugins-wasmtime",
+            any(test, not(feature = "plugins-wasm-cranelift"))
+        )))]
         let _ = trusted_native_builder;
         Self {
             bytes: Arc::from(bytes),
-            #[cfg(all(feature = "plugins-wasmtime", not(feature = "plugins-wasm-cranelift")))]
+            #[cfg(all(
+                feature = "plugins-wasmtime",
+                any(test, not(feature = "plugins-wasm-cranelift"))
+            ))]
             trusted_native_builder,
         }
     }
@@ -76,7 +85,10 @@ impl AdmittedComponent {
     /// ordinary plugin publisher keys) and matched the signed `wasm_sha256`
     /// digest — establishing Wasmtime compiler provenance before native
     /// `Component::deserialize`.
-    #[cfg(all(feature = "plugins-wasmtime", not(feature = "plugins-wasm-cranelift")))]
+    #[cfg(all(
+        feature = "plugins-wasmtime",
+        any(test, not(feature = "plugins-wasm-cranelift"))
+    ))]
     pub(crate) fn has_trusted_native_builder_provenance(&self) -> bool {
         self.trusted_native_builder
     }
