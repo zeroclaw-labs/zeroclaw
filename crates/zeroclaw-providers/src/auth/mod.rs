@@ -1188,7 +1188,13 @@ impl AuthProviderFlow for OpenaiCodexFlow {
                             .await?;
                     let account_id = crate::auth::openai_oauth::extract_account_id_from_jwt(
                         &token_set.access_token,
-                    );
+                    )
+                    .or_else(|| {
+                        token_set
+                            .id_token
+                            .as_deref()
+                            .and_then(crate::auth::openai_oauth::extract_account_id_from_jwt)
+                    });
                     ctx.auth_service
                         .store_openai_tokens(profile, token_set, account_id, true)
                         .await?;
@@ -1240,7 +1246,13 @@ impl AuthProviderFlow for OpenaiCodexFlow {
         let token_set =
             crate::auth::openai_oauth::exchange_code_for_tokens(ctx.client, &code, &pkce).await?;
         let account_id =
-            crate::auth::openai_oauth::extract_account_id_from_jwt(&token_set.access_token);
+            crate::auth::openai_oauth::extract_account_id_from_jwt(&token_set.access_token)
+                .or_else(|| {
+                    token_set
+                        .id_token
+                        .as_deref()
+                        .and_then(crate::auth::openai_oauth::extract_account_id_from_jwt)
+                });
         ctx.auth_service
             .store_openai_tokens(profile, token_set, account_id, true)
             .await?;
@@ -1297,7 +1309,13 @@ impl AuthProviderFlow for OpenaiCodexFlow {
         let token_set =
             crate::auth::openai_oauth::exchange_code_for_tokens(ctx.client, &code, &pkce).await?;
         let account_id =
-            crate::auth::openai_oauth::extract_account_id_from_jwt(&token_set.access_token);
+            crate::auth::openai_oauth::extract_account_id_from_jwt(&token_set.access_token)
+                .or_else(|| {
+                    token_set
+                        .id_token
+                        .as_deref()
+                        .and_then(crate::auth::openai_oauth::extract_account_id_from_jwt)
+                });
         ctx.auth_service
             .store_openai_tokens(profile, token_set, account_id, true)
             .await?;
