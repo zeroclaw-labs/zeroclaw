@@ -1036,7 +1036,7 @@ MIIEowIBAAKCAQEA0ZPr5JeyVDonXsKhfq...
     #[test]
     fn low_sensitivity_raises_entropy_threshold() {
         let detector = LeakDetector::with_sensitivity(0.3);
-        // At low sensitivity (0.3) the entropy threshold is higher (4.75 - 0.3*1.25 = 4.375).
+        // At low sensitivity (0.3) the entropy threshold is higher (5.25 - 0.3*1.25 = 4.875).
         // A repetitive mixed token has low entropy and should not be flagged.
         let content = "token found: ab12ab12ab12ab12ab12ab12ab12ab12";
         let result = detector.scan(content);

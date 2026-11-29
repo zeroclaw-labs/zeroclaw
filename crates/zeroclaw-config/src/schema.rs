@@ -20935,7 +20935,9 @@ pub struct OtpConfig {
     #[serde(default = "default_otp_token_ttl_secs")]
     pub token_ttl_secs: u64,
 
-    /// Reuse window for recently validated OTP codes.
+    /// Minimum in-memory replay-rejection window (in seconds) for recently used
+    /// OTP codes. Retained under the legacy field name for config compatibility;
+    /// each TOTP code is strictly one-time use per validator instance.
     #[serde(default = "default_otp_cache_valid_secs")]
     pub cache_valid_secs: u64,
 
