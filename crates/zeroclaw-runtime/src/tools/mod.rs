@@ -2748,6 +2748,7 @@ fn all_tools_with_runtime_on_thread(
                 root_config.config_path.clone(),
                 root_config.secrets.encrypt,
             )
+            .with_codex_config(&root_config.web_search)
             .with_serply_api_key_override(serply_api_key_override(root_config))
             .with_searxng_tls_ca_cert_path(root_config.web_search.searxng_tls_ca_cert_path.clone())
             // The loader applies `ZEROCLAW_web_search__keenable_api_key` in
