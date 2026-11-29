@@ -131,29 +131,18 @@ pub fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     s.floor_char_boundary(max_bytes)
 }
 
-#[cfg(any(
-    test,
-    feature = "channel-qq",
-    feature = "channel-telegram",
-    feature = "channel-wechat"
-))]
+#[cfg(any(test, feature = "channel-qq", feature = "channel-telegram"))]
 pub(crate) struct OpenedWorkspaceAttachment {
     pub file_name: String,
     pub bytes: Vec<u8>,
 }
 
 /// Open a local attachment strictly relative to `workspace_dir` using a
-/// capability-scoped `cap_std::fs::Dir` handle, verify it is a regular file on
-/// the opened handle, and read its bytes directly from that handle while
-/// enforcing `max_bytes`. Keeps validation and reading bound to the same open
-/// inode so a concurrent workspace swap/symlink change cannot escape or exceed
-/// the size cap.
-#[cfg(any(
-    test,
-    feature = "channel-qq",
-    feature = "channel-telegram",
-    feature = "channel-wechat"
-))]
+/// capability-scoped `cap_std::fs::Dir` handle, verify it is a regular file
+/// before and after opening (preventing FIFO blocking and TOCTOU swaps below
+/// the workspace root), and read its bytes directly from that handle while
+/// enforcing `max_bytes`.
+#[cfg(any(test, feature = "channel-qq", feature = "channel-telegram"))]
 pub(crate) fn read_workspace_attachment_limited(
     workspace_dir: Option<&std::path::Path>,
     raw_target: &str,
@@ -184,6 +173,7 @@ pub(crate) fn read_workspace_attachment_limited(
             "workspace directory is not configured; cannot send local attachment path",
         )
     })?;
+    let workspace_norm = normalize_lexical(workspace_dir);
     let workspace_canon = std::fs::canonicalize(workspace_dir).with_context(|| {
         format!(
             "workspace_dir {} could not be canonicalized",
@@ -201,31 +191,74 @@ pub(crate) fn read_workspace_attachment_limited(
     let target = raw_target.trim();
     let target = target.strip_prefix("file://").unwrap_or(target);
 
-    let candidate_abs = if let Some(rel) = target.strip_prefix("/workspace/") {
-        normalize_lexical(&workspace_canon.join(rel))
+    let rel_path: PathBuf = if let Some(rel) = target.strip_prefix("/workspace/") {
+        let candidate = normalize_lexical(&workspace_canon.join(rel));
+        candidate
+            .strip_prefix(&workspace_canon)
+            .map(Path::to_path_buf)
+            .map_err(|_| {
+                anyhow::Error::msg(format!(
+                    "attachment path {raw_target} resolves outside workspace {}",
+                    workspace_canon.display()
+                ))
+            })?
     } else {
         let raw_path = Path::new(target);
         if raw_path.is_absolute() {
-            normalize_lexical(raw_path)
+            // Try matching against both the canonical workspace prefix and the
+            // lexically normalized configured workspace prefix so symlinked
+            // workspaces (e.g. macOS `/var` -> `/private/var`, bind mounts) and
+            // Windows `\\?\C:\...` vs `C:\...` paths resolve cleanly before
+            // `cap-std` enforces strict handle confinement.
+            let norm_abs = normalize_lexical(raw_path);
+            norm_abs
+                .strip_prefix(&workspace_canon)
+                .or_else(|_| norm_abs.strip_prefix(&workspace_norm))
+                .map(Path::to_path_buf)
+                .or_else(|_| {
+                    let canon = std::fs::canonicalize(&norm_abs)?;
+                    canon
+                        .strip_prefix(&workspace_canon)
+                        .map(Path::to_path_buf)
+                        .map_err(anyhow::Error::from)
+                })
+                .map_err(|_| {
+                    anyhow::Error::msg(format!(
+                        "attachment path {raw_target} resolves outside workspace {}",
+                        workspace_canon.display()
+                    ))
+                })?
         } else {
-            normalize_lexical(&workspace_canon.join(raw_path))
+            let candidate = normalize_lexical(&workspace_canon.join(raw_path));
+            candidate
+                .strip_prefix(&workspace_canon)
+                .map(Path::to_path_buf)
+                .map_err(|_| {
+                    anyhow::Error::msg(format!(
+                        "attachment path {raw_target} resolves outside workspace {}",
+                        workspace_canon.display()
+                    ))
+                })?
         }
     };
 
-    let rel_path = candidate_abs.strip_prefix(&workspace_canon).map_err(|_| {
-        anyhow::Error::msg(format!(
-            "attachment path {raw_target} resolves outside workspace {}",
-            workspace_canon.display()
-        ))
-    })?;
     if rel_path.as_os_str().is_empty() {
         anyhow::bail!("attachment path is not a regular file: {raw_target}");
     }
 
+    // Check file type through the confined handle BEFORE `open()` so a FIFO or
+    // special device inside the workspace cannot block the worker thread.
+    let pre_meta = root_dir.metadata(&rel_path).with_context(|| {
+        format!("attachment path {raw_target} cannot be accessed within workspace")
+    })?;
+    if !pre_meta.is_file() {
+        anyhow::bail!("attachment path is not a regular file: {raw_target}");
+    }
+
     // Open strictly through the capability-scoped Dir handle (`cap-std` rejects
-    // symlinks or traversals escaping `root_dir`), then verify metadata and read
-    // bounded bytes directly from that exact file handle.
-    let file = root_dir.open(rel_path).with_context(|| {
+    // symlinks or traversals escaping `root_dir`), then re-verify metadata and
+    // read bounded bytes directly from that exact file handle.
+    let file = root_dir.open(&rel_path).with_context(|| {
         format!("attachment path {raw_target} cannot be opened within workspace")
     })?;
     let metadata = file
@@ -1966,6 +1999,37 @@ mod tests {
             std::fs::remove_file(&swapped).unwrap();
             std::os::unix::fs::symlink(&outside, &swapped).unwrap();
             assert!(read_workspace_attachment_limited(Some(&ws), "swap.txt", 64).is_err());
+
+            // Non-canonical (symlinked) workspace_dir still accepts absolute paths
+            // spelled with either the symlinked or canonical workspace prefix.
+            let ws_alias = root.path().join("ws-symlink");
+            std::os::unix::fs::symlink(&ws, &ws_alias).unwrap();
+            let aliased_abs = ws_alias.join("sub/report.txt");
+            assert_eq!(
+                read_workspace_attachment_limited(
+                    Some(&ws_alias),
+                    aliased_abs.to_str().unwrap(),
+                    64
+                )
+                .unwrap()
+                .bytes,
+                b"hello"
+            );
+            assert_eq!(
+                read_workspace_attachment_limited(Some(&ws_alias), inside.to_str().unwrap(), 64)
+                    .unwrap()
+                    .bytes,
+                b"hello"
+            );
+
+            // FIFO inside workspace must fail promptly as non-regular-file without blocking.
+            let fifo = ws.join("pipe.fifo");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo should exist on unix");
+            assert!(status.success());
+            assert!(read_workspace_attachment_limited(Some(&ws), "pipe.fifo", 64).is_err());
         }
     }
 }

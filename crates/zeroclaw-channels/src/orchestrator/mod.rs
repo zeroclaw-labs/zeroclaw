@@ -13583,12 +13583,15 @@ fn build_channel_by_id(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("qq", &alias))
             };
-            Ok(Arc::new(QQChannel::new(
-                qq.app_id.clone(),
-                qq.app_secret.clone(),
-                alias,
-                peer_resolver,
-            )))
+            Ok(Arc::new(
+                QQChannel::new(
+                    qq.app_id.clone(),
+                    qq.app_secret.clone(),
+                    alias,
+                    peer_resolver,
+                )
+                .with_workspace_dir(one_shot_channel_workspace_dir(&config, "qq", "default")),
+            ))
         }
         #[cfg(not(feature = "channel-qq"))]
         "qq" => {
@@ -18102,7 +18105,8 @@ pub async fn deliver_announcement(
             let ch =
                 TelegramChannel::new(tg.bot_token.clone(), alias, peer_resolver, tg.mention_only)
                     .with_api_base(tg.api_base_url.clone())
-                    .with_rich_messages(tg.rich_messages);
+                    .with_rich_messages(tg.rich_messages)
+                    .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
         }
         #[cfg(not(feature = "channel-telegram"))]
@@ -18229,7 +18233,8 @@ pub async fn deliver_announcement(
                 alias,
                 peer_resolver,
             )
-            .with_proxy_url(qq.proxy_url.clone());
+            .with_proxy_url(qq.proxy_url.clone())
+            .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
         }
         #[cfg(not(feature = "channel-qq"))]
@@ -58256,6 +58261,65 @@ Done."#;
         assert!(
             msg.contains("[channels.qq.qq] not configured"),
             "qq.qq must report the real config table; got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "channel-telegram")]
+    async fn deliver_announcement_telegram_sends_workspace_attachment() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received_req = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let req_sink = Arc::clone(&received_req);
+        let server = zeroclaw_spawn::spawn!(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                *req_sink.lock().await = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"ok\":true,\"result\":{}}";
+                let _ = stream.write_all(resp).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: data_dir.clone(),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        config.channels.telegram.insert(
+            "default".to_string(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled: true,
+                bot_token: "123:test-token".to_string(),
+                api_base_url: format!("http://{addr}"),
+                ..Default::default()
+            },
+        );
+        let ws = config.channel_workspace_dir("telegram.default");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), b"report-body").unwrap();
+
+        deliver_announcement(
+            &config,
+            "telegram.default",
+            "42",
+            None,
+            "[DOCUMENT:note.txt]",
+        )
+        .await
+        .expect("deliver_announcement must wire workspace_dir for Telegram attachments");
+
+        server.abort();
+        let req = received_req.lock().await;
+        assert!(
+            req.contains("sendDocument") && req.contains("report-body"),
+            "expected multipart sendDocument upload with workspace attachment bytes, got: {req}"
         );
     }
 
