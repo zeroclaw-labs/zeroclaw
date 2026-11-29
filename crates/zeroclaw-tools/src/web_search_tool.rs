@@ -218,6 +218,8 @@ impl SerplyConfigParseFailure {
 pub struct WebSearchTool {
     /// ModelProvider selector as configured by user. Routed via model_provider aliases at runtime.
     model_provider: String,
+    codex_model: Option<String>,
+    codex_auth_profile: Option<String>,
     /// Boot-time key snapshot (may be `None` if not yet configured at startup).
     boot_brave_api_key: Option<String>,
     /// Boot-time Tavily key snapshot.
@@ -266,6 +268,8 @@ impl WebSearchTool {
     ) -> Self {
         Self {
             model_provider: model_provider.trim().to_lowercase(),
+            codex_model: None,
+            codex_auth_profile: None,
             boot_brave_api_key: brave_api_key,
             boot_tavily_api_key: None,
             boot_jina_api_key: jina_api_key,
@@ -337,6 +341,8 @@ impl WebSearchTool {
     ) -> Self {
         Self {
             model_provider: model_provider.trim().to_lowercase(),
+            codex_model: None,
+            codex_auth_profile: None,
             boot_brave_api_key: brave_api_key,
             boot_tavily_api_key: tavily_api_key,
             boot_jina_api_key: jina_api_key,
@@ -405,6 +411,53 @@ impl WebSearchTool {
         self.firecrawl_api_key_override =
             override_key.map(|key| key.filter(|value| !value.is_empty()));
         self
+    }
+
+    pub fn with_codex_config(mut self, config: &zeroclaw_config::schema::WebSearchConfig) -> Self {
+        self.codex_model = config.codex_model.clone();
+        self.codex_auth_profile = config.codex_auth_profile.clone();
+        self
+    }
+
+    async fn search_codex(&self, query: &str) -> anyhow::Result<String> {
+        use zeroclaw_providers::{
+            ModelProviderRuntimeOptions, openai_codex::OpenAiCodexModelProvider,
+        };
+        let model = self
+            .codex_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Codex search requires [web_search] codex_model"))?;
+        let profile = self
+            .codex_auth_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Codex search requires [web_search] codex_auth_profile")
+            })?;
+        let dir = self
+            .config_path
+            .parent()
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| anyhow::anyhow!("Codex search requires the configured auth store"))?;
+        let options = ModelProviderRuntimeOptions {
+            auth_profile_override: Some(profile.to_owned()),
+            zeroclaw_dir: Some(dir.to_owned()),
+            secrets_encrypt: self.secrets_encrypt,
+            ..Default::default()
+        };
+        let provider = OpenAiCodexModelProvider::new("web_search", &options, None)?;
+        let result = provider
+            .search_web(
+                model,
+                query,
+                self.max_results,
+                Duration::from_secs(self.timeout_secs),
+            )
+            .await?;
+        Ok(serde_json::to_string(&result)?)
     }
 
     /// Resolve the Brave API key, preferring the boot-time value but falling
@@ -2702,7 +2755,7 @@ impl Tool for WebSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search the web for information. Returns relevant search results with titles, URLs, and descriptions. Use this to find current information, news, or research topics."
+        "Search the web for information. Returns search results, or a cited answer and source URLs with the Codex backend. Use this to find current information, news, or research topics."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -2755,6 +2808,7 @@ impl Tool for WebSearchTool {
 
         let result = match resolution.route {
             WebSearchProviderRoute::DuckDuckGo => self.search_duckduckgo(query).await?,
+            WebSearchProviderRoute::Codex => self.search_codex(query).await?,
             WebSearchProviderRoute::Brave => self.search_brave(query).await?,
             WebSearchProviderRoute::Tavily => self.search_tavily(query).await?,
             WebSearchProviderRoute::SearXNG => self.search_searxng(query).await?,
@@ -2778,6 +2832,40 @@ impl Tool for WebSearchTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn codex_backend_requires_explicit_model_and_auth_store_without_fallback() {
+        let tool = WebSearchTool::new(" CODEX ".to_owned(), None, None, 3, 10);
+        let q = json!({"query":"RFC 9110"});
+        assert!(
+            tool.execute(q.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("codex_model")
+        );
+        let mut config = zeroclaw_config::schema::WebSearchConfig {
+            codex_model: Some("model".into()),
+            ..Default::default()
+        };
+        let tool = tool.with_codex_config(&config);
+        assert!(
+            tool.execute(q.clone())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("codex_auth_profile")
+        );
+        config.codex_auth_profile = Some("research".into());
+        let tool = tool.with_codex_config(&config);
+        assert!(
+            tool.execute(q)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("auth store")
+        );
+    }
 
     #[test]
     fn test_tool_name() {
@@ -3552,6 +3640,8 @@ mod tests {
     fn test_resolve_searxng_instance_url_from_boot() {
         let tool = WebSearchTool {
             model_provider: "searxng".into(),
+            codex_model: None,
+            codex_auth_profile: None,
             boot_brave_api_key: None,
             boot_tavily_api_key: None,
             boot_jina_api_key: None,

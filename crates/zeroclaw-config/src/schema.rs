@@ -9759,9 +9759,15 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), or "firecrawl" (requires API key)
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), "firecrawl" (requires API key), or "codex" (subscription-backed cited answer; requires codex_model and codex_auth_profile)
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
+    /// Subscription model to use only for the explicit "codex" search backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_model: Option<String>,
+    /// Explicit native Codex OAuth profile to charge for search. Does not switch the chat's account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_auth_profile: Option<String>,
     /// Brave Search API key (required if search_provider is "brave")
     #[serde(default)]
     #[secret]
@@ -9838,6 +9844,8 @@ impl Default for WebSearchConfig {
         Self {
             enabled: true,
             search_provider: default_web_search_provider(),
+            codex_model: None,
+            codex_auth_profile: None,
             brave_api_key: None,
             tavily_api_key: None,
             jina_api_key: None,

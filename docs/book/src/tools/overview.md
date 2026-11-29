@@ -160,6 +160,20 @@ where they may be retained and used to train Parallel's models under its
 links and excerpts. Anonymous access is rate limited and requires no API key or
 MCP bundle. The built-in tool calls only `web_search`.
 
+### Codex subscription search (experimental)
+
+Any main model can use `web_search_tool` to ask Codex for a cited answer:
+
+```toml
+[web_search]
+search_provider = "codex"
+codex_model = "gpt-6.2-astra" # Choose a hosted-search model available on your account.
+codex_auth_profile = "research" # Existing ZeroClaw OAuth profile, not a provider alias.
+timeout_secs = 60
+```
+
+Each tool call sends the explicit query (not chat history, workspace files, or other tools) to the native ChatGPT Codex endpoint. It reads only the named ZeroClaw Codex OAuth profile, never switches the active profile, and uses neither a CLI subprocess nor a custom gateway. The CLI and WebUI quota checks still report their own selected account, not the last search account. The lookup does not refresh an expired token. One approved, rate-limited tool invocation makes one subscription request; OpenAI may perform multiple searches within it. The reply is JSON text: `answer`, URL `citations`, and `additional_sources` (consulted URLs, not necessarily cited). `max_results` limits the combined source list, not upstream searches. No snippets or rankings are inferred. Missing auth, timeout, or missing evidence of a completed cited search is an error, not a fallback. Restore your previous `search_provider` to switch back.
+
 ### AnySearch provider
 
 AnySearch is an explicit, opt-in backend for `web_search_tool`:
