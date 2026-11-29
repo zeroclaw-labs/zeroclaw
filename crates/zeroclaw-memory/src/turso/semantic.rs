@@ -323,6 +323,7 @@ mod tests {
     use super::*;
     use crate::{Memory, MemoryCategory::Core, traits::PrincipalScope};
     use std::path::Path;
+    use zeroclaw_config::schema::TursoJournalMode;
     struct Fixture;
     #[async_trait::async_trait]
     impl EmbeddingProvider for Fixture {
@@ -346,7 +347,10 @@ mod tests {
         }
     }
     fn db(path: &Path) -> TursoMemory {
-        let mut m = TursoMemory::new(path);
+        db_with_journal(path, TursoJournalMode::Mvcc)
+    }
+    fn db_with_journal(path: &Path, journal: TursoJournalMode) -> TursoMemory {
+        let mut m = TursoMemory::new(path, journal);
         m.search = Some(Search {
             provider: Arc::new(Fixture),
             endpoint: "fixture".into(),
@@ -506,7 +510,7 @@ mod tests {
     async fn incompatible_preview_modes_and_identities_do_not_adopt_the_store() -> Result<()> {
         let dir = tempfile::tempdir()?;
         {
-            let lexical = TursoMemory::new(dir.path());
+            let lexical = TursoMemory::new(dir.path(), TursoJournalMode::Mvcc);
             lexical.count().await?;
         }
         assert!(db(dir.path()).count().await.is_err());
@@ -515,7 +519,12 @@ mod tests {
             let semantic = db(dir.path());
             semantic.store("n", "pilot vessel", Core, None).await?;
         }
-        assert!(TursoMemory::new(dir.path()).count().await.is_err());
+        assert!(
+            TursoMemory::new(dir.path(), TursoJournalMode::Mvcc)
+                .count()
+                .await
+                .is_err()
+        );
         let mut wrong = db(dir.path());
         wrong.search.as_mut().unwrap().endpoint = "different".into();
         assert!(wrong.count().await.is_err());
@@ -598,9 +607,15 @@ mod tests {
     }
     #[tokio::test]
     async fn repair_cancellation_then_resume_does_not_attach_a_stale_vector() -> Result<()> {
+        for journal in [TursoJournalMode::Mvcc, TursoJournalMode::Wal] {
+            check_repair_cancellation(journal).await?;
+        }
+        Ok(())
+    }
+    async fn check_repair_cancellation(journal: TursoJournalMode) -> Result<()> {
         use tokio::time::{Duration, timeout};
         let dir = tempfile::tempdir()?;
-        let mut m = db(dir.path());
+        let mut m = db_with_journal(dir.path(), journal);
         for (key, text) in [
             ("first", "mariner"),
             ("edit", "pilot vessel"),
@@ -637,7 +652,7 @@ mod tests {
             assert!(!pending_job.is_closed());
         } // cancel by dropping the in-flight repair while the second job is waiting
         drop(m);
-        let m = db(dir.path());
+        let m = db_with_journal(dir.path(), journal);
         assert_eq!(m.reindex().await?, 2);
         assert_eq!(m.reindex().await?, 0);
         assert_eq!(m.get("edit").await?.unwrap().id, edit);
