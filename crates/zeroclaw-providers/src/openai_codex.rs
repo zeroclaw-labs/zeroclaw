@@ -44,6 +44,7 @@ pub struct OpenAiCodexModelProvider {
     /// pass on the same rules the runtime already applied instead of silently
     /// reverting to defaults and re-trimming an accepted history.
     multimodal: zeroclaw_config::schema::MultimodalConfig,
+    nat64_prefixes: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -149,6 +150,7 @@ impl OpenAiCodexModelProvider {
             gateway_api_key: gateway_api_key.map(ToString::to_string),
             reasoning_effort: options.reasoning_effort.clone(),
             multimodal: options.multimodal.clone(),
+            nat64_prefixes: options.nat64_prefixes.clone(),
         })
     }
 
@@ -1586,8 +1588,11 @@ impl ModelProvider for OpenAiCodexModelProvider {
 
         // Normalize images: convert file paths to data URIs, under the
         // configured policy rather than defaults.
-        let prepared =
-            crate::multimodal::prepare_messages_for_provider(&messages, &self.multimodal).await?;
+        let prepared = crate::multimodal::prepare_messages_for_provider(
+            &messages,
+            crate::multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
+        )
+        .await?;
 
         let (instructions, input) = build_responses_input(&prepared.messages, model);
         self.send_responses_request(input, instructions, None, model)
@@ -1603,8 +1608,11 @@ impl ModelProvider for OpenAiCodexModelProvider {
     ) -> anyhow::Result<String> {
         // Normalize image markers: convert file paths to data URIs, under the
         // configured policy rather than defaults.
-        let prepared =
-            crate::multimodal::prepare_messages_for_provider(messages, &self.multimodal).await?;
+        let prepared = crate::multimodal::prepare_messages_for_provider(
+            messages,
+            crate::multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
+        )
+        .await?;
 
         let (instructions, input) = build_responses_input(&prepared.messages, model);
         self.send_responses_request(input, instructions, None, model)
@@ -1618,9 +1626,11 @@ impl ModelProvider for OpenAiCodexModelProvider {
         model: &str,
         _temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
-        let prepared =
-            crate::multimodal::prepare_messages_for_provider(request.messages, &self.multimodal)
-                .await?;
+        let prepared = crate::multimodal::prepare_messages_for_provider(
+            request.messages,
+            crate::multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
+        )
+        .await?;
         let (instructions, input) = build_responses_input(&prepared.messages, model);
         let response = self
             .send_responses_request(input, instructions, convert_tools(request.tools), model)
@@ -1663,7 +1673,10 @@ impl ModelProvider for OpenAiCodexModelProvider {
         let handle = ::zeroclaw_spawn::spawn!(async move {
             let prepared = match crate::multimodal::prepare_messages_for_provider(
                 &messages,
-                &provider.multimodal,
+                crate::multimodal::ImagePreparationPolicy::new(
+                    &provider.multimodal,
+                    &provider.nat64_prefixes,
+                ),
             )
             .await
             {

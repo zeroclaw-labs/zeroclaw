@@ -164,6 +164,20 @@ impl LinkedInClient {
         )
     }
 
+    fn validate_upload_ips(
+        host: &str,
+        ips: &[std::net::IpAddr],
+        config: Option<&zeroclaw_config::live::LiveConfigHandle>,
+    ) -> anyhow::Result<()> {
+        let config = config.map(|handle| handle.read());
+        let raw = config
+            .as_ref()
+            .map_or(&[][..], |c| c.security.nat64_prefixes.as_slice());
+        let prefixes =
+            zeroclaw_infra::net_guard::parse_nat64_prefixes(raw, "security.nat64_prefixes")?;
+        zeroclaw_infra::net_guard::validate_resolved_ips_are_public(host, ips, &prefixes)
+    }
+
     fn build_pinned_upload_client(
         upload_url: &str,
         upload_host: &str,
@@ -630,6 +644,17 @@ impl LinkedInClient {
         token: &str,
         person_id: &str,
     ) -> anyhow::Result<String> {
+        self.upload_image_with_policy(image_bytes, token, person_id, None)
+            .await
+    }
+
+    pub(crate) async fn upload_image_with_policy(
+        &self,
+        image_bytes: &[u8],
+        token: &str,
+        person_id: &str,
+        config: Option<&zeroclaw_config::live::LiveConfigHandle>,
+    ) -> anyhow::Result<String> {
         let owner_urn = format!("urn:li:person:{person_id}");
 
         // Step 1: Register upload
@@ -722,8 +747,8 @@ impl LinkedInClient {
         }
         let upload_ips: Vec<std::net::IpAddr> =
             upload_addrs.iter().map(std::net::SocketAddr::ip).collect();
-        zeroclaw_infra::net_guard::validate_resolved_ips_are_public(upload_host, &upload_ips, &[])
-            .context("LinkedIn uploadUrl resolved to a non-public address")?;
+        Self::validate_upload_ips(upload_host, &upload_ips, config)
+            .context("LinkedIn uploadUrl destination policy rejected the address")?;
 
         let proxy_config = zeroclaw_config::schema::runtime_proxy_config();
         let client = Self::build_pinned_upload_client(
@@ -1925,6 +1950,20 @@ mod tests {
         assert_eq!(config.providers[3], "flux");
         assert!(config.fallback_card);
         assert!(!config.enabled);
+    }
+
+    #[test]
+    fn linkedin_upload_uses_installed_nat64_policy() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        let host = "media.example";
+        let ips = ["2001:67c:2b0:db32::c000:201".parse().unwrap()];
+        assert!(LinkedInClient::validate_upload_ips(host, &ips, None).is_ok());
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let handle = live.handle();
+        assert!(LinkedInClient::validate_upload_ips(host, &ips, Some(&handle)).is_ok());
+        config.security.nat64_prefixes = vec!["2001:67c:2b0:db32::/96".into()];
+        live.publish(live.next_revision().unwrap(), config).unwrap();
+        assert!(LinkedInClient::validate_upload_ips(host, &ips, Some(&handle)).is_err());
     }
 
     #[test]
