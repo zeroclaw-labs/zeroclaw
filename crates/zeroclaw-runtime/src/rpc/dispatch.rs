@@ -11408,6 +11408,14 @@ impl RpcDispatcher {
                 )
             });
 
+        // A channel instance delete carries the `allowed_channels` grants that
+        // name it along, as the gateway's config route and the RPC rename do:
+        // a plain delete would leave a dangling selector that validation
+        // refuses, so the delete would fail closed instead of dropping the
+        // grant.
+        let channel_alias_kind = zeroclaw_config::alias_refs::alias_kind_for_map_path(&req.path)
+            .filter(|k| matches!(k, zeroclaw_config::alias_refs::AliasKind::Channel { .. }));
+
         let delete_plain = |config: &mut Config| -> Result<bool, JsonRpcError> {
             let deleted = config
                 .delete_map_key(&req.path, &req.key)
@@ -11474,6 +11482,38 @@ impl RpcDispatcher {
                 );
             }
             deleted
+        } else if let Some(kind) = channel_alias_kind {
+            let mut working = old_config;
+            match zeroclaw_config::alias_refs::delete_with_cascade(
+                &mut working,
+                &kind,
+                &req.key,
+                zeroclaw_config::alias_refs::CascadePolicy::RefuseOnHard,
+            ) {
+                Ok(cascade) => {
+                    // Every profile the cascade rewrites is part of the write
+                    // set, checked as the rename checks its own.
+                    let dirty = cascade.dirty_paths();
+                    self.refuse_ungranted_cascade(Method::ConfigMapKeyDelete, &dirty)?;
+                    for path in &dirty {
+                        self.recheck_config_write_authority(
+                            Method::ConfigMapKeyDelete,
+                            Some(path),
+                            &config_commit,
+                        )?;
+                        working.mark_dirty(path);
+                    }
+                    revision = Some(
+                        self.save_and_publish_config(config_commit, working, effects)
+                            .await?,
+                    );
+                    true
+                }
+                // A missing instance is `deleted: false` with nothing saved,
+                // as on the plain path.
+                Err(zeroclaw_config::alias_refs::CascadeError::NotFound(_)) => false,
+                Err(e) => return Err(rpc_err(INVALID_PARAMS, e.to_string())),
+            }
         } else {
             let mut working = old_config;
             let deleted = delete_plain(&mut working)?;
@@ -39950,6 +39990,92 @@ mod tests {
         assert_eq!(
             live.permission_profiles["ops"].allowed_channels,
             ["plugin.primary"]
+        );
+    }
+
+    /// A caller granted `channels.*` deletes a channel instance that a
+    /// permission profile's `allowed_channels` names. The cascade would drop
+    /// that grant from a profile the caller may not write, so the delete is
+    /// refused and nothing changes. Granted `permission_profiles.*` as well,
+    /// the same delete succeeds, the grant goes with the instance, and the
+    /// cascaded config is saved.
+    #[tokio::test]
+    async fn config_map_key_delete_carries_channel_grants_through_the_cascade() {
+        use zeroclaw_api::grants::{Resource, Verb};
+        use zeroclaw_config::schema::{PermissionProfileConfig, PluginChannelConfig};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = roster_config_in(&tmp, 4242);
+        config.channels.plugin.insert(
+            "main".into(),
+            PluginChannelConfig {
+                package: "fixture-plugin".into(),
+                ..PluginChannelConfig::default()
+            },
+        );
+        config.permission_profiles.insert(
+            "ops".into(),
+            PermissionProfileConfig {
+                allowed_channels: vec!["plugin.main".into()],
+                ..PermissionProfileConfig::default()
+            },
+        );
+        let writer = config
+            .permission_profiles
+            .get_mut("reader")
+            .expect("the roster profile exists");
+        writer
+            .grants
+            .insert(Resource::Config, vec![Verb::Read, Verb::Delete]);
+        writer.config_write_paths = vec!["channels.*".into()];
+        let (ctx, _clears) = make_supervised_generation_ctx(config);
+        let (mut alice, mut rx) = roster_peer(&ctx, 4242).await;
+        let delete = json!({"path": "channels.plugin", "key": "main"});
+
+        let refused = rpc(
+            &mut alice,
+            &mut rx,
+            1,
+            "config/map-key-delete",
+            delete.clone(),
+        )
+        .await;
+        assert_eq!(refused["error"]["code"], json!(FORBIDDEN), "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("permission_profiles.ops"), "{message}");
+        {
+            let live = ctx.config.read();
+            assert!(live.channels.plugin.contains_key("main"));
+            assert_eq!(
+                live.permission_profiles["ops"].allowed_channels,
+                ["plugin.main"]
+            );
+        }
+        assert!(
+            !tmp.path().join("config.toml").exists(),
+            "nothing was saved"
+        );
+
+        // Granted the profiles too, in the accepted policy and the live config.
+        let mut widened = ctx.config.read().clone();
+        widened
+            .permission_profiles
+            .get_mut("reader")
+            .expect("the roster profile exists")
+            .config_write_paths
+            .push("permission_profiles.*".into());
+        ctx.auth
+            .refresh_from_config(&widened)
+            .expect("the widened policy compiles");
+        ctx.config_authority.publish_for_test(widened);
+        let deleted = rpc(&mut alice, &mut rx, 2, "config/map-key-delete", delete).await;
+        assert_eq!(deleted["result"]["deleted"], json!(true), "{deleted}");
+        let live = ctx.config.read();
+        assert!(!live.channels.plugin.contains_key("main"));
+        assert!(live.permission_profiles["ops"].allowed_channels.is_empty());
+        assert!(
+            tmp.path().join("config.toml").exists(),
+            "the cascaded config was saved"
         );
     }
 
