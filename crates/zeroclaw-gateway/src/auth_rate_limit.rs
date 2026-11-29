@@ -39,10 +39,14 @@ pub(crate) fn is_loopback_key(key: &str) -> bool {
             .unwrap_or(false)
 }
 
+/// Maximum number of distinct non-loopback client keys tracked simultaneously.
+const DEFAULT_MAX_TRACKED_KEYS: usize = 10_000;
+
 /// Per-IP auth attempt tracker with sliding window and lockout.
 #[derive(Debug)]
 pub struct AuthRateLimiter {
     inner: Mutex<Inner>,
+    max_tracked_keys: usize,
 }
 
 #[derive(Debug)]
@@ -56,12 +60,17 @@ struct Inner {
 
 impl AuthRateLimiter {
     pub fn new() -> Self {
+        Self::with_max_keys(DEFAULT_MAX_TRACKED_KEYS)
+    }
+
+    pub(crate) fn with_max_keys(max_tracked_keys: usize) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 attempts: HashMap::new(),
                 lockouts: HashMap::new(),
                 last_sweep: Instant::now(),
             }),
+            max_tracked_keys: max_tracked_keys.max(1),
         }
     }
 
@@ -74,11 +83,14 @@ impl AuthRateLimiter {
     /// Does **not** record a new attempt — call `record_attempt` after
     /// verifying the attempt actually happened (regardless of success/failure).
     pub fn check_rate_limit(&self, key: &str) -> Result<(), RateLimitError> {
+        self.check_rate_limit_at(key, Instant::now())
+    }
+
+    fn check_rate_limit_at(&self, key: &str, now: Instant) -> Result<(), RateLimitError> {
         if Self::is_loopback(key) {
             return Ok(());
         }
 
-        let now = Instant::now();
         let mut inner = self.inner.lock();
         Self::maybe_sweep(&mut inner, now);
 
@@ -106,6 +118,25 @@ impl AuthRateLimiter {
                     retry_after_secs: LOCKOUT_SECS,
                 });
             }
+            if timestamps.is_empty() {
+                inner.attempts.remove(key);
+            }
+        }
+
+        // If `key` is not currently tracked and the table is at capacity, sweep
+        // expired entries and refuse with a retryable error rather than admitting
+        // an attempt whose accounting would have to be dropped.
+        if !inner.attempts.contains_key(key)
+            && !inner.lockouts.contains_key(key)
+            && Self::tracked_key_count(&inner) >= self.max_tracked_keys
+        {
+            Self::force_sweep(&mut inner, now);
+            if Self::tracked_key_count(&inner) >= self.max_tracked_keys {
+                let retry_after = Self::earliest_expiry_secs(&inner, now).max(1);
+                return Err(RateLimitError {
+                    retry_after_secs: retry_after,
+                });
+            }
         }
 
         Ok(())
@@ -113,13 +144,64 @@ impl AuthRateLimiter {
 
     /// Record a new authentication attempt for `key`.
     pub fn record_attempt(&self, key: &str) {
+        self.record_attempt_at(key, Instant::now());
+    }
+
+    fn record_attempt_at(&self, key: &str, now: Instant) {
         if Self::is_loopback(key) {
             return;
         }
 
-        let now = Instant::now();
         let mut inner = self.inner.lock();
-        inner.attempts.entry(key.to_owned()).or_default().push(now);
+        Self::maybe_sweep(&mut inner, now);
+        if !inner.attempts.contains_key(key)
+            && !inner.lockouts.contains_key(key)
+            && Self::tracked_key_count(&inner) >= self.max_tracked_keys
+        {
+            Self::force_sweep(&mut inner, now);
+        }
+        // Only insert a brand-new key if capacity permits; keys already admitted
+        // before saturation are always accounted for.
+        if !inner.attempts.contains_key(key)
+            && !inner.lockouts.contains_key(key)
+            && Self::tracked_key_count(&inner) >= self.max_tracked_keys
+        {
+            return;
+        }
+        let entries = inner.attempts.entry(key.to_owned()).or_default();
+        if entries.len() <= (MAX_ATTEMPTS as usize).saturating_mul(2) {
+            entries.push(now);
+        }
+    }
+
+    fn tracked_key_count(inner: &Inner) -> usize {
+        let extra_lockouts = inner
+            .lockouts
+            .keys()
+            .filter(|k| !inner.attempts.contains_key(*k))
+            .count();
+        inner.attempts.len() + extra_lockouts
+    }
+
+    fn earliest_expiry_secs(inner: &Inner, now: Instant) -> u64 {
+        let earliest_lockout = inner
+            .lockouts
+            .values()
+            .map(|locked_at| LOCKOUT_SECS.saturating_sub(now.duration_since(*locked_at).as_secs()))
+            .min();
+        let earliest_attempt = inner
+            .attempts
+            .iter()
+            .filter(|(k, _)| !inner.lockouts.contains_key(*k))
+            .filter_map(|(_, ts)| ts.last())
+            .map(|last| WINDOW_SECS.saturating_sub(now.duration_since(*last).as_secs()))
+            .min();
+        match (earliest_lockout, earliest_attempt) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => WINDOW_SECS,
+        }
     }
 
     /// Check whether `key` is currently locked out, without recording anything.
@@ -138,9 +220,13 @@ impl AuthRateLimiter {
 
     /// Periodically purge entries older than [`LOCKOUT_SECS`] to bound memory.
     fn maybe_sweep(inner: &mut Inner, now: Instant) {
-        if inner.last_sweep.elapsed() < Duration::from_secs(SWEEP_INTERVAL_SECS) {
+        if now.duration_since(inner.last_sweep) < Duration::from_secs(SWEEP_INTERVAL_SECS) {
             return;
         }
+        Self::force_sweep(inner, now);
+    }
+
+    fn force_sweep(inner: &mut Inner, now: Instant) {
         inner.last_sweep = now;
 
         let lockout_dur = Duration::from_secs(LOCKOUT_SECS);
@@ -249,5 +335,42 @@ mod tests {
         let err = limiter.check_rate_limit(key).unwrap_err();
         // The triggering check sets retry_after to the full lockout window.
         assert_eq!(err.retry_after_secs, LOCKOUT_SECS);
+    }
+
+    #[test]
+    fn saturation_refuses_new_keys_until_expiry_then_recovers() {
+        let limiter = AuthRateLimiter::with_max_keys(2);
+        let t0 = Instant::now();
+
+        // Fill capacity with two distinct keys.
+        assert!(limiter.check_rate_limit_at("203.0.113.1", t0).is_ok());
+        limiter.record_attempt_at("203.0.113.1", t0);
+        assert!(limiter.check_rate_limit_at("203.0.113.2", t0).is_ok());
+        limiter.record_attempt_at("203.0.113.2", t0);
+
+        // Already-tracked keys remain admitted and accounted for while below MAX_ATTEMPTS.
+        assert!(limiter.check_rate_limit_at("203.0.113.1", t0).is_ok());
+        limiter.record_attempt_at("203.0.113.1", t0);
+
+        // A third unseen key is refused before auth with a retryable backoff rather
+        // than being admitted without accounting.
+        let err = limiter
+            .check_rate_limit_at("203.0.113.3", t0)
+            .expect_err("saturated table must refuse new keys");
+        assert!(err.retry_after_secs > 0 && err.retry_after_secs <= WINDOW_SECS);
+
+        // Once the attempt window expires, sweeping frees capacity and normal service resumes.
+        let after_window = t0 + Duration::from_secs(WINDOW_SECS + 1);
+        assert!(
+            limiter
+                .check_rate_limit_at("203.0.113.3", after_window)
+                .is_ok()
+        );
+        limiter.record_attempt_at("203.0.113.3", after_window);
+        assert!(
+            limiter
+                .check_rate_limit_at("203.0.113.4", after_window)
+                .is_ok()
+        );
     }
 }
