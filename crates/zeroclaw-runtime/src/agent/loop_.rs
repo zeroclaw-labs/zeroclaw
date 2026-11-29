@@ -420,32 +420,28 @@ fn glob_match(pattern: &str, name: &str) -> bool {
     }
 }
 
-/// The approval manager an `agent::run` turn enforces, if any.
+/// The approval manager an `agent::run` turn enforces.
 ///
-/// An interactive run prompts the operator through the CLI. A headless SOP step
-/// turn has nobody to prompt, and it is the non-interactive run this entry point
-/// executes on an unattended trigger: cron, channel ingress, an approval
-/// resume. With no manager at all the approval gate reads every tool as not
-/// requiring approval, so a tool the owning agent's risk profile lists in
-/// `always_ask` ran unattended on exactly that surface. A headless step
-/// therefore gets the fail-closed non-interactive manager built from the owning
-/// agent's own profile: that policy still applies in full, and anything it would
-/// put in front of a person is denied because no person can answer. This is
-/// the same manager channel-driven turns already run under.
+/// An interactive run prompts the operator through the CLI. Every other run of
+/// this entry point is unattended: cron agent jobs, daemon heartbeat phases,
+/// headless SOP steps and `spawn_subagent` children. Nobody can answer a
+/// prompt there, so they get the fail-closed non-interactive manager built from
+/// the owning agent's own profile. That policy still applies in full, and
+/// anything it would put in front of a person (an `always_ask` tool, or a tool
+/// a supervised profile does not auto-approve) is denied. This is the same
+/// manager channel-driven turns already run under.
 ///
-/// Other non-interactive callers keep their existing behavior; this only closes
-/// the unattended SOP step surface.
+/// A run never goes without a manager: the approval gate reads a missing
+/// manager as "no approval required", which would make the owning agent's
+/// `always_ask` list inert on exactly the runs no one watches.
 fn run_approval_manager(
     interactive: bool,
-    headless_sop_step: bool,
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
-) -> Option<ApprovalManager> {
+) -> ApprovalManager {
     if interactive {
-        Some(ApprovalManager::from_risk_profile(risk_profile))
-    } else if headless_sop_step {
-        Some(ApprovalManager::for_non_interactive(risk_profile))
+        ApprovalManager::from_risk_profile(risk_profile)
     } else {
-        None
+        ApprovalManager::for_non_interactive(risk_profile)
     }
 }
 
@@ -2222,8 +2218,7 @@ async fn run_inner(
         )?;
 
         // ── Approval manager (supervised mode) ───────────────────────
-        let approval_manager =
-            run_approval_manager(interactive, sop_step_scope.is_some(), &risk_profile);
+        let approval_manager = Some(run_approval_manager(interactive, &risk_profile));
         let memory_session_id = session_state_file.as_deref().and_then(|path| {
             let raw = path.to_string_lossy().trim().to_string();
             if raw.is_empty() {
@@ -6279,28 +6274,28 @@ mod tests {
         }
     }
 
-    /// A headless SOP step runs non-interactively on an unattended trigger. It
-    /// must still enforce the owning agent's approval policy: a tool that policy
-    /// lists in `always_ask` is denied before its implementation runs, because
-    /// no operator can answer the prompt. Full autonomy isolates the rule under
-    /// test, so the only thing that can stop the guarded tool is `always_ask`,
-    /// and an unguarded tool in the same turn still runs.
+    /// An unattended run (cron agent job, heartbeat phase, headless SOP step,
+    /// `spawn_subagent` child) must still enforce the owning agent's approval
+    /// policy: a tool that policy lists in `always_ask` is denied before its
+    /// implementation runs, because no operator can answer the prompt. Full
+    /// autonomy isolates the rule under test, so the only thing that can stop
+    /// the guarded tool is `always_ask`, and an unguarded tool in the same turn
+    /// still runs.
     #[tokio::test]
-    async fn a_headless_sop_step_denies_an_always_ask_tool_before_it_runs() {
+    async fn an_unattended_run_denies_an_always_ask_tool_before_it_runs() {
         let profile = zeroclaw_config::schema::RiskProfileConfig {
             level: zeroclaw_config::policy::AutonomyLevel::Full,
             always_ask: vec!["guarded_write".to_string()],
             ..zeroclaw_config::schema::RiskProfileConfig::default()
         };
         assert!(
-            run_approval_manager(false, false, &profile).is_none(),
-            "ordinary non-interactive runs keep their existing behavior"
+            !run_approval_manager(true, &profile).is_non_interactive(),
+            "an interactive run keeps the operator prompt"
         );
-        let manager = run_approval_manager(false, true, &profile)
-            .expect("a headless SOP step turn must carry an approval manager");
+        let manager = run_approval_manager(false, &profile);
         assert!(
             manager.is_non_interactive(),
-            "a headless step has nobody to prompt, so its manager must fail closed"
+            "an unattended run has nobody to prompt, so its manager must fail closed"
         );
 
         let turn_id = uuid::Uuid::new_v4().to_string();
@@ -6392,6 +6387,33 @@ mod tests {
             plain.load(Ordering::SeqCst),
             1,
             "a tool the policy does not guard still runs under the fail-closed manager"
+        );
+    }
+
+    /// On a supervised profile an unattended run follows the same rule as a
+    /// channel turn: auto-approved tools run, and a tool the profile would
+    /// prompt for is a prompt nobody can answer.
+    #[test]
+    fn an_unattended_supervised_run_prompts_for_tools_outside_auto_approve() {
+        let profile = zeroclaw_config::schema::RiskProfileConfig {
+            level: zeroclaw_config::policy::AutonomyLevel::Supervised,
+            auto_approve: vec!["plain_read".to_string()],
+            always_ask: vec!["guarded_write".to_string()],
+            ..zeroclaw_config::schema::RiskProfileConfig::default()
+        };
+        let manager = run_approval_manager(false, &profile);
+        assert!(manager.is_non_interactive());
+        assert_eq!(
+            manager.approval_requirement("plain_read"),
+            crate::approval::ApprovalRequirement::Approved
+        );
+        assert_eq!(
+            manager.approval_requirement("unlisted_write"),
+            crate::approval::ApprovalRequirement::Prompt
+        );
+        assert_eq!(
+            manager.approval_requirement("guarded_write"),
+            crate::approval::ApprovalRequirement::Prompt
         );
     }
 
