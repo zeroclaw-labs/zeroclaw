@@ -828,8 +828,16 @@ fn load_inner(component: &AdmittedComponent) -> wasmtime::Result<Component> {
 
 #[cfg(not(feature = "plugins-wasm-cranelift"))]
 fn load_inner(component: &AdmittedComponent) -> wasmtime::Result<Component> {
-    // SAFETY: the file is a wasmtime-produced `.cwasm` for this engine; a
-    // mismatched artifact is rejected by deserialize's version check.
+    if !component.has_trusted_native_builder_provenance() {
+        return Err(wasmtime::Error::msg(
+            "refusing to deserialize precompiled .cwasm artifact without trusted native-builder compiler provenance and verified payload sha256 digest",
+        ));
+    }
+    // SAFETY: `component.has_trusted_native_builder_provenance()` guarantees
+    // the manifest was cryptographically signed by a key explicitly trusted to
+    // attest Wasmtime-precompiled native artifacts (`trusted_native_builder_keys`,
+    // separate from ordinary plugin publishers) and the exact bytes matched the
+    // signed `wasm_sha256` digest.
     unsafe { Component::deserialize(engine(), component.bytes()) }
 }
 
@@ -2181,6 +2189,79 @@ mod tests {
         assert!(
             rendered.contains(WIT_DRIFT_HINT),
             "must append the wit/v0 drift hint: {rendered}"
+        );
+    }
+
+    #[cfg(not(feature = "plugins-wasm-cranelift"))]
+    #[test]
+    fn load_component_requires_native_builder_provenance_distinct_from_publisher() {
+        use crate::host::PluginHost;
+        use crate::signature::{self, SignatureMode};
+        use tempfile::tempdir;
+
+        // 1. Unsigned bytes are refused before `Component::deserialize`.
+        let unsigned = AdmittedComponent::test_component(b"unverified-cwasm-bytes");
+        let err = load_component(&unsigned).expect_err("unsigned .cwasm must be refused");
+        assert!(
+            format!("{err:#}").contains("native-builder compiler provenance"),
+            "unexpected error: {err:#}"
+        );
+
+        // Build a signed package on disk whose payload is arbitrary non-.cwasm bytes.
+        let dir = tempdir().unwrap();
+        let pkg = dir.path().join("native-pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let payload = b"not-a-real-cwasm-artifact";
+        std::fs::write(pkg.join("plugin.cwasm"), payload).unwrap();
+        let digest = signature::sha256_hex(payload);
+        let (priv_key, pub_key) = signature::generate_signing_key().unwrap();
+        let unsigned_manifest = format!(
+            "name = \"native-pkg\"\nversion = \"0.1.0\"\nwasm_path = \"plugin.cwasm\"\nwasm_sha256 = \"{digest}\"\ncapabilities = [\"tool\"]\n"
+        );
+        let sig = signature::sign_manifest(&unsigned_manifest, &priv_key).unwrap();
+        let signed_manifest =
+            format!("{unsigned_manifest}signature = \"{sig}\"\npublisher_key = \"{pub_key}\"\n");
+        std::fs::write(pkg.join("manifest.toml"), &signed_manifest).unwrap();
+
+        // 2. Trusted plugin publisher alone does NOT grant native compiler provenance.
+        let publisher_only_host = PluginHost::from_plugins_dir_with_security(
+            dir.path(),
+            SignatureMode::Strict,
+            vec![pub_key.clone()],
+        )
+        .unwrap();
+        let admitted_pub = publisher_only_host
+            .admitted_component("native-pkg")
+            .expect("package discovered under strict publisher mode");
+        assert!(!admitted_pub.has_trusted_native_builder_provenance());
+        let err = load_component(admitted_pub)
+            .expect_err("publisher trust alone must not authorize native deserialization");
+        assert!(
+            format!("{err:#}").contains("native-builder compiler provenance"),
+            "unexpected error: {err:#}"
+        );
+
+        // 3. When the signing key IS explicitly authorized in `trusted_native_builder_keys`,
+        // discovery grants native-builder provenance and `load_component` reaches Wasmtime's
+        // deserializer (which then rejects the synthetic non-ELF payload by format, not by
+        // provenance denial).
+        let builder_host = PluginHost::from_plugins_dir_with_native_builders(
+            dir.path(),
+            SignatureMode::Strict,
+            vec![pub_key.clone()],
+            vec![pub_key],
+        )
+        .unwrap();
+        let admitted_builder = builder_host
+            .admitted_component("native-pkg")
+            .expect("package discovered under native builder host");
+        assert!(admitted_builder.has_trusted_native_builder_provenance());
+        let err = load_component(admitted_builder)
+            .expect_err("synthetic bytes should fail Wasmtime format check, not provenance gate");
+        let rendered = format!("{err:#}");
+        assert!(
+            !rendered.contains("native-builder compiler provenance"),
+            "provenance gate should have passed for trusted builder key, got: {rendered}"
         );
     }
 }
