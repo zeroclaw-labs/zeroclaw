@@ -96,7 +96,7 @@ Each tool is registered via factory and described to the model via Fluent-locali
 
 ### `zeroclaw-memory`
 
-Conversation memory and retrieval. SQLite is the default backend; PostgreSQL is available behind `--features memory-postgres` for multi-instance deployments that need a shared, concurrent-write store. Optional:
+Conversation memory and retrieval. SQLite is the default backend. PostgreSQL (`--features memory-postgres`) and MariaDB/MySQL (`--features memory-mariadb`) are opt-in shared stores for multi-instance deployments; MariaDB recall is keyword-only, with no embeddings or vector search. Optional:
 
 - Embedding backends (OpenAI, Ollama, local)
 - Vector retrieval over stored conversations (pgvector when on PostgreSQL)
