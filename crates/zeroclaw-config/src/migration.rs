@@ -8033,6 +8033,7 @@ mention_only = false
         ("noop", "a value of `ObservabilityBackend`"),
         ("opentelemetry", "a value of `ObservabilityBackend`"),
         ("otlp", "a value of `ObservabilityBackend`"),
+        ("mysql", "a value of `MemoryBackendKind`"),
         ("sandbox-exec", "a value of `SandboxBackend`"),
         ("task_id", "a field of `CostRecord`, which is not config"),
     ];
