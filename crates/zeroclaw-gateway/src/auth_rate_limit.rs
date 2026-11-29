@@ -125,9 +125,10 @@ impl AuthRateLimiter {
             inner.attempts.remove(key);
         }
 
-        // Prune old timestamps for this key.
+        // Prune old timestamps for this key and combine with any unexpired
+        // failures retained in overflow shards after an earlier eviction.
         let window = Duration::from_secs(WINDOW_SECS);
-        if let Some(timestamps) = inner.attempts.get_mut(key) {
+        let exact_count = if let Some(timestamps) = inner.attempts.get_mut(key) {
             timestamps.retain(|t| now.duration_since(*t) < window);
             if timestamps.len() >= MAX_ATTEMPTS as usize {
                 // Trigger lockout.
@@ -138,12 +139,15 @@ impl AuthRateLimiter {
             }
             if timestamps.is_empty() {
                 inner.attempts.remove(key);
+                0
+            } else {
+                timestamps.len()
             }
-        }
+        } else {
+            0
+        };
 
-        if !inner.attempts.contains_key(key)
-            && let Some(wait) = inner.overflow_wait(key, now)
-        {
+        if let Some(wait) = inner.combined_overflow_wait(key, exact_count, now) {
             return Ok(Some(RateLimitError {
                 retry_after_secs: wait,
             }));
@@ -196,7 +200,16 @@ impl AuthRateLimiter {
                     .min_by_key(|(_, ts)| ts.last().copied())
                     .map(|(k, _)| k.clone())
                 {
-                    inner.attempts.remove(&evict_key);
+                    if let Some(evicted_ts) = inner.attempts.remove(&evict_key) {
+                        // Preserve unexpired failures in the bounded overflow shards so
+                        // ordinary eviction never erases a client's active failure history.
+                        let window = Duration::from_secs(WINDOW_SECS);
+                        for ts in evicted_ts {
+                            if now.saturating_duration_since(ts) < window {
+                                inner.record_overflow(&evict_key, ts);
+                            }
+                        }
+                    }
                 } else {
                     // Every tracked slot is an active lockout; keep lockouts sticky
                     // rather than evicting them or growing memory unboundedly.
@@ -280,23 +293,37 @@ impl Inner {
         }
     }
 
-    fn overflow_wait(&self, key: &str, now: Instant) -> Option<u64> {
+    fn combined_overflow_wait(&self, key: &str, exact_count: usize, now: Instant) -> Option<u64> {
         let banks = self.overflow.as_ref()?;
+        let window_dur = Duration::from_secs(WINDOW_SECS);
+        let needed = (MAX_ATTEMPTS as usize).saturating_sub(exact_count);
+        if needed == 0 {
+            return Some(WINDOW_SECS);
+        }
         let mut retry = WINDOW_SECS;
         for (bank, slot) in banks.iter().zip(self.overflow_slots(key)) {
             let window = &bank[slot];
-            if window.len() < MAX_ATTEMPTS as usize {
+            let mut active = 0usize;
+            let mut oldest_active: Option<Instant> = None;
+            for &ts in window {
+                if now.saturating_duration_since(ts) < window_dur {
+                    active += 1;
+                    oldest_active = Some(match oldest_active {
+                        Some(prev) => prev.min(ts),
+                        None => ts,
+                    });
+                }
+            }
+            if active < needed {
                 return None;
             }
-            let elapsed = now
-                .saturating_duration_since(*window.iter().min()?)
-                .as_secs();
+            let elapsed = now.saturating_duration_since(oldest_active?).as_secs();
             if elapsed >= WINDOW_SECS {
                 return None;
             }
             retry = retry.min(WINDOW_SECS - elapsed);
         }
-        Some(retry)
+        Some(retry.max(1))
     }
 }
 
@@ -442,12 +469,82 @@ mod tests {
         assert!(limiter.check_rate_limit_at("203.0.113.3", t1).is_ok());
         limiter.record_attempt_at("203.0.113.3", t1);
 
-        // The locked-out attacker remains sticky while the stalest non-locked-out key was evicted.
+        // The locked-out attacker remains sticky while the stalest non-locked-out key was evicted
+        // and its unexpired failure was rolled into the bounded overflow shards.
         assert!(limiter.check_rate_limit_at("203.0.113.1", t1).is_err());
-        let inner = limiter.inner.lock();
-        assert!(inner.lockouts.contains_key("203.0.113.1"));
-        assert!(!inner.attempts.contains_key("203.0.113.2"));
-        assert!(inner.attempts.contains_key("203.0.113.3"));
-        assert!(AuthRateLimiter::tracked_key_count(&inner) <= 2);
+        {
+            let inner = limiter.inner.lock();
+            assert!(inner.lockouts.contains_key("203.0.113.1"));
+            assert!(!inner.attempts.contains_key("203.0.113.2"));
+            assert!(inner.attempts.contains_key("203.0.113.3"));
+            assert!(inner.overflow.is_some());
+            assert!(AuthRateLimiter::tracked_key_count(&inner) <= 2);
+        }
+
+        // Key 2 already had 1 failure preserved in overflow before eviction; 9 more
+        // failures (total = MAX_ATTEMPTS) must trigger rate-limiting without needing 10 fresh ones.
+        for _ in 0..(MAX_ATTEMPTS - 1) {
+            assert!(limiter.check_rate_limit_at("203.0.113.2", t1).is_ok());
+            limiter.record_attempt_at("203.0.113.2", t1);
+        }
+        assert!(
+            limiter.check_rate_limit_at("203.0.113.2", t1).is_err(),
+            "evicted key's prior failure must count toward MAX_ATTEMPTS across exact + overflow"
+        );
+    }
+
+    #[test]
+    fn concurrent_evictions_preserve_unexpired_failures_across_exact_and_overflow() {
+        use std::sync::{Arc, Barrier};
+
+        // Deterministic concurrency test: two threads race to record failures for
+        // `target` (total MAX_ATTEMPTS split across threads) while a third thread
+        // repeatedly causes ordinary evictions with fresh peer keys on a 1-slot table.
+        // Regardless of completion order, `target` must reach MAX_ATTEMPTS and be limited.
+        for _round in 0..8 {
+            let limiter = Arc::new(AuthRateLimiter::with_max_keys(1));
+            let barrier = Arc::new(Barrier::new(3));
+            let now = Instant::now();
+
+            let l1 = Arc::clone(&limiter);
+            let b1 = Arc::clone(&barrier);
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                for _ in 0..(MAX_ATTEMPTS / 2) {
+                    l1.record_attempt_at("203.0.113.99", now);
+                }
+            });
+
+            let l2 = Arc::clone(&limiter);
+            let b2 = Arc::clone(&barrier);
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                for _ in 0..(MAX_ATTEMPTS - MAX_ATTEMPTS / 2) {
+                    l2.record_attempt_at("203.0.113.99", now);
+                }
+            });
+
+            let l3 = Arc::clone(&limiter);
+            let b3 = Arc::clone(&barrier);
+            let t3 = std::thread::spawn(move || {
+                b3.wait();
+                for i in 0..16 {
+                    l3.record_attempt_at(&format!("198.51.100.{i}"), now);
+                }
+            });
+
+            t1.join().unwrap();
+            t2.join().unwrap();
+            t3.join().unwrap();
+
+            assert!(
+                limiter.check_rate_limit_at("203.0.113.99", now).is_err(),
+                "target's MAX_ATTEMPTS failures must remain enforced across concurrent evictions"
+            );
+            assert!(
+                AuthRateLimiter::tracked_key_count(&limiter.inner.lock()) <= 1,
+                "exact table size must stay bounded"
+            );
+        }
     }
 }
