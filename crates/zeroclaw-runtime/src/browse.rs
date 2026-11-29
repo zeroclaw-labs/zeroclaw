@@ -178,9 +178,6 @@ const PROTECTED_SHARED_TOP_LEVEL: &[&str] = &["skills", "skill-bundles", "knowle
 /// Create a directory under a verified `cap_std::fs::Dir` handle so creation
 /// cannot follow symlinks or drift outside `root` between resolution and mutation.
 fn create_dir_under_handle(root: &Path, rel_path: &Path, raw: &str) -> Result<(), BrowseError> {
-    if rel_path.as_os_str().is_empty() {
-        return Ok(());
-    }
     // Create the root itself only when it genuinely does not exist yet (not when
     // it is inaccessible or non-directory).
     let root_dir = match Dir::open_ambient_dir(root, ambient_authority()) {
@@ -191,6 +188,9 @@ fn create_dir_under_handle(root: &Path, rel_path: &Path, raw: &str) -> Result<()
         }
         Err(err) => return Err(err.into()),
     };
+    if rel_path.as_os_str().is_empty() {
+        return Ok(());
+    }
     if let Ok(meta) = root_dir.metadata(rel_path) {
         if meta.is_dir() {
             return Ok(());
@@ -349,17 +349,18 @@ pub fn read_agent_workspace_file(
         return Err(BrowseError::NotADirectory(raw.to_string()));
     }
     let root_dir = open_confined_root(&root, raw)?;
-    // Verify via metadata before `open()` so a FIFO/special file inside the
-    // workspace cannot block a worker thread indefinitely on `open(O_RDONLY)`.
-    // Keep the post-open `file.metadata()` check as the TOCTOU backstop.
-    let pre_meta = root_dir
-        .metadata(&rel_path)
-        .map_err(|err| map_cap_err(err, &root, raw))?;
-    if !pre_meta.is_file() {
-        return Err(BrowseError::NotADirectory(raw.to_string()));
+    // Open with `O_NONBLOCK` on Unix so a FIFO swapped in before or during open
+    // can never block a worker thread, then verify `is_file()` on the opened
+    // handle itself before reading bounded bytes.
+    let mut open_opts = cap_std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NONBLOCK);
     }
     let file = root_dir
-        .open(&rel_path)
+        .open_with(&rel_path, &open_opts)
         .map_err(|err| map_cap_err(err, &root, raw))?;
     let metadata = file.metadata()?;
     if !metadata.is_file() {
@@ -546,6 +547,22 @@ mod tests {
         let (dir, cfg) = fixture();
         make_directory(&cfg, "skills/gamma/sub").unwrap();
         assert!(dir.path().join("shared/skills/gamma/sub").is_dir());
+    }
+
+    #[test]
+    fn make_directory_verifies_or_creates_shared_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            config_path: dir.path().join("config.toml"),
+            ..Config::default()
+        };
+        let root = cfg.shared_workspace_dir();
+        make_directory(&cfg, ".").unwrap();
+        assert!(root.is_dir());
+        make_directory(&cfg, "/").unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::write(&root, b"regular file").unwrap();
+        assert!(make_directory(&cfg, ".").is_err());
     }
 
     #[test]
