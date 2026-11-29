@@ -16,7 +16,7 @@ use zeroclaw_api::tool::ToolSpec;
 use zeroclaw_config::schema::CacheTtl;
 
 use crate::auth::AuthService;
-use crate::auth::anthropic_token::{AnthropicAuthKind, detect_auth_kind};
+use crate::auth::anthropic_token::{AnthropicAuthKind, detect_auth_kind, is_setup_token};
 use crate::auth::profiles::AuthProfileKind;
 
 /// Anthropic's API documentation lists 1.0 as the default sampling temperature.
@@ -155,6 +155,13 @@ struct PreparedStreamRequest {
 }
 
 impl PreparedStreamRequest {
+    // Client timeouts and response parsing must select the same route.
+    fn uses_native_thinking_fallback(&self) -> bool {
+        self.thinking
+            .as_ref()
+            .is_some_and(|thinking| !thinking.implicit && thinking.display.is_none())
+    }
+
     fn into_native_request(self, stream: Option<bool>) -> NativeChatRequest {
         NativeChatRequest {
             model: self.model,
@@ -980,12 +987,8 @@ impl AnthropicModelProvider {
         self.effort.clone().map(|effort| OutputConfig { effort })
     }
 
-    fn is_setup_token(token: &str) -> bool {
-        token.starts_with("sk-ant-oat01-")
-    }
-
     fn legacy_auth_kind(token: &str) -> AnthropicAuthKind {
-        if Self::is_setup_token(token) {
+        if is_setup_token(token) {
             AnthropicAuthKind::Authorization
         } else {
             // Static ordinary API keys retain the x-api-key wire contract.
@@ -3729,7 +3732,7 @@ impl AnthropicModelProvider {
             .thinking
             .as_ref()
             .is_some_and(|config| !config.implicit);
-        if native_thinking && !thinking_display_beta {
+        if prepared.uses_native_thinking_fallback() {
             ::zeroclaw_log::record!(
                 INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -3975,10 +3978,7 @@ impl AnthropicModelProvider {
         }
 
         let prepared = self.prepare_stream_request(request, model, temperature, policy);
-        let use_native_thinking_fallback = prepared
-            .thinking
-            .as_ref()
-            .is_some_and(|thinking| !thinking.implicit && thinking.display.is_none());
+        let use_native_thinking_fallback = prepared.uses_native_thinking_fallback();
         let transport = match self.stream_transport(use_native_thinking_fallback) {
             Ok(transport) => transport,
             Err(error) => {
@@ -4833,10 +4833,8 @@ data: {\"type\":\"message_stop\"}\n\n";
 
     #[test]
     fn setup_token_detection_works() {
-        assert!(AnthropicModelProvider::is_setup_token(
-            "sk-ant-oat01-abcdef"
-        ));
-        assert!(!AnthropicModelProvider::is_setup_token("sk-ant-api-key"));
+        assert!(is_setup_token("sk-ant-oat01-abcdef"));
+        assert!(!is_setup_token("sk-ant-api-key"));
     }
 
     #[tokio::test]
@@ -5325,6 +5323,38 @@ data: {\"type\":\"message_stop\"}\n\n";
             events.as_slice(),
             [Err(StreamError::ModelProvider(message))] if message.contains("credentials not set")
         ));
+    }
+
+    #[test]
+    fn prepared_stream_thinking_route_preserves_all_modes() {
+        let mut prepared = PreparedStreamRequest {
+            model: "synthetic-model".to_string(),
+            max_tokens: 8192,
+            system: None,
+            messages: Vec::new(),
+            temperature: None,
+            tools: None,
+            tool_choice: None,
+            thinking: None,
+            output_config: None,
+            cache_ttl: CacheTtl::FiveMinutes,
+        };
+        assert!(!prepared.uses_native_thinking_fallback());
+        for (implicit, display, expected) in [
+            (false, None, true),
+            (false, Some(ThinkingDisplay::Updates), false),
+            (true, None, false),
+            (true, Some(ThinkingDisplay::Updates), false),
+        ] {
+            prepared.thinking = Some(NativeThinkingConfig {
+                kind: "enabled",
+                budget_tokens: Some(4096),
+                display,
+                block_binding: None,
+                implicit,
+            });
+            assert_eq!(prepared.uses_native_thinking_fallback(), expected);
+        }
     }
 
     #[test]

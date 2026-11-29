@@ -1644,13 +1644,9 @@ fn create_model_provider_inner(
         reject_anthropic_oauth_config_conflicts(config, name, alias)?;
     }
 
-    // `kind` chooses an implementation, not a different alias's credential
-    // owner. Preserve the established cross-family native-Anthropic path as a
-    // static-key route even when an Anthropic alias with the same name opted
-    // into OAuth. Do not route that slot through the Anthropic config map;
-    // a broader config-ownership refactor can replace this narrow boundary
-    // when all typed-family `kind` behavior is unified.
-    let factory_config = if name != "anthropic" && provider_kind == "anthropic" {
+    // A broader config-ownership refactor can replace this narrow config-map
+    // boundary when all typed-family `kind` behavior is unified.
+    let factory_config = if factory::uses_cross_family_anthropic_static_auth(name, provider_kind) {
         None
     } else {
         config
@@ -4539,6 +4535,23 @@ mod tests {
             assert!(
                 create_model_provider_from_ref(&config, "anthropic.legacy").is_ok(),
                 "legacy endpoint {uri:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_family_anthropic_static_auth_uses_canonical_ownership() {
+        for (family, kind, expected) in [
+            ("openai", "anthropic", true),
+            ("custom", "anthropic", true),
+            ("anthropic", "anthropic", false),
+            ("anthropic", "openai", false),
+            ("openai", "openai", false),
+        ] {
+            assert_eq!(
+                factory::uses_cross_family_anthropic_static_auth(family, kind),
+                expected,
+                "{family} selecting {kind}"
             );
         }
     }

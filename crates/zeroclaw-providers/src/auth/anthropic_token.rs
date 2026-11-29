@@ -27,6 +27,10 @@ impl AnthropicAuthKind {
     }
 }
 
+pub(crate) fn is_setup_token(token: &str) -> bool {
+    token.starts_with("sk-ant-oat01-")
+}
+
 /// Detect auth kind with explicit override support.
 pub fn detect_auth_kind(token: &str, explicit: Option<&str>) -> AnthropicAuthKind {
     if let Some(kind) = explicit.and_then(AnthropicAuthKind::from_metadata_value) {
@@ -42,13 +46,8 @@ pub fn detect_auth_kind(token: &str, explicit: Option<&str>) -> AnthropicAuthKin
 
     // Claude setup tokens use bearer authentication even when they were
     // persisted before `auth_kind` metadata was introduced.
-    if trimmed.starts_with("sk-ant-oat01-") {
+    if is_setup_token(trimmed) {
         return AnthropicAuthKind::Authorization;
-    }
-
-    // Anthropic platform keys commonly start with this prefix.
-    if trimmed.starts_with("sk-ant-api") {
-        return AnthropicAuthKind::ApiKey;
     }
 
     // Default to API key for backward compatibility unless explicitly configured.
@@ -58,6 +57,29 @@ pub fn detect_auth_kind(token: &str, explicit: Option<&str>) -> AnthropicAuthKin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_token_prefix_is_exact_without_detector_policy() {
+        for (token, expected) in [
+            ("sk-ant-oat01-fixture", true),
+            ("sk-ant-oat01-", true),
+            (" sk-ant-oat01-fixture", false),
+            ("SK-ANT-OAT01-fixture", false),
+            ("sk-ant-oat02-fixture", false),
+            ("sk-ant-api-fixture", false),
+            ("aaa.bbb.ccc", false),
+        ] {
+            assert_eq!(is_setup_token(token), expected, "{token}");
+        }
+        assert_eq!(
+            detect_auth_kind(" sk-ant-oat01-fixture ", None),
+            AnthropicAuthKind::Authorization
+        );
+        assert_eq!(
+            detect_auth_kind("sk-ant-oat01-fixture", Some("api-key")),
+            AnthropicAuthKind::ApiKey
+        );
+    }
 
     #[test]
     fn parse_kind_from_metadata() {

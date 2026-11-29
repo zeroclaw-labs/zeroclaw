@@ -497,6 +497,13 @@ pub fn dispatch_family_factory(
     zeroclaw_config::for_each_model_provider_slot!(emit_dispatch)
 }
 
+/// For canonical family/kind names, a non-Anthropic family selecting Anthropic
+/// keeps its own static credentials. Readiness and construction must not borrow
+/// a same-named Anthropic alias's OAuth profile.
+pub(crate) fn uses_cross_family_anthropic_static_auth(family: &str, kind: &str) -> bool {
+    family != "anthropic" && kind == "anthropic"
+}
+
 pub(crate) fn fallback_auth_ready_for_alias(
     config: &zeroclaw_config::schema::Config,
     family: &str,
@@ -513,11 +520,7 @@ pub(crate) fn fallback_auth_ready_for_alias(
         .map(crate::canonicalize_v2_model_provider_name)
         .unwrap_or(source_family);
 
-    // A typed slot selecting the native Anthropic implementation remains on
-    // its legacy static-key path. It is not the canonical Anthropic alias that
-    // owns an OAuth profile with this spelling, so fallback admission must not
-    // borrow that profile either.
-    if provider_kind == "anthropic" && source_family != "anthropic" {
+    if uses_cross_family_anthropic_static_auth(source_family, provider_kind) {
         return has_api_key(key);
     }
 
