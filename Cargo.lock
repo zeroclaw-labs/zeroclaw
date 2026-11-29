@@ -14535,6 +14535,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeroclaw-api",
  "zeroclaw-config",
+ "zeroclaw-infra",
  "zeroclaw-log",
  "zeroclaw-spawn",
 ]
