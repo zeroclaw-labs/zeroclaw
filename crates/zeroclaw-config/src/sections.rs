@@ -929,7 +929,7 @@ mod tests {
             help.contains("default") || help.contains("safe") || help.contains("recommend"),
             "storage help must signal SQLite is the default/safe/recommended choice; got: {help}",
         );
-        for other in ["postgres", "qdrant", "markdown", "lucid"] {
+        for other in ["postgres", "mariadb", "qdrant", "markdown", "lucid"] {
             let other_pos = help.find(other).unwrap_or_else(|| {
                 panic!(
                     "storage help must still name `{other}` so operators know the alternatives \
