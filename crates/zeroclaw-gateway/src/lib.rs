@@ -2508,7 +2508,9 @@ pub async fn run_gateway_with_plugin_webhooks(
         pairing,
         trust_forwarded_headers: config.gateway.trust_forwarded_headers,
         rate_limiter,
-        auth_limiter: Arc::new(auth_rate_limit::AuthRateLimiter::new()),
+        auth_limiter: Arc::new(auth_rate_limit::AuthRateLimiter::with_max_keys(
+            rate_limit_max_keys,
+        )),
         idempotency_store,
         #[cfg(feature = "channel-whatsapp-cloud")]
         whatsapp: whatsapp_channel,
@@ -5421,11 +5423,45 @@ fn gmail_bearer_matches(provided: &str, secret: &str) -> bool {
     zeroclaw_config::pairing::constant_time_eq(provided, secret)
 }
 
+#[cfg(feature = "channel-email")]
+fn gmail_webhook_authorized(
+    configured_secret: &str,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+) -> Result<(), &'static str> {
+    let secret = configured_secret.trim();
+    if secret.is_empty() {
+        return Err("Gmail push webhook_secret is not configured");
+    }
+    let provided_bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|auth| auth.strip_prefix("Bearer "));
+    let authorized = provided_bearer.is_some_and(|tok| gmail_bearer_matches(tok, secret))
+        || query_token.is_some_and(|tok| gmail_bearer_matches(tok, secret));
+    if authorized {
+        Ok(())
+    } else {
+        Err("Unauthorized")
+    }
+}
+
+#[cfg(feature = "channel-email")]
+#[derive(serde::Deserialize, Default)]
+struct GmailWebhookQuery {
+    token: Option<String>,
+}
+
 /// POST /webhook/gmail — incoming Gmail Pub/Sub push notification
+///
+/// Accepts the configured `webhook_secret` either via `Authorization: Bearer <secret>`
+/// or as the `?token=<secret>` query parameter (Google Cloud Pub/Sub's documented
+/// shared-secret push-endpoint pattern).
 #[cfg(feature = "channel-email")]
 async fn handle_gmail_push_webhook(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<GmailWebhookQuery>,
     body: Bytes,
 ) -> impl IntoResponse {
     let Some(ref gmail_push) = state.gmail_push else {
@@ -5444,38 +5480,21 @@ async fn handle_gmail_push_webhook(
     }
 
     // Authenticate the webhook request using a shared secret (fail closed when unconfigured).
-    let secret = gmail_push.config.webhook_secret.trim().to_string();
-    if secret.is_empty() {
+    if let Err(err_msg) = gmail_webhook_authorized(
+        &gmail_push.config.webhook_secret,
+        &headers,
+        query.token.as_deref(),
+    ) {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
                 .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                .with_attrs(::serde_json::json!({"channel": "gmail_push"})),
-            "webhook: rejected because webhook_secret is not configured"
+                .with_attrs(::serde_json::json!({"channel": "gmail_push", "reason": err_msg})),
+            "webhook: rejected gmail push request"
         );
         return (
             StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "Gmail push webhook_secret is not configured"})),
-        );
-    }
-
-    let provided = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|auth| auth.strip_prefix("Bearer "))
-        .unwrap_or("");
-
-    if !gmail_bearer_matches(provided, &secret) {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                .with_attrs(::serde_json::json!({"channel": "gmail_push"})),
-            "webhook: unauthorized request"
-        );
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "Unauthorized"})),
+            Json(serde_json::json!({"error": err_msg})),
         );
     }
 
@@ -15029,6 +15048,48 @@ data: [DONE]\n\n";
         ));
         let err = require_localhost(&peer).unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
+
+    #[cfg(feature = "channel-email")]
+    #[test]
+    fn gmail_webhook_authorization_fails_closed_and_accepts_bearer_or_query_token() {
+        let empty_headers = HeaderMap::new();
+        // Empty or whitespace-only configured secret must fail closed.
+        assert_eq!(
+            gmail_webhook_authorized("", &empty_headers, None),
+            Err("Gmail push webhook_secret is not configured")
+        );
+        assert_eq!(
+            gmail_webhook_authorized("   ", &empty_headers, Some("anything")),
+            Err("Gmail push webhook_secret is not configured")
+        );
+        // Valid Pub/Sub `?token=` query parameter succeeds.
+        assert!(gmail_webhook_authorized("s3cr3t", &empty_headers, Some("s3cr3t")).is_ok());
+        assert!(gmail_webhook_authorized("s3cr3t", &empty_headers, Some("wrong")).is_err());
+
+        // Valid `Authorization: Bearer` header succeeds.
+        let mut bearer_headers = HeaderMap::new();
+        bearer_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer s3cr3t"),
+        );
+        assert!(gmail_webhook_authorized("s3cr3t", &bearer_headers, None).is_ok());
+    }
+
+    #[test]
+    fn request_is_local_respects_forwarded_headers_for_admin_routes() {
+        let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 44321)));
+        let mut proxied = HeaderMap::new();
+        proxied.insert(
+            "X-Forwarded-For",
+            axum::http::HeaderValue::from_static("203.0.113.42"),
+        );
+        // With trust_forwarded_headers = true, reverse-proxied traffic is NOT local.
+        assert!(!request_is_local(loopback, &proxied, true));
+        // Direct loopback without forwarded headers stays local.
+        assert!(request_is_local(loopback, &HeaderMap::new(), true));
+        // With trust_forwarded_headers = false, raw peer IP decides.
+        assert!(request_is_local(loopback, &proxied, false));
     }
 
     #[test]

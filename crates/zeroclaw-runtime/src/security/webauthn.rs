@@ -593,7 +593,7 @@ impl WebAuthnManager {
             ".webauthn_credentials.tmp-{}",
             uuid::Uuid::new_v4()
         ));
-        {
+        let write_result: Result<()> = (|| {
             let mut opts = std::fs::OpenOptions::new();
             opts.create_new(true).write(true);
             #[cfg(unix)]
@@ -608,9 +608,14 @@ impl WebAuthnManager {
                 .context("Failed to write temporary WebAuthn credentials file")?;
             file.sync_all()
                 .context("Failed to sync temporary WebAuthn credentials file")?;
+            drop(file);
+            std::fs::rename(&tmp_path, &self.credentials_path)
+                .context("Failed to atomically replace WebAuthn credentials file")
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
         }
-        std::fs::rename(&tmp_path, &self.credentials_path)
-            .context("Failed to atomically replace WebAuthn credentials file")?;
 
         Ok(())
     }

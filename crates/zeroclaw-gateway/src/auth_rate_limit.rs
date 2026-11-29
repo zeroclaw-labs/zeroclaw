@@ -123,26 +123,15 @@ impl AuthRateLimiter {
             }
         }
 
-        // If `key` is not currently tracked and the table is at capacity, sweep
-        // expired entries and refuse with a retryable error rather than admitting
-        // an attempt whose accounting would have to be dropped.
-        if !inner.attempts.contains_key(key)
-            && !inner.lockouts.contains_key(key)
-            && Self::tracked_key_count(&inner) >= self.max_tracked_keys
-        {
-            Self::force_sweep(&mut inner, now);
-            if Self::tracked_key_count(&inner) >= self.max_tracked_keys {
-                let retry_after = Self::earliest_expiry_secs(&inner, now).max(1);
-                return Err(RateLimitError {
-                    retry_after_secs: retry_after,
-                });
-            }
-        }
-
         Ok(())
     }
 
     /// Record a new authentication attempt for `key`.
+    ///
+    /// Keeps memory bounded to `max_tracked_keys` without locking out unseen
+    /// remote clients: when full, sweeps expired entries and evicts the stalest
+    /// non-locked-out key (keeping active lockouts sticky so attackers cannot
+    /// evict their own lockout).
     pub fn record_attempt(&self, key: &str) {
         self.record_attempt_at(key, Instant::now());
     }
@@ -159,14 +148,21 @@ impl AuthRateLimiter {
             && Self::tracked_key_count(&inner) >= self.max_tracked_keys
         {
             Self::force_sweep(&mut inner, now);
-        }
-        // Only insert a brand-new key if capacity permits; keys already admitted
-        // before saturation are always accounted for.
-        if !inner.attempts.contains_key(key)
-            && !inner.lockouts.contains_key(key)
-            && Self::tracked_key_count(&inner) >= self.max_tracked_keys
-        {
-            return;
+            if Self::tracked_key_count(&inner) >= self.max_tracked_keys {
+                if let Some(evict_key) = inner
+                    .attempts
+                    .iter()
+                    .filter(|(k, _)| !inner.lockouts.contains_key(*k))
+                    .min_by_key(|(_, ts)| ts.last().copied())
+                    .map(|(k, _)| k.clone())
+                {
+                    inner.attempts.remove(&evict_key);
+                } else {
+                    // Every tracked slot is an active lockout; keep lockouts sticky
+                    // rather than evicting them or growing memory unboundedly.
+                    return;
+                }
+            }
         }
         let entries = inner.attempts.entry(key.to_owned()).or_default();
         if entries.len() <= (MAX_ATTEMPTS as usize).saturating_mul(2) {
@@ -181,27 +177,6 @@ impl AuthRateLimiter {
             .filter(|k| !inner.attempts.contains_key(*k))
             .count();
         inner.attempts.len() + extra_lockouts
-    }
-
-    fn earliest_expiry_secs(inner: &Inner, now: Instant) -> u64 {
-        let earliest_lockout = inner
-            .lockouts
-            .values()
-            .map(|locked_at| LOCKOUT_SECS.saturating_sub(now.duration_since(*locked_at).as_secs()))
-            .min();
-        let earliest_attempt = inner
-            .attempts
-            .iter()
-            .filter(|(k, _)| !inner.lockouts.contains_key(*k))
-            .filter_map(|(_, ts)| ts.last())
-            .map(|last| WINDOW_SECS.saturating_sub(now.duration_since(*last).as_secs()))
-            .min();
-        match (earliest_lockout, earliest_attempt) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => WINDOW_SECS,
-        }
     }
 
     /// Check whether `key` is currently locked out, without recording anything.
@@ -338,39 +313,32 @@ mod tests {
     }
 
     #[test]
-    fn saturation_refuses_new_keys_until_expiry_then_recovers() {
+    fn capacity_evicts_stalest_non_locked_out_key_without_blocking_unseen_clients() {
         let limiter = AuthRateLimiter::with_max_keys(2);
         let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
 
-        // Fill capacity with two distinct keys.
-        assert!(limiter.check_rate_limit_at("203.0.113.1", t0).is_ok());
-        limiter.record_attempt_at("203.0.113.1", t0);
+        // Lock out key 1 so it becomes sticky.
+        for _ in 0..MAX_ATTEMPTS {
+            assert!(limiter.check_rate_limit_at("203.0.113.1", t0).is_ok());
+            limiter.record_attempt_at("203.0.113.1", t0);
+        }
+        assert!(limiter.check_rate_limit_at("203.0.113.1", t0).is_err());
+
+        // Fill the second slot with a non-locked-out key.
         assert!(limiter.check_rate_limit_at("203.0.113.2", t0).is_ok());
         limiter.record_attempt_at("203.0.113.2", t0);
 
-        // Already-tracked keys remain admitted and accounted for while below MAX_ATTEMPTS.
-        assert!(limiter.check_rate_limit_at("203.0.113.1", t0).is_ok());
-        limiter.record_attempt_at("203.0.113.1", t0);
+        // An unseen legitimate client is NOT globally locked out at capacity.
+        assert!(limiter.check_rate_limit_at("203.0.113.3", t1).is_ok());
+        limiter.record_attempt_at("203.0.113.3", t1);
 
-        // A third unseen key is refused before auth with a retryable backoff rather
-        // than being admitted without accounting.
-        let err = limiter
-            .check_rate_limit_at("203.0.113.3", t0)
-            .expect_err("saturated table must refuse new keys");
-        assert!(err.retry_after_secs > 0 && err.retry_after_secs <= WINDOW_SECS);
-
-        // Once the attempt window expires, sweeping frees capacity and normal service resumes.
-        let after_window = t0 + Duration::from_secs(WINDOW_SECS + 1);
-        assert!(
-            limiter
-                .check_rate_limit_at("203.0.113.3", after_window)
-                .is_ok()
-        );
-        limiter.record_attempt_at("203.0.113.3", after_window);
-        assert!(
-            limiter
-                .check_rate_limit_at("203.0.113.4", after_window)
-                .is_ok()
-        );
+        // The locked-out attacker remains sticky while the stalest non-locked-out key was evicted.
+        assert!(limiter.check_rate_limit_at("203.0.113.1", t1).is_err());
+        let inner = limiter.inner.lock();
+        assert!(inner.lockouts.contains_key("203.0.113.1"));
+        assert!(!inner.attempts.contains_key("203.0.113.2"));
+        assert!(inner.attempts.contains_key("203.0.113.3"));
+        assert!(AuthRateLimiter::tracked_key_count(&inner) <= 2);
     }
 }
