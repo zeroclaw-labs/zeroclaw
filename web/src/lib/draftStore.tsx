@@ -18,7 +18,8 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { ApiError, patchConfig, type PatchOp, type PatchResponse } from './api';
+import { patchConfig, type PatchOp, type PatchResponse } from './api';
+import { t } from './i18n';
 
 type DraftEntry = {
   /** Raw input text the user has typed, as it appears in the input box. */
@@ -27,7 +28,24 @@ type DraftEntry = {
    *  happened yet (input was just typed); FieldForm refreshes this on
    *  every keystroke so the save path can stay parse-free. */
   value?: unknown;
+  invalidNumber?: never;
+} | {
+  /** Native number inputs do not expose malformed text to the application. */
+  invalidNumber: true;
 };
+
+/** First pending native number error, optionally restricted to a form's save scope. */
+export function invalidNumberDraftPath(
+  drafts: Record<string, DraftEntry>,
+  inScope: (path: string) => boolean = () => true,
+): string | undefined {
+  return Object.keys(drafts).find((path) => drafts[path]?.invalidNumber && inScope(path));
+}
+
+/** Localized save-blocking diagnostic, including the path if its row is hidden. */
+export function invalidNumberDraftMessage(path: string): string {
+  return `${path}: ${t('cfg.field.validation.mustBeNumber')}`;
+}
 
 type ConfigDraftState = {
   drafts: Record<string, DraftEntry>;
@@ -35,17 +53,20 @@ type ConfigDraftState = {
   tombstones: Set<string>;
 };
 
+type DiscardOptions = { preserveInvalidNumbers?: boolean };
+
 type ConfigDraftCtx = ConfigDraftState & {
   setDraft: (path: string, input: string, value?: unknown) => void;
+  setInvalidNumberDraft: (path: string) => void;
   clearDraft: (path: string) => void;
   setComment: (path: string, comment: string) => void;
   clearComment: (path: string) => void;
   stageTombstone: (path: string) => void;
   unstageTombstone: (path: string) => void;
   /** Drop drafts / comments / tombstones for exactly these paths. */
-  discardPaths: (paths: readonly string[]) => void;
+  discardPaths: (paths: readonly string[], options?: DiscardOptions) => void;
   /** Drop every draft / comment / tombstone whose path begins with `prefix`. */
-  discardSection: (prefix: string) => void;
+  discardSection: (prefix: string, options?: DiscardOptions) => void;
   /** Drop everything. */
   discardAll: () => void;
   /** Commit every staged draft + tombstone as a single PATCH and clear on success. */
@@ -61,6 +82,12 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
 
   const setDraft = useCallback((path: string, input: string, value?: unknown) => {
     setDrafts((prev) => ({ ...prev, [path]: { input, value } }));
+  }, []);
+
+  const setInvalidNumberDraft = useCallback((path: string) => {
+    setDrafts((prev) =>
+      prev[path]?.invalidNumber ? prev : { ...prev, [path]: { invalidNumber: true } },
+    );
   }, []);
 
   const clearDraft = useCallback((path: string) => {
@@ -110,14 +137,16 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  const discardPaths = useCallback((paths: readonly string[]) => {
-    const discard = new Set(paths);
-    if (discard.size === 0) return;
+  const discardMatching = useCallback((
+    matches: (path: string) => boolean,
+    options?: DiscardOptions,
+  ) => {
     setDrafts((prev) => {
       const next: Record<string, DraftEntry> = {};
       let changed = false;
       for (const [k, v] of Object.entries(prev)) {
-        if (discard.has(k)) {
+        // Completion of an older save must not discard a newer invalid edit.
+        if (matches(k) && !(options?.preserveInvalidNumbers && v.invalidNumber)) {
           changed = true;
         } else {
           next[k] = v;
@@ -129,7 +158,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
       const next: Record<string, string> = {};
       let changed = false;
       for (const [k, v] of Object.entries(prev)) {
-        if (discard.has(k)) {
+        if (matches(k)) {
           changed = true;
         } else {
           next[k] = v;
@@ -141,7 +170,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
       let changed = false;
       const next = new Set<string>();
       for (const k of prev) {
-        if (discard.has(k)) {
+        if (matches(k)) {
           changed = true;
         } else {
           next.add(k);
@@ -151,45 +180,14 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  const discardSection = useCallback((prefix: string) => {
-    const hasPrefix = (k: string) => k === prefix || k.startsWith(`${prefix}.`);
-    setDrafts((prev) => {
-      const next: Record<string, DraftEntry> = {};
-      let changed = false;
-      for (const [k, v] of Object.entries(prev)) {
-        if (hasPrefix(k)) {
-          changed = true;
-        } else {
-          next[k] = v;
-        }
-      }
-      return changed ? next : prev;
-    });
-    setComments((prev) => {
-      const next: Record<string, string> = {};
-      let changed = false;
-      for (const [k, v] of Object.entries(prev)) {
-        if (hasPrefix(k)) {
-          changed = true;
-        } else {
-          next[k] = v;
-        }
-      }
-      return changed ? next : prev;
-    });
-    setTombstones((prev) => {
-      let changed = false;
-      const next = new Set<string>();
-      for (const k of prev) {
-        if (hasPrefix(k)) {
-          changed = true;
-        } else {
-          next.add(k);
-        }
-      }
-      return changed ? next : prev;
-    });
-  }, []);
+  const discardPaths = useCallback((paths: readonly string[], options?: DiscardOptions) => {
+    const discard = new Set(paths);
+    if (discard.size > 0) discardMatching((path) => discard.has(path), options);
+  }, [discardMatching]);
+
+  const discardSection = useCallback((prefix: string, options?: DiscardOptions) => {
+    discardMatching((path) => path === prefix || path.startsWith(`${prefix}.`), options);
+  }, [discardMatching]);
 
   const discardAll = useCallback(() => {
     setDrafts({});
@@ -201,6 +199,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
     const ops: PatchOp[] = [];
     const draftedPaths = new Set<string>();
     for (const [path, entry] of Object.entries(drafts)) {
+      if (entry.invalidNumber) throw new Error(invalidNumberDraftMessage(path));
       draftedPaths.add(path);
       const op: PatchOp = { op: 'replace', path, value: entry.value };
       const c = comments[path];
@@ -218,19 +217,10 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
     if (ops.length === 0) {
       return { saved: true, results: [], warnings: [] };
     }
-    try {
-      const resp = await patchConfig(ops);
-      // Successful save: clear everything that just landed.
-      setDrafts({});
-      setComments({});
-      setTombstones(new Set());
-      return resp;
-    } catch (e) {
-      // Surface ApiError unchanged so the banner can display field-bound errors.
-      if (e instanceof ApiError) throw e;
-      throw e;
-    }
-  }, [drafts, comments, tombstones]);
+    const resp = await patchConfig(ops);
+    discardMatching(() => true, { preserveInvalidNumbers: true });
+    return resp;
+  }, [drafts, comments, tombstones, discardMatching]);
 
   // The drafts outlive the config form, so the warning before leaving the
   // page lives here: a reload or a closed tab asks first while anything is
@@ -253,6 +243,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
       comments,
       tombstones,
       setDraft,
+      setInvalidNumberDraft,
       clearDraft,
       setComment,
       clearComment,
@@ -268,6 +259,7 @@ export function ConfigDraftProvider({ children }: { children: ReactNode }) {
       comments,
       tombstones,
       setDraft,
+      setInvalidNumberDraft,
       clearDraft,
       setComment,
       clearComment,
