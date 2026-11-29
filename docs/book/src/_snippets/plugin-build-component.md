@@ -23,5 +23,5 @@ keys) and matches its `wasm_sha256` digest. Only custom embedders constructing
 allowlist (so `.cwasm` loads fail closed) and should use a standard build with
 `plugins-wasm-cranelift` enabled so the host compiles portable `.wasm`
 components directly. Precompile with a matching Wasmtime CLI version when
-building for a custom runtime-only host — a version-mismatched artifact is
+building for a custom runtime-only host; a version-mismatched artifact is
 rejected by Wasmtime's deserialization check, not silently misloaded.
