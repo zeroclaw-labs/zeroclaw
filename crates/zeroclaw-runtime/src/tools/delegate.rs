@@ -2281,11 +2281,7 @@ impl DelegateTool {
         };
         let profile = config.risk_profiles.get(risk_profile)?;
         Some(SecurityPolicy {
-            allowed_tools: if profile.allowed_tools.is_empty() {
-                None
-            } else {
-                Some(profile.allowed_tools.clone())
-            },
+            allowed_tools: profile.effective_allowed_tools(),
             excluded_tools: if profile.excluded_tools.is_empty() {
                 None
             } else {
@@ -5790,8 +5786,8 @@ impl DelegateTool {
                     },
                     ResolvedRuntimeKnobs {
                         max_tool_iterations: loop_runtime.max_tool_iterations,
-                        excluded_tools: &[],
-                        dedup_exempt_tools: tool_policy.excluded_tools.as_deref().unwrap_or(&[]),
+                        excluded_tools: tool_policy.excluded_tools.as_deref().unwrap_or(&[]),
+                        dedup_exempt_tools: &loop_runtime.tool_call_dedup_exempt,
                         pacing: &pacing,
                         strict_tool_parsing: loop_runtime.strict_tool_parsing,
                         parallel_tools: loop_runtime.parallel_tools,
@@ -11469,6 +11465,53 @@ mod tests {
         ));
         assert!(!DelegateTool::delegate_admits_with_mcp(
             &policy,
+            "server__tool"
+        ));
+    }
+
+    #[test]
+    fn resolve_tool_policy_from_config_honors_deny_all_tools_and_legacy_sentinel() {
+        let mut deny_flag_cfg = Config::default();
+        deny_flag_cfg.risk_profiles.insert(
+            "deny_flag".to_string(),
+            RiskProfileConfig {
+                deny_all_tools: true,
+                allowed_tools: vec![],
+                ..Default::default()
+            },
+        );
+        deny_flag_cfg.risk_profiles.insert(
+            "legacy_none".to_string(),
+            RiskProfileConfig {
+                allowed_tools: vec!["__none__".to_string()],
+                ..Default::default()
+            },
+        );
+        let tool = DelegateTool::new(HashMap::new(), None, test_security());
+
+        let flag_policy = tool
+            .resolve_tool_policy_from_config(Some(&deny_flag_cfg), "deny_flag")
+            .expect("deny_flag policy resolves from live config");
+        assert_eq!(flag_policy.allowed_tools, Some(Vec::new()));
+        assert!(!DelegateTool::delegate_admits_with_mcp(
+            &flag_policy,
+            "echo_tool"
+        ));
+        assert!(!DelegateTool::delegate_admits_with_mcp(
+            &flag_policy,
+            "server__tool"
+        ));
+
+        let sentinel_policy = tool
+            .resolve_tool_policy_from_config(Some(&deny_flag_cfg), "legacy_none")
+            .expect("legacy_none policy resolves from live config");
+        assert_eq!(sentinel_policy.allowed_tools, Some(Vec::new()));
+        assert!(!DelegateTool::delegate_admits_with_mcp(
+            &sentinel_policy,
+            "echo_tool"
+        ));
+        assert!(!DelegateTool::delegate_admits_with_mcp(
+            &sentinel_policy,
             "server__tool"
         ));
     }
