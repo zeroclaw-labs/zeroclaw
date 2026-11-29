@@ -69,3 +69,69 @@ are untouched.
 
 For the runtime internals, the permission model, the memory model, and the
 agent loop, see [Runtime internals](./internals.md).
+
+## Trying native Turso memory in a custom build
+
+The `all` build includes native Turso support; the standard `dist` build does not.
+To include just this backend in a default build, run `cargo build --locked --features memory-turso --bin zeroclaw`.
+Compiling in Turso does not select it or migrate an existing store. Start with a **fresh test install**.
+In that install's existing config, select Turso both for the shared store and for
+its participating agents. For example, for an already configured `scribe`:
+
+```toml
+[memory]
+backend = "turso"
+embedding_provider = "none"
+search_mode = "bm25"
+
+[agents.scribe.memory]
+backend = "turso"
+```
+
+To check a fresh install, have `scribe` store a note with a distinctive word.
+Exit, start a new `scribe` process, and recall that word. The original note
+should come back; a second Turso agent without a read grant should get no hit.
+
+This preview pins native Turso `0.9.0-pre.6`, enables MVCC and native full-text
+search, and stores data under `<data_dir>/turso-memory/`. It is for one running
+ZeroClaw process at a time. The normal build still defaults to SQLite. No
+storage alias, remote service, or session-backend change is needed. A binary
+without the feature rejects a Turso agent turn; it does not write the note to
+Markdown or SQLite instead. With agents configured, both `gateway start` and
+`daemon` open the selected Turso store before serving requests. If it cannot be
+opened, startup fails rather than accepting requests with memory disabled.
+The preview is intentionally not in quickstart.
+
+Use the agent's `memory_store` and `memory_recall` tools, then exit and recall
+from a new process. Agent grants, the memory policy and optional audit wrapper
+still apply. To try hybrid recall in a **separate fresh test store**, set these
+three embedding fields and the search mode under `[memory]`:
+
+```toml
+embedding_provider = "custom:http://127.0.0.1:8766"
+embedding_model = "all_minilm_l6_v2"
+embedding_dimensions = 384
+search_mode = "hybrid"
+```
+
+The model ID and vector width above are examples. Set them to the model served
+by your credential-free, OpenAI-compatible loopback endpoint and its output
+width. ZeroClaw does not install the model. If the model requires a query
+prefix, set `embedding_query_prefix`; it applies to searches, not documents. Only shared notes are embedded. Hybrid recall
+scores eligible vectors exactly in Rust and merges them with native keyword
+results; no vector index or background backfill. To repair missing embeddings
+without rewriting notes, stop every ZeroClaw process using this test store and
+run `zeroclaw --config-dir <test-config-dir> memory reindex` with the embedding service available.
+This operator command processes active shared notes across agents, not private
+notes or the full-text index. Repairs commit one at a time: if interrupted, rerun
+the same command. It skips already embedded notes, does not replace a newer
+revision, and reports incomplete inference as an error. Three consecutive inference
+failures stop the pass early rather than repeatedly calling an unavailable model.
+Keyword and embedding preview
+stores have distinct schemas: do not toggle an existing store between modes.
+An embedding store must reopen with the same endpoint, model ID and dimensions.
+To change models, embed the notes from text in a fresh store, even when the
+old and new models have the same output width.
+Typed memory, SQLite row retention and other bulk CLI operations are unsupported.
+Do not use it for irreplaceable notes: switching back to SQLite does **not**
+move Turso writes, and this preview has no supported live backup or migration.

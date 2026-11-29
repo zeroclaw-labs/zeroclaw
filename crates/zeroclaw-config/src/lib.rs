@@ -15,6 +15,7 @@ pub mod field_visibility;
 pub mod goal;
 pub mod helpers;
 pub mod live;
+pub mod memory_backend;
 pub mod migration;
 pub mod multi_agent;
 pub mod opt_in_tools;

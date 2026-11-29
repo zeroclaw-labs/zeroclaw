@@ -378,6 +378,7 @@ pub enum TunnelProviderKind {
 #[strum(serialize_all = "snake_case")]
 pub enum MemoryKind {
     Sqlite,
+    Turso,
     Json,
     InMemory,
     Markdown,

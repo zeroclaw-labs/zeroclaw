@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum MemoryBackendKind {
     Sqlite,
+    Turso,
     Postgres,
     Qdrant,
     Markdown,
@@ -25,6 +26,15 @@ const SQLITE_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
     uses_sqlite_hygiene: true,
     sqlite_based: true,
     optional_dependency: false,
+};
+
+const TURSO_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
+    key: "turso",
+    label: "Experimental native Turso — local keyword and hybrid search",
+    auto_save_default: true,
+    uses_sqlite_hygiene: false,
+    sqlite_based: false,
+    optional_dependency: true,
 };
 
 const MARKDOWN_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
@@ -93,6 +103,7 @@ pub fn classify_memory_backend(backend: &str) -> MemoryBackendKind {
     // construction like any other unrecognised name.
     match backend {
         "sqlite" => MemoryBackendKind::Sqlite,
+        "turso" => MemoryBackendKind::Turso,
         "postgres" => MemoryBackendKind::Postgres,
         "qdrant" => MemoryBackendKind::Qdrant,
         "markdown" => MemoryBackendKind::Markdown,
@@ -104,6 +115,7 @@ pub fn classify_memory_backend(backend: &str) -> MemoryBackendKind {
 pub fn memory_backend_profile(backend: &str) -> MemoryBackendProfile {
     match classify_memory_backend(backend) {
         MemoryBackendKind::Sqlite => SQLITE_PROFILE,
+        MemoryBackendKind::Turso => TURSO_PROFILE,
         MemoryBackendKind::Postgres => POSTGRES_PROFILE,
         MemoryBackendKind::Qdrant => QDRANT_PROFILE,
         MemoryBackendKind::Markdown => MARKDOWN_PROFILE,
