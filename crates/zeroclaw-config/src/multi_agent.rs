@@ -89,6 +89,9 @@ pub enum MemoryBackendKind {
     /// extra services.
     #[default]
     Sqlite,
+    /// Stores agent memories in an embedded Turso database.
+    /// Requires the `memory-turso` Cargo feature.
+    Turso,
     /// PostgreSQL with optional pgvector
     /// (`crates/zeroclaw-memory/src/postgres.rs`, feature `memory-postgres`).
     Postgres,
@@ -431,6 +434,7 @@ external_peers = ["@user_1", "@user_2"]
         let cases = [
             (MemoryBackendKind::None, "\"none\""),
             (MemoryBackendKind::Sqlite, "\"sqlite\""),
+            (MemoryBackendKind::Turso, "\"turso\""),
             (MemoryBackendKind::Postgres, "\"postgres\""),
             (MemoryBackendKind::Qdrant, "\"qdrant\""),
             (MemoryBackendKind::Markdown, "\"markdown\""),

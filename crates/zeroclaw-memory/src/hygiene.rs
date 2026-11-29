@@ -53,21 +53,6 @@ pub fn run_if_due(config: &MemoryConfig, workspace_dir: &Path) -> Result<()> {
         return Ok(());
     }
 
-    // Use policy engine for per-category retention overrides.
-    let enforcer = PolicyEnforcer::new(&config.policy);
-    let conversation_retention = enforcer.retention_days_for_category(
-        &crate::traits::MemoryCategory::Conversation,
-        config.conversation_retention_days,
-    );
-    let daily_retention = enforcer.retention_days_for_category(
-        &crate::traits::MemoryCategory::Daily,
-        config.daily_retention_days,
-    );
-    let core_retention = enforcer.retention_days_for_category(
-        &crate::traits::MemoryCategory::Core,
-        config.core_retention_days,
-    );
-
     let mut report = HygieneReport {
         archived_memory_files: archive_daily_memory_files(
             workspace_dir,
@@ -76,18 +61,35 @@ pub fn run_if_due(config: &MemoryConfig, workspace_dir: &Path) -> Result<()> {
         archived_session_files: archive_session_files(workspace_dir, config.archive_after_days)?,
         purged_memory_archives: purge_memory_archives(workspace_dir, config.purge_after_days)?,
         purged_session_archives: purge_session_archives(workspace_dir, config.purge_after_days)?,
-        pruned_conversation_rows: prune_category_rows(
-            workspace_dir,
-            conversation_retention,
-            "conversation",
-            false,
-        )?,
-        pruned_daily_rows: prune_category_rows(workspace_dir, daily_retention, "daily", false)?,
-        pruned_core_rows: prune_category_rows(workspace_dir, core_retention, "core", true)?,
+        ..Default::default()
     };
-    let budget_report = compact_budget_rows(workspace_dir, config)?;
-    report.pruned_daily_rows += budget_report.daily_rows;
-    report.pruned_core_rows += budget_report.core_rows;
+    // Turso never owns memory/brain.db. This also applies to governance calls
+    // made outside the factory. File archival and audit retention are shared.
+    if crate::backend_kind_from_dotted(&config.backend) != "turso" {
+        // Use policy engine for per-category retention overrides.
+        let enforcer = PolicyEnforcer::new(&config.policy);
+        let conversation_retention = enforcer.retention_days_for_category(
+            &crate::traits::MemoryCategory::Conversation,
+            config.conversation_retention_days,
+        );
+        let daily_retention = enforcer.retention_days_for_category(
+            &crate::traits::MemoryCategory::Daily,
+            config.daily_retention_days,
+        );
+        let core_retention = enforcer.retention_days_for_category(
+            &crate::traits::MemoryCategory::Core,
+            config.core_retention_days,
+        );
+
+        report.pruned_conversation_rows =
+            prune_category_rows(workspace_dir, conversation_retention, "conversation", false)?;
+        report.pruned_daily_rows =
+            prune_category_rows(workspace_dir, daily_retention, "daily", false)?;
+        report.pruned_core_rows = prune_category_rows(workspace_dir, core_retention, "core", true)?;
+        let budget_report = compact_budget_rows(workspace_dir, config)?;
+        report.pruned_daily_rows += budget_report.daily_rows;
+        report.pruned_core_rows += budget_report.core_rows;
+    }
 
     // Retention cleanup is independent from new audit collection: disabling
     // audit stops new rows, but existing sensitive rows still honor retention.
