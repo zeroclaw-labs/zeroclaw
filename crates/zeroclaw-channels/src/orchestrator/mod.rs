@@ -13643,12 +13643,15 @@ fn build_channel_by_id(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("qq", &alias))
             };
-            Ok(Arc::new(QQChannel::new(
-                qq.app_id.clone(),
-                qq.app_secret.clone(),
-                alias,
-                peer_resolver,
-            )))
+            Ok(Arc::new(
+                QQChannel::new(
+                    qq.app_id.clone(),
+                    qq.app_secret.clone(),
+                    alias,
+                    peer_resolver,
+                )
+                .with_workspace_dir(one_shot_channel_workspace_dir(&config, "qq", "default")),
+            ))
         }
         #[cfg(not(feature = "channel-qq"))]
         "qq" => {
@@ -18022,7 +18025,8 @@ pub async fn deliver_announcement(
             let ch =
                 TelegramChannel::new(tg.bot_token.clone(), alias, peer_resolver, tg.mention_only)
                     .with_api_base(tg.api_base_url.clone())
-                    .with_rich_messages(tg.rich_messages);
+                    .with_rich_messages(tg.rich_messages)
+                    .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
         }
         #[cfg(not(feature = "channel-telegram"))]
@@ -18149,7 +18153,8 @@ pub async fn deliver_announcement(
                 alias,
                 peer_resolver,
             )
-            .with_proxy_url(qq.proxy_url.clone());
+            .with_proxy_url(qq.proxy_url.clone())
+            .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
         }
         #[cfg(not(feature = "channel-qq"))]
@@ -58590,6 +58595,58 @@ Done."#;
             msg.contains("[channels.qq.qq] not configured"),
             "qq.qq must report the real config table; got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "channel-telegram")]
+    async fn deliver_announcement_telegram_sends_workspace_attachment() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/bot123:test-token/sendDocument"))
+            .and(body_string_contains("report-body"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":{}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: data_dir.clone(),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        config.channels.telegram.insert(
+            "default".to_string(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled: true,
+                bot_token: "123:test-token".to_string(),
+                api_base_url: server.uri(),
+                ..Default::default()
+            },
+        );
+        let ws = config.channel_workspace_dir("telegram.default");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), b"report-body").unwrap();
+
+        deliver_announcement(
+            &config,
+            "telegram.default",
+            "42",
+            None,
+            "[DOCUMENT:note.txt]",
+        )
+        .await
+        .expect("deliver_announcement must wire workspace_dir for Telegram attachments");
+
+        server.verify().await;
     }
 
     #[tokio::test]
