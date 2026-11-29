@@ -3,6 +3,7 @@ pub enum MemoryBackendKind {
     Sqlite,
     Lucid,
     Postgres,
+    Mariadb,
     Qdrant,
     Markdown,
     None,
@@ -56,6 +57,15 @@ const POSTGRES_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
     optional_dependency: true,
 };
 
+const MARIADB_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
+    key: "mariadb",
+    label: "MariaDB/MySQL — remote durable storage (keyword recall, no vector search)",
+    auto_save_default: true,
+    uses_sqlite_hygiene: false,
+    sqlite_based: false,
+    optional_dependency: true,
+};
+
 const QDRANT_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
     key: "qdrant",
     label: "Qdrant — vector database for semantic search via [memory.qdrant]",
@@ -83,10 +93,11 @@ const CUSTOM_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
     optional_dependency: false,
 };
 
-const SELECTABLE_MEMORY_BACKENDS: [MemoryBackendProfile; 5] = [
+const SELECTABLE_MEMORY_BACKENDS: [MemoryBackendProfile; 6] = [
     SQLITE_PROFILE,
     LUCID_PROFILE,
     POSTGRES_PROFILE,
+    MARIADB_PROFILE,
     MARKDOWN_PROFILE,
     NONE_PROFILE,
 ];
@@ -104,6 +115,7 @@ pub fn classify_memory_backend(backend: &str) -> MemoryBackendKind {
         "sqlite" => MemoryBackendKind::Sqlite,
         "lucid" => MemoryBackendKind::Lucid,
         "postgres" => MemoryBackendKind::Postgres,
+        "mariadb" | "mysql" => MemoryBackendKind::Mariadb,
         "qdrant" => MemoryBackendKind::Qdrant,
         "markdown" => MemoryBackendKind::Markdown,
         "none" => MemoryBackendKind::None,
@@ -116,6 +128,7 @@ pub fn memory_backend_profile(backend: &str) -> MemoryBackendProfile {
         MemoryBackendKind::Sqlite => SQLITE_PROFILE,
         MemoryBackendKind::Lucid => LUCID_PROFILE,
         MemoryBackendKind::Postgres => POSTGRES_PROFILE,
+        MemoryBackendKind::Mariadb => MARIADB_PROFILE,
         MemoryBackendKind::Qdrant => QDRANT_PROFILE,
         MemoryBackendKind::Markdown => MARKDOWN_PROFILE,
         MemoryBackendKind::None => NONE_PROFILE,
@@ -136,6 +149,15 @@ mod tests {
             MemoryBackendKind::Postgres
         );
         assert_eq!(
+            classify_memory_backend("mariadb"),
+            MemoryBackendKind::Mariadb
+        );
+        assert_eq!(
+            classify_memory_backend("mysql"),
+            MemoryBackendKind::Mariadb,
+            "mysql is accepted as a MariaDB alias"
+        );
+        assert_eq!(
             classify_memory_backend("markdown"),
             MemoryBackendKind::Markdown
         );
@@ -150,12 +172,13 @@ mod tests {
     #[test]
     fn selectable_backends_are_ordered_for_onboarding() {
         let backends = selectable_memory_backends();
-        assert_eq!(backends.len(), 5);
+        assert_eq!(backends.len(), 6);
         assert_eq!(backends[0].key, "sqlite");
         assert_eq!(backends[1].key, "lucid");
         assert_eq!(backends[2].key, "postgres");
-        assert_eq!(backends[3].key, "markdown");
-        assert_eq!(backends[4].key, "none");
+        assert_eq!(backends[3].key, "mariadb");
+        assert_eq!(backends[4].key, "markdown");
+        assert_eq!(backends[5].key, "none");
     }
 
     #[test]
@@ -165,6 +188,20 @@ mod tests {
         assert!(profile.optional_dependency);
         assert!(!profile.uses_sqlite_hygiene);
         assert!(profile.auto_save_default);
+    }
+
+    #[test]
+    fn mariadb_profile_is_optional_non_sqlite_backend_without_vectors() {
+        let profile = memory_backend_profile("mariadb");
+        assert!(!profile.sqlite_based);
+        assert!(profile.optional_dependency);
+        assert!(!profile.uses_sqlite_hygiene);
+        assert!(profile.auto_save_default);
+        assert!(
+            profile.label.contains("no vector search"),
+            "the profile label must state the keyword-only contract: {}",
+            profile.label
+        );
     }
 
     #[test]
@@ -198,7 +235,9 @@ mod tests {
 
     #[test]
     fn each_known_backend_profile_carries_a_matching_key() {
-        for name in ["sqlite", "lucid", "postgres", "qdrant", "markdown", "none"] {
+        for name in [
+            "sqlite", "lucid", "postgres", "mariadb", "qdrant", "markdown", "none",
+        ] {
             assert_eq!(
                 memory_backend_profile(name).key,
                 name,

@@ -425,6 +425,7 @@ channel-feishu = ["channel-lark"]
 whatsapp-web = ["zeroclaw-channels/whatsapp-web", "zeroclaw-gateway?/whatsapp-web"]
 voice-wake = ["zeroclaw-channels/voice-wake"]
 memory-postgres = ["zeroclaw-memory/memory-postgres"]
+memory-mariadb = ["zeroclaw-memory/memory-mariadb"]
 
 # Backends and platform flags — each forwards to ONE crate
 observability-prometheus = [
@@ -504,7 +505,7 @@ ci-all = [
     "sandbox-landlock", "sandbox-bubblewrap",
     "browser-native", "probe",
     "plugins-wasm", "plugins-wasm-cranelift",
-    "webauthn", "memory-postgres",
+    "webauthn", "memory-postgres", "memory-mariadb",
     "tools-saas", "tools-coding-cli", "tools-external",
 ]
 

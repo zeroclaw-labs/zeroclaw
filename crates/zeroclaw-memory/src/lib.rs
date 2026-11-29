@@ -24,6 +24,8 @@ pub mod knowledge_graph;
 #[cfg(feature = "memory-postgres")]
 pub mod knowledge_graph_pg;
 pub mod lucid;
+#[cfg(feature = "memory-mariadb")]
+pub mod mariadb;
 pub mod markdown;
 pub mod merge;
 pub mod none;
@@ -56,6 +58,9 @@ pub use backend::{
     memory_backend_profile, selectable_memory_backends,
 };
 pub use lucid::LucidMemory;
+#[cfg(feature = "memory-mariadb")]
+#[allow(unused_imports)]
+pub use mariadb::MariadbMemory;
 pub use markdown::MarkdownMemory;
 pub use none::NoneMemory;
 pub use policy::PolicyEnforcer;
@@ -78,8 +83,8 @@ pub use traits::{
 pub use zeroclaw_api::embedding::EmbeddingIdentity;
 use zeroclaw_config::providers::ModelProviders;
 use zeroclaw_config::schema::{
-    ActiveStorage, Config, EmbeddingRouteConfig, MemoryConfig, MemoryPolicyConfig,
-    PostgresStorageConfig,
+    ActiveStorage, Config, EmbeddingRouteConfig, MariadbStorageConfig, MemoryConfig,
+    MemoryPolicyConfig, PostgresStorageConfig,
 };
 
 #[cfg(feature = "memory-postgres")]
@@ -107,6 +112,31 @@ fn build_postgres_memory(_storage: &PostgresStorageConfig) -> anyhow::Result<Box
     anyhow::bail!(
         "memory backend 'postgres' requested but this build was compiled without \
          `memory-postgres`; rebuild with `--features memory-postgres`"
+    )
+}
+
+#[cfg(feature = "memory-mariadb")]
+fn build_mariadb_memory(storage: &MariadbStorageConfig) -> anyhow::Result<mariadb::MariadbMemory> {
+    use mariadb::MariadbMemory;
+    let db_url = storage
+        .db_url
+        .as_deref()
+        .context("memory backend 'mariadb' requires [storage.mariadb.<alias>].db_url")?;
+    MariadbMemory::new(
+        "mariadb",
+        db_url,
+        &storage.schema,
+        &storage.table,
+        storage.connect_timeout_secs,
+        storage.tls,
+    )
+}
+
+#[cfg(not(feature = "memory-mariadb"))]
+fn build_mariadb_memory(_storage: &MariadbStorageConfig) -> anyhow::Result<Box<dyn Memory>> {
+    anyhow::bail!(
+        "memory backend 'mariadb' requested but this build was compiled without \
+         `memory-mariadb`; rebuild with `--features memory-mariadb`"
     )
 }
 
@@ -169,6 +199,12 @@ where
         MemoryBackendKind::Postgres => {
             anyhow::bail!(
                 "postgres backend requires storage config; \
+                 call create_memory_with_storage_and_routes instead of create_memory_with_builders"
+            )
+        }
+        MemoryBackendKind::Mariadb => {
+            anyhow::bail!(
+                "mariadb backend requires storage config; \
                  call create_memory_with_storage_and_routes instead of create_memory_with_builders"
             )
         }
@@ -766,6 +802,29 @@ fn build_memory_with_storage(
         }
     }
 
+    if matches!(backend_kind, MemoryBackendKind::Mariadb) {
+        let maria_cfg = match active_storage {
+            ActiveStorage::Mariadb(m) => m,
+            _ => anyhow::bail!(
+                "memory backend 'mariadb' requires a `[storage.mariadb.<alias>]` entry \
+                 referenced by `memory.backend = \"mariadb.<alias>\"`"
+            ),
+        };
+        #[cfg(feature = "memory-mariadb")]
+        {
+            return wrap_scanned_and_audit(
+                build_mariadb_memory(maria_cfg)?,
+                &config.policy,
+                workspace_dir,
+                config.audit_enabled,
+            );
+        }
+        #[cfg(not(feature = "memory-mariadb"))]
+        {
+            return build_mariadb_memory(maria_cfg);
+        }
+    }
+
     if matches!(backend_kind, MemoryBackendKind::Lucid) {
         let local = build_sqlite_memory(
             config,
@@ -1008,9 +1067,11 @@ impl AgentMemorySource {
         match backend {
             Backend::Markdown => Self::WorkspaceMarkdown,
             Backend::None => Self::Disabled,
-            Backend::Sqlite | Backend::Postgres | Backend::Qdrant | Backend::Lucid => {
-                Self::InstallWide
-            }
+            Backend::Sqlite
+            | Backend::Postgres
+            | Backend::Mariadb
+            | Backend::Qdrant
+            | Backend::Lucid => Self::InstallWide,
         }
     }
 }
@@ -2199,11 +2260,56 @@ store_timeout_ms = 40000
         );
     }
 
+    #[cfg(not(feature = "memory-mariadb"))]
+    #[test]
+    fn factory_mariadb_without_feature_gives_clear_error() {
+        use zeroclaw_config::schema::MariadbStorageConfig;
+        let tmp = TempDir::new().unwrap();
+        let cfg = MemoryConfig {
+            backend: "mariadb.default".into(),
+            ..MemoryConfig::default()
+        };
+        let storage = MariadbStorageConfig {
+            db_url: Some("mysql://placeholder".into()),
+            ..MariadbStorageConfig::default()
+        };
+        let error = create_memory_with_storage_and_routes(
+            &cfg,
+            &[],
+            ActiveStorage::Mariadb(&storage),
+            tmp.path(),
+            None,
+            None,
+        )
+        .err()
+        .expect("backend=mariadb without memory-mariadb feature should fail");
+        assert!(
+            error.to_string().contains("memory-mariadb"),
+            "error should mention the feature flag: {error}"
+        );
+    }
+
     #[test]
     fn factory_postgres_without_storage_alias_errors() {
         let tmp = TempDir::new().unwrap();
         let cfg = MemoryConfig {
             backend: "postgres.default".into(),
+            ..MemoryConfig::default()
+        };
+        let error = create_memory(&cfg, tmp.path(), None)
+            .err()
+            .expect("dotted backend references require the full Config");
+        assert!(
+            error.to_string().contains("full Config"),
+            "error should require config-aware construction: {error}"
+        );
+    }
+
+    #[test]
+    fn factory_mariadb_without_storage_alias_errors() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = MemoryConfig {
+            backend: "mariadb.default".into(),
             ..MemoryConfig::default()
         };
         let error = create_memory(&cfg, tmp.path(), None)
