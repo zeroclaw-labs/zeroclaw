@@ -187,11 +187,11 @@ impl MariadbMemory {
             "
         ))?;
 
-        // Upgrade the pre-reset `dev`-line schema (PR #2800) in place when an
-        // operator already has a MariaDB memory table. Fresh installs already
-        // have every column, so each ALTER is a no-op. The `IF [NOT] EXISTS`
-        // DDL used here is MariaDB syntax; fresh MySQL schemas are complete
-        // from CREATE TABLE above, so MySQL only skips this legacy path.
+        // Upgrade the pre-reset `dev`-line schema in place when an operator
+        // already has a MariaDB memory table. Fresh installs already have
+        // every column, so each ALTER is a no-op. The `IF [NOT] EXISTS` DDL
+        // used here is MariaDB syntax; fresh MySQL schemas are complete from
+        // CREATE TABLE above, so MySQL only skips this legacy path.
         let version: Option<String> = conn.query_first("SELECT VERSION()")?;
         let is_mariadb = version
             .as_deref()
