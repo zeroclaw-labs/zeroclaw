@@ -1,5 +1,7 @@
-//! Helpers that the tests of several modules share, so no production module has
-//! to carry scaffolding for another module's tests.
+//! Helpers that the tests of several modules share. The seams they hook into,
+//! such as the actions run before the trim and migration renames and the record
+//! of the last temp file created, stay in the modules that own that code, under
+//! `cfg(test)`, because they sit inside it.
 
 use std::fs;
 use std::path::Path;

@@ -150,13 +150,14 @@ fn before_migrate_rename_hook() {
 fn before_migrate_rename_hook() {}
 
 /// Installs an action that runs on this thread inside the migration, after its
-/// temp file is written and before the rename, and removes it on drop. The
-/// writer's tests use it too, to fail the migration that startup runs.
+/// temp file is written and before the rename, and removes it on drop. It is not
+/// only for sweeping: the writer's tests use it to fail the migration that
+/// startup runs, and the migration's own tests to sweep during it.
 #[cfg(test)]
-pub(crate) struct SweepDuringMigration;
+pub(crate) struct BeforeMigrateRenameAction;
 
 #[cfg(test)]
-impl SweepDuringMigration {
+impl BeforeMigrateRenameAction {
     pub(crate) fn install(action: impl FnMut() + 'static) -> Self {
         RUN_BEFORE_MIGRATE_RENAME.with(|slot| *slot.borrow_mut() = Some(Box::new(action)));
         Self
@@ -164,7 +165,7 @@ impl SweepDuringMigration {
 }
 
 #[cfg(test)]
-impl Drop for SweepDuringMigration {
+impl Drop for BeforeMigrateRenameAction {
     fn drop(&mut self) {
         RUN_BEFORE_MIGRATE_RENAME.with(|slot| *slot.borrow_mut() = None);
     }
@@ -481,7 +482,7 @@ mod tests {
             ORPHAN_MIN_AGE + std::time::Duration::from_secs(3600),
             false,
         );
-        let _during = SweepDuringMigration::install(action);
+        let _during = BeforeMigrateRenameAction::install(action);
 
         let err = migrate_legacy_jsonl_in_place(&path)
             .expect_err("a migration whose temp file was removed cannot rename it");
@@ -508,7 +509,7 @@ mod tests {
         let path = tmp.path().join("trace.jsonl");
         write_jsonl(&path, &[LEGACY_ROW]);
         let (action, removed) = sweep_ahead_action(&path, std::time::Duration::ZERO, false);
-        let _during = SweepDuringMigration::install(action);
+        let _during = BeforeMigrateRenameAction::install(action);
 
         migrate_legacy_jsonl_in_place(&path).unwrap();
 
@@ -536,7 +537,7 @@ mod tests {
             ORPHAN_MIN_AGE + std::time::Duration::from_secs(3600),
             true,
         );
-        let _during = SweepDuringMigration::install(action);
+        let _during = BeforeMigrateRenameAction::install(action);
 
         migrate_legacy_jsonl_in_place(&path).unwrap();
 

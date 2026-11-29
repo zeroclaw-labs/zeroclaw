@@ -1795,7 +1795,7 @@ mod tests {
 
         let (action, removed) =
             sweep_ahead_action(&log, ORPHAN_MIN_AGE + Duration::from_secs(3600), false);
-        let during = crate::migrate::SweepDuringMigration::install(action);
+        let during = crate::migrate::BeforeMigrateRenameAction::install(action);
         let warnings = CapturedWarnings::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(warnings.clone())
