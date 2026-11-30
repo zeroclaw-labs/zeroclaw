@@ -10,8 +10,8 @@ microphone, or telephony provider is required.
 For plain text, omit `bridge_command` and leave `calls_enabled` off. ZeroClaw
 then connects to the official SimpleX CLI directly from Rust. This path does
 not require Node.js or Chromium. It currently sends complete replies and
-supports incoming text and quotes; voice notes, calls, live edits, and automatic
-bot menu registration still use the bridge described below.
+supports incoming text, quotes, and automatic bot menu registration. Voice
+notes, calls, and live edits still use the bridge described below.
 
 ## Install
 

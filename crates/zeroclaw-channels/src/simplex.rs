@@ -1416,9 +1416,19 @@ impl Channel for SimplexChannel {
             let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
             let cancel = self.inner.cancel.lock().clone();
             let mut ingress = OrderedMessageIngress::new(self.clone(), tx, 1);
+            // Profile commands use their own socket so a slow registration
+            // cannot delay incoming messages or consume their events.
+            let menu = async {
+                if let Ok(mut cli) = cli::Cli::connect(&settings, &self.inner.alias).await {
+                    let _ = cli.register_bot_menu(&simplex_bot_commands()).await;
+                }
+            };
+            tokio::pin!(menu);
+            let mut menu_pending = true;
             loop {
                 tokio::select! {
                     () = cancel.cancelled() => return Ok(()),
+                    () = &mut menu, if menu_pending => menu_pending = false,
                     frame = cli.next_event() => {
                         for event in ingress::text_events(&frame?) {
                             ingress.submit(event)?;
@@ -2245,6 +2255,26 @@ mod tests {
             assert_eq!(msg.content, "hello");
             assert_eq!(msg.reply_target, "17");
 
+            let (stream, _) = socket.accept().await.unwrap();
+            let mut profile = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let expected = simplex_bot_commands();
+            for (command, response) in [
+                ("/p".to_owned(), json!({"type":"userProfile","profile":{}})),
+                (
+                    format!("/set bot commands {}", expected.iter().map(|command| {
+                        format!("'{}':{}", command["label"].as_str().unwrap(), command["keyword"].as_str().unwrap())
+                    }).collect::<Vec<_>>().join(",")),
+                    json!({"type":"cmdOk"}),
+                ),
+                ("/p".to_owned(), json!({"type":"userProfile","profile":{"peerType":"bot","preferences":{"commands":expected}}})),
+            ] {
+                let frame = profile.next().await.unwrap().unwrap();
+                let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                assert_eq!(frame["cmd"], command);
+                profile.send(Message::Text(json!({
+                    "corrId":frame["corrId"],"resp":response
+                }).to_string().into())).await.unwrap();
+            }
             let sending = zeroclaw_spawn::spawn!(async move {
                 channel.send(&SendMessage::new("**Hi**", "17")).await
             });

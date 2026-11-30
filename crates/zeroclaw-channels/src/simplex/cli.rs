@@ -13,6 +13,63 @@ use super::{MAX_FRAME, RPC_TIMEOUT};
 pub(super) struct Cli(WebSocketStream<MaybeTlsStream<TcpStream>>);
 
 impl Cli {
+    pub(super) async fn register_bot_menu(&mut self, expected: &[Value]) -> Result<()> {
+        fn matches(profile: &Value, expected: &[Value]) -> bool {
+            profile["peerType"] == "bot"
+                && profile["preferences"]["commands"]
+                    .as_array()
+                    .is_some_and(|actual| {
+                        actual.len() == expected.len()
+                            && actual.iter().zip(expected).all(|(actual, expected)| {
+                                actual["type"] == expected["type"]
+                                    && actual["keyword"] == expected["keyword"]
+                                    && actual["label"] == expected["label"]
+                                    && actual["params"].is_null()
+                            })
+                    })
+        }
+        let profile = self.command("/p").await?;
+        ensure!(
+            profile["type"] == "userProfile",
+            "simplex_bot_profile_unavailable"
+        );
+        if matches(&profile["profile"], expected) {
+            return Ok(());
+        }
+        let mut entries = Vec::with_capacity(expected.len());
+        for command in expected {
+            let label = command["label"]
+                .as_str()
+                .context("simplex_bot_label_missing")?;
+            let keyword = command["keyword"]
+                .as_str()
+                .context("simplex_bot_command_missing")?;
+            ensure!(
+                !label.is_empty()
+                    && !label.contains('\\')
+                    && !label.contains('\'')
+                    && !label.chars().any(char::is_control),
+                "simplex_invalid_bot_label"
+            );
+            ensure!(
+                !keyword.is_empty()
+                    && keyword
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
+                "simplex_invalid_bot_command"
+            );
+            entries.push(format!("'{label}':{keyword}"));
+        }
+        self.command(&format!("/set bot commands {}", entries.join(",")))
+            .await?;
+        let profile = self.command("/p").await?;
+        ensure!(
+            matches(&profile["profile"], expected),
+            "simplex_bot_menu_not_confirmed"
+        );
+        Ok(())
+    }
+
     pub(super) async fn connect(
         settings: &zeroclaw_config::simplex::SimplexConfig,
         alias: &str,
