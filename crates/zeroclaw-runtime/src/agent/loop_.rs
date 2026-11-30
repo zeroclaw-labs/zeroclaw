@@ -3523,6 +3523,7 @@ pub(crate) fn process_message_shared<'a>(
         origin,
         None,
         internal_principal,
+        Vec::new(),
     )
 }
 
@@ -3553,6 +3554,7 @@ pub fn process_message_with_capabilities<'a>(
         origin,
         None,
         internal_principal,
+        Vec::new(),
     )
 }
 
@@ -3582,6 +3584,7 @@ pub(crate) fn process_message_shared_with_capabilities<'a>(
         origin,
         execution_admission,
         internal_principal,
+        Vec::new(),
     )
 }
 
@@ -3698,6 +3701,7 @@ pub(crate) async fn process_message_shared_with_live_config_and_admission_and_pr
         origin,
         execution_admission,
         internal_principal,
+        Vec::new(),
     )
     .await
 }
@@ -3744,6 +3748,36 @@ pub async fn process_message_with_live_config_and_admission(
         origin,
         execution_admission,
         None,
+        Vec::new(),
+    )
+    .await
+}
+
+/// [`process_message_with_live_config_and_admission`] that seeds the turn with a
+/// caller-supplied prior transcript (gateway webhook / dashboard resume) so the
+/// provider sees earlier turns instead of a one-shot prompt.
+pub async fn process_message_with_live_config_and_admission_and_history(
+    config: Config,
+    live_config: zeroclaw_config::live::LiveConfigHandle,
+    agent_alias: &str,
+    message: &str,
+    session_id: Option<&str>,
+    origin: TurnOrigin,
+    execution_admission: Option<AgentExecutionAdmission>,
+    prior_history: Vec<ChatMessage>,
+) -> Result<String> {
+    process_message_inner(
+        Arc::new(config),
+        Some(live_config),
+        None,
+        None,
+        agent_alias,
+        message,
+        session_id,
+        origin,
+        execution_admission,
+        None,
+        prior_history,
     )
     .await
 }
@@ -3761,6 +3795,7 @@ async fn process_message_inner(
     origin: TurnOrigin,
     execution_admission: Option<AgentExecutionAdmission>,
     internal_principal: Option<zeroclaw_api::ingress::InternalPrincipal>,
+    prior_history: Vec<ChatMessage>,
 ) -> Result<String> {
     use ::zeroclaw_log::Instrument;
     if let Some(admission) = execution_admission.as_ref() {
@@ -4311,12 +4346,19 @@ async fn process_message_inner(
             format!("{context}[{now}] {effective_message}")
         };
 
-        let mut history = vec![
-            ChatMessage::system(&system_prompt),
-            ChatMessage::user(&enriched),
-        ];
-        // One-shot transcript: no prior trim ran, so no crumb exists.
-        let mut history_has_trim_breadcrumb = false;
+        let mut history = Vec::with_capacity(prior_history.len() + 2);
+        // A restored webhook/gateway transcript may already carry the synthetic
+        // trim breadcrumb as its leading message (the durable transcript has no
+        // system rows), so derive provenance from it exactly like the
+        // orchestrator's hydration does. A fresh (no-prior) turn stays one-shot
+        // with no crumb.
+        let mut history_has_trim_breadcrumb = prior_history.first().is_some_and(|first| {
+            first.role == "user"
+                && crate::agent::history::is_history_trim_breadcrumb_text(&first.content)
+        });
+        history.push(ChatMessage::system(&system_prompt));
+        history.extend(prior_history);
+        history.push(ChatMessage::user(&enriched));
         let mut excluded_tools = compute_excluded_mcp_tools(
             &tools_registry,
             &agent.resolved.tool_filter_groups,

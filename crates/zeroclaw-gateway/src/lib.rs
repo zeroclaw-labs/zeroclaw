@@ -3635,6 +3635,7 @@ pub(crate) async fn run_gateway_chat_with_tools(
     message: &str,
     session_id: Option<&str>,
     agent_override: Option<&str>,
+    prior_history: Vec<zeroclaw_providers::ChatMessage>,
 ) -> anyhow::Result<GatewayChatOutcome> {
     if let Some(err) = needs_quickstart_for(&state.model) {
         return Err(err);
@@ -3646,6 +3647,10 @@ pub(crate) async fn run_gateway_chat_with_tools(
     // doesn't go through the cost-tracking scope.
     #[cfg(test)]
     {
+        // The mock provider doesn't assemble a real history, so `prior_history`
+        // is only consumed by the production runtime path. The transcript
+        // round-trip itself is covered by the webhook-ingress unit tests.
+        let _ = &prior_history;
         record_gateway_chat_dispatch_for_test(message, session_id, agent_override);
         let response = state
             .model_provider
@@ -3701,7 +3706,7 @@ pub(crate) async fn run_gateway_chat_with_tools(
             turn_usage.clone(),
             zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                 cost_tracking_context,
-                zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission(
+                zeroclaw_runtime::agent::loop_::process_message_with_live_config_and_admission_and_history(
                     config,
                     state.config.clone(),
                     &agent_alias,
@@ -3709,6 +3714,7 @@ pub(crate) async fn run_gateway_chat_with_tools(
                     session_id,
                     zeroclaw_api::ingress::TurnOrigin::Interactive,
                     Some(execution_admission),
+                    prior_history,
                 ),
             ),
         ))
@@ -4206,7 +4212,14 @@ async fn handle_webhook(
         .await;
     }
 
-    match run_gateway_chat_with_tools(&state, message, session_id.as_deref(), agent_override).await
+    match run_gateway_chat_with_tools(
+        &state,
+        message,
+        session_id.as_deref(),
+        agent_override,
+        Vec::new(),
+    )
+    .await
     {
         Ok(GatewayChatOutcome { response, .. }) => {
             let duration = started_at.elapsed();
@@ -15249,6 +15262,158 @@ data: [DONE]\n\n";
             needs_quickstart_channel_reply(),
             "unconfigured gateway sends the quickstart reply, not silence"
         );
+    }
+
+    /// Dispatch one verified Linq message through the shared lifecycle in
+    /// `Synchronous` mode so a test can await each turn deterministically
+    /// (FastAck spawns background tasks that are awkward to join).
+    #[cfg(feature = "channel-linq")]
+    async fn dispatch_linq_message(
+        state: &AppState,
+        channel: &Arc<dyn Channel>,
+        sender: &str,
+        content: &str,
+    ) {
+        let verified = webhook_ingress::authenticate(
+            &webhook_ingress::LINQ_WEBHOOK,
+            "default",
+            Some("secret"),
+            &HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+            |_, _, _| true,
+        )
+        .expect("stub verification must succeed");
+
+        let verified = verified
+            .parse_messages(|body| {
+                assert_eq!(body, b"{}", "the parser receives the verified request body");
+                Ok::<_, ()>(vec![test_channel_message(sender, content)])
+            })
+            .expect("verified request should parse");
+
+        let (status, _body) = webhook_ingress::dispatch_verified_webhook(
+            state,
+            verified,
+            webhook_ingress::WebhookDispatchContext {
+                channel: Arc::clone(channel),
+                memory_key: linq_memory_key,
+                agent_override: None,
+                mode: webhook_ingress::WebhookDispatchMode::Synchronous,
+                suppress_reply_send: false,
+            },
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A model provider that blocks until `n` concurrent calls rendezvous, so a
+    /// concurrency test can force every turn to load its transcript before any
+    /// turn persists.
+    #[cfg(feature = "channel-linq")]
+    struct BarrierProvider {
+        barrier: Arc<tokio::sync::Barrier>,
+    }
+
+    #[cfg(feature = "channel-linq")]
+    #[async_trait]
+    impl ModelProvider for BarrierProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.barrier.wait().await;
+            Ok("ok".into())
+        }
+    }
+
+    #[cfg(feature = "channel-linq")]
+    impl ::zeroclaw_api::attribution::Attributable for BarrierProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "BarrierProvider"
+        }
+    }
+
+    #[cfg(feature = "channel-linq")]
+    #[tokio::test]
+    async fn webhook_history_persists_across_turns_end_to_end() {
+        let dir = tempfile::tempdir().expect("webhook history temp dir");
+        let mut state = linq_test_state("default", Some("secret"));
+        let backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(dir.path())
+                .expect("sqlite session backend"),
+        );
+        state.session_backend = Some(backend.clone());
+        let channel: Arc<dyn Channel> = Arc::new(CapturingChannel::default());
+        let history_key = zeroclaw_channels::orchestrator::conversation_history_key(
+            &test_channel_message("+15551234567", "List SOPs"),
+        );
+
+        dispatch_linq_message(&state, &channel, "+15551234567", "List SOPs").await;
+        dispatch_linq_message(&state, &channel, "+15551234567", "Can you run it").await;
+
+        let loaded = backend.load(&history_key);
+        assert_eq!(loaded.len(), 4, "two turns must persist four messages");
+        assert_eq!(loaded[0].role, "user");
+        assert_eq!(loaded[0].content, "List SOPs");
+        assert_eq!(loaded[1].role, "assistant");
+        assert_eq!(loaded[1].content, "ok");
+        assert_eq!(loaded[2].role, "user");
+        assert_eq!(loaded[2].content, "Can you run it");
+        assert_eq!(loaded[3].role, "assistant");
+        assert_eq!(loaded[3].content, "ok");
+    }
+
+    #[cfg(feature = "channel-linq")]
+    #[tokio::test]
+    async fn concurrent_webhook_turns_do_not_lose_history() {
+        let dir = tempfile::tempdir().expect("webhook history temp dir");
+        let mut state = linq_test_state("default", Some("secret"));
+        let backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(dir.path())
+                .expect("sqlite session backend"),
+        );
+        state.session_backend = Some(backend.clone());
+        // Both turns rendezvous in the provider before either persists, so each
+        // loads the same (empty) transcript; the per-key write lock plus its
+        // re-read must keep both turns.
+        state.model_provider = Arc::new(BarrierProvider {
+            barrier: Arc::new(tokio::sync::Barrier::new(2)),
+        });
+        let channel: Arc<dyn Channel> = Arc::new(CapturingChannel::default());
+        let history_key = zeroclaw_channels::orchestrator::conversation_history_key(
+            &test_channel_message("+15551234567", "turn A"),
+        );
+
+        tokio::join!(
+            dispatch_linq_message(&state, &channel, "+15551234567", "turn A"),
+            dispatch_linq_message(&state, &channel, "+15551234567", "turn B"),
+        );
+
+        let loaded = backend.load(&history_key);
+        assert_eq!(
+            loaded.len(),
+            4,
+            "concurrent turns must not overwrite each other"
+        );
+        let user_turns: Vec<&str> = loaded
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(user_turns.len(), 2);
+        assert!(user_turns.contains(&"turn A"));
+        assert!(user_turns.contains(&"turn B"));
     }
 
     #[cfg(feature = "channel-linq")]
