@@ -5824,41 +5824,45 @@ impl DelegateTool {
                     None
                 };
                 let filesystem_tools_unavailable = needs_fs_tools && fs_runtime.is_none();
-                let mut target_fs_tools: HashMap<String, Box<dyn Tool>> =
-                    if let Some(runtime) = fs_runtime {
-                        let mut tools = crate::tools::default_tools_with_runtime(
-                            Arc::clone(&target_policy),
-                            runtime.clone(),
-                        );
-                        tools.push(crate::tools::image_info_tool(Arc::clone(&target_policy)));
-                        let mut tools: HashMap<String, Box<dyn Tool>> = tools
-                            .into_iter()
-                            .map(|tool| (tool.name().to_string(), tool))
-                            .collect();
-                        // The shell entry `default_tools_with_runtime` just built carries
-                        // `NoopSandbox` unconditionally (that factory also backs several
-                        // sandbox-free SOP/automation registries, so it can't become
-                        // sandbox-aware itself) - swap it for one rebuilt with the target's
-                        // own configured OS sandbox and shell-timeout contract.
-                        if let Some(shell) = self
+                let mut target_fs_tools: HashMap<String, Box<dyn Tool>> = if let Some(runtime) =
+                    fs_runtime
+                {
+                    let mut tools = crate::tools::default_tools_with_runtime(
+                        Arc::clone(&target_policy),
+                        runtime.clone(),
+                    );
+                    tools.push(crate::tools::image_info_tool(Arc::clone(&target_policy)));
+                    let mut tools: HashMap<String, Box<dyn Tool>> = tools
+                        .into_iter()
+                        .map(|tool| (tool.name().to_string(), tool))
+                        .collect();
+                    // The shell entry `default_tools_with_runtime` just built carries
+                    // `NoopSandbox` unconditionally (that factory also backs several
+                    // sandbox-free SOP/automation registries, so it can't become
+                    // sandbox-aware itself) - swap it for one rebuilt with the target's
+                    // own configured OS sandbox and shell-timeout contract. A runtime
+                    // with no shell already had `shell` removed from that registry,
+                    // and the rebuild must not put it back.
+                    if runtime.has_shell_access()
+                        && let Some(shell) = self
                             .rebuild_target_shell_tool(Arc::clone(&target_policy), runtime.clone())
-                        {
-                            tools.insert(
-                                "shell".to_string(),
-                                Box::new(crate::tools::RateLimitedTool::new(
-                                    shell,
-                                    Arc::clone(&target_policy),
-                                )) as Box<dyn Tool>,
-                            );
-                        }
-                        // Whichever shell was built above validates commands with
-                        // `target_policy`, which carries the caller's command
-                        // bounds (see `policy_for_target`), so no separate
-                        // wrapper is needed to gate it.
-                        tools
-                    } else {
-                        HashMap::new()
-                    };
+                    {
+                        tools.insert(
+                            "shell".to_string(),
+                            Box::new(crate::tools::RateLimitedTool::new(
+                                shell,
+                                Arc::clone(&target_policy),
+                            )) as Box<dyn Tool>,
+                        );
+                    }
+                    // Whichever shell was built above validates commands with
+                    // `target_policy`, which carries the caller's command
+                    // bounds (see `policy_for_target`), so no separate
+                    // wrapper is needed to gate it.
+                    tools
+                } else {
+                    HashMap::new()
+                };
 
                 // Tools that bind `workspace_dir`/`SecurityPolicy` state at construction
                 // time the exact same way as the filesystem tools above, but are only
@@ -6228,20 +6232,23 @@ impl DelegateTool {
                                 Some(Arc::clone(&bounded_ceiling)),
                             ))),
                         );
-                        target_identity_bound_tools.insert(
-                            "schedule".to_string(),
-                            Box::new(ToolArcRef::new(crate::tools::schedule_tool(
-                                Arc::clone(&target_policy),
-                                Arc::clone(root_config),
-                                agent_name,
-                                Arc::clone(runtime),
-                                // `schedule` creates shell jobs only, so it has
-                                // no stored tool set to cap: the ceiling is
-                                // applied as a refusal when the caller did not
-                                // hold `shell` itself.
-                                Some(Arc::clone(&bounded_ceiling)),
-                            ))),
-                        );
+                        // `schedule` creates shell jobs only, so the registry omits it on a
+                        // runtime with no shell, and the rebuild omits it there too.
+                        if runtime.has_shell_access() {
+                            target_identity_bound_tools.insert(
+                                "schedule".to_string(),
+                                Box::new(ToolArcRef::new(crate::tools::schedule_tool(
+                                    Arc::clone(&target_policy),
+                                    Arc::clone(root_config),
+                                    agent_name,
+                                    Arc::clone(runtime),
+                                    // `schedule` has no stored tool set to cap: the
+                                    // ceiling is applied as a refusal when the
+                                    // caller did not hold `shell` itself.
+                                    Some(Arc::clone(&bounded_ceiling)),
+                                ))),
+                            );
+                        }
 
                         #[cfg(any(
                             feature = "tool-claude-code",
