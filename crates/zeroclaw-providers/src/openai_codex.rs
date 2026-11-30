@@ -1031,16 +1031,16 @@ pub(crate) fn process_sse_chunk(
 
 fn parse_sse_turn(body: &str) -> anyhow::Result<ResponsesTurnResult> {
     let mut state = ResponsesStreamState::default();
-    let mut buffer = body.to_string();
+    let mut remaining = body;
 
-    while let Some(idx) = buffer.find("\n\n") {
-        let chunk = buffer[..idx].to_string();
-        buffer = buffer[idx + 2..].to_string();
-        process_sse_chunk(&chunk, &mut state)?;
+    while let Some(idx) = remaining.find("\n\n") {
+        let chunk = &remaining[..idx];
+        remaining = &remaining[idx + 2..];
+        process_sse_chunk(chunk, &mut state)?;
     }
 
-    if !buffer.trim().is_empty() {
-        process_sse_chunk(&buffer, &mut state)?;
+    if !remaining.trim().is_empty() {
+        process_sse_chunk(remaining, &mut state)?;
     }
 
     Ok(ResponsesTurnResult {
