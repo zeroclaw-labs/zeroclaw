@@ -1719,7 +1719,7 @@ impl GoalSessionDriver for PausingExecutionDriver {
     }
 }
 
-const INVALID_LIVE_VERIFIER_ERROR: &str = "Goal configuration does not admit execution: [dangling_reference] goal.verifier.model_provider = \"openai.missing\" but no matching providers.models entry is configured (goal.verifier.model_provider)";
+const INVALID_LIVE_VERIFIER_ERROR: &str = "Goal configuration does not admit execution: [dangling_reference] goal.verifier.model_provider has no matching configured providers.models entry (goal.verifier.model_provider)";
 
 // Observe the concrete pausing fixture without treating publication custody as
 // execution. The failed task's lease must never enter any execution method.
@@ -1842,7 +1842,7 @@ impl GoalSessionExecutionLease for LiveConfigObservingLease {
         assert_eq!(native.op_index, None);
         assert_eq!(
             native.message,
-            "goal.verifier.model_provider = \"openai.missing\" but no matching providers.models entry is configured"
+            "goal.verifier.model_provider has no matching configured providers.models entry"
         );
         assert_eq!(format!("{error:#}"), INVALID_LIVE_VERIFIER_ERROR);
         assert_eq!(*self.events.lock().unwrap(), Vec::<&str>::new());
@@ -2171,6 +2171,8 @@ struct LeaseObservingRegistry {
     task_after_goal_read: Option<TaskRecord>,
     goal_after_goal_read: Option<GoalTaskRecord>,
     goal_read_observed: AtomicBool,
+    state_before_first_post_write_read: Option<(TaskRecord, GoalTaskRecord)>,
+    mutation_applied: AtomicBool,
 }
 
 impl LeaseObservingRegistry {
@@ -2191,7 +2193,7 @@ impl LeaseObservingRegistry {
                 originator_chain: Vec::new(),
                 delivered: false,
                 idem_key: None,
-                principal_id: Some("@alice:example.org".to_owned()),
+                principal_id: Some("@test-user:example.org".to_owned()),
                 session_id: Some(ingress.session_key().durable_id()),
                 execution_epoch: 1,
                 started_at: "2026-09-02T00:00:00Z".to_owned(),
@@ -2208,6 +2210,8 @@ impl LeaseObservingRegistry {
             task_after_goal_read: None,
             goal_after_goal_read: None,
             goal_read_observed: AtomicBool::new(false),
+            state_before_first_post_write_read: None,
+            mutation_applied: AtomicBool::new(false),
         }
     }
 
@@ -2291,6 +2295,11 @@ impl GoalTaskRegistry for LeaseObservingRegistry {
 
     async fn get_goal_task(&self, task_id: &str) -> anyhow::Result<Option<GoalTaskRecord>> {
         assert_eq!(task_id, self.task.id);
+        if self.mutation_applied.load(Ordering::SeqCst)
+            && let Some((_, goal)) = &self.state_before_first_post_write_read
+        {
+            return Ok(Some(goal.clone()));
+        }
         if self.replacement_after_missing_goal.is_some() {
             self.missing_goal_observed.store(true, Ordering::SeqCst);
             return Ok(None);
@@ -2341,6 +2350,17 @@ impl GoalTaskRegistry for LeaseObservingRegistry {
         session_id: &str,
     ) -> anyhow::Result<Option<TaskRecord>> {
         assert_eq!(self.task.session_id.as_deref(), Some(session_id));
+        if self.mutation_applied.load(Ordering::SeqCst)
+            && let Some((task, _)) = &self.state_before_first_post_write_read
+        {
+            return Ok(Some(task.clone()));
+        }
+        if self.pause_observed.load(Ordering::SeqCst) != 0 {
+            let mut task = self.task.clone();
+            task.status = TaskStatus::Paused;
+            task.execution_epoch += 1;
+            return Ok(Some(task));
+        }
         Ok(Some(if self.goal_read_observed.load(Ordering::SeqCst) {
             self.task_after_goal_read
                 .as_ref()
@@ -2390,13 +2410,19 @@ impl GoalTaskRegistry for LeaseObservingRegistry {
 
     async fn resume_session_goal(
         &self,
-        _task_id: &str,
-        _session_id: &str,
-        _expected_epoch: i64,
+        task_id: &str,
+        session_id: &str,
+        expected_epoch: i64,
         _owner_pid: u32,
         _owner_boot_id: &str,
     ) -> anyhow::Result<GoalTransitionResult> {
-        panic!("unexpected resume")
+        assert_eq!(task_id, self.task.id);
+        assert_eq!(self.task.session_id.as_deref(), Some(session_id));
+        assert_eq!(expected_epoch, self.task.execution_epoch);
+        assert_eq!(self.task.status, TaskStatus::Paused);
+        assert!(self.state_before_first_post_write_read.is_some());
+        self.mutation_applied.store(true, Ordering::SeqCst);
+        Ok(GoalTransitionResult::Applied)
     }
 
     async fn finish_session_goal(
@@ -2433,13 +2459,19 @@ impl GoalTaskRegistry for LeaseObservingRegistry {
 
     async fn update_session_goal_limits(
         &self,
-        _task_id: &str,
-        _session_id: &str,
-        _expected_epoch: i64,
-        _token_limit: Option<u64>,
-        _cost_limit_usd: Option<f64>,
+        task_id: &str,
+        session_id: &str,
+        expected_epoch: i64,
+        token_limit: Option<u64>,
+        cost_limit_usd: Option<f64>,
     ) -> anyhow::Result<GoalTransitionResult> {
-        panic!("unexpected session limits update")
+        assert_eq!(task_id, self.task.id);
+        assert_eq!(self.task.session_id.as_deref(), Some(session_id));
+        assert_eq!(expected_epoch, self.task.execution_epoch);
+        assert_eq!((token_limit, cost_limit_usd), (Some(100), Some(0.75)));
+        assert!(self.state_before_first_post_write_read.is_some());
+        self.mutation_applied.store(true, Ordering::SeqCst);
+        Ok(GoalTransitionResult::Applied)
     }
 
     async fn delete_session_goal(
@@ -2454,11 +2486,11 @@ impl GoalTaskRegistry for LeaseObservingRegistry {
 
 fn matrix_ingress() -> GoalIngressContext {
     GoalIngressContext::trusted(
-        GoalSessionKey::matrix("matrix_room__room_example_org__alice_example_org").unwrap(),
+        GoalSessionKey::matrix("matrix_room__room_example_org__test-user_example_org").unwrap(),
         "main",
         "matrix:primary",
         GoalIngressPrincipal::Matrix {
-            raw_mxid: "@alice:example.org".into(),
+            raw_mxid: "@test-user:example.org".into(),
         },
     )
     .unwrap()
@@ -7789,20 +7821,20 @@ async fn submission_debug_does_not_expose_goal_text_or_raw_principals() {
     assert!(debug.contains("surface: Matrix"));
     assert!(debug.contains("command_kind: \"start\""));
     assert!(!debug.contains("private stop condition"));
-    assert!(!debug.contains("@alice:example.org"));
+    assert!(!debug.contains("@test-user:example.org"));
 
     let ingress_debug = format!("{ingress:?}");
-    assert!(!ingress_debug.contains("@alice:example.org"));
+    assert!(!ingress_debug.contains("@test-user:example.org"));
     let scope_debug = format!(
         "{:?}",
         GoalExecutionScope::new(
             "goal-1",
-            "matrix_room__room_example_org__alice_example_org",
+            "matrix_room__room_example_org__test-user_example_org",
             1
         )
         .unwrap()
     );
-    assert!(!scope_debug.contains("alice_example_org"));
+    assert!(!scope_debug.contains("test-user_example_org"));
     let parent_debug = format!(
         "{:?}",
         GoalParentTurn {
@@ -7834,7 +7866,7 @@ fn identical_raw_ids_from_matrix_and_zerocode_are_not_the_same_session() {
 
 #[test]
 fn matrix_history_key_must_already_use_the_canonical_session_form() {
-    let raw = "matrix_room:!room:example.org:@alice:example.org";
+    let raw = "matrix_room:!room:example.org:@test-user:example.org";
 
     assert!(GoalSessionKey::matrix(raw).is_err());
     assert!(GoalSessionKey::matrix(" matrix_room").is_err());
@@ -7844,9 +7876,9 @@ fn matrix_history_key_must_already_use_the_canonical_session_form() {
 #[test]
 fn trusted_ingress_rejects_invalid_or_cross_surface_authority() {
     let matrix_key =
-        GoalSessionKey::matrix("matrix_room__room_example_org__alice_example_org").unwrap();
+        GoalSessionKey::matrix("matrix_room__room_example_org__test-user_example_org").unwrap();
     let matrix_principal = GoalIngressPrincipal::Matrix {
-        raw_mxid: "@alice:example.org".into(),
+        raw_mxid: "@test-user:example.org".into(),
     };
 
     assert!(
@@ -7889,14 +7921,14 @@ fn trusted_ingress_rejects_invalid_or_cross_surface_authority() {
 #[test]
 fn trusted_ingress_rejects_noncanonical_principal_identity() {
     let session_key =
-        GoalSessionKey::matrix("matrix_room__room_example_org__alice_example_org").unwrap();
+        GoalSessionKey::matrix("matrix_room__room_example_org__test-user_example_org").unwrap();
 
     let error = GoalIngressContext::trusted(
         session_key,
         "main",
         "matrix:primary",
         GoalIngressPrincipal::Matrix {
-            raw_mxid: " @alice:example.org ".into(),
+            raw_mxid: " @test-user:example.org ".into(),
         },
     )
     .unwrap_err();
@@ -8031,7 +8063,7 @@ async fn controller_uses_only_a_host_validated_submission_for_lifecycle_transiti
         .expect("the started Goal extension must exist");
     assert_eq!(
         stored_task.principal_id.as_deref(),
-        Some("@alice:example.org")
+        Some("@test-user:example.org")
     );
     assert_eq!(
         stored_goal.objective,
@@ -9245,17 +9277,95 @@ async fn status_for_registry(
     ingress: &GoalIngressContext,
     registry: Arc<LeaseObservingRegistry>,
 ) -> GoalResponse {
+    command_for_registry(config, ingress, registry, GoalCommand::Status).await
+}
+
+async fn command_for_registry(
+    config: &GoalHostSettings<'_>,
+    ingress: &GoalIngressContext,
+    registry: Arc<LeaseObservingRegistry>,
+    command: GoalCommand,
+) -> GoalResponse {
     let controller = GoalController::new(registry as Arc<dyn GoalTaskRegistry>);
     let submission = GoalExecutionHost::new()
-        .submit(
-            config,
-            ingress.clone(),
-            recording_driver(ingress),
-            GoalCommand::Status,
-        )
+        .submit(config, ingress.clone(), recording_driver(ingress), command)
         .await
         .unwrap();
     controller.submit(config, &submission).await.unwrap()
+}
+
+#[tokio::test]
+async fn resume_acknowledges_only_its_own_committed_epoch() {
+    let config = valid_goal_config(true);
+    let settings = host_settings(&config);
+    let ingress = matrix_ingress();
+    for superseded in [false, true] {
+        let mut registry =
+            LeaseObservingRegistry::running_for(&ingress, Arc::new(AtomicUsize::new(1)));
+        registry.task.status = TaskStatus::Paused;
+        registry.task.execution_epoch = 2;
+        let mut observed = registry.task.clone();
+        observed.status = if superseded {
+            TaskStatus::Cancelled
+        } else {
+            TaskStatus::Running
+        };
+        observed.execution_epoch = if superseded { 4 } else { 3 };
+        registry.state_before_first_post_write_read = Some((observed, registry.goal.clone()));
+
+        let response = command_for_registry(
+            &settings,
+            &ingress,
+            Arc::new(registry),
+            GoalCommand::Resume { response: None },
+        )
+        .await;
+        match (superseded, response) {
+            (true, GoalResponse::Stale) => {}
+            (false, GoalResponse::Resumed(projection)) => {
+                assert_eq!(projection.status, TaskStatus::Running);
+                assert_eq!(projection.execution_epoch, 3);
+            }
+            outcome => panic!("unexpected resume acknowledgment: {outcome:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn budget_acknowledges_only_its_own_limits_at_the_same_epoch() {
+    use zeroclaw_commands::goal::{GoalBudgetLimits, GoalBudgetSelection};
+
+    let config = valid_goal_config(true);
+    let settings = host_settings(&config);
+    let ingress = matrix_ingress();
+    for superseded in [false, true] {
+        let mut registry =
+            LeaseObservingRegistry::running_for(&ingress, Arc::new(AtomicUsize::new(1)));
+        let mut observed = registry.goal.clone();
+        observed.effective_token_limit = Some(if superseded { 200 } else { 100 });
+        observed.effective_cost_limit_usd = Some(0.75);
+        registry.state_before_first_post_write_read = Some((registry.task.clone(), observed));
+
+        let response = command_for_registry(
+            &settings,
+            &ingress,
+            Arc::new(registry),
+            GoalCommand::SetBudget(GoalBudgetSelection::Limits(GoalBudgetLimits {
+                token_limit: Some(100),
+                cost_limit_usd: Some(0.75),
+            })),
+        )
+        .await;
+        match (superseded, response) {
+            (true, GoalResponse::Stale) => {}
+            (false, GoalResponse::BudgetUpdated(projection)) => {
+                assert_eq!(projection.execution_epoch, 1);
+                assert_eq!(projection.token_limit, Some(100));
+                assert_eq!(projection.cost_limit_usd, Some(0.75));
+            }
+            outcome => panic!("unexpected budget acknowledgment: {outcome:?}"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -10284,6 +10394,52 @@ async fn assert_post_commit_projection_failure_is_settled(resume: bool, cancelle
         );
         assert_eq!(driver.execution_acquires.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test]
+async fn start_hands_off_the_same_epoch_when_projection_observes_updated_limits() {
+    use zeroclaw_commands::goal::{GoalBudgetLimits, GoalBudgetSelection};
+
+    let directory = TempDir::new().unwrap();
+    let store = Arc::new(SqliteTaskStore::new(directory.path()).unwrap());
+    let runtime = GoalRuntime::new(store as Arc<dyn GoalTaskRegistry>);
+    let connection = rusqlite::Connection::open(directory.path().join("control_plane.db")).unwrap();
+    // Deterministically change the limits visible to projection without
+    // changing the committed lifecycle or execution epoch.
+    connection
+        .execute_batch(
+            "CREATE TRIGGER update_start_limits AFTER INSERT ON goal_tasks
+             BEGIN UPDATE goal_tasks SET effective_token_limit = 200
+                   WHERE task_id = NEW.task_id; END;",
+        )
+        .unwrap();
+    let config = valid_goal_config(true);
+    let settings = host_settings(&config);
+    let ingress = matrix_ingress();
+    let driver = recording_driver(&ingress);
+    let (response, request) = runtime
+        .submit(
+            &settings,
+            ingress,
+            driver,
+            GoalCommand::Start {
+                budget: GoalBudgetSelection::Limits(GoalBudgetLimits {
+                    token_limit: Some(100),
+                    cost_limit_usd: None,
+                }),
+                objective: "finish the bounded task".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .into_parts();
+    let GoalResponse::Started(projection) = response else {
+        panic!("a limit update must not suppress a committed start");
+    };
+    assert_eq!(projection.token_limit, Some(200));
+    let request = request.expect("the running epoch must retain its execution handoff");
+    assert_eq!(request.scope().task_id(), projection.task_id);
+    assert_eq!(request.scope().execution_epoch(), 1);
 }
 
 #[tokio::test]
