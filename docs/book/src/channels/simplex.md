@@ -7,10 +7,16 @@ separate Node.js/Chromium helper supplies virtual audio using SimpleX's
 unmodified WebRTC implementation. No phone number, registered account, physical
 microphone, or telephony provider is required.
 
+For plain text, omit `bridge_command` and leave `calls_enabled` off. ZeroClaw
+then connects to the official SimpleX CLI directly from Rust. This path does
+not require Node.js or Chromium. It currently sends complete replies and
+supports incoming text and quotes; voice notes, calls, live edits, and automatic
+bot menu registration still use the bridge described below.
+
 ## Install
 
 Build ZeroClaw with `cargo build --release --features embedded-web,channel-simplex`.
-Install Node.js 20 or newer and ffmpeg/ffprobe with AAC support, then prepare the helper from the repository root:
+For the voice and live-edit bridge, install Node.js 20 or newer and ffmpeg/ffprobe with AAC support. Prepare the helper from the repository root:
 
 ```sh
 cd contrib/simplex
