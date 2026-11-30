@@ -8725,10 +8725,6 @@ mod tests {
 
     #[tokio::test]
     async fn session_load_restore_trim_keeps_created_at_of_the_retained_rows() {
-        // Prediction written before running, without the store fix: FAILS. The
-        // restore-time trim goes through `replace_transcript`, which rewrote every
-        // row with the time of the replacement, so the four retained rows would
-        // carry the load time instead of the time they were first persisted.
         let cwd = tempfile::tempdir().unwrap();
         let store = Arc::new(AcpSessionStore::new(cwd.path()).unwrap());
         let session_id = "session-load-restore-trim-times";
@@ -8802,6 +8798,10 @@ mod tests {
             after.len(),
             5,
             "breadcrumb plus two retained turns: {after:?}"
+        );
+        assert!(
+            !after[0].0.starts_with("turn "),
+            "the first row is the breadcrumb: {after:?}"
         );
         assert!(
             after[0].1 > before[5].1,
