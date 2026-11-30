@@ -510,9 +510,7 @@ async fn assert_matrix_goal_stop_order_and_bound(check_bound: bool) {
     provider.hold_first.store(true, Ordering::SeqCst);
     let mut config = matrix_control_test_config();
     config.data_dir = directory.path().to_owned();
-    config.goal.enabled = true;
-    config.goal.verifier.model_provider = "custom.fixture".into();
-    config.providers.models.ensure("custom", "fixture").unwrap();
+    configure_matrix_fixture_verifier(&mut config);
     config.reliability.provider_retries = 0;
     let mut context = test_runtime_ctx_with_config_agent_and_provider_ref(
         channel.clone(),
@@ -942,9 +940,7 @@ async fn assert_matrix_fenced_parent_failure_delivery(
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let mut config = matrix_control_test_config();
     config.data_dir = directory.path().to_owned();
-    config.goal.enabled = true;
-    config.goal.verifier.model_provider = "custom.fixture".into();
-    config.providers.models.ensure("custom", "fixture").unwrap();
+    configure_matrix_fixture_verifier(&mut config);
     config.reliability.provider_retries = 0;
     let mut context = test_runtime_ctx_with_config_agent_and_provider_ref(
         channel.clone(),
@@ -1632,9 +1628,7 @@ async fn assert_matrix_failure_delivery_behind_ordinary_lane(case: MatrixFailure
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let mut config = matrix_control_test_config();
     config.data_dir = directory.path().to_owned();
-    config.goal.enabled = true;
-    config.goal.verifier.model_provider = "custom.fixture".into();
-    config.providers.models.ensure("custom", "fixture").unwrap();
+    configure_matrix_fixture_verifier(&mut config);
     config.reliability.provider_retries = 0;
     config
         .channels
@@ -2420,9 +2414,7 @@ async fn matrix_goal_failed_predecessor_max_epoch_status_preserves_terminal_reco
     let provider = Arc::new(GoalFailedPredecessorProvider::default());
     let mut config = matrix_control_test_config();
     config.data_dir = directory.path().to_owned();
-    config.goal.enabled = true;
-    config.goal.verifier.model_provider = "custom.fixture".into();
-    config.providers.models.ensure("custom", "fixture").unwrap();
+    configure_matrix_fixture_verifier(&mut config);
     config.reliability.provider_retries = 0;
     let mut context = test_runtime_ctx_with_config_agent_and_provider_ref(
         channel.clone(),
@@ -3676,10 +3668,8 @@ async fn assert_matrix_goal_constructor_pricing(ordinary_tracking: bool, priced:
     let provider = Arc::new(GoalIngressBoundaryProvider::default());
     let mut config = matrix_control_test_config();
     config.data_dir = directory.path().to_owned();
-    config.goal.enabled = true;
     config.cost.enabled = ordinary_tracking;
-    config.goal.verifier.model_provider = "custom.fixture".into();
-    let profile = config.providers.models.ensure("custom", "fixture").unwrap();
+    let profile = configure_matrix_fixture_verifier(&mut config);
     profile.live_pricing = false;
     profile.pricing.clear();
     if priced {
@@ -7129,6 +7119,16 @@ fn matrix_goal_queued_acknowledgements_name_the_control_boundary() {
             expected
         );
     }
+}
+
+fn configure_matrix_fixture_verifier(
+    config: &mut zeroclaw_config::schema::Config,
+) -> &mut zeroclaw_config::schema::ModelProviderConfig {
+    config.goal.enabled = true;
+    config.goal.verifier.model_provider = "custom.fixture".into();
+    let profile = config.providers.models.ensure("custom", "fixture").unwrap();
+    profile.uri = Some("https://verifier.invalid/v1".into());
+    profile
 }
 
 fn matrix_control_test_config() -> zeroclaw_config::schema::Config {

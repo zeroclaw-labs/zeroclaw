@@ -5144,6 +5144,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn goal_patch_rejects_missing_custom_verifier_uri_without_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.goal.verifier.model_provider = "custom.fixture".into();
+        let mut verifier = zeroclaw_config::schema::CustomModelProviderConfig::default();
+        verifier.base.model = Some("fixture-model".into());
+        config
+            .providers
+            .models
+            .custom
+            .insert("fixture".into(), verifier);
+        config
+            .validate()
+            .expect("a disabled draft can omit the URI");
+        config.save().await.unwrap();
+        let path = config.config_path.clone();
+        let state = test_state(config);
+        let before = goal_config_write_snapshot(&state);
+        let enable = serde_json::json!({
+            "op": "replace", "path": "/goal/enabled", "value": true
+        });
+        let set_uri = serde_json::json!({
+            "op": "replace", "path": "/providers/models/custom/fixture/uri",
+            "value": "https://verifier.invalid/v1"
+        });
+
+        let (status, json) = goal_test_patch(&state, serde_json::json!([enable.clone()])).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert_eq!(json["code"], "required_field_empty", "{json}");
+        assert_eq!(json["path"], "goal.verifier.model_provider", "{json}");
+        assert_eq!(goal_config_write_snapshot(&state), before);
+
+        let (status, json) = goal_test_patch(&state, serde_json::json!([enable, set_uri])).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["saved"], true, "{json}");
+        let saved = goal_read_saved_config(&path);
+        for config in [&*state.config.read(), &saved] {
+            assert!(config.goal.enabled);
+            assert_eq!(
+                config.providers.models.custom["fixture"]
+                    .base
+                    .uri
+                    .as_deref(),
+                Some("https://verifier.invalid/v1")
+            );
+            config.validate().expect("the repaired verifier is valid");
+        }
+        let before = goal_config_write_snapshot(&state);
+        for operation in [
+            serde_json::json!({
+                "op": "remove", "path": "/providers/models/custom/fixture/uri"
+            }),
+            serde_json::json!({
+                "op": "replace", "path": "/providers/models/custom/fixture/uri", "value": " "
+            }),
+        ] {
+            let (status, json) = goal_test_patch(&state, serde_json::json!([operation])).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+            assert_eq!(json["code"], "required_field_empty", "{json}");
+            assert_eq!(json["path"], "goal.verifier.model_provider", "{json}");
+            assert_eq!(goal_config_write_snapshot(&state), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_patch_keeps_retained_goal_warning_after_an_earlier_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        goal_configure_dangling_test_verifier(&mut config);
+        config.delegate.timeout_secs = 0;
+        config.save().await.unwrap();
+        let path = config.config_path.clone();
+        let state = test_state(config);
+        let (status, json) = goal_test_patch(
+            &state,
+            serde_json::json!([{
+                "op": "replace", "path": "/gateway/websocket_ping_interval_secs",
+                "value": 45
+            }]),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["saved"], true, "{json}");
+        let paths: Vec<_> = json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|warning| warning["code"] == "pre_existing_validation_error")
+            .map(|warning| warning["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            ["delegate.timeout_secs", "goal.verifier.model_provider"],
+            "{json}"
+        );
+        let saved = goal_read_saved_config(&path);
+        assert_eq!(saved.gateway.websocket_ping_interval_secs, 45);
+        assert_eq!(saved.delegate.timeout_secs, 0);
+        assert_eq!(
+            saved.goal.verifier.model_provider.as_str(),
+            "openai.missing"
+        );
+    }
+
+    #[tokio::test]
     async fn goal_patch_unrelated_save_keeps_both_retained_migration_and_goal_warnings() {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = temp_config(&tmp);
@@ -8526,6 +8632,80 @@ mod tests {
         // is_secret marker must be present so the dashboard can render it as locked.
         assert_eq!(obj.get("is_secret"), Some(&serde_json::Value::Bool(true)));
         assert_eq!(obj.get("populated"), Some(&serde_json::Value::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn openrouter_balance_settings_are_editable_without_reading_the_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.providers.models.openrouter.insert(
+            "primary".into(),
+            zeroclaw_config::schema::OpenRouterModelProviderConfig {
+                management_api_key: Some("test-management-credential".into()),
+                ..Default::default()
+            },
+        );
+        let state = test_state(config);
+        let (status, json) = response_json(
+            handle_list(
+                State(state.clone()),
+                Query(ListQuery {
+                    prefix: Some("providers.models.openrouter.primary".into()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = json["entries"].as_array().unwrap();
+        let key = entries
+            .iter()
+            .find(|e| e["path"] == "providers.models.openrouter.primary.management_api_key")
+            .unwrap();
+        assert_eq!(key["is_secret"], true);
+        assert_eq!(key["populated"], true);
+        assert_eq!(key["tab"], "Connection");
+        assert!(key.get("value").is_none());
+        assert!(!json.to_string().contains("test-management-credential"));
+        let toggle = entries
+            .iter()
+            .find(|e| e["path"] == "providers.models.openrouter.primary.credit_balance_enabled")
+            .unwrap();
+        assert_eq!(toggle["kind"], "bool");
+        assert_eq!(toggle["value"], "false");
+        assert_eq!(toggle["tab"], "Connection");
+
+        for enabled in [true, false] {
+            let (status, _) = response_json(
+                handle_patch(
+                    State(state.clone()),
+                    None,
+                    HeaderMap::new(),
+                    Json(serde_json::json!([{
+                        "op": "replace",
+                        "path": "providers.models.openrouter.primary.credit_balance_enabled",
+                        "value": enabled
+                    }])),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let saved = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+            let saved: toml::Value = toml::from_str(&saved).unwrap();
+            let provider = &saved["providers"]["models"]["openrouter"]["primary"];
+            assert_eq!(provider["credit_balance_enabled"].as_bool(), Some(enabled));
+            assert_ne!(
+                provider["management_api_key"].as_str(),
+                Some("test-management-credential")
+            );
+            assert_eq!(
+                state.config.read().providers.models.openrouter["primary"]
+                    .management_api_key
+                    .as_deref(),
+                Some("test-management-credential")
+            );
+        }
     }
 
     #[test]
