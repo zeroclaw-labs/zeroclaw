@@ -7,15 +7,18 @@ separate Node.js/Chromium helper supplies virtual audio using SimpleX's
 unmodified WebRTC implementation. No phone number, registered account, physical
 microphone, or telephony provider is required.
 
-For plain text, omit `bridge_command` and leave `calls_enabled` off. ZeroClaw
-then connects to the official SimpleX CLI directly from Rust. This path does
-not require Node.js or Chromium. It supports incoming text, quotes, live replies, and automatic bot menu
-registration. Voice notes and calls still use the bridge described below.
+For direct messages without calls, omit `bridge_command` and leave
+`calls_enabled` off. ZeroClaw connects to the official SimpleX CLI directly
+from Rust for text, quotes, live replies, bot menu registration, and voice note
+transfers. Voice notes still require ffmpeg and ffprobe for audio processing.
+Encrypted calls still use the Node.js and Chromium helper described below.
 
 ## Install
 
 Build ZeroClaw with `cargo build --release --features embedded-web,channel-simplex`.
-For the voice and live-edit bridge, install Node.js 20 or newer and ffmpeg/ffprobe with AAC support. Prepare the helper from the repository root:
+Install ffmpeg and ffprobe with AAC support if you use voice notes. For
+encrypted calls, also install Node.js 20 or newer and prepare the helper from
+the repository root:
 
 ```sh
 cd contrib/simplex
@@ -132,9 +135,8 @@ is withheld until the shared delivery path approves it. Text finalizes before
 waiting for a voice note, so text and speech do not delay one another.
 
 Cancellation deletes an unused placeholder or finalizes visible partial text
-with `[Interrupted]`. On reconnect, the helper discovers sent live items in
-bounded recent direct-chat history; native authorization must approve each
-cleanup. Items older than an hour remain eligible, so a long turn can be
+with `[Interrupted]`. On reconnect, ZeroClaw checks bounded recent direct-chat
+history for unfinished live replies and rechecks authorization before cleanup. Items older than an hour remain eligible, so a long turn can be
 finalized after a restart. It does not replay an answer after an uncertain final
 edit. Items outside the bounded history scan can remain unfinished. Update the
 helper and the native binary together when upgrading this adapter.
@@ -303,6 +305,16 @@ splitting Unicode characters; JSON-encoded chunks also respect a byte budget; ea
 message. There is no formatting setting to synchronize with the model.
 
 ## Verification and rollback
+
+To verify the Rust voice-note transfer against two temporary official CLI
+profiles, set `SIMPLEX_CLI_PATH` to the official CLI binary and run:
+
+```sh
+cargo test -p zeroclaw-channels --features channel-simplex --lib \
+  simplex::notes::tests::official_cli_round_trips_native_voice_note -- --ignored
+```
+
+This requires ffmpeg, ffprobe, and access to the public SimpleX relays.
 
 Run the Node tests from `contrib/simplex`. `ffmpeg` and `ffprobe` are required
 for the voice-note tests:

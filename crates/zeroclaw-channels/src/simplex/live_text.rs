@@ -30,6 +30,11 @@ impl LiveText {
         }
     }
 
+    pub(super) fn owns(&self, contact: &str, id: u64) -> bool {
+        self.contact == contact
+            && (self.create_unconfirmed || self.items.iter().any(|item| item.id == id))
+    }
+
     pub(super) async fn apply(
         &mut self,
         channel: &SimplexChannel,

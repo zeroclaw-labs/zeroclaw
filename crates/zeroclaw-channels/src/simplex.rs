@@ -25,6 +25,8 @@ mod cli;
 mod format;
 mod ingress;
 mod live_text;
+mod notes;
+mod recovery;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
@@ -77,6 +79,8 @@ struct Inner {
     pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     drafts: Mutex<HashMap<String, VoiceDraft>>,
     native_live: Mutex<HashMap<String, Arc<tokio::sync::Mutex<live_text::LiveText>>>>,
+    native_notes: Mutex<notes::Notes>,
+    native_note_uploads: tokio::sync::Semaphore,
     recognition: Mutex<HashMap<String, CallRecognition>>,
     /// Creates the unfinished spoken turn from completed STT chunks. It is
     /// neither durable chat history nor a policy snapshot; only the assembled
@@ -170,6 +174,8 @@ impl SimplexChannel {
                 pending: Mutex::new(HashMap::new()),
                 drafts: Mutex::new(HashMap::new()),
                 native_live: Mutex::new(HashMap::new()),
+                native_notes: Mutex::default(),
+                native_note_uploads: tokio::sync::Semaphore::new(2),
                 recognition: Mutex::new(HashMap::new()),
                 transcripts: Mutex::new(HashMap::new()),
                 call_transcriptions: Mutex::new(HashMap::new()),
@@ -324,7 +330,102 @@ impl SimplexChannel {
         }
         result.map(|()| Value::Null)
     }
+    async fn native_cli(&self) -> Result<cli::Cli> {
+        let settings = self
+            .inner
+            .config
+            .read()
+            .channels
+            .simplex
+            .get(&self.inner.alias)
+            .cloned()
+            .context("simplex_alias_missing")?;
+        cli::Cli::connect(&settings, &self.inner.alias).await
+    }
+
+    fn queue_native_invitation(
+        &self,
+        jobs: &mut JoinSet<()>,
+        event: Value,
+        tx: &mpsc::Sender<ChannelMessage>,
+    ) {
+        if jobs.len() >= MAX_PENDING_ORDERED_MESSAGES {
+            return;
+        }
+        let channel = self.clone();
+        let tx = tx.clone();
+        jobs.spawn(async move {
+            if let Err(error) = channel.event(event.clone(), &tx).await {
+                channel
+                    .report_event_failure(
+                        event["contact"].as_str().unwrap_or_default(),
+                        event["type"] == "voice_invitation",
+                        error,
+                    )
+                    .await;
+            }
+        });
+    }
+
+    async fn native_receive_note(&self, request: &Value) -> Result<()> {
+        let contact = request["contact"]
+            .as_str()
+            .context("simplex_contact_missing")?;
+        let revision = self.inner.config.revision();
+        let mut cli = self.native_cli().await?;
+        notes::Notes::receive(&self.inner.native_notes, &mut cli, request, || {
+            self.allowed(contact, false) && self.inner.config.revision() == revision
+        })
+        .await
+    }
+
+    async fn native_send_note(
+        &self,
+        contact: &str,
+        text: &str,
+        audio: &str,
+        revision: ConfigRevision,
+    ) -> Result<()> {
+        let _permit = self.inner.native_note_uploads.try_acquire().map_err(|_| {
+            zeroclaw_api::channel::FinalizeUndelivered {
+                reason: "simplex_voice_upload_limit".into(),
+            }
+        })?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(audio)
+            .context("simplex_voice_encoding")?;
+        let mut cli = self.native_cli().await?;
+        notes::Notes::send(
+            &self.inner.native_notes,
+            &mut cli,
+            contact,
+            text,
+            &bytes,
+            || self.allowed(contact, false) && self.inner.config.revision() == revision,
+        )
+        .await
+    }
+
     async fn request_reply(&self, mut value: Value) -> Result<Value> {
+        if self.uses_native_text() {
+            if value["type"] == "receive_voice" {
+                self.native_receive_note(&value).await?;
+                return Ok(Value::Null);
+            }
+            if value["type"] == "send" {
+                ensure!(
+                    value["voice"].is_null(),
+                    "simplex_native_voice_requires_revision"
+                );
+                let recipient = value["contact"]
+                    .as_str()
+                    .context("simplex_contact_missing")?;
+                let text = value["text"].as_str().context("simplex_text_missing")?;
+                self.send_native_text(&SendMessage::new(text, recipient))
+                    .await?;
+                return Ok(Value::Null);
+            }
+        }
         if self.uses_native_text()
             && matches!(
                 value["type"].as_str(),
@@ -620,11 +721,7 @@ impl SimplexChannel {
             false
         };
         let mut voice = None;
-        if !self.uses_native_text()
-            && !is_call
-            && !suppress_voice
-            && self.wants_note(recipient, force_voice)
-        {
+        if !is_call && !suppress_voice && self.wants_note(recipient, force_voice) {
             let prepared = draft.as_mut().and_then(|d| d.note.take());
             let result = async {
                 let note = match prepared {
@@ -670,6 +767,40 @@ impl SimplexChannel {
                     .with_attrs(json!({"error": error.to_string()})),
                 "SimpleX speech failed; delivering final text"
             );
+        }
+        if self.uses_native_text() {
+            let text = if text_committed { "" } else { text };
+            if let Some((revision, audio)) = voice
+                && self.inner.config.revision() == revision
+                && self.allowed(recipient, false)
+                && self.wants_note(recipient, force_voice)
+            {
+                match self
+                    .native_send_note(recipient, text, &audio, revision)
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(error) if text_committed => {
+                        let _ = self.voice_notice(recipient, true).await;
+                        return if error.is::<zeroclaw_api::channel::FinalizeUncertainDelivery>() {
+                            Err(
+                                zeroclaw_api::channel::FinalizePartialDelivery { delivered: 1 }
+                                    .into(),
+                            )
+                        } else {
+                            Ok(())
+                        };
+                    }
+                    Err(error) if error.is::<zeroclaw_api::channel::FinalizeUndelivered>() => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            return if text_committed {
+                Ok(())
+            } else {
+                self.send_native_text(&SendMessage::new(text, recipient))
+                    .await
+            };
         }
         if text_committed {
             if self.allowed(recipient, false)
@@ -999,7 +1130,7 @@ impl SimplexChannel {
             return self
                 .request(json!({"type":"receive_voice", "contact":contact,
                 "message_id":event["id"], "file_id":event["file_id"], "filename":event["filename"],
-                "max_duration":limits.1}))
+                "max_duration":limits.1, "max_bytes":limits.2}))
                 .await;
         }
         if kind == "call_invitation" {
@@ -1254,8 +1385,13 @@ struct OrderedMessageIngress {
     pending_events: usize,
 }
 
+enum OrderedEvent {
+    Ready(Value),
+    Download(notes::Download),
+}
+
 struct OrderedMessage {
-    event: Value,
+    event: OrderedEvent,
     contact: String,
     voice: bool,
     call: bool,
@@ -1297,9 +1433,6 @@ impl OrderedMessageIngress {
         if !self.channel.allowed(contact, call) {
             return Ok(());
         }
-        if self.pending_events >= MAX_PENDING_ORDERED_MESSAGES {
-            anyhow::bail!("simplex_ordered_message_limit");
-        }
         let generation = if call {
             self.channel.call_transcription_generation(
                 contact,
@@ -1312,13 +1445,34 @@ impl OrderedMessageIngress {
         };
         let contact = contact.to_string();
         let voice = call || kind == "voice_note";
-        let message = OrderedMessage {
-            event,
+        self.enqueue(OrderedMessage {
+            event: OrderedEvent::Ready(event),
             contact,
             voice,
             call,
             generation,
-        };
+        })
+    }
+
+    fn submit_download(&mut self, download: notes::Download) -> Result<()> {
+        let contact = download.contact().to_owned();
+        if !self.channel.allowed(&contact, false) {
+            return Ok(());
+        }
+        self.enqueue(OrderedMessage {
+            event: OrderedEvent::Download(download),
+            contact,
+            voice: true,
+            call: false,
+            generation: CancellationToken::new(),
+        })
+    }
+
+    fn enqueue(&mut self, message: OrderedMessage) -> Result<()> {
+        ensure!(
+            self.pending_events < MAX_PENDING_ORDERED_MESSAGES,
+            "simplex_ordered_message_limit"
+        );
         if self.active.contains(&message.contact) || self.active.len() >= self.max_concurrency {
             self.pending_events += 1;
             self.pending
@@ -1344,14 +1498,16 @@ impl OrderedMessageIngress {
         let channel = self.channel.clone();
         let tx = self.tx.clone();
         self.workers.spawn(async move {
+            let event = match message.event {
+                OrderedEvent::Ready(event) => event,
+                OrderedEvent::Download(download) => download.resolve().await,
+            };
+            if event["type"] == "voice_transfer_failed" {
+                let result = channel.voice_notice(&message.contact, false).await;
+                return (message.contact, false, result);
+            }
             let result = channel
-                .message_event(
-                    message.event,
-                    message.voice,
-                    message.call,
-                    message.generation,
-                    &tx,
-                )
+                .message_event(event, message.voice, message.call, message.generation, &tx)
                 .await;
             (message.contact, message.voice, result)
         });
@@ -1493,23 +1649,68 @@ impl Channel for SimplexChannel {
         if settings.bridge_command.is_empty() {
             let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
             let cancel = self.inner.cancel.lock().clone();
-            let mut ingress = OrderedMessageIngress::new(self.clone(), tx, 1);
+            let mut ingress =
+                OrderedMessageIngress::new(self.clone(), tx, MAX_CONCURRENT_BATCH_TRANSCRIPTIONS);
             // Profile commands use their own socket so a slow registration
             // cannot delay incoming messages or consume their events.
             let menu = async {
                 if let Ok(mut cli) = cli::Cli::connect(&settings, &self.inner.alias).await {
                     let _ = cli.register_bot_menu(&simplex_bot_commands()).await;
+                    let _ = recovery::recover(self, &mut cli).await;
+                    notes::Notes::recover(&mut cli).await.unwrap_or_default()
+                } else {
+                    Vec::new()
                 }
             };
             tokio::pin!(menu);
             let mut menu_pending = true;
+            let mut expiry = tokio::time::interval(Duration::from_secs(5));
+            let mut note_tasks = JoinSet::new();
             loop {
                 tokio::select! {
                     () = cancel.cancelled() => return Ok(()),
-                    () = &mut menu, if menu_pending => menu_pending = false,
+                    invitations = &mut menu, if menu_pending => {
+                        menu_pending = false;
+                        for event in invitations {
+                            self.queue_native_invitation(&mut note_tasks, event, &ingress.tx);
+                        }
+                    }
+                    _ = expiry.tick(), if note_tasks.len() < MAX_PENDING_ORDERED_MESSAGES => {
+                        if let Some(expired) = self.inner.native_notes.lock().expire() {
+                            let channel = self.clone();
+                            note_tasks.spawn(async move {
+                                let event = expired.failure();
+                                if let Ok(mut cli) = channel.native_cli().await {
+                                    let _ = expired.cancel(&mut cli).await;
+                                }
+                                let _ = channel.voice_notice(
+                                    event["contact"].as_str().unwrap_or_default(),
+                                    event["outgoing"] == true,
+                                ).await;
+                            });
+                        }
+                    }
+                    _ = note_tasks.join_next(), if !note_tasks.is_empty() => {}
                     frame = cli.next_event() => {
-                        for event in ingress::text_events(&frame?) {
+                        let frame = frame?;
+                        for event in ingress::text_events(&frame) {
                             ingress.submit(event)?;
+                        }
+                        if frame["type"] == "newChatItems" {
+                            for item in frame["chatItems"].as_array().into_iter().flatten() {
+                                if let Some(event) = notes::invitation_event(&item["chatInfo"], &item["chatItem"]) {
+                                    self.queue_native_invitation(&mut note_tasks, event, &ingress.tx);
+                                }
+                            }
+                        } else {
+                            let event = self.inner.native_notes.lock().event(frame);
+                            match event {
+                                Some(notes::NoteEvent::Download(download)) => ingress.submit_download(download)?,
+                                Some(notes::NoteEvent::Failed(event)) => {
+                                    self.queue_native_invitation(&mut note_tasks, event, &ingress.tx);
+                                }
+                                None => {}
+                            }
                         }
                     }
                     Some(joined) = ingress.join_next(), if ingress.has_workers() => {
@@ -1662,10 +1863,13 @@ impl Channel for SimplexChannel {
             self.allowed(&message.recipient, false),
             "simplex_contact_not_authorized"
         );
-        if self.uses_native_text() {
-            return self.send_native_text(message).await;
-        }
-        if message.thread_ts.is_none() {
+        if self.uses_native_text() || message.thread_ts.is_none() {
+            if self.uses_native_text()
+                && (message.suppress_voice
+                    || !self.wants_note(&message.recipient, message.force_voice))
+            {
+                return self.send_native_text(message).await;
+            }
             return self
                 .finish_reply(
                     &message.recipient,
@@ -1843,9 +2047,6 @@ impl Channel for SimplexChannel {
         text: &str,
         force_voice: bool,
     ) -> Result<()> {
-        if self.uses_native_text() {
-            return Ok(());
-        }
         ensure!(
             self.allowed(recipient, false),
             "simplex_contact_not_authorized"
@@ -1872,7 +2073,7 @@ impl Channel for SimplexChannel {
         Ok(())
     }
     fn supports_voice_draft_finalization(&self) -> bool {
-        !self.uses_native_text()
+        true
     }
     async fn finalize_draft_with_modality(
         &self,
