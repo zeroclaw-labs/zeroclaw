@@ -13,7 +13,7 @@ ingress and agent-side action.
 
 | Step | Owner | Review contract |
 | --- | --- | --- |
-| Tool definition | `zeroclaw-api::tool::Tool` | A tool has a stable name, description, JSON schema, async `execute`, and attribution. |
+| Tool definition | `zeroclaw-api::tool::Tool` | A tool has a stable name, description, JSON schema, async `execute`, and attribution. It may also expose `as_any`, which returns `None` unless a tool opts in; the bounded delegate uses it to downcast a tool it must rebind to a ceiling, and omits a tool it cannot resolve. |
 | Tool assembly | Runtime tool factory and scoped registry | The agent receives only the tools admitted by bundles, MCP config, risk profile, and per-run narrowing. |
 | Turn context resolution | `ResolvedAgentExecution` | The turn starts with one resolved bundle: model access, registry, approval manager, observer, runtime knobs, MCP activation handle, and receipt generator. |
 | Provider request | `agent::turn::tool_specs` and provider call | Native-tool providers receive structured specs; text-protocol providers receive prompt instructions unless strict parsing hides them. |
