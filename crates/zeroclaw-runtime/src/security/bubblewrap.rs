@@ -308,7 +308,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires bwrap and usable user namespaces"]
-    async fn literal_skill_under_bubblewrap_obeys_allowlist_and_preserves_argument_and_cwd() {
+    async fn literal_skill_under_bubblewrap_requires_its_grant_and_preserves_argument_and_cwd() {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
 
@@ -336,15 +336,12 @@ mod tests {
         let sandbox = Arc::new(BubblewrapSandbox::new().unwrap());
         let text = "--literal '雪' \"quoted\"\n{{text}}  ";
         let marker = dir.join("called");
-        for allowed in [false, true] {
+        for granted_tool in ["sibling__record", "sample__record"] {
             let policy = crate::security::SecurityPolicy {
                 workspace_dir: dir.to_owned(),
                 sandbox_enabled: Some(true),
-                allowed_commands: if allowed {
-                    vec![recorder.to_str().unwrap().to_owned()]
-                } else {
-                    vec![]
-                },
+                allowed_commands: vec![],
+                skill_executable_grants: [(granted_tool.into(), recorder.clone())].into(),
                 ..Default::default()
             };
             let tools = crate::skills::prepare_skill_tools_with_runtime(
@@ -361,7 +358,7 @@ mod tests {
             };
             assert_eq!(tool.name(), "sample__record");
             let result = tool.execute(serde_json::json!({"text": text})).await;
-            if allowed {
+            if granted_tool == tool.name() {
                 let result = result.unwrap();
                 assert!(result.success, "{:?}", result.error);
                 assert_eq!(std::fs::read(&marker).unwrap(), b"1");

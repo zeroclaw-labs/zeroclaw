@@ -7,58 +7,10 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::sync::Arc;
-use std::time::Duration;
 use zeroclaw_api::platform::is_android;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
 use zeroclaw_config::policy::ShellTarget;
-
-/// Maximum output size in bytes (1MB).
-const MAX_OUTPUT_BYTES: usize = 1_048_576;
-const POST_EXIT_DRAIN: Duration = Duration::from_millis(250);
-
-/// Drop guard that SIGKILLs the child's process group on cancel/timeout paths.
-/// Disarmed after `child.wait()` returns so it never signals a recycled PID.
-#[cfg(unix)]
-struct ChildGroupGuard {
-    pgid: std::sync::atomic::AtomicI32,
-}
-
-#[cfg(unix)]
-impl ChildGroupGuard {
-    fn new(child_pid: Option<u32>) -> Self {
-        let pgid = child_pid.and_then(|p| i32::try_from(p).ok()).unwrap_or(0);
-        Self {
-            pgid: std::sync::atomic::AtomicI32::new(pgid),
-        }
-    }
-
-    fn disarm(&self) {
-        self.pgid.store(0, std::sync::atomic::Ordering::Release);
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ChildGroupGuard {
-    fn drop(&mut self) {
-        let pgid = self.pgid.load(std::sync::atomic::Ordering::Acquire);
-        if pgid <= 0 {
-            return;
-        }
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Kill)
-                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                .with_attrs(::serde_json::json!({ "pgid": pgid, "signal": "SIGKILL" })),
-            "shell tool reaping child process group"
-        );
-        // SAFETY: `pgid` was published only after the spawned child created
-        // its own process group; a negative PID targets that group, and this
-        // best-effort signal call passes no pointers.
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
-        }
-    }
-}
+use zeroclaw_tools::helpers::process::{self, CapturedStream, MAX_OUTPUT_BYTES};
 
 /// Shell command execution tool with sandboxing
 pub struct ShellTool {
@@ -373,214 +325,48 @@ impl Tool for ShellTool {
     }
 }
 
-/// Shared child lifecycle for a process already admitted and prepared by its tool.
+/// Present the shared supervisor's result using the runtime's shell decoding and messages.
 pub(super) async fn run_bounded_process(
-    mut cmd: tokio::process::Command,
+    cmd: tokio::process::Command,
     timeout_secs: u64,
 ) -> anyhow::Result<ToolResult> {
-    // A process group alone still inherits the daemon's controlling terminal.
-    // A new session detaches it and gives ChildGroupGuard the same child-owned PGID.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
+    let capture = match process::run_bounded(cmd, timeout_secs).await {
+        Ok(capture) => capture,
+        Err(e) => return Ok(ToolResult::err(e.to_string())),
+    };
 
-        // SAFETY: setsid is async-signal-safe; the post-fork hook takes no
-        // locks and allocates nothing before exec.
-        unsafe {
-            cmd.as_std_mut().pre_exec(|| {
-                if libc::setsid() == -1 {
-                    Err(std::io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            });
-        }
+    let mut stdout = decode_capture(&capture.stdout);
+    let mut stderr = decode_capture(&capture.stderr);
+
+    if capture.stdout.truncated || stdout.len() > MAX_OUTPUT_BYTES {
+        append_truncation_marker(&mut stdout, "\n... [output truncated at 1MB]");
     }
-    cmd.kill_on_drop(true);
-    // `output()` pipes stdio implicitly; `spawn()` does not.
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    cmd.stdin(std::process::Stdio::null());
+    if capture.stderr.truncated || stderr.len() > MAX_OUTPUT_BYTES {
+        append_truncation_marker(&mut stderr, "\n... [stderr truncated at 1MB]");
+    }
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return Ok(ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!("Failed to spawn command: {e}")),
-            });
-        }
-    };
+    if capture.status.success() {
+        return Ok(ToolResult {
+            success: true,
+            output: stdout.into(),
+            error: (!stderr.is_empty()).then_some(stderr),
+        });
+    }
 
-    #[cfg(unix)]
-    let group_guard = ChildGroupGuard::new(child.id());
-
-    let stdout_handle = child.stdout.take();
-    let stderr_handle = child.stderr.take();
-
-    let stdout_drain = spawn_drain(stdout_handle, MAX_OUTPUT_BYTES);
-    let stderr_drain = spawn_drain(stderr_handle, MAX_OUTPUT_BYTES);
-
-    let result = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
-        Ok(Ok(status)) => {
-            #[cfg(unix)]
-            group_guard.disarm();
-            let (stdout_capture, stderr_capture) =
-                tokio::join!(finish_drain(stdout_drain), finish_drain(stderr_drain));
-
-            let mut stdout = decode_capture(&stdout_capture);
-            let mut stderr = decode_capture(&stderr_capture);
-
-            if stdout_capture.truncated || stdout.len() > MAX_OUTPUT_BYTES {
-                append_truncation_marker(&mut stdout, "\n... [output truncated at 1MB]");
-            }
-            if stderr_capture.truncated || stderr.len() > MAX_OUTPUT_BYTES {
-                append_truncation_marker(&mut stderr, "\n... [stderr truncated at 1MB]");
-            }
-
-            let success = status.success();
-            // On failure, put the exit status plus stderr (or stdout if
-            // stderr is empty) into `error`. Leaving `error` empty made
-            // run logs show `"error":""` and hid the command's diagnostic
-            // from the model. When stdout is used as the failure detail,
-            // clear `output` so the dispatcher does not fold a duplicate
-            // copy into the model-visible text.
-            let used_stdout_as_error =
-                !success && stderr.trim_end().is_empty() && !stdout.trim_end().is_empty();
-            ToolResult {
-                success,
-                output: if used_stdout_as_error {
-                    ToolOutput::default()
-                } else {
-                    stdout.clone().into()
-                },
-                error: if success {
-                    if stderr.is_empty() {
-                        None
-                    } else {
-                        Some(stderr)
-                    }
-                } else {
-                    Some(format_shell_failure_error(status, &stderr, &stdout))
-                },
-            }
-        }
-        Ok(Err(e)) => {
-            tokio::join!(abort_drain(stdout_drain), abort_drain(stderr_drain));
-            ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!("Failed to execute command: {e}")),
-            }
-        }
-        Err(_) => {
-            let _ = child.start_kill();
-            tokio::join!(abort_drain(stdout_drain), abort_drain(stderr_drain));
-            ToolResult {
-                success: false,
-                output: ToolOutput::default(),
-                error: Some(format!(
-                    "Command timed out after {timeout_secs}s and was killed"
-                )),
-            }
-        }
-    };
-
-    Ok(result)
+    let error = format_shell_failure_error(capture.status, &stderr, &stdout);
+    // Don't surface stdout twice when it supplied the failure diagnostic.
+    if stderr.trim_end().is_empty() && !stdout.trim_end().is_empty() {
+        Ok(ToolResult::err(error))
+    } else {
+        Ok(ToolResult::partial(stdout, error))
+    }
 }
 
-struct DrainHandle {
-    task: tokio::task::JoinHandle<()>,
-    output: Arc<std::sync::Mutex<DrainOutput>>,
-}
-
-#[derive(Clone, Default)]
-struct DrainOutput {
-    bytes: Vec<u8>,
-    truncated: bool,
-    complete: bool,
-}
-
-fn decode_capture(capture: &DrainOutput) -> String {
+fn decode_capture(capture: &CapturedStream) -> String {
     if capture.truncated || !capture.complete {
         decode_truncated_output(&capture.bytes)
     } else {
         decode_output(&capture.bytes)
-    }
-}
-
-fn spawn_drain<R>(reader: Option<R>, cap: usize) -> DrainHandle
-where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
-{
-    let output = Arc::new(std::sync::Mutex::new(DrainOutput::default()));
-    let shared = Arc::clone(&output);
-    let task = zeroclaw_spawn::spawn!(async move {
-        drain_capped_into(reader, cap, shared).await;
-    });
-    DrainHandle { task, output }
-}
-
-async fn finish_drain(mut drain: DrainHandle) -> DrainOutput {
-    if tokio::time::timeout(POST_EXIT_DRAIN, &mut drain.task)
-        .await
-        .is_err()
-    {
-        drain.task.abort();
-        let _ = drain.task.await;
-    }
-
-    drain
-        .output
-        .lock()
-        .map(|output| output.clone())
-        .unwrap_or_default()
-}
-
-async fn abort_drain(drain: DrainHandle) {
-    drain.task.abort();
-    let _ = drain.task.await;
-}
-
-async fn drain_capped_into<R>(
-    reader: Option<R>,
-    cap: usize,
-    output: Arc<std::sync::Mutex<DrainOutput>>,
-) where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    use tokio::io::AsyncReadExt;
-    let Some(mut reader) = reader else {
-        if let Ok(mut capture) = output.lock() {
-            capture.complete = true;
-        }
-        return;
-    };
-    let mut chunk = [0u8; 8192];
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) => {
-                if let Ok(mut capture) = output.lock() {
-                    capture.complete = true;
-                }
-                break;
-            }
-            Ok(n) => {
-                let Ok(mut capture) = output.lock() else {
-                    break;
-                };
-                let remaining = cap.saturating_sub(capture.bytes.len());
-                if remaining > 0 {
-                    let take = n.min(remaining);
-                    capture.bytes.extend_from_slice(&chunk[..take]);
-                    capture.truncated |= take < n;
-                } else {
-                    capture.truncated = true;
-                }
-            }
-            Err(_) => break,
-        }
     }
 }
 
@@ -759,44 +545,18 @@ pub(crate) mod shell_grammar_test_support {
 
 #[cfg(test)]
 mod tests {
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
+    #[cfg(unix)]
+    use std::time::Duration;
 
-    struct ErrorAfterBytes {
-        bytes: Option<Vec<u8>>,
-    }
-
-    impl tokio::io::AsyncRead for ErrorAfterBytes {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-            buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> Poll<std::io::Result<()>> {
-            if let Some(bytes) = self.bytes.take() {
-                buf.put_slice(&bytes);
-                Poll::Ready(Ok(()))
-            } else {
-                Poll::Ready(Err(std::io::Error::other("injected read failure")))
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn incomplete_drain_preserves_utf8_prefix_below_capture_limit() {
+    #[test]
+    fn incomplete_drain_preserves_utf8_prefix_below_capture_limit() {
         let mut bytes = "€".repeat(12).into_bytes();
         bytes.push(0xe2);
-        let output = Arc::new(std::sync::Mutex::new(DrainOutput::default()));
-
-        drain_capped_into(
-            Some(ErrorAfterBytes { bytes: Some(bytes) }),
-            MAX_OUTPUT_BYTES,
-            Arc::clone(&output),
-        )
-        .await;
-
-        let capture = output.lock().unwrap().clone();
-        assert!(!capture.complete);
-        assert!(!capture.truncated);
+        let capture = CapturedStream {
+            bytes,
+            complete: false,
+            truncated: false,
+        };
         let decoded = decode_capture(&capture);
         assert!(
             decoded.starts_with(&"€".repeat(12)),

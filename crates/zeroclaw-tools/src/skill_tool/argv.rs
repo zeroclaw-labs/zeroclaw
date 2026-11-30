@@ -77,8 +77,10 @@ pub fn bind<'a>(
 }
 
 /// Prepare, but never launch, the exact policy-checked invocation. The caller
-/// must apply its selected sandbox and supervise the process before execution.
+/// must supply the registered, composed `tool_name` (not a call argument), apply
+/// its selected sandbox and supervise the process before execution.
 pub fn prepare(
+    tool_name: &str,
     template: &[String],
     declared: &HashMap<String, String>,
     input: &Value,
@@ -86,8 +88,79 @@ pub fn prepare(
     runtime: &dyn zeroclaw_api::runtime_traits::RuntimeAdapter,
 ) -> anyhow::Result<tokio::process::Command> {
     let (program, args) = bind(template, declared, input).map_err(anyhow::Error::msg)?;
-    policy
-        .validate_literal_argv(program, &args)
+    let launcher = policy
+        .validate_literal_argv(tool_name, program, &args)
         .map_err(anyhow::Error::msg)?;
-    runtime.build_literal_command(program, &args, &policy.workspace_dir)
+    let cmd = runtime.build_literal_command(&launcher, &args, &policy.workspace_dir)?;
+    let built = cmd.as_std();
+    anyhow::ensure!(
+        built.get_program() == launcher.as_os_str()
+            && built.get_args().eq(args.iter().map(std::ffi::OsStr::new))
+            && built.get_current_dir() == Some(policy.workspace_dir.as_path()),
+        "runtime changed the policy-checked direct invocation"
+    );
+    Ok(cmd)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+    use zeroclaw_config::{platform::NativeRuntime, policy::SecurityPolicy};
+
+    #[test]
+    fn prepare_uses_only_the_registered_binding_and_preserves_literal_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let recorder = dir.path().join("recorder");
+        // Inert metadata fixture. Inspect the command; never launch it.
+        fs::write(&recorder, b"").unwrap();
+        fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut policy = SecurityPolicy {
+            workspace_dir: dir.path().to_owned(),
+            allowed_commands: vec![
+                "*".into(),
+                "recorder".into(),
+                recorder.to_str().unwrap().into(),
+            ],
+            ..SecurityPolicy::default()
+        };
+        let runtime = NativeRuntime::with_shell("sh".into());
+        let build = |policy: &SecurityPolicy, tool: &str, program: &str| {
+            prepare(
+                tool,
+                &[program.into(), "{{text}}".into(), "".into()],
+                &HashMap::from([("text".into(), "Text".into())]),
+                &serde_json::json!({"text": "two words"}),
+                policy,
+                &runtime,
+            )
+        };
+        let tool = "sample__record";
+        assert!(build(&policy, tool, "recorder").is_err());
+        policy.allowed_commands.clear();
+        policy
+            .skill_executable_grants
+            .insert(tool.into(), recorder.clone());
+        for program in ["recorder", recorder.to_str().unwrap()] {
+            let cmd = build(&policy, tool, program).unwrap();
+            let cmd = cmd.as_std();
+            assert_eq!(
+                cmd.get_program(),
+                recorder.canonicalize().unwrap().as_os_str()
+            );
+            assert!(
+                cmd.get_args()
+                    .eq(["two words", ""].map(std::ffi::OsStr::new))
+            );
+            assert_eq!(cmd.get_current_dir(), Some(dir.path()));
+        }
+        assert!(build(&policy, "sample__Record", "recorder").is_err());
+        for wrong in ["other", "./recorder", "/another/recorder"] {
+            assert!(build(&policy, tool, wrong).is_err());
+        }
+        policy
+            .skill_executable_grants
+            .insert(tool.into(), "recorder".into());
+        assert!(build(&policy, tool, "recorder").is_err());
+    }
 }

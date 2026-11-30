@@ -101,6 +101,13 @@ fn manifest_keeps_legacy_command_and_rejects_ambiguous_forms() {
 }
 
 #[cfg(unix)]
+const TOOL: &str = "sample__record";
+
+#[cfg(target_os = "linux")]
+#[path = "skill_literal_argv/registry.rs"]
+mod registry;
+
+#[cfg(unix)]
 mod unix {
     use super::*;
     use serde_json::Value;
@@ -168,36 +175,42 @@ mod unix {
         assert_eq!(out.stdout, expected().as_bytes());
     }
 
+    fn native_policy(root: &Path, launcher: &str) -> SecurityPolicy {
+        SecurityPolicy {
+            workspace_dir: root.to_owned(),
+            sandbox_enabled: Some(false),
+            allowed_commands: vec![],
+            skill_executable_grants: [(TOOL.into(), PathBuf::from(launcher))].into(),
+            ..SecurityPolicy::default()
+        }
+    }
+
     fn assemble(
-        root: &Path,
         kind: &str,
         argv: &[String],
-        allowed_program: &str,
+        policy: SecurityPolicy,
         runtime: Arc<dyn RuntimeAdapter>,
     ) -> Vec<Box<dyn Tool>> {
-        let skill_root = root.join("skills");
+        let skill_root = policy.workspace_dir.join("skills");
         let array = toml::Value::Array(argv.iter().cloned().map(toml::Value::String).collect());
         write_manifest(&skill_root, kind, &format!("argv = {array}"));
         let audit = audit_skill_directory(&skill_root.join("sample")).unwrap();
         assert!(audit.is_clean(), "install audit: {}", audit.summary());
         let (skills, dropped) = load_skills_from_directory(&skill_root, false);
         assert!(dropped.is_empty(), "load: {dropped:?}");
-        let policy = Arc::new(SecurityPolicy {
-            workspace_dir: root.to_owned(),
-            // The standalone factory has no OS sandbox handle; explicitly select
-            // the native process fixture, keeping every command policy check.
-            sandbox_enabled: Some(false),
-            allowed_commands: vec![allowed_program.to_owned()],
-            ..SecurityPolicy::default()
-        });
-        skills_to_tools_with_context_and_runtime(&skills, policy, &[], runtime, &[])
+        skills_to_tools_with_context_and_runtime(&skills, Arc::new(policy), &[], runtime, &[])
     }
 
     fn registered(root: &Path, kind: &str, argv: &[String]) -> Box<dyn Tool> {
-        let mut tools = assemble(root, kind, argv, &argv[0], Arc::new(NativeRuntime::new()));
+        let mut tools = assemble(
+            kind,
+            argv,
+            native_policy(root, &argv[0]),
+            Arc::new(NativeRuntime::new()),
+        );
         assert_eq!(tools.len(), 1);
         let tool = tools.pop().unwrap();
-        assert_eq!(tool.name(), "sample__record");
+        assert_eq!(tool.name(), TOOL);
         tool
     }
 
@@ -219,13 +232,13 @@ mod unix {
             let root = tempfile::tempdir().unwrap();
             let argv = template(&recorder(root.path(), "recorder"));
             let marker = root.path().join("called");
-            let tools = assemble(
-                root.path(),
-                kind,
-                &argv,
-                "other-recorder",
-                Arc::new(NativeRuntime::new()),
-            );
+            let mut policy = native_policy(root.path(), &argv[0]);
+            // Neither the shell's exact-path allowlist nor a different tool's
+            // grant to this same recorder authorizes sample__record.
+            policy.allowed_commands = vec![argv[0].clone()];
+            policy.skill_executable_grants =
+                [("sibling__record".into(), PathBuf::from(&argv[0]))].into();
+            let tools = assemble(kind, &argv, policy, Arc::new(NativeRuntime::new()));
             let [tool] = tools.as_slice() else {
                 panic!("valid manifest must reach executable policy");
             };
@@ -241,8 +254,7 @@ mod unix {
             );
             assert!(!marker.try_exists().unwrap(), "denied recorder started");
 
-            // Keep the manifest, executable, input and workspace fixed. Change
-            // only the allowlist: an unusable fixture cannot pass the denial.
+            // The same recorder runs with its own grant and an empty shell allowlist.
             let control = registered(root.path(), kind, &argv)
                 .execute(input())
                 .await
@@ -260,23 +272,10 @@ mod unix {
     async fn missing_sandbox_context_is_not_permission_for_host_execution() {
         let root = tempfile::tempdir().unwrap();
         let argv = template(&recorder(root.path(), "recorder"));
-        let _control = registered(root.path(), "shell", &argv);
-        let (skills, dropped) = load_skills_from_directory(&root.path().join("skills"), false);
-        assert!(dropped.is_empty());
         for setting in [None, Some(true)] {
-            let policy = Arc::new(SecurityPolicy {
-                workspace_dir: root.path().to_owned(),
-                allowed_commands: vec![argv[0].clone()],
-                sandbox_enabled: setting,
-                ..SecurityPolicy::default()
-            });
-            let tools = skills_to_tools_with_context_and_runtime(
-                &skills,
-                policy,
-                &[],
-                Arc::new(NativeRuntime::new()),
-                &[],
-            );
+            let mut policy = native_policy(root.path(), &argv[0]);
+            policy.sandbox_enabled = setting;
+            let tools = assemble("shell", &argv, policy, Arc::new(NativeRuntime::new()));
             let [tool] = tools.as_slice() else {
                 panic!("expected registered skill");
             };
@@ -341,7 +340,8 @@ mod unix {
         // exact manifest registers under the same policy on a supported runtime.
         let _control = registered(root.path(), "shell", &argv);
         let runtime = Arc::new(ShellOnly::default());
-        for tool in assemble(root.path(), "shell", &argv, &argv[0], runtime.clone()) {
+        let policy = native_policy(root.path(), &argv[0]);
+        for tool in assemble("shell", &argv, policy, runtime.clone()) {
             let result = tool.execute(input()).await;
             assert!(!result.is_ok_and(|out| out.success));
         }
@@ -350,10 +350,10 @@ mod unix {
     }
 
     #[tokio::test]
-    async fn allowlisted_program_still_subject_to_argument_policy() {
+    async fn granted_program_still_subject_to_argument_policy() {
         let root = tempfile::tempdir().unwrap();
-        // The fake CLI has no git behavior. `config` is a denied argument
-        // for git under the existing policy, even if the executable is listed.
+        // The fake CLI has no git behavior. A launcher grant does not waive
+        // the existing argument restrictions for the executable's basename.
         let executable = recorder(root.path(), "git");
         let argv = vec![executable.to_str().unwrap().to_owned(), "{{text}}".into()];
         let tool = registered(root.path(), "shell", &argv);

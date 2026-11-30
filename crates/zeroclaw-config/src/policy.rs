@@ -2,7 +2,7 @@ mod literal_argv;
 
 use anyhow::Context as _;
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use zeroclaw_api::runtime_traits::ShellDialect;
@@ -333,6 +333,8 @@ pub struct SecurityPolicy {
     pub data_dir: Option<PathBuf>,
     pub workspace_only: bool,
     pub allowed_commands: Vec<String>,
+    /// Per-tool launcher bindings from the risk profile; not shell permissions.
+    pub skill_executable_grants: BTreeMap<String, PathBuf>,
     pub forbidden_paths: Vec<String>,
     /// Directories the agent can read AND write under. Includes
     /// `RiskProfileConfig.allowed_roots` plus any cross-agent
@@ -666,6 +668,8 @@ pub enum EscalationViolation {
     /// `child.allowed_commands` contains a shell command the parent
     /// has no allowance for.
     CommandNotInParent { command: String },
+    /// The child adds a skill launcher or changes its exact path.
+    SkillExecutableGrantNotInParent { tool: String },
     /// Parent enforces workspace_only but the child override tries to
     /// turn it off.
     WorkspaceOnlyDisabledByChild,
@@ -719,6 +723,10 @@ impl std::fmt::Display for EscalationViolation {
                 f,
                 "subagent allowed_commands entry {command:?} is not present on the parent's allowed_commands"
             ),
+            Self::SkillExecutableGrantNotInParent { tool } => write!(
+                f,
+                "subagent skill_executable_grants entry {tool:?} lacks an identical parent grant"
+            ),
             Self::WorkspaceOnlyDisabledByChild => write!(
                 f,
                 "subagent attempts to disable workspace_only but the parent enforces it"
@@ -768,6 +776,7 @@ impl Default for SecurityPolicy {
             data_dir: None,
             workspace_only: true,
             allowed_commands: default_allowed_commands(),
+            skill_executable_grants: BTreeMap::new(),
             forbidden_paths: default_forbidden_paths(),
             allowed_roots: Vec::new(),
             allowed_roots_read_only: Vec::new(),
@@ -6116,6 +6125,18 @@ impl SecurityPolicy {
                 });
             }
         }
+        for (tool, launcher) in &self.skill_executable_grants {
+            if parent
+                .skill_executable_grants
+                .get(tool)
+                .map(|p| p.as_os_str())
+                != Some(launcher.as_os_str())
+            {
+                return Err(EscalationViolation::SkillExecutableGrantNotInParent {
+                    tool: tool.clone(),
+                });
+            }
+        }
         if parent.workspace_only && !self.workspace_only {
             return Err(EscalationViolation::WorkspaceOnlyDisabledByChild);
         }
@@ -6206,6 +6227,7 @@ impl SecurityPolicy {
             data_dir: None,
             workspace_only: effective_workspace_only,
             allowed_commands: risk_profile.allowed_commands.clone(),
+            skill_executable_grants: risk_profile.skill_executable_grants.clone(),
             forbidden_paths: risk_profile.forbidden_paths.clone(),
             allowed_roots: risk_profile
                 .allowed_roots
@@ -6618,6 +6640,10 @@ mod tests {
             level: AutonomyLevel::ReadOnly,
             workspace_only: true,
             allowed_commands: vec!["only_this".into()],
+            skill_executable_grants: BTreeMap::from([(
+                "sample__record".into(),
+                "/opt/bin/recorder".into(),
+            )]),
             forbidden_paths: vec!["/secret".into()],
             require_approval_for_medium_risk: false,
             block_high_risk_commands: false,
@@ -6642,6 +6668,7 @@ mod tests {
         assert_eq!(policy.autonomy, AutonomyLevel::ReadOnly, "level → autonomy");
         assert!(policy.workspace_only, "workspace_only");
         assert_eq!(policy.allowed_commands, vec!["only_this".to_string()]);
+        assert_eq!(policy.skill_executable_grants, rp.skill_executable_grants);
         assert_eq!(policy.forbidden_paths, vec!["/secret".to_string()]);
         assert!(!policy.require_approval_for_medium_risk);
         assert!(!policy.block_high_risk_commands);

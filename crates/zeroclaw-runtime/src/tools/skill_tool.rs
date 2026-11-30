@@ -203,6 +203,7 @@ impl Tool for SkillShellTool {
                         ))
                     })?;
                 let mut cmd = zeroclaw_tools::skill_tool::argv::prepare(
+                    &self.tool_name,
                     template,
                     &self.args,
                     &args,
