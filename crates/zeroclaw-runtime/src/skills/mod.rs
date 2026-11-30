@@ -2069,10 +2069,11 @@ pub(crate) fn prepare_skill_tools_with_runtime<T>(
             }
             match tool.kind.as_str() {
                 "shell" | "script" => {
-                    // A runtime without a shell cannot run these; leave them
-                    // unregistered so the prompt lists them as unavailable
-                    // instead of offering a call that can only fail.
-                    if !runtime.has_shell_access() {
+                    let supported = match &tool.command {
+                        SkillCommand::Text(_) => runtime.has_shell_access(),
+                        SkillCommand::Argv(_) => runtime.supports_literal_argv(),
+                    };
+                    if !supported {
                         continue;
                     }
                     let inner = crate::skills::skill_tool::SkillShellTool::with_execution_context(
@@ -5205,6 +5206,8 @@ mod prompt_callable_name_tests {
     #[cfg(all(unix, not(target_os = "android")))]
     #[test]
     fn runtime_without_shell_omits_shell_and_script_skill_tools() {
+        let mut direct = tool("direct", "shell");
+        direct.command = SkillCommand::Argv(vec!["recorder".into()]);
         let skill = Skill {
             name: "ops".to_string(),
             description: "d".to_string(),
@@ -5216,6 +5219,7 @@ mod prompt_callable_name_tests {
                 tool("run", "shell"),
                 tool("job", "script"),
                 tool("fetch", "http"),
+                direct,
             ],
             prompts: Vec::new(),
             slash_options: Vec::new(),
@@ -5245,7 +5249,14 @@ mod prompt_callable_name_tests {
         };
 
         let names = names_for(no_shell);
-        assert_eq!(names, vec!["ops__fetch".to_string()], "got {names:?}");
+        assert!(
+            names.contains(&"ops__fetch".to_string()) && names.contains(&"ops__direct".to_string()),
+            "got {names:?}"
+        );
+        assert!(
+            !names.contains(&"ops__run".to_string()) && !names.contains(&"ops__job".to_string()),
+            "got {names:?}"
+        );
         // Positive control: the same skill registers its shell tools with a shell.
         let names = names_for(std::sync::Arc::new(
             crate::platform::NativeRuntime::with_shell("sh".into()),

@@ -329,6 +329,16 @@ pub fn plan_export(config: &Config, alias: &str) -> Result<ExportPlan, ExportErr
             &["risk_profiles", risk_alias],
             &to_table(&RiskProfileConfig::default())?,
         );
+        if table_at_mut(&mut out, &["risk_profiles", risk_alias])
+            .and_then(|profile| profile.remove("skill_executable_grants"))
+            .is_some()
+        {
+            dropped.push(DroppedRef {
+                path: format!("risk_profiles.{risk_alias}.skill_executable_grants"),
+                reason: DropReason::HostSpecific,
+                detail: "executable grants name trusted launchers on the source host; grant local launchers on the target instead".into(),
+            });
+        }
         if config
             .risk_profiles
             .get(risk_alias)
@@ -2084,6 +2094,30 @@ mod tests {
         assert!(workspace_entry_included(Path::new(
             "notes/MEMORY_SNAPSHOT.md"
         )));
+    }
+
+    #[test]
+    fn exported_profile_does_not_grant_source_host_launchers() {
+        let mut config = fixture();
+        config
+            .risk_profiles
+            .get_mut("guarded")
+            .unwrap()
+            .skill_executable_grants
+            .insert("sample__record".into(), "/opt/skills/recorder".into());
+        let plan = plan_export(&config, "researcher").unwrap();
+        assert!(
+            plan.dropped
+                .iter()
+                .any(|entry| entry.reason == DropReason::HostSpecific
+                    && entry.path == "risk_profiles.guarded.skill_executable_grants")
+        );
+        let imported: Config = toml::from_str(&render_config_toml(&plan).unwrap()).unwrap();
+        assert!(
+            imported.risk_profiles["guarded"]
+                .skill_executable_grants
+                .is_empty()
+        );
     }
 
     #[test]
