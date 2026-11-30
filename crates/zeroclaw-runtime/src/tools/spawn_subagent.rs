@@ -400,6 +400,30 @@ impl Tool for SpawnSubagentTool {
         });
         let parent_alias = subagent_ctx.parent_alias.clone();
 
+        // Carry the ceiling into the child's own assembly. `agent::run`
+        // threads this into `ScopedAssembly::caller_allowed`, which only ever
+        // narrows and reaches the built-in filter, the MCP access policy and
+        // the post-assembly registrations alike. Without it the child is
+        // rebuilt from the target's own profile and recovers whatever the
+        // delegation was supposed to have taken away. Resolved before the
+        // supervision row exists: a refusal after it would leave that row
+        // `Running` until the process restarts.
+        let allowed_tools = match self.caller_ceiling.as_ref() {
+            None => None,
+            Some(cell) => match cell.get() {
+                Some(names) => Some(names.clone()),
+                None => {
+                    return Ok(ToolResult {
+                        success: false,
+                        output: ToolOutput::default(),
+                        error: Some(crate::i18n::get_required_cli_string(
+                            "bounded-ceiling-spawn-unpublished",
+                        )),
+                    });
+                }
+            },
+        };
+
         let cp_task_id = run_id.clone();
         if let Some(cp) = crate::control_plane::control_plane() {
             let _ = cp
@@ -424,28 +448,6 @@ impl Tool for SpawnSubagentTool {
                 })
                 .await;
         }
-
-        // Carry the ceiling into the child's own assembly. `agent::run`
-        // threads this into `ScopedAssembly::caller_allowed`, which only ever
-        // narrows and reaches the built-in filter, the MCP access policy and
-        // the post-assembly registrations alike. Without it the child is
-        // rebuilt from the target's own profile and recovers whatever the
-        // delegation was supposed to have taken away.
-        let allowed_tools = match self.caller_ceiling.as_ref() {
-            None => None,
-            Some(cell) => match cell.get() {
-                Some(names) => Some(names.clone()),
-                None => {
-                    return Ok(ToolResult {
-                        success: false,
-                        output: ToolOutput::default(),
-                        error: Some(crate::i18n::get_required_cli_string(
-                            "bounded-ceiling-spawn-unpublished",
-                        )),
-                    });
-                }
-            },
-        };
 
         // A bound parent passes its capabilities and principal to the child,
         // so the child cannot reach a provider or memory store the parent's
