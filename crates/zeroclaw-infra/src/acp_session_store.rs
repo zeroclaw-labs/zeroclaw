@@ -13,6 +13,18 @@ use zeroclaw_log::{Action, EventOutcome};
 
 const MAX_PERSISTED_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
 
+/// A session already owns the requested ACP session ID.
+#[derive(Debug)]
+pub struct AcpSessionIdConflict;
+
+impl std::fmt::Display for AcpSessionIdConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ACP session ID already exists")
+    }
+}
+
+impl std::error::Error for AcpSessionIdConflict {}
+
 /// Internal discriminator for `acp_tool_calls.event_kind`. The 'in' row
 /// records the call args; the 'out' row records the result. Two append-only
 /// rows per call, correlated by the provider-issued `tool_call_id`.
@@ -672,7 +684,8 @@ impl AcpSessionStore {
     }
 
     /// Record a session with an optional host-validated interaction surface,
-    /// stamped with its owning principal (RFC 7141).
+    /// stamped with its owning principal (RFC 7141). A duplicate ID returns
+    /// [`AcpSessionIdConflict`].
     pub fn create_session_with_interaction_surface(
         &self,
         session_uuid: &str,
@@ -683,10 +696,11 @@ impl AcpSessionStore {
     ) -> Result<i64> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock();
-        conn.execute(
+        let inserted = conn.execute(
             "INSERT INTO acp_sessions
                (session_uuid, agent_alias, workspace_dir, interaction_surface, token_count, created_at, last_activity, trim_breadcrumb, principal_id)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5, 0, ?6)",
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5, 0, ?6)
+             ON CONFLICT(session_uuid) DO NOTHING",
             params![
                 session_uuid,
                 agent_alias,
@@ -697,6 +711,7 @@ impl AcpSessionStore {
             ],
         )
         .context("Failed to create ACP session")?;
+        anyhow::ensure!(inserted != 0, AcpSessionIdConflict);
         Ok(conn.last_insert_rowid())
     }
 
@@ -4651,6 +4666,79 @@ mod tests {
                     "call count={call_count}, result count={result_count}, unique peer={keep_unique_peer}"
                 );
                 assert_eq!(serde_json::to_value(&messages).unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
+    fn persisted_tool_outputs_keep_utf8_boundaries_after_store_reopen() {
+        let (tmp, store) = open_store();
+        let mut expected_outputs = Vec::new();
+        for offset in 0..=3 {
+            let session = format!("unicode-cap-{offset}");
+            let (output, expected) = if offset == 0 {
+                let exact = format!("{}🦀", "x".repeat(MAX_PERSISTED_TOOL_OUTPUT_BYTES - 4));
+                (exact.clone(), exact)
+            } else {
+                let prefix = "x".repeat(MAX_PERSISTED_TOOL_OUTPUT_BYTES - offset);
+                (format!("{prefix}🦀结束"), format!("{prefix}…[truncated]"))
+            };
+            store
+                .create_session(&session, "default", "/tmp/workspace", None)
+                .unwrap();
+            store
+                .append_turn(
+                    &session,
+                    &[
+                        ConversationMessage::AssistantToolCalls {
+                            text: None,
+                            tool_calls: vec![ToolCall {
+                                id: "call-1".into(),
+                                name: "probe".into(),
+                                arguments: r#"{"text":"中文🦀"}"#.into(),
+                                extra_content: None,
+                            }],
+                            reasoning_content: None,
+                        },
+                        ConversationMessage::ToolResults(vec![ToolResultMessage {
+                            tool_call_id: "call-1".into(),
+                            tool_name: "probe".into(),
+                            content: output,
+                        }]),
+                    ],
+                )
+                .unwrap();
+
+            // Check the stored bytes before any transcript projection can run.
+            let persisted: String = store
+                .conn
+                .lock()
+                .query_row(
+                    "SELECT tc.payload FROM acp_tool_calls tc
+                 JOIN acp_messages m ON m.id = tc.message_id
+                 JOIN acp_sessions s ON s.id = m.session_id
+                 WHERE s.session_uuid = ?1 AND tc.event_kind = 'out'",
+                    [&session],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(persisted, expected, "offset {offset}");
+            expected_outputs.push((session, expected));
+        }
+        drop(store);
+
+        let reopened = AcpSessionStore::new(tmp.path()).unwrap();
+        for (session, expected) in expected_outputs {
+            let restored = reopened.load_session(&session).unwrap().unwrap();
+            assert_eq!(restored.messages.len(), 2);
+            match &restored.messages[1] {
+                ConversationMessage::ToolResults(results) => {
+                    assert_eq!(results.len(), 1);
+                    assert_eq!(results[0].tool_call_id, "call-1");
+                    assert_eq!(results[0].tool_name, "probe");
+                    assert_eq!(results[0].content, expected, "{session}");
+                }
+                other => panic!("expected ToolResults, got {other:?}"),
             }
         }
     }
