@@ -7860,7 +7860,9 @@ mod sop_step_reassembly_tests {
                 Some("outer"),
                 Some(SopStepReassembly {
                     config: &config,
+                    capabilities: None,
                     live_config: None,
+                    memory_owner: None,
                 }),
                 None,
                 &mut std::collections::HashMap::new(),
