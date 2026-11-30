@@ -277,7 +277,7 @@ Required Linux Clippy, advisory cross-platform Clippy, and targeted Windows Clip
 
 ### Release Stable (`release-stable-manual.yml`)
 
-Manual trigger for the full release pipeline. Builds all targets, creates the GitHub Release, pushes the prebuilt `latest`, versioned, and `debian` Docker images to GHCR, calls the generated Docker variant matrix at the release tag, triggers the website redeploy, and invokes the distribution sub-workflows (Scoop, AUR, Discord, tweet). Homebrew Core detects new releases through its own autobump service. Two environment gates require maintainer approval mid-run: `github-releases` (the `publish` job) and `docker`.
+Manual trigger for the full release pipeline. Builds all targets, creates the GitHub Release, pushes the prebuilt `latest`, versioned, and `debian` Docker images to GHCR, calls the generated Docker variant matrix at the release tag, triggers the website redeploy, and invokes the distribution sub-workflows (Scoop, AUR, Discord, tweet). Homebrew Core detects new releases through its own autobump service. Three environment gates require maintainer approval mid-run: `github-releases` (the `publish` job), `docker` (the `docker` job), and `crates-io` (the crates.io upload in `pub-crates.yml`).
 
 Downloadable assets use GitHub-hosted Build Level 2 attestations. Offline
 bundles and trusted-root material ship inside one verification archive, and
