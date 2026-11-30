@@ -14,6 +14,7 @@ pub mod dispatch;
 pub mod factory;
 pub mod gemini;
 pub mod grok_cli;
+pub mod turn_accounting;
 // glm.rs excluded — not compiled in upstream (dead code with known issues)
 pub mod hailo_ollama;
 pub mod kilocli;
@@ -3854,6 +3855,8 @@ mod tests {
             "route".to_string(),
             OpenRouterModelProviderConfig {
                 base: ModelProviderConfig::default(),
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         let options = provider_runtime_options_for_alias(&config, "openai", "primary");

@@ -3,7 +3,7 @@ import { Power } from 'lucide-react';
 import { ApiError, ConfigApiCodes, patchConfig, type ValidationWarning } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import ConfigSaveWarnings from '@/components/ConfigSaveWarnings';
-import { captureConfigWarningAuthority, subscribeConfigWarningAuthority } from '@/lib/configWarningEvents';
+import { captureConfigWarningAuthority, subscribeConfigWarningAuthority, subscribeConfigWarnings } from '@/lib/configWarningEvents';
 
 export interface EntityEnabledToggleProps {
   /** Dotted prefix of the entity (`agents.clamps`, `channels.discord.clamps`, …).
@@ -27,7 +27,12 @@ export default function EntityEnabledToggle({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<ValidationWarning[]>([]);
-  useEffect(() => subscribeConfigWarningAuthority(() => setWarnings([])), []);
+  useEffect(() => {
+    const clear = () => setWarnings([]);
+    const unsubscribeAuthority = subscribeConfigWarningAuthority(clear);
+    const unsubscribeWarnings = subscribeConfigWarnings(clear);
+    return () => { unsubscribeAuthority(); unsubscribeWarnings(); };
+  }, []);
   // The drift guard (409 `config_changed_externally`) fires when the on-disk
   // config has diverged from the daemon's in-memory state on this path, e.g. a
   // hand-edit, or a daemon left running across an external config write. Track
