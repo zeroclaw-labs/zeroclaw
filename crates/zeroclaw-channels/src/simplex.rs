@@ -2202,6 +2202,79 @@ mod tests {
         (SimplexChannel::new("personal".into(), live.handle()), live)
     }
 
+    #[tokio::test]
+    async fn native_text_dispatches_and_replies_over_the_cli_socket() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (channel, live) = fixture();
+        let mut config = live.snapshot();
+        let settings = config.channels.simplex.get_mut("personal").unwrap();
+        settings.calls_enabled = false;
+        settings.bridge_command.clear();
+        settings.websocket_url = format!("ws://{}", socket.local_addr().unwrap());
+        live.publish(live.next_revision().unwrap(), config).unwrap();
+        let cancel = CancellationToken::new();
+        channel.set_cancel_token(cancel.clone());
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (tx, mut rx) = mpsc::channel(4);
+            let listener = channel.clone();
+            let listening = zeroclaw_spawn::spawn!(async move { listener.listen(tx).await });
+            let (stream, _) = socket.accept().await.unwrap();
+            let mut incoming = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let item = |contact, id, body| {
+                json!({
+                    "chatInfo":{"type":"direct","contact":{"contactId":contact}},
+                    "chatItem":{"chatDir":{"type":"directRcv"},"meta":{"itemId":id},
+                        "content":{"type":"rcvMsgContent","msgContent":{"type":"text","text":body}}}
+                })
+            };
+            incoming
+                .send(Message::Text(
+                    json!({"resp":{"type":"newChatItems","chatItems":[
+                        item(18, 41, "blocked"), item(17, 42, "hello")
+                    ]}})
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let msg = rx.recv().await.unwrap();
+            assert_eq!(msg.content, "hello");
+            assert_eq!(msg.reply_target, "17");
+
+            let sending = zeroclaw_spawn::spawn!(async move {
+                channel.send(&SendMessage::new("**Hi**", "17")).await
+            });
+            let (stream, _) = socket.accept().await.unwrap();
+            let mut outgoing = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let frame = outgoing.next().await.unwrap().unwrap();
+            let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            assert_eq!(
+                frame["cmd"],
+                r#"/_send @17 json [{"msgContent":{"text":"*Hi*","type":"text"}}]"#
+            );
+            outgoing
+                .send(Message::Text(
+                    json!({
+                        "corrId":frame["corrId"],"resp":{"type":"newChatItems"}
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            sending.await.unwrap().unwrap();
+            assert!(rx.try_recv().is_err());
+            cancel.cancel();
+            listening.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn bridge_rejections_preserve_known_failure_without_guessing_on_lost_acceptance() {
         use zeroclaw_api::channel::FinalizeUncertainDelivery;
