@@ -13924,6 +13924,7 @@ mod tests {
             sandbox_enabled: Some(true),
             sandbox_backend: Some("target-backend".into()),
             firejail_args: vec!["--target-arg".into()],
+            file_read_allowed_patterns: vec!["**/target-only.md".into()],
             sandbox_image: Some("target-image".into()),
             delegation_policy: crate::autonomy::DelegationPolicy {
                 mode: crate::autonomy::DelegationMode::Allow,
@@ -13975,6 +13976,7 @@ mod tests {
             sandbox_enabled,
             sandbox_backend,
             firejail_args,
+            file_read_allowed_patterns,
             sandbox_image,
             delegation_policy,
         );

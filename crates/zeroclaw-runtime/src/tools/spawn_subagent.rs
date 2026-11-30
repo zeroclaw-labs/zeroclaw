@@ -1138,4 +1138,64 @@ mod tests {
             "unexpected error: {err}"
         );
     }
+
+    /// A ceiling the registry never sealed makes the spawn fail closed with the
+    /// catalog text. A sealed one is the control: the same call is not refused
+    /// for that reason (it may still fail later, with no provider configured).
+    #[tokio::test]
+    async fn an_unsealed_ceiling_refuses_the_spawn_and_a_sealed_one_does_not() {
+        let build = |ceiling: Arc<std::sync::OnceLock<Vec<String>>>| {
+            SpawnSubagentTool::new(
+                Arc::new(config_with_agent("alpha")),
+                "alpha",
+                Arc::new(SecurityPolicy::default()),
+            )
+            .with_caller_ceiling(Some(ceiling))
+        };
+        let refusal = crate::i18n::get_required_cli_string("bounded-ceiling-spawn-unpublished");
+
+        let unsealed = build(Arc::new(std::sync::OnceLock::new()))
+            .execute(json!({ "prompt": "hello" }))
+            .await
+            .expect("execute returns Ok with a structured failure");
+        assert!(!unsealed.success);
+        assert_eq!(unsealed.error.as_deref(), Some(refusal.as_str()));
+
+        let sealed_cell = Arc::new(std::sync::OnceLock::new());
+        sealed_cell
+            .set(vec!["calculator".to_string()])
+            .expect("a fresh cell takes a value");
+        let sealed = build(sealed_cell)
+            .execute(json!({ "prompt": "hello" }))
+            .await
+            .expect("execute returns Ok");
+        assert_ne!(
+            sealed.error.as_deref(),
+            Some(refusal.as_str()),
+            "a sealed ceiling must not be refused as unpublished"
+        );
+    }
+
+    /// The refusal above must come before the supervision row exists: a return
+    /// placed after `control_plane().store.create(..)` and before the status
+    /// mirror leaves that row `Running`. The control plane is a process-global
+    /// that unit tests must not install, so the order is pinned on the source.
+    #[test]
+    fn the_ceiling_is_resolved_before_the_control_plane_row_is_created() {
+        let source = include_str!("spawn_subagent.rs");
+        let production = source
+            .split("#[cfg(test)]\nmod tests {")
+            .next()
+            .expect("the file has a test module");
+        let refusal = production
+            .find("bounded-ceiling-spawn-unpublished")
+            .expect("the refusal is in the production code");
+        let row = production
+            .find("crate::control_plane::control_plane()")
+            .expect("the row is created in the production code");
+        assert!(
+            refusal < row,
+            "the unpublished-ceiling refusal must precede the control-plane row"
+        );
+    }
 }
