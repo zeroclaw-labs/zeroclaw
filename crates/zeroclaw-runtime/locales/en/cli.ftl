@@ -187,6 +187,7 @@ cli-oidc-browser-waiting = Waiting for the browser sign-in to complete...
 cli-oidc-browser-start-failed = could not start sign-in
 cli-auth-list-about = List auth profiles
 cli-auth-status-about = Show auth status with active profile and token expiry info
+cli-auth-usage-about = Show ChatGPT/Codex subscription usage (5-hour and weekly) for an `openai.<alias>` route
 
 cli-memory-list-about = List memory entries with optional filters
 cli-memory-get-about = Get a specific memory entry by key
@@ -1124,6 +1125,8 @@ cli-config-retired-reason-agent-tunable = agent-inline runtime tunables are no l
 cli-config-retired-reason-summary-model = the deprecated bare model id had no provider identity and was never read; `summary_provider` replaced it (context compression itself is not currently implemented in the runtime)
 cli-config-retired-reason-node-transport = the legacy HMAC node transport was removed
 cli-config-retired-reason-wati = WATI support was removed; migrate to `[channels.whatsapp.<alias>]` using the Cloud API or WhatsApp Web, then revoke the unused WATI API token
+cli-config-retired-reason-irc = the built-in IRC channel moved to the `irc` plugin; run `zeroclaw plugin install irc` and `zeroclaw plugin bind irc --channel-alias <alias>`, set its config and passwords again, and replace `irc.<alias>` with `plugin.<alias>` in agent channels and peer groups
+cli-config-retired-reason-twitch = the built-in Twitch channel moved to the `twitch` plugin; run `zeroclaw plugin install twitch` and `zeroclaw plugin bind twitch --channel-alias <alias> --egress declared`, set its config and OAuth token again, and replace `twitch.<alias>` with `plugin.<alias>` in agent channels and peer groups
 cli-config-retired-reason-twitter = a top-level `[twitter]` section is not read; configure the Twitter channel as `[channels.twitter.<alias>]`
 cli-config-retired-reason-reddit = a top-level `[reddit]` section is not read; configure the Reddit channel as `[channels.reddit.<alias>]`
 cli-config-retired-reason-notion = a `[channels.notion]` table is not read; Notion is configured in the top-level `[notion]` section, whose database poller is the `notion` channel
@@ -1229,6 +1232,7 @@ cli-desktop-download-at = {"  "}Download it at: {$url}
 cli-config-legend = Legend: 💉 env-overridden  🔒 secret
 cli-config-secret-set = {$path} is set (encrypted secret — value not displayed)
 cli-config-secret-unset = {$path} is not set (encrypted secret)
+cli-config-value-prompt = Enter value for {$path}
 cli-config-updated = {$path} updated.
 cli-config-review-hint = Run `zeroclaw config list` to review, then set required fields.
 cli-config-catalog-unavailable-manual = {"  "}⚠ Catalog for {$provider} is unavailable ({$error}); enter the model ID manually.
@@ -1263,6 +1267,23 @@ cli-auth-refresh-ok = ✓ Token refresh OK (profile {$profile})
 cli-auth-removed = Removed auth profile {$provider}:{$profile}
 cli-auth-not-found = Auth profile not found: {$provider}:{$profile}
 cli-auth-xai-imported = Imported xAI auth profile from {$path}
+cli-auth-gemini-personal-account-warning =
+    ================================================================================
+    WARNING: PERSONAL GOOGLE ACCOUNTS DO NOT WORK WITH THIS LOGIN
+    ================================================================================
+    Google stopped serving Gemini Code Assist to Google AI free, Pro, and Ultra
+    accounts on June 18, 2026, and suspends accounts that use a consumer Google
+    login from third-party tools such as ZeroClaw. Do not sign in with a personal
+    Google account here.
+
+    Continue only with your own Google Cloud OAuth client and an account licensed
+    for Gemini Code Assist Standard or Enterprise.
+
+    For everything else, use one of:
+      - providers.models.gemini.<alias> with an API key
+      - providers.models.antigravity_cli.<alias> with a Gemini API key, Agent
+        Platform, or Gemini Enterprise
+    ================================================================================
 cli-auth-xai-device-code-started = xAI device-code login started.
 cli-auth-oauth-visit = Visit: {$uri}
 cli-auth-oauth-code = Code:  {$code}
@@ -1778,3 +1799,27 @@ turn-repeated-success-advisory = The same tool call returned the same successful
 turn-repeated-failure-recovery = The same tool call failed with the same result repeatedly. Change the approach or explain the blocker. One further identical retry is available before this turn stops.
 turn-repeated-failure-exhausted = The recovery retry failed with the same result, so this turn has stopped. Completed tool results have been preserved. You can retry in a new turn.
 turn-repeated-failure-retry-skipped = Skipped an additional identical call in this recovery batch. Only one recovery retry is available.
+cli-auth-usage-heading = Codex subscription usage (times in UTC)
+cli-auth-usage-window-five-hour = 5-hour
+cli-auth-usage-window-weekly = Weekly
+cli-auth-usage-window = {$window}: {$used}, resets {$reset}
+cli-auth-usage-window-not-reported = {$window}: not reported
+cli-auth-usage-percent = {$percent}% used
+cli-auth-usage-unknown = unknown
+cli-auth-usage-err-unsupported-route = Codex usage supports only a configured native `openai.<alias>` route that uses Codex OAuth with the default endpoint.
+cli-auth-usage-err-auth-store = The local auth profile store could not be read.
+cli-auth-usage-err-profile-not-found = The requested OpenAI Codex auth profile was not found.
+cli-auth-usage-err-no-profile = No OpenAI Codex OAuth profile found; run `zeroclaw auth login --model-provider openai-codex`.
+cli-auth-usage-err-not-oauth = The OpenAI Codex auth profile is not OAuth-based.
+cli-auth-usage-err-access-token-missing = The selected OpenAI Codex OAuth profile has no access token. Run `zeroclaw auth login --model-provider openai-codex` to sign in again.
+cli-auth-usage-err-token-expired = The OpenAI Codex access token is expired. Usage lookup does not refresh tokens; run `zeroclaw auth refresh --model-provider openai-codex` first.
+cli-auth-usage-err-account-missing = The OpenAI Codex auth profile has no account id.
+cli-auth-usage-err-account-mismatch = The OpenAI Codex access token and the stored account id belong to different accounts.
+cli-auth-usage-err-response-account = The usage response belongs to a different account than the requested one.
+cli-auth-usage-err-client = The HTTP client could not be built.
+cli-auth-usage-err-transport = The usage request failed or timed out.
+cli-auth-usage-err-http-status = The usage endpoint returned HTTP {$status}.
+cli-auth-usage-err-body-too-large = The usage response exceeded the size limit.
+cli-auth-usage-err-malformed = The usage response could not be parsed.
+cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
+cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.

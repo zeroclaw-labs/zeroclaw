@@ -3408,9 +3408,9 @@ fn deliver_file_tool_result_content(
 fn map_tool_kind(name: &str) -> &'static str {
     match name {
         "ask_user" | "calculator" | "claude_code" | "claude_code_runner" | "codex_cli"
-        | "composio" | "delegate" | "escalate_to_human" | "execute_pipeline" | "gemini_cli"
-        | "jira" | "llm_task" | "opencode_cli" | "schedule" | "security_ops" | "shell"
-        | "sop_advance" | "sop_approve" | "sop_execute" | "vi_verify" => "execute",
+        | "composio" | "delegate" | "escalate_to_human" | "execute_pipeline" | "jira"
+        | "llm_task" | "opencode_cli" | "schedule" | "security_ops" | "shell" | "sop_advance"
+        | "sop_approve" | "sop_execute" | "vi_verify" => "execute",
         "backup" | "browser_open" | "canvas" | "cloud_ops" | "file_edit" | "file_write"
         | "memory_export" | "memory_store" | "report_template" => "edit",
         "cron_add" | "poll" | "reaction" => "edit",
@@ -4728,6 +4728,8 @@ mod tests {
                             model: Some("test-model".to_string()),
                             ..Default::default()
                         },
+                        management_api_key: None,
+                        credit_balance_enabled: false,
                     },
                 );
                 p
@@ -4815,6 +4817,8 @@ mod tests {
                             model: Some("test-model".to_string()),
                             ..Default::default()
                         },
+                        management_api_key: None,
+                        credit_balance_enabled: false,
                     },
                 );
                 providers
@@ -5069,6 +5073,8 @@ mod tests {
                             model: Some("test-model".to_string()),
                             ..Default::default()
                         },
+                        management_api_key: None,
+                        credit_balance_enabled: false,
                     },
                 );
                 p
@@ -5144,6 +5150,8 @@ mod tests {
                             model: Some("test-model".to_string()),
                             ..Default::default()
                         },
+                        management_api_key: None,
+                        credit_balance_enabled: false,
                     },
                 );
                 p
@@ -5198,6 +5206,8 @@ mod tests {
                             model: Some("test-model".to_string()),
                             ..Default::default()
                         },
+                        management_api_key: None,
+                        credit_balance_enabled: false,
                     },
                 );
                 p
