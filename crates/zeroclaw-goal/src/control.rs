@@ -2127,30 +2127,10 @@ impl GoalController {
         session_id: &str,
         task: &TaskRecord,
     ) -> Result<Option<GoalStatusProjection>> {
-        match self.registry.get_goal_task(&task.id).await? {
-            Some(goal) => {
-                // The extension read can overlap a lifecycle transition. Fence
-                // the projection with a fresh canonical task snapshot so its
-                // status and epoch cannot come from different moments.
-                let current = self.current(ingress, session_id).await?;
-                if !matches!(current, Ok(ref current) if same_task_snapshot(current, task)) {
-                    return Ok(None);
-                }
-                Ok(Some(GoalStatusProjection::from_parts(task, &goal)))
-            }
-            None => {
-                // A terminal predecessor can be atomically replaced between
-                // the current-task read and extension read. Keep reporting a
-                // genuine missing-extension error only while the same task
-                // snapshot remains current.
-                let current = self.current(ingress, session_id).await?;
-                if !matches!(current, Ok(ref current) if same_task_snapshot(current, task)) {
-                    Ok(None)
-                } else {
-                    bail!("Goal task extension is missing")
-                }
-            }
-        }
+        project_task_snapshot(self.registry.as_ref(), task, async || {
+            Ok(self.current(ingress, session_id).await?.ok())
+        })
+        .await
     }
 
     async fn admitted_projection_response(
@@ -2268,6 +2248,24 @@ impl GoalController {
             .await?
             .map_or(GoalResponse::Stale, response))
     }
+}
+
+async fn project_task_snapshot(
+    registry: &dyn GoalTaskRegistry,
+    task: &TaskRecord,
+    recheck: impl AsyncFnOnce() -> Result<Option<TaskRecord>>,
+) -> Result<Option<GoalStatusProjection>> {
+    let goal = registry.get_goal_task(&task.id).await?;
+    // The extension read may overlap a transition or replacement. Suppress
+    // superseded snapshots, but report a missing extension for a current task.
+    if !recheck()
+        .await?
+        .is_some_and(|current| same_task_snapshot(&current, task))
+    {
+        return Ok(None);
+    }
+    let goal = goal.context("Goal task extension is missing")?;
+    Ok(Some(GoalStatusProjection::from_parts(task, &goal)))
 }
 
 fn same_task_snapshot(current: &TaskRecord, original: &TaskRecord) -> bool {
