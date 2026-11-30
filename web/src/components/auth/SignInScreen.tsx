@@ -69,7 +69,7 @@ export function PairingDialog({
           ? "Checking pairing status…"
           : displayCode
             ? "Your pairing code — click Pair to connect"
-            : "Enter the pairing code from the gateway host"
+            : t("auth.signin.pairing_status_host")
       }
     >
       {children}
@@ -86,9 +86,7 @@ export function PairingDialog({
             color: "var(--pc-text-muted)",
           }}
         >
-          <p className="mb-2">
-            Before this browser can pair, generate a code on the machine running the gateway. Run:
-          </p>
+          <p className="mb-2">{t("auth.signin.pairing_recovery")}</p>
           <code
             className="block px-3 py-2 rounded-lg font-mono text-xs break-words select-all text-left"
             style={{

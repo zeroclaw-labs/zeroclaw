@@ -232,7 +232,7 @@ test("every shipped locale has the sign-in strings, placeholders intact", () => 
   const keys = [...en.matchAll(/^ {4}'(auth\.(?:signin|account|reauth|sign_out|not_available)[a-z_.]*)'/gm)].map(
     (m) => m[1] ?? "",
   );
-  assert.equal(keys.length, 22);
+  assert.equal(keys.length, 24);
   for (const [locale, block] of blocks) {
     for (const key of keys) {
       const line = block.split("\n").find((l) => l.startsWith(`    '${key}':`));
