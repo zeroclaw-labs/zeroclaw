@@ -134,6 +134,71 @@ fn rpc_error(socket: &Path, method: &str, params: &str) -> Option<serde_json::Va
     }
 }
 
+/// One JSON-RPC request on a fresh local connection, after `initialize`; the
+/// `result` of the response. A refusal reported inside the result (a run that
+/// the stop refused is `success: false`) is a result; an `error` object is not.
+fn rpc_result(socket: &Path, method: &str, params: &str) -> serde_json::Value {
+    match rpc_response(socket, method, params) {
+        frame if frame.get("error").is_some() => {
+            panic!("{method} returned an error: {}", frame["error"])
+        }
+        frame => frame["result"].clone(),
+    }
+}
+
+fn rpc_response(socket: &Path, method: &str, params: &str) -> serde_json::Value {
+    use std::io::BufRead;
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    writeln!(stream, "{RPC_INITIALIZE}").unwrap();
+    writeln!(
+        stream,
+        r#"{{"jsonrpc":"2.0","method":"{method}","params":{params},"id":2}}"#
+    )
+    .unwrap();
+    let mut reader = std::io::BufReader::new(stream);
+    loop {
+        let mut line = String::new();
+        assert!(
+            reader.read_line(&mut line).unwrap() > 0,
+            "daemon closed the socket"
+        );
+        let frame: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        if frame["id"] == 2 {
+            return frame;
+        }
+    }
+}
+
+/// The base config plus one agent that can run a shell job, so the daemon has
+/// real work to dispatch.
+fn write_probe_config(dir: &Path, port: u16, state_file: &Path) {
+    write_config(dir, port, state_file, false);
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("config.toml"))
+        .unwrap();
+    write!(
+        config,
+        "
+[providers.models.anthropic.default]
+model = \"claude-haiku-4-5\"
+
+[risk_profiles.default]
+
+[runtime_profiles.default]
+
+[agents.test-agent]
+model_provider = \"anthropic.default\"
+risk_profile = \"default\"
+runtime_profile = \"default\"
+"
+    )
+    .unwrap();
+}
+
 fn wait_until_ready(daemon: &mut KillOnDrop, dir: &Path, tag: &str) {
     let socket = dir.join("data").join("daemon.sock");
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -200,6 +265,74 @@ fn assert_ok(output: &Output, what: &str) -> String {
         "{what} must succeed\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     stdout
+}
+
+/// The control leg and the dispatch leg in the daemon that acknowledged the
+/// stop. The probe is a shell job that only prints a fixed line, run through
+/// `cron/trigger`: the daemon's own scheduler path, which asks the process-wide
+/// dispatch gate before anything runs. The CLI engages from another process;
+/// the same probe is then refused, is still refused after the daemon restarts,
+/// and runs again after an authorized resume.
+#[test]
+fn a_stop_the_cli_acknowledged_governs_the_daemons_own_dispatch_and_survives_restart() {
+    const PROBE: &str = "estop-probe-ran";
+    let dir = tempfile::tempdir().unwrap();
+    let state_file = dir.path().join("estop-state.json");
+    let port = free_port();
+    write_probe_config(dir.path(), port, &state_file);
+    let socket = dir.path().join("data").join("daemon.sock");
+
+    let mut daemon = spawn_daemon(dir.path(), port, "first");
+    wait_until_ready(&mut daemon, dir.path(), "first");
+
+    let added = rpc_result(
+        &socket,
+        "cron/add",
+        &format!(
+            r#"{{"agent":"test-agent","schedule":"0 0 1 1 *","command":"echo {PROBE}","name":"estop-probe"}}"#
+        ),
+    );
+    let job_id = added["id"].as_str().expect("cron/add returns the job id");
+    let trigger = format!(r#"{{"id":"{job_id}"}}"#);
+    let run_probe = |tag: &str| {
+        let result = rpc_result(&socket, "cron/trigger", &trigger);
+        let output = result["output"].as_str().unwrap_or_default().to_string();
+        (
+            result["success"].as_bool().unwrap_or(false),
+            output,
+            format!("{tag}: {result}"),
+        )
+    };
+
+    // Nothing is engaged: the probe runs, so a refusal below is the stop's.
+    let (ran, output, what) = run_probe("before the stop");
+    assert!(ran && output.contains(PROBE), "{what}");
+
+    // The CLI, in this separate process, engages and gets the daemon's answer.
+    let engaged = assert_ok(&estop(dir.path(), &[]), "estop");
+    assert!(engaged.contains("kill_all:        true"), "{engaged}");
+
+    // The daemon that acknowledged it refuses the same probe at its dispatch.
+    let (ran, output, what) = run_probe("after engage");
+    assert!(!ran, "{what}");
+    assert!(output.contains("emergency stop is engaged"), "{what}");
+    assert!(
+        !output.contains(PROBE),
+        "the probe body must not run: {what}"
+    );
+
+    // A restarted daemon recovers the stop and refuses it again.
+    drop(daemon);
+    let mut daemon = spawn_daemon(dir.path(), port, "second");
+    wait_until_ready(&mut daemon, dir.path(), "second");
+    let (ran, output, what) = run_probe("after restart");
+    assert!(!ran, "{what}");
+    assert!(output.contains("emergency stop is engaged"), "{what}");
+
+    // An authorized resume lets the daemon run it again.
+    assert_ok(&estop(dir.path(), &["resume"]), "estop resume");
+    let (ran, output, what) = run_probe("after resume");
+    assert!(ran && output.contains(PROBE), "{what}");
 }
 
 #[test]
