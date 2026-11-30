@@ -4661,6 +4661,52 @@ async fn runtime_does_not_create_execution_for_read_only_goal_commands() {
 }
 
 #[tokio::test]
+async fn start_hands_off_the_same_epoch_when_projection_observes_updated_limits() {
+    use zeroclaw_commands::goal::{GoalBudgetLimits, GoalBudgetSelection};
+
+    let directory = tempfile::TempDir::new().unwrap();
+    let store = Arc::new(SqliteTaskStore::new(directory.path()).unwrap());
+    let runtime = GoalRuntime::new(store as Arc<dyn GoalTaskRegistry>);
+    let connection = rusqlite::Connection::open(directory.path().join("control_plane.db")).unwrap();
+    // Deterministically change the limits visible to projection without
+    // changing the committed lifecycle or execution epoch.
+    connection
+        .execute_batch(
+            "CREATE TRIGGER update_start_limits AFTER INSERT ON goal_tasks
+             BEGIN UPDATE goal_tasks SET effective_token_limit = 200
+                   WHERE task_id = NEW.task_id; END;",
+        )
+        .unwrap();
+    let config = valid_goal_config(true);
+    let settings = host_settings(&config);
+    let ingress = matrix_ingress();
+    let driver = recording_driver(&ingress);
+    let (response, request) = runtime
+        .submit(
+            &settings,
+            ingress,
+            driver,
+            GoalCommand::Start {
+                budget: GoalBudgetSelection::Limits(GoalBudgetLimits {
+                    token_limit: Some(100),
+                    cost_limit_usd: None,
+                }),
+                objective: "finish the bounded task".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .into_parts();
+    let GoalResponse::Started(projection) = response else {
+        panic!("a limit update must not suppress a committed start");
+    };
+    assert_eq!(projection.token_limit, Some(200));
+    let request = request.expect("the running epoch must retain its execution handoff");
+    assert_eq!(request.scope().task_id(), projection.task_id);
+    assert_eq!(request.scope().execution_epoch(), 1);
+}
+
+#[tokio::test]
 async fn runtime_start_without_budget_defaults_returns_budget_required_without_execution() {
     use zeroclaw_commands::goal::{GoalBudgetLimits, GoalBudgetSelection};
 

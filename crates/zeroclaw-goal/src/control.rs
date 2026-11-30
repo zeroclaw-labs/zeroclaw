@@ -1186,12 +1186,14 @@ impl GoalController {
             .await?
         {
             GoalTransitionResult::Applied => {
+                // A budget edit within this epoch must not suppress the only
+                // execution handoff for the committed start.
                 self.projection_response(
                     ingress,
                     &session_id,
                     &task_id,
                     (TaskStatus::Running, 1),
-                    Some(limits),
+                    None,
                     GoalResponse::Started,
                 )
                 .await
