@@ -5974,9 +5974,11 @@ impl RpcDispatcher {
                 {
                     let grants = self.recheck_authority_after_admission(Method::SessionNew)?;
                     if let Some(grants) = grants.as_ref() {
+                        let config = self.ctx.config.read();
                         self.selector_session_agent_with_grants(
                             Method::SessionNew,
                             grants,
+                            &config,
                             &req.agent_alias,
                         )?;
                     }
@@ -6011,9 +6013,11 @@ impl RpcDispatcher {
                     {
                         let grants = self.recheck_authority_after_admission(Method::SessionNew)?;
                         if let Some(grants) = grants.as_ref() {
+                            let config = self.ctx.config.read();
                             self.selector_session_agent_with_grants(
                                 Method::SessionNew,
                                 grants,
+                                &config,
                                 &req.agent_alias,
                             )?;
                         }
@@ -6157,9 +6161,11 @@ impl RpcDispatcher {
                 {
                     let grants = self.recheck_authority_after_admission(Method::SessionNew)?;
                     if let Some(grants) = grants.as_ref() {
+                        let config = self.ctx.config.read();
                         self.selector_session_agent_with_grants(
                             Method::SessionNew,
                             grants,
+                            &config,
                             &req.agent_alias,
                         )?;
                     }

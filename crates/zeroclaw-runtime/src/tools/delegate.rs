@@ -2304,11 +2304,7 @@ impl DelegateTool {
         };
         let profile = config.risk_profiles.get(risk_profile)?;
         Some(SecurityPolicy {
-            allowed_tools: if profile.allowed_tools.is_empty() {
-                None
-            } else {
-                Some(profile.allowed_tools.clone())
-            },
+            allowed_tools: profile.effective_allowed_tools(),
             excluded_tools: if profile.excluded_tools.is_empty() {
                 None
             } else {
@@ -6059,8 +6055,8 @@ impl DelegateTool {
                 },
                 ResolvedRuntimeKnobs {
                     max_tool_iterations: loop_runtime.max_tool_iterations,
-                    excluded_tools: &[],
-                    dedup_exempt_tools: tool_policy.excluded_tools.as_deref().unwrap_or(&[]),
+                    excluded_tools: tool_policy.excluded_tools.as_deref().unwrap_or(&[]),
+                    dedup_exempt_tools: &loop_runtime.tool_call_dedup_exempt,
                     pacing: &pacing,
                     strict_tool_parsing: loop_runtime.strict_tool_parsing,
                     parallel_tools: loop_runtime.parallel_tools,
@@ -11861,6 +11857,53 @@ mod tests {
         ));
         assert!(!DelegateTool::delegate_admits_with_mcp(
             &policy,
+            "server__tool"
+        ));
+    }
+
+    #[test]
+    fn resolve_tool_policy_from_config_honors_deny_all_tools_and_legacy_sentinel() {
+        let mut deny_flag_cfg = Config::default();
+        deny_flag_cfg.risk_profiles.insert(
+            "deny_flag".to_string(),
+            RiskProfileConfig {
+                deny_all_tools: true,
+                allowed_tools: vec![],
+                ..Default::default()
+            },
+        );
+        deny_flag_cfg.risk_profiles.insert(
+            "legacy_none".to_string(),
+            RiskProfileConfig {
+                allowed_tools: vec!["__none__".to_string()],
+                ..Default::default()
+            },
+        );
+        let tool = DelegateTool::new(HashMap::new(), None, test_security());
+
+        let flag_policy = tool
+            .resolve_tool_policy_from_config(Some(&deny_flag_cfg), "deny_flag")
+            .expect("deny_flag policy resolves from live config");
+        assert_eq!(flag_policy.allowed_tools, Some(Vec::new()));
+        assert!(!DelegateTool::delegate_admits_with_mcp(
+            &flag_policy,
+            "echo_tool"
+        ));
+        assert!(!DelegateTool::delegate_admits_with_mcp(
+            &flag_policy,
+            "server__tool"
+        ));
+
+        let sentinel_policy = tool
+            .resolve_tool_policy_from_config(Some(&deny_flag_cfg), "legacy_none")
+            .expect("legacy_none policy resolves from live config");
+        assert_eq!(sentinel_policy.allowed_tools, Some(Vec::new()));
+        assert!(!DelegateTool::delegate_admits_with_mcp(
+            &sentinel_policy,
+            "echo_tool"
+        ));
+        assert!(!DelegateTool::delegate_admits_with_mcp(
+            &sentinel_policy,
             "server__tool"
         ));
     }
@@ -26080,6 +26123,15 @@ command = "rm independent-delegate-marker"
 
     #[tokio::test]
     async fn goal_spawn_deadline_waits_for_settlement_and_marks_row_timed_out() {
+        assert_goal_spawn_deadline_settles(2, 300).await;
+    }
+
+    #[tokio::test]
+    async fn goal_spawn_shorter_configured_timeout_waits_for_settlement() {
+        assert_goal_spawn_deadline_settles(60, 1).await;
+    }
+
+    async fn assert_goal_spawn_deadline_settles(goal_timeout_secs: u64, spawn_timeout_secs: u64) {
         use zeroclaw_goal::accounting::{GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure};
         let (server, captured) = start_scripted_chat_server_released_by(
             &[usage_completion("must not be delivered")],
@@ -26088,13 +26140,16 @@ command = "rm independent-delegate-marker"
         .await;
         let fixture = delegate_cost_fixture(server.uri.clone(), 1000.0, true, 0).await;
         let (root, accountant, _tracker) = goal_scope_for_delegate_fixture(&fixture).await;
+        let mut config = (*fixture.config).clone();
+        config.delegate.agentic_timeout_secs = spawn_timeout_secs;
+        let config = Arc::new(config);
         tokio::time::pause();
         let frozen_at = tokio::time::Instant::now();
         let root = crate::goal_accounting::GoalForegroundContext::new_root(
             root.scope_identity().clone(),
             root.control_plane().clone(),
             root.token().clone(),
-            Some(Instant::now() + Duration::from_secs(2)),
+            Some(Instant::now() + Duration::from_secs(goal_timeout_secs)),
         );
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -26104,9 +26159,8 @@ command = "rm independent-delegate-marker"
                 entered: Arc::clone(&entered),
                 release: Arc::clone(&release),
             });
-        let security = Arc::new(SecurityPolicy::for_agent(&fixture.config, "caller").unwrap());
-        let spawn =
-            crate::tools::SpawnSubagentTool::new(Arc::clone(&fixture.config), "caller", security);
+        let security = Arc::new(SecurityPolicy::for_agent(&config, "caller").unwrap());
+        let spawn = crate::tools::SpawnSubagentTool::new(config, "caller", security);
         let context = zeroclaw_api::tool::ToolExecutionContext::new(Some(root.token().clone()))
             .with_goal_foreground();
         GOAL_OPERATION_ACCOUNTING.scope(Some(accountant), root.scope(async {
@@ -26126,6 +26180,7 @@ command = "rm independent-delegate-marker"
                 }
             }
             assert_eq!(captured.lock().unwrap().len(), 1, "deadline must expire after an actual provider call");
+            assert!(!root.token().is_cancelled(), "child timeout must not cancel its parent token");
             let rows = root.control_plane().store.list_by_agent("caller").await.unwrap();
             let child = rows.iter().find(|row| row.kind == TaskKind::Subagent).unwrap();
             assert_eq!(child.status, TaskStatus::Running);

@@ -2223,6 +2223,15 @@ jobs:
       - name: Run dashboard sign-in regressions
         working-directory: web
         run: npm run test:auth
+      - name: Run mounted Canvas iframe and browser CSP regressions
+        working-directory: web
+        env:
+          REQUIRE_CHROMIUM: '1'
+        run: |
+          if ! command -v chromium >/dev/null 2>&1 && ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq chromium-browser || sudo apt-get install -y -qq chromium
+          fi
+          npm run test:canvas
 
   # ── Required gate ─────────────────────────────────────────────────────────
   # Branch protection requires only this single job — internal structure
