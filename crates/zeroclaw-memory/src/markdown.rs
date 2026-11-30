@@ -544,26 +544,20 @@ mod tests {
         mem.store("k", "v", MemoryCategory::Core, None)
             .await
             .unwrap();
-        let entry = mem.get("MEMORY.md:0").await.unwrap();
-        if let Some(entry) = entry {
-            assert!(
-                entry.agent_alias.is_none(),
-                "markdown rows must never claim an agent alias"
-            );
-            assert!(
-                entry.agent_id.is_none(),
-                "markdown rows must never claim a raw agent id either"
-            );
-        }
-        // list path must show the same shape regardless of how a row is
-        // surfaced (keyed lookup vs. enumeration).
         let rows = mem.list(None, None).await.unwrap();
-        for row in rows {
-            assert!(
-                row.agent_alias.is_none(),
-                "list path must not synthesize aliases"
-            );
-            assert!(row.agent_id.is_none(), "list path must not synthesize ids");
+        let [listed] = rows.as_slice() else {
+            panic!("expected one stored core row, got {rows:?}");
+        };
+        let entry = mem
+            .get(&listed.key)
+            .await
+            .unwrap()
+            .expect("row from list must be retrievable");
+        assert_eq!(entry.key, listed.key);
+        for row in [&entry, listed] {
+            assert_eq!(row.content, "**k**: v");
+            assert!(row.agent_alias.is_none());
+            assert!(row.agent_id.is_none());
         }
     }
 
