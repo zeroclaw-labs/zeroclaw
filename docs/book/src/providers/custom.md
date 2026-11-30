@@ -21,6 +21,28 @@ model = "my-model"
 tool_result_image_policy = "omit"
 ```
 
+### Example: Rapid-MLX on Apple Silicon
+
+[Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) serves MLX models on Apple Silicon Macs behind an OpenAI-compatible API, so it uses the `custom` slot. Start the server:
+
+<div class="os-tabs-src">
+
+#### sh
+
+```sh
+rapid-mlx serve qwen3.5-4b-4bit --port 8000
+```
+
+</div>
+
+Then point a `custom` alias at it and reference that alias from an agent's `model_provider` (here `custom.rapidmlx`). No API key is needed for the default localhost server:
+
+```toml
+[providers.models.custom.rapidmlx]
+uri = "http://127.0.0.1:8000/v1"
+model = "qwen3.5-4b-4bit"
+```
+
 ### Connection warmup
 
 OpenAI-compatible providers warm the connection with `GET {base_url}/models`, using the same authentication and HTTP client settings as model listing.
