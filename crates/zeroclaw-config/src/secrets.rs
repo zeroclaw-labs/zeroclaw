@@ -92,38 +92,14 @@ fn ensure_credential_store_dir_with(
     euid: u32,
     tighten: impl FnOnce(&fs::File, u32) -> std::io::Result<()>,
 ) -> Result<fs::File> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::MetadataExt;
     let dir = nonempty_dir(dir);
     crate::schema::create_owner_only_dir(dir)
         .with_context(|| format!("Failed to create credential directory {}", dir.display()))?;
-    let resolved = fs::canonicalize(dir)
-        .with_context(|| format!("Failed to resolve credential directory {}", dir.display()))?;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&resolved)
-        .with_context(|| {
-            format!(
-                "Failed to open credential directory {} (must be a directory)",
-                dir.display()
-            )
-        })?;
-    let metadata = file
-        .metadata()
-        .with_context(|| format!("Failed to inspect credential directory {}", dir.display()))?;
-    anyhow::ensure!(
-        metadata.is_dir(),
-        "Credential path {} is not a directory",
-        dir.display()
-    );
-    anyhow::ensure!(
-        metadata.uid() == euid,
-        "Credential directory {} is owned by uid {}, not effective uid {euid}",
-        dir.display(),
-        metadata.uid()
-    );
+    let (_, file) = open_credential_directory(dir)?;
+    let metadata = credential_directory_metadata(&file, dir, euid)?;
     let mode = metadata.mode() & 0o7777;
-    if mode & 0o022 != 0 {
+    if credential_directory_is_shared_writable(&metadata) {
         anyhow::ensure!(
             mode & 0o1000 == 0,
             "Credential directory {} is sticky and shared-writable (mode {mode:o}); refusing to change it",
@@ -140,13 +116,86 @@ fn ensure_credential_store_dir_with(
             dir.display()
         );
         anyhow::ensure!(
-            verified.mode() & 0o022 == 0,
+            !credential_directory_is_shared_writable(&verified),
             "Credential directory {} is still writable by group or others after tightening (mode {:o})",
             dir.display(),
             verified.mode() & 0o7777
         );
     }
     Ok(file)
+}
+
+#[cfg(unix)]
+fn open_credential_directory(dir: &Path) -> Result<(PathBuf, fs::File)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let resolved = fs::canonicalize(dir)
+        .with_context(|| format!("Failed to resolve credential directory {}", dir.display()))?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&resolved)
+        .with_context(|| {
+            format!(
+                "Failed to open credential directory {} (must be a directory)",
+                dir.display()
+            )
+        })?;
+    Ok((resolved, file))
+}
+
+#[cfg(unix)]
+fn credential_directory_metadata(file: &fs::File, dir: &Path, euid: u32) -> Result<fs::Metadata> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("Failed to inspect credential directory {}", dir.display()))?;
+    anyhow::ensure!(
+        metadata.is_dir(),
+        "Credential path {} is not a directory",
+        dir.display()
+    );
+    anyhow::ensure!(
+        metadata.uid() == euid,
+        "Credential directory {} is owned by uid {}, not effective uid {euid}",
+        dir.display(),
+        metadata.uid()
+    );
+    Ok(metadata)
+}
+
+#[cfg(unix)]
+fn credential_directory_is_shared_writable(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.mode() & 0o022 != 0
+}
+
+#[cfg(unix)]
+fn read_only_profile_directory_with(dir: &Path, euid: u32) -> Result<Option<PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = nonempty_dir(dir);
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("Failed to inspect credential directory {}", dir.display())
+            });
+        }
+    }
+    let (resolved, file) = open_credential_directory(dir)?;
+    let metadata = credential_directory_metadata(&file, dir, euid)?;
+    let mode = metadata.mode() & 0o7777;
+    anyhow::ensure!(
+        !credential_directory_is_shared_writable(&metadata) || mode & 0o1000 == 0,
+        "Credential directory {} is sticky and shared-writable (mode {mode:o}); refusing to change it",
+        dir.display()
+    );
+    anyhow::ensure!(
+        !credential_directory_is_shared_writable(&metadata),
+        "Credential directory {} is writable by group or others (mode {mode:o}); read-only access cannot tighten it",
+        dir.display()
+    );
+    Ok(Some(resolved))
 }
 
 /// Maps a backend to its provisioning lifecycle.
@@ -237,21 +286,55 @@ impl KeySource for FileKeySource {
     }
 
     fn provisioning_state(&self) -> ProvisioningState {
-        // Bind the "initialized?" check to the same no-follow open the read
-        // path uses: a symlink / reparse point must never count as Initialized,
-        // and the check is against an opened handle rather than a second path
-        // resolution.  A directory is rejected via the is_file() recheck.
-        match open_no_follow(&self.key_path) {
-            Ok(f) => match f.metadata() {
-                Ok(m) if m.is_file() => ProvisioningState::Initialized,
-                _ => ProvisioningState::NeedsInitialization,
-            },
-            Err(_) => ProvisioningState::NeedsInitialization,
-        }
+        file_key_provisioning_state(&self.key_path)
     }
 
     fn initialize(&self) -> Result<()> {
         write_key_file_in(&self.key_path, generate_random_key, &self.dir_policy)
+    }
+}
+
+fn file_key_provisioning_state(key_path: &Path) -> ProvisioningState {
+    // Bind the "initialized?" check to the same no-follow open the read
+    // path uses: a symlink / reparse point must never count as Initialized,
+    // and the check is against an opened handle rather than a second path
+    // resolution.  A directory is rejected via the is_file() recheck.
+    match open_no_follow(key_path) {
+        Ok(f) => match f.metadata() {
+            Ok(m) if m.is_file() => ProvisioningState::Initialized,
+            _ => ProvisioningState::NeedsInitialization,
+        },
+        Err(_) => ProvisioningState::NeedsInitialization,
+    }
+}
+
+#[derive(Debug)]
+struct ExistingProfileKeySource {
+    key_path: PathBuf,
+}
+
+impl KeySource for ExistingProfileKeySource {
+    fn with_key(&self, f: &mut dyn FnMut(&[u8; 32]) -> Result<()>) -> Result<()> {
+        let hex =
+            read_key_file_no_follow(&self.key_path).context("Failed to read secret key file")?;
+        let bytes = parse_key_file(&hex, "Secret key file is corrupt")?;
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&bytes);
+        let result = f(&key);
+        key.fill(0);
+        result
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "file"
+    }
+
+    fn provisioning_state(&self) -> ProvisioningState {
+        file_key_provisioning_state(&self.key_path)
+    }
+
+    fn initialize(&self) -> Result<()> {
+        anyhow::bail!("Read-only profile snapshots cannot initialize a secret key")
     }
 }
 
@@ -265,6 +348,55 @@ pub struct SecretStore {
 }
 
 impl SecretStore {
+    /// Observe an existing directory for non-provisioning selected-profile reads.
+    ///
+    /// Returns `None` only when the directory is genuinely absent. On Unix,
+    /// resolves an operator-selected alias and checks the opened directory's
+    /// owner and group/other write bits; unsafe directories are refused, never
+    /// repaired. Dangling aliases, non-directories and inspection failures are
+    /// errors. Non-Unix platforms check existence and directory type only.
+    ///
+    /// This blocks on filesystem inspection. Async callers must isolate that
+    /// work. Construction reads no key; subsequent access only reads an existing
+    /// no-follow key and never provisions or replaces it. ACLs and ancestors are
+    /// not verified, and later pathname operations cannot defend against an
+    /// actor able to replace or retarget an ancestor.
+    pub fn for_read_only_profile_snapshot(dir: &Path) -> Result<Option<SecretStore>> {
+        #[cfg(unix)]
+        let directory = {
+            // SAFETY: geteuid has no preconditions and does not mutate process state.
+            read_only_profile_directory_with(dir, unsafe { libc::geteuid() })?
+        };
+        #[cfg(not(unix))]
+        let directory = {
+            let dir = nonempty_dir(dir);
+            match fs::symlink_metadata(dir) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("Failed to inspect credential directory {}", dir.display())
+                    });
+                }
+                Ok(_) => {}
+            }
+            let metadata = fs::metadata(dir).with_context(|| {
+                format!("Failed to inspect credential directory {}", dir.display())
+            })?;
+            anyhow::ensure!(
+                metadata.is_dir(),
+                "Credential path {} is not a directory",
+                dir.display()
+            );
+            Some(dir.to_path_buf())
+        };
+        Ok(directory.map(|directory| Self {
+            key_source: Arc::new(ExistingProfileKeySource {
+                key_path: directory.join(".secret_key"),
+            }),
+            enabled: true,
+        }))
+    }
+
     /// Create a new secret store rooted at the given directory.
     /// Phase 1: always uses the file backend (`.secret_key`).
     pub fn new(zeroclaw_dir: &Path, enabled: bool) -> Self {
@@ -781,18 +913,19 @@ fn load_or_create_key(key_path: &Path) -> Result<Vec<u8>> {
     load_or_create_key_in(key_path, &KeyDirPolicy::CredentialStore)
 }
 
-fn load_or_create_key_in(key_path: &Path, policy: &KeyDirPolicy) -> Result<Vec<u8>> {
-    let validate_key = |bytes: Vec<u8>| {
-        anyhow::ensure!(
-            bytes.len() == 32,
-            "Key file must contain exactly 32 bytes (got {})",
-            bytes.len()
-        );
-        Ok(bytes)
-    };
+fn parse_key_file(hex: &str, corrupt_context: &'static str) -> Result<Vec<u8>> {
+    let bytes = hex_decode(hex.trim()).context(corrupt_context)?;
+    anyhow::ensure!(
+        bytes.len() == 32,
+        "Key file must contain exactly 32 bytes (got {})",
+        bytes.len()
+    );
+    Ok(bytes)
+}
 
+fn load_or_create_key_in(key_path: &Path, policy: &KeyDirPolicy) -> Result<Vec<u8>> {
     match read_key_file_no_follow(key_path) {
-        Ok(hex) => validate_key(hex_decode(hex.trim()).context("Secret key file is corrupt")?),
+        Ok(hex) => parse_key_file(&hex, "Secret key file is corrupt"),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let parent = prepare_key_dir(key_path, policy)?;
             let key = generate_random_key();
@@ -816,9 +949,10 @@ fn load_or_create_key_in(key_path: &Path, policy: &KeyDirPolicy) -> Result<Vec<u
                                 key_path.display()
                             )
                         })?;
-                    let bytes = hex_decode(hex.trim())
-                        .context("Secret key file created by concurrent process is corrupt")?;
-                    validate_key(bytes)
+                    parse_key_file(
+                        &hex,
+                        "Secret key file created by concurrent process is corrupt",
+                    )
                 }
             }
         }
@@ -1463,6 +1597,116 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn read_only_snapshot_absence_and_plaintext_never_create_a_key() {
+        let tmp = TempDir::new().unwrap();
+        let absent = tmp.path().join("absent");
+        assert!(
+            SecretStore::for_read_only_profile_snapshot(&absent)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!absent.exists());
+        let store = SecretStore::for_read_only_profile_snapshot(tmp.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.decrypt("synthetic-plain").unwrap(), "synthetic-plain");
+        assert!(store.key_source.initialize().is_err());
+        assert!(
+            store
+                .key_source
+                .with_key(&mut |_| panic!("missing key accepted"))
+                .is_err()
+        );
+        assert!(store.encrypt("synthetic-plain").is_err());
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+        let file = tmp.path().join("not-a-directory");
+        fs::write(&file, "fixture").unwrap();
+        assert!(SecretStore::for_read_only_profile_snapshot(&file).is_err());
+    }
+
+    #[test]
+    fn read_only_snapshot_existing_key_decrypts_both_formats_without_replacement() {
+        let tmp = TempDir::new().unwrap();
+        let writer = SecretStore::new(tmp.path(), true);
+        let encrypted = writer.encrypt("synthetic-value").unwrap();
+        let legacy = writer.with_test_key(|key| {
+            let bytes: Vec<_> = b"synthetic-value"
+                .iter()
+                .zip(key.iter().cycle())
+                .map(|(byte, key)| byte ^ key)
+                .collect();
+            format!("enc:{}", hex_encode(&bytes))
+        });
+        let key_path = tmp.path().join(".secret_key");
+        let before = fs::read(&key_path).unwrap();
+        #[cfg(unix)]
+        let inode_before = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(&key_path).unwrap().ino()
+        };
+        let store = SecretStore::for_read_only_profile_snapshot(tmp.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.decrypt(&encrypted).unwrap(), "synthetic-value");
+        assert_eq!(store.decrypt(&legacy).unwrap(), "synthetic-value");
+        assert_eq!(fs::read(&key_path).unwrap(), before);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(&key_path).unwrap().ino(), inode_before);
+        }
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn read_only_snapshot_key_disappearing_after_observation_is_never_provisioned() {
+        let tmp = TempDir::new().unwrap();
+        let writer = SecretStore::new(tmp.path(), true);
+        let encrypted = writer.encrypt("synthetic-value").unwrap();
+        let store = SecretStore::for_read_only_profile_snapshot(tmp.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.decrypt(&encrypted).unwrap(), "synthetic-value");
+        assert_eq!(
+            store.key_source.provisioning_state(),
+            ProvisioningState::Initialized
+        );
+        fs::remove_file(tmp.path().join(".secret_key")).unwrap();
+        let mut called = false;
+        assert!(
+            store
+                .key_source
+                .with_key(&mut |_| {
+                    called = true;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!called);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn read_only_snapshot_rejects_corrupt_keys_without_repair() {
+        for contents in ["not-hex", "00", "", "00 00"] {
+            let tmp = TempDir::new().unwrap();
+            let key = tmp.path().join(".secret_key");
+            fs::write(&key, contents).unwrap();
+            let store = SecretStore::for_read_only_profile_snapshot(tmp.path())
+                .unwrap()
+                .unwrap();
+            assert!(
+                store
+                    .key_source
+                    .with_key(&mut |_| panic!("invalid key accepted"))
+                    .is_err()
+            );
+            assert_eq!(fs::read_to_string(&key).unwrap(), contents);
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
     fn credential_dir_preflight_creates_missing_dir() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("credentials");
@@ -1489,6 +1733,94 @@ mod tests {
 
         fn mode(path: &Path) -> u32 {
             fs::metadata(path).unwrap().mode() & 0o7777
+        }
+
+        #[test]
+        fn read_only_snapshot_directory_admission_preserves_modes_and_aliases() {
+            for original in [0o700, 0o750, 0o755, 0o775, 0o777, 0o1777] {
+                let tmp = TempDir::new().unwrap();
+                let dir = tmp.path().join("state");
+                fs::create_dir(&dir).unwrap();
+                set_mode(&dir, original);
+                let alias = tmp.path().join("alias");
+                symlink(&dir, &alias).unwrap();
+                for path in [&dir, &alias] {
+                    let result = SecretStore::for_read_only_profile_snapshot(path);
+                    assert_eq!(
+                        result.is_ok(),
+                        original & 0o022 == 0,
+                        "mode {original:o}: {result:?}"
+                    );
+                    assert_eq!(mode(&dir), original);
+                    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+                }
+                let uid = fs::metadata(&dir).unwrap().uid();
+                assert!(read_only_profile_directory_with(&dir, uid.wrapping_add(1)).is_err());
+                assert_eq!(mode(&dir), original);
+            }
+        }
+
+        #[test]
+        fn read_only_snapshot_refuses_dangling_and_looping_directory_aliases() {
+            let tmp = TempDir::new().unwrap();
+            let dangling = tmp.path().join("dangling");
+            symlink(tmp.path().join("absent"), &dangling).unwrap();
+            assert!(SecretStore::for_read_only_profile_snapshot(&dangling).is_err());
+            let looping = tmp.path().join("looping");
+            symlink(&looping, &looping).unwrap();
+            assert!(SecretStore::for_read_only_profile_snapshot(&looping).is_err());
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+        }
+
+        #[test]
+        fn read_only_snapshot_inspection_permission_error_is_not_absence() {
+            let tmp = TempDir::new().unwrap();
+            let dir = tmp.path().join("state");
+            fs::create_dir(&dir).unwrap();
+            set_mode(&dir, 0o000);
+            let result = SecretStore::for_read_only_profile_snapshot(&dir);
+            assert_eq!(mode(&dir), 0o000);
+            set_mode(&dir, 0o700);
+            // Root can open an owned directory despite its ordinary mode bits.
+            // SAFETY: geteuid has no preconditions and does not mutate process state.
+            if unsafe { libc::geteuid() } != 0 {
+                assert!(
+                    result.is_err(),
+                    "inspection failure must not become absence"
+                );
+            } else {
+                assert!(result.unwrap().is_some());
+            }
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn read_only_snapshot_refuses_key_aliases_without_following_them() {
+            let tmp = TempDir::new().unwrap();
+            let target = tmp.path().join("key-target");
+            fs::write(&target, "11".repeat(32)).unwrap();
+            symlink(&target, tmp.path().join(".secret_key")).unwrap();
+            let store = SecretStore::for_read_only_profile_snapshot(tmp.path())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                store.key_source.provisioning_state(),
+                ProvisioningState::NeedsInitialization
+            );
+            assert!(
+                store
+                    .key_source
+                    .with_key(&mut |_| panic!("key alias followed"))
+                    .is_err()
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "11".repeat(32));
+            assert!(
+                fs::symlink_metadata(tmp.path().join(".secret_key"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
         }
 
         #[test]
@@ -1873,6 +2205,38 @@ exit 65
         let secret = store.decrypt("op://vault/item/field").unwrap();
 
         assert_eq!(secret, "secret-from-op");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_only_snapshot_resolves_selected_fake_op_without_local_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::env_overrides::env_test_lock().await;
+        let tmp = TempDir::new().unwrap();
+        let bin = tmp.path().join("bin");
+        let state = tmp.path().join("state");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        write_fake_op(
+            &bin,
+            r#"#!/bin/sh
+if [ "$1" = "read" ] && [ "$2" = "op://vault/item/field" ]; then
+  printf '%s\n' 'synthetic-selected-value'
+  exit 0
+fi
+exit 65
+"#,
+        );
+        let _path_guard = EnvValueGuard::set("PATH", bin.as_os_str());
+        let store = SecretStore::for_read_only_profile_snapshot(&state)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.decrypt("op://vault/item/field").unwrap(),
+            "synthetic-selected-value"
+        );
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
     }
 
     #[tokio::test]

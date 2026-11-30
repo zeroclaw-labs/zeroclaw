@@ -3977,6 +3977,15 @@ impl AnthropicModelProvider {
             return stream::once(async { Ok(StreamEvent::Final) }).boxed();
         }
 
+        if self.credential.is_none() && self.auth_service.is_none() {
+            return stream::once(async {
+                Err(StreamError::ModelProvider(
+                    Self::missing_credentials_error().to_string(),
+                ))
+            })
+            .boxed();
+        }
+
         let prepared = self.prepare_stream_request(request, model, temperature, policy);
         let use_native_thinking_fallback = prepared.uses_native_thinking_fallback();
         let transport = match self.stream_transport(use_native_thinking_fallback) {
@@ -4829,6 +4838,113 @@ data: {\"type\":\"message_stop\"}\n\n";
             first.unwrap_err().to_string(),
             "ModelProvider error: Anthropic credentials not set. Set api_key or configure auth_mode = \"oauth\" and store a token in the same-named Anthropic auth profile."
         );
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stream_chat_without_credential_does_not_prepare_rejected_images() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::clone(&captured);
+        let _subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+            .with_writer(move || Captured(Arc::clone(&writer)))
+            .finish()
+            .set_default();
+        let rejected_event_count = || {
+            String::from_utf8(captured.lock().unwrap().clone())
+                .unwrap()
+                .matches("anthropic_image_marker_malformed_data_uri")
+                .count()
+        };
+        let messages = [ChatMessage::user(
+            "synthetic [IMAGE:data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=]",
+        )];
+        for single in [false, true] {
+            let make_stream = |provider: &AnthropicModelProvider, enabled| {
+                let request = ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                };
+                if single {
+                    provider.stream_chat_with_tool_round_policy(
+                        request,
+                        "claude-sonnet-4-5",
+                        None,
+                        StreamOptions::new(enabled),
+                        zeroclaw_api::model_provider::ToolRoundPolicy::Single,
+                    )
+                } else {
+                    provider.stream_chat(
+                        request,
+                        "claude-sonnet-4-5",
+                        None,
+                        StreamOptions::new(enabled),
+                    )
+                }
+            };
+            let configured = AnthropicModelProvider::builder("synthetic")
+                .credential(Some("synthetic-api-key"))
+                .base_url("http://127.0.0.1:1")
+                .single_tool_rounds_supported(true)
+                .build();
+            captured.lock().unwrap().clear();
+            // Positive control: preparation happens on construction, without polling network I/O.
+            drop(make_stream(&configured, true));
+            assert_eq!(
+                rejected_event_count(),
+                1,
+                "capture must observe actual preparation"
+            );
+
+            let missing = AnthropicModelProvider::builder("synthetic")
+                .single_tool_rounds_supported(true)
+                .build();
+            captured.lock().unwrap().clear();
+            drop(make_stream(&missing, true));
+            assert_eq!(
+                rejected_event_count(),
+                0,
+                "an unpolled missing-credential stream must not prepare images"
+            );
+            let events: Vec<_> = make_stream(&missing, true).collect().await;
+            let [Err(StreamError::ModelProvider(message))] = events.as_slice() else {
+                panic!("expected exactly one credential error and EOF: {events:?}");
+            };
+            assert_eq!(
+                message,
+                &AnthropicModelProvider::missing_credentials_error().to_string()
+            );
+            assert_eq!(rejected_event_count(), 0);
+            scope_safeguard_fallback(async {
+                commit_safeguard_fallback(Some(SafeguardFallbackNotice {
+                    kind: SafeguardFallbackKind::ServerSide,
+                    requested_model: "synthetic-requested".into(),
+                    served_model: "synthetic-served".into(),
+                    category: None,
+                }));
+                let events: Vec<_> = make_stream(&missing, false).collect().await;
+                assert!(matches!(events.as_slice(), [Ok(StreamEvent::Final)]));
+                assert!(take_last_safeguard_fallback().is_none());
+            })
+            .await;
+            assert_eq!(rejected_event_count(), 0);
+        }
     }
 
     #[test]
