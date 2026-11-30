@@ -111,14 +111,6 @@ hermes = "supported"
 openclaw = "none"
 hermes = "none"
 
-[channels.twitch]
-openclaw = "supported"
-hermes = "none"
-
-[channels.irc]
-openclaw = "supported"
-hermes = "supported"
-
 [channels.lark]
 openclaw = "supported"
 hermes = "supported"
@@ -266,11 +258,11 @@ hermes = "partial"
 openclaw = "supported"
 hermes = "supported"
 
-[providers.gemini_cli]
-openclaw = "supported"
+[providers.grok_cli]
+openclaw = "none"
 hermes = "none"
 
-[providers.grok_cli]
+[providers.antigravity_cli]
 openclaw = "none"
 hermes = "none"
 
