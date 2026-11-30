@@ -25,6 +25,7 @@ import {
   Search,
   Monitor,
   ArrowRight,
+  WalletCards,
 } from "lucide-react";
 import type {
   StatusResponse,
@@ -36,6 +37,7 @@ import type {
   SessionMessageRow,
   ProcessStats,
   TuiEntry,
+  OpenRouterCredits,
 } from "@/types/api";
 import {
   getStatus,
@@ -51,6 +53,7 @@ import {
   getQuickstartState,
   getTuis,
   listProps,
+  getOpenRouterCredits,
 } from "@/lib/api";
 import { resolveModelToProviderType } from "@/lib/configuredModels";
 import {
@@ -287,6 +290,48 @@ function ProcessCpuCard({ process }: { process?: ProcessStats }) {
   );
 }
 
+function OpenRouterCreditsCard({
+  credits,
+}: {
+  credits: OpenRouterCredits;
+}) {
+  return (
+    <div className="card p-5 animate-slide-in-up">
+      <div className="flex items-center gap-3 mb-3">
+        <div
+          className="p-2 rounded-2xl"
+          style={{
+            background: "rgba(var(--pc-accent-rgb), 0.08)",
+            color: "#38bdf8",
+          }}
+        >
+          <WalletCards className="h-5 w-5" />
+        </div>
+        <span
+          className="text-xs uppercase tracking-wider font-medium"
+          style={{ color: "var(--pc-text-muted)" }}
+        >
+          {t("dashboard.openrouter_balance")}
+          {credits.provider_alias && (
+            <span className="block normal-case tracking-normal break-all">
+              openrouter.{credits.provider_alias}
+            </span>
+          )}
+        </span>
+      </div>
+      <p
+        className="text-lg font-semibold truncate font-mono"
+        style={{ color: "var(--pc-text-primary)" }}
+      >
+        {formatUSD(credits.remaining_credits)}
+      </p>
+      <p className="text-sm truncate" style={{ color: "var(--pc-text-muted)" }}>
+        {formatUSD(credits.total_usage)} {t("dashboard.openrouter_used_of")} {formatUSD(credits.total_credits)}
+      </p>
+    </div>
+  );
+}
+
 function formatLocalDateTime(iso: string): string {
   try {
     const d = new Date(iso);
@@ -434,6 +479,7 @@ function OverviewTab({
   status,
   cost,
   budget,
+  openRouterCredits,
   tuis,
   showAllChannels,
   setShowAllChannels,
@@ -441,6 +487,7 @@ function OverviewTab({
   status: StatusResponse;
   cost: CostSummary;
   budget: CostBudget | null;
+  openRouterCredits: OpenRouterCredits | null;
   tuis: TuiEntry[];
   showAllChannels: boolean;
   setShowAllChannels: (fn: (v: boolean) => boolean) => void;
@@ -536,6 +583,9 @@ function OverviewTab({
         )}
         <ProcessRamCard process={status.process} />
         <ProcessCpuCard process={status.process} />
+        {openRouterCredits && (
+          <OpenRouterCreditsCard credits={openRouterCredits} />
+        )}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 stagger-children">
@@ -644,7 +694,7 @@ function OverviewTab({
         </div>
 
         {/* Active Channels */}
-        <div className="card p-5 animate-slide-in-up">
+        <div className="card p-5 animate-slide-in-up flex flex-col">
           <div className="flex items-center gap-2 mb-5">
             <Radio className="h-5 w-5" style={{ color: "var(--pc-accent)" }} />
             <h2
@@ -680,7 +730,11 @@ function OverviewTab({
                 : t("dashboard.filter_active")}
             </button>
           </div>
-          <div className="space-y-2 overflow-y-auto max-h-48 pr-1">
+          {/* The card stretches to the tallest card in its row, so on wide
+              screens the list fills the card and scrolls inside it. Size
+              containment keeps a long list from making the row taller (#4178);
+              stacked on narrow screens it keeps the fixed cap. */}
+          <div className="space-y-2 overflow-y-auto max-h-48 pr-1 lg:flex-1 lg:min-h-48 lg:max-h-none lg:[contain:size]">
             {Object.entries(status.channels).length === 0 ? (
               <p className="text-sm" style={{ color: "var(--pc-text-faint)" }}>
                 {t("dashboard.no_channels")}
@@ -1777,6 +1831,7 @@ export default function Dashboard() {
   const [cost, setCost] = useState<CostSummary | null>(null);
   const [costBudget, setCostBudget] = useState<CostBudget | null>(null);
   const [tuis, setTuis] = useState<TuiEntry[]>([]);
+  const [openRouterCredits, setOpenRouterCredits] = useState<OpenRouterCredits | null>(null);
   const [costWindow, setCostWindow] = useState<CostWindow>("today");
   const [error, setError] = useState<string | null>(null);
   const [showAllChannels, setShowAllChannels] = useState(false);
@@ -1825,6 +1880,23 @@ export default function Dashboard() {
     },
     5000,
     [costWindow],
+  );
+
+  // Account credit checks are remote and change much more slowly than local
+  // process health. A missing/inactive/failed integration resolves to null and
+  // leaves no empty or error card behind.
+  usePolling(
+    (isStale) => {
+      getOpenRouterCredits()
+        .then((credits) => {
+          if (!isStale()) setOpenRouterCredits(credits);
+        })
+        .catch(() => {
+          if (!isStale()) setOpenRouterCredits(null);
+        });
+    },
+    300000,
+    [],
   );
 
   if (error) {
@@ -1913,6 +1985,7 @@ export default function Dashboard() {
           status={status}
           cost={cost}
           budget={costBudget}
+          openRouterCredits={openRouterCredits}
           tuis={tuis}
           showAllChannels={showAllChannels}
           setShowAllChannels={setShowAllChannels}
