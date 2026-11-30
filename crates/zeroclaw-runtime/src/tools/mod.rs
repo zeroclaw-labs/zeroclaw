@@ -4,7 +4,6 @@ pub mod attribution;
 #[cfg(any(
     feature = "tool-claude-code",
     feature = "tool-codex-cli",
-    feature = "tool-gemini-cli",
     feature = "tool-opencode-cli"
 ))]
 pub(crate) mod coding_cli_executor;
@@ -84,8 +83,6 @@ pub use zeroclaw_tools::file_edit::FileEditTool;
 pub use zeroclaw_tools::file_upload::FileUploadTool;
 pub use zeroclaw_tools::file_upload_bundle::FileUploadBundleTool;
 pub use zeroclaw_tools::file_write::FileWriteTool;
-#[cfg(feature = "tool-gemini-cli")]
-pub use zeroclaw_tools::gemini_cli::GeminiCliTool;
 pub use zeroclaw_tools::git_forge::GitForgeTool;
 pub use zeroclaw_tools::git_operations::{GitCommandBoundary, GitOperationsTool};
 pub use zeroclaw_tools::glob_search::GlobSearchTool;
@@ -295,7 +292,6 @@ fn serply_api_key_override(root_config: &Config) -> Option<Option<String>> {
 fn any_coding_cli_tool_enabled(root_config: &Config) -> bool {
     (cfg!(feature = "tool-claude-code") && root_config.claude_code.enabled)
         || (cfg!(feature = "tool-codex-cli") && root_config.codex_cli.enabled)
-        || (cfg!(feature = "tool-gemini-cli") && root_config.gemini_cli.enabled)
         || (cfg!(feature = "tool-opencode-cli") && root_config.opencode_cli.enabled)
 }
 
@@ -323,8 +319,8 @@ pub fn composio_tool_available(config: &Config) -> bool {
     feature = "tool-claude-code",
     feature = "tool-claude-code-runner",
     feature = "tool-codex-cli",
-    feature = "tool-gemini-cli",
-    feature = "tool-opencode-cli"
+    feature = "tool-opencode-cli",
+    feature = "tools-external"
 )))]
 fn warn_tool_compiled_out(root_config: &Config, tool: zeroclaw_config::opt_in_tools::OptInTool) {
     if tool.enabled_in(root_config) {
@@ -471,7 +467,8 @@ pub fn default_tools_with_runtime(
     runtime: Arc<dyn RuntimeAdapter>,
 ) -> Vec<Box<dyn Tool>> {
     let persistent_writes = runtime.has_filesystem_access();
-    vec![
+    let has_shell_access = runtime.has_shell_access();
+    let mut tools: Vec<Box<dyn Tool>> = vec![
         // The shell tool owns its own dialect-aware command + forbidden-path
         // validation (see `ShellTool::execute`), so it is not wrapped in the
         // generic POSIX `PathGuardedTool` — matching `SkillShellTool`. Wrapping it
@@ -514,7 +511,11 @@ pub fn default_tools_with_runtime(
             PathGuardedTool::new(ContentSearchTool::new(security.clone()), security.clone()),
             security,
         )),
-    ]
+    ];
+    if !has_shell_access {
+        tools.retain(|tool| tool.name() != "shell");
+    }
+    tools
 }
 
 /// The registered session-data tools that address other sessions. Each
@@ -2344,7 +2345,6 @@ fn all_tools_with_runtime_on_thread(
     #[cfg(any(
         feature = "tool-claude-code",
         feature = "tool-codex-cli",
-        feature = "tool-gemini-cli",
         feature = "tool-opencode-cli"
     ))]
     let coding_cli_executor = coding_cli_executor::RuntimeCodingCliExecutor::shared(
@@ -2405,20 +2405,26 @@ fn all_tools_with_runtime_on_thread(
             );
         };
     }
-    register_tool!(
-        "shell",
-        Arc::new(RateLimitedTool::new(
-            shell_tool
-                .with_timeout_secs(if security.shell_timeout_secs > 0 {
-                    security.shell_timeout_secs
-                } else {
-                    root_config.shell_tool.timeout_secs
-                })
-                .with_shared_tui_env(tui_env)
-                .with_persistent_writes(persistent_writes),
-            security.clone(),
-        ))
-    );
+    if has_shell_access {
+        register_tool!(
+            "shell",
+            Arc::new(RateLimitedTool::new(
+                shell_tool
+                    .with_timeout_secs(if security.shell_timeout_secs > 0 {
+                        security.shell_timeout_secs
+                    } else {
+                        root_config.shell_tool.timeout_secs
+                    })
+                    .with_shared_tui_env(tui_env)
+                    .with_persistent_writes(persistent_writes),
+                security.clone(),
+            ))
+        );
+    } else {
+        // No shell on this runtime: keep the name reserved so a plugin cannot
+        // claim it, but expose no tool that could only fail.
+        let _ = select_tool!("shell");
+    }
     register_tool!(
         "file_read",
         Arc::new(RateLimitedTool::new(
@@ -2520,15 +2526,20 @@ fn all_tools_with_runtime_on_thread(
     register_tool!("memory_forget", construct_memory(NativeMemoryKind::Forget));
     register_tool!("memory_export", construct_memory(NativeMemoryKind::Export));
     register_tool!("memory_purge", construct_memory(NativeMemoryKind::Purge));
-    register_tool!(
-        "schedule",
-        Arc::new(ScheduleTool::new_with_runtime(
-            security.clone(),
-            Arc::clone(&root_config_shared),
-            agent_alias,
-            runtime.clone(),
-        ))
-    );
+    // `schedule` creates shell-only jobs, so it needs a shell like `shell` does.
+    if has_shell_access {
+        register_tool!(
+            "schedule",
+            Arc::new(ScheduleTool::new_with_runtime(
+                security.clone(),
+                Arc::clone(&root_config_shared),
+                agent_alias,
+                runtime.clone(),
+            ))
+        );
+    } else {
+        let _ = select_tool!("schedule");
+    }
     register_tool!("spawn_subagent", {
         let tool = SpawnSubagentTool::new(
             Arc::clone(&root_config_shared),
@@ -2542,10 +2553,11 @@ fn all_tools_with_runtime_on_thread(
         Arc::new(tool)
     });
     register_tool!("send_message_to_peer", {
-        let tool = SendMessageToPeerTool::new_with_live_config_and_capability(
+        let tool = SendMessageToPeerTool::new_with_live_config_security_and_capability(
             Arc::clone(&root_config_shared),
             agent_alias,
             live_config.clone(),
+            security.clone(),
             execution_capability.clone(),
         );
         capability_slots.push(tool.capabilities_slot());
@@ -2751,6 +2763,7 @@ fn all_tools_with_runtime_on_thread(
                 max_coordinate_x: browser_config.computer_use.max_coordinate_x,
                 max_coordinate_y: browser_config.computer_use.max_coordinate_y,
             },
+            browser_config.timeout_secs,
             browser_config.allowed_private_hosts.clone(),
         ) {
             Ok(tool) => {
@@ -2947,6 +2960,11 @@ fn all_tools_with_runtime_on_thread(
     }
 
     // Web search requires explicit selection and provider configuration
+    #[cfg(not(feature = "tools-external"))]
+    warn_tool_compiled_out(
+        root_config,
+        zeroclaw_config::opt_in_tools::OptInTool::WebSearch,
+    );
     #[cfg(feature = "tools-external")]
     if root_config.web_search.enabled && select_tool!("web_search_tool") {
         // Rate-limited like every other outbound-network tool (see web_fetch
@@ -2978,6 +2996,9 @@ fn all_tools_with_runtime_on_thread(
             // `config.toml` and miss an env-only key, or send a stored key
             // that a blank override was meant to suppress.
             .with_keenable_api_key_override(WebSearchTool::keenable_api_key_override(
+                root_config,
+            ))
+            .with_firecrawl_api_key_override(WebSearchTool::firecrawl_api_key_override(
                 root_config,
             )),
                 security.clone(),
@@ -3237,27 +3258,6 @@ fn all_tools_with_runtime_on_thread(
                 CodexCliTool::new_with_executor(
                     security.clone(),
                     root_config.codex_cli.clone(),
-                    coding_cli_executor.clone(),
-                ),
-                security.clone(),
-            ))
-        );
-    }
-
-    // Gemini CLI delegation tool
-    #[cfg(not(feature = "tool-gemini-cli"))]
-    warn_tool_compiled_out(
-        root_config,
-        zeroclaw_config::opt_in_tools::OptInTool::GeminiCli,
-    );
-    #[cfg(feature = "tool-gemini-cli")]
-    if root_config.gemini_cli.enabled && register_coding_cli_tools && select_tool!("gemini_cli") {
-        register_tool!(
-            "gemini_cli",
-            Arc::new(RateLimitedTool::new(
-                GeminiCliTool::new_with_executor(
-                    security.clone(),
-                    root_config.gemini_cli.clone(),
                     coding_cli_executor.clone(),
                 ),
                 security.clone(),
@@ -4653,9 +4653,9 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     #[test]
-    fn all_tools_runtime_rejects_empty_or_relative_only_tui_path() {
+    fn all_tools_runtime_has_no_shell_for_empty_or_relative_only_tui_path() {
         use std::ffi::OsString;
 
         for path in [OsString::new(), OsString::from("relative-only")] {
@@ -4664,7 +4664,15 @@ mod tests {
             let tui_env =
                 HashMap::from([("PATH".to_string(), path.to_string_lossy().into_owned())]);
 
-            assert!(runtime_for_all_tools(&root_config, Some(&tui_env)).is_err());
+            // Unusable PATH entries never resolve a shell; the runtime reports
+            // no shell instead of launching a decoy or failing construction.
+            let runtime = runtime_for_all_tools(&root_config, Some(&tui_env)).unwrap();
+            assert!(!runtime.has_shell_access());
+            assert!(
+                runtime
+                    .build_shell_command("echo all-tools", &std::env::temp_dir())
+                    .is_err()
+            );
         }
     }
 
@@ -6213,7 +6221,6 @@ permissions = ["http_client"]
     #[cfg(all(
         feature = "tool-claude-code",
         feature = "tool-codex-cli",
-        feature = "tool-gemini-cli",
         feature = "tool-opencode-cli"
     ))]
     struct CapturingRuntime {
@@ -6224,7 +6231,6 @@ permissions = ["http_client"]
     #[cfg(all(
         feature = "tool-claude-code",
         feature = "tool-codex-cli",
-        feature = "tool-gemini-cli",
         feature = "tool-opencode-cli"
     ))]
     impl RuntimeAdapter for CapturingRuntime {
@@ -6270,14 +6276,13 @@ permissions = ["http_client"]
     #[cfg(all(
         feature = "tool-claude-code",
         feature = "tool-codex-cli",
-        feature = "tool-gemini-cli",
         feature = "tool-opencode-cli"
     ))]
     #[tokio::test]
     async fn registered_coding_cli_tools_use_configured_runtime_executor() {
         type EnableCodingCli = fn(&mut Config);
 
-        let cases: [(&str, &str, EnableCodingCli); 4] = [
+        let cases: [(&str, &str, EnableCodingCli); 3] = [
             ("claude_code", "claude -p", |cfg: &mut Config| {
                 cfg.claude_code.enabled = true;
                 cfg.claude_code.timeout_secs = 5;
@@ -6285,10 +6290,6 @@ permissions = ["http_client"]
             ("codex_cli", "codex exec", |cfg: &mut Config| {
                 cfg.codex_cli.enabled = true;
                 cfg.codex_cli.timeout_secs = 5;
-            }),
-            ("gemini_cli", "gemini -p", |cfg: &mut Config| {
-                cfg.gemini_cli.enabled = true;
-                cfg.gemini_cli.timeout_secs = 5;
             }),
             ("opencode_cli", "opencode run", |cfg: &mut Config| {
                 cfg.opencode_cli.enabled = true;
@@ -6317,7 +6318,6 @@ permissions = ["http_client"]
             cfg.runtime.kind = zeroclaw_config::schema::RuntimeKind::Docker;
             cfg.claude_code.enabled = false;
             cfg.codex_cli.enabled = false;
-            cfg.gemini_cli.enabled = false;
             cfg.opencode_cli.enabled = false;
             enable(&mut cfg);
             let risk = zeroclaw_config::schema::RiskProfileConfig {
@@ -6390,7 +6390,6 @@ permissions = ["http_client"]
     #[cfg(all(
         feature = "tool-claude-code",
         feature = "tool-codex-cli",
-        feature = "tool-gemini-cli",
         feature = "tool-opencode-cli"
     ))]
     #[tokio::test]
@@ -6416,7 +6415,6 @@ permissions = ["http_client"]
         cfg.runtime.docker.mount_workspace = false;
         cfg.claude_code.enabled = true;
         cfg.codex_cli.enabled = true;
-        cfg.gemini_cli.enabled = true;
         cfg.opencode_cli.enabled = true;
         let risk = zeroclaw_config::schema::RiskProfileConfig {
             sandbox_enabled: Some(false),
@@ -6453,7 +6451,7 @@ permissions = ["http_client"]
         .tools;
         let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
 
-        for tool_name in ["claude_code", "codex_cli", "gemini_cli", "opencode_cli"] {
+        for tool_name in ["claude_code", "codex_cli", "opencode_cli"] {
             assert!(
                 !names.contains(&tool_name),
                 "{tool_name} must not register without runtime filesystem access"
@@ -6463,6 +6461,95 @@ permissions = ["http_client"]
             names.contains(&"shell"),
             "positive control: ordinary tools should still register"
         );
+    }
+
+    /// A native runtime whose shell is absent (the shell-free release image)
+    /// builds, but exposes no `shell` tool. Android pins its shell and never
+    /// reports it absent, so the case does not apply there.
+    #[cfg(all(unix, not(target_os = "android")))]
+    #[tokio::test]
+    async fn native_runtime_without_shell_does_not_register_shell_tool() {
+        let tmp = TempDir::new().unwrap();
+        let security = Arc::new(SecurityPolicy {
+            autonomy: crate::security::AutonomyLevel::Full,
+            workspace_dir: tmp.path().to_path_buf(),
+            ..SecurityPolicy::default()
+        });
+        let mem_cfg = MemoryConfig {
+            backend: "markdown".into(),
+            ..MemoryConfig::default()
+        };
+        let mem: Arc<dyn Memory> =
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+        let browser = BrowserConfig {
+            enabled: false,
+            ..BrowserConfig::default()
+        };
+        let mut cfg = test_config(&tmp);
+        cfg.runtime.shell = Some("/nonexistent-zeroclaw-shell/bin/sh".into());
+        let risk = zeroclaw_config::schema::RiskProfileConfig {
+            sandbox_enabled: Some(false),
+            sandbox_backend: Some("none".to_string()),
+            ..zeroclaw_config::schema::RiskProfileConfig::default()
+        };
+        let runtime: Arc<dyn zeroclaw_config::platform::RuntimeAdapter> =
+            Arc::from(zeroclaw_config::platform::create_runtime(&cfg.runtime).unwrap());
+        assert!(!runtime.has_shell_access());
+
+        let tools = all_tools_with_runtime(
+            Arc::new(cfg.clone()),
+            &security,
+            &risk,
+            "test-agent",
+            runtime,
+            mem,
+            None,
+            None,
+            &browser,
+            &zeroclaw_config::schema::HttpRequestConfig::default(),
+            &zeroclaw_config::schema::WebFetchConfig::default(),
+            tmp.path(),
+            &HashMap::new(),
+            None,
+            &cfg,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("tool registry builds without a shell")
+        .tools;
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
+
+        assert!(
+            !names.contains(&"shell"),
+            "shell must not register without a shell: {names:?}"
+        );
+        assert!(
+            !names.contains(&"schedule"),
+            "schedule only creates shell jobs and must not register without a shell: {names:?}"
+        );
+        assert!(
+            names.contains(&"file_read"),
+            "positive control: ordinary tools should still register"
+        );
+
+        // The standalone default registry follows the same rule.
+        let no_shell: Arc<dyn zeroclaw_config::platform::RuntimeAdapter> =
+            Arc::from(zeroclaw_config::platform::create_runtime(&cfg.runtime).unwrap());
+        let defaults = default_tools_with_runtime(security.clone(), no_shell);
+        let default_names: Vec<&str> = defaults.iter().map(|tool| tool.name()).collect();
+        assert!(!default_names.contains(&"shell"), "{default_names:?}");
+        assert!(default_names.contains(&"file_read"), "{default_names:?}");
+        let with_shell = default_tools_with_runtime(
+            security.clone(),
+            Arc::new(zeroclaw_config::platform::NativeRuntime::with_shell(
+                "sh".into(),
+            )),
+        );
+        assert!(with_shell.iter().any(|tool| tool.name() == "shell"));
     }
 
     /// An integration enabled in config registers only when its feature is
@@ -8473,7 +8560,6 @@ permissions = ["http_client"]
         cfg.google_workspace.enabled = true;
         cfg.claude_code.enabled = true;
         cfg.codex_cli.enabled = true;
-        cfg.gemini_cli.enabled = true;
         cfg.opencode_cli.enabled = true;
         cfg.claude_code_runner.enabled = true;
         cfg.linkedin.enabled = true;

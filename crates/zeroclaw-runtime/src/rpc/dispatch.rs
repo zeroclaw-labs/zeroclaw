@@ -10,6 +10,20 @@ const RPC_RELOAD_REPLY_FLUSH_DELAY: std::time::Duration = std::time::Duration::f
 const RPC_RELOAD_GATEWAY_SHUTDOWN_DELAY: std::time::Duration =
     std::time::Duration::from_millis(200);
 const PROBE_MODEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long a client-facing handler that already holds the config writer lock
+/// (a config write's live-session refresh, or `session/configure`) waits for a
+/// live session's `model_provider_update` guard before refusing with
+/// `SESSION_BUSY`.
+///
+/// A running turn holds that guard for its whole duration, and these handlers
+/// run inline on the issuing connection's sequential dispatcher while holding
+/// the daemon-wide config writer lock. An unbounded wait therefore stalls the
+/// issuing client (and every other config writer) until the turn ends — or
+/// forever, when the turn is itself waiting on a frame from that client, such
+/// as a tool approval. The bound absorbs brief holders while staying well
+/// inside zerocode's default 5s RPC timeout, so the client receives a real,
+/// retryable error instead of a transport timeout.
+const SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 use crate::agent::agent::TurnEvent;
 use crate::sop::SopGraphExt;
 use serde::Serialize;
@@ -35,8 +49,11 @@ use zeroclaw_api::model_provider::{ChatMessage, ConversationMessage, ToolCall, T
 use zeroclaw_api::runtime_status::{RuntimeConfigKind, RuntimeShellProfile};
 use zeroclaw_commands::{CommandSurface, commands_for_surface};
 
-/// Wire protocol version. Bump on breaking changes.
-pub const RPC_PROTOCOL_VERSION: u64 = 1;
+// The method table, wire types, notification names and protocol version are
+// the client-facing contract and live in `zeroclaw-rpc-proto`; the runtime
+// re-exports them here so existing `crate::rpc::dispatch::Method` paths keep
+// resolving. Authorization classification stays below: it names runtime grants.
+pub use zeroclaw_rpc_proto::{Method, RPC_PROTOCOL_VERSION, notification};
 
 pub type LocalRpcSessionChannelFactory = Arc<
     dyn Fn(LiveConfigHandle, String) -> HashMap<String, Arc<dyn zeroclaw_api::channel::Channel>>
@@ -48,13 +65,6 @@ pub type LocalRpcSessionChannelFactory = Arc<
 pub enum RpcAccessPolicy {
     TrustedLocal,
     RemoteSessionOwner,
-}
-
-mod notification {
-    pub const SESSION_UPDATE: &str = "session/update";
-    pub const LOGS_EVENT: &str = "logs/event";
-    pub const EVENTS_EVENT: &str = "events/event";
-    pub const SUBSCRIPTION_LAGGED: &str = "subscription/lagged";
 }
 
 #[derive(Debug)]
@@ -91,297 +101,14 @@ fn status_runtime_context(
     })
 }
 
-// ── Method registry ──────────────────────────────────────────────
+// ── Method authorization ─────────────────────────────────────────
 //
-// Single source of truth. Every variant maps to exactly one wire
-// string. `from_wire` is a table scan — no hand-written string
-// matching anywhere in this file.
+// `Method` and its wire-name table are defined in `zeroclaw-rpc-proto`. The
+// authorization classification is an extension trait here because it names
+// runtime grants; it keeps the same `method.authz()` call shape.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Method {
-    // Core
-    Initialize,
-    Status,
-    Health,
-    DoctorRun,
-
-    // Sessions (agent chat lives here — session/prompt + session/update
-    // notifications is the RPC equivalent of the gateway's ws/chat)
-    SessionNew,
-    SessionClose,
-    SessionPrompt,
-    SessionConfigure,
-    SessionCancel,
-    SessionGitBranch,
-    SessionList,
-    SessionListAcp,
-    SessionMessages,
-    SessionState,
-    SessionDelete,
-    SessionApprove,
-    SessionKill,
-    SessionSteer,
-    SessionAbort,
-    SessionAppend,
-    SessionRename,
-    SessionRunOnce,
-
-    // Memory
-    MemoryList,
-    MemorySearch,
-    MemoryGet,
-    MemoryStore,
-    MemoryDelete,
-
-    // Cron
-    CronList,
-    CronGet,
-    CronAdd,
-    CronPatch,
-    CronDelete,
-    CronRuns,
-    CronTrigger,
-    CronSettings,
-
-    // Config
-    ConfigGet,
-    ConfigSet,
-    ConfigSetMany,
-    ConfigValidate,
-    ConfigReload,
-    ConfigList,
-    ConfigDelete,
-    ConfigMapKeys,
-    ConfigResolveAliasSource,
-    ConfigMapKeyCreate,
-    ConfigMapKeyDelete,
-    ConfigMapKeyRename,
-    ConfigTemplates,
-
-    // Agents
-    AgentsList,
-    AgentsStatus,
-    AgentDeletePreview,
-    AgentDelete,
-
-    // Cost
-    CostQuery,
-    CostOrg,
-
-    // Skills
-    SkillsBundles,
-    SkillsList,
-    SkillsRead,
-    SkillsWrite,
-    SkillsDelete,
-
-    // Personality
-    PersonalityList,
-    PersonalityGet,
-    PersonalityPut,
-    PersonalityTemplates,
-
-    // Config introspection (sections, catalog, status)
-    ConfigSections,
-    ConfigStatus,
-    ConfigCatalog,
-    ConfigCatalogModels,
-
-    // Logs / Events
-    LogsSubscribe,
-    LogsQuery,
-    LogsGet,
-    EventsHistory,
-    EventsSubscribe,
-    SubscriptionCancel,
-
-    // TUI
-    TuiList,
-
-    // Files
-    FileAttach,
-    FileUploadBegin,
-    FileUploadChunk,
-    FileUploadCommit,
-    FsListDir,
-
-    // Locales
-    LocalesList,
-    LocalesFetch,
-
-    // Quickstart (TUI mirror of `/api/quickstart/*` HTTP routes)
-    QuickstartState,
-    QuickstartFields,
-    QuickstartValidate,
-    QuickstartApply,
-    QuickstartDismiss,
-
-    // Certificates (mTLS client-cert lifecycle)
-    CertRenew,
-
-    SopsList,
-    SopsGet,
-    SopsGraph,
-    SopsRun,
-    SopsRuns,
-    SopsRunDetail,
-    SopsRunOverlay,
-    SopsValidate,
-    SopsSave,
-    SopsCreate,
-    SopsDelete,
-    SopsRename,
-    SopsDecide,
-    SopsWireDraft,
-    SopsGraphDraft,
-    SopsTriggerSources,
-    ToolsParamOptions,
-}
-
-impl Method {
-    /// The single table. Wire name ↔ variant, defined once.
-    pub const ALL: &[(Method, &str)] = &[
-        (Method::Initialize, "initialize"),
-        (Method::Status, "status"),
-        (Method::Health, "health"),
-        (Method::DoctorRun, "doctor/run"),
-        // Sessions
-        (Method::SessionNew, "session/new"),
-        (Method::SessionClose, "session/close"),
-        (Method::SessionPrompt, "session/prompt"),
-        (Method::SessionConfigure, "session/configure"),
-        (Method::SessionCancel, "session/cancel"),
-        (Method::SessionGitBranch, "session/git_branch"),
-        (Method::SessionList, "session/list"),
-        (Method::SessionListAcp, "session/list-acp"),
-        (Method::SessionMessages, "session/messages"),
-        (Method::SessionState, "session/state"),
-        (Method::SessionDelete, "session/delete"),
-        (Method::SessionApprove, "session/approve"),
-        (Method::SessionKill, "session/kill"),
-        (Method::SessionSteer, "session/steer"),
-        (Method::SessionAbort, "session/abort"),
-        (Method::SessionAppend, "session/append"),
-        (Method::SessionRename, "session/rename"),
-        (Method::SessionRunOnce, "session/run-once"),
-        // Memory
-        (Method::MemoryList, "memory/list"),
-        (Method::MemorySearch, "memory/search"),
-        (Method::MemoryGet, "memory/get"),
-        (Method::MemoryStore, "memory/store"),
-        (Method::MemoryDelete, "memory/delete"),
-        // Cron
-        (Method::CronList, "cron/list"),
-        (Method::CronGet, "cron/get"),
-        (Method::CronAdd, "cron/add"),
-        (Method::CronPatch, "cron/patch"),
-        (Method::CronDelete, "cron/delete"),
-        (Method::CronRuns, "cron/runs"),
-        (Method::CronTrigger, "cron/trigger"),
-        (Method::CronSettings, "cron/settings"),
-        // Config
-        (Method::ConfigGet, "config/get"),
-        (Method::ConfigSet, "config/set"),
-        (Method::ConfigSetMany, "config/set-many"),
-        (Method::ConfigValidate, "config/validate"),
-        (Method::ConfigReload, "config/reload"),
-        (Method::ConfigList, "config/list"),
-        (Method::ConfigDelete, "config/delete"),
-        (Method::ConfigMapKeys, "config/map-keys"),
-        (
-            Method::ConfigResolveAliasSource,
-            "config/resolve-alias-source",
-        ),
-        (Method::ConfigMapKeyCreate, "config/map-key-create"),
-        (Method::ConfigMapKeyDelete, "config/map-key-delete"),
-        (Method::ConfigMapKeyRename, "config/map-key-rename"),
-        (Method::ConfigTemplates, "config/templates"),
-        // Agents
-        (Method::AgentsList, "agents/list"),
-        (Method::AgentsStatus, "agents/status"),
-        (Method::AgentDeletePreview, "agents/delete-preview"),
-        (Method::AgentDelete, "agents/delete"),
-        // Cost
-        (Method::CostQuery, "cost/query"),
-        (Method::CostOrg, "cost/org"),
-        // Skills
-        (Method::SkillsBundles, "skills/bundles"),
-        (Method::SkillsList, "skills/list"),
-        (Method::SkillsRead, "skills/read"),
-        (Method::SkillsWrite, "skills/write"),
-        (Method::SkillsDelete, "skills/delete"),
-        // Personality
-        (Method::PersonalityList, "personality/list"),
-        (Method::PersonalityGet, "personality/get"),
-        (Method::PersonalityPut, "personality/put"),
-        (Method::PersonalityTemplates, "personality/templates"),
-        // Config introspection
-        (Method::ConfigSections, "config/sections"),
-        (Method::ConfigStatus, "config/status"),
-        (Method::ConfigCatalog, "config/catalog"),
-        (Method::ConfigCatalogModels, "config/catalog-models"),
-        // Logs
-        (Method::LogsSubscribe, "logs/subscribe"),
-        (Method::LogsQuery, "logs/query"),
-        (Method::EventsHistory, "events/history"),
-        (Method::EventsSubscribe, "events/subscribe"),
-        (Method::SubscriptionCancel, "subscription/cancel"),
-        (Method::LogsGet, "logs/get"),
-        // TUI
-        (Method::TuiList, "tui/list"),
-        // Files
-        (Method::FileAttach, "file/attach"),
-        (Method::FileUploadBegin, "file/upload/begin"),
-        (Method::FileUploadChunk, "file/upload/chunk"),
-        (Method::FileUploadCommit, "file/upload/commit"),
-        (Method::FsListDir, "fs/list_dir"),
-        // Locales
-        (Method::LocalesList, "locales/list"),
-        (Method::LocalesFetch, "locales/fetch"),
-        // Quickstart
-        (Method::QuickstartState, "quickstart/state"),
-        (Method::QuickstartFields, "quickstart/fields"),
-        (Method::QuickstartValidate, "quickstart/validate"),
-        (Method::QuickstartApply, "quickstart/apply"),
-        (Method::QuickstartDismiss, "quickstart/dismiss"),
-        (Method::CertRenew, "cert/renew"),
-        (Method::SopsList, "sops/list"),
-        (Method::SopsGet, "sops/get"),
-        (Method::SopsGraph, "sops/graph"),
-        (Method::SopsRun, "sops/run"),
-        (Method::SopsRuns, "sops/runs"),
-        (Method::SopsRunDetail, "sops/run-detail"),
-        (Method::SopsRunOverlay, "sops/run-overlay"),
-        (Method::SopsValidate, "sops/validate"),
-        (Method::SopsSave, "sops/save"),
-        (Method::SopsCreate, "sops/create"),
-        (Method::SopsDelete, "sops/delete"),
-        (Method::SopsRename, "sops/rename"),
-        (Method::SopsDecide, "sops/decide"),
-        (Method::SopsWireDraft, "sops/wire-draft"),
-        (Method::SopsGraphDraft, "sops/graph-draft"),
-        (Method::SopsTriggerSources, "sops/trigger-sources"),
-        (Method::ToolsParamOptions, "tools/param-options"),
-    ];
-
-    /// Resolve a wire method name to a variant. Table scan, no hand-written
-    /// string matching.
-    pub fn from_wire(s: &str) -> Option<Self> {
-        Self::ALL
-            .iter()
-            .find(|(_, wire)| *wire == s)
-            .map(|(m, _)| *m)
-    }
-
-    /// Wire name for this variant.
-    pub fn wire_name(self) -> &'static str {
-        Self::ALL
-            .iter()
-            .find(|(m, _)| *m == self)
-            .map(|(_, wire)| *wire)
-            .expect("every variant is in ALL")
-    }
-
+/// Authorization classification for every RPC [`Method`].
+pub trait MethodAuthzExt {
     /// Authorization classification (RFC 7141 gate-by-construction). The
     /// match is arm-complete over the closed `Method` enum, so adding a
     /// variant without classifying it is a COMPILE ERROR — a new method
@@ -389,7 +116,11 @@ impl Method {
     /// [`MethodAuthz::Handshake`] sentinel (rather than an `Option`) keeps
     /// every ungated method greppable and deliberate; initialize and mTLS
     /// certificate renewal are the only transport-authenticated ones.
-    pub fn authz(self) -> MethodAuthz {
+    fn authz(self) -> MethodAuthz;
+}
+
+impl MethodAuthzExt for Method {
+    fn authz(self) -> MethodAuthz {
         use Method as M;
         use zeroclaw_api::grants::{Resource, Verb};
         let (resource, verb) = match self {
@@ -520,7 +251,7 @@ impl Method {
 }
 
 /// How a method relates to authorization: the handshake itself, or a
-/// required resource-verb grant. See [`Method::authz`].
+/// required resource-verb grant. See [`MethodAuthzExt::authz`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MethodAuthz {
     /// Runs before a principal is bound. Only the handshake qualifies.
@@ -1196,6 +927,12 @@ pub struct RpcDispatcher {
     /// The transport-intrinsic credential (kernel peer uid on local
     /// sockets), presented during `initialize` when no explicit token is.
     transport_credential: crate::security::auth_provider::Credential,
+    /// The signed-in principal and the OIDC provider as configured at sign-in,
+    /// that this connection's bearer is bound to. Set by the side that opens
+    /// the connection, never by the client: every `initialize` on it is
+    /// verified with [`crate::rpc::auth::RpcInboundAuth::authenticate_bound`],
+    /// so a provider repointed since then never receives the bearer.
+    auth_binding: Option<super::inproc::OidcSessionBinding>,
     /// TUI session UID assigned during `initialize`. Used for registry
     /// cleanup on disconnect.
     tui_id: Option<String>,
@@ -1358,6 +1095,7 @@ impl RpcDispatcher {
             auth: None,
             transport_kind: crate::rpc::transport::TransportKind::Local,
             transport_credential: crate::security::auth_provider::Credential::None,
+            auth_binding: None,
             tui_id: None,
             tui_epoch: None,
             peer_label,
@@ -1418,6 +1156,14 @@ impl RpcDispatcher {
     ) -> Self {
         self.transport_kind = kind;
         self.transport_credential = credential;
+        self
+    }
+
+    /// Bind this connection's bearer to one OIDC provider; see the
+    /// `auth_binding` field.
+    #[must_use]
+    pub fn with_auth_binding(mut self, binding: Option<super::inproc::OidcSessionBinding>) -> Self {
+        self.auth_binding = binding;
         self
     }
 
@@ -1671,7 +1417,8 @@ impl RpcDispatcher {
         let Some(grants) = self.stamped_grants() else {
             return Err(rpc_err(AUTH_REQUIRED, "First call must be 'initialize'"));
         };
-        self.selector_session_agent_with_grants(method, grants, alias)
+        let config = self.ctx.config.read();
+        self.selector_session_agent_with_grants(method, grants, &config, alias)
     }
 
     /// The grants stamped on this connection by the last pass through the
@@ -1688,6 +1435,7 @@ impl RpcDispatcher {
         &self,
         method: Method,
         grants: &zeroclaw_api::grants::ResolvedGrants,
+        config: &Config,
         alias: &str,
     ) -> Result<(), JsonRpcError> {
         if !grants.may_use_agent(alias) {
@@ -1703,6 +1451,23 @@ impl RpcDispatcher {
                 },
             );
             return Err(denied);
+        }
+        self.require_agent_takes_turns(config, alias)
+    }
+
+    /// Live-config check that a named agent can take a turn: enabled, with a
+    /// model provider and a risk profile. A runtime profile is optional.
+    /// Unknown aliases are left to existing not-found paths so a grant for a
+    /// name that is not configured stays a grant question, not a dispatch one.
+    fn require_agent_takes_turns(&self, config: &Config, alias: &str) -> Result<(), JsonRpcError> {
+        if config
+            .agent(alias)
+            .is_some_and(|agent| !agent.is_dispatchable())
+        {
+            return Err(rpc_err(
+                INVALID_PARAMS,
+                format!("Agent `{alias}` is not enabled for dispatch"),
+            ));
         }
         Ok(())
     }
@@ -2070,7 +1835,7 @@ impl RpcDispatcher {
         // longer reach another's session by ID, so the outright refusal is
         // lifted and the selector is composed into that principal's own,
         // owner-isolated session.
-        self.selector_session_agent_with_grants(method, grants, alias)?;
+        self.selector_session_agent_with_grants(method, grants, config, alias)?;
         self.confine_session_workspace_with_grants(method, grants, config, alias, workspace)
     }
 
@@ -2287,6 +2052,14 @@ impl RpcDispatcher {
             "forwarded client environment is not retained for this connection"
         );
         std::collections::HashMap::new()
+    }
+
+    /// A caller that is not this host's local IPC: the WSS listener, or the
+    /// in-process seam, which relays a remote browser. Local-only behaviour
+    /// that keys on the peer keys on this, never on the peer label alone.
+    fn is_remote_caller(&self) -> bool {
+        self.peer_label.starts_with("wss:")
+            || self.transport_kind == crate::rpc::transport::TransportKind::Inproc
     }
 
     fn may_use_forwarded_environment(
@@ -3181,6 +2954,7 @@ impl RpcDispatcher {
             auth: self.auth.clone(),
             transport_kind: self.transport_kind,
             transport_credential: self.transport_credential.clone(),
+            auth_binding: self.auth_binding.clone(),
             tui_id: self.tui_id.clone(),
             // Same connection, so the same registration: this handle shares the
             // parent's epoch rather than claiming one of its own. It never runs
@@ -3915,20 +3689,52 @@ impl RpcDispatcher {
         // authority — a credential is re-presented on every initialize, so
         // reconnect can never outlive or bypass the authentication that
         // created it.
-        let connection_auth = match self
-            .ctx
-            .auth
-            .authenticate(
-                self.transport_kind,
-                self.transport_credential.clone(),
-                req.auth_token.as_deref(),
-                req.auth_provider.as_deref(),
-            )
-            .await
-        {
+        let verified = match (
+            &self.auth_binding,
+            req.auth_token.as_deref(),
+            req.auth_provider.as_deref(),
+        ) {
+            // A bound connection presents its bearer only to the provider it
+            // is bound to, and nothing else.
+            (Some(binding), Some(token), Some(provider)) => {
+                self.ctx
+                    .auth
+                    .authenticate_bound(self.transport_kind, token, provider, &binding.provider)
+                    .await
+            }
+            (Some(_), _, _) => {
+                return Err(rpc_err(
+                    AUTH_REQUIRED,
+                    "This connection requires its bound bearer and provider",
+                ));
+            }
+            (None, token, provider) => {
+                self.ctx
+                    .auth
+                    .authenticate(
+                        self.transport_kind,
+                        self.transport_credential.clone(),
+                        token,
+                        provider,
+                    )
+                    .await
+            }
+        };
+        let connection_auth = match verified {
             Ok(auth) => auth,
             Err(denied) => return Err(rpc_err(denied.code, denied.message)),
         };
+
+        if self
+            .auth_binding
+            .as_ref()
+            .is_some_and(|binding| binding.principal_id != connection_auth.principal.id)
+        {
+            return Err(rpc_err(
+                AUTH_REQUIRED,
+                crate::i18n::get_required_cli_string("rpc-auth-credential-rejected"),
+            ));
+        }
 
         // TUI identity: reconnect with previous credentials or generate new
         let tui_id = if let (Some(claimed_id), Some(sig)) =
@@ -4807,9 +4613,11 @@ impl RpcDispatcher {
                     .map_err(|e| rpc_err(SESSION_BUSY, format!("Session busy: {e}")))?;
                 let grants = self.recheck_authority_after_admission(Method::SessionNew)?;
                 if let Some(grants) = grants.as_ref() {
+                    let config = self.ctx.config.read();
                     self.selector_session_agent_with_grants(
                         Method::SessionNew,
                         grants,
+                        &config,
                         &req.agent_alias,
                     )?;
                 }
@@ -4901,7 +4709,13 @@ impl RpcDispatcher {
             // recorded), and every create-or-resume branch is owner-predicated,
             // so neither branch can hand a constrained principal a session that
             // another principal could reach by ID.
-            self.selector_session_agent_with_grants(Method::SessionNew, grants, &req.agent_alias)?;
+            let config = self.ctx.config.read();
+            self.selector_session_agent_with_grants(
+                Method::SessionNew,
+                grants,
+                &config,
+                &req.agent_alias,
+            )?;
         }
         // Ownership from here on is judged by these grants as well: the stamp
         // predates the wait, and a caller that lost the administrator bypass
@@ -5183,7 +4997,12 @@ impl RpcDispatcher {
         // freshly resolved set.
         let grants = self.recheck_authority_after_admission(Method::SessionNew)?;
         if let Some(grants) = grants.as_ref() {
-            self.selector_session_agent_with_grants(Method::SessionNew, grants, &req.agent_alias)?;
+            self.selector_session_agent_with_grants(
+                Method::SessionNew,
+                grants,
+                &config,
+                &req.agent_alias,
+            )?;
         }
         // The same edit can remove the administrator bypass, so ownership is
         // judged by these grants again: a restore keeps the durable owner and a
@@ -6203,21 +6022,25 @@ impl RpcDispatcher {
     }
 
     /// Rebuild a reaped ACP session from a restorable durable row so a fresh
-    /// prompt recovers to a working session instead of hanging. Returns the live
-    /// agent on success, `Ok(None)` for missing, killed, or unreadable durable
-    /// state, and `Err` when the current principal cannot resume the persisted
+    /// prompt or `session/configure` recovers to a working session instead of
+    /// reporting the live incarnation missing. Returns the live agent on
+    /// success, `Ok(None)` for missing, killed, or unreadable durable state,
+    /// and `Err` when the current principal cannot resume the persisted
     /// agent/workspace binding.
     ///
     /// Rehydrate a durable ACP session while the caller holds `session_queue`
     /// for `sid`, covering the owner check through insertion. The owner is
-    /// judged by the scope `grants` give, which the prompt path resolves after
+    /// judged by the scope `grants` give, which the caller resolves after
     /// admission, so a caller that lost the administrator bypass while it
     /// waited cannot recover or revive another principal's session.
+    /// `method` is the RPC that owns this recovery; leases and binding checks
+    /// are judged against it, not hard-wired to `session/prompt`.
     async fn rehydrate_reaped_session_under_guard(
         &self,
         sid: &str,
         cancel_generation: Option<u64>,
         grants: Option<&zeroclaw_api::grants::ResolvedGrants>,
+        method: Method,
     ) -> Result<Option<Arc<tokio::sync::Mutex<crate::agent::agent::Agent>>>, JsonRpcError> {
         // The caller owns admission across durable loading, publication and
         // history/plan restoration. Do not reacquire the single permit here.
@@ -6314,7 +6137,7 @@ impl RpcDispatcher {
         {
             let config = self.ctx.config.read();
             self.authorize_session_binding(
-                Method::SessionPrompt,
+                method,
                 grants,
                 &config,
                 &data.agent_alias,
@@ -6324,7 +6147,7 @@ impl RpcDispatcher {
 
         if let Err(error) = recover_acp_checkpoint(
             self.spawn_handle(),
-            Method::SessionPrompt,
+            method,
             Arc::clone(&store),
             sid,
             data.principal_id.clone(),
@@ -6393,11 +6216,11 @@ impl RpcDispatcher {
 
         // Rebind the recovered row to the currently authorized canonical
         // workspace, not the pre-recovery row's spelling or earlier binding.
-        let current_grants = self.recheck_authority_after_admission(Method::SessionPrompt)?;
+        let current_grants = self.recheck_authority_after_admission(method)?;
         let workspace_dir = {
             let config = self.ctx.config.read();
             self.authorize_session_binding(
-                Method::SessionPrompt,
+                method,
                 current_grants.as_ref(),
                 &config,
                 &data.agent_alias,
@@ -6546,7 +6369,7 @@ impl RpcDispatcher {
         if let Err(error) = self
             .persist_seed_trim_before_notice(
                 sid,
-                Method::SessionPrompt,
+                method,
                 durable_owner.clone(),
                 seed_event.as_ref(),
             )
@@ -6593,7 +6416,7 @@ impl RpcDispatcher {
                         sid.to_string(),
                         session,
                         generation,
-                        |candidate| self.live_effect_lease(Method::SessionPrompt, candidate),
+                        |candidate| self.live_effect_lease(method, candidate),
                         |message| rpc_err(SESSION_BUSY, message),
                     )
                     .await
@@ -6606,7 +6429,7 @@ impl RpcDispatcher {
                         session,
                         None,
                         None,
-                        |candidate| self.live_effect_lease(Method::SessionPrompt, candidate),
+                        |candidate| self.live_effect_lease(method, candidate),
                         |message| rpc_err(SESSION_BUSY, message),
                     )
                     .await
@@ -6654,13 +6477,8 @@ impl RpcDispatcher {
             });
         }
         self.forward_seed_event(sid, seed_event).await;
-        self.replay_session_plan(
-            sid,
-            Method::SessionPrompt,
-            &published_agent,
-            published_generation,
-        )
-        .await?;
+        self.replay_session_plan(sid, method, &published_agent, published_generation)
+            .await?;
         self.ctx.sessions.touch(sid).await;
 
         ::zeroclaw_log::record!(
@@ -6688,7 +6506,7 @@ impl RpcDispatcher {
         let Ok(_admission) = self.ctx.sessions.session_queue.acquire(sid).await else {
             return Ok(None);
         };
-        self.rehydrate_reaped_session_under_guard(sid, None, grants)
+        self.rehydrate_reaped_session_under_guard(sid, None, grants, Method::SessionPrompt)
             .await
     }
 
@@ -6936,6 +6754,7 @@ impl RpcDispatcher {
                         sid,
                         Some(cancel_registration.generation()),
                         grants.as_ref(),
+                        Method::SessionPrompt,
                     )
                     .await
                 {
@@ -7059,12 +6878,13 @@ impl RpcDispatcher {
                 .agent_workspace_dir(&agent_alias)
                 .to_string_lossy()
                 .to_string();
-            let is_wss = self.peer_label.starts_with("wss:");
+            let is_remote = self.is_remote_caller();
             // Resolve + authorize attachment sources once; the returned slots
             // are index-aligned with req.attachments and carry the exact
-            // canonical target each read must bind to. On WSS, path sources are
-            // rejected inside process_file_entry, so no resolution is needed.
-            let attachment_sources = if is_wss {
+            // canonical target each read must bind to. For a remote caller,
+            // path sources are rejected inside process_file_entry, so no
+            // resolution is needed.
+            let attachment_sources = if is_remote {
                 Vec::new()
             } else {
                 match self.authorize_attachment_sources(
@@ -7098,7 +6918,7 @@ impl RpcDispatcher {
                         entry,
                         sid,
                         &upload_root,
-                        is_wss,
+                        is_remote,
                         source,
                         &self.ctx.sessions,
                     ) => result?,
@@ -7745,7 +7565,7 @@ impl RpcDispatcher {
                 let usage = usage_fold.lock().totals(final_context_limits);
                 let safeguard_wire = safeguard_fallback
                     .as_ref()
-                    .map(crate::rpc::types::SafeguardFallbackWire::from);
+                    .map(crate::rpc::types::safeguard_fallback_wire);
                 let text = crate::agent::append_safeguard_fallback_notice(
                     text,
                     safeguard_fallback.as_ref(),
@@ -7948,12 +7768,61 @@ impl RpcDispatcher {
             .await?;
         validate_session_configure_overrides(&req.overrides)?;
 
+        #[cfg(test)]
+        {
+            let pause = self
+                .ctx
+                .sessions
+                .test_configure_live_lookup_pause
+                .lock()
+                .unwrap()
+                .take();
+            if let Some((entered, release)) = pause {
+                entered.notify_one();
+                release.notified().await;
+            }
+        }
+        // A failed ACP turn drops the live incarnation (`RecoveryRequired`) so
+        // the next prompt rebuilds provider-safe history from the durable row.
+        // Zerocode `/model-provider` is `session/configure` and does not prompt,
+        // so without this restore a Code pane whose provider just rate-limited
+        // cannot switch: the row still exists, but configure only looked at
+        // the live map and returned SESSION_NOT_FOUND. Restore before taking
+        // the config writer gate — rehydration try-locks that same gate and
+        // must not park behind this handler.
+        if self.ctx.sessions.get_agent(&req.session_id).await.is_none() {
+            let admission = self
+                .ctx
+                .sessions
+                .session_queue
+                .acquire(&req.session_id)
+                .await
+                .map_err(|error| rpc_err(SESSION_BUSY, format!("Session busy: {error}")))?;
+            let grants = self.recheck_authority_after_admission(Method::SessionConfigure)?;
+            // `None` also means another request restored the session while
+            // this one waited for admission; the wait below covers both.
+            self.rehydrate_reaped_session_under_guard(
+                &req.session_id,
+                None,
+                grants.as_ref(),
+                Method::SessionConfigure,
+            )
+            .await?;
+            drop(admission);
+        }
+
         // Wait for a provisional binding to be confirmed, for the same reason
         // `session/prompt` does: a session rehydrated during a route-affecting
-        // commit is live but unconfirmed, and committing an override against
-        // it would compose with a binding the reconciliation is about to
-        // replace. Precedes the ordering lock because the reconciliation task
-        // holds that same guard.
+        // commit is live but unconfirmed, and its reconciliation rebuilds the
+        // agent's configured provider. Committing an override first would
+        // report the selection as applied and then lose it to that rebuild.
+        //
+        // This must follow the optional restore above and run whichever
+        // request restored the session: this call, one that won admission
+        // first, or one that published between an earlier check and the live
+        // lookup. A wait before the lookup cannot see a binding published
+        // after it. It must also stay before the writer gate below, which the
+        // reconciliation task needs.
         //
         // The returned generation is discarded here, unlike in
         // `session/prompt`: this handler caches no `Agent`, and it already
@@ -8021,13 +7890,30 @@ impl RpcDispatcher {
             return Err(self.stale_session_incarnation_error());
         }
 
-        // Acquire the per-session ordering boundary.
-        let _model_provider_update = self
+        // Acquire the per-session ordering boundary. Bounded for the same
+        // reason as the config-write refresh: a mid-turn session holds this
+        // guard until its turn ends, and this handler runs inline on the
+        // connection's dispatcher while holding `config_write_lock`.
+        let _model_provider_update = match self
             .ctx
             .sessions
-            .lock_model_provider_update(&req.session_id)
+            .lock_model_provider_update_with_timeout(
+                &req.session_id,
+                SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT,
+            )
             .await
-            .ok_or_else(|| rpc_err(SESSION_NOT_FOUND, "Session not found"))?;
+        {
+            Ok(guard) => guard,
+            Err(crate::rpc::session::WaitForProviderUpdateError::SessionNotFound) => {
+                return Err(rpc_err(SESSION_NOT_FOUND, "Session not found"));
+            }
+            Err(crate::rpc::session::WaitForProviderUpdateError::Timeout) => {
+                return Err(rpc_err(
+                    SESSION_BUSY,
+                    "Session is running a turn; retry configure after the turn finishes",
+                ));
+            }
+        };
 
         self.ensure_session_incarnation(&req.session_id, Some(session_generation))
             .await?;
@@ -10679,10 +10565,31 @@ impl RpcDispatcher {
             // The guard is BOUND (not dropped): it is moved into
             // `PreparedLiveSessionRefresh` and held through publication, so
             // preparation and apply are one ordered transition.
-            let Some(model_provider_update) =
-                ctx.sessions.lock_model_provider_update(&session_id).await
-            else {
-                continue;
+            //
+            // The wait is bounded: a session in scope that is mid-turn holds
+            // this guard until the turn ends, and parking here would stall
+            // the issuing connection's dispatcher and every config writer
+            // behind `config_write_lock`. Refusing drops the candidate
+            // config and every guard acquired so far, so nothing commits.
+            let model_provider_update = match ctx
+                .sessions
+                .lock_model_provider_update_with_timeout(
+                    &session_id,
+                    SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT,
+                )
+                .await
+            {
+                Ok(guard) => guard,
+                Err(crate::rpc::session::WaitForProviderUpdateError::SessionNotFound) => continue,
+                Err(crate::rpc::session::WaitForProviderUpdateError::Timeout) => {
+                    return Err(rpc_err(
+                        SESSION_BUSY,
+                        format!(
+                            "Config update cannot refresh live session `{session_id}` while it \
+                             is running a turn; retry after the turn finishes"
+                        ),
+                    ));
+                }
             };
 
             // Re-verify the session has not been replaced while we waited
@@ -12660,11 +12567,11 @@ impl RpcDispatcher {
             .upload_target(Method::FileAttach, &req.session_id)
             .await?;
 
-        let is_wss = self.peer_label.starts_with("wss:");
+        let is_remote = self.is_remote_caller();
         // Resolve + authorize once; the returned slots are index-aligned with
-        // req.files and carry the exact canonical target each read binds to. On
-        // WSS, path sources are rejected in load_file_entry.
-        let attachment_sources = if is_wss {
+        // req.files and carry the exact canonical target each read binds to.
+        // For a remote caller, path sources are rejected in load_file_entry.
+        let attachment_sources = if is_remote {
             Vec::new()
         } else {
             self.authorize_attachment_sources(
@@ -12680,7 +12587,7 @@ impl RpcDispatcher {
 
         for (idx, entry) in req.files.iter().enumerate() {
             let source = attachment_sources.get(idx).and_then(|s| s.as_ref());
-            let (bytes, filename) = load_file_entry(entry, is_wss, source).await?;
+            let (bytes, filename) = load_file_entry(entry, is_remote, source).await?;
             total_bytes += bytes.len() as u64;
             if total_bytes > MAX_REQUEST_BYTES {
                 return Err(rpc_err(
@@ -13022,7 +12929,8 @@ impl RpcDispatcher {
         };
         for alias in &agents {
             if executes {
-                self.selector_session_agent_with_grants(method, grants, alias)?;
+                let config = self.ctx.config.read();
+                self.selector_session_agent_with_grants(method, grants, &config, alias)?;
             } else {
                 self.selector_agent(method, alias)?;
             }
@@ -13072,8 +12980,9 @@ impl RpcDispatcher {
         };
         self.refuse_constrained_principal_for_sop(method, &grants)?;
         if let Some(agents) = agents {
+            let config = self.ctx.config.read();
             for alias in agents {
-                self.selector_session_agent_with_grants(method, &grants, &alias)?;
+                self.selector_session_agent_with_grants(method, &grants, &config, &alias)?;
             }
         }
         Ok(())
@@ -13371,7 +13280,7 @@ impl RpcDispatcher {
         // itself, which is the entitlement this method relies on. Lift the
         // refusal once there is a principal to authorize run contents against,
         // and replace it with that check rather than simply removing it.
-        if self.peer_label.starts_with("wss:") {
+        if self.is_remote_caller() {
             return Err(rpc_err(
                 AUTH_REQUIRED,
                 "sops/run-detail is not served over remote WSS: the transport has no \
@@ -13666,7 +13575,7 @@ impl RpcDispatcher {
         // socket itself. Checked before the params are parsed so a refused
         // caller learns nothing about which SOPs exist. Replace this with a
         // principal check once there is one, rather than removing it.
-        if self.peer_label.starts_with("wss:") {
+        if self.is_remote_caller() {
             return Err(rpc_err(
                 AUTH_REQUIRED,
                 "sops/rename is not served over remote WSS: the transport has no \
@@ -15634,6 +15543,288 @@ mod tests {
         assert_local_session_channels(&agent);
     }
 
+    /// A Code-pane ACP session whose live incarnation was dropped by a failed
+    /// turn, with a second provider profile `openai.provider-b` available to
+    /// `/model-provider`. The durable row still exists in the ACP store.
+    async fn make_reaped_acp_session_for_configure(
+        tmp: &tempfile::TempDir,
+        sid: &str,
+    ) -> (Arc<RpcDispatcher>, Arc<crate::rpc::session::SessionStore>) {
+        use zeroclaw_config::schema::AliasedAgentConfig;
+
+        let mut config = make_acp_test_config(tmp);
+        {
+            let base = config
+                .providers
+                .models
+                .ensure("openai", "provider-b")
+                .expect("`openai` slot must exist");
+            base.api_key = Some("test-key-b".into());
+            base.model = Some("model-b".into());
+            base.uri = Some("http://127.0.0.1:2".into());
+        }
+        config.agents.insert(
+            "test-agent".to_string(),
+            AliasedAgentConfig {
+                enabled: true,
+                model_provider: "openai.test-provider".into(),
+                risk_profile: "test-profile".into(),
+                ..Default::default()
+            },
+        );
+        let data_dir = config.data_dir.clone();
+        let (dispatcher, sessions, _chat_backend, _acp_store) =
+            make_persistence_test_dispatcher(config, &data_dir);
+        dispatcher
+            .handle_session_new_for_test(&serde_json::json!({
+                "agent_alias": "test-agent",
+                "chat_mode": "acp",
+                "session_id": sid,
+            }))
+            .await
+            .expect("session/new should create the ACP session");
+        assert!(
+            sessions.remove(sid).await,
+            "a failed ACP turn drops the live incarnation"
+        );
+        assert!(
+            sessions.get_agent(sid).await.is_none(),
+            "configure must not depend on the dropped live map entry"
+        );
+        (Arc::new(dispatcher), sessions)
+    }
+
+    /// After reconciliation settles, the provider the session dispatches
+    /// through must be the one its override names, and both must be the
+    /// selection `/model-provider` reported as applied.
+    async fn assert_configured_provider_survived_reconciliation(
+        sessions: &crate::rpc::session::SessionStore,
+        sid: &str,
+        configured: serde_json::Value,
+    ) {
+        assert_eq!(
+            configured["overrides"]["model_provider"], "openai.provider-b",
+            "session/configure must report the selected provider"
+        );
+        assert!(
+            sessions
+                .await_pending_generation(sid, std::time::Duration::from_secs(5))
+                .await
+                .is_ok(),
+            "reconciliation must confirm the restored binding"
+        );
+        let override_provider = sessions
+            .get_overrides(sid)
+            .await
+            .and_then(|overrides| overrides.model_provider);
+        let agent = sessions
+            .get_agent(sid)
+            .await
+            .expect("the restored session must stay live");
+        let live_provider = agent
+            .lock()
+            .await
+            .resolved_route_for_test("anything")
+            .provider_name;
+        assert_eq!(
+            override_provider.as_deref(),
+            Some("openai.provider-b"),
+            "the stored override must keep the selection"
+        );
+        assert_eq!(
+            live_provider, "openai.provider-b",
+            "reconciliation must not revert the provider configure reported as selected"
+        );
+    }
+
+    /// A failed Code-pane turn drops the live incarnation so the next prompt
+    /// rehydrates provider-safe history. `/model-provider` is
+    /// `session/configure` and must restore that row instead of answering
+    /// SESSION_NOT_FOUND for a session that still exists in the ACP store.
+    #[tokio::test]
+    async fn session_configure_rehydrates_reaped_acp_session_before_provider_switch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sid = "cfg-reaped-acp";
+        let (dispatcher, sessions) = make_reaped_acp_session_for_configure(&tmp, sid).await;
+
+        dispatcher
+            .handle_session_configure_for_test(&serde_json::json!({
+                "session_id": sid,
+                "overrides": { "model_provider": "openai.provider-b" }
+            }))
+            .await
+            .expect("session/configure must rehydrate the reaped ACP session and switch provider");
+
+        let agent = sessions
+            .get_agent(sid)
+            .await
+            .expect("the reaped ACP session must be live again");
+        let agent = agent.lock().await;
+        assert_eq!(
+            agent.resolved_route_for_test("anything").provider_name,
+            "openai.provider-b",
+            "the restored session must serve the provider selected by /model-provider"
+        );
+    }
+
+    /// Another request restores the reaped session while configure waits for
+    /// admission, and publishes it pending because a config write held the
+    /// writer gate. Configure's own restore then finds a live agent and does
+    /// nothing; it must still wait for that binding to be confirmed instead
+    /// of committing its selection against a provider reconciliation is
+    /// about to replace.
+    #[tokio::test]
+    async fn session_configure_waits_for_binding_restored_during_admission_wait() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sid = "cfg-restored-during-admission";
+        let (dispatcher, sessions) = make_reaped_acp_session_for_configure(&tmp, sid).await;
+        let pending_waiting = sessions.pending_generation_waiting();
+
+        let admission = sessions.session_queue.acquire(sid).await.unwrap();
+        let configure_dispatcher = Arc::clone(&dispatcher);
+        let configure = zeroclaw_spawn::spawn!(async move {
+            configure_dispatcher
+                .handle_session_configure_for_test(&serde_json::json!({
+                    "session_id": sid,
+                    "overrides": { "model_provider": "openai.provider-b" }
+                }))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while sessions.session_queue.queue_depth(sid).await < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("configure must find the session reaped and queue for admission");
+
+        // A route-affecting config write holds the writer gate, so this
+        // restore publishes provisionally and leaves reconciliation queued.
+        let config_writer = dispatcher.ctx.config_authority.lock_config_writer().await;
+        assert!(
+            dispatcher
+                .rehydrate_reaped_session_under_guard(
+                    sid,
+                    None,
+                    dispatcher.stamped_grants(),
+                    Method::SessionPrompt,
+                )
+                .await
+                .expect("an operator's rehydration is never refused")
+                .is_some(),
+            "the competing request restores the session"
+        );
+        assert!(matches!(
+            sessions
+                .await_pending_generation(sid, std::time::Duration::from_millis(10))
+                .await,
+            Err(crate::rpc::session::WaitForProviderUpdateError::Timeout)
+        ));
+        // That probe parked on the marker too and left the test notifier's
+        // permit. Consume it so only configure's own wait can satisfy the
+        // check below.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pending_waiting.notified(),
+        )
+        .await
+        .expect("the pending probe signals its own wait");
+        drop(admission);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pending_waiting.notified(),
+        )
+        .await
+        .expect("configure must wait for the binding another request restored");
+        assert!(
+            !configure.is_finished(),
+            "configure must not commit while the restored binding is pending"
+        );
+
+        drop(config_writer);
+        let configured = tokio::time::timeout(std::time::Duration::from_secs(5), configure)
+            .await
+            .expect("configure must finish after reconciliation")
+            .unwrap()
+            .expect("the provider switch must succeed");
+        assert_configured_provider_survived_reconciliation(&sessions, sid, configured).await;
+    }
+
+    /// Another request restores the reaped session after configure's earlier
+    /// checks found it absent but before configure looks for a live agent.
+    /// Configure then never restores anything itself. If it commits before
+    /// the pending binding is reconciled, reconciliation rebuilds the agent's
+    /// configured provider and the reported switch silently reverts.
+    #[tokio::test]
+    async fn session_configure_waits_for_binding_restored_before_live_lookup() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sid = "cfg-restored-before-lookup";
+        let (dispatcher, sessions) = make_reaped_acp_session_for_configure(&tmp, sid).await;
+        let pending_waiting = sessions.pending_generation_waiting();
+
+        let lookup_entered = Arc::new(tokio::sync::Notify::new());
+        let lookup_release = Arc::new(tokio::sync::Notify::new());
+        *sessions.test_configure_live_lookup_pause.lock().unwrap() =
+            Some((Arc::clone(&lookup_entered), Arc::clone(&lookup_release)));
+        let configure_dispatcher = Arc::clone(&dispatcher);
+        let mut configure = zeroclaw_spawn::spawn!(async move {
+            configure_dispatcher
+                .handle_session_configure_for_test(&serde_json::json!({
+                    "session_id": sid,
+                    "overrides": { "model_provider": "openai.provider-b" }
+                }))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), lookup_entered.notified())
+            .await
+            .expect("configure reaches its live-agent lookup");
+
+        // Restore under a held writer gate so the session publishes pending,
+        // then park the restorer after publication and before it spawns
+        // reconciliation. Releasing the gate leaves configure free to take it
+        // first if it skips the pending-binding wait.
+        let published = Arc::new(tokio::sync::Notify::new());
+        let publish_release = Arc::new(tokio::sync::Notify::new());
+        *sessions.test_rehydration_published_pause.lock().unwrap() =
+            Some((Arc::clone(&published), Arc::clone(&publish_release)));
+        let config_writer = dispatcher.ctx.config_authority.lock_config_writer().await;
+        let restore_dispatcher = Arc::clone(&dispatcher);
+        let restore = zeroclaw_spawn::spawn!(async move {
+            restore_dispatcher.rehydrate_reaped_session(sid, None).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), published.notified())
+            .await
+            .expect("the competing restore publishes the session");
+        drop(config_writer);
+        lookup_release.notify_one();
+
+        // A correct configure parks on the pending binding. A configure that
+        // skips that wait commits now, before reconciliation even starts.
+        let finished_early = tokio::select! {
+            () = pending_waiting.notified() => None,
+            result = &mut configure => Some(result),
+        };
+        publish_release.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), restore)
+                .await
+                .unwrap()
+                .unwrap()
+                .expect("an operator's rehydration is never refused")
+                .is_some()
+        );
+        let configured = match finished_early {
+            Some(result) => result,
+            None => tokio::time::timeout(std::time::Duration::from_secs(5), configure)
+                .await
+                .expect("configure must finish after reconciliation"),
+        }
+        .unwrap()
+        .expect("the provider switch must succeed");
+        assert_configured_provider_survived_reconciliation(&sessions, sid, configured).await;
+    }
+
     /// The personality filename allowlist constrains the name, not its target.
     /// Both sides must therefore refuse an allowlisted name planted as a link
     /// out of the entitled agent's workspace, rather than following it.
@@ -16865,6 +17056,7 @@ mod tests {
                 alias.into(),
                 AliasedAgentConfig {
                     enabled: true,
+                    model_provider: "dummy".into(),
                     risk_profile: "cron-profile".into(),
                     ..AliasedAgentConfig::default()
                 },
@@ -37199,6 +37391,7 @@ mod tests {
                             sid,
                             None,
                             dispatcher.stamped_grants(),
+                            Method::SessionPrompt,
                         )
                         .await
                         .expect("an operator's rehydration is never refused")
@@ -37542,7 +37735,12 @@ mod tests {
             let mut config = roster_config_in(&tmp, 4242);
             config.agents.insert(
                 "alpha".into(),
-                zeroclaw_config::schema::AliasedAgentConfig::default(),
+                zeroclaw_config::schema::AliasedAgentConfig {
+                    enabled: true,
+                    model_provider: "dummy".into(),
+                    risk_profile: "fixture".into(),
+                    ..zeroclaw_config::schema::AliasedAgentConfig::default()
+                },
             );
             let reader = config
                 .permission_profiles
@@ -37625,8 +37823,24 @@ mod tests {
         use zeroclaw_config::schema::PermissionProfileConfig;
 
         let mut config = roster_config_in(tmp, 4243);
-        config.agents.insert("alpha".into(), Default::default());
-        config.agents.insert("gamma".into(), Default::default());
+        config.agents.insert(
+            "alpha".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                enabled: true,
+                model_provider: "dummy".into(),
+                risk_profile: "fixture".into(),
+                ..Default::default()
+            },
+        );
+        config.agents.insert(
+            "gamma".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                enabled: true,
+                model_provider: "dummy".into(),
+                risk_profile: "fixture".into(),
+                ..Default::default()
+            },
+        );
         let reader = config.permission_profiles.get_mut("reader").unwrap();
         reader.allowed_agents = vec![if referenced { "alpha" } else { "*" }.into()];
         reader
@@ -39318,7 +39532,12 @@ mod tests {
         let _guard = sessions.session_queue.acquire(sid).await.unwrap();
         assert!(
             dispatcher
-                .rehydrate_reaped_session_under_guard(sid, None, dispatcher.stamped_grants())
+                .rehydrate_reaped_session_under_guard(
+                    sid,
+                    None,
+                    dispatcher.stamped_grants(),
+                    Method::SessionPrompt,
+                )
                 .await
                 .expect("an operator's rehydration is never refused")
                 .is_some()
@@ -39367,7 +39586,12 @@ mod tests {
         let _guard = sessions.session_queue.acquire(sid).await.unwrap();
         assert!(
             dispatcher
-                .rehydrate_reaped_session_under_guard(sid, None, dispatcher.stamped_grants())
+                .rehydrate_reaped_session_under_guard(
+                    sid,
+                    None,
+                    dispatcher.stamped_grants(),
+                    Method::SessionPrompt,
+                )
                 .await
                 .expect("an operator's rehydration is never refused")
                 .is_none(),
@@ -40187,7 +40411,12 @@ mod tests {
 
         let _session_guard = sessions.session_queue.acquire(sid).await.unwrap();
         let recovered = dispatcher
-            .rehydrate_reaped_session_under_guard(sid, None, dispatcher.stamped_grants())
+            .rehydrate_reaped_session_under_guard(
+                sid,
+                None,
+                dispatcher.stamped_grants(),
+                Method::SessionPrompt,
+            )
             .await
             .expect("an operator's rehydration is never refused")
             .expect("a reaped ACP session must rehydrate to a working agent");
@@ -40367,7 +40596,12 @@ mod tests {
         );
         let _session_guard = sessions.session_queue.acquire(sid).await.unwrap();
         let recovered = dispatcher
-            .rehydrate_reaped_session_under_guard(sid, None, dispatcher.stamped_grants())
+            .rehydrate_reaped_session_under_guard(
+                sid,
+                None,
+                dispatcher.stamped_grants(),
+                Method::SessionPrompt,
+            )
             .await
             .expect("an operator's rehydration is never refused")
             .expect("the cancellation-produced ACP row must rehydrate");
@@ -43515,6 +43749,82 @@ mod tests {
             .expect("session/configure must succeed after the update boundary is released");
     }
 
+    /// `session/configure` takes the daemon-wide config writer lock and then
+    /// the session's `model_provider_update` guard, which a running turn holds
+    /// until it ends. Configuring a mid-turn session must fail with a
+    /// retryable `SESSION_BUSY` inside the client's RPC budget rather than
+    /// park the issuing connection's sequential dispatcher — and, through the
+    /// writer lock, every config writer on the daemon — for the whole turn.
+    #[tokio::test]
+    async fn session_configure_on_busy_session_fails_busy_instead_of_hanging() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dispatcher = make_config_set_test_dispatcher(make_model_refresh_test_config(&tmp));
+        let session_id = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        // A running turn holds this guard for its whole duration.
+        let busy_guard = dispatcher
+            .ctx
+            .sessions
+            .lock_model_provider_update(&session_id)
+            .await
+            .expect("session update lock exists");
+
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT + std::time::Duration::from_secs(2),
+            dispatcher.handle_session_configure(&json!({
+                "session_id": session_id,
+                "overrides": { "temperature": 0.6 }
+            })),
+        )
+        .await
+        .expect("session/configure must not park behind a busy session's turn")
+        .expect_err("session/configure must refuse while the session is mid-turn");
+        assert_eq!(error.code, SESSION_BUSY);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the refusal must arrive inside the client's 5s RPC timeout"
+        );
+
+        // The override was not applied, and the writer lock is free again.
+        assert!(
+            dispatcher
+                .ctx
+                .config_authority
+                .try_lock_config_writer()
+                .is_some(),
+            "a refused session/configure must release the config writer lock"
+        );
+        assert_eq!(
+            dispatcher
+                .ctx
+                .sessions
+                .get_overrides(&session_id)
+                .await
+                .and_then(|overrides| overrides.temperature),
+            None,
+            "a refused session/configure must not commit its override"
+        );
+
+        // Once the turn ends, the same configure goes through.
+        drop(busy_guard);
+        dispatcher
+            .handle_session_configure(&json!({
+                "session_id": session_id,
+                "overrides": { "temperature": 0.6 }
+            }))
+            .await
+            .expect("session/configure must succeed once the session is idle");
+        assert_eq!(
+            dispatcher
+                .ctx
+                .sessions
+                .get_overrides(&session_id)
+                .await
+                .and_then(|overrides| overrides.temperature),
+            Some(0.6)
+        );
+    }
+
     /// Deterministic regression for the queued config-mutation → prompt race.
     ///
     /// This queues the real `config/set` transaction behind a held session
@@ -43916,6 +44226,90 @@ mod tests {
             "old-model"
         );
         drop(busy_guard);
+    }
+
+    /// Editing a setting that a mid-turn session is actively using must fail
+    /// with a retryable `SESSION_BUSY` error inside the client's RPC budget,
+    /// not park forever. `config/set` runs inline on the connection's
+    /// sequential dispatcher, so an unbounded wait here froze the issuing
+    /// TUI: every later frame from it — including the reply to a tool
+    /// approval the busy turn was itself waiting on — queued behind the
+    /// parked transaction, which held the global config writer lock too.
+    #[tokio::test]
+    async fn config_set_in_scope_of_busy_session_fails_busy_instead_of_hanging() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = make_model_refresh_test_config(&tmp);
+        let dispatcher = make_config_set_test_dispatcher(config);
+        let busy_session = create_model_refresh_test_session(&dispatcher, &tmp).await;
+        // A running turn holds this guard for its whole duration.
+        let busy_guard = dispatcher
+            .ctx
+            .sessions
+            .lock_model_provider_update(&busy_session)
+            .await
+            .expect("session update lock exists");
+
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(
+            SESSION_PROVIDER_UPDATE_LOCK_TIMEOUT + std::time::Duration::from_secs(2),
+            dispatcher.handle_config_set(&json!({
+                "prop": "providers.models.openai.test-provider.model",
+                "value": "new-model"
+            })),
+        )
+        .await
+        .expect("config/set must not park behind a busy session's turn")
+        .expect_err("config/set must refuse to rebuild a session that is mid-turn");
+        assert_eq!(error.code, SESSION_BUSY);
+        assert!(
+            error.message.contains(&busy_session),
+            "the error must name the busy session: {}",
+            error.message
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the refusal must arrive inside the client's 5s RPC timeout"
+        );
+
+        // Nothing was committed, and the writer lock is free again so other
+        // config writers (and this client's next request) are not stalled.
+        assert!(
+            dispatcher
+                .ctx
+                .config_authority
+                .try_lock_config_writer()
+                .is_some(),
+            "a refused config/set must release the config writer lock"
+        );
+        assert_eq!(
+            model_name_for_session(&dispatcher, &busy_session).await,
+            "old-model"
+        );
+        assert_ne!(
+            dispatcher
+                .ctx
+                .config
+                .read()
+                .get_prop("providers.models.openai.test-provider.model")
+                .ok()
+                .as_deref(),
+            Some("new-model"),
+            "a refused config/set must not publish the candidate config"
+        );
+
+        // Once the turn ends, the same edit goes through.
+        drop(busy_guard);
+        dispatcher
+            .handle_config_set(&json!({
+                "prop": "providers.models.openai.test-provider.model",
+                "value": "new-model"
+            }))
+            .await
+            .expect("config/set must succeed once the session is idle");
+        assert_eq!(
+            model_name_for_session(&dispatcher, &busy_session).await,
+            "new-model"
+        );
     }
 
     #[tokio::test]
@@ -44883,6 +45277,91 @@ mod tests {
         }
         // The swap replaced only the limits; today's recorded usage is intact.
         assert_eq!(tracker.get_daily_cost(today).unwrap(), 3.0);
+    }
+
+    /// `config/set` hands a string value to `set_prop` as typed, the same
+    /// parse `zeroclaw config set` text reaches. Text that `str::parse` reads
+    /// as infinity or NaN is refused for a float field, and the value already
+    /// set is unchanged in the daemon and on disk. A finite string still
+    /// stores. Covers a plain float (`memory.vector_weight`) and an optional
+    /// one (`runtime.docker.cpu_limit`).
+    #[tokio::test]
+    async fn config_set_refuses_non_finite_float_text_and_keeps_the_stored_value() {
+        use zeroclaw_infra::session_queue::SessionActorQueue;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config_path = tmp.path().join("config.toml");
+        let config = zeroclaw_config::schema::Config {
+            config_path: config_path.clone(),
+            data_dir: tmp.path().join("data"),
+            ..Default::default()
+        };
+        config.save().await.expect("seed config.toml");
+        let saved = std::fs::read_to_string(&config_path).unwrap();
+        let (vector_weight, cpu_limit) =
+            (config.memory.vector_weight, config.runtime.docker.cpu_limit);
+
+        let queue = Arc::new(SessionActorQueue::new(4, 10, 60));
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+        let ctx = RpcContext::minimal(config, sessions);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer-cap:pid=1".into());
+        dispatcher.set_authenticated_for_test();
+
+        for text in [
+            "inf", "+inf", "-inf", "Infinity", "infinity", "NaN", "nan", "1e999", "-1e999",
+        ] {
+            for prop in ["memory.vector_weight", "runtime.docker.cpu_limit"] {
+                let response = rpc_roundtrip(
+                    &mut dispatcher,
+                    &mut rx,
+                    "config/set",
+                    json!({"prop": prop, "value": text}),
+                )
+                .await;
+                let message = response["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    message.contains("Invalid float value"),
+                    "{text} {prop}: {response}"
+                );
+                {
+                    let live = dispatcher.ctx.config.read();
+                    assert_eq!(
+                        live.memory.vector_weight.to_bits(),
+                        vector_weight.to_bits(),
+                        "{text} {prop}"
+                    );
+                    assert_eq!(live.runtime.docker.cpu_limit, cpu_limit, "{text} {prop}");
+                }
+                assert_eq!(
+                    std::fs::read_to_string(&config_path).unwrap(),
+                    saved,
+                    "{text} {prop}"
+                );
+            }
+        }
+
+        for (prop, text) in [
+            ("memory.vector_weight", "0.6"),
+            ("runtime.docker.cpu_limit", "2.5"),
+        ] {
+            let response = rpc_roundtrip(
+                &mut dispatcher,
+                &mut rx,
+                "config/set",
+                json!({"prop": prop, "value": text}),
+            )
+            .await;
+            assert!(response.get("error").is_none(), "{prop}: {response}");
+        }
+        assert_eq!(dispatcher.ctx.config.read().memory.vector_weight, 0.6);
+        assert_eq!(
+            dispatcher.ctx.config.read().runtime.docker.cpu_limit,
+            Some(2.5)
+        );
+        let written = std::fs::read_to_string(&config_path).unwrap();
+        assert!(written.contains("vector_weight = 0.6"), "{written}");
+        assert!(written.contains("cpu_limit = 2.5"), "{written}");
     }
 
     /// Send one request through `process_line` (the wire dispatch path, not
@@ -47300,6 +47779,7 @@ mod tests {
             "alpha".into(),
             AliasedAgentConfig {
                 enabled: true,
+                model_provider: "dummy".into(),
                 risk_profile: "session-profile".into(),
                 ..AliasedAgentConfig::default()
             },
@@ -47430,6 +47910,124 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn session_new_refuses_a_disabled_granted_agent() {
+        run_on_a_large_stack(|| async move {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = session_new_roster_config(&tmp, 4242);
+            {
+                let agent = config
+                    .agents
+                    .get_mut("alpha")
+                    .expect("the fixture agent exists");
+                agent.model_provider = "dummy".into();
+                agent.enabled = false;
+            }
+            let ctx = enforcement_ctx(config);
+            let (alice, _rx) = roster_peer(&ctx, 4242).await;
+            let session_id = "sess-disabled-agent".to_string();
+            let params = json!({
+                "agent_alias": "alpha",
+                "chat_mode": "chat",
+                "session_id": session_id,
+                "cwd": tmp.path().join("workspace"),
+            });
+
+            let err = alice
+                .handle_session_new_for_test(&params)
+                .await
+                .expect_err("a granted but disabled agent must not start a session");
+            assert_eq!(err.code, INVALID_PARAMS, "{err:?}");
+            assert!(err.message.contains("not enabled for dispatch"), "{err:?}");
+            assert!(
+                !ctx.sessions.list_ids().await.contains(&session_id),
+                "the refused session/new must not publish a live session"
+            );
+        });
+    }
+
+    #[test]
+    fn session_new_refuses_a_granted_agent_without_a_model_provider() {
+        run_on_a_large_stack(|| async move {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let mut config = session_new_roster_config(&tmp, 4242);
+            config
+                .agents
+                .get_mut("alpha")
+                .expect("the fixture agent exists")
+                .model_provider = Default::default();
+            let ctx = enforcement_ctx(config);
+            let (alice, _rx) = roster_peer(&ctx, 4242).await;
+            let session_id = "sess-unbound-agent".to_string();
+            let params = json!({
+                "agent_alias": "alpha",
+                "chat_mode": "chat",
+                "session_id": session_id,
+                "cwd": tmp.path().join("workspace"),
+            });
+
+            let err = alice
+                .handle_session_new_for_test(&params)
+                .await
+                .expect_err("an agent without a model provider must not start a session");
+            assert_eq!(err.code, INVALID_PARAMS, "{err:?}");
+            assert!(err.message.contains("not enabled for dispatch"), "{err:?}");
+            assert!(
+                !ctx.sessions.list_ids().await.contains(&session_id),
+                "the refused session/new must not publish a live session"
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn session_prompt_refuses_after_admission_when_the_agent_is_disabled() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let config = session_cwd_config(&tmp, 4242, None);
+        let agent_workspace = config.agent_workspace_dir("test-agent");
+        let (ctx, chat_backend, _acp_store) = persistence_enforcement_ctx(config);
+        let (provider, mut started_rx, _release_tx) = gated_provider();
+        let sid = "s-prompt-disabled-agent";
+        install_state_test_session_owned_at(
+            &ctx.sessions,
+            &chat_backend,
+            sid,
+            provider,
+            None,
+            Some("user:alice"),
+            &agent_workspace,
+        )
+        .await;
+        let (mut alice, mut rx) = roster_peer(&ctx, 4242).await;
+
+        let mut disabled = ctx.config.snapshot();
+        disabled
+            .agents
+            .get_mut("test-agent")
+            .expect("the fixture agent exists")
+            .enabled = false;
+        ctx.config_authority.publish_for_test(disabled);
+
+        send_prompt(&mut alice, 7, sid, 3).await;
+        let (response, notifications) = response_and_notifications(&mut rx, 7).await;
+        assert_eq!(
+            response["error"]["code"],
+            json!(INVALID_PARAMS),
+            "{response}"
+        );
+        assert!(
+            response["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("not enabled for dispatch"),
+            "{response}"
+        );
+        assert_turn_refused(&notifications, sid, 3);
+        assert!(
+            started_rx.try_recv().is_err(),
+            "a refused prompt must never reach the provider"
+        );
     }
 
     #[test]
@@ -47740,7 +48338,7 @@ mod tests {
             // fallback; both must fail before the loop can trim and retry.
             if self
                 .overflows_left
-                .fetch_update(
+                .try_update(
                     std::sync::atomic::Ordering::SeqCst,
                     std::sync::atomic::Ordering::SeqCst,
                     |left| left.checked_sub(1),
@@ -48292,6 +48890,94 @@ mod tests {
         assert!(
             idle.turn_id.is_none(),
             "connection shutdown must clear the durable turn id"
+        );
+    }
+
+    /// The request form of `session/prompt` answers `{}` after the turn ends,
+    /// and the turn's text travels on `turn_complete`. The contract declares
+    /// that reply as `SessionPromptAck`, not the internal `SessionPromptResult`.
+    #[tokio::test]
+    async fn session_prompt_request_reply_is_the_declared_empty_ack() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let chat_backend = Arc::new(
+            zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+        );
+        let queue = Arc::new(zeroclaw_infra::session_queue::SessionActorQueue::new(
+            4, 10, 60,
+        ));
+        let sessions = Arc::new(crate::rpc::session::SessionStore::new(16, queue));
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let sid = "rpc-prompt-ack";
+        install_state_test_session_with_owner(
+            &sessions,
+            &chat_backend,
+            sid,
+            GatedProvider {
+                started: started_tx,
+                release: tokio::sync::Mutex::new(Some(release_rx)),
+            },
+            None,
+        )
+        .await;
+
+        let ctx = RpcContext::for_persistence_tests(
+            zeroclaw_config::schema::Config::default(),
+            sessions,
+            Some(chat_backend.clone() as Arc<dyn zeroclaw_infra::session_backend::SessionBackend>),
+            None,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let mut dispatcher = RpcDispatcher::new(ctx, tx, "test-peer-prompt-ack:pid=1".into());
+        dispatcher.set_authenticated_for_test();
+
+        dispatcher
+            .process_line_for_test(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "session/prompt",
+                    "params": { "session_id": sid, "prompt": "hello" },
+                })
+                .to_string(),
+            )
+            .await;
+        started_rx
+            .recv()
+            .await
+            .expect("the prompt must reach its gated provider");
+        release_tx
+            .send(())
+            .expect("the provider must still be waiting for release");
+
+        let (response, notifications) = response_and_notifications(&mut rx, 7).await;
+        assert_eq!(response["result"], json!({}), "{response}");
+        let turn_complete = notifications
+            .iter()
+            .find(|frame| {
+                frame["method"] == notification::SESSION_UPDATE
+                    && frame["params"]["type"] == "turn_complete"
+            })
+            .unwrap_or_else(|| panic!("the turn must end with turn_complete: {notifications:?}"));
+        assert!(
+            turn_complete["params"]["content"]
+                .as_str()
+                .is_some_and(|content| content.contains("turn finished")),
+            "{turn_complete}"
+        );
+
+        assert_eq!(
+            Method::SessionPrompt.contract().result,
+            zeroclaw_rpc_proto::Shape::Typed("SessionPromptAck")
+        );
+        serde_json::from_value::<crate::rpc::types::SessionPromptAck>(response["result"].clone())
+            .expect("the reply is the declared acknowledgement");
+        assert!(
+            serde_json::from_value::<crate::rpc::types::SessionPromptResult>(
+                response["result"].clone()
+            )
+            .is_err(),
+            "the reply carries none of SessionPromptResult's required fields"
         );
     }
 
@@ -50423,7 +51109,12 @@ mod tests {
         assert!(sessions.remove(&session_id).await);
         let _session_guard = sessions.session_queue.acquire(&session_id).await.unwrap();
         let rehydrated = dispatcher
-            .rehydrate_reaped_session_under_guard(&session_id, None, dispatcher.stamped_grants())
+            .rehydrate_reaped_session_under_guard(
+                &session_id,
+                None,
+                dispatcher.stamped_grants(),
+                Method::SessionPrompt,
+            )
             .await
             .expect("an operator's rehydration is never refused");
         assert!(
