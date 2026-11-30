@@ -194,6 +194,10 @@ impl Tool for ShellTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
+        // Keep `approved` out of the model-facing schema. The agent runtime
+        // injects it via `set_runtime_approved_arg` after the operator gate;
+        // exposing it made models emit a value that looked like it controlled
+        // approval.
         json!({
             "type": "object",
             "properties": {
@@ -1012,7 +1016,10 @@ mod tests {
                 .expect("schema required field should be an array")
                 .contains(&json!("command"))
         );
-        assert!(schema["properties"].get("approved").is_none());
+        assert!(
+            schema["properties"].get("approved").is_none(),
+            "approved must not be model-facing; runtime injects it after the approval gate (#12227)"
+        );
     }
 
     #[cfg(all(any(unix, windows), not(target_os = "android")))]

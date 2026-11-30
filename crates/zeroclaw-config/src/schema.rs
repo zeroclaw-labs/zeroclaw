@@ -1561,6 +1561,23 @@ pub struct OpenRouterModelProviderConfig {
     #[nested]
     #[serde(flatten)]
     pub base: ModelProviderConfig,
+    /// OpenRouter Management API key used only for account-level credit
+    /// reporting. This credential is never used for model inference and is
+    /// never returned by the gateway. When unset, the dashboard omits the
+    /// OpenRouter credit balance card.
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[tab(Connection)]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_api_key: Option<String>,
+    /// Enable the dashboard credit balance card for this OpenRouter alias.
+    /// Disabled by default. Requires a Management API key and an enabled agent
+    /// using this alias. Turning this off preserves both stored API keys and
+    /// does not affect model inference.
+    #[tab(Connection)]
+    #[serde(default)]
+    pub credit_balance_enabled: bool,
 }
 
 // ── Ollama (local-default endpoint) ──
@@ -4641,16 +4658,15 @@ impl Default for AliasedAgentConfig {
 }
 
 impl AliasedAgentConfig {
-    /// True when this agent has the bindings required to dispatch a turn:
-    /// enabled, non-empty `model_provider`, `risk_profile`, and
-    /// `runtime_profile`. `Config::validate()` emits the per-field errors
-    /// that, when all passed, mean this returns `true`.
+    /// True when this agent can take a turn: enabled, with a non-empty
+    /// `model_provider` and `risk_profile`. A `runtime_profile` is optional;
+    /// a turn without one runs on the global runtime defaults, and
+    /// `Config::validate()` accepts an enabled agent that omits one.
     #[must_use]
     pub fn is_dispatchable(&self) -> bool {
         self.enabled
             && !self.model_provider.trim().is_empty()
             && !self.risk_profile.trim().is_empty()
-            && !self.runtime_profile.trim().is_empty()
     }
 }
 
@@ -6942,7 +6958,12 @@ pub struct ToolFilterGroup {
     pub keywords: Vec<String>,
 }
 
-/// OpenAI Whisper STT model_provider configuration (`[transcription.openai]`).
+/// OpenAI Whisper STT provider configuration (`[transcription.openai]`).
+///
+/// A missing API key can be supplied at config-load time by the native
+/// `TRANSCRIPTION_API_KEY` / `OPENAI_API_KEY` bridge when this table is
+/// configured; the resolved value still uses this typed field and normal
+/// secret masking rules.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "transcription.openai"]
@@ -36018,6 +36039,8 @@ auto_save = true
                             timeout_secs: Some(120),
                             ..Default::default()
                         },
+                        management_api_key: None,
+                        credit_balance_enabled: false,
                     },
                 );
                 p
@@ -37583,6 +37606,8 @@ default_temperature = 0.7
                     timeout_secs: Some(120),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         let config = Config {
@@ -37812,6 +37837,8 @@ default_temperature = 0.7
                     model: Some("model-test".into()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         config.agents.insert(
@@ -38119,6 +38146,8 @@ default_temperature = 0.7
                     model: Some("model-a".into()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         config.save().await.unwrap();
@@ -39963,6 +39992,8 @@ model = "primary-model"
                     model: Some("primary-model".to_string()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         // resolve_default_model returns the first non-empty model across all model_providers.
@@ -39977,6 +40008,8 @@ model = "primary-model"
                     model: Some("beta-model".to_string()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         config.providers.models.openrouter.insert(
@@ -39986,6 +40019,8 @@ model = "primary-model"
                     model: Some("aaa-model".to_string()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         assert_eq!(config.resolve_default_model().as_deref(), Some("aaa-model"),);
@@ -41566,6 +41601,8 @@ runtime_profile = "default"
                     temperature: Some(99.0),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         let err = config.validate().unwrap_err();
@@ -41586,6 +41623,8 @@ runtime_profile = "default"
                     temperature: Some(-0.5),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         let err = config.validate().unwrap_err();
@@ -41605,6 +41644,8 @@ runtime_profile = "default"
                     temperature: Some(0.7),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         assert!(config.validate().is_ok());
@@ -49620,6 +49661,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
 
         let email = crate::scattered_types::EmailConfig::default().prop_fields();
         assert_description(&email, ".observer_mode", "never modifies any IMAP flag");
+        assert_description(&email, ".quote_original", "quotes the message it answers");
 
         let model_provider = ModelProviderConfig::default().prop_fields();
         assert_description(
@@ -52364,6 +52406,8 @@ allowed_users = []
                     api_key: Some("secret-key".into()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
 
@@ -52377,7 +52421,6 @@ allowed_users = []
             .as_ref()
             .unwrap();
         assert!(crate::secrets::SecretStore::is_encrypted(encrypted_key));
-
         config.decrypt_secrets(&store).unwrap();
         assert_eq!(
             config
@@ -52388,6 +52431,61 @@ allowed_users = []
                 .api_key
                 .as_deref(),
             Some("secret-key")
+        );
+    }
+
+    #[test]
+    async fn openrouter_balance_settings_round_trip() {
+        let mut provider: OpenRouterModelProviderConfig = toml::from_str("").unwrap();
+        assert!(!provider.credit_balance_enabled);
+        provider.credit_balance_enabled = true;
+        provider.management_api_key = Some("test-management-key".into());
+        let encoded = toml::to_string(&provider).unwrap();
+        let restored: OpenRouterModelProviderConfig = toml::from_str(&encoded).unwrap();
+        assert!(restored.credit_balance_enabled);
+        assert_eq!(
+            restored.management_api_key.as_deref(),
+            Some("test-management-key")
+        );
+    }
+
+    #[test]
+    async fn openrouter_management_key_encrypts_and_decrypts() {
+        let dir = TempDir::new().unwrap();
+        let store = crate::secrets::SecretStore::new(dir.path(), true);
+        let mut config = Config::default();
+        config.providers.models.openrouter.insert(
+            "test".into(),
+            crate::schema::OpenRouterModelProviderConfig {
+                base: ModelProviderConfig::default(),
+                management_api_key: Some("management-secret-key".into()),
+                credit_balance_enabled: false,
+            },
+        );
+
+        config.encrypt_secrets(&store).unwrap();
+        let encrypted = config
+            .providers
+            .models
+            .openrouter
+            .get("test")
+            .expect("entry exists")
+            .management_api_key
+            .as_ref()
+            .unwrap();
+        assert!(crate::secrets::SecretStore::is_encrypted(encrypted));
+
+        config.decrypt_secrets(&store).unwrap();
+        assert_eq!(
+            config
+                .providers
+                .models
+                .openrouter
+                .get("test")
+                .expect("entry exists")
+                .management_api_key
+                .as_deref(),
+            Some("management-secret-key")
         );
     }
 
@@ -56662,6 +56760,36 @@ model_provider = \"ollama.default\"
             ..Default::default()
         };
         assert!(agent.is_dispatchable());
+    }
+
+    #[test]
+    async fn an_enabled_agent_without_a_runtime_profile_is_dispatchable() {
+        let agent = AliasedAgentConfig {
+            enabled: true,
+            risk_profile: "default".into(),
+            runtime_profile: Default::default(),
+            model_provider: "gpt4".into(),
+            ..Default::default()
+        };
+        assert!(agent.is_dispatchable());
+    }
+
+    #[test]
+    async fn a_disabled_agent_or_one_missing_risk_profile_is_not_dispatchable() {
+        let disabled = AliasedAgentConfig {
+            enabled: false,
+            risk_profile: "default".into(),
+            model_provider: "gpt4".into(),
+            ..Default::default()
+        };
+        assert!(!disabled.is_dispatchable());
+        let no_risk = AliasedAgentConfig {
+            enabled: true,
+            risk_profile: "   ".into(),
+            model_provider: "gpt4".into(),
+            ..Default::default()
+        };
+        assert!(!no_risk.is_dispatchable());
     }
 
     fn effort_routing_config() -> super::Config {
