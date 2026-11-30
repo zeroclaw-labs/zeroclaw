@@ -5522,45 +5522,32 @@ impl SopEngine {
             }
         }
 
-        // Ask the stop before the attempt marker: the registry asks it again
-        // before the capability runs, but a refusal there would leave a
-        // "started" marker for a send that never happened, and the next run
-        // would refuse to replay it as an unconfirmed public send.
-        if let Err(denied) =
-            zeroclaw_api::dispatch_gate::check_work("SOP capability 'forge.comment'")
-        {
-            return self.record_forge_comment_failure(
-                run_id,
-                sop,
-                step,
-                denied.to_string(),
-                started_at,
-            );
-        }
-
-        if let Err(e) = self.record_forge_comment_effect_marker(
-            run_id,
-            "capability_effect_started",
-            effect_payload.clone(),
-        ) {
-            return self.record_forge_comment_failure(
-                run_id,
-                sop,
-                step,
-                format!(
-                    "forge.comment cannot persist public-send attempt marker (fail-closed): {e}"
-                ),
-                started_at,
-            );
-        }
-
         let ctx = super::capability::CapabilityContext {
             run_id: run_id.to_string(),
             sop_name: sop.name.clone(),
             step_number: step.number,
             sop_location: sop.location.clone(),
         };
-        let result = self.capabilities.execute_step(ctx, step, input);
+        // The attempt marker is written by the registry at the moment it
+        // admits the step, after its input check and the emergency stop and
+        // before the adapter runs. Admission and the record are one decision:
+        // a step the stop refuses leaves no "started" marker (the next run
+        // would otherwise read it as an unconfirmed public send and refuse to
+        // replay), and a step that is admitted always has one.
+        let result = self
+            .capabilities
+            .execute_step_admitted(ctx, step, input, || {
+                self.record_forge_comment_effect_marker(
+                    run_id,
+                    "capability_effect_started",
+                    effect_payload.clone(),
+                )
+                .map_err(|e| {
+                    anyhow::Error::msg(format!(
+                        "forge.comment cannot persist public-send attempt marker (fail-closed): {e}"
+                    ))
+                })
+            });
         self.metrics.record_capability_executed(&sop.name);
         let completed_at = Some(now_iso8601());
         match result {
@@ -17811,6 +17798,82 @@ type = "manual"
                 .any(|ev| ev.kind == "capability_effect_started"),
             "a refused send must not leave a started marker: {events:?}"
         );
+    }
+
+    /// Counts the work checks, allows the first and refuses every later one.
+    struct AllowFirstWorkCheckGate {
+        checks: std::sync::atomic::AtomicUsize,
+    }
+
+    impl zeroclaw_api::dispatch_gate::DispatchGate for AllowFirstWorkCheckGate {
+        fn check_tool(&self, _: &str) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
+            Ok(())
+        }
+
+        fn check_work(
+            &self,
+            what: &str,
+        ) -> Result<(), zeroclaw_api::dispatch_gate::DispatchDenied> {
+            if self
+                .checks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                Ok(())
+            } else {
+                Err(zeroclaw_api::dispatch_gate::DispatchDenied::new(format!(
+                    "{what}: refused by the emergency stop"
+                )))
+            }
+        }
+    }
+
+    /// Admission and the attempt record are one decision: the stop is asked
+    /// once for a `forge.comment`, and a step it admits has both its attempt
+    /// marker and its completed marker. A second, later question would be a
+    /// window in which a stop leaves a "started" marker for a send that never
+    /// happened.
+    #[tokio::test]
+    async fn forge_comment_asks_the_stop_once_and_records_the_admitted_attempt() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut engine = engine_with_sops(vec![checkpoint_forge_comment_sop("forge-once")])
+            .with_capabilities(forge_comment_registry(Arc::clone(&calls)));
+        let first = engine
+            .start_run("forge-once", forge_comment_event())
+            .unwrap();
+        let run_id = extract_run_id(&first).to_string();
+
+        let gate = Arc::new(AllowFirstWorkCheckGate {
+            checks: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let scoped: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = gate.clone();
+        let _ = zeroclaw_api::dispatch_gate::with_scoped_gate(scoped, async {
+            engine.resolve_via_broker_inline(
+                &run_id,
+                super::super::approval::ApprovalDecision::Approve,
+                super::super::approval::ApprovalPrincipal::cli(None),
+            )
+        })
+        .await;
+
+        assert_eq!(
+            gate.checks.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the stop is asked once for the forge.comment step"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the admitted step reaches the adapter"
+        );
+        let events = engine.run_events(&run_id).unwrap_or_default();
+        for kind in ["capability_effect_started", "capability_effect_completed"] {
+            assert_eq!(
+                events.iter().filter(|ev| ev.kind == kind).count(),
+                1,
+                "{kind} must be recorded exactly once: {events:?}"
+            );
+        }
     }
 
     #[test]

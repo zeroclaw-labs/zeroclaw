@@ -75,6 +75,24 @@ impl SopCapabilityRegistry {
         step: &SopStep,
         piped_input: Value,
     ) -> Result<CapabilityResult> {
+        self.execute_step_admitted(ctx, step, piped_input, || Ok(()))
+    }
+
+    /// Like [`Self::execute_step`], with `on_admitted` run once the step is
+    /// admitted and immediately before the capability does anything: after the
+    /// input is validated and after the emergency stop has been asked, with no
+    /// other check in between. A caller that must record an attempt (the
+    /// public-send ledger of `forge.comment`) records it there, so a step the
+    /// input check or the stop refuses leaves no record of an attempt, and a
+    /// step that was admitted always does. An error from `on_admitted` stops
+    /// the step before the capability runs.
+    pub fn execute_step_admitted(
+        &self,
+        ctx: CapabilityContext,
+        step: &SopStep,
+        piped_input: Value,
+        on_admitted: impl FnOnce() -> Result<()>,
+    ) -> Result<CapabilityResult> {
         let id = step
             .capability_id()
             .context("capability step missing capability id")?;
@@ -102,6 +120,7 @@ impl SopCapabilityRegistry {
         }
 
         zeroclaw_api::dispatch_gate::check_work(&format!("SOP capability '{id}'"))?;
+        on_admitted()?;
         let result = capability.execute(ctx, input)?;
         if result.success
             && let Some(schema) = info.output_schema.as_ref()
