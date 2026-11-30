@@ -27,7 +27,22 @@ remain separately installed external software, with their upstream licenses.
 Set `CHROMIUM_PATH` in the daemon's environment to the installed Chromium
 executable. `SIMPLEX_CALL_ASSETS` can select the directory containing `call.js`
 and `lz-string.min.js`; it defaults to `~/.local/share/zeroclaw-simplex`.
-The headless helper requires Chromium's sandbox to work in the host environment.
+
+The helper starts Chromium headlessly with `chromiumSandbox: true` and a fixed
+launch argument list. It never adds `--no-sandbox`, falls back to an unsandboxed
+browser, or reads an environment switch for either behavior. If Chromium cannot
+start with its sandbox, the call fails with `simplex_rtc_start_failed` instead
+of running upstream WebRTC code without that boundary. Configure the host to
+provide Chromium's sandbox before enabling calls.
+
+ZeroClaw starts the Node helper with a short bridge allowlist: `PATH`, `HOME`,
+temporary-directory and locale variables, plus the explicit `CHROMIUM_PATH` and
+`SIMPLEX_CALL_ASSETS` settings described above. The RTC module then gives the
+Chromium child its own, smaller runtime allowlist for `PATH`, `HOME`, temporary
+directories, locale, and the platform paths needed to start the executable.
+Provider keys, `ZEROCLAW_*` overrides, `CHROMIUM_FLAGS`, and loader variables
+are not inherited. The asset path and Chromium executable path are consumed by
+the Node helper and are not passed to the browser environment.
 
 Create a private directory for the SimpleX databases and run the CLI with a
 loopback WebSocket API (for example, port 5225). Use a service with `UMask=0077`
@@ -284,21 +299,41 @@ message. There is no formatting setting to synchronize with the model.
 
 ## Verification and rollback
 
-Run `npm test` in `contrib/simplex` (ffmpeg and ffprobe are required for note tests). With `CHROMIUM_PATH` and assets configured,
-`SIMPLEX_RTC_TEST=1 npm test` additionally checks encrypted audio in both directions
-through public TURN and rejects mismatched encryption keys. `SIMPLEX_CLI_TEST=1 npm test` additionally
-creates two temporary CLI profiles and verifies live message creation, edits,
-finalization, parsed formatting, and encrypted voice-note transfers
-in both directions through public relays; `SIMPLEX_CLI_PATH` selects the CLI binary.
+Run the Node tests from `contrib/simplex`. `ffmpeg` and `ffprobe` are required
+for the voice-note tests:
+
+```sh
+npm ci --ignore-scripts
+npm test
+```
+
+The default run includes checks that the Chromium launch always enables its
+sandbox, gives the browser only the environment allowlist, closes a browser
+after setup failure, and returns the stable startup error without retrying the
+launch. The encrypted-call integration tests are opt-in because they use public
+TURN relays:
+
+```sh
+export CHROMIUM_PATH=/usr/bin/chromium
+export SIMPLEX_CALL_ASSETS="$HOME/.local/share/zeroclaw-simplex"
+SIMPLEX_RTC_TEST=1 node --test rtc.test.mjs
+```
+
+That run checks encrypted audio in both directions and rejects mismatched
+encryption keys. `SIMPLEX_CLI_TEST=1 npm test` additionally creates two
+temporary CLI profiles and verifies live message creation, edits, finalization,
+parsed formatting, and encrypted voice-note transfers in both directions
+through public relays; `SIMPLEX_CLI_PATH` selects the CLI binary.
 `SIMPLEX_DAEMON_TEST=1 node --test live-daemon.test.mjs` drives an isolated real
 daemon and helper with mock model and SimpleX WebSocket endpoints. Build the
 native binary first; `ZEROCLAW_TEST_BINARY` can select its path. This checks
-status, streaming edits, tool narration, finalization, and conversation continuity
-without contacting existing users or model services. Rust adapter tests exercise
-peer denial, live policy changes, routing, and speech before finalization.
-`SIMPLEX_RELAY_TEST=1 npm test` additionally exercises the real helper through
-public TURN relays with simulated CLI signaling, including speech detection and
-interruption. It does not contact phone users or invoke model providers.
+status, streaming edits, tool narration, finalization, and conversation
+continuity without contacting existing users or model services. Rust adapter
+tests exercise peer denial, live policy changes, routing, and speech before
+finalization. `SIMPLEX_RELAY_TEST=1 npm test` additionally exercises the real
+helper through public TURN relays with simulated CLI signaling, including
+speech detection and interruption. It does not contact phone users or invoke
+model providers.
 
 For an end-to-end check, send text and a voice note from Android. Confirm
 transcription and text-plus-voice delivery with `output_modality = "voice"`.

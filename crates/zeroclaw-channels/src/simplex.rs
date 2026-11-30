@@ -102,6 +102,58 @@ impl Drop for PendingRequest<'_> {
     }
 }
 
+fn bridge_command(program: &str, args: &[String]) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .envs(std::env::vars_os().filter(|(key, _)| {
+            key.to_str().is_some_and(|key| {
+                matches!(
+                    key,
+                    "PATH"
+                        | "HOME"
+                        | "TMPDIR"
+                        | "TMP"
+                        | "TEMP"
+                        | "LANG"
+                        | "LANGUAGE"
+                        | "CHROMIUM_PATH"
+                        | "SIMPLEX_CALL_ASSETS"
+                        | "SystemRoot"
+                        | "USERPROFILE"
+                        | "XDG_RUNTIME_DIR"
+                        | "XDG_CACHE_HOME"
+                        | "XDG_CONFIG_HOME"
+                        | "XDG_DATA_HOME"
+                ) || key.starts_with("LC_")
+            })
+        }));
+    #[cfg(unix)]
+    command.process_group(0);
+    command
+}
+
+async fn stop_bridge(child: &mut tokio::process::Child) -> Result<()> {
+    match tokio::time::timeout(Duration::from_secs(3), child.wait()).await {
+        Ok(status) => {
+            status?;
+        }
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child.id().and_then(|id| i32::try_from(id).ok()) {
+                // The unreaped child owns this process group. Kill its media
+                // subprocesses before reaping the group leader.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+            child.kill().await?;
+        }
+    }
+    Ok(())
+}
+
 impl SimplexChannel {
     pub fn new(alias: String, config: LiveConfigHandle) -> Self {
         Self {
@@ -204,13 +256,12 @@ impl SimplexChannel {
             .get(&self.inner.alias)
             .cloned()
             .context("simplex_alias_missing")?;
-        settings.validate()?;
+        settings.validate(&self.inner.alias)?;
         let (program, args) = settings
             .bridge_command
             .split_first()
             .context("simplex_bridge_command_missing")?;
-        let mut child = tokio::process::Command::new(program)
-            .args(args)
+        let mut child = bridge_command(program, args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -251,18 +302,12 @@ impl SimplexChannel {
             }
             Ok::<(), anyhow::Error>(())
         })
-        .await
-        .map_err(|_| zeroclaw_api::channel::FinalizeUncertainDelivery {
-            reason: "simplex_bridge_timeout".into(),
-        })?;
+        .await;
         drop(input);
-        if tokio::time::timeout(Duration::from_secs(3), child.wait())
-            .await
-            .is_err()
-        {
-            child.kill().await?;
-        }
-        result
+        stop_bridge(&mut child).await?;
+        result.map_err(|_| zeroclaw_api::channel::FinalizeUncertainDelivery {
+            reason: "simplex_bridge_timeout".into(),
+        })?
     }
     fn take_draft(&self, recipient: &str, id: &str) -> Result<Option<VoiceDraft>> {
         let mut drafts = self.inner.drafts.lock();
@@ -1282,13 +1327,12 @@ impl Channel for SimplexChannel {
             .get(&self.inner.alias)
             .cloned()
             .context("simplex_alias_missing")?;
-        settings.validate()?;
+        settings.validate(&self.inner.alias)?;
         let (program, args) = settings
             .bridge_command
             .split_first()
             .context("simplex_bridge_command_missing")?;
-        let mut child = tokio::process::Command::new(program)
-            .args(args)
+        let mut child = bridge_command(program, args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -1420,12 +1464,7 @@ impl Channel for SimplexChannel {
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
         // Closing stdin gives the helper a chance to close browser/media first.
-        if tokio::time::timeout(Duration::from_secs(3), child.wait())
-            .await
-            .is_err()
-        {
-            child.kill().await?;
-        }
+        stop_bridge(&mut child).await?;
         result
     }
     async fn send(&self, message: &SendMessage) -> Result<()> {
@@ -1470,7 +1509,6 @@ impl Channel for SimplexChannel {
             message.recipient.clone(),
             message.thread_ts.clone().unwrap_or_default(),
         );
-        draft.force_voice = message.force_voice;
         // The bridge owns physical item IDs. This reference is created only
         // after its live-start ACK; every subsequent effect rechecks live config.
         let connected = self.inner.writer.lock().is_some();
@@ -1605,7 +1643,13 @@ impl Channel for SimplexChannel {
         }
         result
     }
-    async fn prepare_voice_draft(&self, recipient: &str, id: &str, text: &str, force_voice: bool) -> Result<()> {
+    async fn prepare_voice_draft(
+        &self,
+        recipient: &str,
+        id: &str,
+        text: &str,
+        force_voice: bool,
+    ) -> Result<()> {
         ensure!(
             self.allowed(recipient, false),
             "simplex_contact_not_authorized"
@@ -1867,7 +1911,6 @@ struct VoiceDraft {
     contact: String,
     scope: String,
     channel: std::sync::Weak<Inner>,
-    force_voice: bool,
     note: Option<NoteSpeech>,
     phase: usize,
     phase_start: usize,
@@ -1892,7 +1935,6 @@ impl VoiceDraft {
             contact,
             scope,
             channel: Arc::downgrade(&channel.inner),
-            force_voice: false,
             note: None,
             phase: 0,
             phase_start: 0,

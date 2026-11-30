@@ -25510,8 +25510,8 @@ impl Config {
         // enabled channel built with an empty credential never connects and
         // its per-channel supervisor restarts it forever (crashloop), so
         // reject at config-load time instead.
-        for channel in self.channels.simplex.values() {
-            channel.validate()?;
+        for (alias, channel) in &self.channels.simplex {
+            channel.validate(alias)?;
         }
         for (alias, sig) in &self.channels.signal {
             sig.validate_required(alias)?;
@@ -25613,6 +25613,19 @@ impl Config {
                 "nodes.mdns.peer_ttl_secs",
                 "nodes.mdns.peer_ttl_secs must be greater than nodes.mdns.announce_interval_secs"
             );
+        }
+        for (alias, provider) in &self.providers.transcription.local_whisper {
+            if provider
+                .stream_uri
+                .as_deref()
+                .is_some_and(|uri| !crate::simplex::live_transcription_url_allowed(uri))
+            {
+                validation_bail!(
+                    ValidationFailed,
+                    format!("providers.transcription.local_whisper.{alias}.stream_uri"),
+                    "Set a loopback WebSocket URL without credentials or a fragment"
+                );
+            }
         }
         if matches!(self.transcription.max_audio_bytes, Some(0)) {
             validation_bail!(

@@ -1,9 +1,68 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {randomBytes} from 'node:crypto';
-import {openRtc} from './rtc.mjs';
+import {chromium} from 'playwright-core';
+import {openRtc, rtcLaunchOptions} from './rtc.mjs';
 import {homedir} from 'node:os';
 import {join} from 'node:path';
+
+test('RTC launch always enables the Chromium sandbox and filters its environment', () => {
+  const options = rtcLaunchOptions({
+    executablePath: '/opt/chromium',
+    environment: {
+      PATH: '/usr/bin:/bin', HOME: '/home/bridge', TMPDIR: '/tmp/bridge',
+      LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', LC_MESSAGES: 'C.UTF-8',
+      ZEROCLAW_API_KEY: 'must-not-reach-browser', SIMPLEX_CALL_ASSETS: '/private/assets',
+      CHROMIUM_PATH: '/opt/chromium', CHROMIUM_FLAGS: '--no-sandbox', LD_PRELOAD: '/private/preload.so',
+    },
+  });
+  assert.equal(options.executablePath, '/opt/chromium');
+  assert.equal(options.headless, true);
+  assert.equal(options.chromiumSandbox, true);
+  assert.deepEqual(options.env, {
+    PATH: '/usr/bin:/bin', HOME: '/home/bridge', TMPDIR: '/tmp/bridge',
+    LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', LC_MESSAGES: 'C.UTF-8',
+  });
+  assert.equal(options.args.includes('--no-sandbox'), false);
+});
+
+test('RTC startup failure is safe and makes no unsandboxed retry', async () => {
+  const originalLaunch = chromium.launch;
+  let launches = 0;
+  try {
+    chromium.launch = async options => {
+      launches++;
+      assert.equal(options.chromiumSandbox, true);
+      assert.equal(options.args.includes('--no-sandbox'), false);
+      throw Error('sandbox helper failed; ZEROCLAW_API_KEY=do-not-expose');
+    };
+    await assert.rejects(openRtc({assets: '/assets', executablePath: '/opt/chromium',
+      onSignal: () => {}, onPcm: () => {}}), error => {
+      assert.equal(error.message, 'simplex_rtc_start_failed');
+      assert.equal(error.code, 'simplex_rtc_start_failed');
+      assert.equal(error.stack.includes('do-not-expose'), false);
+      return true;
+    });
+    assert.equal(launches, 1);
+  } finally {chromium.launch = originalLaunch;}
+});
+
+test('RTC setup failure closes the browser and returns the stable startup error', async () => {
+  const originalLaunch = chromium.launch;
+  let closes = 0;
+  try {
+    chromium.launch = async options => {
+      assert.equal(options.chromiumSandbox, true);
+      return {
+        newPage: async () => {throw Error('private setup detail');},
+        close: async () => {closes++;},
+      };
+    };
+    await assert.rejects(openRtc({assets: '/assets', executablePath: '/opt/chromium',
+      onSignal: () => {}, onPcm: () => {}}), {message: 'simplex_rtc_start_failed', code: 'simplex_rtc_start_failed'});
+    assert.equal(closes, 1);
+  } finally {chromium.launch = originalLaunch;}
+});
 
 for (const wrongKey of [false, true]) test(wrongKey ? 'wrong encryption key prevents audible audio' : 'encrypted WebRTC transports decoded audio in both directions', {skip: !process.env.SIMPLEX_RTC_TEST}, async () => {
   const config = {assets: process.env.SIMPLEX_CALL_ASSETS ?? join(homedir(), '.local/share/zeroclaw-simplex'),

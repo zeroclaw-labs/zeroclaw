@@ -22,24 +22,33 @@ pub struct SimplexConfig {
 }
 
 impl SimplexConfig {
-    pub fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self, alias: &str) -> anyhow::Result<()> {
         if !self.enabled {
             return Ok(());
         }
-        let url = url::Url::parse(&self.websocket_url)?;
-        anyhow::ensure!(
+        if !url::Url::parse(&self.websocket_url).is_ok_and(|url| {
             url.scheme() == "ws"
                 && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
                 && url.username().is_empty()
-                && url.password().is_none(),
-            "simplex_requires_loopback_cli"
-        );
-        anyhow::ensure!(
-            self.bridge_command
-                .first()
-                .is_some_and(|s| !s.trim().is_empty()),
-            "simplex_requires_bridge_command"
-        );
+                && url.password().is_none()
+        }) {
+            crate::validation_bail!(
+                ValidationFailed,
+                format!("channels.simplex.{alias}.websocket_url"),
+                "Set a ws:// URL on localhost, 127.0.0.1 or [::1] without credentials"
+            );
+        }
+        if self
+            .bridge_command
+            .first()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            crate::validation_bail!(
+                ValidationFailed,
+                format!("channels.simplex.{alias}.bridge_command"),
+                "Set the SimpleX bridge executable and its arguments"
+            );
+        }
         Ok(())
     }
 }
@@ -72,11 +81,22 @@ mod tests {
             "ws://user@localhost:5225", // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
         ] {
             config.websocket_url = url.into();
-            assert!(config.validate().is_err());
+            assert!(config.validate("test").is_err());
         }
         for url in ["ws://127.0.0.1:5225", "ws://[::1]:5225"] {
             config.websocket_url = url.into();
-            assert!(config.validate().is_ok());
+            assert!(config.validate("test").is_ok());
         }
     }
+}
+
+/// Live call audio and credentials must stay on the local host.
+pub fn live_transcription_url_allowed(uri: &str) -> bool {
+    url::Url::parse(uri).is_ok_and(|url| {
+        matches!(url.scheme(), "ws" | "wss")
+            && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+    })
 }

@@ -4,10 +4,41 @@ import {chromium} from 'playwright-core';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 
+const RTC_START_FAILED = 'simplex_rtc_start_failed';
+const CHROMIUM_ENV_ALLOWLIST = new Set([
+  'APPDATA', 'COMSPEC', 'HOME', 'LANG', 'LANGUAGE', 'LOCALAPPDATA', 'PATH',
+  'PATHEXT', 'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)',
+  'SYSTEMROOT', 'TEMP', 'TMP', 'TMPDIR', 'USERPROFILE', 'WINDIR',
+  'LC_ADDRESS', 'LC_ALL', 'LC_COLLATE', 'LC_CTYPE', 'LC_IDENTIFICATION',
+  'LC_MEASUREMENT', 'LC_MESSAGES', 'LC_MONETARY', 'LC_NAME', 'LC_NUMERIC',
+  'LC_PAPER', 'LC_TELEPHONE', 'LC_TIME',
+]);
+
+function chromiumEnvironment(environment) {
+  const safe = {};
+  for (const [name, value] of Object.entries(environment)) {
+    if (value !== undefined && CHROMIUM_ENV_ALLOWLIST.has(name.toUpperCase())) safe[name] = value;
+  }
+  return safe;
+}
+
+export function rtcLaunchOptions({executablePath, environment = process.env} = {}) {
+  return {
+    executablePath,
+    headless: true,
+    // Playwright otherwise adds --no-sandbox. Keep one fixed launch path: an
+    // environment opt-out or unsandboxed retry would expose the daemon user to
+    // bugs in the upstream WebRTC implementation.
+    chromiumSandbox: true,
+    env: chromiumEnvironment(environment),
+    args: ['--autoplay-policy=no-user-gesture-required'],
+  };
+}
+
 export async function openRtc({assets, executablePath, onSignal, onPcm}) {
-  const browser = await chromium.launch({executablePath, headless: true,
-    args: ['--autoplay-policy=no-user-gesture-required']});
+  let browser;
   try {
+    browser = await chromium.launch(rtcLaunchOptions({executablePath}));
     const page = await browser.newPage();
     // No HTTP listener and no external scripts. Media is virtual; getUserMedia
     // is replaced before the upstream implementation can request permissions.
@@ -205,5 +236,10 @@ export async function openRtc({assets, executablePath, onSignal, onPcm}) {
       }, spectrum),
       close: () => browser.close(),
     };
-  } catch (error) {await browser.close(); throw error;}
+  } catch {
+    if (browser) await browser.close().catch(() => {});
+    // Playwright's launch error can include executable paths and host details.
+    // The caller only needs a stable diagnosis and must not retry unsandboxed.
+    throw Object.assign(Error(RTC_START_FAILED), {code: RTC_START_FAILED});
+  }
 }

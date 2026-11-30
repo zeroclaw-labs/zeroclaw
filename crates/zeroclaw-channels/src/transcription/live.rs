@@ -27,13 +27,8 @@ impl LiveTranscription {
             .stream_uri
             .as_deref()
             .context("live_transcription_not_configured")?;
-        let url = url::Url::parse(uri)?;
         ensure!(
-            matches!(url.scheme(), "ws" | "wss")
-                && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.fragment().is_none(),
+            zeroclaw_config::simplex::live_transcription_url_allowed(uri),
             "live_transcription_requires_loopback_endpoint"
         );
         let mut request = uri.into_client_request()?;
@@ -202,13 +197,15 @@ mod tests {
             "ws://0.0.0.0/stream", // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
             "https://127.0.0.1/stream",
         ] {
-            assert!(
-                LiveTranscription::connect(&LocalWhisperTranscriptionProviderConfig {
-                    stream_uri: Some(uri.into()),
-                    ..Default::default()
-                })
-                .await
-                .is_err()
+            let result = LiveTranscription::connect(&LocalWhisperTranscriptionProviderConfig {
+                stream_uri: Some(uri.into()),
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(
+                result.err().expect("endpoint must be rejected").to_string(),
+                "live_transcription_requires_loopback_endpoint",
+                "{uri}"
             );
         }
     }
