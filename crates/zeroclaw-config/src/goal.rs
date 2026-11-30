@@ -479,7 +479,11 @@ mod tests {
         );
         assert_eq!(error.code, ConfigApiCode::DanglingReference);
         assert_eq!(error.path.as_deref(), Some("goal.verifier.model_provider"));
-        assert!(error.message.contains("no matching providers.models entry"));
+        assert!(
+            error
+                .message
+                .contains("no matching configured providers.models entry")
+        );
     }
 
     #[test]
