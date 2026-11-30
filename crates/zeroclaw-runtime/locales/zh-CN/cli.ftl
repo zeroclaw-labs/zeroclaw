@@ -1053,6 +1053,7 @@ cli-estop-engaged = 急停已启用。
 cli-estop-daemon-required = `zeroclaw estop` 需要正在运行的 ZeroClaw 守护进程（它持有急停状态），但在 {$path} 无法连接到任何守护进程。未做任何更改。请先启动守护进程（`zeroclaw daemon` 或 `zeroclaw service start`）后重试。
 cli-estop-state-unknown = 守护进程未确认急停请求（{$error}）。状态可能已更改，也可能未更改；请运行 `zeroclaw estop status` 查看。
 cli-estop-version-mismatch = 守护进程版本为 {$daemon}，而此 CLI 为 {$cli}，因此未发送任何请求，急停状态没有改变。请从同一构建重启守护进程，然后再次运行该命令。
+cli-estop-auth-required = 守护进程配置了本地用户名册，未接受此连接（未提供凭据，或 ZEROCLAW_AUTH_TOKEN 中的凭据被拒绝），因此未发送任何请求，急停状态没有改变。请将具有操作员权限的凭据导出到 ZEROCLAW_AUTH_TOKEN（OIDC 令牌还需设置 ZEROCLAW_AUTH_PROVIDER），然后再次运行该命令。
 cli-estop-disabled = 正在运行的守护进程未启用急停（security.estop.enabled）。未做任何更改。
 cli-estop-kill-all = {"  "}kill_all:        {$v}
 cli-estop-revision = {"  "}修订号：        {$revision}（已持久化：{$durable}）

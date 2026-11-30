@@ -1057,6 +1057,7 @@ cli-estop-engaged = Arrêt d'urgence engagé.
 cli-estop-daemon-required = `zeroclaw estop` nécessite le daemon ZeroClaw en cours d'exécution, qui possède l'état d'arrêt d'urgence, et aucun n'est joignable à {$path}. Rien n'a été modifié. Démarrez le daemon (`zeroclaw daemon` ou `zeroclaw service start`) puis réessayez.
 cli-estop-state-unknown = Le daemon n'a pas confirmé la demande d'arrêt d'urgence ({$error}). L'état a pu changer ou non ; exécutez `zeroclaw estop status` pour vérifier.
 cli-estop-version-mismatch = Le daemon exécute la version {$daemon} mais ce CLI est en {$cli} : rien n'a été envoyé et l'état de l'arrêt d'urgence n'a pas changé. Redémarrez le daemon depuis la même compilation et relancez la commande.
+cli-estop-auth-required = Le daemon a une liste locale d'utilisateurs et n'a pas admis cette connexion (aucun identifiant n'a été présenté, ou celui de ZEROCLAW_AUTH_TOKEN a été refusé) : rien n'a été envoyé et l'état de l'arrêt d'urgence n'a pas changé. Exportez ZEROCLAW_AUTH_TOKEN avec un identifiant disposant des droits d'opérateur (et ZEROCLAW_AUTH_PROVIDER pour un jeton OIDC), puis relancez la commande.
 cli-estop-disabled = L'arrêt d'urgence n'est pas activé dans le daemon en cours d'exécution (security.estop.enabled). Rien n'a été modifié.
 cli-estop-kill-all = {"  "}kill_all:        {$v}
 cli-estop-revision = {"  "}révision :        {$revision} (durable : {$durable})

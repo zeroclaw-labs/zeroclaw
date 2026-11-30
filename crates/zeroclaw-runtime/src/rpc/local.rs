@@ -196,6 +196,11 @@ pub enum LocalRpcCallError {
 }
 
 #[cfg(unix)]
+type ClientStream = tokio::net::UnixStream;
+#[cfg(windows)]
+type ClientStream = tokio::net::windows::named_pipe::NamedPipeClient;
+
+#[cfg(unix)]
 async fn connect_client(path: &std::path::Path) -> std::io::Result<tokio::net::UnixStream> {
     platform::require_addressable_path(path)?;
     tokio::net::UnixStream::connect(path).await
@@ -282,17 +287,59 @@ where
     }
 }
 
-/// Call one administrative method on the daemon owning `config`.
-pub async fn call_local(
-    config: &Config,
-    method: &str,
-    params: serde_json::Value,
-) -> std::result::Result<serde_json::Value, LocalRpcCallError> {
-    let path = socket_path(config);
-    let stream = connect_client(&path)
+/// The explicit credential an operator exported for the daemon:
+/// `ZEROCLAW_AUTH_TOKEN` (a pairing token, or an OIDC access token with
+/// `ZEROCLAW_AUTH_PROVIDER` naming the provider, `native` when unset).
+#[derive(Clone)]
+struct OperatorCredential {
+    token: String,
+    provider: Option<String>,
+}
+
+impl OperatorCredential {
+    fn from_env() -> Option<Self> {
+        Self::from_values(
+            std::env::var("ZEROCLAW_AUTH_TOKEN").ok(),
+            std::env::var("ZEROCLAW_AUTH_PROVIDER").ok(),
+        )
+    }
+
+    fn from_values(token: Option<String>, provider: Option<String>) -> Option<Self> {
+        let token = token.filter(|value| !value.is_empty())?;
+        Some(Self {
+            token,
+            provider: provider.filter(|value| !value.is_empty()),
+        })
+    }
+}
+
+/// The `initialize` parameters of an administrative call. With a credential
+/// the handshake carries it; without one it is the handshake it always was.
+fn initialize_params(credential: Option<&OperatorCredential>) -> serde_json::Value {
+    let mut params = serde_json::json!({
+        "protocol_version": super::dispatch::RPC_PROTOCOL_VERSION,
+        "clientCapabilities": {},
+    });
+    if let Some(credential) = credential {
+        params["auth_token"] = serde_json::Value::String(credential.token.clone());
+        if let Some(provider) = credential.provider.as_ref() {
+            params["auth_provider"] = serde_json::Value::String(provider.clone());
+        }
+    }
+    params
+}
+
+/// Connect and complete `initialize`. Only the handshake is sent here, so a
+/// failure from this function means the request itself never reached the
+/// daemon.
+async fn connect_initialized(
+    path: &std::path::Path,
+    credential: Option<&OperatorCredential>,
+) -> std::result::Result<BufReader<ClientStream>, LocalRpcCallError> {
+    let stream = connect_client(path)
         .await
         .map_err(|source| LocalRpcCallError::Unavailable {
-            path: path.clone(),
+            path: path.to_path_buf(),
             source,
         })?;
     let mut stream = BufReader::new(stream);
@@ -300,10 +347,7 @@ pub async fn call_local(
         &mut stream,
         "cli-initialize",
         "initialize",
-        serde_json::json!({
-            "protocol_version": super::dispatch::RPC_PROTOCOL_VERSION,
-            "clientCapabilities": {},
-        }),
+        initialize_params(credential),
     )
     .await?;
     let server_version = initialize
@@ -318,6 +362,39 @@ pub async fn call_local(
             cli: env!("CARGO_PKG_VERSION").to_string(),
         });
     }
+    Ok(stream)
+}
+
+/// Call one administrative method on the daemon owning `config`.
+///
+/// The handshake is first made as it always was, on the strength of the
+/// transport (the peer's uid on a Unix socket). A daemon that answers
+/// `AUTH_REQUIRED` has a local user roster and no transport credential for
+/// this peer, which is every connection on a Windows named pipe: if the
+/// operator exported `ZEROCLAW_AUTH_TOKEN`, the handshake is repeated once
+/// presenting it. It is not sent first, because an explicit credential wins
+/// over the transport one and a token exported for another daemon would turn
+/// a connection the transport admits into a refusal. The authorization after
+/// the handshake is unchanged: the principal still needs the method's grants
+/// and the local transport.
+pub async fn call_local(
+    config: &Config,
+    method: &str,
+    params: serde_json::Value,
+) -> std::result::Result<serde_json::Value, LocalRpcCallError> {
+    let path = socket_path(config);
+    let mut stream = match connect_initialized(&path, None).await {
+        Ok(stream) => stream,
+        Err(refused @ LocalRpcCallError::Remote { code, .. })
+            if code == zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED =>
+        {
+            match OperatorCredential::from_env() {
+                Some(credential) => connect_initialized(&path, Some(&credential)).await?,
+                None => return Err(refused),
+            }
+        }
+        Err(other) => return Err(other),
+    };
     request_response(&mut stream, "cli-request", method, params).await
 }
 
@@ -1311,6 +1388,35 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_handshake_carries_no_credential_unless_the_operator_exported_one() {
+        let bare = initialize_params(None);
+        assert!(bare.get("auth_token").is_none() && bare.get("auth_provider").is_none());
+
+        let native = OperatorCredential::from_values(Some("zc_tok".into()), None).unwrap();
+        let params = initialize_params(Some(&native));
+        assert_eq!(params["auth_token"], "zc_tok");
+        assert!(
+            params.get("auth_provider").is_none(),
+            "an unset provider means the native one"
+        );
+
+        let oidc =
+            OperatorCredential::from_values(Some("at".into()), Some("oidc.corp".into())).unwrap();
+        let params = initialize_params(Some(&oidc));
+        assert_eq!(params["auth_token"], "at");
+        assert_eq!(params["auth_provider"], "oidc.corp");
+    }
+
+    #[test]
+    fn an_empty_exported_credential_is_no_credential() {
+        assert!(OperatorCredential::from_values(None, Some("oidc.corp".into())).is_none());
+        assert!(OperatorCredential::from_values(Some(String::new()), None).is_none());
+        let credential =
+            OperatorCredential::from_values(Some("zc_tok".into()), Some(String::new())).unwrap();
+        assert!(credential.provider.is_none());
+    }
+
     use super::*;
     use crate::rpc::dispatch::Method;
     use crate::rpc::session::SessionStore;
