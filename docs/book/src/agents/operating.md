@@ -70,11 +70,11 @@ are untouched.
 For the runtime internals, the permission model, the memory model, and the
 agent loop, see [Runtime internals](./internals.md).
 
-## Trying native Turso memory in a custom build
+## Trying native Turso memory
 
-The `all` build includes native Turso support; the standard `dist` build does not.
-To include just this backend in a default build, run `cargo build --locked --features memory-turso --bin zeroclaw`.
-Compiling in Turso does not select it or migrate an existing store. Start with a **fresh test install**.
+The standard `dist` and `all` builds include Turso. SQLite remains the default;
+choosing Turso does not migrate an existing store. Start with a **fresh test install**.
+If building from source with Cargo defaults, add `--features memory-turso`.
 In that install's existing config, select Turso both for the shared store and for
 its participating agents. For example, for an already configured `scribe`:
 
