@@ -9,8 +9,8 @@ pub mod xai_oauth;
 use crate::auth::oauth_common::{RefreshAttemptError, RefreshRetryPolicy, refresh_with_retries};
 use crate::auth::openai_oauth::refresh_access_token;
 use crate::auth::profiles::{
-    AuthProfile, AuthProfileKind, AuthProfilesData, AuthProfilesStore, OAuthAccessSnapshot,
-    TokenSet, profile_id,
+    AccessSecretPolicy, AuthProfile, AuthProfileKind, AuthProfilesData, AuthProfilesStore,
+    OAuthAccessSnapshot, TokenSet, profile_id,
 };
 use anyhow::Result;
 use std::collections::{BTreeMap, HashMap};
@@ -67,10 +67,11 @@ impl AuthService {
         &self,
         model_provider: &str,
         profile_override: Option<&str>,
+        policy: AccessSecretPolicy,
     ) -> Result<Option<OAuthAccessSnapshot>> {
         let model_provider = normalize_model_provider(model_provider)?;
         self.store
-            .read_oauth_access_only(&model_provider, profile_override)
+            .read_oauth_access_only(&model_provider, profile_override, policy)
             .await
     }
 
