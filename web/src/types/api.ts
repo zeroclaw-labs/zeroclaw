@@ -1,6 +1,7 @@
 import type { components } from "../lib/api-generated";
 
 export type StatusResponse = components["schemas"]["StatusResponse"];
+export type OpenRouterCredits = components["schemas"]["OpenRouterCreditsResponse"];
 
 export interface ProcessStats {
   rss_bytes: number;
@@ -322,6 +323,16 @@ export interface SessionMessagesResponse {
   session_id: string;
   messages: SessionMessageRow[];
   session_persistence: boolean;
+}
+
+/** `GET /api/sessions/{id}/state`. The gateway records `running` when a turn
+ * starts and moves to `idle` (or `error`) only after it has stored that turn's
+ * transcript. Answers 404 when session persistence is disabled. */
+export interface SessionStateResponse {
+  session_id: string;
+  state: string;
+  turn_id?: string;
+  turn_started_at?: string;
 }
 
 export interface TuiEntry {
