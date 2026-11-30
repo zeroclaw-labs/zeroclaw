@@ -17,6 +17,14 @@ use zeroclaw_config::schema::CacheTtl;
 
 /// Anthropic's API documentation lists 1.0 as the default sampling temperature.
 const TEMPERATURE_DEFAULT: f64 = 1.0;
+/// Output-token cap sent when the config sets no `max_tokens`. The Messages
+/// API requires one, and thinking tokens count against it. On models where
+/// adaptive thinking is always on, the shared 4096 baseline can be spent on
+/// thinking before any text or tool call is written, so the reply ends with
+/// `stop_reason: "max_tokens"` and only a thinking block. 32,000 is at or below
+/// the max output Anthropic publishes for every model in its models table (64K
+/// or 128K), and for the retired Opus 4 and 4.1 (32K).
+const MAX_TOKENS_DEFAULT: u32 = 32_000;
 /// Anthropic's public API endpoint. Overrideable via `model_providers.<name>.base_url`.
 pub(crate) const BASE_URL: &str = "https://api.anthropic.com";
 /// Per-image ceiling for base64-encoded payloads, shared with the multimodal
@@ -813,7 +821,7 @@ impl AnthropicBuilder {
     }
 
     /// Override the maximum output tokens for API requests. Defaults to
-    /// [`zeroclaw_api::model_provider::BASELINE_MAX_TOKENS`] when unset.
+    /// 32,000 (`MAX_TOKENS_DEFAULT`) when unset.
     pub fn max_tokens(mut self, max_tokens: u32) -> Self {
         self.max_tokens = Some(max_tokens);
         self
@@ -863,9 +871,7 @@ impl AnthropicBuilder {
             credential: self.credential,
             base_url: self.base_url.unwrap_or_else(|| BASE_URL.to_string()),
             single_tool_rounds_supported: self.single_tool_rounds_supported,
-            max_tokens: self
-                .max_tokens
-                .unwrap_or(zeroclaw_api::model_provider::BASELINE_MAX_TOKENS),
+            max_tokens: self.max_tokens.unwrap_or(MAX_TOKENS_DEFAULT),
             timeout_secs: self
                 .timeout_secs
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS),
@@ -3095,6 +3101,10 @@ impl ModelProvider for AnthropicModelProvider {
 
     fn default_temperature(&self) -> f64 {
         TEMPERATURE_DEFAULT
+    }
+
+    fn default_max_tokens(&self) -> u32 {
+        MAX_TOKENS_DEFAULT
     }
 
     fn default_base_url(&self) -> Option<&str> {
@@ -6987,6 +6997,75 @@ data: {\"type\":\"message_stop\"}\n\n";
             elapsed < Duration::from_secs(3),
             "request waited for the server response instead of using configured timeout: {elapsed:?}"
         );
+    }
+
+    /// With no `max_tokens` configured, the body posted to `/v1/messages`
+    /// carries the Anthropic family default rather than the shared 4096
+    /// baseline; a configured value still wins.
+    #[tokio::test]
+    async fn anthropic_factory_sends_family_max_tokens_unless_configured() {
+        use crate::ModelProviderRuntimeOptions;
+        use crate::factory::FamilyProviderFactory;
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+        use zeroclaw_config::schema::AnthropicModelProviderConfig;
+
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let cap = Arc::clone(&captured_clone);
+                async move {
+                    cap.lock().expect("capture lock").push(body);
+                    Json(serde_json::json!({
+                        "id": "msg_test",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "ok"}],
+                        "model": "claude-opus-5-5",
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 1, "output_tokens": 1}
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test server");
+        let addr = listener.local_addr().expect("test server addr");
+        let server = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.expect("serve test server");
+        });
+        let base_url = format!("http://{addr}");
+
+        for (configured, expected) in [(None, MAX_TOKENS_DEFAULT), (Some(2048), 2048)] {
+            let opts = ModelProviderRuntimeOptions {
+                provider_max_tokens: configured,
+                ..Default::default()
+            };
+            let provider = AnthropicModelProviderConfig::default()
+                .create_provider("native", Some("test-key"), Some(&base_url), &opts)
+                .expect("anthropic provider should build");
+            assert_eq!(provider.default_max_tokens(), MAX_TOKENS_DEFAULT);
+
+            provider
+                .chat_with_system(None, "hello", "claude-opus-5-5", None)
+                .await
+                .expect("mock server answers");
+            let body = captured
+                .lock()
+                .expect("capture lock")
+                .pop()
+                .expect("request body captured");
+            assert_eq!(
+                body["max_tokens"],
+                serde_json::json!(expected),
+                "configured max_tokens {configured:?}"
+            );
+        }
+
+        server.abort();
     }
 
     /// The issue's exact repro, through the mock server so the assertion is on

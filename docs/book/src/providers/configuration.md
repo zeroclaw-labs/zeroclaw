@@ -17,7 +17,7 @@ Almost every family also takes the shared fields from `ModelProviderConfig`:
 - `model`: model identifier sent to the provider.
 - `temperature`: optional sampling temperature.
 - `timeout_secs`: HTTP request timeout in seconds. Setting it above 300 also raises the provider's streaming idle bound (the default 300-second cap on the gap between stream reads) for OpenAI Responses and OpenAI-compatible providers.
-- `max_tokens`: optional response length cap.
+- `max_tokens`: optional response length cap. When it is unset, the `anthropic` family sends 32,000, because the Messages API requires a value and counts thinking tokens against it; `bedrock` sends 4,096.
 - `extra_headers`: extra HTTP headers for custom gateways or auth bridges.
 - `fallback_models`: alternate model IDs on the same provider alias.
 - `fallback`: ordered list of other dotted provider aliases to try after this alias fails.
