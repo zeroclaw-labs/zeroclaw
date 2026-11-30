@@ -395,8 +395,8 @@ export async function getAdminPairCode(): Promise<{
   // /pair/code reports whether pairing is required but never returns the code:
   // no HTTP caller can prove it is on the gateway host. The operator reads the
   // code from the gateway log or `zeroclaw gateway get-paircode` and types it in.
-  // Keep the legacy admin probe under the same path prefix for older gateways;
-  // current gateways still refuse it without the owner-only admin token.
+  // Keep the legacy admin probe under the same path prefix when the public
+  // route is unavailable; current gateways still refuse it without the admin token.
   const publicResp = await fetchThroughRestart(`${basePath}/pair/code`);
   if (publicResp.ok) {
     return publicResp.json() as Promise<{

@@ -87,7 +87,7 @@ export function PairingDialog({
           }}
         >
           <p className="mb-2">
-            Pairing codes can only be generated on the machine running the gateway. Run:
+            Before this browser can pair, generate a code on the machine running the gateway. Run:
           </p>
           <code
             className="block px-3 py-2 rounded-lg font-mono text-xs break-words select-all text-left"

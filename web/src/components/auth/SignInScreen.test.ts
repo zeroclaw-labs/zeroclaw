@@ -205,7 +205,7 @@ test("localhost pairing recovery shows the CLI command directly, never a generat
     });
     const rendered = JSON.stringify(renderer!.toJSON());
     assert.equal(rendered.includes("Generate pairing code"), false);
-    assert.ok(rendered.includes("Pairing codes can only be generated on the machine running the gateway"));
+    assert.ok(rendered.includes("Before this browser can pair, generate a code on the machine running the gateway"));
     assert.ok(rendered.includes("zeroclaw gateway get-paircode --new --port 42617"));
     assert.equal(renderer!.root.findAllByType("button").length, 1);
     await act(async () => {
