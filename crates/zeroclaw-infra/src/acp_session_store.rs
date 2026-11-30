@@ -8276,4 +8276,133 @@ mod tests {
         assert_eq!(ca_messages(&store, "b"), b_msgs);
         assert_eq!(ca_children(&store, "b"), b_kids);
     }
+
+    // ---- #11675: `align_retained_entries` against a plain reference ----
+
+    /// Four distinguishable persisted entries: two roles, and one that carries an
+    /// `in` tool-call row with another tool name than a fifth would.
+    fn al_entry(kind: u8) -> StoredEntry {
+        let (role, content) = match kind {
+            0 => ("user", "a"),
+            1 => ("assistant", "a"),
+            _ => ("user", "b"),
+        };
+        let children = match kind {
+            2 => vec![StoredChild {
+                id: 0,
+                tool_call_id: "c".into(),
+                tool_name: "t1".into(),
+                event_kind: "in".into(),
+                created_at: String::new(),
+            }],
+            3 => vec![StoredChild {
+                id: 0,
+                tool_call_id: "c".into(),
+                tool_name: "t2".into(),
+                event_kind: "in".into(),
+                created_at: String::new(),
+            }],
+            _ => Vec::new(),
+        };
+        StoredEntry {
+            message_id: 0,
+            role: role.into(),
+            content: content.into(),
+            created_at: String::new(),
+            children,
+        }
+    }
+
+    /// The rule stated in plain terms, with no failure function: the body of the
+    /// old transcript is searched for the longest run that is a prefix of the body
+    /// of the new one, the earliest run winning a tie.
+    fn al_reference(
+        old: &[StoredEntry],
+        new: &[StoredEntry],
+        old_crumb: bool,
+        new_crumb: bool,
+    ) -> Vec<Option<usize>> {
+        let old_skip = usize::from(old_crumb && !old.is_empty());
+        let new_skip = usize::from(new_crumb && !new.is_empty());
+        let mut sources = vec![None; new.len()];
+        if old_skip == 1 && new_skip == 1 {
+            sources[0] = Some(0);
+        }
+        let (old_body, new_body) = (&old[old_skip..], &new[new_skip..]);
+        let (mut best_len, mut best_start) = (0usize, 0usize);
+        for start in 0..old_body.len() {
+            let mut len = 0;
+            while start + len < old_body.len()
+                && len < new_body.len()
+                && old_body[start + len].same_entry(&new_body[len])
+            {
+                len += 1;
+            }
+            if len > best_len {
+                best_len = len;
+                best_start = start;
+            }
+        }
+        for offset in 0..best_len {
+            sources[new_skip + offset] = Some(old_skip + best_start + offset);
+        }
+        sources
+    }
+
+    #[test]
+    fn align_retained_entries_matches_the_reference_on_every_short_sequence() {
+        // Every sequence of up to 4 entries over a 4-entry alphabet, on both
+        // sides and under all four flag combinations: 341 x 341 x 4 pairs.
+        let mut sequences: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut frontier: Vec<Vec<u8>> = vec![Vec::new()];
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for prefix in &frontier {
+                for kind in 0..4u8 {
+                    let mut sequence = prefix.clone();
+                    sequence.push(kind);
+                    next.push(sequence);
+                }
+            }
+            sequences.extend(next.iter().cloned());
+            frontier = next;
+        }
+        assert_eq!(sequences.len(), 341);
+        let built: Vec<Vec<StoredEntry>> = sequences
+            .iter()
+            .map(|sequence| sequence.iter().map(|kind| al_entry(*kind)).collect())
+            .collect();
+        for (old_kinds, old) in sequences.iter().zip(&built) {
+            for (new_kinds, new) in sequences.iter().zip(&built) {
+                for (old_crumb, new_crumb) in
+                    [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    let got =
+                        AcpSessionStore::align_retained_entries(old, new, old_crumb, new_crumb);
+                    let want = al_reference(old, new, old_crumb, new_crumb);
+                    assert_eq!(
+                        got, want,
+                        "old={old_kinds:?} new={new_kinds:?} old_crumb={old_crumb} new_crumb={new_crumb}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn align_retained_entries_tells_tool_names_apart() {
+        // Same role, text and call id, a different tool name on the `in` row: not
+        // the same entry, so nothing is carried forward.
+        let old = vec![al_entry(2)];
+        let new = vec![al_entry(3)];
+        assert_eq!(
+            AcpSessionStore::align_retained_entries(&old, &new, false, false),
+            vec![None]
+        );
+        let same = vec![al_entry(2)];
+        assert_eq!(
+            AcpSessionStore::align_retained_entries(&old, &same, false, false),
+            vec![Some(0)]
+        );
+    }
 }
