@@ -2255,6 +2255,16 @@ async fn project_task_snapshot(
     task: &TaskRecord,
     recheck: impl AsyncFnOnce() -> Result<Option<TaskRecord>>,
 ) -> Result<Option<GoalStatusProjection>> {
+    Ok(read_task_snapshot_extension(registry, task, recheck)
+        .await?
+        .map(|goal| GoalStatusProjection::from_parts(task, &goal)))
+}
+
+async fn read_task_snapshot_extension(
+    registry: &dyn GoalTaskRegistry,
+    task: &TaskRecord,
+    recheck: impl AsyncFnOnce() -> Result<Option<TaskRecord>>,
+) -> Result<Option<GoalTaskRecord>> {
     let goal = registry.get_goal_task(&task.id).await?;
     // The extension read may overlap a transition or replacement. Suppress
     // superseded snapshots, but report a missing extension for a current task.
@@ -2264,8 +2274,7 @@ async fn project_task_snapshot(
     {
         return Ok(None);
     }
-    let goal = goal.context("Goal task extension is missing")?;
-    Ok(Some(GoalStatusProjection::from_parts(task, &goal)))
+    Ok(Some(goal.context("Goal task extension is missing")?))
 }
 
 fn same_task_snapshot(current: &TaskRecord, original: &TaskRecord) -> bool {
