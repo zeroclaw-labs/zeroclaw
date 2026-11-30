@@ -2,6 +2,9 @@ cli-about = The fastest, smallest AI assistant.
 cli-no-command-provided = No command provided.
 cli-try-quickstart = Try `zeroclaw quickstart` to create your first agent.
 
+cli-tool-file-read-directory = Cannot read a directory as a file. Specify a file path.
+cli-tool-file-read-failed = Failed to read file: {$error}
+
 cli-quickstart-about = Create your first agent end-to-end
 cli-agent-about = Start the AI agent loop
 cli-gateway-about = Manage the gateway server (webhooks, websockets)
@@ -10,7 +13,7 @@ cli-daemon-about = Start the long-running autonomous daemon
 cli-service-about = Manage OS service lifecycle (launchd/systemd user service)
 cli-doctor-about = Run diagnostics for daemon/scheduler/channel freshness
 cli-status-about = Show system status (full details)
-cli-estop-about = Engage, inspect, and resume emergency-stop states
+cli-estop-about = Emergency stop (not enforced: every form of this command refuses to run)
 cli-cron-about = Configure and manage scheduled tasks
 cli-models-about = Manage provider model catalogs
 cli-providers-about = List supported AI providers
@@ -184,6 +187,7 @@ cli-oidc-browser-waiting = Waiting for the browser sign-in to complete...
 cli-oidc-browser-start-failed = could not start sign-in
 cli-auth-list-about = List auth profiles
 cli-auth-status-about = Show auth status with active profile and token expiry info
+cli-auth-usage-about = Show ChatGPT/Codex subscription usage (5-hour and weekly) for an `openai.<alias>` route
 
 cli-memory-list-about = List memory entries with optional filters
 cli-memory-get-about = Get a specific memory entry by key
@@ -191,8 +195,8 @@ cli-memory-stats-about = Show memory backend statistics and health
 cli-memory-clear-about = Clear memories by category, by key, or clear all
 cli-memory-clear-unsupported-backend = memory clear is unsupported for append-only backend '{$backend}'; switch to a deletable backend (sqlite, lucid, or postgres)
 
-cli-estop-status-about = Print current estop status
-cli-estop-resume-about = Resume from an engaged estop level
+cli-estop-status-about = Not enforced: refuses to run
+cli-estop-resume-about = Not enforced: refuses to run
 
 cli-models-refresh-about = Refresh and cache provider models
 cli-models-list-about = List cached models for a provider
@@ -680,7 +684,11 @@ cli-cron-added-oneshot-agent = ✅ Added one-shot agent cron job {$id}
 cli-cron-added-oneshot = ✅ Added one-shot cron job {$id}
 cli-cron-added-interval-agent = ✅ Added interval agent cron job {$id}
 cli-cron-added-interval = ✅ Added interval cron job {$id}
+cli-cron-agent = {"  "}Agent: {$v}
 cli-cron-updated = ✅ Updated cron job {$id}
+cli-cron-owner-empty = Cron job '{$id}': the agent alias cannot be empty
+cli-cron-owner-declarative = Cron job '{$id}': the owning agent of a declarative job is set by [agents.<alias>].cron_jobs in config.toml, not the database. Move the id between agents' cron_jobs lists and restart the daemon.
+cli-cron-update-owner-forbidden = cron_update cannot change a job's owning agent. Ask an operator to reassign it with `zeroclaw cron update <id> --agent <alias>`.
 cli-cron-update-no-field = At least one of --expression, --tz, --command, --name, --allowed-tool, --uses-memory, or a delivery flag (--channel, --to, --thread, --best-effort, --no-best-effort) must be provided
 cli-cron-removed = ✅ Removed cron job {$id}
 cli-cron-paused = ⏸️  Paused cron job {$id}
@@ -1032,7 +1040,7 @@ cli-status-spent-today = {"  "}Spent today:       ${$spent} / ${$limit}
 cli-status-spent-month = {"  "}Spent this month:  ${$spent} / ${$limit}
 cli-status-pricing-unavailable = {"  "}⚠ Pricing unavailable for {$count} model(s) ({$tokens} tokens uncosted): {$models}. Recorded spend is understated and daily/monthly caps CANNOT be enforced for these. Add pricing to the active provider profile or supply a catalog entry.
 cli-status-otp = {"  "}OTP enabled:       {$v}
-cli-status-estop = {"  "}E-stop enabled:    {$v}
+cli-status-estop = {"  "}E-stop enabled:    {$v} (not enforced)
 cli-status-peripherals-enabled = {"  "}Enabled:   {$v}
 cli-status-boards = {"  "}Boards:    {$v}
 cli-status-word-enabled = enabled
@@ -1121,6 +1129,8 @@ cli-config-retired-reason-agent-tunable = agent-inline runtime tunables are no l
 cli-config-retired-reason-summary-model = the deprecated bare model id had no provider identity and was never read; `summary_provider` replaced it (context compression itself is not currently implemented in the runtime)
 cli-config-retired-reason-node-transport = the legacy HMAC node transport was removed
 cli-config-retired-reason-wati = WATI support was removed; migrate to `[channels.whatsapp.<alias>]` using the Cloud API or WhatsApp Web, then revoke the unused WATI API token
+cli-config-retired-reason-irc = the built-in IRC channel moved to the `irc` plugin; run `zeroclaw plugin install irc` and `zeroclaw plugin bind irc --channel-alias <alias>`, set its config and passwords again, and replace `irc.<alias>` with `plugin.<alias>` in agent channels and peer groups
+cli-config-retired-reason-twitch = the built-in Twitch channel moved to the `twitch` plugin; run `zeroclaw plugin install twitch` and `zeroclaw plugin bind twitch --channel-alias <alias> --egress declared`, set its config and OAuth token again, and replace `twitch.<alias>` with `plugin.<alias>` in agent channels and peer groups
 cli-config-retired-reason-twitter = a top-level `[twitter]` section is not read; configure the Twitter channel as `[channels.twitter.<alias>]`
 cli-config-retired-reason-reddit = a top-level `[reddit]` section is not read; configure the Reddit channel as `[channels.reddit.<alias>]`
 cli-config-retired-reason-notion = a `[channels.notion]` table is not read; Notion is configured in the top-level `[notion]` section, whose database poller is the `notion` channel
@@ -1212,6 +1222,7 @@ cli-plugin-update-restart = Restart the daemon so plugin instances it has alread
 cli-plugin-update-failed-exit = {$count} plugin(s) not updated.
 cli-estop-resume-done = Estop resume completed.
 cli-estop-engaged = Estop engaged.
+cli-estop-not-enforced = `zeroclaw estop` is not enforced: no running agent, daemon, or tool reads the estop state file, so engaging it would not stop anything. The estop state was not changed. To halt the agent now, stop the ZeroClaw process itself.
 cli-estop-status = Estop status:
 cli-auth-none = No auth profiles configured.
 cli-auth-active = Active profiles:
@@ -1225,6 +1236,7 @@ cli-desktop-download-at = {"  "}Download it at: {$url}
 cli-config-legend = Legend: 💉 env-overridden  🔒 secret
 cli-config-secret-set = {$path} is set (encrypted secret — value not displayed)
 cli-config-secret-unset = {$path} is not set (encrypted secret)
+cli-config-value-prompt = Enter value for {$path}
 cli-config-updated = {$path} updated.
 cli-config-review-hint = Run `zeroclaw config list` to review, then set required fields.
 cli-config-catalog-unavailable-manual = {"  "}⚠ Catalog for {$provider} is unavailable ({$error}); enter the model ID manually.
@@ -1259,6 +1271,23 @@ cli-auth-refresh-ok = ✓ Token refresh OK (profile {$profile})
 cli-auth-removed = Removed auth profile {$provider}:{$profile}
 cli-auth-not-found = Auth profile not found: {$provider}:{$profile}
 cli-auth-xai-imported = Imported xAI auth profile from {$path}
+cli-auth-gemini-personal-account-warning =
+    ================================================================================
+    WARNING: PERSONAL GOOGLE ACCOUNTS DO NOT WORK WITH THIS LOGIN
+    ================================================================================
+    Google stopped serving Gemini Code Assist to Google AI free, Pro, and Ultra
+    accounts on June 18, 2026, and suspends accounts that use a consumer Google
+    login from third-party tools such as ZeroClaw. Do not sign in with a personal
+    Google account here.
+
+    Continue only with your own Google Cloud OAuth client and an account licensed
+    for Gemini Code Assist Standard or Enterprise.
+
+    For everything else, use one of:
+      - providers.models.gemini.<alias> with an API key
+      - providers.models.antigravity_cli.<alias> with a Gemini API key, Agent
+        Platform, or Gemini Enterprise
+    ================================================================================
 cli-auth-xai-device-code-started = xAI device-code login started.
 cli-auth-oauth-visit = Visit: {$uri}
 cli-auth-oauth-code = Code:  {$code}
@@ -1314,6 +1343,9 @@ cli-channels-build-hint = {"  "}Build from source with `./install.sh --source --
 cli-channels-start-hint = To start channels: zeroclaw channel start
 cli-channels-doctor-hint = To check health:    zeroclaw channel doctor
 cli-channels-configure-hint = To configure:      zeroclaw config set channels.<name>.<field>=<value>
+# Refusal when a cron announcement or one-off send names a channel instance
+# whose `enabled` is false. `table` is the config table (`lark` for Feishu).
+cli-channels-delivery-disabled = [channels.{$table}.{$alias}] is disabled; set enabled = true to deliver
 
 cli-models-set-ok = Default model set to "{ $model }" on { $provider }.
 cli-models-status-current = Default model: { $model } (provider: { $provider })
@@ -1649,6 +1681,7 @@ cli-doctor-degraded-security = SECURITY-CRITICAL config section `{$path}` is inv
 cli-doctor-degraded-section = config section `{$path}` is malformed and was reset to defaults; values in that section are NOT in effect. Run `zeroclaw config migrate` to see the parse error, then repair the file.
 cli-doctor-verifiable-intent-tool-withheld = verifiable_intent.enabled is set, but the vi_verify tool is withheld from the model-visible registry until a credential chain verifier exists. Enabling the section does not enable credential verification on commerce tool calls. The issuance and verification library paths are unaffected.
 cli-doctor-security-audit-disabled-drops-certificate-record = security.audit.enabled=false: certificates are issued and renewed with no audit record. Command execution is not audited either way, because no production path records tool commands. Leave the section enabled to keep the certificate trail, and use an external supervisor or logging wrapper that observes the ZeroClaw process, or OS-level process accounting, if you need a record of what ran.
+cli-doctor-dead-delegate-grants = Delegate grants at {$path} can never run: the agent's risk profile forbids delegation (delegation_policy.mode) or blocks the `delegate` tool (allowed_tools, deny_all_tools or excluded_tools). Allow delegation in that profile or remove the grants.
 sop-approval-deferred-at-capacity = Approval could not resume run {$run_id}: execution slots are full. The gate remains waiting; retry after a slot frees.
 sop-approval-policy-unavailable = Approval failed because the parked SOP step is unavailable: {$reason}. The run remains waiting.
 sop-rpc-decision-invalid-state = Run {$run_id} cannot be resolved in its current state.
@@ -1661,6 +1694,13 @@ sop-rpc-policy-unavailable = The parked SOP policy is unavailable: {$reason}.
 tool-runtime-command-build-failed = Failed to build runtime command: {$error}
 tool-runtime-command-docker-workspace-path = Failed to build runtime command: Failed to canonicalize Docker workspace path {$path}: {$cause}
 tool-runtime-command-docker-allowed-root = Failed to build runtime command: Failed to canonicalize Docker workspace root {$path}: {$cause}
+tool-file-read-error-pattern-not-allowed = Path not allowed by file_read allowed patterns: '{ $path }'
+
+# ── Shell tool failure labels (user-facing ToolComplete.error) ──
+tool-shell-exit-status = exit status { $code }
+tool-shell-killed-by-signal = killed by signal { $signal }
+tool-shell-exited-unsuccessfully = exited unsuccessfully
+tool-shell-failure-with-detail = { $status }: { $detail }
 
 # ── Terminal tool approval ──
 # The ASCII shortcut tokens stay aligned with the Rust-owned response parser.
@@ -1683,6 +1723,7 @@ channel-approval-args-label = Args
 channel-approval-btn-approve = Approve
 channel-approval-btn-deny = Deny
 channel-approval-btn-always = Always
+channel-approval-react-instruction = React ✅ to approve once, 🔁 to allow this tool for the rest of the session, or ❌ to deny.
 channel-approval-tap-instruction = Tap a button below:
 channel-approval-position = Tool call { $index } of { $total }
 channel-approval-reply-instruction-yesno = Reply: "{ $yes_command }", "{ $no_command }", or "{ $always_command }"
@@ -1764,3 +1805,27 @@ turn-repeated-success-advisory = The same tool call returned the same successful
 turn-repeated-failure-recovery = The same tool call failed with the same result repeatedly. Change the approach or explain the blocker. One further identical retry is available before this turn stops.
 turn-repeated-failure-exhausted = The recovery retry failed with the same result, so this turn has stopped. Completed tool results have been preserved. You can retry in a new turn.
 turn-repeated-failure-retry-skipped = Skipped an additional identical call in this recovery batch. Only one recovery retry is available.
+cli-auth-usage-heading = Codex subscription usage (times in UTC)
+cli-auth-usage-window-five-hour = 5-hour
+cli-auth-usage-window-weekly = Weekly
+cli-auth-usage-window = {$window}: {$used}, resets {$reset}
+cli-auth-usage-window-not-reported = {$window}: not reported
+cli-auth-usage-percent = {$percent}% used
+cli-auth-usage-unknown = unknown
+cli-auth-usage-err-unsupported-route = Codex usage supports only a configured native `openai.<alias>` route that uses Codex OAuth with the default endpoint.
+cli-auth-usage-err-auth-store = The local auth profile store could not be read.
+cli-auth-usage-err-profile-not-found = The requested OpenAI Codex auth profile was not found.
+cli-auth-usage-err-no-profile = No OpenAI Codex OAuth profile found; run `zeroclaw auth login --model-provider openai-codex`.
+cli-auth-usage-err-not-oauth = The OpenAI Codex auth profile is not OAuth-based.
+cli-auth-usage-err-access-token-missing = The selected OpenAI Codex OAuth profile has no access token. Run `zeroclaw auth login --model-provider openai-codex` to sign in again.
+cli-auth-usage-err-token-expired = The OpenAI Codex access token is expired. Usage lookup does not refresh tokens; run `zeroclaw auth refresh --model-provider openai-codex` first.
+cli-auth-usage-err-account-missing = The OpenAI Codex auth profile has no account id.
+cli-auth-usage-err-account-mismatch = The OpenAI Codex access token and the stored account id belong to different accounts.
+cli-auth-usage-err-response-account = The usage response belongs to a different account than the requested one.
+cli-auth-usage-err-client = The HTTP client could not be built.
+cli-auth-usage-err-transport = The usage request failed or timed out.
+cli-auth-usage-err-http-status = The usage endpoint returned HTTP {$status}.
+cli-auth-usage-err-body-too-large = The usage response exceeded the size limit.
+cli-auth-usage-err-malformed = The usage response could not be parsed.
+cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
+cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.

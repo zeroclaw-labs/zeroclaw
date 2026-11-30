@@ -24,6 +24,14 @@ ignore = [
     # crate, so the lockfile cannot carry the fix yet. Drop this entry in the
     # rusqlite 0.41 bump; #12320 tracks it.
     { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys 0.38.2 bundles SQLite 3.53.2 (CVE-2026-119375, local, needs a crafted db and -wal pair); the 0.39 fix needs rusqlite 0.41, unreachable while matrix-sdk-sqlite 0.19.1 requires rusqlite 0.40.2; #12320" },
+    # chrono and chrono-tz -- unmaintained, every version affected, and neither
+    # advisory lists a patched release, so no version satisfies this check.
+    # chrono 0.4.45 is a direct dependency of 11 workspace crates and also comes
+    # in through async-imap 0.11.3, cron 0.15.0, oauth2 5.0.0 and chrono-tz.
+    # chrono-tz 0.10.4 is used only by zeroclaw-runtime. A temporary waiver, not
+    # a fix: drop both entries when the replacement tracked in #12505 lands.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, all versions affected, no patched release; direct dependency of 11 workspace crates, also via async-imap, cron, oauth2 and chrono-tz; temporary until the replacement lands, tracked in #12505" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, all versions affected, no patched release; used only by zeroclaw-runtime; temporary until the replacement lands, tracked in #12505" },
 ]
 
 [licenses]
@@ -64,6 +72,13 @@ deny = [
 # newest one currently in the resolved graph; remove skip entries as
 # dependency bumps eliminate the older duplicates. Version-scoping
 # ensures that any future unlisted duplicate version fails CI.
+
+# Patched SMTP libraries use base64 0.23.1; existing HTTP/IMAP consumers
+# still require 0.22.1. Exact duplicate only, no advisory waiver. Remove
+# when 0.22.1 leaves the resolved graph; tracked in #12551.
+[[bans.skip]]
+name = "base64"
+version = "=0.22.1"
 
 [[bans.skip]]
 name = "async-channel"
@@ -302,6 +317,28 @@ version = "=0.60.2"
 [[bans.skip]]
 name = "windows_i686_gnullvm"
 version = "=0.52.6"
+
+# flate2 1.1.11 moves to miniz_oxide 0.9 while png 0.17 and 0.18 still
+# require 0.8.9. cpal 0.18.2 moves to the windows 0.62 line (windows-core
+# 0.62, windows-result 0.4, windows-strings 0.5) while tao, wry and
+# webview2-com still require the 0.61 line. Exact duplicates only, no
+# advisory waiver. Each entry goes away when the older version leaves the
+# resolved graph.
+[[bans.skip]]
+name = "miniz_oxide"
+version = "=0.8.9"
+
+[[bans.skip]]
+name = "windows-core"
+version = "=0.61.2"
+
+[[bans.skip]]
+name = "windows-result"
+version = "=0.3.4"
+
+[[bans.skip]]
+name = "windows-strings"
+version = "=0.4.2"
 
 [sources]
 unknown-registry = "deny"
