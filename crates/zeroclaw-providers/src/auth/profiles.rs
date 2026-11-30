@@ -143,6 +143,38 @@ impl Default for AuthProfilesData {
     }
 }
 
+/// Which secrets may be decoded during a read-only access-token lookup.
+#[derive(Clone, Copy)]
+pub(crate) enum AccessSecretPolicy {
+    AllowExternal,
+    LocalOnly,
+}
+
+impl AccessSecretPolicy {
+    fn decode(self, store: &SecretStore, stored: &str) -> Result<String> {
+        match self {
+            Self::AllowExternal => store.decrypt(stored),
+            Self::LocalOnly => {
+                // Only local ciphertext may enter decrypt(), which also dispatches
+                // external references to `op read`. Never resolve plaintext here.
+                let token = if SecretStore::is_secure_encrypted(stored)
+                    || SecretStore::needs_migration(stored)
+                {
+                    store.decrypt(stored)?
+                } else {
+                    stored.to_owned()
+                };
+                // Also keep a padded or locally encrypted reference out of the bearer header.
+                anyhow::ensure!(
+                    !SecretStore::is_onepassword_ref(token.trim()),
+                    "external access credential is not available locally"
+                );
+                Ok(token)
+            }
+        }
+    }
+}
+
 /// Result of checking the selected profile without decoding other credentials.
 pub(crate) enum OAuthAccessSnapshot {
     NotOAuth,
@@ -185,6 +217,7 @@ impl AuthProfilesStore {
         &self,
         model_provider: &str,
         profile_override: Option<&str>,
+        policy: AccessSecretPolicy,
     ) -> Result<Option<OAuthAccessSnapshot>> {
         let persisted = self.read_persisted_snapshot().await?;
         let Some(profile_id) = super::select_profile_id_from(
@@ -208,9 +241,8 @@ impl AuthProfilesStore {
         let Some(stored_access) = p.access_token.as_deref().filter(|v| !v.trim().is_empty()) else {
             return Ok(Some(OAuthAccessSnapshot::MissingAccessToken));
         };
-        let access_token = self
-            .secret_store
-            .decrypt(stored_access)
+        let access_token = policy
+            .decode(&self.secret_store, stored_access)
             .map_err(|_| anyhow::Error::msg("failed to decode the selected access credential"))?;
         if access_token.trim().is_empty() {
             return Ok(Some(OAuthAccessSnapshot::MissingAccessToken));
@@ -867,7 +899,7 @@ mod tests {
         // A writer holding the lock must not block this read-only path.
         let _lock = store.acquire_lock().await.unwrap();
         let loaded = store
-            .read_oauth_access_only("openai-codex", None)
+            .read_oauth_access_only("openai-codex", None, AccessSecretPolicy::AllowExternal)
             .await
             .unwrap()
             .unwrap();
