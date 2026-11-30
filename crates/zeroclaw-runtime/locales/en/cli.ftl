@@ -1106,6 +1106,8 @@ cli-plugin-egress-invalid-grant-legacy = {$name}: the runtime rejects its egress
 cli-plugin-egress-repair-incomplete = {$name}: after the printed command the runtime would still reject the grant ({$reason}). Fix `plugins.entries.{$key}.egress_allow_private` to match the granted hosts, or remove the carve-out.
 cli-plugin-egress-deployment-rejected = The runtime rejects every plugin egress policy in this deployment ({$reason}), so no plugin's grant can take effect until it is fixed. Check `security.nat64_prefixes` and `plugins.limits.max_connections_per_instance`.
 cli-plugin-install-verify-failed = install failed: '{$name}' does not load against this host: {$error} — rebuild the plugin against this host's WIT (see wit/v0), or override with --no-verify to install anyway.
+cli-plugin-install-package-name-reserved = install failed: '{$package}' will not register: package name '{$name}' is reserved by a built-in tool. Rename the plugin package so it does not use a reserved built-in tool name.
+cli-plugin-install-tool-name-reserved = install failed: '{$package}' will not register: its tool name '{$name}' is reserved by a built-in tool. Declare a different tool name in the plugin.
 cli-plugin-install-verify-bypassed = note: skipping the install-time load check for '{$name}' (--no-verify); if it does not load against this host it will be skipped at startup
 cli-plugin-install-unadmitted-package = install failed: '{$name}' already exists in the plugins directory but is not an installed package, and install never overwrites it. If an interrupted install left it behind, delete it with `zeroclaw plugin remove {$name}`, then install again.
 cli-plugin-remove-unadmitted-package = `zeroclaw plugin remove` left '{$name}' in place: {$reason}. It deletes a directory the host has not loaded only when the directory is empty, or when it holds only what an install writes and admission rejects its own contents rather than its signature; delete '{$name}' by hand if it should go.
@@ -1119,6 +1121,8 @@ cli-config-section-degraded = warning: config section `{$section}` in {$path} is
 cli-config-section-degraded-executable = warning: config section `{$section}` in {$path} is malformed and was reset to defaults for this run. Values in that section are NOT in effect. Use the running executable at `{$executable}` with `config migrate` to see the parse error, then repair the file.
 cli-plugin-list-entry-loads = {$name} v{$version} — {$description} [loads]
 cli-plugin-list-entry-failed = {$name} v{$version} — {$description} [does not load: {$error}]
+cli-plugin-list-entry-package-name-reserved = {$name} v{$version} — {$description} [will not register: package name '{$reserved}' is reserved by a built-in tool]
+cli-plugin-list-entry-tool-name-reserved = {$name} v{$version} — {$description} [will not register: tool name '{$reserved}' is reserved by a built-in tool]
 cli-plugin-list-entry-no-component = {$name} v{$version} — {$description} [no component to load]
 cli-config-migration-assumed-v1 = warning: {$path} has no `schema_version`, so it was read as schema V1 and migrated from there. The V1 migration reshapes sections written for a newer version: provider entries can end up nested one level too deep, and channel sections are merged into a `default` alias. If this file was written for a newer ZeroClaw, add `schema_version` at the top with the version it was written for (restore the `.backup` copy first if `zeroclaw config migrate` already rewrote it).
 cli-config-retired-key-removed = warning: dropped retired config key `{$key}` from {$path}: {$reason}
@@ -1255,6 +1259,12 @@ cli-plugin-info-load-ok = Loads: yes. The component instantiates against this ho
 cli-plugin-info-load-failed =
     Loads: no. {$error}
     Rebuild the plugin against the WIT shipped with this host (see wit/v0) and reinstall it.
+cli-plugin-info-package-name-reserved =
+    Loads: no. The runtime refuses registration before loading the component: package name '{$name}' is reserved by a built-in tool.
+    Rename the plugin package so it does not use a reserved built-in tool name.
+cli-plugin-info-tool-name-reserved =
+    Loads: no. The component instantiates against this host's WIT world, but the runtime will not register it: tool name '{$name}' is reserved by a built-in tool.
+    Declare a different tool name in the plugin.
 cli-plugin-info-load-not-applicable = Loads: not applicable. This is a skill-only plugin, so there is no component to instantiate.
 cli-plugin-info-load-failed-exit = plugin '{$name}' does not load against this host
 cli-plugin-info-load-config-refused =
