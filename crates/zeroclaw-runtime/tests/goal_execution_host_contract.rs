@@ -2932,10 +2932,23 @@ mod supervisor_error_contract {
         replacement: Mutex<Option<String>>,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MissingCompletionPausePoint {
+        ExtensionRead,
+        FailureWrite,
+    }
+
+    struct PauseDuringMissingCompletion {
+        scope: GoalExecutionScope,
+        point: MissingCompletionPausePoint,
+        applied: AtomicBool,
+    }
+
     tokio::task_local! {
         // Scope the injection to the cancel drainer, not the separately
         // spawned worker that also reads the task and extension as it settles.
         static CANCEL_DRAIN_REPLACEMENT: Arc<ReplaceDuringCancelDrain>;
+        static MISSING_COMPLETION_PAUSE: Arc<PauseDuringMissingCompletion>;
     }
 
     struct ProjectionRaceRegistry {
@@ -2944,6 +2957,47 @@ mod supervisor_error_contract {
     }
 
     impl ProjectionRaceRegistry {
+        async fn pause_during_missing_completion(
+            &self,
+            task_id: &str,
+            point: MissingCompletionPausePoint,
+        ) -> anyhow::Result<()> {
+            let Ok(hook) = MISSING_COMPLETION_PAUSE.try_with(Arc::clone) else {
+                return Ok(());
+            };
+            if hook.point != point
+                || hook.scope.task_id() != task_id
+                || hook.applied.swap(true, Ordering::SeqCst)
+            {
+                return Ok(());
+            }
+            let scope = &hook.scope;
+            let running = self
+                .store
+                .current_goal_for_session(scope.session_id())
+                .await?
+                .unwrap();
+            assert_eq!(running.id, task_id);
+            assert_eq!(running.status, TaskStatus::Running);
+            assert_eq!(running.execution_epoch, scope.execution_epoch());
+            assert_eq!(
+                self.store
+                    .pause_session_goal(
+                        task_id,
+                        scope.session_id(),
+                        scope.execution_epoch(),
+                        GoalPauseState {
+                            reason: GoalPauseReason::OperatorPaused,
+                            description: None,
+                            blockers: Vec::new(),
+                        },
+                    )
+                    .await?,
+                GoalTransitionResult::Applied
+            );
+            Ok(())
+        }
+
         async fn replace_during_cancel_drain(
             &self,
             task: &TaskRecord,
@@ -3045,6 +3099,13 @@ mod supervisor_error_contract {
         }
 
         async fn get_goal_task(&self, task_id: &str) -> anyhow::Result<Option<GoalTaskRecord>> {
+            // Within public drain, the first extension read is classification;
+            // the spawned worker cannot inherit this test's task-local hook.
+            self.pause_during_missing_completion(
+                task_id,
+                MissingCompletionPausePoint::ExtensionRead,
+            )
+            .await?;
             self.store.get_goal_task(task_id).await
         }
 
@@ -3086,6 +3147,13 @@ mod supervisor_error_contract {
             status: TaskStatus,
             error: Option<String>,
         ) -> anyhow::Result<GoalTransitionResult> {
+            if status == TaskStatus::Failed {
+                self.pause_during_missing_completion(
+                    task_id,
+                    MissingCompletionPausePoint::FailureWrite,
+                )
+                .await?;
+            }
             self.store
                 .finish_session_goal(task_id, session_id, expected_epoch, status, error)
                 .await
@@ -3962,6 +4030,103 @@ mod supervisor_error_contract {
     }
 
     #[tokio::test]
+    async fn supervisor_duplicate_deferred_resume_is_superseded_after_successor_launch() {
+        let mut fixture = Fixture::new(HeldTurn::Parent, ScriptedFault::ParentError, None).await;
+        fixture.start().await;
+        drop(fixture.pause().await);
+
+        let queue_resume = || async {
+            let zeroclaw_goal::GoalControlAdmission::Queued { response, deferred } = fixture
+                .supervisor
+                .admit_control(
+                    &host_settings(&fixture.config),
+                    matrix_ingress(),
+                    fixture.driver.clone(),
+                    GoalCommand::Resume { response: None },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("both Resume commands must queue against the same paused predecessor");
+            };
+            assert!(matches!(response, GoalResponse::Queued(_)));
+            deferred
+        };
+        let first = queue_resume().await;
+        let second = queue_resume().await;
+        assert_eq!(
+            fixture.intent_states(),
+            vec![("pending".to_owned(), None); 2]
+        );
+        fixture.driver.release.add_permits(1);
+
+        let ready = timeout(Duration::from_secs(1), first.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        let first = ready.commit(&host_settings(&fixture.config)).await.unwrap();
+        assert!(matches!(first.response(), GoalResponse::Resumed(_)));
+        fixture
+            .supervisor
+            .launch_after_response(&fixture.source, &mut first.release())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(1), fixture.driver.entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        let winner = fixture.task().await;
+        assert_eq!(winner.id, fixture.scope.task_id());
+        assert_eq!(winner.status, TaskStatus::Running);
+        assert_eq!(winner.execution_epoch, fixture.scope.execution_epoch() + 2);
+        let winner_scope = GoalExecutionScope::new(
+            winner.id,
+            winner.session_id.unwrap(),
+            winner.execution_epoch,
+        )
+        .unwrap();
+        assert!(fixture.supervisor.owns_scope(&winner_scope).await);
+
+        // The second intent is valid work that lost its binding, not a closed
+        // session. It must reach ordinary commit/audit without draining A's
+        // successor or admitting another execution.
+        let ready = timeout(Duration::from_secs(1), second.wait())
+            .await
+            .unwrap()
+            .expect("a newer worker supersedes the old Resume, not its live session");
+        let second = ready.commit(&host_settings(&fixture.config)).await.unwrap();
+        assert!(matches!(second.response(), GoalResponse::AlreadyActive));
+        assert!(
+            fixture
+                .supervisor
+                .launch_after_response(&fixture.source, &mut second.release())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let current = fixture.task().await;
+        assert_eq!(current.id, winner_scope.task_id());
+        assert_eq!(current.status, TaskStatus::Running);
+        assert_eq!(current.execution_epoch, winner_scope.execution_epoch());
+        assert!(fixture.supervisor.owns_scope(&winner_scope).await);
+        let mut audits = fixture.intent_states();
+        audits.sort();
+        assert_eq!(
+            audits,
+            vec![
+                ("applied".to_owned(), None),
+                ("superseded".to_owned(), Some("binding_changed".to_owned())),
+            ]
+        );
+
+        fixture.driver.release.add_permits(1);
+        let error = fixture.supervisor.drain(&winner_scope).await.unwrap_err();
+        assert!(format!("{error:#}").contains("fixture provider failed"));
+        assert!(!fixture.supervisor.owns_scope(&winner_scope).await);
+    }
+
+    #[tokio::test]
     async fn restart_closes_resume_wait_without_losing_predecessor_custody() {
         let mut fixture = Fixture::new(HeldTurn::Parent, ScriptedFault::ParentError, None).await;
         fixture.start().await;
@@ -4163,6 +4328,133 @@ mod supervisor_error_contract {
         assert_eq!(fixture.task().await.status, TaskStatus::Failed);
         assert_eq!(fixture.reason().await.as_deref(), Some("executor_failed"));
         assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+    }
+
+    async fn assert_missing_completion_is_terminal_after_racing_pause(
+        point: MissingCompletionPausePoint,
+    ) {
+        let mut fixture = Fixture::new_with_registry(
+            HeldTurn::Parent,
+            Some(ScriptedFault::ParentPanic),
+            None,
+            false,
+            |store| {
+                Arc::new(ProjectionRaceRegistry {
+                    store,
+                    resume: Arc::new(ResumeAtProjection::default()),
+                })
+            },
+        )
+        .await;
+        fixture.start().await;
+        let hook = Arc::new(PauseDuringMissingCompletion {
+            scope: fixture.scope.clone(),
+            point,
+            applied: AtomicBool::new(false),
+        });
+        fixture.driver.release.add_permits(1);
+        let error = MISSING_COMPLETION_PAUSE
+            .scope(hook.clone(), fixture.supervisor.drain(&fixture.scope))
+            .await
+            .unwrap_err();
+        assert!(
+            hook.applied.load(Ordering::SeqCst),
+            "Pause hook did not fire"
+        );
+        assert!(format!("{error:#}").contains("stopped without reporting its completion"));
+        let task = fixture.task().await;
+        assert_eq!(task.id, fixture.scope.task_id());
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(task.execution_epoch, fixture.scope.execution_epoch() + 2);
+        assert_eq!(fixture.reason().await.as_deref(), Some("executor_failed"));
+        assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+    }
+
+    #[tokio::test]
+    async fn supervisor_missing_completion_remains_terminal_when_pause_wins_before_extension_read()
+    {
+        assert_missing_completion_is_terminal_after_racing_pause(
+            MissingCompletionPausePoint::ExtensionRead,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_missing_completion_remains_terminal_when_pause_wins_before_failure_write() {
+        assert_missing_completion_is_terminal_after_racing_pause(
+            MissingCompletionPausePoint::FailureWrite,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_pause_then_cancel_settles_old_pending_operation_before_replacement() {
+        let mut fixture = Fixture::new(
+            HeldTurn::Parent,
+            ScriptedFault::ParentPanic,
+            Some(GoalAccountingState::OutcomeUnknown),
+        )
+        .await;
+        fixture.start().await;
+        drop(fixture.pause().await);
+        let mut cancel = fixture
+            .supervisor
+            .submit(
+                &host_settings(&fixture.config),
+                matrix_ingress(),
+                fixture.driver.clone(),
+                GoalCommand::Cancel,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            cancel.response(),
+            GoalResponse::TransitionPending(zeroclaw_goal::GoalPendingAction::Cancel)
+        ));
+        let cancelled = fixture.task().await;
+        assert_eq!(cancelled.id, fixture.scope.task_id());
+        assert_eq!(cancelled.status, TaskStatus::Cancelled);
+        assert_eq!(
+            cancelled.execution_epoch,
+            fixture.scope.execution_epoch() + 2
+        );
+        let pending = fixture.goal().await;
+        assert!(pending.pending_call_id.is_some());
+        assert_eq!(
+            pending.pending_call_epoch,
+            Some(fixture.scope.execution_epoch())
+        );
+
+        fixture.driver.release.add_permits(1);
+        fixture
+            .supervisor
+            .launch_after_response(&fixture.source, &mut cancel)
+            .await
+            .unwrap();
+        let task = fixture.task().await;
+        assert_eq!(task.id, cancelled.id);
+        assert_eq!(task.status, TaskStatus::Cancelled);
+        assert_eq!(task.execution_epoch, cancelled.execution_epoch);
+        let settled = fixture.goal().await;
+        assert_eq!(
+            settled.accounting_state,
+            GoalAccountingState::OutcomeUnknown
+        );
+        assert!(settled.pending_call_id.is_none());
+        assert!(settled.pending_call_epoch.is_none());
+        assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+
+        let mut replacement = fixture.start_replacement().await;
+        assert!(matches!(replacement.response(), GoalResponse::Started(_)));
+        let current = fixture.task().await;
+        assert_ne!(current.id, cancelled.id);
+        assert_eq!(current.status, TaskStatus::Running);
+        assert_eq!(current.execution_epoch, 1);
+        fixture
+            .supervisor
+            .pause_before_launch(&mut replacement, GoalPauseReason::OperatorPaused)
+            .await
+            .unwrap();
     }
 }
 

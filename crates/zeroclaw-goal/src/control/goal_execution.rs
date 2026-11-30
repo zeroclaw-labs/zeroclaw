@@ -1101,11 +1101,13 @@ impl GoalExecutionSupervisor {
         };
         let (finalization, mut completion, checkpoint) = {
             let worker_guard = worker.lock().await;
-            ensure!(
-                worker_guard.task_id == scope.task_id()
-                    && worker_guard.execution_epoch == scope.execution_epoch(),
-                "Goal execution worker epoch is stale"
-            );
+            if worker_guard.task_id != scope.task_id()
+                || worker_guard.execution_epoch != scope.execution_epoch()
+            {
+                // A deferred command can reach the old scope after another
+                // command has drained it and launched its successor.
+                return Ok(None);
+            }
             (
                 Arc::clone(&worker_guard.lifecycle_finalization),
                 worker_guard.completion.clone(),
@@ -1169,18 +1171,29 @@ impl GoalExecutionSupervisor {
                 .await;
             return Ok(None);
         };
-        if current.id != scope.task_id() || !is_fenced_lifecycle_epoch(&current, scope) {
+        let cancelled_after_pause = current.status == TaskStatus::Cancelled
+            && scope.execution_epoch().checked_add(2) == Some(current.execution_epoch);
+        // Pause followed by cancel does not revoke custody of the operation
+        // admitted by this worker. Settlement still uses its exact old epoch.
+        if current.id != scope.task_id()
+            || !(is_fenced_lifecycle_epoch(&current, scope) || cancelled_after_pause)
+        {
             self.remove_worker_if_exact(scope.session_id(), &worker)
                 .await;
             return Ok(None);
         }
         let registry = self.engine.registry.as_ref();
-        let Some(goal) = super::read_task_snapshot_extension(registry, &current, async || {
-            registry.current_goal_for_session(scope.session_id()).await
-        })
-        .await
-        .context("read Goal snapshot while classifying a fenced operation")?
-        else {
+        let Some(goal) = registry.get_goal_task(&current.id).await? else {
+            // Terminal replacement can remove the old extension while this
+            // worker still owns cleanup. A same-task pause, by contrast, must
+            // not discard this worker's completion or accounting evidence.
+            ensure!(
+                registry
+                    .current_goal_for_session(scope.session_id())
+                    .await?
+                    .is_none_or(|task| task.id != current.id),
+                "Goal extension disappeared while classifying a fenced operation"
+            );
             self.remove_worker_if_exact(scope.session_id(), &worker)
                 .await;
             return Ok(None);
@@ -1213,7 +1226,7 @@ impl GoalExecutionSupervisor {
                 }
             }
         }
-        let Some(current) = self
+        let Some(mut current) = self
             .engine
             .registry
             .current_goal_for_session(scope.session_id())
@@ -1231,7 +1244,7 @@ impl GoalExecutionSupervisor {
         let mut classified_epoch = None;
         let pending_operation = goal.pending_call_id.is_some() || goal.pending_call_epoch.is_some();
         let incomplete_accounting = goal.accounting_state != GoalAccountingState::Complete;
-        if matches!(current.status, TaskStatus::Paused | TaskStatus::Running)
+        while matches!(current.status, TaskStatus::Paused | TaskStatus::Running)
             && (pending_operation
                 || incomplete_accounting
                 || accounting_failure
@@ -1263,8 +1276,22 @@ impl GoalExecutionSupervisor {
                     } else {
                         failure_epoch
                     });
+                    break;
                 }
                 GoalTransitionResult::Stale | GoalTransitionResult::Missing => {
+                    if current.status == TaskStatus::Running
+                        && let Some(paused) = registry
+                            .current_goal_for_session(scope.session_id())
+                            .await?
+                        && paused.id == current.id
+                        && paused.status == TaskStatus::Paused
+                        && paused.execution_epoch == current.execution_epoch.saturating_add(1)
+                    {
+                        // A winning pause cannot erase incomplete settlement
+                        // or a missing completion. Reclassify that pause once.
+                        current = paused;
+                        continue;
+                    }
                     self.remove_worker_if_exact(scope.session_id(), &worker)
                         .await;
                     return Ok(None);
