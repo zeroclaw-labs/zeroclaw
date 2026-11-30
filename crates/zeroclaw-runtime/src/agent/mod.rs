@@ -37,8 +37,7 @@ pub use turn::{
 };
 pub use turn::{SteeringAdmission, SteeringAdmit, SteeringInput, SteeringPosture};
 
-/// Tool schemas omit this private argument. The loop clears it before approval
-/// and writes the decision before dispatch.
+/// Whether the runtime supplies the private `approved` argument for this tool.
 pub(crate) fn is_runtime_approved_arg_tool(tool_name: &str) -> bool {
     zeroclaw_api::tool::takes_runtime_approval(tool_name)
 }

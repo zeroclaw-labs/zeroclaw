@@ -1012,9 +1012,6 @@ mod tests {
                 .expect("schema required field should be an array")
                 .contains(&json!("command"))
         );
-        // The runtime-owned `approved` arg is intentionally absent from the
-        // schema: the model must never be told it can self-approve.
-        // `agent::set_runtime_approved_arg` is the only writer on the loop path.
         assert!(schema["properties"].get("approved").is_none());
     }
 
