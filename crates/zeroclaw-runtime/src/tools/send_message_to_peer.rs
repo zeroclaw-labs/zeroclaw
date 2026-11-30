@@ -1273,10 +1273,14 @@ mod tests {
         // `discord.main` must fail the send gate. Looking the bare type
         // up again would wrongly allow the ignored peer through.
         let mut config = Config::default();
+        config
+            .risk_profiles
+            .insert("default".into(), RiskProfileConfig::default());
         config.agents.insert(
             "assistant".to_string(),
             AliasedAgentConfig {
                 channels: vec!["discord.main".into()],
+                risk_profile: "default".into(),
                 ..AliasedAgentConfig::default()
             },
         );
@@ -1299,7 +1303,8 @@ mod tests {
             },
         );
 
-        let tool = SendMessageToPeerTool::new(Arc::new(config), "assistant");
+        let tool =
+            SendMessageToPeerTool::new(Arc::new(config), "assistant").expect("sender policy");
         let result = tool
             .execute(json!({
                 "channel": "discord.main",
