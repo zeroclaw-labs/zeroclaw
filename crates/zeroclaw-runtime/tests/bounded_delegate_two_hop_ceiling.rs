@@ -121,8 +121,8 @@ async fn spawn_stub_provider() -> (SocketAddr, Arc<AsyncMutex<Vec<String>>>) {
 
 /// True when the request's user message is exactly `prompt`, or `prompt` after
 /// the `[CURRENT DATE & TIME: ...]` line that a delegated sub-agent's first
-/// message starts with (#12488). The task after that line must still be
-/// exactly `prompt`.
+/// message starts with. The task after that line must still be exactly
+/// `prompt`.
 fn is_user_prompt(body: &str, prompt: &str) -> bool {
     let parsed: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
     parsed
@@ -131,13 +131,15 @@ fn is_user_prompt(body: &str, prompt: &str) -> bool {
         .is_some_and(|msgs| {
             msgs.iter().any(|m| {
                 m.get("role").and_then(|r| r.as_str()) == Some("user")
-                    && m.get("content").and_then(|c| c.as_str()).is_some_and(|content| {
-                        content == prompt
-                            || content
-                                .strip_prefix("[CURRENT DATE & TIME: ")
-                                .and_then(|rest| rest.split_once("]\n\n"))
-                                .is_some_and(|(_, task)| task == prompt)
-                    })
+                    && m.get("content")
+                        .and_then(|c| c.as_str())
+                        .is_some_and(|content| {
+                            content == prompt
+                                || content
+                                    .strip_prefix("[CURRENT DATE & TIME: ")
+                                    .and_then(|rest| rest.split_once("]\n\n"))
+                                    .is_some_and(|(_, task)| task == prompt)
+                        })
             })
         })
 }
