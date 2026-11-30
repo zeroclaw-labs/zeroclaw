@@ -4,7 +4,7 @@ use super::*;
 
 /// Process-local responsibility for one unlaunched epoch, not lifecycle state.
 /// Only the registry's exact task/session/epoch predicates authorize cleanup.
-pub(super) struct GoalLaunchGuard {
+pub(in crate::control) struct GoalLaunchGuard {
     engine: Arc<GoalExecutionEngine>,
     scope: Option<GoalExecutionScope>,
     failure: bool,
@@ -16,13 +16,12 @@ pub(super) struct GoalLaunchGuard {
 impl GoalLaunchGuard {
     pub(super) fn new(
         engine: Arc<GoalExecutionEngine>,
-        execution: Option<&GoalExecutionRequest>,
         admission: Option<GoalExecutionAdmission>,
         custody: Option<OwnedRwLockReadGuard<()>>,
     ) -> Self {
         Self {
             engine,
-            scope: execution.map(|request| request.scope().clone()),
+            scope: None,
             failure: false,
             pause_reason: GoalPauseReason::ExternalDependency,
             admission,
@@ -30,7 +29,12 @@ impl GoalLaunchGuard {
         }
     }
 
-    pub(super) fn scope(&self) -> Option<&GoalExecutionScope> {
+    /// Arm only for the exact epoch whose admission CAS returned Applied.
+    pub(in crate::control) fn arm(&mut self, scope: GoalExecutionScope) {
+        self.scope = Some(scope);
+    }
+
+    pub(in crate::control) fn scope(&self) -> Option<&GoalExecutionScope> {
         self.scope.as_ref()
     }
 
@@ -60,6 +64,109 @@ impl GoalLaunchGuard {
         self.admission.take();
         self.custody.take();
     }
+
+    pub(super) fn take_unarmed_custody(&mut self) -> Option<OwnedRwLockReadGuard<()>> {
+        if self.scope.is_none() {
+            self.custody.take()
+        } else {
+            None
+        }
+    }
+
+    /// Keep the fallback armed until a durable transition, or a verified
+    /// competing winner, settles this unlaunched epoch.
+    pub(in crate::control) async fn reconcile(&mut self) -> Result<()> {
+        if let Some(scope) = self.scope() {
+            settle_scope(
+                self.engine.registry.as_ref(),
+                scope,
+                self.failure,
+                self.pause_reason,
+            )
+            .await?;
+        }
+        self.scope.take();
+        Ok(())
+    }
+
+    pub(in crate::control) async fn settle_failure(
+        &mut self,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        // Set the classification before awaiting: cancellation must not turn
+        // a known admission failure into a resumable dependency pause.
+        self.failed();
+        match self.reconcile().await {
+            Ok(()) => error,
+            Err(settlement) => {
+                error.context(format!("settle Goal admission failure: {settlement:#}"))
+            }
+        }
+    }
+}
+
+async fn exact_running(
+    registry: &dyn GoalTaskRegistry,
+    scope: &GoalExecutionScope,
+) -> Result<bool> {
+    Ok(registry
+        .current_goal_for_session(scope.session_id())
+        .await?
+        .is_some_and(|task| {
+            task.id == scope.task_id()
+                && task.execution_epoch == scope.execution_epoch()
+                && task.status == TaskStatus::Running
+        }))
+}
+
+async fn settle_scope(
+    registry: &dyn GoalTaskRegistry,
+    scope: &GoalExecutionScope,
+    failure: bool,
+    pause_reason: GoalPauseReason,
+) -> Result<()> {
+    if !exact_running(registry, scope).await? {
+        return Ok(());
+    }
+    // Pause requires advancing the epoch. Only this exact unlaunched
+    // Running scope can fall back to the overflow-safe terminal transition.
+    let saturated = !failure && scope.execution_epoch() == i64::MAX;
+    let transition = if failure || saturated {
+        registry
+            .finish_session_goal(
+                scope.task_id(),
+                scope.session_id(),
+                scope.execution_epoch(),
+                TaskStatus::Failed,
+                Some("executor_start_failed".into()),
+            )
+            .await
+    } else {
+        registry
+            .pause_session_goal(
+                scope.task_id(),
+                scope.session_id(),
+                scope.execution_epoch(),
+                GoalPauseState {
+                    reason: pause_reason,
+                    description: None,
+                    blockers: Vec::new(),
+                },
+            )
+            .await
+    };
+    let transition = if saturated {
+        transition.context("Goal cleanup pause cannot advance a saturated execution epoch")?
+    } else {
+        transition?
+    };
+    if transition != GoalTransitionResult::Applied {
+        ensure!(
+            !exact_running(registry, scope).await?,
+            "Goal unlaunched epoch cleanup lost its execution fence"
+        );
+    }
+    Ok(())
 }
 
 impl Drop for GoalLaunchGuard {
@@ -75,49 +182,8 @@ impl Drop for GoalLaunchGuard {
         zeroclaw_spawn::spawn!(async move {
             // Keep restart admission until this unlaunched epoch is settled.
             // A competing fence is authoritative; never overwrite its winner.
-            let result = async {
-                let current = engine
-                    .registry
-                    .current_goal_for_session(scope.session_id())
-                    .await?;
-                if !current.is_some_and(|task| {
-                    task.id == scope.task_id()
-                        && task.execution_epoch == scope.execution_epoch()
-                        && task.status == TaskStatus::Running
-                }) {
-                    return Ok::<_, anyhow::Error>(());
-                }
-                if failure {
-                    engine
-                        .registry
-                        .finish_session_goal(
-                            scope.task_id(),
-                            scope.session_id(),
-                            scope.execution_epoch(),
-                            TaskStatus::Failed,
-                            Some("executor_start_failed".into()),
-                        )
-                        .await?;
-                } else {
-                    engine
-                        .registry
-                        .pause_session_goal(
-                            scope.task_id(),
-                            scope.session_id(),
-                            scope.execution_epoch(),
-                            GoalPauseState {
-                                reason: pause_reason,
-                                description: None,
-                                blockers: Vec::new(),
-                            },
-                        )
-                        .await?;
-                }
-                // Applied settles our obligation. Stale/Missing means another
-                // exact guarded transition won; neither authorizes a retry.
-                Ok(())
-            }
-            .await;
+            let result =
+                settle_scope(engine.registry.as_ref(), &scope, failure, pause_reason).await;
             if result.is_err() {
                 zeroclaw_log::record!(
                     ERROR,

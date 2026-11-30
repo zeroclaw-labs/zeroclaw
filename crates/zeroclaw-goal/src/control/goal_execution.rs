@@ -35,8 +35,8 @@ use crate::{
 use super::{
     GoalExecutionRequest, GoalExecutionScope, GoalHostSettings, GoalHostSettingsSource,
     GoalIngressContext, GoalParentTurn, GoalResponse, GoalRuntime, GoalRuntimeSubmission,
-    GoalSessionDriver, GoalSessionExecutionLease, GoalSessionLease, GoalTurnBoundary,
-    GoalVerifierAttribution, GoalVerifierTurn, goal_verifier_feedback_message,
+    GoalSessionDriver, GoalSessionExecutionLease, GoalSessionLease, GoalStatusProjection,
+    GoalTurnBoundary, GoalVerifierAttribution, GoalVerifierTurn, goal_verifier_feedback_message,
 };
 
 mod deferred_control;
@@ -45,7 +45,7 @@ pub use deferred_control::{
     GoalControlAbandonReason, GoalControlAdmission, GoalDeferredClosed, GoalDeferredCommit,
     GoalDeferredControl, GoalDeferredReady,
 };
-use launch_guard::GoalLaunchGuard;
+pub(super) use launch_guard::GoalLaunchGuard;
 
 const MAX_VERIFIER_REASON_CHARS: usize = 2_000;
 const MAX_VERIFIER_BLOCKERS: usize = 16;
@@ -81,6 +81,7 @@ pub struct GoalExecutionSubmission {
     /// A replaced predecessor has been fenced durably, but must settle before
     /// the admitted successor can launch.
     predecessor: Option<GoalExecutionScope>,
+    lifecycle_receipt: Option<GoalLifecycleReceipt>,
     /// Retained so the surface can reacquire its command/liveness lease after
     /// waiting for a predecessor, without holding that lease across the wait.
     driver: Arc<dyn GoalSessionDriver>,
@@ -90,6 +91,25 @@ pub struct GoalExecutionSubmission {
     boundary: Option<GoalTurnBoundary>,
     /// Owns cancellation cleanup and restart admission until worker handoff.
     launch_guard: GoalLaunchGuard,
+}
+
+/// Identifies the committed command outcome independently of the worker it fenced.
+struct GoalLifecycleReceipt {
+    task_id: String,
+    session_id: String,
+    status: TaskStatus,
+    execution_epoch: i64,
+}
+
+impl GoalLifecycleReceipt {
+    fn new(projection: GoalStatusProjection, ingress: &GoalIngressContext) -> Self {
+        Self {
+            task_id: projection.task_id,
+            session_id: ingress.session_key().durable_id(),
+            status: projection.status,
+            execution_epoch: projection.execution_epoch,
+        }
+    }
 }
 
 impl std::fmt::Debug for GoalExecutionSubmission {
@@ -525,22 +545,23 @@ impl GoalExecutionSupervisor {
         command: GoalCommand,
         custody: OwnedRwLockReadGuard<()>,
     ) -> Result<GoalExecutionSubmission> {
-        let mut custody = Some(custody);
         let admission = match &self.restart_gate {
             Some(gate) => gate.admit(&command).await?,
             None => None,
         };
+        let mut launch_guard = GoalLaunchGuard::new(self.engine.clone(), admission, Some(custody));
         let retained_driver = Arc::clone(&driver);
         let retained_ingress = ingress.clone();
-        let runtime_submission = if matches!(command, GoalCommand::Resume { .. }) {
+        let check_predecessor = matches!(command, GoalCommand::Resume { .. });
+        let submission = self
+            .engine
+            .runtime
+            .host
+            .submit(settings, ingress, driver, command)
+            .await?;
+        let rejection = if check_predecessor {
             // Authenticate and bind first, then refuse a direct Resume while
             // the exact paused predecessor still belongs to this supervisor.
-            let submission = self
-                .engine
-                .runtime
-                .host
-                .submit(settings, ingress, driver, command)
-                .await?;
             let (rejection, current) = self
                 .engine
                 .runtime
@@ -559,22 +580,20 @@ impl GoalExecutionSupervisor {
             } else {
                 false
             };
-            if let Some(response) = rejection.or(predecessor_owned.then_some(GoalResponse::Stale)) {
-                GoalRuntimeSubmission {
-                    response,
-                    execution: None,
-                    lease: submission.into_admission_lease(),
-                }
-            } else {
-                self.engine
-                    .runtime
-                    .apply_submission(settings, submission)
-                    .await?
+            rejection.or(predecessor_owned.then_some(GoalResponse::Stale))
+        } else {
+            None
+        };
+        let runtime_submission = if let Some(response) = rejection {
+            GoalRuntimeSubmission {
+                response,
+                execution: None,
+                lease: submission.into_admission_lease(),
             }
         } else {
             self.engine
                 .runtime
-                .submit(settings, ingress, driver, command)
+                .apply_submission(settings, submission, Some(&mut launch_guard))
                 .await?
         };
         let previous = self.scope_for_session(&retained_ingress).await?;
@@ -583,9 +602,8 @@ impl GoalExecutionSupervisor {
             previous,
             retained_driver,
             retained_ingress,
-            admission,
             None,
-            &mut custody,
+            launch_guard,
         ))
     }
 
@@ -595,11 +613,10 @@ impl GoalExecutionSupervisor {
         previous: Option<GoalExecutionScope>,
         driver: Arc<dyn GoalSessionDriver>,
         ingress: GoalIngressContext,
-        admission: Option<GoalExecutionAdmission>,
         boundary: Option<GoalTurnBoundary>,
-        custody: &mut Option<OwnedRwLockReadGuard<()>>,
+        mut launch_guard: GoalLaunchGuard,
     ) -> GoalExecutionSubmission {
-        let (mut response, execution, lease) = runtime_submission.into_parts_with_lease();
+        let (response, execution, lease) = runtime_submission.into_parts_with_lease();
 
         let needs_predecessor_drain = execution.is_some()
             || matches!(
@@ -611,29 +628,27 @@ impl GoalExecutionSupervisor {
                     | GoalResponse::Terminal(_)
             );
         let predecessor = needs_predecessor_drain.then_some(previous).flatten();
-        if predecessor.is_some() {
-            response = match response {
-                GoalResponse::Paused(_) | GoalResponse::AlreadyPaused(_) => {
-                    GoalResponse::TransitionPending(super::GoalPendingAction::Pause)
-                }
-                GoalResponse::Cancelled(_) | GoalResponse::AlreadyCancelled(_) => {
-                    GoalResponse::TransitionPending(super::GoalPendingAction::Cancel)
-                }
-                response => response,
-            };
-        }
+        let (response, lifecycle_receipt) = match (predecessor.is_some(), response) {
+            (true, GoalResponse::Paused(projection) | GoalResponse::AlreadyPaused(projection)) => (
+                GoalResponse::TransitionPending(super::GoalPendingAction::Pause),
+                Some(GoalLifecycleReceipt::new(projection, &ingress)),
+            ),
+            (
+                true,
+                GoalResponse::Cancelled(projection) | GoalResponse::AlreadyCancelled(projection),
+            ) => (
+                GoalResponse::TransitionPending(super::GoalPendingAction::Cancel),
+                Some(GoalLifecycleReceipt::new(projection, &ingress)),
+            ),
+            (_, response) => (response, None),
+        };
 
-        let launch_custody = execution.as_ref().and_then(|_| custody.take());
-        let launch_guard = GoalLaunchGuard::new(
-            self.engine.clone(),
-            execution.as_ref(),
-            admission,
-            launch_custody,
-        );
+        drop(launch_guard.take_unarmed_custody());
         GoalExecutionSubmission {
             response,
             execution,
             predecessor,
+            lifecycle_receipt,
             driver,
             ingress,
             _lease: lease,
@@ -661,23 +676,25 @@ impl GoalExecutionSupervisor {
             drop(submission.boundary.take());
 
             if let Some(predecessor) = submission.predecessor.take() {
-                let response = self.drain_lifecycle_fence(&predecessor).await?;
-                if matches!(&submission.response, GoalResponse::TransitionPending(_)) {
-                    return Ok(response);
+                let _ = self.drain_lifecycle_fence(&predecessor).await?;
+                if let Some(receipt) = submission.lifecycle_receipt.take() {
+                    return self
+                        .lifecycle_receipt_response(&submission.ingress, &receipt)
+                        .await;
                 }
             }
 
             let Some(request) = execution else {
                 return Ok(None);
             };
-            let scope = request.scope().clone();
+            let scope = launch_guard.scope().context("Goal launch scope missing")?;
             let lease = match submission.driver.bind(&submission.ingress).await {
                 Ok(lease) => lease,
                 Err(error) => {
                     return Err(error).context("revalidate Goal session before executor launch");
                 }
             };
-            if !self.execution_is_current(&scope).await? {
+            if !self.execution_is_current(scope).await? {
                 return Ok(None);
             }
             if let Err(error) = self.launch(source, request).await {
@@ -690,21 +707,51 @@ impl GoalExecutionSupervisor {
         // Once launch/failure handling is settled, restart may close admission
         // and fence the now-registered worker even if the surface keeps the
         // submission around while finishing its request handler.
-        if result.is_err() {
-            launch_guard.failed();
-            if let Some(scope) = launch_guard.scope() {
-                self.reconcile_launch_failure(scope).await?;
+        match result {
+            Ok(response) => {
+                launch_guard.settled();
+                Ok(response)
             }
+            Err(error) => Err(launch_guard.settle_failure(error).await),
         }
-        launch_guard.settled();
-        result
     }
 
-    async fn reconcile_launch_failure(&self, scope: &GoalExecutionScope) -> Result<()> {
-        if self.execution_is_current(scope).await? {
-            self.engine.fail(scope, "executor_start_failed").await?;
+    async fn lifecycle_receipt_response(
+        &self,
+        ingress: &GoalIngressContext,
+        receipt: &GoalLifecycleReceipt,
+    ) -> Result<Option<GoalResponse>> {
+        let controller = &self.engine.runtime.controller;
+        let Ok(task) = controller.current(ingress, &receipt.session_id).await? else {
+            return Ok(None);
+        };
+        if task.id != receipt.task_id {
+            return Ok(None);
         }
-        Ok(())
+        let render: fn(GoalStatusProjection) -> GoalResponse = match (receipt.status, task.status) {
+            (TaskStatus::Paused, TaskStatus::Paused)
+                if task.execution_epoch == receipt.execution_epoch =>
+            {
+                GoalResponse::Paused
+            }
+            (TaskStatus::Cancelled, TaskStatus::Cancelled)
+                if task.execution_epoch == receipt.execution_epoch =>
+            {
+                GoalResponse::Cancelled
+            }
+            // Settlement can fail an exact Pause even when another drainer
+            // retired the worker. Status still distinguishes it at saturation.
+            (TaskStatus::Paused, TaskStatus::Failed)
+                if task.execution_epoch == receipt.execution_epoch.saturating_add(1) =>
+            {
+                GoalResponse::Terminal
+            }
+            _ => return Ok(None),
+        };
+        Ok(controller
+            .project_current(ingress, &receipt.session_id, &task)
+            .await?
+            .map(render))
     }
 
     /// Pause a newly admitted Goal without running its first model call when

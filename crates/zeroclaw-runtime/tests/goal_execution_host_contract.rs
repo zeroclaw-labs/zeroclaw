@@ -2949,11 +2949,13 @@ mod supervisor_error_contract {
         // spawned worker that also reads the task and extension as it settles.
         static CANCEL_DRAIN_REPLACEMENT: Arc<ReplaceDuringCancelDrain>;
         static MISSING_COMPLETION_PAUSE: Arc<PauseDuringMissingCompletion>;
+        static ADMISSION_PROJECTION_HELD: Arc<Notify>;
     }
 
     struct ProjectionRaceRegistry {
         store: Arc<SqliteTaskStore>,
         resume: Arc<ResumeAtProjection>,
+        admission_cleanup: Option<Arc<Notify>>,
     }
 
     impl ProjectionRaceRegistry {
@@ -3099,6 +3101,12 @@ mod supervisor_error_contract {
         }
 
         async fn get_goal_task(&self, task_id: &str) -> anyhow::Result<Option<GoalTaskRecord>> {
+            if let Ok(entered) = ADMISSION_PROJECTION_HELD.try_with(Arc::clone) {
+                // The Start CAS returned Applied; the first projection read
+                // will not finish until the test drops the submission future.
+                entered.notify_one();
+                return std::future::pending().await;
+            }
             // Within public drain, the first extension read is classification;
             // the spawned worker cannot inherit this test's task-local hook.
             self.pause_during_missing_completion(
@@ -3124,9 +3132,18 @@ mod supervisor_error_contract {
             expected_epoch: i64,
             pause: GoalPauseState,
         ) -> anyhow::Result<GoalTransitionResult> {
-            self.store
+            let admission_cleanup = pause.reason == GoalPauseReason::ExternalDependency;
+            let transition = self
+                .store
                 .pause_session_goal(task_id, session_id, expected_epoch, pause)
-                .await
+                .await?;
+            if admission_cleanup
+                && transition == GoalTransitionResult::Applied
+                && let Some(cleanup) = &self.admission_cleanup
+            {
+                cleanup.notify_one();
+            }
+            Ok(transition)
         }
 
         async fn terminal_reason_for_session_goal(
@@ -3534,6 +3551,71 @@ mod supervisor_error_contract {
         }
     }
 
+    #[tokio::test]
+    async fn supervisor_dropped_start_settles_durable_epoch_while_projection_is_blocked() {
+        let store = Arc::new(SqliteTaskStore::new_in_memory().unwrap());
+        let projection_entered = Arc::new(Notify::new());
+        let cleanup = Arc::new(Notify::new());
+        let runtime = GoalRuntime::new(Arc::new(ProjectionRaceRegistry {
+            store: store.clone(),
+            resume: Arc::new(ResumeAtProjection::default()),
+            admission_cleanup: Some(cleanup.clone()),
+        }));
+        let supervisor = GoalExecutionSupervisor::new(Arc::new(
+            runtime.execution_engine(Arc::new(ScriptedAccountingFactory)),
+        ));
+        let config = valid_goal_config(true);
+        let settings = host_settings(&config);
+        let ingress = matrix_ingress();
+        let session_id = ingress.session_key().durable_id();
+        let driver = recording_driver(&ingress);
+        let mut submit = Box::pin(ADMISSION_PROJECTION_HELD.scope(
+            projection_entered.clone(),
+            supervisor.submit(
+                &settings,
+                ingress,
+                driver.clone(),
+                GoalCommand::Start {
+                    budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
+                    objective: "finish the bounded task".into(),
+                },
+            ),
+        ));
+        timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                result = &mut submit => panic!("submission escaped the projection gate: {result:?}"),
+                () = projection_entered.notified() => {},
+            }
+        })
+        .await
+        .expect("supervised Start never entered its post-commit projection");
+        let admitted = store
+            .current_goal_for_session(&session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.status, TaskStatus::Running);
+        assert_eq!(admitted.execution_epoch, 1);
+
+        drop(submit);
+        timeout(Duration::from_secs(1), cleanup.notified())
+            .await
+            .expect("dropping the projection future must settle the admitted epoch");
+        let settled = store
+            .current_goal_for_session(&session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let goal = store.get_goal_task(&admitted.id).await.unwrap().unwrap();
+        assert_eq!(settled.id, admitted.id);
+        assert_eq!(settled.status, TaskStatus::Paused);
+        assert_eq!(settled.execution_epoch, admitted.execution_epoch + 1);
+        assert_eq!(goal.pause_reason, Some(GoalPauseReason::ExternalDependency));
+        assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+        assert!(goal.pending_call_id.is_none());
+        assert_eq!(driver.execution_acquires.load(Ordering::SeqCst), 0);
+    }
+
     async fn fenced_pause_projection(
         resume_between_reads: bool,
     ) -> (Fixture, Option<GoalResponse>) {
@@ -3543,6 +3625,7 @@ mod supervisor_error_contract {
                 Arc::new(ProjectionRaceRegistry {
                     store,
                     resume: Arc::clone(&resume),
+                    admission_cleanup: None,
                 })
             })
             .await;
@@ -3607,6 +3690,7 @@ mod supervisor_error_contract {
                 Arc::new(ProjectionRaceRegistry {
                     store,
                     resume: Arc::new(ResumeAtProjection::default()),
+                    admission_cleanup: None,
                 })
             },
         )
@@ -4321,13 +4405,30 @@ mod supervisor_error_contract {
     async fn supervisor_missing_completion_is_terminal_even_after_operator_pause() {
         let mut fixture = Fixture::new(HeldTurn::Parent, ScriptedFault::ParentPanic, None).await;
         fixture.start().await;
-        let _pause = fixture.pause().await;
+        let mut pause = fixture.pause().await;
         fixture.driver.release.add_permits(1);
         let error = fixture.supervisor.drain(&fixture.scope).await.unwrap_err();
         assert!(format!("{error:#}").contains("stopped without reporting its completion"));
-        assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+        let failed = fixture.task().await;
+        assert_eq!(failed.status, TaskStatus::Failed);
         assert_eq!(fixture.reason().await.as_deref(), Some("executor_failed"));
         assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+
+        let follow_up = fixture
+            .supervisor
+            .launch_after_response(&fixture.source, &mut pause)
+            .await
+            .unwrap();
+        let Some(GoalResponse::Terminal(projection)) = follow_up else {
+            panic!("the pending Pause must report its exact failure after drain: {follow_up:?}");
+        };
+        assert_eq!(projection.task_id, fixture.scope.task_id());
+        assert_eq!(projection.status, TaskStatus::Failed);
+        assert_eq!(projection.execution_epoch, failed.execution_epoch);
+        assert_eq!(
+            projection.execution_epoch,
+            fixture.scope.execution_epoch() + 2
+        );
     }
 
     async fn assert_missing_completion_is_terminal_after_racing_pause(
@@ -4342,6 +4443,7 @@ mod supervisor_error_contract {
                 Arc::new(ProjectionRaceRegistry {
                     store,
                     resume: Arc::new(ResumeAtProjection::default()),
+                    admission_cleanup: None,
                 })
             },
         )
@@ -4396,7 +4498,18 @@ mod supervisor_error_contract {
         )
         .await;
         fixture.start().await;
-        drop(fixture.pause().await);
+        let mut pause = fixture.pause().await;
+        let pause_handoff = fixture
+            .supervisor
+            .launch_after_response(&fixture.source, &mut pause);
+        tokio::pin!(pause_handoff);
+        // Begin the Pause handoff to release its command lease, but keep its
+        // follow-up pending while the admitted parent operation is held.
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(pause_handoff.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
         let mut cancel = fixture
             .supervisor
             .submit(
@@ -4426,11 +4539,28 @@ mod supervisor_error_contract {
         );
 
         fixture.driver.release.add_permits(1);
-        fixture
-            .supervisor
-            .launch_after_response(&fixture.source, &mut cancel)
-            .await
-            .unwrap();
+        let (pause_follow_up, cancel_follow_up) = tokio::join!(
+            pause_handoff,
+            fixture
+                .supervisor
+                .launch_after_response(&fixture.source, &mut cancel),
+        );
+        let pause_follow_up = pause_follow_up.unwrap();
+        assert!(
+            pause_follow_up.is_none(),
+            "the superseded Pause must not report the winning Cancel: {pause_follow_up:?}"
+        );
+        let cancel_follow_up = cancel_follow_up.unwrap();
+        let Some(GoalResponse::Cancelled(projection)) = cancel_follow_up else {
+            panic!("the winning Cancel must report its exact outcome: {cancel_follow_up:?}");
+        };
+        assert_eq!(projection.task_id, cancelled.id);
+        assert_eq!(projection.status, TaskStatus::Cancelled);
+        assert_eq!(projection.execution_epoch, cancelled.execution_epoch);
+        assert_eq!(
+            projection.accounting_state,
+            GoalAccountingState::OutcomeUnknown
+        );
         let task = fixture.task().await;
         assert_eq!(task.id, cancelled.id);
         assert_eq!(task.status, TaskStatus::Cancelled);

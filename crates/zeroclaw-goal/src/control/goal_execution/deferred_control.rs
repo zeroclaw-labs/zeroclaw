@@ -249,8 +249,7 @@ impl GoalExecutionSupervisor {
                 driver,
                 ingress,
                 None,
-                None,
-                &mut custody,
+                GoalLaunchGuard::new(self.engine.clone(), None, None),
             )));
         }
 
@@ -349,19 +348,20 @@ impl GoalExecutionSupervisor {
                     .map(|commit| GoalControlAdmission::Direct(commit.into_direct()));
             }
             let previous = self.scope_for_session(&ingress).await?;
+            let mut launch_guard =
+                GoalLaunchGuard::new(self.engine.clone(), intake_admission, custody.take());
             let result = self
                 .engine
                 .runtime
-                .apply_submission(settings, submission)
+                .apply_submission(settings, submission, Some(&mut launch_guard))
                 .await?;
             return Ok(GoalControlAdmission::Direct(self.execution_submission(
                 result,
                 previous,
                 driver,
                 ingress,
-                intake_admission,
                 Some(boundary),
-                &mut custody,
+                launch_guard,
             )));
         }
 
@@ -755,6 +755,11 @@ impl GoalDeferredReady {
             .scope_for_session(&control.ingress)
             .await?;
         let needs_audit = response.is_none();
+        let mut launch_guard = GoalLaunchGuard::new(
+            control.supervisor.engine.clone(),
+            admission,
+            control.custody.take(),
+        );
         let runtime_submission = if let Some(response) = response {
             GoalRuntimeSubmission {
                 response,
@@ -772,6 +777,7 @@ impl GoalDeferredReady {
                     control.driver.clone(),
                     command,
                     lease,
+                    &mut launch_guard,
                 )
                 .await?
         };
@@ -782,15 +788,17 @@ impl GoalDeferredReady {
                 | GoalResponse::Paused(_)
                 | GoalResponse::BudgetUpdated(_)
         );
+        // Non-launching deferred controls retain their original custody until
+        // the deferred commit is released. Only the armed guard transfers it.
+        control.custody = launch_guard.take_unarmed_custody();
         // Own the durable admission before audit persistence can suspend.
         let mut submission = control.supervisor.execution_submission(
             runtime_submission,
             previous,
             control.driver.clone(),
             control.ingress.clone(),
-            admission,
             None,
-            &mut control.custody,
+            launch_guard,
         );
         if needs_audit {
             let settlement = if applied {
@@ -805,16 +813,10 @@ impl GoalDeferredReady {
                 // audit error must not drop its only launch request and leave
                 // Running behind without an owner. Use the existing launch
                 // failure reconciliation; never admit model work on this path.
-                submission.launch_guard.failed();
-                if let Some(scope) = submission.launch_guard.scope() {
-                    control
-                        .supervisor
-                        .reconcile_launch_failure(scope)
-                        .await
-                        .context("reconcile unlaunched Goal after control audit failure")?;
-                }
-                submission.launch_guard.settled();
-                return Err(error).context("persist Goal control transition audit");
+                return Err(submission
+                    .launch_guard
+                    .settle_failure(error.context("persist Goal control transition audit"))
+                    .await);
             }
         }
         Ok(GoalDeferredCommit {

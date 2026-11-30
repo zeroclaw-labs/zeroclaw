@@ -32,6 +32,7 @@ use zeroclaw_config::goal::GoalDefaultBudget;
 
 mod deferred;
 mod goal_execution;
+use goal_execution::GoalLaunchGuard;
 
 pub use deferred::{GoalControlClass, GoalQueuedControl, GoalTurnBoundary, classify_goal_control};
 
@@ -949,7 +950,7 @@ impl GoalRuntime {
         command: GoalCommand,
     ) -> Result<GoalRuntimeSubmission> {
         let submission = self.host.submit(settings, ingress, driver, command).await?;
-        self.apply_submission(settings, submission).await
+        self.apply_submission(settings, submission, None).await
     }
 
     async fn submit_bound(
@@ -959,37 +960,54 @@ impl GoalRuntime {
         driver: Arc<dyn GoalSessionDriver>,
         command: GoalCommand,
         lease: GoalSessionLease,
+        launch_guard: &mut GoalLaunchGuard,
     ) -> Result<GoalRuntimeSubmission> {
         let submission = self
             .host
             .submit_bound(settings, ingress, driver, command, lease)?;
-        self.apply_submission(settings, submission).await
+        self.apply_submission(settings, submission, Some(launch_guard))
+            .await
     }
 
     async fn apply_submission(
         &self,
         settings: &GoalHostSettings<'_>,
         submission: GoalSubmission,
+        mut launch_guard: Option<&mut GoalLaunchGuard>,
     ) -> Result<GoalRuntimeSubmission> {
         let resume_response = match submission.command() {
             GoalCommand::Resume { response } => response.clone(),
             _ => None,
         };
-        let response = self.controller.submit(settings, &submission).await?;
+        let response = self
+            .controller
+            .submit_with_launch_guard(settings, &submission, launch_guard.as_deref_mut())
+            .await?;
         let (execution, lease) = match &response {
             GoalResponse::Started(projection) | GoalResponse::Resumed(projection) => (
                 Some(GoalExecutionRequest {
-                    scope: GoalExecutionScope::new(
-                        projection.task_id.clone(),
-                        submission.ingress().session_key().durable_id(),
-                        projection.execution_epoch,
-                    )?,
+                    scope: match launch_guard {
+                        Some(guard) => guard.scope().context("Goal launch scope missing")?.clone(),
+                        None => GoalExecutionScope::new(
+                            projection.task_id.clone(),
+                            submission.ingress().session_key().durable_id(),
+                            projection.execution_epoch,
+                        )?,
+                    },
                     submission,
                     resume_response,
                 }),
                 None,
             ),
-            _ => (None, submission.into_admission_lease()),
+            _ => {
+                // A superseded projection must not abandon an armed epoch.
+                if let Some(guard) = launch_guard
+                    && guard.scope().is_some()
+                {
+                    guard.reconcile().await?;
+                }
+                (None, submission.into_admission_lease())
+            }
         };
         Ok(GoalRuntimeSubmission {
             response,
@@ -1379,6 +1397,16 @@ impl GoalController {
         settings: &GoalHostSettings<'_>,
         submission: &GoalSubmission,
     ) -> Result<GoalResponse> {
+        self.submit_with_launch_guard(settings, submission, None)
+            .await
+    }
+
+    async fn submit_with_launch_guard(
+        &self,
+        settings: &GoalHostSettings<'_>,
+        submission: &GoalSubmission,
+        launch_guard: Option<&mut GoalLaunchGuard>,
+    ) -> Result<GoalResponse> {
         if !settings.enabled() {
             return Ok(GoalResponse::Disabled);
         }
@@ -1391,8 +1419,14 @@ impl GoalController {
         match submission.command() {
             GoalCommand::Help => Ok(GoalResponse::Help),
             GoalCommand::Start { budget, objective } => {
-                self.start(settings, submission.ingress(), *budget, objective)
-                    .await
+                self.start(
+                    settings,
+                    submission.ingress(),
+                    *budget,
+                    objective,
+                    launch_guard,
+                )
+                .await
             }
             GoalCommand::Status => self.status(submission.ingress(), false).await,
             GoalCommand::Budget => self.status(submission.ingress(), true).await,
@@ -1400,7 +1434,10 @@ impl GoalController {
                 self.set_budget(submission.ingress(), *selection).await
             }
             GoalCommand::Pause { .. } => self.pause(submission.ingress()).await,
-            GoalCommand::Resume { .. } => self.resume(settings, submission.ingress()).await,
+            GoalCommand::Resume { .. } => {
+                self.resume(settings, submission.ingress(), launch_guard)
+                    .await
+            }
             GoalCommand::Cancel => self.cancel(submission.ingress()).await,
         }
     }
@@ -1426,6 +1463,7 @@ impl GoalController {
         ingress: &GoalIngressContext,
         selection: GoalBudgetSelection,
         objective: &str,
+        launch_guard: Option<&mut GoalLaunchGuard>,
     ) -> Result<GoalResponse> {
         settings.require_execution_admissible()?;
         validate_goal_objective(objective).map_err(|error| Error::msg(format!("{error:?}")))?;
@@ -1434,6 +1472,11 @@ impl GoalController {
         };
         let session_id = ingress.session_key().durable_id();
         let task_id = Uuid::new_v4().to_string();
+        let launch = launch_guard
+            .map(|guard| {
+                Ok::<_, Error>((guard, GoalExecutionScope::new(&task_id, &session_id, 1)?))
+            })
+            .transpose()?;
         let task = TaskRecord {
             id: task_id.clone(),
             kind: TaskKind::Goal,
@@ -1467,12 +1510,17 @@ impl GoalController {
             .await?
         {
             GoalTransitionResult::Applied => {
+                let launch_guard = launch.map(|(guard, scope)| {
+                    guard.arm(scope);
+                    guard
+                });
                 self.admitted_projection_response(
                     ingress,
                     &session_id,
                     &task_id,
                     1,
                     GoalResponse::Started,
+                    launch_guard,
                 )
                 .await
             }
@@ -1628,6 +1676,7 @@ impl GoalController {
         &self,
         settings: &GoalHostSettings<'_>,
         ingress: &GoalIngressContext,
+        launch_guard: Option<&mut GoalLaunchGuard>,
     ) -> Result<GoalResponse> {
         settings.require_execution_admissible()?;
         let session_id = ingress.session_key().durable_id();
@@ -1648,6 +1697,15 @@ impl GoalController {
         if task.status != TaskStatus::Paused {
             return Ok(GoalResponse::AlreadyActive);
         }
+        let execution_epoch = task.execution_epoch.saturating_add(1);
+        let launch = launch_guard
+            .map(|guard| {
+                Ok::<_, Error>((
+                    guard,
+                    GoalExecutionScope::new(&task.id, &session_id, execution_epoch)?,
+                ))
+            })
+            .transpose()?;
         match self
             .registry
             .resume_session_goal(
@@ -1660,12 +1718,17 @@ impl GoalController {
             .await?
         {
             GoalTransitionResult::Applied => {
+                let launch_guard = launch.map(|(guard, scope)| {
+                    guard.arm(scope);
+                    guard
+                });
                 self.admitted_projection_response(
                     ingress,
                     &session_id,
                     &task.id,
-                    task.execution_epoch.saturating_add(1),
+                    execution_epoch,
                     GoalResponse::Resumed,
+                    launch_guard,
                 )
                 .await
             }
@@ -1802,6 +1865,7 @@ impl GoalController {
         task_id: &str,
         execution_epoch: i64,
         response: impl FnOnce(GoalStatusProjection) -> GoalResponse,
+        launch_guard: Option<&mut GoalLaunchGuard>,
     ) -> Result<GoalResponse> {
         // The projection supplies the execution handoff for this epoch.
         // A budget update within the same epoch changes live limits but
@@ -1819,6 +1883,9 @@ impl GoalController {
         {
             Ok(response) => Ok(response),
             Err(error) => {
+                if let Some(guard) = launch_guard {
+                    return Err(guard.settle_failure(error).await);
+                }
                 // Admission committed, but no request can reach the executor
                 // without its projection. Settle only the admitted epoch;
                 // another transition's winner remains authoritative.
