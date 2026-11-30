@@ -24,6 +24,7 @@ use zeroclaw_config::live::{ConfigRevision, LiveConfigHandle};
 mod cli;
 mod format;
 mod ingress;
+mod live_text;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
@@ -75,6 +76,7 @@ struct Inner {
     writer: Mutex<Option<mpsc::Sender<Value>>>,
     pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     drafts: Mutex<HashMap<String, VoiceDraft>>,
+    native_live: Mutex<HashMap<String, Arc<tokio::sync::Mutex<live_text::LiveText>>>>,
     recognition: Mutex<HashMap<String, CallRecognition>>,
     /// Creates the unfinished spoken turn from completed STT chunks. It is
     /// neither durable chat history nor a policy snapshot; only the assembled
@@ -167,6 +169,7 @@ impl SimplexChannel {
                 writer: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
                 drafts: Mutex::new(HashMap::new()),
+                native_live: Mutex::new(HashMap::new()),
                 recognition: Mutex::new(HashMap::new()),
                 transcripts: Mutex::new(HashMap::new()),
                 call_transcriptions: Mutex::new(HashMap::new()),
@@ -265,7 +268,78 @@ impl SimplexChannel {
     async fn request(&self, value: Value) -> Result<()> {
         self.request_reply(value).await.map(|_| ())
     }
+    async fn native_live_request(&self, request: &Value) -> Result<Value> {
+        let id = request["draft"]
+            .as_str()
+            .context("simplex_live_id_missing")?;
+        let contact = request["contact"]
+            .as_str()
+            .context("simplex_contact_missing")?;
+        let kind = request["type"]
+            .as_str()
+            .context("simplex_live_command_missing")?;
+        let state = {
+            let mut drafts = self.inner.native_live.lock();
+            if kind == "live_start" {
+                ensure!(
+                    self.allowed(contact, false),
+                    "simplex_contact_not_authorized"
+                );
+                ensure!(
+                    drafts.len() < 32 && !drafts.contains_key(id),
+                    "simplex_live_draft_limit"
+                );
+                drafts.insert(
+                    id.to_owned(),
+                    Arc::new(tokio::sync::Mutex::new(live_text::LiveText::new(
+                        contact.to_owned(),
+                    ))),
+                );
+            }
+            drafts
+                .get(id)
+                .cloned()
+                .context("simplex_live_scope_missing")?
+        };
+        let result = async {
+            let settings = self
+                .inner
+                .config
+                .read()
+                .channels
+                .simplex
+                .get(&self.inner.alias)
+                .cloned()
+                .context("simplex_alias_missing")?;
+            let mut state = state.lock().await;
+            let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
+            state.apply(self, &mut cli, request).await
+        }
+        .await;
+        if (kind == "live_start" && result.is_err())
+            || kind == "live_finish"
+            || kind == "live_cancel" && result.is_ok()
+        {
+            self.inner.native_live.lock().remove(id);
+        }
+        result.map(|()| Value::Null)
+    }
     async fn request_reply(&self, mut value: Value) -> Result<Value> {
+        if self.uses_native_text()
+            && matches!(
+                value["type"].as_str(),
+                Some(
+                    "live_start"
+                        | "live_update"
+                        | "live_status"
+                        | "live_flush"
+                        | "live_finish"
+                        | "live_cancel"
+                )
+            )
+        {
+            return self.native_live_request(&value).await;
+        }
         let id = uuid::Uuid::new_v4().to_string();
         value["id"] = json!(id);
         let writer = self.inner.writer.lock().clone();
@@ -546,7 +620,11 @@ impl SimplexChannel {
             false
         };
         let mut voice = None;
-        if !is_call && !suppress_voice && self.wants_note(recipient, force_voice) {
+        if !self.uses_native_text()
+            && !is_call
+            && !suppress_voice
+            && self.wants_note(recipient, force_voice)
+        {
             let prepared = draft.as_mut().and_then(|d| d.note.take());
             let result = async {
                 let note = match prepared {
@@ -1395,7 +1473,7 @@ impl Channel for SimplexChannel {
         }
     }
     fn supports_draft_updates(&self) -> bool {
-        !self.uses_native_text()
+        true
     }
     fn is_direct_message(&self, message: &ChannelMessage) -> bool {
         message.channel == "simplex"
@@ -1612,9 +1690,6 @@ impl Channel for SimplexChannel {
         Ok(())
     }
     async fn send_draft(&self, message: &SendMessage) -> Result<Option<String>> {
-        if self.uses_native_text() {
-            return Ok(None);
-        }
         ensure!(
             self.allowed(&message.recipient, false),
             "simplex_contact_not_authorized"
@@ -1629,7 +1704,7 @@ impl Channel for SimplexChannel {
         );
         // The bridge owns physical item IDs. This reference is created only
         // after its live-start ACK; every subsequent effect rechecks live config.
-        let connected = self.inner.writer.lock().is_some();
+        let connected = self.uses_native_text() || self.inner.writer.lock().is_some();
         if connected {
             self.request(json!({"type":"live_start","contact":message.recipient,
                 "draft":id,"text":simplex_progress("processing")}))
@@ -1768,6 +1843,9 @@ impl Channel for SimplexChannel {
         text: &str,
         force_voice: bool,
     ) -> Result<()> {
+        if self.uses_native_text() {
+            return Ok(());
+        }
         ensure!(
             self.allowed(recipient, false),
             "simplex_contact_not_authorized"
@@ -1794,7 +1872,7 @@ impl Channel for SimplexChannel {
         Ok(())
     }
     fn supports_voice_draft_finalization(&self) -> bool {
-        true
+        !self.uses_native_text()
     }
     async fn finalize_draft_with_modality(
         &self,
@@ -2300,6 +2378,73 @@ mod tests {
             assert!(rx.try_recv().is_err());
             cancel.cancel();
             listening.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_live_reply_keeps_one_cli_item() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (channel, live) = fixture();
+        let mut config = live.snapshot();
+        let settings = config.channels.simplex.get_mut("personal").unwrap();
+        settings.calls_enabled = false;
+        settings.bridge_command.clear();
+        settings.websocket_url = format!("ws://{}", socket.local_addr().unwrap());
+        live.publish(live.next_revision().unwrap(), config).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let server = zeroclaw_spawn::spawn!(async move {
+                for (prefix, response) in [
+                    (
+                        "/_send @17 live=on json ",
+                        json!({"type":"newChatItems","chatItems":[{
+                            "chatInfo":{"type":"direct","contact":{"contactId":17}},
+                            "chatItem":{"chatDir":{"type":"directSnd"},"meta":{"itemId":77}}
+                        }]}),
+                    ),
+                    (
+                        "/_update item @17 77 live=on json ",
+                        json!({"type":"chatItemUpdated"}),
+                    ),
+                    (
+                        "/_update item @17 77 json ",
+                        json!({"type":"chatItemUpdated"}),
+                    ),
+                ] {
+                    let (stream, _) = socket.accept().await.unwrap();
+                    let mut cli = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    let frame = cli.next().await.unwrap().unwrap();
+                    let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    assert!(frame["cmd"].as_str().unwrap().starts_with(prefix));
+                    cli.send(Message::Text(
+                        json!({
+                            "corrId":frame["corrId"],"resp":response
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+            });
+            let id = channel
+                .send_draft(&SendMessage::new("", "17"))
+                .await
+                .unwrap()
+                .unwrap();
+            channel
+                .request(json!({"type":"live_update","draft":id,"contact":"17","text":"Preview"}))
+                .await
+                .unwrap();
+            channel
+                .finalize_draft("17", &id, "Final", true)
+                .await
+                .unwrap();
+            assert!(channel.inner.native_live.lock().is_empty());
+            server.await.unwrap();
         })
         .await
         .unwrap();
