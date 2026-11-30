@@ -18,6 +18,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use zeroclaw_api::tool::ToolSpec;
 
+pub mod usage;
+
 const DEFAULT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const DEFAULT_CODEX_INSTRUCTIONS: &str =
     "You are ZeroClaw, a concise and helpful coding assistant.";
@@ -50,7 +52,8 @@ pub struct OpenAiCodexModelProvider {
 struct ResponsesRequest {
     model: String,
     input: Vec<Value>,
-    instructions: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
     store: bool,
     stream: bool,
     text: ResponsesTextOptions,
@@ -167,26 +170,28 @@ fn default_zeroclaw_dir() -> PathBuf {
     )
 }
 
-fn build_responses_url(base_or_endpoint: &str) -> anyhow::Result<String> {
+/// Why an endpoint override was rejected. Carries no part of the input, so it
+/// is safe to surface from paths that must not echo configured URLs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponsesUrlError {
+    Empty,
+    InvalidUrl,
+    UnsupportedScheme,
+}
+
+/// Normalize an endpoint override into a responses URL without logging or
+/// echoing the input.
+pub(crate) fn normalize_responses_url(base_or_endpoint: &str) -> Result<String, ResponsesUrlError> {
     let candidate = base_or_endpoint.trim();
     if candidate.is_empty() {
-        anyhow::bail!("OpenAI Codex endpoint override cannot be empty");
+        return Err(ResponsesUrlError::Empty);
     }
 
-    let mut parsed = reqwest::Url::parse(candidate).map_err(|_| {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
-                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                .with_attrs(::serde_json::json!({"candidate": candidate})),
-            "openai_codex: endpoint override is not a valid URL"
-        );
-        anyhow::Error::msg("OpenAI Codex endpoint override must be a valid URL")
-    })?;
+    let mut parsed = reqwest::Url::parse(candidate).map_err(|_| ResponsesUrlError::InvalidUrl)?;
 
     match parsed.scheme() {
         "http" | "https" => {}
-        _ => anyhow::bail!("OpenAI Codex endpoint override must use http:// or https://"),
+        _ => return Err(ResponsesUrlError::UnsupportedScheme),
     }
 
     let path = parsed.path().trim_end_matches('/');
@@ -203,6 +208,27 @@ fn build_responses_url(base_or_endpoint: &str) -> anyhow::Result<String> {
     parsed.set_fragment(None);
 
     Ok(parsed.to_string())
+}
+
+fn build_responses_url(base_or_endpoint: &str) -> anyhow::Result<String> {
+    normalize_responses_url(base_or_endpoint).map_err(|err| match err {
+        ResponsesUrlError::Empty => {
+            anyhow::Error::msg("OpenAI Codex endpoint override cannot be empty")
+        }
+        ResponsesUrlError::InvalidUrl => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"candidate": base_or_endpoint.trim()})),
+                "openai_codex: endpoint override is not a valid URL"
+            );
+            anyhow::Error::msg("OpenAI Codex endpoint override must be a valid URL")
+        }
+        ResponsesUrlError::UnsupportedScheme => {
+            anyhow::Error::msg("OpenAI Codex endpoint override must use http:// or https://")
+        }
+    })
 }
 
 fn resolve_responses_url(options: &ModelProviderRuntimeOptions) -> anyhow::Result<String> {
@@ -225,7 +251,7 @@ fn canonical_endpoint(url: &str) -> Option<(String, String, u16, String)> {
     Some((parsed.scheme().to_ascii_lowercase(), host, port, path))
 }
 
-fn is_default_responses_url(url: &str) -> bool {
+pub(crate) fn is_default_responses_url(url: &str) -> bool {
     canonical_endpoint(url) == canonical_endpoint(DEFAULT_CODEX_RESPONSES_URL)
 }
 
@@ -358,7 +384,64 @@ pub(crate) fn build_function_call_item(call: ProviderToolCall) -> Value {
     })
 }
 
-pub(crate) fn build_responses_input(messages: &[ChatMessage]) -> (String, Vec<Value>) {
+/// True for OpenAI `gpt-6.2` and newer, bare or with an exact `openai/`,
+/// `openai.` or `<region>.openai.` qualifier. Anything else, including
+/// unknown or stacked qualifiers, keeps the legacy `instructions` shape.
+fn uses_developer_prompt_input(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    let id = if let Some(rest) = lower.strip_prefix("openai/") {
+        rest
+    } else if let Some(rest) = lower.strip_prefix("openai.") {
+        rest
+    } else if let Some((region, rest)) = lower.split_once(".openai.")
+        && !region.is_empty()
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        rest
+    } else {
+        lower.as_str()
+    };
+    let Some(version) = id.strip_prefix("gpt-") else {
+        return false;
+    };
+    let (Some(major), rest) = split_leading_number(version) else {
+        return false;
+    };
+    let (minor, rest) = match rest.strip_prefix('.') {
+        Some(after) => match split_leading_number(after) {
+            (Some(minor), rest) => (Some(minor), rest),
+            (None, _) => return false,
+        },
+        None => (None, rest),
+    };
+    if !(rest.is_empty() || rest.starts_with('-')) {
+        return false;
+    }
+    match major {
+        0..=5 => false,
+        6 => minor.is_some_and(|minor| minor >= 2),
+        _ => true,
+    }
+}
+
+fn split_leading_number(text: &str) -> (Option<u32>, &str) {
+    let end = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    (text[..end].parse().ok(), &text[end..])
+}
+
+/// Convert chat history to Responses `(instructions, input)`.
+///
+/// For GPT-6.2+ the joined system prompt becomes a leading developer message
+/// in `input` (cacheable prefix) and `instructions` is `None`; an empty prompt
+/// emits neither. Other models keep top-level `instructions`.
+pub(crate) fn build_responses_input(
+    messages: &[ChatMessage],
+    model: &str,
+) -> (Option<String>, Vec<Value>) {
     let mut system_parts: Vec<&str> = Vec::new();
     let mut input: Vec<Value> = Vec::new();
 
@@ -488,7 +571,23 @@ pub(crate) fn build_responses_input(messages: &[ChatMessage]) -> (String, Vec<Va
         system_parts.join("\n\n")
     };
 
-    (instructions, input)
+    if uses_developer_prompt_input(model) {
+        if !instructions.is_empty() {
+            input.insert(
+                0,
+                response_message_item(
+                    "developer",
+                    vec![serde_json::json!({
+                        "type": "input_text",
+                        "text": instructions,
+                    })],
+                ),
+            );
+        }
+        return (None, input);
+    }
+
+    (Some(instructions), input)
 }
 
 fn clamp_reasoning_effort(model: &str, effort: &str) -> String {
@@ -957,16 +1056,16 @@ pub(crate) fn process_sse_chunk(
 
 fn parse_sse_turn(body: &str) -> anyhow::Result<ResponsesTurnResult> {
     let mut state = ResponsesStreamState::default();
-    let mut buffer = body.to_string();
+    let mut remaining = body;
 
-    while let Some(idx) = buffer.find("\n\n") {
-        let chunk = buffer[..idx].to_string();
-        buffer = buffer[idx + 2..].to_string();
-        process_sse_chunk(&chunk, &mut state)?;
+    while let Some(idx) = remaining.find("\n\n") {
+        let chunk = &remaining[..idx];
+        remaining = &remaining[idx + 2..];
+        process_sse_chunk(chunk, &mut state)?;
     }
 
-    if !buffer.trim().is_empty() {
-        process_sse_chunk(&buffer, &mut state)?;
+    if !remaining.trim().is_empty() {
+        process_sse_chunk(remaining, &mut state)?;
     }
 
     Ok(ResponsesTurnResult {
@@ -1357,7 +1456,7 @@ impl OpenAiCodexModelProvider {
     async fn send_responses_request(
         &self,
         input: Vec<Value>,
-        instructions: String,
+        instructions: Option<String>,
         tools: Option<Vec<ResponsesToolSpec>>,
         model: &str,
     ) -> anyhow::Result<ResponsesTurnResult> {
@@ -1429,16 +1528,30 @@ impl OpenAiCodexModelProvider {
                     return Err(stream_err);
                 }
 
+                // The default ChatGPT Codex backend accepts only streaming
+                // requests and answers `stream: false` with
+                // 400 "Stream must be set to true", so a non-streaming retry
+                // can never recover there: retry the stream once instead.
+                // Custom endpoints keep the non-streaming recovery.
+                let retry_streaming = !self.custom_endpoint;
+                let retry_label = if retry_streaming {
+                    "streaming retry"
+                } else {
+                    "non-streaming retry"
+                };
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"error": format!("{}", stream_err)})),
-                    "OpenAI Codex streaming response decode failed, retrying without streaming"
+                        .with_attrs(::serde_json::json!({
+                            "error": format!("{}", stream_err),
+                            "retry": retry_label,
+                        })),
+                    "OpenAI Codex streaming response decode failed, retrying once"
                 );
 
-                request.stream = false;
-                let non_streaming_response = self
+                request.stream = retry_streaming;
+                let retry_response = self
                     .responses_request_builder(
                         &creds.bearer_token,
                         creds.account_id.as_deref(),
@@ -1450,11 +1563,11 @@ impl OpenAiCodexModelProvider {
                     .send()
                     .await?;
 
-                if !non_streaming_response.status().is_success() {
-                    return Err(super::api_error("OpenAI Codex", non_streaming_response).await);
+                if !retry_response.status().is_success() {
+                    return Err(super::api_error("OpenAI Codex", retry_response).await);
                 }
 
-                decode_responses_body(non_streaming_response)
+                decode_responses_body(retry_response)
                     .await
                     .map_err(|fallback_err| {
                         ::zeroclaw_log::record!(
@@ -1464,11 +1577,12 @@ impl OpenAiCodexModelProvider {
                                 .with_attrs(::serde_json::json!({
                                     "stream_err": format!("{}", stream_err),
                                     "fallback_err": format!("{}", fallback_err),
+                                    "retry": retry_label,
                                 })),
-                            "openai_codex: stream + non-stream fallback both failed"
+                            "openai_codex: stream decode and retry both failed"
                         );
                         anyhow::Error::msg(format!(
-                            "OpenAI Codex streaming response decode failed ({stream_err}); non-streaming retry failed ({fallback_err})"
+                            "OpenAI Codex streaming response decode failed ({stream_err}); {retry_label} failed ({fallback_err})"
                         ))
                     })
             }
@@ -1515,7 +1629,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
         let prepared =
             crate::multimodal::prepare_messages_for_provider(&messages, &self.multimodal).await?;
 
-        let (instructions, input) = build_responses_input(&prepared.messages);
+        let (instructions, input) = build_responses_input(&prepared.messages, model);
         self.send_responses_request(input, instructions, None, model)
             .await
             .map(|response| response.text.unwrap_or_default())
@@ -1532,7 +1646,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
         let prepared =
             crate::multimodal::prepare_messages_for_provider(messages, &self.multimodal).await?;
 
-        let (instructions, input) = build_responses_input(&prepared.messages);
+        let (instructions, input) = build_responses_input(&prepared.messages, model);
         self.send_responses_request(input, instructions, None, model)
             .await
             .map(|response| response.text.unwrap_or_default())
@@ -1547,7 +1661,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
         let prepared =
             crate::multimodal::prepare_messages_for_provider(request.messages, &self.multimodal)
                 .await?;
-        let (instructions, input) = build_responses_input(&prepared.messages);
+        let (instructions, input) = build_responses_input(&prepared.messages, model);
         let response = self
             .send_responses_request(input, instructions, convert_tools(request.tools), model)
             .await?;
@@ -1612,7 +1726,7 @@ impl ModelProvider for OpenAiCodexModelProvider {
                 }
             };
 
-            let (instructions, input) = build_responses_input(&prepared.messages);
+            let (instructions, input) = build_responses_input(&prepared.messages, &model);
             let normalized_model = normalize_model_id(&model);
             let tools = convert_tools(tools.as_deref());
             let tools_count = tools.as_ref().map_or(0, Vec::len);
@@ -1715,6 +1829,22 @@ mod tests {
         tempfile::TempDir,
         crate::RuntimeProxyTestGuard,
     ) {
+        mock_codex_provider_with(replies, false).await
+    }
+
+    /// With `stream_only`, the mock rejects any request whose body does not
+    /// set `stream: true` the way the default ChatGPT Codex backend does
+    /// (400 "Stream must be set to true"), without consuming a queued reply.
+    async fn mock_codex_provider_with(
+        replies: Vec<MockCodexReply>,
+        stream_only: bool,
+    ) -> (
+        OpenAiCodexModelProvider,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+        crate::RuntimeProxyTestGuard,
+    ) {
         use axum::http::header;
         use axum::response::IntoResponse;
         use axum::{Json, Router, routing::post};
@@ -1734,7 +1864,16 @@ mod tests {
                 let captured = Arc::clone(&captured_clone);
                 let replies = Arc::clone(&replies_clone);
                 async move {
+                    let streaming = body["stream"] == true;
                     captured.lock().unwrap().push(body);
+                    if stream_only && !streaming {
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            [(header::CONTENT_TYPE, "application/json")],
+                            r#"{"detail":"Stream must be set to true"}"#.to_string(),
+                        )
+                            .into_response();
+                    }
                     match replies
                         .lock()
                         .unwrap()
@@ -1774,6 +1913,297 @@ mod tests {
         let provider = OpenAiCodexModelProvider::new("test", &options, Some("test-key")).unwrap();
 
         (provider, captured, server_handle, temp_dir, proxy_guard)
+    }
+
+    const COMPLETED_SSE: &str = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"output_text\":\"ok\"}}\n\ndata: [DONE]\n";
+
+    #[test]
+    fn developer_prompt_model_matcher_table() {
+        for model in [
+            "gpt-6.2",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "GPT-6.2-Sol",
+            "openai/gpt-6.2-sol",
+            "us.openai.gpt-6.2-astra",
+            "us-east-1.openai.gpt-6.2",
+            "openai.gpt-6.2",
+            "gpt-6.3",
+            "gpt-6.10",
+            "gpt-6.10-mini",
+            "gpt-7",
+            "gpt-7.0",
+            "gpt-7-mini",
+            "openai/gpt-12.1",
+        ] {
+            assert!(uses_developer_prompt_input(model), "{model} should match");
+        }
+        for model in [
+            "",
+            "gpt-6",
+            "gpt-6-mini",
+            "gpt-6.0",
+            "gpt-6.1",
+            "gpt-6.1-sol",
+            "gpt-5.5",
+            "gpt-5-codex",
+            "gpt-4o",
+            "gpt-4.1",
+            "gpt-oss-120b",
+            "gpt-6.2x",
+            "gpt-6.2.1",
+            "gpt-",
+            "o3",
+            "o4-mini",
+            "claude-sonnet-5-5",
+            "anthropic/gpt-6.2-sol",
+            "xai/grok-6.2",
+            "grok-6.2",
+            "my-gpt-6.2",
+            "gpt6.2",
+            "not-gpt-6.2-sol",
+            "mistral/not-openai.gpt-6.2",
+            "not-openai.gpt-6.2",
+            "spoofopenai.gpt-6.2",
+            "arbitrary/openai/gpt-6.2",
+            "openai/openai/gpt-6.2",
+            "openai/us.openai.gpt-6.2",
+            "evil.us.openai.gpt-6.2",
+            ".openai.gpt-6.2",
+            "us_east.openai.gpt-6.2",
+            "gpt-7.",
+            "gpt-7.-mini",
+            "gpt-6.",
+            "openai/gpt-6.2/x",
+        ] {
+            assert!(
+                !uses_developer_prompt_input(model),
+                "{model} must keep the legacy instructions shape"
+            );
+        }
+    }
+
+    #[test]
+    fn build_responses_input_gpt62_moves_system_prompt_to_leading_developer_item() {
+        let messages = vec![
+            ChatMessage::system("stable prompt"),
+            ChatMessage::user("hi"),
+            ChatMessage::system("late system"),
+            ChatMessage::assistant("hello"),
+            ChatMessage::user("again"),
+        ];
+        let (instructions, input) = build_responses_input(&messages, "openai/gpt-6.2-sol");
+        assert_eq!(instructions, None);
+        assert_eq!(
+            input[0],
+            serde_json::json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "stable prompt\n\nlate system"}],
+            })
+        );
+        let roles: Vec<_> = input
+            .iter()
+            .map(|item| item["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["developer", "user", "assistant", "user"]);
+
+        // Legacy shape for the same history stays byte-for-byte unchanged.
+        let (legacy, legacy_input) = build_responses_input(&messages, "gpt-6.1");
+        assert_eq!(legacy.as_deref(), Some("stable prompt\n\nlate system"));
+        assert_eq!(legacy_input, input[1..]);
+    }
+
+    #[test]
+    fn build_responses_input_gpt62_keeps_fallback_identity_and_skips_empty_prompt() {
+        let messages = vec![ChatMessage::user("hi")];
+        let (instructions, input) = build_responses_input(&messages, "gpt-6.2-astra");
+        assert_eq!(instructions, None);
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[0]["content"][0]["text"], DEFAULT_CODEX_INSTRUCTIONS);
+        assert_eq!(input.len(), 2);
+
+        // An empty system prompt yields no developer item and no instructions.
+        let (instructions, input) =
+            build_responses_input(&[ChatMessage::system("")], "gpt-6.2-astra");
+        assert_eq!(instructions, None);
+        assert!(input.is_empty());
+
+        // Whitespace-only system content is never trimmed; legacy keeps it too.
+        let ws = [ChatMessage::system("  \n "), ChatMessage::user("hi")];
+        let (instructions, input) = build_responses_input(&ws, "gpt-6.2-astra");
+        assert_eq!(instructions, None);
+        assert_eq!(input[0]["content"][0]["text"], "  \n ");
+        let (legacy, _) = build_responses_input(&ws, "gpt-6.1");
+        assert_eq!(legacy.as_deref(), Some("  \n "));
+        let (legacy, _) = build_responses_input(&[ChatMessage::system("")], "gpt-6.1");
+        assert_eq!(legacy.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn build_responses_input_gpt62_image_suffix_matches_legacy() {
+        let messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("look [IMAGE:data:image/png;base64,abc]"),
+        ];
+        let (_, legacy) = build_responses_input(&messages, "gpt-6.1");
+        let (_, input) = build_responses_input(&messages, "gpt-6.2-sol");
+        assert_eq!(&input[1..], legacy.as_slice());
+        assert_eq!(input[1]["content"][1]["type"], "input_image");
+    }
+
+    #[test]
+    fn build_responses_input_gpt62_keeps_tool_and_reasoning_replay_order() {
+        let assistant = serde_json::json!({
+            "content": "calling",
+            "tool_calls": [{"id": "call_1", "name": "shell", "arguments": "{}"}],
+            "reasoning_content": encode_responses_history_items(
+                &[
+                    serde_json::json!({"type": "reasoning", "id": "rs_1", "summary": []}),
+                    serde_json::json!({"type": "function_call", "call_id": "call_1", "name": "shell", "arguments": "{}"}),
+                ],
+                true,
+            ),
+        });
+        let tool = serde_json::json!({"tool_call_id": "call_1", "content": "done"});
+        let messages = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("run it"),
+            ChatMessage::assistant(assistant.to_string()),
+            ChatMessage::tool(tool.to_string()),
+        ];
+        let (_, legacy) = build_responses_input(&messages, "gpt-6.1");
+        let (instructions, input) = build_responses_input(&messages, "gpt-6.2-sol");
+        assert_eq!(instructions, None);
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(&input[1..], legacy.as_slice());
+        let kinds: Vec<_> = input[1..]
+            .iter()
+            .map(|item| response_item_type(item).unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "message",
+                "message",
+                "reasoning",
+                "function_call",
+                "function_call_output"
+            ]
+        );
+    }
+
+    fn assert_developer_shape(body: &serde_json::Value, prompt: &str) {
+        assert!(
+            body.get("instructions").is_none(),
+            "instructions key must be absent: {body}"
+        );
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["type"], "message");
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[0]["content"][0]["type"], "input_text");
+        assert_eq!(input[0]["content"][0]["text"], prompt);
+        assert_eq!(
+            body.to_string().matches(prompt).count(),
+            1,
+            "prompt must appear exactly once on the wire"
+        );
+        assert_eq!(input[1]["role"], "user");
+    }
+
+    async fn drain_stream(provider: &OpenAiCodexModelProvider, model: &str, tools: &[ToolSpec]) {
+        let messages = vec![
+            ChatMessage::system("PROMPT-UNIQUE"),
+            ChatMessage::user("hi"),
+        ];
+        let mut stream = provider.stream_chat(
+            ProviderChatRequest {
+                messages: &messages,
+                tools: Some(tools),
+                thinking: None,
+            },
+            model,
+            None,
+            StreamOptions::new(true),
+        );
+        while let Some(event) = stream.next().await {
+            event.expect("stream event");
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_requests_use_developer_prompt_for_gpt62_and_legacy_otherwise() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            mock_codex_provider((0..6).map(|_| MockCodexReply::Sse(COMPLETED_SSE)).collect()).await;
+        let messages = vec![
+            ChatMessage::system("PROMPT-UNIQUE"),
+            ChatMessage::user("hi"),
+        ];
+        let tools = vec![ToolSpec::new(
+            "shell",
+            "run",
+            serde_json::json!({"type": "object"}),
+        )];
+        for model in ["gpt-6.2-sol", "openai/gpt-6.2-astra", "gpt-6.1"] {
+            provider
+                .chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: Some(&tools),
+                        thinking: None,
+                    },
+                    model,
+                    None,
+                )
+                .await
+                .expect("non-streaming chat");
+            drain_stream(&provider, model, &tools).await;
+        }
+        server_handle.abort();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 6);
+        // Order: chat(sol), stream(sol), chat(astra), stream(astra), chat(6.1), stream(6.1).
+        for body in &requests[..4] {
+            assert_developer_shape(body, "PROMPT-UNIQUE");
+        }
+        for body in &requests[..] {
+            assert_eq!(body["tools"][0]["name"], "shell", "{body}");
+        }
+        assert_eq!(requests[2]["model"], "gpt-6.2-astra");
+        for body in &requests[4..] {
+            assert_eq!(body["instructions"], "PROMPT-UNIQUE");
+            assert_eq!(body["input"][0]["role"], "user");
+            assert_eq!(body["input"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_gpt62_non_streaming_retry_preserves_developer_prompt() {
+        let (provider, captured, server, _temp_dir, _proxy_guard) = mock_codex_provider(vec![
+            MockCodexReply::Sse("data: not-json\n\n"),
+            MockCodexReply::Json(serde_json::json!({"output_text": "ok", "output": []})),
+        ])
+        .await;
+        let messages = [
+            ChatMessage::system("PROMPT-UNIQUE"),
+            ChatMessage::user("hi"),
+        ];
+        let result = provider
+            .chat_with_history(&messages, "gpt-6.2-astra", None)
+            .await
+            .expect("non-streaming recovery");
+        assert_eq!(result, "ok");
+        server.abort();
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["stream"], true);
+        assert_eq!(requests[1]["stream"], false);
+        for body in requests.iter() {
+            assert_developer_shape(body, "PROMPT-UNIQUE");
+        }
+        assert_eq!(requests[0]["input"], requests[1]["input"]);
     }
 
     #[test]
@@ -1867,7 +2297,7 @@ mod tests {
                 "role": "user",
                 "content": "hello"
             })],
-            instructions: DEFAULT_CODEX_INSTRUCTIONS.to_string(),
+            instructions: Some(DEFAULT_CODEX_INSTRUCTIONS.to_string()),
             store: false,
             stream: true,
             text: ResponsesTextOptions {
@@ -2273,6 +2703,191 @@ mod tests {
         server_handle.abort();
     }
 
+    /// The live ChatGPT Codex backend can end a stream right after
+    /// `response.created` without any output or terminal event.
+    const CODEX_STREAM_ENDED_AFTER_CREATED: &str = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"status\":\"in_progress\",\"output\":[]}}\n\n";
+
+    /// A mock provider configured as the default ChatGPT Codex endpoint (OAuth
+    /// credentials, `custom_endpoint == false`) whose server, like the real
+    /// backend, rejects `stream: false` with 400 "Stream must be set to true".
+    async fn stream_only_codex_provider(
+        replies: Vec<MockCodexReply>,
+    ) -> (
+        OpenAiCodexModelProvider,
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+        crate::RuntimeProxyTestGuard,
+    ) {
+        let (mut provider, captured, server_handle, temp_dir, proxy_guard) =
+            mock_codex_provider_with(replies, true).await;
+        provider
+            .auth
+            .store_openai_tokens(
+                "default",
+                crate::auth::profiles::TokenSet {
+                    access_token: "test-access-token".into(),
+                    refresh_token: None,
+                    id_token: None,
+                    expires_at: None,
+                    token_type: Some("Bearer".into()),
+                    scope: None,
+                },
+                Some("test-account".into()),
+                true,
+            )
+            .await
+            .unwrap();
+        provider.custom_endpoint = false;
+        (provider, captured, server_handle, temp_dir, proxy_guard)
+    }
+
+    #[tokio::test]
+    async fn codex_default_endpoint_retries_streaming_after_empty_stream() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            stream_only_codex_provider(vec![
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+                MockCodexReply::Sse(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"retry ok\"}\n\ndata: [DONE]\n",
+                ),
+            ])
+            .await;
+
+        let messages = vec![ChatMessage::user("hello")];
+        let response = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "gpt-5-codex",
+                None,
+            )
+            .await
+            .expect("default endpoint should recover with a streaming retry");
+
+        assert_eq!(response.text.as_deref(), Some("retry ok"));
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "expected one retry request");
+        assert_eq!(requests[0]["stream"], true);
+        // `stream: false` is rejected by this backend with 400
+        // "Stream must be set to true", so the retry must stream too.
+        assert_eq!(requests[1]["stream"], true);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_default_endpoint_reports_streaming_retry_failure() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            stream_only_codex_provider(vec![
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+            ])
+            .await;
+
+        let messages = vec![ChatMessage::user("hello")];
+        let err = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "gpt-5-codex",
+                None,
+            )
+            .await
+            .expect_err("two empty streams must fail");
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("streaming retry failed") && !message.contains("non-streaming"),
+            "error should name the streaming retry: {message}"
+        );
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "exactly one retry, no third request");
+        assert!(requests.iter().all(|request| request["stream"] == true));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_default_endpoint_streaming_retry_http_error_is_not_retried_again() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            stream_only_codex_provider(vec![
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+                MockCodexReply::Status(axum::http::StatusCode::TOO_MANY_REQUESTS, "rate limited"),
+            ])
+            .await;
+
+        let messages = vec![ChatMessage::user("hello")];
+        let err = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "gpt-5-codex",
+                None,
+            )
+            .await
+            .expect_err("an HTTP error on the streaming retry must fail");
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("OpenAI Codex API error (429"),
+            "retry HTTP status should surface through api_error: {message}"
+        );
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "exactly one retry, no third request");
+        assert!(requests.iter().all(|request| request["stream"] == true));
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_custom_endpoint_reports_non_streaming_retry_failure() {
+        let (provider, captured, server_handle, _temp_dir, _proxy_guard) =
+            mock_codex_provider(vec![
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+                MockCodexReply::Sse(CODEX_STREAM_ENDED_AFTER_CREATED),
+            ])
+            .await;
+
+        let messages = vec![ChatMessage::user("hello")];
+        let err = provider
+            .chat(
+                ProviderChatRequest {
+                    messages: &messages,
+                    tools: None,
+                    thinking: None,
+                },
+                "gpt-5-codex",
+                None,
+            )
+            .await
+            .expect_err("two empty responses must fail");
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("non-streaming retry failed"),
+            "custom endpoints keep the non-streaming retry: {message}"
+        );
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2, "exactly one retry, no third request");
+        assert_eq!(requests[0]["stream"], true);
+        assert_eq!(requests[1]["stream"], false);
+
+        server_handle.abort();
+    }
+
     #[tokio::test]
     async fn codex_does_not_retry_stream_api_error_events() {
         let (provider, captured, server_handle, _temp_dir, _proxy_guard) = mock_codex_provider(vec![
@@ -2550,8 +3165,8 @@ data: [DONE]
                 content: "Thanks".into(),
             },
         ];
-        let (instructions, input) = build_responses_input(&messages);
-        assert_eq!(instructions, "You are helpful.");
+        let (instructions, input) = build_responses_input(&messages, "gpt-5");
+        assert_eq!(instructions.as_deref(), Some("You are helpful."));
         assert_eq!(input.len(), 3);
 
         let json: Vec<Value> = input
@@ -2572,8 +3187,8 @@ data: [DONE]
             role: "user".into(),
             content: "Hello".into(),
         }];
-        let (instructions, input) = build_responses_input(&messages);
-        assert_eq!(instructions, DEFAULT_CODEX_INSTRUCTIONS);
+        let (instructions, input) = build_responses_input(&messages, "gpt-5");
+        assert_eq!(instructions.as_deref(), Some(DEFAULT_CODEX_INSTRUCTIONS));
         assert_eq!(input.len(), 1);
     }
 
@@ -2589,8 +3204,8 @@ data: [DONE]
                 content: "Go".into(),
             },
         ];
-        let (instructions, input) = build_responses_input(&messages);
-        assert_eq!(instructions, DEFAULT_CODEX_INSTRUCTIONS);
+        let (instructions, input) = build_responses_input(&messages, "gpt-5");
+        assert_eq!(instructions.as_deref(), Some(DEFAULT_CODEX_INSTRUCTIONS));
         assert_eq!(input.len(), 2);
         assert_eq!(input[0]["type"], "function_call_output");
         assert_eq!(input[0]["call_id"], "call_123");
@@ -2605,7 +3220,7 @@ data: [DONE]
             content: "legacy plain text result".into(),
         }];
 
-        let (_, input) = build_responses_input(&messages);
+        let (_, input) = build_responses_input(&messages, "gpt-5");
 
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["type"], "message");
@@ -2625,7 +3240,7 @@ data: [DONE]
             content: r#"{"content":"legacy result","status":"ok"}"#.into(),
         }];
 
-        let (_, input) = build_responses_input(&messages);
+        let (_, input) = build_responses_input(&messages, "gpt-5");
 
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["type"], "message");
@@ -2651,7 +3266,7 @@ data: [DONE]
                 .to_string(),
             }];
 
-            let (_, input) = build_responses_input(&messages);
+            let (_, input) = build_responses_input(&messages, "gpt-5");
 
             assert_eq!(input.len(), 1);
             assert_eq!(input[0]["type"], "message");
@@ -2672,7 +3287,7 @@ data: [DONE]
         let messages = vec![ChatMessage::assistant(
             r#"{"content":"Using shell","tool_calls":[{"id":"call_abc","name":"shell","arguments":"{\"command\":\"pwd\"}"}]}"#,
         )];
-        let (_, input) = build_responses_input(&messages);
+        let (_, input) = build_responses_input(&messages, "gpt-5");
 
         assert_eq!(input.len(), 2);
         assert_eq!(input[0]["type"], "message");
@@ -2726,7 +3341,7 @@ data: [DONE]
             ),
         ];
 
-        let (_, input) = build_responses_input(&messages);
+        let (_, input) = build_responses_input(&messages, "gpt-5");
         assert_eq!(input.len(), 3);
         assert_eq!(input[0]["type"], "reasoning");
         assert_eq!(input[0]["encrypted_content"], "enc_reasoning");
@@ -2782,7 +3397,7 @@ data: [DONE]
         let messages = vec![ChatMessage::user(
             "Describe this\n\n[IMAGE:data:image/png;base64,abc]",
         )];
-        let (_, input) = build_responses_input(&messages);
+        let (_, input) = build_responses_input(&messages, "gpt-5");
 
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["role"], "user");
@@ -2802,7 +3417,7 @@ data: [DONE]
     #[test]
     fn build_responses_input_preserves_text_only_messages() {
         let messages = vec![ChatMessage::user("Hello without images")];
-        let (_, input) = build_responses_input(&messages);
+        let (_, input) = build_responses_input(&messages, "gpt-5");
 
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["content"].as_array().unwrap().len(), 1);
@@ -2817,7 +3432,7 @@ data: [DONE]
         let messages = vec![ChatMessage::user(
             "Compare these: [IMAGE:data:image/png;base64,img1] and [IMAGE:data:image/jpeg;base64,img2]",
         )];
-        let (_, input) = build_responses_input(&messages);
+        let (_, input) = build_responses_input(&messages, "gpt-5");
 
         assert_eq!(input.len(), 1);
         assert_eq!(input[0]["content"].as_array().unwrap().len(), 3); // text + 2 images
