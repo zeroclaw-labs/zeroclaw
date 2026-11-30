@@ -3635,6 +3635,46 @@ impl From<EgressDecisionArg> for crate::plugins::channel_instance::EgressDecisio
     }
 }
 
+/// Whether a tool plugin's package name is one the runtime reserves for a
+/// built-in under this configuration.
+#[cfg(feature = "plugins-wasm")]
+fn reserved_builtin_package_name(
+    config: &crate::config::schema::Config,
+    manifest: &zeroclaw::plugins::PluginManifest,
+) -> Option<String> {
+    let is_tool = manifest
+        .capabilities
+        .contains(&zeroclaw::plugins::PluginCapability::Tool);
+    (is_tool && zeroclaw_tools::inventory::is_reserved_builtin_tool_name(config, &manifest.name))
+        .then(|| manifest.name.clone())
+}
+
+/// Probe a tool component's guest-declared name and return it when the runtime
+/// reserves that name for a built-in under this configuration.
+#[cfg(feature = "plugins-wasm")]
+async fn reserved_builtin_guest_tool_name(
+    component: &zeroclaw::plugins::host::AdmittedComponent,
+    manifest: &zeroclaw::plugins::PluginManifest,
+    limits: zeroclaw::plugins::component::PluginLimits,
+    config: &crate::config::schema::Config,
+) -> Result<Option<String>> {
+    if !manifest
+        .capabilities
+        .contains(&zeroclaw::plugins::PluginCapability::Tool)
+    {
+        return Ok(None);
+    }
+    let Some(metadata) =
+        zeroclaw::plugins::validate::probe_tool_metadata(component, manifest, limits).await?
+    else {
+        return Ok(None);
+    };
+    Ok(
+        zeroclaw_tools::inventory::is_reserved_builtin_tool_name(config, &metadata.name)
+            .then_some(metadata.name),
+    )
+}
+
 /// Run the install-time load-check on an admitted source and decide whether
 /// the install may proceed. A plugin that does not instantiate against this
 /// host's WIT world would install cleanly and then be silently skipped at
@@ -3652,10 +3692,7 @@ async fn verify_plugin_loads_or_bail(
     config: &crate::config::schema::Config,
 ) -> Result<()> {
     let manifest = admitted.manifest();
-    let is_tool = manifest
-        .capabilities
-        .contains(&zeroclaw::plugins::PluginCapability::Tool);
-    if is_tool && zeroclaw_tools::inventory::is_reserved_builtin_tool_name(config, &manifest.name) {
+    if reserved_builtin_package_name(config, manifest).is_some() {
         bail!(ta(
             "cli-plugin-install-package-name-reserved",
             &[
@@ -3700,38 +3737,28 @@ async fn verify_plugin_loads_or_bail(
         ));
     }
 
-    if is_tool {
-        match zeroclaw::plugins::validate::probe_tool_metadata(component, manifest, limits).await {
-            Ok(Some(metadata))
-                if zeroclaw_tools::inventory::is_reserved_builtin_tool_name(
-                    config,
-                    &metadata.name,
-                ) =>
-            {
-                bail!(ta(
-                    "cli-plugin-install-tool-name-reserved",
-                    &[
-                        ("package", manifest.name.as_str()),
-                        ("name", metadata.name.as_str())
-                    ],
-                    format!(
-                        "install failed: '{}' will not register: its tool name '{}' is reserved by a built-in tool. Declare a different tool name in the plugin.",
-                        manifest.name, metadata.name
-                    ),
-                ));
-            }
-            Ok(_) => {}
-            Err(error) => {
-                let detail = format!("{error:#}");
-                bail!(ta(
-                    "cli-plugin-install-verify-failed",
-                    &[("name", manifest.name.as_str()), ("error", detail.as_str())],
-                    format!(
-                        "install failed: '{}' does not load against this host:\n{detail}\nOverride with --no-verify to install anyway.",
-                        manifest.name
-                    ),
-                ));
-            }
+    match reserved_builtin_guest_tool_name(component, manifest, limits, config).await {
+        Ok(Some(name)) => {
+            bail!(ta(
+                "cli-plugin-install-tool-name-reserved",
+                &[("package", manifest.name.as_str()), ("name", name.as_str())],
+                format!(
+                    "install failed: '{}' will not register: its tool name '{}' is reserved by a built-in tool. Declare a different tool name in the plugin.",
+                    manifest.name, name
+                ),
+            ));
+        }
+        Ok(None) => {}
+        Err(error) => {
+            let detail = format!("{error:#}");
+            bail!(ta(
+                "cli-plugin-install-verify-failed",
+                &[("name", manifest.name.as_str()), ("error", detail.as_str())],
+                format!(
+                    "install failed: '{}' does not load against this host:\n{detail}\nOverride with --no-verify to install anyway.",
+                    manifest.name
+                ),
+            ));
         }
     }
     Ok(())
@@ -3838,10 +3865,7 @@ async fn installed_plugin_load_status(
     let manifest = host
         .manifest(&info.name)
         .ok_or_else(|| anyhow::Error::msg("installed plugin manifest is unavailable"))?;
-    let is_tool = manifest
-        .capabilities
-        .contains(&zeroclaw::plugins::PluginCapability::Tool);
-    if is_tool && zeroclaw_tools::inventory::is_reserved_builtin_tool_name(config, &manifest.name) {
+    if reserved_builtin_package_name(config, manifest).is_some() {
         return Ok(PluginLoadStatus::NameRefused {
             kind: PluginNameRefusalKind::Package,
             name: manifest.name.clone(),
@@ -3877,22 +3901,15 @@ async fn installed_plugin_load_status(
         Err(error) => return Ok(PluginLoadStatus::Fails(format!("{error:#}"))),
     }
 
-    if is_tool {
-        match zeroclaw::plugins::validate::probe_tool_metadata(component, manifest, limits).await {
-            Ok(Some(metadata))
-                if zeroclaw_tools::inventory::is_reserved_builtin_tool_name(
-                    config,
-                    &metadata.name,
-                ) =>
-            {
-                return Ok(PluginLoadStatus::NameRefused {
-                    kind: PluginNameRefusalKind::Tool,
-                    name: metadata.name,
-                });
-            }
-            Ok(_) => {}
-            Err(error) => return Ok(PluginLoadStatus::Fails(format!("{error:#}"))),
+    match reserved_builtin_guest_tool_name(component, manifest, limits, config).await {
+        Ok(Some(name)) => {
+            return Ok(PluginLoadStatus::NameRefused {
+                kind: PluginNameRefusalKind::Tool,
+                name,
+            });
         }
+        Ok(None) => {}
+        Err(error) => return Ok(PluginLoadStatus::Fails(format!("{error:#}"))),
     }
     Ok(PluginLoadStatus::Loads)
 }
@@ -7079,6 +7096,16 @@ async fn update_one_plugin(
     };
     let candidate = admitted.manifest().clone();
 
+    if let Some(reserved) = reserved_builtin_package_name(config, &candidate) {
+        return failed(ta(
+            "cli-plugin-update-package-name-reserved",
+            &[("name", &reserved)],
+            format!(
+                "it will not register: package name '{reserved}' is reserved by a built-in tool. Rename the plugin package so it does not use a reserved built-in tool name."
+            ),
+        ));
+    }
+
     // Authority the replacement adds needs the operator's say-so, decided
     // before its component is compiled.
     let increase = authority_increase(&installed, &candidate);
@@ -7092,20 +7119,41 @@ async fn update_one_plugin(
 
     // The load check install runs, against the operator's limits. An update
     // cannot skip it.
-    if let Some(component) = admitted.component()
-        && let Err(error) = zeroclaw::plugins::validate::verify_component_loads(
+    if let Some(component) = admitted.component() {
+        if let Err(error) = zeroclaw::plugins::validate::verify_component_loads(
             component,
             &candidate,
             policy.limits,
         )
         .await
-    {
-        let detail = format!("{error:#}");
-        return failed(ta(
-            "cli-plugin-update-does-not-load",
-            &[("error", &detail)],
-            format!("it does not load against this host: {detail}"),
-        ));
+        {
+            let detail = format!("{error:#}");
+            return failed(ta(
+                "cli-plugin-update-does-not-load",
+                &[("error", &detail)],
+                format!("it does not load against this host: {detail}"),
+            ));
+        }
+        match reserved_builtin_guest_tool_name(component, &candidate, policy.limits, config).await {
+            Ok(Some(reserved)) => {
+                return failed(ta(
+                    "cli-plugin-update-tool-name-reserved",
+                    &[("name", &reserved)],
+                    format!(
+                        "it will not register: its tool name '{reserved}' is reserved by a built-in tool. Declare a different tool name in the plugin."
+                    ),
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let detail = format!("{error:#}");
+                return failed(ta(
+                    "cli-plugin-update-does-not-load",
+                    &[("error", &detail)],
+                    format!("it does not load against this host: {detail}"),
+                ));
+            }
+        }
     }
 
     // Rows the replacement's instances need are created without a grant and
@@ -28318,11 +28366,11 @@ hosts = ["api.example.com", "api2.example.com"]
     #[cfg(feature = "plugins-wasm")]
     async fn update_refuses_added_authority_before_the_load_check_and_changes_nothing() {
         let plugins = tempfile::tempdir().expect("plugins dir");
-        let mut host = host_with_installed_tool(plugins.path(), "weather");
+        let mut host = host_with_installed_tool(plugins.path(), "weather-update-fixture");
         let source = tempfile::tempdir().expect("source dir");
         write_tool_update_source(
             source.path(),
-            "weather",
+            "weather-update-fixture",
             "2.0.0",
             "permissions = [\"http_client\"]\n[egress]\nhosts = [\"api.example.com\"]\n",
         );
@@ -28333,7 +28381,7 @@ hosts = ["api.example.com", "api2.example.com"]
         let outcome = Box::pin(update_one_plugin(
             &mut host,
             &mut config,
-            "weather",
+            "weather-update-fixture",
             None,
             &policy,
         ))
@@ -28358,7 +28406,9 @@ hosts = ["api.example.com", "api2.example.com"]
             assert!(command.contains(part), "{part:?} missing from {command}");
         }
         assert_eq!(
-            host.get_plugin("weather").expect("installed").version,
+            host.get_plugin("weather-update-fixture")
+                .expect("installed")
+                .version,
             "1.0.0"
         );
         assert!(
@@ -28374,11 +28424,11 @@ hosts = ["api.example.com", "api2.example.com"]
     #[cfg(feature = "plugins-wasm")]
     async fn update_with_the_authority_accepted_still_refuses_a_component_that_does_not_load() {
         let plugins = tempfile::tempdir().expect("plugins dir");
-        let mut host = host_with_installed_tool(plugins.path(), "weather");
+        let mut host = host_with_installed_tool(plugins.path(), "weather-update-fixture");
         let source = tempfile::tempdir().expect("source dir");
         write_tool_update_source(
             source.path(),
-            "weather",
+            "weather-update-fixture",
             "2.0.0",
             "permissions = [\"http_client\"]\n",
         );
@@ -28387,6 +28437,51 @@ hosts = ["api.example.com", "api2.example.com"]
 
         let allow = ["permission:http_client".to_string()];
         let policy = update_policy(UpdateFrom::Local(source.path()), &allow, false);
+        let outcome = Box::pin(update_one_plugin(
+            &mut host,
+            &mut config,
+            "weather-update-fixture",
+            None,
+            &policy,
+        ))
+        .await;
+
+        let PluginUpdateOutcome::Failed { error, kept } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert_eq!(kept.as_deref(), Some("1.0.0"));
+        assert!(error.contains("failed to load WASM component"), "{error}");
+        assert_eq!(
+            host.get_plugin("weather-update-fixture")
+                .expect("installed")
+                .version,
+            "1.0.0"
+        );
+        assert_eq!(
+            std::fs::read_to_string(plugins.path().join("weather-update-fixture/manifest.toml"))
+                .expect("installed manifest")
+                .lines()
+                .nth(1),
+            Some("version = \"1.0.0\"")
+        );
+        assert!(config.plugins.entries.is_empty());
+    }
+
+    /// REGRESSION (reserved plugin names): a replacement whose package name is
+    /// already reserved by a built-in is refused before its component is
+    /// compiled, and the installed version stays in place.
+    #[tokio::test]
+    #[cfg(all(feature = "plugins-wasm", feature = "tools-external"))]
+    async fn update_refuses_a_package_named_for_a_reserved_builtin() {
+        let plugins = tempfile::tempdir().expect("plugins dir");
+        let mut host = host_with_installed_tool(plugins.path(), "weather");
+        let source = tempfile::tempdir().expect("source dir");
+        write_tool_update_source(source.path(), "weather", "2.0.0", "");
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let mut config = config_in_dir(config_dir.path());
+        config.tools.optional.clear();
+
+        let policy = update_policy(UpdateFrom::Local(source.path()), &[], false);
         let outcome = Box::pin(update_one_plugin(
             &mut host,
             &mut config,
@@ -28400,19 +28495,68 @@ hosts = ["api.example.com", "api2.example.com"]
             panic!("expected Failed, got {outcome:?}");
         };
         assert_eq!(kept.as_deref(), Some("1.0.0"));
-        assert!(error.contains("failed to load WASM component"), "{error}");
+        assert!(
+            error.contains("will not register") && error.contains("package name 'weather'"),
+            "{error}"
+        );
         assert_eq!(
             host.get_plugin("weather").expect("installed").version,
             "1.0.0"
         );
-        assert_eq!(
-            std::fs::read_to_string(plugins.path().join("weather/manifest.toml"))
-                .expect("installed manifest")
-                .lines()
-                .nth(1),
-            Some("version = \"1.0.0\"")
+    }
+
+    /// REGRESSION (reserved plugin names): a replacement may use a free
+    /// package name and still declare the reserved built-in as its guest tool
+    /// name. The update probes that metadata after the ABI check and keeps the
+    /// installed version.
+    #[tokio::test]
+    #[cfg(all(feature = "plugins-wasm-cranelift", feature = "tools-external"))]
+    async fn update_refuses_a_guest_tool_named_for_a_reserved_builtin() {
+        let plugins = tempfile::tempdir().expect("plugins dir");
+        let mut host = host_with_installed_tool(plugins.path(), "weather-plugin");
+        let source = tempfile::tempdir().expect("source dir");
+        std::fs::write(
+            source.path().join("manifest.toml"),
+            r#"name = "weather-plugin"
+version = "2.0.0"
+wasm_path = "plugin.wasm"
+capabilities = ["tool"]
+"#,
+        )
+        .expect("write manifest");
+        std::fs::copy(
+            crate::tests::tool_component_fixture::weather_named_wasm(),
+            source.path().join("plugin.wasm"),
+        )
+        .expect("copy weather-named fixture");
+        let config_dir = tempfile::tempdir().expect("config dir");
+        let mut config = config_in_dir(config_dir.path());
+        config.tools.optional.clear();
+
+        let policy = update_policy(UpdateFrom::Local(source.path()), &[], false);
+        let outcome = Box::pin(update_one_plugin(
+            &mut host,
+            &mut config,
+            "weather-plugin",
+            None,
+            &policy,
+        ))
+        .await;
+
+        let PluginUpdateOutcome::Failed { error, kept } = outcome else {
+            panic!("expected Failed, got {outcome:?}");
+        };
+        assert_eq!(kept.as_deref(), Some("1.0.0"));
+        assert!(
+            error.contains("will not register") && error.contains("tool name 'weather'"),
+            "{error}"
         );
-        assert!(config.plugins.entries.is_empty());
+        assert_eq!(
+            host.get_plugin("weather-plugin")
+                .expect("installed")
+                .version,
+            "1.0.0"
+        );
     }
 
     /// The version the registry selects being the installed one is up to date,
