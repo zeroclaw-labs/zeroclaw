@@ -29,6 +29,7 @@ import { CONTEXT_BAR_WIDTH, resolveContextBarState } from '@/lib/contextBar';
 import SessionPicker from '@/components/SessionPicker';
 import { chatInputFocusOwner, nextChatInputRefocus } from '@/pages/chatInputRefocus.logic';
 import { isNearBottom } from './agentChatScroll';
+import CodexUsage from '@/components/CodexUsage';
 
 const DRAFT_KEY_PREFIX = 'agent-chat';
 
@@ -203,10 +204,12 @@ export function AgentChatInner({
   agentAlias,
   onStatus,
   urlRequest,
+  visible = true,
 }: {
   agentAlias: string;
   onStatus?: (s: AgentChatStatus) => void;
   urlRequest?: ChatUrlRequest;
+  visible?: boolean;
 }) {
   const {
     messages,
@@ -225,6 +228,8 @@ export function AgentChatInner({
     currentModel,
     availableModels,
     switchModel,
+    checkCodexUsage,
+    modelInfoVersion,
     modelLoading,
     deleteMessage,
     clearAllMessages,
@@ -905,9 +910,22 @@ export function AgentChatInner({
           )}
         </div>
 
-        <div className="flex items-center justify-between gap-2 min-w-0 w-full @xl/chat-header:w-auto ms-auto">
+        <div className="relative flex items-center justify-between gap-2 min-w-0 w-full @xl/chat-header:w-auto ms-auto">
           {/* Nothing to list or reopen when each socket is its own conversation. */}
           {!conversationPerSocket && <SessionPicker agentAlias={agentAlias} />}
+
+          {/* Operator-only: the shared server account's usage, on demand. */}
+          {operator && visible && !conversationPerSocket && (
+            <CodexUsage
+              agentAlias={agentAlias}
+              modelInfoVersion={modelInfoVersion}
+              switching={modelLoading}
+              connected={connected}
+              busy={typing}
+              sessionId={sessionId}
+              fetchUsage={checkCodexUsage}
+            />
+          )}
 
           {operator ? (
             <div className="relative min-w-0" ref={modelDropdownRef}>
