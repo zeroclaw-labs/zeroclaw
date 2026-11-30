@@ -21,6 +21,8 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_api::channel::{Channel, ChannelControl, ChannelMessage, ProgressEvent, SendMessage};
 use zeroclaw_config::live::{ConfigRevision, LiveConfigHandle};
 
+mod cli;
+
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
 const MAX_CONCURRENT_BATCH_TRANSCRIPTIONS: usize = 2;
@@ -1308,7 +1310,24 @@ impl Channel for SimplexChannel {
         *self.inner.cancel.lock() = token;
     }
     async fn health_check(&self) -> bool {
-        self.request(json!({"type": "ping"})).await.is_ok()
+        if self.inner.writer.lock().is_some() {
+            return self.request(json!({"type": "ping"})).await.is_ok();
+        }
+        let settings = self
+            .inner
+            .config
+            .read()
+            .channels
+            .simplex
+            .get(&self.inner.alias)
+            .cloned();
+        let Some(settings) = settings else {
+            return false;
+        };
+        match cli::Cli::connect(&settings, &self.inner.alias).await {
+            Ok(mut cli) => cli.command("/u").await.is_ok(),
+            Err(_) => false,
+        }
     }
     fn supports_draft_updates(&self) -> bool {
         true
