@@ -14026,6 +14026,8 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures-util",
+ "getrandom 0.4.3",
+ "hex",
  "parking_lot",
  "schemars 1.2.2",
  "serde",

@@ -10,6 +10,8 @@ publish = true
 
 [dependencies]
 anyhow = "1.0"
+getrandom = "0.4"
+hex = "0.4"
 async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "alloc"] }
 serde = { version = "1.0", default-features = false, features = ["derive", "std", "rc"] }
