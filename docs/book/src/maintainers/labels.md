@@ -214,7 +214,6 @@ Each channel gets a `channel:<name>` label in addition to the base `channel` lab
 | `channel:discord` | `discord.rs`, `discord_history.rs` |
 | `channel:email` | `email_channel.rs`, `gmail_push.rs` |
 | `channel:imessage` | `imessage.rs` |
-| `channel:irc` | `irc.rs` |
 | `channel:lark` | `lark.rs` |
 | `channel:line` | `line.rs`, `channels/line.md` |
 | `channel:linq` | `linq.rs` |
@@ -253,7 +252,7 @@ to one provider.
 | `provider:claude-code` | `claude_code.rs` |
 | `provider:compatible` | `compatible.rs` |
 | `provider:copilot` | `copilot.rs` |
-| `provider:gemini` | `gemini.rs`, `gemini_cli.rs` |
+| `provider:gemini` | `gemini.rs` |
 | `provider:glm` | `glm.rs` |
 | `provider:kilocli` | `kilocli.rs` |
 | `provider:ollama` | `ollama.rs` |
