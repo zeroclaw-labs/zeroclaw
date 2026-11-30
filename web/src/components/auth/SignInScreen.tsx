@@ -90,7 +90,7 @@ export function PairingDialog({
             Pairing codes can only be generated on the machine running the gateway. Run:
           </p>
           <code
-            className="block px-3 py-2 rounded-lg font-mono text-xs break-all select-all"
+            className="block px-3 py-2 rounded-lg font-mono text-xs break-words select-all text-left"
             style={{
               background: "var(--pc-bg-code)",
               color: "var(--pc-text-primary)",
