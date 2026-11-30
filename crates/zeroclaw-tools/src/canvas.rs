@@ -399,6 +399,7 @@ impl CanvasStore {
         };
 
         let mut store = self.inner.write();
+        Self::prune_unused_empty_locked(&mut store);
 
         // Enforce canvas count limit for new canvases.
         if !store.contains_key(canvas_id) && store.len() >= MAX_CANVAS_COUNT {
@@ -495,6 +496,7 @@ impl CanvasStore {
     /// Returns `None` if the canvas does not exist and the limit has been reached.
     pub fn subscribe(&self, canvas_id: &str) -> Option<broadcast::Receiver<CanvasFrame>> {
         let mut store = self.inner.write();
+        Self::prune_unused_empty_locked(&mut store);
 
         // Enforce canvas count limit for new entries.
         if !store.contains_key(canvas_id) && store.len() >= MAX_CANVAS_COUNT {
@@ -515,7 +517,19 @@ impl CanvasStore {
     /// List all canvas IDs that currently have content.
     pub fn list(&self) -> Vec<String> {
         let store = self.inner.read();
-        store.keys().cloned().collect()
+        store
+            .iter()
+            .filter(|(_, entry)| entry.current.is_some())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Drop empty canvases that have no live subscribers so they stop counting
+    /// toward the maximum canvas count.
+    fn prune_unused_empty_locked(store: &mut HashMap<String, CanvasEntry>) {
+        store.retain(|_, entry| {
+            entry.current.is_some() || !entry.history.is_empty() || entry.tx.receiver_count() > 0
+        });
     }
 }
 
@@ -1040,6 +1054,32 @@ mod tests {
         assert!(store.render("canvas_0", "html", "updated").is_some());
     }
 
+    #[test]
+    fn canvas_store_list_omits_empty_canvases_and_clear_frees_slots() {
+        let store = CanvasStore::new();
+        assert!(store.render("keep", "html", "<p>hi</p>").is_some());
+        assert!(store.render("drop", "html", "<p>bye</p>").is_some());
+        assert!(store.subscribe("view-only").is_some());
+
+        let mut listed = store.list();
+        listed.sort();
+        assert_eq!(listed, vec!["drop".to_string(), "keep".to_string()]);
+
+        assert!(store.clear("drop").existed);
+        let mut listed = store.list();
+        listed.sort();
+        assert_eq!(listed, vec!["keep".to_string()]);
+
+        // Fill the remaining slots after clearing one without viewers.
+        for i in 0..(MAX_CANVAS_COUNT - 2) {
+            // keep + view-only still occupy slots; drop was removed.
+            assert!(
+                store.render(&format!("fill_{i}"), "html", "x").is_some(),
+                "expected fill_{i} to fit after clear freed a slot"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn canvas_tool_eval_missing_expression() {
         let store = CanvasStore::new();
@@ -1469,7 +1509,10 @@ mod tests {
         store.render("watched", "text", "b").unwrap();
         let mut viewer = store.subscribe("watched").unwrap();
         assert!(store.clear("watched").existed);
-        assert_eq!(store.list(), vec!["watched".to_string()]);
+        assert!(
+            store.list().is_empty(),
+            "a cleared canvas has no content to list, even while watched"
+        );
         assert_eq!(viewer.try_recv().unwrap().content_type, "clear");
         drop(viewer);
         assert!(store.clear("watched").existed);

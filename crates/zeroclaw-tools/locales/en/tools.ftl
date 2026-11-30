@@ -9,6 +9,9 @@
 #
 # Literal { and } in values must be escaped as {"{"}  and  {"}"} respectively.
 
+# Keep the DISMISSED status marker literal when translating the surrounding text.
+tool-ask-user-result-dismissed = DISMISSED: the question was closed without a choice.
+
 tool-backup = Create, list, verify, and restore shared data directory backups
 
 tool-browser = Web/browser automation with pluggable backends (agent-browser, rust-native, computer_use). Supports DOM actions plus optional OS-level actions (mouse_move, mouse_click, mouse_drag, key_type, key_press, screen_capture) through a computer-use sidecar. Use 'snapshot' to map interactive elements to refs (@e1, @e2). Enforces browser.allowed_domains for open actions.
@@ -261,6 +264,15 @@ tool-web-search-tool-error-anysearch-invalid-response = Invalid AnySearch API re
 tool-web-search-tool-error-anysearch-api = AnySearch returned error (code { $code }): { $message }
 tool-web-search-tool-anysearch-no-title = No title
 tool-web-search-tool-anysearch-no-error-details = no error details
+tool-web-search-tool-error-firecrawl-api-key-not-configured = Firecrawl API key not configured. Set [web_search] firecrawl_api_key in config.toml (or ZEROCLAW_web_search__firecrawl_api_key). Obtain one at https://www.firecrawl.dev/app/api-keys?utm_source=zeroclaw&utm_medium=integration
+tool-web-search-tool-error-firecrawl-api-key-decrypted-empty = Firecrawl API key not configured (decrypted value is empty)
+tool-web-search-tool-error-firecrawl-config-read = Failed to read config file { $path } for Firecrawl API key: { $error }
+tool-web-search-tool-error-firecrawl-config-parse = Failed to parse config file { $path } for Firecrawl API key (error_code={ $error_code }{ $location }). Fix the TOML syntax; the parser message is withheld because it can quote the offending line.
+tool-web-search-tool-error-firecrawl-config-parse-line = , line={ $line }
+tool-web-search-tool-error-firecrawl-invalid-response = Invalid Firecrawl API response
+tool-web-search-tool-error-firecrawl-api = Firecrawl search returned an error: { $message }
+tool-web-search-tool-firecrawl-no-title = No title
+tool-web-search-tool-firecrawl-no-error-details = (no message)
 
 tool-workspace = Manage multi-client workspaces. Subcommands: list, switch, create, info, export. Each workspace provides isolated memory, audit, secrets, and tool restrictions.
 
