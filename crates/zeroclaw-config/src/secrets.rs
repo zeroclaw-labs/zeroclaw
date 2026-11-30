@@ -169,18 +169,22 @@ fn credential_directory_is_shared_writable(metadata: &fs::Metadata) -> bool {
     metadata.mode() & 0o022 != 0
 }
 
+// Distinguish genuine absence from inspection failure without other checks.
+fn profile_directory_entry_exists(dir: &Path) -> Result<bool> {
+    match fs::symlink_metadata(dir) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error)
+            .with_context(|| format!("Failed to inspect credential directory {}", dir.display())),
+    }
+}
+
 #[cfg(unix)]
 fn read_only_profile_directory_with(dir: &Path, euid: u32) -> Result<Option<PathBuf>> {
     use std::os::unix::fs::MetadataExt;
     let dir = nonempty_dir(dir);
-    match fs::symlink_metadata(dir) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| {
-                format!("Failed to inspect credential directory {}", dir.display())
-            });
-        }
+    if !profile_directory_entry_exists(dir)? {
+        return Ok(None);
     }
     let (resolved, file) = open_credential_directory(dir)?;
     let metadata = credential_directory_metadata(&file, dir, euid)?;
@@ -370,14 +374,8 @@ impl SecretStore {
         #[cfg(not(unix))]
         let directory = {
             let dir = nonempty_dir(dir);
-            match fs::symlink_metadata(dir) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("Failed to inspect credential directory {}", dir.display())
-                    });
-                }
-                Ok(_) => {}
+            if !profile_directory_entry_exists(dir)? {
+                return Ok(None);
             }
             let metadata = fs::metadata(dir).with_context(|| {
                 format!("Failed to inspect credential directory {}", dir.display())
@@ -1145,7 +1143,7 @@ fn prepare_operator_key_dir(parent: &Path, install_dir: &Path, euid: u32) -> Res
             metadata.uid()
         );
         anyhow::ensure!(
-            metadata.mode() & 0o022 == 0,
+            !credential_directory_is_shared_writable(&metadata),
             "Operator key directory {} is shared-writable (mode {:o}); refusing key creation without changing permissions",
             parent.display(),
             metadata.mode() & 0o7777
