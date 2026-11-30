@@ -62,6 +62,17 @@ impl crate::traits::ChannelConfig for SimplexConfig {
     }
 }
 
+/// Live call audio and credentials must stay on the local host.
+pub fn live_transcription_url_allowed(uri: &str) -> bool {
+    url::Url::parse(uri).is_ok_and(|url| {
+        matches!(url.scheme(), "ws" | "wss")
+            && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,15 +99,4 @@ mod tests {
             assert!(config.validate("test").is_ok());
         }
     }
-}
-
-/// Live call audio and credentials must stay on the local host.
-pub fn live_transcription_url_allowed(uri: &str) -> bool {
-    url::Url::parse(uri).is_ok_and(|url| {
-        matches!(url.scheme(), "ws" | "wss")
-            && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost"))
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.fragment().is_none()
-    })
 }
