@@ -32660,6 +32660,26 @@ command = "rm independent-delegate-marker"
         supplied: &[&str],
         native: bool,
     ) -> Vec<String> {
+        bounded_offered_tool_names_constructed_on(
+            config,
+            target_alias,
+            parent_tools,
+            supplied,
+            native,
+            Arc::new(crate::platform::NativeRuntime::new()),
+        )
+        .await
+    }
+
+    /// [`bounded_offered_tool_names_constructed`] on the given runtime adapter.
+    async fn bounded_offered_tool_names_constructed_on(
+        config: &Arc<zeroclaw_config::schema::Config>,
+        target_alias: &str,
+        parent_tools: Vec<Arc<dyn Tool>>,
+        supplied: &[&str],
+        native: bool,
+        runtime: Arc<dyn crate::platform::RuntimeAdapter>,
+    ) -> Vec<String> {
         let tmp = TempDir::new().unwrap();
         let caller_policy =
             Arc::new(SecurityPolicy::for_agent(config, "caller").expect("caller policy resolves"));
@@ -32679,7 +32699,7 @@ command = "rm independent-delegate-marker"
         };
         let tool = DelegateTool::new(config.agents.clone(), None, caller_policy)
             .with_root_config(Arc::clone(config))
-            .with_runtime(Arc::new(crate::platform::NativeRuntime::new()))
+            .with_runtime(runtime)
             .with_memory(memory)
             .with_capabilities(capabilities, None)
             .with_caller_alias("caller")
@@ -32710,6 +32730,135 @@ command = "rm independent-delegate-marker"
             .expect("bounded delegation runs");
         assert!(result.success, "delegation failed: {:?}", result.error);
         seen.lock().unwrap().clone()
+    }
+
+    /// A runtime that reports no shell: `ShellDialect::None` is what
+    /// `has_shell_access` derives from, so the adapter cannot claim one.
+    struct NoShellTestRuntime;
+
+    impl crate::platform::RuntimeAdapter for NoShellTestRuntime {
+        fn name(&self) -> &str {
+            "no-shell-test-runtime"
+        }
+
+        fn has_filesystem_access(&self) -> bool {
+            true
+        }
+
+        fn storage_path(&self) -> PathBuf {
+            std::env::temp_dir()
+        }
+
+        fn supports_long_running(&self) -> bool {
+            false
+        }
+
+        fn shell_dialect(&self) -> crate::platform::ShellDialect {
+            crate::platform::ShellDialect::None
+        }
+
+        fn build_shell_command(
+            &self,
+            _command: &str,
+            _workspace_dir: &Path,
+        ) -> anyhow::Result<tokio::process::Command> {
+            anyhow::bail!("this runtime has no shell")
+        }
+    }
+
+    /// The normal registry registers no `shell` on a runtime without one, so the
+    /// bounded rebuild must not add one for the target. The same registry on a
+    /// runtime with a shell is the control: there `shell` IS rebuilt and reaches
+    /// the target, so the omission below is the runtime and not a missing grant.
+    #[tokio::test]
+    async fn bounded_rebuild_offers_no_shell_when_the_runtime_has_none() {
+        let tmp = TempDir::new().unwrap();
+        let config = bounded_reuse_config(&["calculator", "shell"], false, &tmp);
+        let parent = || -> Vec<Arc<dyn Tool>> {
+            vec![
+                Arc::new(crate::tools::CalculatorTool::new()),
+                Arc::new(NamedFixtureTool("shell")),
+            ]
+        };
+
+        let with_shell = bounded_offered_tool_names_constructed_on(
+            &config,
+            "target",
+            parent(),
+            &[],
+            true,
+            Arc::new(crate::platform::NativeRuntime::new()),
+        )
+        .await;
+        assert!(
+            with_shell.iter().any(|n| n == "shell"),
+            "control: a runtime with a shell rebuilds `shell` for the target, got {with_shell:?}"
+        );
+
+        let without_shell = bounded_offered_tool_names_constructed_on(
+            &config,
+            "target",
+            parent(),
+            &[],
+            true,
+            Arc::new(NoShellTestRuntime),
+        )
+        .await;
+        assert!(
+            without_shell.iter().any(|n| n == "calculator"),
+            "control: the registry is not empty, got {without_shell:?}"
+        );
+        assert!(
+            !without_shell.iter().any(|n| n == "shell"),
+            "a runtime with no shell must not get `shell` back from the rebuild, got {without_shell:?}"
+        );
+    }
+
+    /// `schedule` creates shell jobs only, and the normal registry omits it on a
+    /// runtime without a shell, so the bounded rebuild omits it there too. A
+    /// runtime with a shell is the control.
+    #[tokio::test]
+    async fn bounded_rebuild_offers_no_schedule_when_the_runtime_has_no_shell() {
+        let tmp = TempDir::new().unwrap();
+        let config = bounded_reuse_config(&["calculator", "schedule"], false, &tmp);
+        let parent = || -> Vec<Arc<dyn Tool>> {
+            vec![
+                Arc::new(crate::tools::CalculatorTool::new()),
+                Arc::new(NamedFixtureTool("schedule")),
+            ]
+        };
+
+        let with_shell = bounded_offered_tool_names_constructed_on(
+            &config,
+            "target",
+            parent(),
+            &[],
+            true,
+            Arc::new(crate::platform::NativeRuntime::new()),
+        )
+        .await;
+        assert!(
+            with_shell.iter().any(|n| n == "schedule"),
+            "control: a runtime with a shell rebuilds `schedule` for the target, got {with_shell:?}"
+        );
+
+        let without_shell = bounded_offered_tool_names_constructed_on(
+            &config,
+            "target",
+            parent(),
+            &[],
+            true,
+            Arc::new(NoShellTestRuntime),
+        )
+        .await;
+        assert!(
+            without_shell.iter().any(|n| n == "calculator"),
+            "control: the registry is not empty, got {without_shell:?}"
+        );
+        assert!(
+            !without_shell.iter().any(|n| n == "schedule"),
+            "a runtime with no shell must not get `schedule` back from the rebuild, got {without_shell:?}"
+        );
     }
 
     /// [`bounded_offered_tool_names`] for a delegation ADMITTED against `admitted`,
