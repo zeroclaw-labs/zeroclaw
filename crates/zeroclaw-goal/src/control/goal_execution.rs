@@ -1174,12 +1174,17 @@ impl GoalExecutionSupervisor {
                 .await;
             return Ok(None);
         }
-        let goal = self
-            .engine
-            .registry
-            .get_goal_task(&current.id)
-            .await?
-            .context("Goal extension disappeared while classifying a fenced operation")?;
+        let registry = self.engine.registry.as_ref();
+        let Some(goal) = super::read_task_snapshot_extension(registry, &current, async || {
+            registry.current_goal_for_session(scope.session_id()).await
+        })
+        .await
+        .context("read Goal snapshot while classifying a fenced operation")?
+        else {
+            self.remove_worker_if_exact(scope.session_id(), &worker)
+                .await;
+            return Ok(None);
+        };
         if let Some((pending_id, admitted_epoch)) =
             goal.pending_call_id.as_deref().zip(goal.pending_call_epoch)
         {

@@ -2923,9 +2923,85 @@ mod supervisor_error_contract {
 
     type ResumeAtProjection = Mutex<Option<(Weak<GoalExecutionSupervisor>, GoalExecutionScope)>>;
 
+    struct ReplaceDuringCancelDrain {
+        supervisor: Weak<GoalExecutionSupervisor>,
+        scope: GoalExecutionScope,
+        config: Config,
+        driver: Arc<HeldDriver>,
+        released: AtomicBool,
+        replacement: Mutex<Option<String>>,
+    }
+
+    tokio::task_local! {
+        // Scope the injection to the cancel drainer, not the separately
+        // spawned worker that also reads the task and extension as it settles.
+        static CANCEL_DRAIN_REPLACEMENT: Arc<ReplaceDuringCancelDrain>;
+    }
+
     struct ProjectionRaceRegistry {
         store: Arc<SqliteTaskStore>,
         resume: Arc<ResumeAtProjection>,
+    }
+
+    impl ProjectionRaceRegistry {
+        async fn replace_during_cancel_drain(
+            &self,
+            task: &TaskRecord,
+            hook: &ReplaceDuringCancelDrain,
+        ) -> anyhow::Result<()> {
+            if task.id != hook.scope.task_id()
+                || task.status != TaskStatus::Cancelled
+                || hook.replacement.lock().unwrap().is_some()
+            {
+                return Ok(());
+            }
+            assert_eq!(
+                Some(task.execution_epoch),
+                hook.scope.execution_epoch().checked_add(1)
+            );
+            assert!(
+                hook.supervisor
+                    .upgrade()
+                    .unwrap()
+                    .owns_scope(&hook.scope)
+                    .await
+            );
+            let goal = self.store.get_goal_task(&task.id).await?.unwrap();
+            if goal.pending_call_id.is_some() {
+                // The pre-drain read must see the operation still admitted.
+                // Only now release the worker to settle and report completion.
+                assert_eq!(goal.pending_call_epoch, Some(hook.scope.execution_epoch()));
+                assert!(!hook.released.swap(true, Ordering::SeqCst));
+                hook.driver.release.add_permits(1);
+                return Ok(());
+            }
+            assert!(hook.released.load(Ordering::SeqCst));
+            assert!(goal.pending_call_epoch.is_none());
+            assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+
+            // The drainer has captured the settled Cancelled task but not
+            // its extension. Same-owner Start removes both predecessor rows.
+            let settings = host_settings(&hook.config);
+            let submission = GoalExecutionHost::new()
+                .submit(
+                    &settings,
+                    matrix_ingress(),
+                    hook.driver.clone(),
+                    GoalCommand::Start {
+                        budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
+                        objective: "replace the settled cancelled goal".into(),
+                    },
+                )
+                .await?;
+            let response = GoalController::new(self.store.clone())
+                .submit(&settings, &submission)
+                .await?;
+            let GoalResponse::Started(replacement) = response else {
+                panic!("same-owner Start must replace the settled predecessor: {response:?}");
+            };
+            *hook.replacement.lock().unwrap() = Some(replacement.task_id);
+            Ok(())
+        }
     }
 
     #[async_trait]
@@ -2959,6 +3035,11 @@ mod supervisor_error_contract {
                         .await?,
                     GoalTransitionResult::Applied
                 );
+            }
+            if let Some(task) = &current
+                && let Ok(hook) = CANCEL_DRAIN_REPLACEMENT.try_with(Arc::clone)
+            {
+                self.replace_during_cancel_drain(task, &hook).await?;
             }
             Ok(current)
         }
@@ -3445,6 +3526,73 @@ mod supervisor_error_contract {
             response.is_none(),
             "the superseded pause must not be projected with resumed extension data: {response:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn supervisor_cancel_drain_retires_predecessor_replaced_during_classification() {
+        let mut fixture = Fixture::new_with_registry(
+            HeldTurn::Parent,
+            None,
+            Some(GoalAccountingState::Complete),
+            false,
+            |store| {
+                Arc::new(ProjectionRaceRegistry {
+                    store,
+                    resume: Arc::new(ResumeAtProjection::default()),
+                })
+            },
+        )
+        .await;
+        fixture.start().await;
+        let mut cancel = fixture
+            .supervisor
+            .submit(
+                &host_settings(&fixture.config),
+                matrix_ingress(),
+                fixture.driver.clone(),
+                GoalCommand::Cancel,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            cancel.response(),
+            GoalResponse::TransitionPending(zeroclaw_goal::GoalPendingAction::Cancel)
+        ));
+        let hook = Arc::new(ReplaceDuringCancelDrain {
+            supervisor: Arc::downgrade(&fixture.supervisor),
+            scope: fixture.scope.clone(),
+            config: fixture.config.clone(),
+            driver: fixture.driver.clone(),
+            released: AtomicBool::new(false),
+            replacement: Mutex::new(None),
+        });
+        let response = CANCEL_DRAIN_REPLACEMENT
+            .scope(
+                hook.clone(),
+                fixture
+                    .supervisor
+                    .launch_after_response(&fixture.source, &mut cancel),
+            )
+            .await;
+        let replacement = hook.replacement.lock().unwrap().take().unwrap();
+        let current = fixture.task().await;
+        assert_ne!(current.id, fixture.scope.task_id());
+        assert_eq!(current.id, replacement);
+        assert_eq!(current.status, TaskStatus::Running);
+        assert_eq!(current.execution_epoch, 1);
+        assert!(
+            fixture
+                .store
+                .get_goal_task(fixture.scope.task_id())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            matches!(response, Ok(None)),
+            "a replaced predecessor has no cancellation notice: {response:?}"
+        );
+        assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
     }
 
     #[tokio::test]
