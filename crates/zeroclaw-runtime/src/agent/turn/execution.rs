@@ -4,8 +4,10 @@ use std::sync::{Arc, Mutex};
 
 use zeroclaw_api::model_provider::{ChatRequest, ChatResponse, SemanticEmptyTerminalCompletion};
 use zeroclaw_config::schema::{MultimodalConfig, PacingConfig, ResolvedContextLimits};
-use zeroclaw_providers::dispatch::{AccountedAttempt, with_exact_dispatch_route};
-use zeroclaw_providers::{ChatMessage, ModelProvider, ProviderDispatch, multimodal};
+use zeroclaw_providers::dispatch::{
+    AccountedAttempt, AccountedCallReport, AccountedChatScope, with_exact_dispatch_route,
+};
+use zeroclaw_providers::{ModelProvider, ProviderDispatch, multimodal};
 
 use super::{ContextLimitsResolver, LoopKnobs, ModelSwitchCallback};
 use crate::agent::tool_receipts::ReceiptGenerator;
@@ -15,6 +17,66 @@ use crate::observability::Observer;
 use crate::security::SecurityPolicy;
 use crate::tools::ActivatedToolSet;
 use crate::tools::scoped::ScopedToolRegistry;
+
+/// Normal exits hand all attempts to the settlement owner. If an outer
+/// timeout drops this call instead, settle only the already-known native
+/// truncations, using the cost context captured before polling the provider.
+pub(crate) struct NativeIncompleteHandoff<'a> {
+    scope: &'a AccountedChatScope,
+    cost_context: Option<crate::agent::cost::ToolLoopCostTrackingContext>,
+    session_key: Option<String>,
+}
+
+impl<'a> NativeIncompleteHandoff<'a> {
+    pub(crate) fn new(scope: &'a AccountedChatScope) -> Self {
+        use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE};
+        let cost_context = TOOL_LOOP_COST_TRACKING_CONTEXT
+            .try_with(Clone::clone)
+            .ok()
+            .flatten()
+            .map(|mut context| {
+                if let Some(usage) = TOOL_LOOP_TURN_USAGE.try_with(Clone::clone).ok().flatten() {
+                    context.turn_usage = usage;
+                }
+                context
+            });
+        Self {
+            scope,
+            cost_context,
+            session_key: zeroclaw_api::TOOL_LOOP_SESSION_KEY
+                .try_with(Clone::clone)
+                .ok()
+                .flatten(),
+        }
+    }
+
+    pub(crate) fn take(mut self) -> AccountedCallReport {
+        self.cost_context = None;
+        self.scope.take()
+    }
+}
+
+impl Drop for NativeIncompleteHandoff<'_> {
+    fn drop(&mut self) {
+        use crate::agent::cost::{
+            TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE, settle_provider_attempts,
+        };
+        let Some(context) = self.cost_context.take() else {
+            return;
+        };
+        let attempts = self.scope.take_abandoned_anthropic_incomplete();
+        if attempts.is_empty() {
+            return;
+        }
+        TOOL_LOOP_COST_TRACKING_CONTEXT.sync_scope(Some(context), || {
+            TOOL_LOOP_TURN_USAGE.sync_scope(None, || {
+                zeroclaw_api::TOOL_LOOP_SESSION_KEY.sync_scope(self.session_key.take(), || {
+                    settle_provider_attempts(&attempts, None);
+                });
+            });
+        });
+    }
+}
 
 /// The resolved model binding: which provider, model, and temperature a turn
 /// uses. The base layer any LLM call needs; [`ResolvedAgentExecution`] composes
@@ -45,10 +107,9 @@ pub struct SettledAttemptSummary {
     pub output_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
     pub accepted: bool,
-    /// Display-only estimate of the finalized, sanitized request's input tokens
-    /// when the provider omitted `input_tokens`, floored at any known cached
-    /// subset. Rejected attempts leave this `None`; accounting reads only
-    /// provider-reported usage.
+    /// Display-only estimate of the summary request's input tokens, set by
+    /// the caller when the provider omitted `input_tokens`. Rejected attempts
+    /// leave this `None`; accounting reads only `input_tokens`.
     pub estimated_input_tokens: Option<u64>,
 }
 
@@ -74,72 +135,7 @@ fn extend_rejected_summaries(out: &mut Vec<SettledAttemptSummary>, attempts: &[A
     }
 }
 
-/// Own settlement outside the cancellable provider operation. Normal completion
-/// consumes the report explicitly; dropping the query closes unfinished leaves
-/// and settles only their known usage, without accepting a response or retrying.
-struct QueryAccounting<'a> {
-    scope: zeroclaw_providers::dispatch::AccountedChatScope,
-    settled_out: &'a mut Vec<SettledAttemptSummary>,
-    pending_settlement: bool,
-}
-
-impl QueryAccounting<'_> {
-    fn take(&mut self) -> zeroclaw_providers::dispatch::AccountedCallReport {
-        let report = self.scope.take();
-        self.pending_settlement = false;
-        report
-    }
-}
-
-impl Drop for QueryAccounting<'_> {
-    fn drop(&mut self) {
-        if self.pending_settlement {
-            let report = self.scope.take();
-            crate::agent::cost::settle_provider_attempts(report.attempts(), None);
-            extend_rejected_summaries(self.settled_out, report.attempts());
-        }
-    }
-}
-
 impl ResolvedModelAccess<'_> {
-    /// Run a text-only system/user query through the canonical structured
-    /// accounting path. Text-only callers must not bypass `run_model_query`,
-    /// because a Reliable recovery can carry rejected-attempt usage.
-    pub async fn run_text_query(
-        &self,
-        system_prompt: Option<&str>,
-        message: &str,
-    ) -> anyhow::Result<String> {
-        let mut messages = Vec::with_capacity(usize::from(system_prompt.is_some()) + 1);
-        if let Some(system_prompt) = system_prompt {
-            messages.push(ChatMessage::system(system_prompt));
-        }
-        messages.push(ChatMessage::user(message));
-
-        let mut settled = Vec::new();
-        let response = self
-            .run_model_query(
-                ChatRequest {
-                    messages: &messages,
-                    tools: None,
-                    thinking: None,
-                },
-                &mut settled,
-            )
-            .await?;
-        if !response.tool_calls.is_empty() {
-            anyhow::bail!("text-only model query returned unexpected tool calls");
-        }
-        let text = response
-            .text
-            .ok_or_else(|| anyhow::Error::new(SemanticEmptyTerminalCompletion))?;
-        let text = zeroclaw_api::model_provider::normalize_terminal_display_text(&text);
-        if text.is_empty() {
-            return Err(anyhow::Error::new(SemanticEmptyTerminalCompletion));
-        }
-        Ok(text)
-    }
-
     pub async fn run_model_query(
         &self,
         request: ChatRequest<'_>,
@@ -163,7 +159,6 @@ impl ResolvedModelAccess<'_> {
             tools,
             thinking,
         } = request;
-        let text_only = tools.is_none();
         let sanitized = multimodal::sanitize_audio_markers(messages);
         let sanitized = multimodal::sanitize_image_markers(&sanitized);
         let request = ChatRequest {
@@ -172,13 +167,9 @@ impl ResolvedModelAccess<'_> {
             thinking,
         };
         let dispatcher = ProviderDispatch::from_ref(self.model_provider);
-        let mut accounting_owner = QueryAccounting {
-            scope: zeroclaw_providers::dispatch::AccountedChatScope::new(),
-            settled_out,
-            pending_settlement: true,
-        };
-        let result = accounting_owner
-            .scope
+        let scope = AccountedChatScope::new();
+        let handoff = NativeIncompleteHandoff::new(&scope);
+        let result = scope
             // The route identity records the model that actually serves this
             // request, while the dispatch call keeps the provider-facing
             // selector: a routed provider may need `hint:<name>` even though
@@ -189,15 +180,10 @@ impl ResolvedModelAccess<'_> {
                 dispatcher.chat(request, self.dispatch_model, self.temperature),
             ))
             .await;
-        if matches!(
-            result.as_ref(),
-            Ok(response)
-                if !response.is_semantically_empty_terminal()
-                    && (!text_only || response.tool_calls.is_empty())
-        ) {
-            accounting_owner.scope.mark_logical_success();
+        if result.is_ok() {
+            scope.mark_logical_success();
         }
-        let accounting = accounting_owner.take();
+        let accounting = handoff.take();
 
         let attempts = accounting.attempts();
 
@@ -214,13 +200,8 @@ impl ResolvedModelAccess<'_> {
                 // cause to every one-shot caller.
                 if response.is_semantically_empty_terminal() {
                     crate::agent::cost::settle_provider_attempts(attempts, None);
-                    extend_rejected_summaries(accounting_owner.settled_out, attempts);
+                    extend_rejected_summaries(settled_out, attempts);
                     return Err(anyhow::Error::new(SemanticEmptyTerminalCompletion));
-                }
-                if text_only && !response.tool_calls.is_empty() {
-                    crate::agent::cost::settle_provider_attempts(attempts, None);
-                    extend_rejected_summaries(accounting_owner.settled_out, attempts);
-                    anyhow::bail!("text-only model query returned unexpected tool calls");
                 }
                 zeroclaw_providers::dispatch::commit_accepted_provider_route(accepted_route);
                 crate::agent::cost::settle_provider_attempts(
@@ -228,7 +209,7 @@ impl ResolvedModelAccess<'_> {
                     None,
                 );
                 extend_rejected_summaries(
-                    accounting_owner.settled_out,
+                    settled_out,
                     &attempts[..attempts.len().saturating_sub(1)],
                 );
                 // Only a semantically valid result controls accepted context
@@ -241,42 +222,34 @@ impl ResolvedModelAccess<'_> {
                     )
                     .map(|(_, cost_usd)| cost_usd)
                 });
-                // This seam owns the request after hooks, trimming and final
-                // media sanitization. Estimate that request, not mutable caller
-                // history, and never turn the estimate into billable usage.
-                let input_tokens = response.usage.as_ref().and_then(|usage| usage.input_tokens);
-                let cached_input_tokens = response
-                    .usage
-                    .as_ref()
-                    .and_then(|usage| usage.cached_input_tokens);
-                let estimated_input_tokens = input_tokens
-                    .is_none()
-                    .then(|| {
-                        (crate::agent::history::estimate_history_tokens(&sanitized) as u64)
-                            .max(cached_input_tokens.unwrap_or(0))
-                    })
-                    .filter(|&estimate| estimate > 0);
                 // The accepted leaf is always projected (even usage-less, so
                 // terminal identity stays coherent); the caller emits it with
                 // `accepted: true`.
-                accounting_owner.settled_out.push(SettledAttemptSummary {
+                settled_out.push(SettledAttemptSummary {
                     provider_ref: served_provider,
                     model: served_model,
-                    input_tokens,
-                    cached_input_tokens,
+                    input_tokens: response.usage.as_ref().and_then(|usage| usage.input_tokens),
+                    cached_input_tokens: response
+                        .usage
+                        .as_ref()
+                        .and_then(|usage| usage.cached_input_tokens),
                     output_tokens: response
                         .usage
                         .as_ref()
                         .and_then(|usage| usage.output_tokens),
                     cost_usd: accepted_cost_usd,
                     accepted: true,
-                    estimated_input_tokens,
+                    // The caller (max_iter) fills this from the summary
+                    // request's message history when the provider omitted
+                    // `input_tokens`, so the context meter keeps its numerator
+                    // after the final-summary event.
+                    estimated_input_tokens: None,
                 });
                 Ok(response)
             }
             Err(error) => {
                 crate::agent::cost::settle_provider_attempts(attempts, None);
-                extend_rejected_summaries(accounting_owner.settled_out, attempts);
+                extend_rejected_summaries(settled_out, attempts);
                 Err(error)
             }
         }
@@ -567,101 +540,6 @@ mod run_model_query_tests {
         }
     }
 
-    struct PendingProvider {
-        calls: Arc<AtomicUsize>,
-    }
-
-    #[async_trait]
-    impl ModelProvider for PendingProvider {
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<String> {
-            anyhow::bail!("unused")
-        }
-
-        async fn chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<ChatResponse> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            std::future::pending().await
-        }
-    }
-
-    impl Attributable for PendingProvider {
-        fn role(&self) -> Role {
-            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
-        }
-
-        fn alias(&self) -> &str {
-            "pending-test"
-        }
-    }
-
-    #[tokio::test]
-    async fn run_text_query_timeout_settles_completed_rejected_usage_once() {
-        let pending_calls = Arc::new(AtomicUsize::new(0));
-        let reliable = ReliableModelProvider::new(
-            "reliable",
-            vec![
-                (
-                    "rejected".to_string(),
-                    Box::new(DirectResponseProvider {
-                        response: ChatResponse {
-                            text: None,
-                            tool_calls: Vec::new(),
-                            usage: Some(TokenUsage {
-                                input_tokens: Some(10),
-                                output_tokens: Some(5),
-                                ..TokenUsage::default()
-                            }),
-                            reasoning_content: None,
-                        },
-                    }) as Box<dyn ModelProvider>,
-                ),
-                (
-                    "pending".to_string(),
-                    Box::new(PendingProvider {
-                        calls: Arc::clone(&pending_calls),
-                    }) as Box<dyn ModelProvider>,
-                ),
-            ],
-            0,
-            1,
-        );
-        let ctx = ToolLoopCostTrackingContext::usage_only();
-        let turn_usage = Arc::clone(&ctx.turn_usage);
-        turn_usage.lock().last_input_tokens = 999;
-        let result = TOOL_LOOP_COST_TRACKING_CONTEXT
-            .scope(Some(ctx), async {
-                let access = ResolvedModelAccess {
-                    model_provider: &reliable,
-                    provider_name: "reliable",
-                    model: "test-model",
-                    dispatch_model: "test-model",
-                    temperature: None,
-                };
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(30),
-                    access.run_text_query(None, "hi"),
-                )
-                .await
-            })
-            .await;
-        assert!(result.is_err(), "the second candidate must time out");
-        assert_eq!(pending_calls.load(Ordering::SeqCst), 1);
-        let recorded = *turn_usage.lock();
-        assert_eq!(recorded.input_tokens, 10);
-        assert_eq!(recorded.output_tokens, 5);
-        assert_eq!(recorded.last_input_tokens, 999);
-    }
-
     fn access(provider: &UsageProvider) -> ResolvedModelAccess<'_> {
         ResolvedModelAccess {
             model_provider: provider,
@@ -792,11 +670,9 @@ mod run_model_query_tests {
         assert!(!summaries[0].accepted);
         assert_eq!(summaries[0].input_tokens, Some(80));
         assert_eq!(summaries[0].output_tokens, Some(5));
-        assert_eq!(summaries[0].estimated_input_tokens, None);
         assert!(summaries[1].accepted);
         assert_eq!(summaries[1].input_tokens, Some(80));
         assert_eq!(summaries[1].output_tokens, Some(7));
-        assert_eq!(summaries[1].estimated_input_tokens, None);
     }
 
     #[tokio::test]
@@ -944,13 +820,7 @@ mod run_model_query_tests {
     #[tokio::test]
     async fn run_model_query_rejects_direct_semantic_empty_text_before_accepted_accounting() {
         let messages = [ChatMessage::user("hi")];
-        for text in [
-            "",
-            " \n\t",
-            "<think>internal reasoning</think>",
-            "<eom>",
-            "<think>internal reasoning</think><eom><|eom|>",
-        ] {
+        for text in ["", " \n\t", "<think>internal reasoning</think>"] {
             let provider = DirectResponseProvider {
                 response: ChatResponse {
                     text: Some(text.to_string()),
@@ -995,26 +865,7 @@ mod run_model_query_tests {
     }
 
     #[tokio::test]
-    async fn run_text_query_returns_normalized_terminal_text() {
-        let provider = DirectResponseProvider {
-            response: ChatResponse {
-                text: Some("answer<eom>".to_string()),
-                tool_calls: Vec::new(),
-                usage: None,
-                reasoning_content: None,
-            },
-        };
-
-        let response = direct_access(&provider)
-            .run_text_query(None, "hi")
-            .await
-            .expect("nonempty terminal text must succeed");
-
-        assert_eq!(response, "answer");
-    }
-
-    #[tokio::test]
-    async fn run_model_query_rejects_unexpected_tool_calls_before_accepted_accounting() {
+    async fn run_model_query_keeps_direct_tool_only_response_valid() {
         let provider = DirectResponseProvider {
             response: ChatResponse {
                 text: None,
@@ -1036,9 +887,8 @@ mod run_model_query_tests {
         let messages = [ChatMessage::user("hi")];
         let ctx = ToolLoopCostTrackingContext::usage_only();
         let turn_usage = Arc::clone(&ctx.turn_usage);
-        let mut summaries = Vec::new();
 
-        let error = TOOL_LOOP_COST_TRACKING_CONTEXT
+        let response = TOOL_LOOP_COST_TRACKING_CONTEXT
             .scope(Some(ctx), async {
                 direct_access(&provider)
                     .run_model_query(
@@ -1047,21 +897,17 @@ mod run_model_query_tests {
                             tools: None,
                             thinking: None,
                         },
-                        &mut summaries,
+                        &mut Vec::new(),
                     )
                     .await
             })
             .await
-            .expect_err("a text-only query must reject unexpected tool calls");
+            .expect("a direct tool-only response remains valid");
 
-        assert!(error.to_string().contains("unexpected tool calls"));
+        assert!(response.has_tool_calls());
         let recorded = *turn_usage.lock();
         assert_eq!(recorded.input_tokens, 80);
         assert_eq!(recorded.output_tokens, 5);
-        assert_eq!(recorded.last_input_tokens, 0);
-        assert_eq!(summaries.len(), 1);
-        assert!(!summaries[0].accepted);
-        assert_eq!(summaries[0].input_tokens, Some(80));
-        assert_eq!(summaries[0].output_tokens, Some(5));
+        assert_eq!(recorded.last_input_tokens, 80);
     }
 }

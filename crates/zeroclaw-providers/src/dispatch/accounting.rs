@@ -6,16 +6,299 @@
 //! only.  This deliberately carries no request payload or error text.
 
 use super::{AccountedAttempt, AttemptUsageOutcome, InvalidUsageReason};
-use crate::traits::{ChatResponse, TokenUsage};
+use crate::traits::{ChatResponse, StreamEvent, StreamResult, TokenUsage};
 use futures_util::StreamExt as _;
 use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::sync::Arc;
+use zeroclaw_api::model_provider::AnthropicIncompleteError;
 
 tokio::task_local! {
     static ACTIVE_COLLECTOR: Arc<Mutex<CollectorState>>;
     static POLL_STACK: RefCell<Vec<(usize, DispatchNodeId)>>;
     static ROUTE_STACK: RefCell<Vec<(usize, Arc<RouteIdentity>)>>;
+    static CAP_STREAM_EDGE: (usize, DispatchNodeId, Arc<CapRouteStep>);
+    static CAP_CHAT_INPUT: (usize, DispatchNodeId, RefCell<Option<CapRecovery>>);
+    static CAP_CHAT_CURRENT: (usize, CapRecovery);
+    static CAP_BRANCH: (usize, DispatchNodeId, Arc<Mutex<Option<DispatchNodeId>>>);
+}
+
+/// Immutable identity of a configured wrapper, independent of its display
+/// name, served model or address before it is moved into the provider graph.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CapRouteOwner(Arc<()>);
+
+impl CapRouteOwner {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum CapRouteStep {
+    Reliable {
+        owner: CapRouteOwner,
+        model_slot: usize,
+        entry_index: usize,
+        requested: String,
+        current: String,
+        served: String,
+        candidate: String,
+        sole: bool,
+    },
+    Forward {
+        owner: CapRouteOwner,
+        requested: String,
+        served: String,
+        entry_index: usize,
+    },
+}
+
+#[derive(Debug, Default)]
+struct StructuredStream {
+    incoming: Option<Arc<CapRouteStep>>,
+    native_observed: bool,
+    /// Set by a child only while this node's current poll is on the stack.
+    returned_child: Option<DispatchNodeId>,
+    receiver: usize,
+    requested: String,
+}
+
+#[derive(Debug)]
+struct CapHop {
+    receiver: usize,
+    requested: String,
+    outgoing: Option<Arc<CapRouteStep>>,
+}
+
+#[derive(Debug)]
+struct CapOrigin {
+    hops: Vec<CapHop>,
+    provider: String,
+    error: AnthropicIncompleteError,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CapCursor {
+    origin: Arc<CapOrigin>,
+    index: usize,
+    pub(crate) sole: bool,
+}
+
+impl CapCursor {
+    pub(crate) fn step(&self) -> Option<&CapRouteStep> {
+        self.origin.hops[self.index].outgoing.as_deref()
+    }
+
+    pub(crate) fn next(mut self) -> Self {
+        self.index += 1;
+        self
+    }
+
+    pub(crate) fn has_reliable_child(&self) -> bool {
+        self.origin.hops[self.index + 1..]
+            .iter()
+            .any(|hop| matches!(hop.outgoing.as_deref(), Some(CapRouteStep::Reliable { .. })))
+    }
+
+    pub(crate) fn origin(&self) -> (&str, &AnthropicIncompleteError) {
+        (&self.origin.provider, &self.origin.error)
+    }
+
+    fn matches_receiver(&self, receiver: usize, requested: &str) -> bool {
+        self.origin
+            .hops
+            .get(self.index)
+            .is_some_and(|hop| hop.receiver == receiver && hop.requested == requested)
+    }
+
+    pub(crate) fn mismatch(&self) -> anyhow::Error {
+        anyhow::Error::new(self.origin.error.clone()).context(CapRouteMismatch)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("native completion recovery route no longer matches the observed stream")]
+pub(crate) struct CapRouteMismatch;
+
+#[derive(Clone, Debug)]
+pub(crate) enum CapRecovery {
+    Witnessed(CapCursor),
+    Fresh,
+}
+
+pub(crate) fn cap_recovery_current() -> Option<CapRecovery> {
+    let key = ACTIVE_COLLECTOR.try_with(collector_key).ok()?;
+    CAP_CHAT_CURRENT
+        .try_with(|(scope, recovery)| (*scope == key).then(|| recovery.clone()))
+        .ok()
+        .flatten()
+}
+
+pub(crate) async fn with_cap_recovery<F: std::future::Future>(
+    recovery: Option<CapRecovery>,
+    future: F,
+) -> F::Output {
+    if recovery.is_none() {
+        return future.await;
+    }
+    let parent = ACTIVE_COLLECTOR
+        .try_with(|collector| {
+            let key = collector_key(collector);
+            current_node(key).map(|parent| (key, parent))
+        })
+        .ok()
+        .flatten();
+    if let Some((key, parent)) = parent {
+        CAP_CHAT_INPUT
+            .scope((key, parent, RefCell::new(recovery)), future)
+            .await
+    } else {
+        future.await
+    }
+}
+
+/// The outer dispatch consumes the prepared route once. Each actual child
+/// gets a separately scoped grant for its occurrence, not the parent's slot.
+pub(crate) fn cap_recovery_for_chat(
+    receiver: usize,
+    model: &str,
+) -> anyhow::Result<Option<CapRecovery>> {
+    let Ok(key) = ACTIVE_COLLECTOR.try_with(collector_key) else {
+        return Ok(None);
+    };
+    let parent = current_node(key);
+    let recovery = if parent.is_none() {
+        ACTIVE_COLLECTOR
+            .try_with(|collector| collector.lock().cap_prepared.take())
+            .ok()
+            .flatten()
+            .map(CapRecovery::Witnessed)
+    } else {
+        match CAP_CHAT_INPUT
+            .try_with(|(scope, from, input)| {
+                (*scope == key && parent == Some(*from))
+                    .then(|| input.borrow_mut().take())
+                    .flatten()
+            })
+            .ok()
+            .flatten()
+        {
+            Some(recovery) => Some(recovery),
+            None => match cap_recovery_current() {
+                Some(CapRecovery::Witnessed(cursor)) => return Err(cursor.mismatch()),
+                recovery => recovery,
+            },
+        }
+    };
+    if let Some(CapRecovery::Witnessed(cursor)) = &recovery
+        && !cursor.matches_receiver(receiver, model)
+    {
+        return Err(cursor.mismatch());
+    }
+    Ok(recovery)
+}
+
+pub(crate) struct CapBranchResult {
+    pub(crate) provider: String,
+    pub(crate) model: String,
+    pub(crate) delegated: bool,
+}
+
+pub(crate) fn mark_cap_walk() {
+    let _ = ACTIVE_COLLECTOR.try_with(|collector| {
+        if let Some(id) = current_node(collector_key(collector))
+            && let Some(node) = collector.lock().nodes.get_mut(id.0)
+        {
+            node.cap_walk = true;
+        }
+    });
+}
+
+/// Prove what happened under this particular child dispatch, not what happened
+/// elsewhere in the collector since the parent started its call.
+pub(crate) async fn cap_recovery_branch<F: std::future::Future>(
+    recovery: Option<CapRecovery>,
+    future: F,
+) -> (F::Output, Option<CapBranchResult>) {
+    if recovery.is_none() {
+        return (future.await, None);
+    }
+    let context = ACTIVE_COLLECTOR
+        .try_with(|collector| {
+            let key = collector_key(collector);
+            current_node(key).map(|parent| (Arc::clone(collector), key, parent))
+        })
+        .ok()
+        .flatten();
+    let Some((collector, key, parent)) = context else {
+        return (future.await, None);
+    };
+    let root = Arc::new(Mutex::new(None));
+    let result = CAP_BRANCH
+        .scope(
+            (key, parent, Arc::clone(&root)),
+            with_cap_recovery(recovery, future),
+        )
+        .await;
+    let Some(root) = *root.lock() else {
+        return (result, None);
+    };
+    let state = collector.lock();
+    let actual = state
+        .nodes
+        .iter()
+        .enumerate()
+        .skip(root.0)
+        .rev()
+        .find_map(|(index, node)| {
+            if node.composite || node.suppressed {
+                return None;
+            }
+            let mut at = DispatchNodeId(index);
+            let mut delegated = false;
+            while at.0 > root.0 {
+                let node = state.nodes.get(at.0)?;
+                delegated |= node.cap_walk;
+                at = node.parent?;
+            }
+            (at == root).then(|| CapBranchResult {
+                provider: node.provider_ref.clone(),
+                model: node.model.clone(),
+                delegated: delegated || state.nodes[root.0].cap_walk,
+            })
+        });
+    (result, actual)
+}
+
+pub(crate) fn poll_cap_chat<T>(recovery: Option<&CapRecovery>, poll: impl FnOnce() -> T) -> T {
+    if let Some(recovery) = recovery
+        && let Ok(key) = ACTIVE_COLLECTOR.try_with(collector_key)
+    {
+        return CAP_CHAT_CURRENT.sync_scope((key, recovery.clone()), poll);
+    }
+    poll()
+}
+
+pub(crate) fn cap_forward(
+    owner: &CapRouteOwner,
+    requested: &str,
+    served: &str,
+    selected_index: usize,
+) -> anyhow::Result<Option<CapRecovery>> {
+    match cap_recovery_current() {
+        Some(CapRecovery::Witnessed(cursor)) => {
+            if !matches!(cursor.step(), Some(CapRouteStep::Forward {
+                owner: actual, requested: before, served: after, entry_index,
+            }) if owner.matches(actual) && requested == before && served == after
+                && *entry_index == selected_index)
+            {
+                return Err(cursor.mismatch());
+            }
+            Ok(Some(CapRecovery::Witnessed(cursor.next())))
+        }
+        recovery => Ok(recovery),
+    }
 }
 
 #[derive(Debug)]
@@ -26,6 +309,19 @@ struct RouteIdentity {
 
 fn collector_key(collector: &Arc<Mutex<CollectorState>>) -> usize {
     Arc::as_ptr(collector) as usize
+}
+
+fn current_node(key: usize) -> Option<DispatchNodeId> {
+    POLL_STACK
+        .try_with(|stack| {
+            stack
+                .borrow()
+                .iter()
+                .rev()
+                .find_map(|(scope, node)| (*scope == key).then_some(*node))
+        })
+        .ok()
+        .flatten()
 }
 
 struct PollFrame(usize, DispatchNodeId);
@@ -60,7 +356,10 @@ struct Node {
     composite: bool,
     suppressed: bool,
     finalized: bool,
+    native_incomplete: bool,
     outcome: Option<AttemptUsageOutcome>,
+    stream: Option<Box<StructuredStream>>,
+    cap_walk: bool,
 }
 
 #[derive(Debug, Default)]
@@ -68,6 +367,9 @@ struct CollectorState {
     closed: bool,
     logical_success: bool,
     nodes: Vec<Node>,
+    returned_cap: Option<(DispatchNodeId, DispatchNodeId)>,
+    cap_prepared: Option<CapCursor>,
+    cap_used: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -76,6 +378,41 @@ pub(crate) struct CallAccountingCollector {
 }
 
 impl CallAccountingCollector {
+    pub(crate) fn prepare_cap(&self, error: &AnthropicIncompleteError) -> bool {
+        if !error.recovery_eligible
+            || !ACTIVE_COLLECTOR
+                .try_with(|active| Arc::ptr_eq(active, &self.state))
+                .unwrap_or(false)
+        {
+            return false;
+        }
+        let mut state = self.state.lock();
+        let Some((root, leaf)) = state.returned_cap.take() else {
+            return false;
+        };
+        if state.closed
+            || state.cap_used
+            || state.nodes.iter().enumerate().any(|(index, node)| {
+                index != root.0 && node.parent.is_none() && node.stream.is_some()
+            })
+        {
+            return false;
+        }
+        let Some(hops) = state.cap_hops(root, leaf) else {
+            return false;
+        };
+        state.cap_used = true;
+        state.cap_prepared = Some(CapCursor {
+            origin: Arc::new(CapOrigin {
+                hops,
+                provider: state.nodes[leaf.0].provider_ref.clone(),
+                error: error.clone(),
+            }),
+            index: 0,
+            sole: true,
+        });
+        true
+    }
     pub(crate) async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
         ACTIVE_COLLECTOR
             .scope(
@@ -96,14 +433,26 @@ impl CallAccountingCollector {
     }
 
     pub(crate) fn close(&self) -> (Vec<AccountedAttempt>, Option<(String, String)>) {
+        self.close_filtered(false)
+    }
+
+    pub(crate) fn close_native_incomplete(&self) -> Vec<AccountedAttempt> {
+        self.close_filtered(true).0
+    }
+
+    fn close_filtered(
+        &self,
+        native_incomplete_only: bool,
+    ) -> (Vec<AccountedAttempt>, Option<(String, String)>) {
         let (nodes, logical_success) = {
             let mut state = self.state.lock();
             if state.closed {
                 return (Vec::new(), None);
             }
             state.closed = true;
+            state.cap_prepared = None;
             for node in &mut state.nodes {
-                if !node.finalized {
+                if !node.finalized && !node.native_incomplete {
                     node.outcome = Some(AttemptUsageOutcome::OutcomeUnknown {
                         observed: node
                             .outcome
@@ -114,18 +463,24 @@ impl CallAccountingCollector {
             }
             (std::mem::take(&mut state.nodes), state.logical_success)
         };
-        let successful_route = if logical_success {
+        let successful_route = if logical_success && !native_incomplete_only {
             nodes
                 .iter()
                 .rev()
-                .find(|node| node.finalized && !node.composite && !node.suppressed)
+                .find(|node| {
+                    node.finalized && !node.composite && !node.suppressed && !node.native_incomplete
+                })
                 .map(|node| (node.provider_ref.clone(), node.model.clone()))
         } else {
             None
         };
         let attempts = nodes
             .into_iter()
-            .filter(|node| !node.composite && !node.suppressed)
+            .filter(|node| {
+                !node.composite
+                    && !node.suppressed
+                    && (!native_incomplete_only || node.native_incomplete)
+            })
             .map(|node| {
                 AccountedAttempt::new(
                     node.provider_ref,
@@ -136,6 +491,60 @@ impl CallAccountingCollector {
             })
             .collect();
         (attempts, successful_route)
+    }
+}
+
+impl CollectorState {
+    fn cap_hops(&self, root: DispatchNodeId, leaf: DispatchNodeId) -> Option<Vec<CapHop>> {
+        let mut result = Vec::new();
+        let mut id = leaf;
+        let mut outgoing = None;
+        let mut has_reliable = false;
+        loop {
+            let node = self.nodes.get(id.0)?;
+            let stream = node.stream.as_ref()?;
+            if node.suppressed || (id != leaf && !node.composite) {
+                return None;
+            }
+            result.push(CapHop {
+                receiver: stream.receiver,
+                requested: stream.requested.clone(),
+                outgoing,
+            });
+            if id == root {
+                break;
+            }
+            let parent = node.parent?;
+            // A verified stream path is a chain of single-child dispatches,
+            // not a candidate chosen from several competing producers.
+            if self
+                .nodes
+                .iter()
+                .filter(|other| other.parent == Some(parent))
+                .count()
+                != 1
+            {
+                return None;
+            }
+            let step = stream.incoming.as_ref()?;
+            let (requested, served) = match step.as_ref() {
+                CapRouteStep::Reliable {
+                    requested, served, ..
+                }
+                | CapRouteStep::Forward {
+                    requested, served, ..
+                } => (requested, served),
+            };
+            let parent_stream = self.nodes.get(parent.0)?.stream.as_ref()?;
+            if requested != &parent_stream.requested || served != &stream.requested {
+                return None;
+            }
+            has_reliable |= matches!(step.as_ref(), CapRouteStep::Reliable { .. });
+            outgoing = Some(Arc::clone(step));
+            id = parent;
+        }
+        result.reverse();
+        has_reliable.then_some(result)
     }
 }
 
@@ -160,6 +569,14 @@ impl AttemptState {
     }
 
     pub(crate) fn start(&mut self) {
+        self.start_kind(None);
+    }
+
+    pub(crate) fn start_structured(&mut self, receiver: usize) {
+        self.start_kind(Some(receiver));
+    }
+
+    fn start_kind(&mut self, structured: Option<usize>) {
         if !matches!(self, Self::Unstarted { .. }) {
             return;
         }
@@ -170,7 +587,7 @@ impl AttemptState {
         else {
             unreachable!("the unstarted guard above must hold");
         };
-        *self = match AttemptLease::begin(provider_ref, model) {
+        *self = match AttemptLease::begin_kind(provider_ref, model, structured) {
             Some(lease) => Self::Active(lease),
             None => Self::Disabled,
         };
@@ -185,7 +602,12 @@ impl AttemptState {
 }
 
 impl AttemptLease {
+    #[cfg(test)]
     pub(crate) fn begin(provider_ref: String, model: String) -> Option<Self> {
+        Self::begin_kind(provider_ref, model, None)
+    }
+
+    fn begin_kind(provider_ref: String, model: String, structured: Option<usize>) -> Option<Self> {
         ACTIVE_COLLECTOR
             .try_with(|collector| {
                 let mut state = collector.lock();
@@ -205,6 +627,14 @@ impl AttemptLease {
                     .flatten();
                 let parent = synchronous_parent;
                 let node = DispatchNodeId(state.nodes.len());
+                let _ = CAP_BRANCH.try_with(|(scope, from, root)| {
+                    if *scope == key && parent == Some(*from) {
+                        let mut root = root.lock();
+                        if root.is_none() {
+                            *root = Some(node);
+                        }
+                    }
+                });
                 let route = ROUTE_STACK
                     .try_with(|routes| {
                         routes.borrow().iter().rev().find_map(|(route_key, route)| {
@@ -214,6 +644,20 @@ impl AttemptLease {
                     })
                     .ok()
                     .flatten();
+                let stream = structured.map(|receiver| {
+                    let incoming = CAP_STREAM_EDGE
+                        .try_with(|(scope, from, step)| {
+                            (*scope == key && parent == Some(*from)).then(|| Arc::clone(step))
+                        })
+                        .ok()
+                        .flatten();
+                    Box::new(StructuredStream {
+                        incoming,
+                        receiver,
+                        requested: model.clone(),
+                        ..Default::default()
+                    })
+                });
                 let (provider_ref, model) = route.unwrap_or((provider_ref, model));
                 state.nodes.push(Node {
                     parent,
@@ -222,7 +666,10 @@ impl AttemptLease {
                     composite: false,
                     suppressed: false,
                     finalized: false,
+                    native_incomplete: false,
                     outcome: None,
+                    stream,
+                    cap_walk: false,
                 });
                 if let Some(parent) = parent {
                     state.nodes[parent.0].composite = true;
@@ -241,6 +688,53 @@ impl AttemptLease {
         let _ = POLL_STACK.try_with(|stack| stack.borrow_mut().push((key, self.node)));
         let _frame = PollFrame(key, self.node);
         poll()
+    }
+
+    pub(crate) fn poll_structured(
+        &self,
+        poll: impl FnOnce() -> std::task::Poll<Option<StreamResult<StreamEvent>>>,
+    ) -> std::task::Poll<Option<StreamResult<StreamEvent>>> {
+        if let Some(stream) = self
+            .collector
+            .lock()
+            .nodes
+            .get_mut(self.node.0)
+            .and_then(|node| node.stream.as_mut())
+        {
+            stream.returned_child = None;
+        }
+        let result = self.poll_scope(poll);
+        if matches!(&result, std::task::Poll::Ready(Some(Err(
+            crate::traits::StreamError::AnthropicIncomplete(error)
+        ))) if error.recovery_eligible)
+        {
+            let mut state = self.collector.lock();
+            let Some(node) = state.nodes.get(self.node.0) else {
+                return result;
+            };
+            let Some(stream) = &node.stream else {
+                return result;
+            };
+            let leaf = if node.composite {
+                stream.returned_child
+            } else if stream.native_observed && !node.suppressed {
+                Some(self.node)
+            } else {
+                None
+            };
+            if let Some(leaf) = leaf {
+                if let Some(parent) = node.parent {
+                    if stream.incoming.is_some()
+                        && let Some(parent) = state.nodes[parent.0].stream.as_mut()
+                    {
+                        parent.returned_child = Some(leaf);
+                    }
+                } else {
+                    state.returned_cap = Some((self.node, leaf));
+                }
+            }
+        }
+        result
     }
 
     pub(crate) fn finish_response(&self, response: &ChatResponse) {
@@ -278,6 +772,10 @@ impl AttemptLease {
         }
     }
 
+    pub(crate) fn record_native_incomplete(&self, usage: Option<TokenUsage>) {
+        observe_native_incomplete(&self.collector, self.node, usage, false);
+    }
+
     pub(crate) fn observe_stream_usage(&self, usage: TokenUsage) {
         self.set_outcome(classify_usage(Some(usage)));
     }
@@ -311,7 +809,7 @@ impl AttemptLease {
         let Some(node) = state.nodes.get_mut(self.node.0) else {
             return;
         };
-        if !node.finalized {
+        if !node.finalized && !node.native_incomplete {
             node.outcome = Some(AttemptUsageOutcome::OutcomeUnknown {
                 observed: observed.or_else(|| {
                     node.outcome
@@ -329,8 +827,83 @@ impl AttemptLease {
         }
         if let Some(node) = state.nodes.get_mut(self.node.0)
             && !node.finalized
+            && !node.native_incomplete
         {
             node.outcome = Some(outcome);
+        }
+    }
+}
+
+/// A non-owning capability to publish a rejected measurement on the exact
+/// first-polled attempt, including from a detached native stream reader.
+/// Unlike the poll lease, dropping this handle never settles the attempt.
+pub(crate) struct NativeIncompleteObserver {
+    collector: Arc<Mutex<CollectorState>>,
+    node: DispatchNodeId,
+}
+
+impl NativeIncompleteObserver {
+    pub(crate) fn current() -> Option<Self> {
+        ACTIVE_COLLECTOR
+            .try_with(|collector| {
+                let key = collector_key(collector);
+                let node = POLL_STACK
+                    .try_with(|stack| {
+                        stack
+                            .borrow()
+                            .iter()
+                            .rev()
+                            .find_map(|(stack_key, node)| (*stack_key == key).then_some(*node))
+                    })
+                    .ok()
+                    .flatten()?;
+                Some(Self {
+                    collector: Arc::clone(collector),
+                    node,
+                })
+            })
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn record(&self, usage: Option<TokenUsage>) {
+        observe_native_incomplete(&self.collector, self.node, usage, true);
+    }
+}
+
+fn observe_native_incomplete(
+    collector: &Mutex<CollectorState>,
+    node: DispatchNodeId,
+    usage: Option<TokenUsage>,
+    producer: bool,
+) {
+    let mut state = collector.lock();
+    if state.closed {
+        return;
+    }
+    if let Some(node) = state.nodes.get_mut(node.0)
+        && !node.composite
+        && !node.suppressed
+        && !node.finalized
+    {
+        node.native_incomplete = true;
+        if producer && let Some(stream) = node.stream.as_mut() {
+            stream.native_observed = true;
+        }
+        if usage.is_some() || node.outcome.is_none() {
+            let classified = match usage {
+                Some(usage) if usage.cache_creation_input_tokens.is_some() => {
+                    classify_reported_usage(usage)
+                }
+                usage => classify_usage(usage),
+            };
+            node.outcome = Some(match classified {
+                AttemptUsageOutcome::Complete(usage) => AttemptUsageOutcome::OutcomeUnknown {
+                    observed: Some(usage),
+                },
+                invalid @ AttemptUsageOutcome::Invalid { .. } => invalid,
+                _ => AttemptUsageOutcome::OutcomeUnknown { observed: None },
+            });
         }
     }
 }
@@ -386,6 +959,33 @@ where
         };
         let _frame = RouteFrame(pushed);
         stream.as_mut().poll_next(cx)
+    })
+    .boxed()
+}
+
+/// Recognized forwarding is installed only while the selected child is
+/// polled. A first-poll child can't inherit an edge from a different parent.
+pub(crate) fn cap_route_stream(
+    step: CapRouteStep,
+    mut stream: futures_util::stream::BoxStream<'static, StreamResult<StreamEvent>>,
+) -> futures_util::stream::BoxStream<'static, StreamResult<StreamEvent>> {
+    let step = Arc::new(step);
+    futures_util::stream::poll_fn(move |cx| {
+        let parent = ACTIVE_COLLECTOR
+            .try_with(|collector| {
+                let key = collector_key(collector);
+                current_node(key).map(|parent| (key, parent))
+            })
+            .ok()
+            .flatten();
+        mark_current_composite();
+        if let Some((key, parent)) = parent {
+            CAP_STREAM_EDGE.sync_scope((key, parent, Arc::clone(&step)), || {
+                stream.as_mut().poll_next(cx)
+            })
+        } else {
+            stream.as_mut().poll_next(cx)
+        }
     })
     .boxed()
 }
@@ -466,6 +1066,7 @@ pub(crate) fn record_stream_interruption_usage(usage: TokenUsage) {
             .iter_mut()
             .rev()
             .find(|node| !node.composite && !node.finalized)
+            && !node.native_incomplete
         {
             node.outcome = Some(match classify_usage(Some(usage)) {
                 AttemptUsageOutcome::Complete(usage) => AttemptUsageOutcome::OutcomeUnknown {
@@ -503,26 +1104,6 @@ pub(crate) fn record_stream_semantic_rejection_usage(usage: TokenUsage) {
                     AttemptUsageOutcome::OutcomeUnknown { observed: None }
                 }
             });
-        }
-    });
-}
-
-/// Suppress a terminal stream attempt's observed usage when the provider
-/// explicitly classifies that terminal outcome as informational.
-///
-/// The dispatch layer has already recorded `StreamEvent::Usage` by the time
-/// the runtime receives the terminal policy. Keep the physical attempt (it
-/// still happened), but clear its cost projection so a policy-owned
-/// non-billable refusal cannot be charged merely because usage arrived first.
-pub(crate) fn suppress_informational_terminal_stream_usage() {
-    let _ = ACTIVE_COLLECTOR.try_with(|collector| {
-        let mut state = collector.lock();
-        if state.closed {
-            return;
-        }
-        state.logical_success = false;
-        if let Some(node) = state.nodes.iter_mut().rev().find(|node| !node.composite) {
-            node.outcome = Some(AttemptUsageOutcome::OutcomeUnknown { observed: None });
         }
     });
 }
@@ -586,6 +1167,10 @@ fn classify_usage(usage: Option<TokenUsage>) -> AttemptUsageOutcome {
     {
         return AttemptUsageOutcome::Missing;
     }
+    classify_reported_usage(usage)
+}
+
+fn classify_reported_usage(usage: TokenUsage) -> AttemptUsageOutcome {
     let Some(input) = usage.input_tokens else {
         return AttemptUsageOutcome::Invalid {
             observed: usage,
@@ -619,6 +1204,137 @@ fn classify_usage(usage: Option<TokenUsage>) -> AttemptUsageOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_output_limit_recovery_requires_one_returned_root() {
+        use std::task::Poll;
+        use zeroclaw_api::model_provider::{AnthropicIncompleteReason, StreamError};
+
+        for competing_root in [false, true] {
+            let collector = CallAccountingCollector::default();
+            let cap = AnthropicIncompleteError::new(
+                AnthropicIncompleteReason::OutputLimit,
+                None,
+                true,
+                None,
+            );
+            assert!(!collector.prepare_cap(&cap), "outside owning scope");
+            collector
+                .scope(async {
+                    let root =
+                        AttemptLease::begin_kind("wrapper".into(), "requested".into(), Some(10))
+                            .unwrap();
+                    let mut waiting = true;
+                    let mut leaf = AttemptState::unstarted("leaf".into(), "served".into());
+                    let producer_cap = cap.clone();
+                    let mut child = cap_route_stream(
+                        CapRouteStep::Reliable {
+                            owner: CapRouteOwner::default(),
+                            model_slot: 0,
+                            entry_index: 1,
+                            requested: "requested".into(),
+                            current: "requested".into(),
+                            served: "served".into(),
+                            candidate: "leaf".into(),
+                            sole: false,
+                        },
+                        futures_util::stream::poll_fn(move |_cx| {
+                            if std::mem::take(&mut waiting) {
+                                return Poll::Pending;
+                            }
+                            leaf.start_structured(20);
+                            leaf.lease().unwrap().poll_structured(|| {
+                                NativeIncompleteObserver::current().unwrap().record(None);
+                                Poll::Ready(Some(Err(StreamError::AnthropicIncomplete(Box::new(
+                                    producer_cap.clone(),
+                                )))))
+                            })
+                        })
+                        .boxed(),
+                    );
+                    let pending = std::future::poll_fn(|cx| {
+                        Poll::Ready(
+                            root.poll_structured(|| child.as_mut().poll_next(cx))
+                                .is_pending(),
+                        )
+                    })
+                    .await;
+                    assert!(pending);
+                    assert!(!collector.prepare_cap(&cap), "no returned physical result");
+                    if competing_root {
+                        let other =
+                            AttemptLease::begin_kind("other".into(), "other".into(), Some(30))
+                                .unwrap();
+                        assert!(other.poll_structured(|| Poll::Ready(None)).is_ready());
+                    }
+                    let error = std::future::poll_fn(|cx| {
+                        root.poll_structured(|| child.as_mut().poll_next(cx))
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+                    let StreamError::AnthropicIncomplete(cap) = error else {
+                        panic!("expected the returned cap");
+                    };
+                    assert_eq!(collector.prepare_cap(&cap), !competing_root);
+                    assert!(!collector.prepare_cap(&cap), "one preparation per result");
+                    if !competing_root {
+                        let wrong = cap_recovery_for_chat(10, "different model").unwrap_err();
+                        assert!(wrong.downcast_ref::<CapRouteMismatch>().is_some());
+                    }
+                    assert!(cap_recovery_for_chat(10, "requested").unwrap().is_none());
+                })
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_preserves_cache_write_only_invalid_observation() {
+        use crate::dispatch::AccountedChatScope;
+
+        for abandon in [false, true] {
+            for creation in [None, Some(1)] {
+                let scope = AccountedChatScope::new();
+                scope
+                    .scope(async {
+                        let lease = AttemptLease::begin("anthropic.primary".into(), "model".into())
+                            .unwrap();
+                        lease.record_native_incomplete(creation.map(|count| TokenUsage {
+                            cache_creation_input_tokens: Some(count),
+                            ..TokenUsage::default()
+                        }));
+                    })
+                    .await;
+                let report;
+                let abandoned;
+                let attempts = if abandon {
+                    abandoned = scope.take_abandoned_anthropic_incomplete();
+                    abandoned.as_slice()
+                } else {
+                    report = scope.take();
+                    report.attempts()
+                };
+                let [attempt] = attempts else {
+                    panic!("expected exactly one rejected attempt: {attempts:?}");
+                };
+                match (creation, attempt.outcome()) {
+                    (None, AttemptUsageOutcome::OutcomeUnknown { observed: None }) => {}
+                    (
+                        Some(count),
+                        AttemptUsageOutcome::Invalid {
+                            observed,
+                            reason: InvalidUsageReason::MissingInput,
+                        },
+                    ) => {
+                        assert_eq!(observed.cache_creation_input_tokens, Some(count));
+                        assert_eq!(observed.input_tokens, None);
+                    }
+                    other => panic!("unexpected observation (abandon={abandon}): {other:?}"),
+                }
+                assert!(scope.take_abandoned_anthropic_incomplete().is_empty());
+            }
+        }
+    }
 
     #[test]
     fn usage_classification_preserves_missing_zero_and_invalid_distinctions() {

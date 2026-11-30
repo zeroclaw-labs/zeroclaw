@@ -3,10 +3,11 @@
 
 use super::context::TurnCtx;
 use super::events::{ProgressEvent, StreamDelta, send_progress, thinking_status_text};
+use super::execution::NativeIncompleteHandoff;
 use super::outcome::{
     StreamCancelledAfterOutput, StreamCancelledWithUsage, StreamInterruptedAfterOutput,
-    StreamPreExecutedToolsWithoutFinalResponse, StreamSemanticEmptyCompletion,
-    StreamTerminalCompletion, ToolLoopCancelled, is_tool_loop_cancelled,
+    StreamPreExecutedToolsWithoutFinalResponse, StreamSemanticEmptyCompletion, ToolLoopCancelled,
+    is_tool_loop_cancelled,
 };
 use super::redact::scrub_credentials;
 use super::stream_consume::{
@@ -17,92 +18,23 @@ use crate::cost::types::{BudgetCheck, UsagePeriod};
 use crate::observability::ObserverEvent;
 use crate::tools::ToolSpec;
 use anyhow::Result;
+use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode};
 use zeroclaw_config::schema::StreamReasoningMode;
-use zeroclaw_providers::dispatch::{
-    AcceptedRoute, AccountedAttempt, AccountedChatScope, with_exact_dispatch_route,
-};
+use zeroclaw_providers::dispatch::{AcceptedRoute, AccountedAttempt, with_exact_dispatch_route};
 use zeroclaw_providers::{ChatMessage, ChatRequest, ChatResponse, ModelProvider, ProviderDispatch};
 
 pub(crate) struct ProviderCallOutcome {
     pub(crate) chat_result: Result<ChatResponse>,
     /// Every physical leaf, in first-poll order. Runtime decides semantic
     /// acceptance once, then settles this immutable report once.
-    pub(crate) accounting: ProviderCallAccounting,
+    pub(crate) attempts: Vec<AccountedAttempt>,
     pub(crate) accepted_route: Option<AcceptedRoute>,
     pub(crate) streamed_live_deltas: bool,
     pub(crate) streamed_protocol_suppressed: bool,
     pub(crate) streamed_visible_text: String,
     pub(crate) image_recovery_succeeded: bool,
-}
-
-/// Own the canonical attempt report until runtime settles it, including the
-/// async interpretation after provider return. An outer delegate deadline can
-/// drop either stage; dropping this owner settles only the unrecorded suffix.
-pub(crate) struct ProviderCallAccounting {
-    scope: AccountedChatScope,
-    attempts: Option<Vec<AccountedAttempt>>,
-    settled: usize,
-}
-
-impl ProviderCallAccounting {
-    pub(crate) fn new() -> Self {
-        Self {
-            scope: AccountedChatScope::new(),
-            attempts: None,
-            settled: 0,
-        }
-    }
-
-    fn finish_provider_call(&mut self) -> Option<AcceptedRoute> {
-        let (attempts, _, route) = self.scope.take().into_attempts_and_parts();
-        self.attempts = Some(attempts);
-        route
-    }
-
-    pub(crate) fn attempts(&self) -> &[AccountedAttempt] {
-        self.attempts.as_deref().unwrap_or_default()
-    }
-
-    fn settle_rejected_through(&mut self, end: usize) {
-        if self.settled < end {
-            crate::agent::cost::settle_provider_attempts(&self.attempts()[self.settled..end], None);
-            self.settled = end;
-        }
-    }
-
-    pub(crate) fn settle_all_rejected(&mut self) {
-        self.settle_rejected_through(self.attempts().len());
-    }
-
-    pub(crate) fn settle_rejected_prefix(&mut self) {
-        self.settle_rejected_through(self.attempts().len().saturating_sub(1));
-    }
-
-    /// Called immediately after accepted cost recording, before event delivery
-    /// can suspend. Earlier leaves have already been settled as rejected.
-    pub(crate) fn mark_accepted_settled(&mut self) {
-        self.settled = self.attempts().len();
-    }
-
-    #[cfg(test)]
-    fn settle_for_test(&mut self, accepted: Option<usize>) {
-        crate::agent::cost::settle_provider_attempts(self.attempts(), accepted);
-        self.mark_accepted_settled();
-    }
-}
-
-impl Drop for ProviderCallAccounting {
-    fn drop(&mut self) {
-        if self.attempts.is_none() {
-            self.finish_provider_call();
-        }
-        // Hard-drop agentic delegates have no usage-event sink. Keep normal
-        // event delivery awaited by the turn owner: Drop must neither block
-        // on its bounded channel nor detach work from the accounting scope.
-        self.settle_all_rejected();
-    }
 }
 
 fn is_image_recovery_candidate_error(error: &anyhow::Error) -> bool {
@@ -118,27 +50,25 @@ fn is_image_recovery_candidate_error(error: &anyhow::Error) -> bool {
         })
 }
 
-fn account_terminal_stream_rejection(
-    scope: &zeroclaw_providers::dispatch::AccountedChatScope,
-    terminal: &StreamTerminalCompletion,
-) {
-    match terminal.policy.usage_chargeability() {
-        zeroclaw_providers::TerminalUsageChargeability::Billable => {
-            if let Some(usage) = terminal.failure.usage.clone() {
-                scope.record_stream_semantic_rejection_usage(usage);
-            }
-        }
-        zeroclaw_providers::TerminalUsageChargeability::Informational => {
-            scope.suppress_informational_terminal_stream_usage();
-        }
-    }
-}
-
-/// Content-free fingerprints of the cacheable prompt prefix and tool list.
+/// Fingerprints of a request's cacheable prompt prefix: the contiguous
+/// leading system messages and the tool list. Hashes are the first 16 hex
+/// chars of SHA-256, enough to compare two `llm_request` trace rows without
+/// capturing request bodies.
 struct PrefixFingerprint {
+    /// Char count of the contiguous leading system message contents, summed
+    /// over the whole run, 0 when there are none.
     system_chars: usize,
+    /// Hash of the leading system message contents serialized as a JSON
+    /// array, absent when there are no leading system messages. The whole
+    /// run is hashed, not just the first message: a before-call hook may
+    /// insert or edit a later leading system message, and provider adapters
+    /// then keep, merge, or drop it, which is outside the hashed bytes.
     system_sha256: Option<String>,
+    /// Number of tool specs, 0 when the request carries no tools.
     tools_count: usize,
+    /// Hash of the tool specs serialized as a JSON array (order-preserving,
+    /// so a reordered tool set fingerprints differently), absent when the
+    /// request carries no tools.
     tools_sha256: Option<String>,
 }
 
@@ -156,9 +86,13 @@ fn prefix_fingerprint(
             .iter()
             .map(|content| content.chars().count())
             .sum(),
-        system_sha256: (!leading_system.is_empty()).then(|| {
-            short_sha256_prefix(&::serde_json::to_vec(&leading_system).unwrap_or_default())
-        }),
+        system_sha256: if leading_system.is_empty() {
+            None
+        } else {
+            Some(short_sha256_prefix(
+                &::serde_json::to_vec(&leading_system).unwrap_or_default(),
+            ))
+        },
         tools_count: request_tools.map_or(0, <[ToolSpec]>::len),
         tools_sha256: request_tools
             .map(|tools| short_sha256_prefix(&::serde_json::to_vec(tools).unwrap_or_default())),
@@ -166,8 +100,6 @@ fn prefix_fingerprint(
 }
 
 fn short_sha256_prefix(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-
     hex::encode(&Sha256::digest(bytes)[..8])
 }
 
@@ -200,8 +132,9 @@ pub(crate) async fn announce_llm_request(
     });
     {
         let _provider_guard = ::zeroclaw_log::attribution_span!(active_model_provider).entered();
-        // Prefix fingerprints remain content-free while allowing operators to
-        // correlate cacheable request shapes without logging request bodies.
+        // Prefix fingerprints are hashes and counts, not content: they carry
+        // no credentials or message text, so unlike the payload capture
+        // below they are emitted on every event, whatever the policy.
         let fingerprint = prefix_fingerprint(request_messages, request_tools);
         let mut attrs = ::serde_json::json!({
             "iteration": iteration + 1,
@@ -267,6 +200,14 @@ pub(crate) async fn announce_llm_request(
     }
 
     llm_started_at
+}
+
+/// The per-step timeout stop, shared by both `step_timeout_secs` arms.
+fn step_timeout_stop(step_secs: u64) -> TurnStop {
+    TurnStop::close_out(
+        TurnStopCode::StepTimeout,
+        format!("LLM inference step timed out after {step_secs}s (step_timeout_secs)"),
+    )
 }
 
 /// Budget enforcement — block if limit exceeded (no-op when not scoped).
@@ -378,31 +319,27 @@ pub(crate) async fn call_provider(
     let mut image_recovery_succeeded = false;
     let prepared_messages = original_request.messages;
     let request_tools = original_request.tools;
-    let mut accounting = ProviderCallAccounting::new();
 
-    let chat_result = if should_consume_provider_stream {
+    let (chat_result, accounting) = if should_consume_provider_stream {
         // The stream is lazily consumed inside this call-scoped owner. Its
         // permitted non-stream recovery therefore shares the same Reliable
         // attempt ledger instead of opening a second scope.
-        let scope = &accounting.scope;
+        let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
+        let handoff = NativeIncompleteHandoff::new(&scope);
         let (result, live_deltas, protocol_suppressed, visible_text, recovered_image_request) = scope
             .scope(Box::pin(zeroclaw_providers::reliable::scope_provider_fallback(Box::pin(async {
-                    match with_exact_dispatch_route(
-                        active_model_provider_name.to_string(),
-                        active_model.to_string(),
-                        consume_provider_streaming_response_with_policy(
-                            active_model_provider,
-                            original_request,
-                            active_dispatch_model,
-                            ctx.temperature,
-                            ctx.cancellation_token,
-                            ctx.on_delta,
-                            ctx.event_tx,
-                            ctx.strict_tool_parsing,
-                            ctx.draft_reasoning,
-                            policy,
-                            guard_tools,
-                        ),
+                    match consume_provider_streaming_response_with_policy(
+                        active_model_provider,
+                        original_request,
+                        active_dispatch_model,
+                        ctx.temperature,
+                        ctx.cancellation_token,
+                        ctx.on_delta,
+                        ctx.event_tx,
+                        ctx.strict_tool_parsing,
+                        ctx.draft_reasoning,
+                        policy,
+                        guard_tools,
                     )
                     .await
                     {
@@ -435,22 +372,7 @@ pub(crate) async fn call_provider(
                                     .is_some()
                                 =>
                         {
-                            let interruption_policy = stream_err
-                                .downcast_ref::<StreamInterruptedAfterOutput>()
-                                .and_then(StreamInterruptedAfterOutput::terminal_policy);
-                            if matches!(
-                                interruption_policy.map(|policy| policy.usage_chargeability()),
-                                Some(zeroclaw_providers::TerminalUsageChargeability::Informational)
-                            ) {
-                                // The provider classified this rejected
-                                // terminal outcome as informational before a
-                                // readable-progress event made replay
-                                // ineligible. Keep that classification at the
-                                // canonical accounting owner rather than
-                                // charging the nested usage as an ordinary
-                                // interruption.
-                                scope.suppress_informational_terminal_stream_usage();
-                            } else if let Some(usage) = stream_err
+                            if let Some(usage) = stream_err
                                 .downcast_ref::<super::stream_consume::SingleToolRoundViolation>()
                                 .and_then(|error| error.usage.clone())
                                 .or_else(|| {
@@ -461,7 +383,7 @@ pub(crate) async fn call_provider(
                                 .or_else(|| {
                                     stream_err
                                         .downcast_ref::<StreamInterruptedAfterOutput>()
-                                        .and_then(|error| error.usage().cloned())
+                                        .and_then(|error| error.usage.clone())
                                 })
                                 .or_else(|| {
                                     stream_err
@@ -484,21 +406,54 @@ pub(crate) async fn call_provider(
                             (Err(stream_err), false, false, String::new(), false)
                         }
                         Err(stream_err) => {
-                            let streamed_refusal =
-                                zeroclaw_providers::model_refusal_from_error(&stream_err).cloned();
-                            // A provider-terminal error has already exhausted the provider's
-                            // own stream/recovery budget. Replaying its non-streaming call here
-                            // would repeat that work and contradict the terminal contract.
-                            let provider_terminal = stream_err
+                            let blocked_incomplete_recovery =
+                                zeroclaw_providers::anthropic_incomplete_from_error(&stream_err)
+                                    .is_some_and(|incomplete| {
+                                        !stream_err.downcast_ref::<StreamProviderFailure>()
+                                            .is_some_and(StreamProviderFailure::replay_safe)
+                                            || !scope.prepare_anthropic_incomplete_recovery(incomplete)
+                                    });
+                            let streamed_refusal = stream_err.chain().find_map(|cause| {
+                                if let Some(
+                                    zeroclaw_api::model_provider::StreamError::ModelRefusal(refusal),
+                                ) = cause.downcast_ref::<zeroclaw_api::model_provider::StreamError>()
+                                {
+                                    Some((**refusal).clone())
+                                } else {
+                                    cause
+                                        .downcast_ref::<
+                                            zeroclaw_api::model_provider::ModelRefusalError,
+                                        >()
+                                        .cloned()
+                                }
+                            });
+                            if let Some(usage) = streamed_refusal
+                                .as_ref()
+                                .and_then(|refusal| refusal.usage.as_deref().cloned())
+                            {
+                                scope.record_stream_interruption_usage(usage);
+                            } else if let Some(usage) = stream_err
+                                .downcast_ref::<StreamSemanticEmptyCompletion>()
+                                .and_then(|error| error.usage.clone())
+                            {
+                                scope.record_stream_semantic_rejection_usage(usage);
+                            } else if let Some(usage) = stream_err
+                                .downcast_ref::<StreamProviderFailure>()
+                                .and_then(StreamProviderFailure::usage)
+                            {
+                                scope.record_stream_interruption_usage(usage);
+                            }
+                            if stream_err
+                                .downcast_ref::<StreamSemanticEmptyCompletion>()
+                                .is_some()
+                            {
+                                scope.mark_stream_recovery_semantic_empty();
+                            }
+                            scope.record_stream_recovery_failure(&stream_err);
+                            let terminal_stream_error = blocked_incomplete_recovery || stream_err
                                 .downcast_ref::<StreamProviderFailure>()
                                 .is_some_and(StreamProviderFailure::is_terminal);
-                            let should_recover = if provider_terminal {
-                                if let Some(usage) = stream_err
-                                    .downcast_ref::<StreamProviderFailure>()
-                                    .and_then(StreamProviderFailure::usage)
-                                {
-                                    scope.record_stream_interruption_usage(usage);
-                                }
+                            if terminal_stream_error {
                                 ::zeroclaw_log::record!(
                                     WARN,
                                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -512,61 +467,21 @@ pub(crate) async fn call_provider(
                                         })),
                                     "llm_stream_terminal: provider stream error is terminal, not falling back to non-streaming chat"
                                 );
-                                false
-                            } else if let Some(terminal) = stream_err
-                                .downcast_ref::<StreamTerminalCompletion>()
-                            {
-                                account_terminal_stream_rejection(scope, terminal);
-
-                                terminal.policy.recovery()
-                                    == zeroclaw_providers::TerminalRecoveryDisposition::NextCandidate
-                                    && scope.has_reliable_stream_recovery_context()
-                            } else if let Some(semantic_empty) = stream_err
-                                .downcast_ref::<StreamSemanticEmptyCompletion>()
-                            {
-                                if let Some(usage) = semantic_empty.usage.clone() {
-                                    scope.record_stream_semantic_rejection_usage(usage);
-                                }
-                                if semantic_empty.replayable {
-                                    scope.mark_stream_recovery_semantic_empty();
-                                }
-                                // A replayable semantic-empty stream exposed neither immutable
-                                // output nor provider-executed work. Recover once through the
-                                // ordinary non-streaming path, which re-enters Reliable when
-                                // present and otherwise retries the direct provider exactly once.
-                                semantic_empty.replayable
-                            } else {
-                                if let Some(usage) = stream_err
-                                    .downcast_ref::<StreamProviderFailure>()
-                                    .and_then(StreamProviderFailure::usage)
-                                {
-                                    scope.record_stream_interruption_usage(usage);
-                                }
-                                // Runtime only decides whether this pre-output failure is
-                                // eligible to re-enter recovery. Reliable owns candidate
-                                // selection: it skips the selected entry when another is
-                                // available, but permits its documented one-shot
-                                // single-candidate non-streaming recovery.
-                                true
-                            };
-
-                            if !should_recover {
                                 (Err(stream_err), false, false, String::new(), false)
                             } else {
-                                scope.record_stream_recovery_failure(&stream_err);
-                            ::zeroclaw_log::record!(
-                                WARN,
-                                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                                    .with_category(::zeroclaw_log::EventCategory::Provider)
-                                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                                    .with_attrs(::serde_json::json!({
-                                        "model": active_model,
-                                        "iteration": iteration + 1,
-                                        "error": scrub_credentials(&stream_err.to_string()),
-                                        "trace_id": ctx.turn_id,
-                                    })),
-                                "llm_stream_fallback: provider stream failed, falling back to non-streaming chat"
-                            );
+                                ::zeroclaw_log::record!(
+                                    WARN,
+                                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                                        .with_category(::zeroclaw_log::EventCategory::Provider)
+                                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                                        .with_attrs(::serde_json::json!({
+                                            "model": active_model,
+                                            "iteration": iteration + 1,
+                                            "error": scrub_credentials(&stream_err.to_string()),
+                                            "trace_id": ctx.turn_id,
+                                        })),
+                                    "llm_stream_fallback: provider stream failed, falling back to non-streaming chat"
+                                );
                                 scope.clear_provisional_provider_route();
                                 let image_recovery_candidate = is_image_recovery_candidate_error(&stream_err)
                                     && image_recovery_messages.is_some()
@@ -671,16 +586,18 @@ pub(crate) async fn call_provider(
         if result.is_ok() {
             scope.mark_logical_success();
         }
+        let accounting = handoff.take();
         streamed_live_deltas = live_deltas;
         streamed_protocol_suppressed = protocol_suppressed;
         streamed_visible_text = visible_text;
         image_recovery_succeeded = recovered_image_request && result.is_ok();
-        result
+        (result, accounting)
     } else {
         // Non-streaming path: wrap with optional per-step timeout from
         // pacing config to catch hung model responses.
         let dispatcher = ProviderDispatch::from_ref(active_model_provider);
-        let scope = &accounting.scope;
+        let scope = zeroclaw_providers::dispatch::AccountedChatScope::new();
+        let handoff = NativeIncompleteHandoff::new(&scope);
         // Both attempts belong to one inference step: recovery must not
         // outlive cancellation or receive a fresh timeout allowance.
         let chat_future = async {
@@ -774,358 +691,35 @@ pub(crate) async fn call_provider(
         if result.is_ok() {
             scope.mark_logical_success();
         }
-        result
+        (result, handoff.take())
     };
-    let accepted_route = accounting.finish_provider_call();
+    let (attempts, _, accepted_route) = accounting.into_attempts_and_parts();
+
+    let chat_result = chat_result.map_err(|error| {
+        if error
+            .downcast_ref::<super::outcome::NativeIncompletePreview>()
+            .is_some()
+        {
+            return error;
+        }
+        let preview = zeroclaw_providers::anthropic_incomplete_from_error(&error)
+            .and_then(|failure| failure.buffered_text())
+            .and_then(|text| super::stream_consume::safe_incomplete_text(text, guard_tools));
+        match preview {
+            Some(text) => error.context(super::outcome::NativeIncompletePreview(text)),
+            None => error,
+        }
+    });
 
     Ok(ProviderCallOutcome {
         chat_result,
-        accounting,
+        attempts,
         accepted_route,
         streamed_live_deltas,
         streamed_protocol_suppressed,
         streamed_visible_text,
         image_recovery_succeeded,
     })
-}
-
-#[cfg(test)]
-mod drop_accounting_tests {
-    use super::*;
-    use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
-    use crate::observability::NoopObserver;
-    use async_trait::async_trait;
-    use futures_util::{StreamExt, stream};
-    use zeroclaw_api::agent::TurnEvent;
-    use zeroclaw_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
-    use zeroclaw_api::model_provider::{StreamEvent, StreamOptions, StreamResult};
-    use zeroclaw_config::schema::{PacingConfig, ResolvedContextLimits};
-    use zeroclaw_providers::dispatch::AttemptUsageOutcome;
-    use zeroclaw_providers::traits::TokenUsage;
-
-    struct MeteredProvider {
-        usage: Option<TokenUsage>,
-        pending: bool,
-    }
-
-    impl Attributable for MeteredProvider {
-        fn role(&self) -> Role {
-            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
-        }
-
-        fn alias(&self) -> &str {
-            "drop-accounting"
-        }
-    }
-
-    #[async_trait]
-    impl ModelProvider for MeteredProvider {
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> Result<String> {
-            anyhow::bail!("structured dispatch required")
-        }
-
-        async fn chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> Result<ChatResponse> {
-            if self.pending {
-                return std::future::pending().await;
-            }
-            Ok(ChatResponse {
-                text: Some("done".into()),
-                tool_calls: Vec::new(),
-                usage: self.usage.clone(),
-                reasoning_content: None,
-            })
-        }
-
-        fn supports_streaming(&self) -> bool {
-            true
-        }
-
-        fn stream_chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-            _options: StreamOptions,
-        ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
-            // A snapshot is an observation, not a completed response. The
-            // remaining stream deliberately never produces Final.
-            stream::iter(
-                self.usage
-                    .clone()
-                    .map(|usage| Ok(StreamEvent::Usage(usage))),
-            )
-            .chain(stream::pending())
-            .boxed()
-        }
-    }
-
-    fn usage(input: u64, output: u64) -> TokenUsage {
-        TokenUsage {
-            input_tokens: Some(input),
-            output_tokens: Some(output),
-            ..TokenUsage::default()
-        }
-    }
-
-    async fn completed_report(usages: &[Option<TokenUsage>]) -> ProviderCallAccounting {
-        let mut accounting = ProviderCallAccounting::new();
-        for usage in usages {
-            let provider = MeteredProvider {
-                usage: usage.clone(),
-                pending: false,
-            };
-            accounting
-                .scope
-                .scope(ProviderDispatch::from_ref(&provider).chat(
-                    ChatRequest {
-                        messages: &[ChatMessage::user("respond")],
-                        tools: None,
-                        thinking: None,
-                    },
-                    "accounting-model",
-                    None,
-                ))
-                .await
-                .expect("controlled response");
-        }
-        accounting.finish_provider_call();
-        accounting
-    }
-
-    #[tokio::test]
-    async fn returned_report_and_settled_prefix_remain_drop_safe() {
-        for settle_prefix in [false, true] {
-            let cost = ToolLoopCostTrackingContext::usage_only();
-            let totals = cost.turn_usage.clone();
-            totals.lock().last_input_tokens = 999;
-            TOOL_LOOP_COST_TRACKING_CONTEXT
-                .scope(Some(cost), async {
-                    let mut accounting =
-                        completed_report(&[Some(usage(10, 5)), Some(usage(7, 3))]).await;
-                    if settle_prefix {
-                        accounting.settle_rejected_prefix();
-                        assert_eq!(totals.lock().input_tokens, 10);
-                    }
-                    // Simulate cancellation during async interpretation, or
-                    // after prefix settlement but before accepting the final leaf.
-                    drop(accounting);
-                })
-                .await;
-            let recorded = *totals.lock();
-            assert_eq!((recorded.input_tokens, recorded.output_tokens), (17, 8));
-            assert_eq!(recorded.last_input_tokens, 999);
-        }
-    }
-
-    #[tokio::test]
-    async fn rejected_settlement_disarms_without_erasing_the_report() {
-        let cost = ToolLoopCostTrackingContext::usage_only();
-        let totals = cost.turn_usage.clone();
-        TOOL_LOOP_COST_TRACKING_CONTEXT
-            .scope(Some(cost), async {
-                let mut accounting = completed_report(&[Some(usage(10, 5))]).await;
-                accounting.settle_all_rejected();
-                accounting.settle_all_rejected();
-                assert_eq!(accounting.attempts().len(), 1);
-                drop(accounting);
-            })
-            .await;
-        assert_eq!(totals.lock().input_tokens, 10);
-        assert_eq!(totals.lock().output_tokens, 5);
-    }
-
-    #[tokio::test]
-    async fn completed_zero_and_missing_usage_stay_distinct() {
-        let accounting = completed_report(&[None, Some(usage(0, 0))]).await;
-        assert!(matches!(
-            accounting.attempts()[0].outcome(),
-            AttemptUsageOutcome::Missing
-        ));
-        assert!(matches!(accounting.attempts()[1].outcome(),
-            AttemptUsageOutcome::Complete(usage) if usage.input_tokens == Some(0)
-                && usage.output_tokens == Some(0)));
-    }
-
-    #[tokio::test]
-    async fn unfinished_stream_keeps_only_observed_billable_usage() {
-        for (snapshot, suppress) in [
-            (None, false),
-            (Some(usage(10, 5)), false),
-            (Some(usage(10, 5)), true),
-        ] {
-            let cost = ToolLoopCostTrackingContext::usage_only();
-            let totals = cost.turn_usage.clone();
-            totals.lock().last_input_tokens = 999;
-            TOOL_LOOP_COST_TRACKING_CONTEXT
-                .scope(Some(cost), async {
-                    let mut accounting = ProviderCallAccounting::new();
-                    let provider = MeteredProvider { usage: snapshot.clone(), pending: true };
-                    {
-                        let future = accounting.scope.scope(async {
-                            let mut events = ProviderDispatch::from_ref(&provider)
-                                .stream_chat_terminal_aware(
-                                    ChatRequest { messages: &[ChatMessage::user("respond")], tools: None, thinking: None },
-                                    "accounting-model", None, StreamOptions::default());
-                            while events.next().await.is_some() {}
-                        });
-                        tokio::pin!(future);
-                        assert!(futures_util::poll!(&mut future).is_pending());
-                    }
-                    if suppress {
-                        // Model an already-authoritative informational terminal
-                        // disposition; the guard must not reinterpret raw usage.
-                        accounting
-                            .scope
-                            .scope(async {
-                                accounting.scope.suppress_informational_terminal_stream_usage();
-                            })
-                            .await;
-                    }
-                    accounting.finish_provider_call();
-                    if !suppress {
-                        assert!(matches!(accounting.attempts()[0].outcome(),
-                            AttemptUsageOutcome::OutcomeUnknown { observed }
-                                if observed.as_ref().map(|usage| (usage.input_tokens, usage.output_tokens))
-                                    == snapshot.as_ref().map(|usage| (usage.input_tokens, usage.output_tokens))));
-                    }
-                    drop(accounting);
-                }).await;
-            let recorded = *totals.lock();
-            let expected = if snapshot.is_some() && !suppress {
-                (10, 5)
-            } else {
-                (0, 0)
-            };
-            assert_eq!((recorded.input_tokens, recorded.output_tokens), expected);
-            assert_eq!(recorded.last_input_tokens, 999);
-        }
-    }
-
-    #[tokio::test]
-    async fn pending_non_stream_call_has_no_invented_usage() {
-        let cost = ToolLoopCostTrackingContext::usage_only();
-        let totals = cost.turn_usage.clone();
-        TOOL_LOOP_COST_TRACKING_CONTEXT
-            .scope(Some(cost), async {
-                let accounting = ProviderCallAccounting::new();
-                let provider = MeteredProvider {
-                    usage: None,
-                    pending: true,
-                };
-                let dispatcher = ProviderDispatch::from_ref(&provider);
-                let messages = [ChatMessage::user("respond")];
-                {
-                    let future = accounting.scope.scope(dispatcher.chat(
-                        ChatRequest {
-                            messages: &messages,
-                            tools: None,
-                            thinking: None,
-                        },
-                        "accounting-model",
-                        None,
-                    ));
-                    tokio::pin!(future);
-                    assert!(futures_util::poll!(&mut future).is_pending());
-                }
-                drop(accounting);
-            })
-            .await;
-        let recorded = *totals.lock();
-        assert_eq!((recorded.input_tokens, recorded.output_tokens), (0, 0));
-    }
-
-    #[tokio::test]
-    async fn accepted_cost_disarms_before_backpressured_event_delivery() {
-        let cost = ToolLoopCostTrackingContext::usage_only();
-        let totals = cost.turn_usage.clone();
-        TOOL_LOOP_COST_TRACKING_CONTEXT
-            .scope(Some(cost), async {
-                let mut accounting =
-                    completed_report(&[Some(usage(10, 5)), Some(usage(7, 3))]).await;
-                accounting.settle_rejected_prefix();
-                let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-                // Fill the bounded sink: accepted cost must be disarmed before
-                // sending usage suspends, so later cancellation cannot charge it twice.
-                super::super::emit_rejected_attempt_usage(Some(&tx), &accounting.attempts()[..1])
-                    .await;
-                let observer = NoopObserver;
-                let pacing = PacingConfig::default();
-                let ctx = TurnCtx {
-                    observer: &observer,
-                    provider_name: "drop-accounting",
-                    model: "accounting-model",
-                    context_limits: ResolvedContextLimits::legacy_fallback(0),
-                    temperature: None,
-                    approval: None,
-                    channel_name: "test",
-                    channel_reply_target: None,
-                    cancellation_token: None,
-                    on_delta: None,
-                    event_tx: Some(&tx),
-                    hooks: None,
-                    dedup_exempt_tools: &[],
-                    pacing: &pacing,
-                    strict_tool_parsing: false,
-                    channel: None,
-                    draft_reasoning: StreamReasoningMode::Off,
-                    turn_id: "drop-accounting",
-                    agent_alias: None,
-                    parent_agent_alias: None,
-                    serving_provider_name: None,
-                    serving_model: None,
-                };
-                {
-                    let accepted_usage = usage(7, 3);
-                    let future = super::super::parse_response::record_accepted_chat_response(
-                        &ctx,
-                        "drop-accounting",
-                        "accounting-model",
-                        "done",
-                        &[],
-                        0,
-                        Some(&accepted_usage),
-                        &[],
-                        Instant::now(),
-                        0,
-                        None,
-                        &mut accounting,
-                    );
-                    tokio::pin!(future);
-                    assert!(futures_util::poll!(&mut future).is_pending());
-                }
-                drop(accounting);
-                let recorded = *totals.lock();
-                assert_eq!(
-                    (
-                        recorded.input_tokens,
-                        recorded.output_tokens,
-                        recorded.last_input_tokens
-                    ),
-                    (17, 8, 7)
-                );
-                assert!(matches!(
-                    rx.try_recv().expect("rejected event"),
-                    TurnEvent::Usage {
-                        accepted: false,
-                        input_tokens: Some(10),
-                        ..
-                    }
-                ));
-                assert!(rx.try_recv().is_err());
-            })
-            .await;
-    }
 }
 
 #[cfg(test)]
@@ -1138,7 +732,7 @@ mod payload_capture_tests {
     use crate::tools::ToolSpec;
     use async_trait::async_trait;
     use zeroclaw_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
-    use zeroclaw_config::schema::{PacingConfig, ResolvedContextLimits, StreamReasoningMode};
+    use zeroclaw_config::schema::{PacingConfig, StreamReasoningMode};
     use zeroclaw_log::LogConfig;
     use zeroclaw_providers::{ChatMessage, ModelProvider};
 
@@ -1184,9 +778,12 @@ mod payload_capture_tests {
             observer,
             provider_name: "stub",
             model: "stub-model",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
+            context_limits: zeroclaw_config::schema::ResolvedContextLimits {
+                model_context_window: 32_000,
+                context_token_budget: 32_000,
+                model_context_window_source:
+                    zeroclaw_config::schema::ModelContextWindowSource::Configured,
+            },
             temperature: None,
             approval: None,
             channel_name: "test",
@@ -1202,6 +799,8 @@ mod payload_capture_tests {
             draft_reasoning,
             agent_alias: None,
             turn_id: "trace-req-test",
+            serving_provider_name: None,
+            serving_model: None,
         }
     }
 
@@ -1286,99 +885,6 @@ mod payload_capture_tests {
     // redacts the value, preserving only its first 4 chars. The unique secret
     // tail below must NOT survive into the captured payload.
     const SECRET_TAIL: &str = "ABCDEF1234567890SECRET";
-
-    fn test_tool_spec(name: &str) -> ToolSpec {
-        ToolSpec::new(name, "test tool", serde_json::json!({}))
-    }
-
-    #[test]
-    fn prefix_fingerprint_tracks_system_and_tools_separately() {
-        let messages = vec![
-            ChatMessage::system("You are a helpful assistant."),
-            ChatMessage::user("hello"),
-        ];
-        let tools = vec![test_tool_spec("alpha"), test_tool_spec("beta")];
-
-        let base = prefix_fingerprint(&messages, Some(&tools));
-        let repeat = prefix_fingerprint(&messages, Some(&tools));
-        assert_eq!(
-            base.system_chars,
-            "You are a helpful assistant.".chars().count()
-        );
-        assert_eq!(base.system_sha256, repeat.system_sha256);
-        assert_eq!(base.tools_count, 2);
-        assert_eq!(base.tools_sha256, repeat.tools_sha256);
-
-        let mut edited_system = messages.clone();
-        edited_system[0].content.pop();
-        edited_system[0].content.push('!');
-        let system_changed = prefix_fingerprint(&edited_system, Some(&tools));
-        assert_ne!(system_changed.system_sha256, base.system_sha256);
-        assert_eq!(system_changed.tools_sha256, base.tools_sha256);
-
-        let reordered_tools = vec![test_tool_spec("beta"), test_tool_spec("alpha")];
-        let tools_changed = prefix_fingerprint(&messages, Some(&reordered_tools));
-        assert_ne!(tools_changed.tools_sha256, base.tools_sha256);
-        assert_eq!(tools_changed.system_sha256, base.system_sha256);
-
-        let no_system = prefix_fingerprint(&[ChatMessage::user("hello")], Some(&tools));
-        assert_eq!(no_system.system_chars, 0);
-        assert!(no_system.system_sha256.is_none());
-
-        let no_tools = prefix_fingerprint(&messages, None);
-        assert_eq!(no_tools.tools_count, 0);
-        assert!(no_tools.tools_sha256.is_none());
-    }
-
-    #[test]
-    fn prefix_fingerprint_covers_every_leading_system_message() {
-        let tools = vec![test_tool_spec("alpha"), test_tool_spec("beta")];
-        let single = vec![
-            ChatMessage::system("You are a helpful assistant."),
-            ChatMessage::user("hello"),
-        ];
-        let base = prefix_fingerprint(&single, Some(&tools));
-
-        let doubled = vec![
-            ChatMessage::system("You are a helpful assistant."),
-            ChatMessage::system("Always cite your sources."),
-            ChatMessage::user("hello"),
-        ];
-        let two_leading = prefix_fingerprint(&doubled, Some(&tools));
-        assert_eq!(
-            two_leading.system_chars,
-            "You are a helpful assistant.".chars().count()
-                + "Always cite your sources.".chars().count()
-        );
-        assert_ne!(two_leading.system_sha256, base.system_sha256);
-
-        let mut edited_second = doubled.clone();
-        edited_second[1].content.push('!');
-        let second_changed = prefix_fingerprint(&edited_second, Some(&tools));
-        assert_ne!(second_changed.system_sha256, two_leading.system_sha256);
-        assert_eq!(second_changed.tools_sha256, two_leading.tools_sha256);
-
-        let trailing = vec![
-            ChatMessage::system("You are a helpful assistant."),
-            ChatMessage::user("hello"),
-            ChatMessage::system("mid-conversation reminder"),
-        ];
-        let non_leading = prefix_fingerprint(&trailing, Some(&tools));
-        assert_eq!(non_leading.system_chars, base.system_chars);
-        assert_eq!(non_leading.system_sha256, base.system_sha256);
-        assert_eq!(non_leading.tools_sha256, base.tools_sha256);
-
-        let joined = vec![ChatMessage::system("a\n\nb"), ChatMessage::user("hello")];
-        let split = vec![
-            ChatMessage::system("a"),
-            ChatMessage::system("b"),
-            ChatMessage::user("hello"),
-        ];
-        assert_ne!(
-            prefix_fingerprint(&joined, Some(&tools)).system_sha256,
-            prefix_fingerprint(&split, Some(&tools)).system_sha256
-        );
-    }
 
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
@@ -1470,8 +976,117 @@ mod payload_capture_tests {
         zeroclaw_log::clear_broadcast_hook();
     }
 
-    /// Inserts a second leading system message at index 1, as a before-call
-    /// hook is allowed to do before the provider sees the request.
+    fn test_tool_spec(name: &str) -> ToolSpec {
+        ToolSpec::new(name, "test tool", serde_json::json!({}))
+    }
+
+    #[test]
+    fn prefix_fingerprint_tracks_system_and_tools_separately() {
+        let messages = vec![
+            ChatMessage::system("You are a helpful assistant."),
+            ChatMessage::user("hello"),
+        ];
+        let tools = vec![test_tool_spec("alpha"), test_tool_spec("beta")];
+
+        // Same messages and same tools produce identical fingerprints.
+        let base = prefix_fingerprint(&messages, Some(&tools));
+        let repeat = prefix_fingerprint(&messages, Some(&tools));
+        assert_eq!(
+            base.system_chars,
+            "You are a helpful assistant.".chars().count()
+        );
+        assert_eq!(base.system_sha256, repeat.system_sha256);
+        assert_eq!(base.tools_count, 2);
+        assert_eq!(base.tools_sha256, repeat.tools_sha256);
+
+        // Changing one char of the system message moves only the system
+        // hash, not the tools hash.
+        let mut edited_system = messages.clone();
+        edited_system[0].content.pop();
+        edited_system[0].content.push('!');
+        let system_changed = prefix_fingerprint(&edited_system, Some(&tools));
+        assert_ne!(system_changed.system_sha256, base.system_sha256);
+        assert_eq!(system_changed.tools_sha256, base.tools_sha256);
+
+        // Reordering the tool list moves only the tools hash: the specs are
+        // serialized as a JSON array, so order is part of the fingerprint a
+        // provider caches.
+        let reordered_tools = vec![test_tool_spec("beta"), test_tool_spec("alpha")];
+        let tools_changed = prefix_fingerprint(&messages, Some(&reordered_tools));
+        assert_ne!(tools_changed.tools_sha256, base.tools_sha256);
+        assert_eq!(tools_changed.system_sha256, base.system_sha256);
+
+        // No leading system message: zero chars and no system hash at all.
+        let no_system = prefix_fingerprint(&[ChatMessage::user("hello")], Some(&tools));
+        assert_eq!(no_system.system_chars, 0);
+        assert!(no_system.system_sha256.is_none());
+
+        // No tools: zero count and no tools hash at all.
+        let no_tools = prefix_fingerprint(&messages, None);
+        assert_eq!(no_tools.tools_count, 0);
+        assert!(no_tools.tools_sha256.is_none());
+    }
+
+    #[test]
+    fn prefix_fingerprint_covers_every_leading_system_message() {
+        let tools = vec![test_tool_spec("alpha"), test_tool_spec("beta")];
+        let single = vec![
+            ChatMessage::system("You are a helpful assistant."),
+            ChatMessage::user("hello"),
+        ];
+        let base = prefix_fingerprint(&single, Some(&tools));
+
+        // Two leading system messages: the char count is the sum over the
+        // whole run, and the hash differs from the single-message case.
+        let doubled = vec![
+            ChatMessage::system("You are a helpful assistant."),
+            ChatMessage::system("Always cite your sources."),
+            ChatMessage::user("hello"),
+        ];
+        let two_leading = prefix_fingerprint(&doubled, Some(&tools));
+        assert_eq!(
+            two_leading.system_chars,
+            "You are a helpful assistant.".chars().count()
+                + "Always cite your sources.".chars().count()
+        );
+        assert_ne!(two_leading.system_sha256, base.system_sha256);
+
+        // Editing the SECOND leading system message moves the system hash
+        // and leaves the tools hash unchanged.
+        let mut edited_second = doubled.clone();
+        edited_second[1].content.push('!');
+        let second_changed = prefix_fingerprint(&edited_second, Some(&tools));
+        assert_ne!(second_changed.system_sha256, two_leading.system_sha256);
+        assert_eq!(second_changed.tools_sha256, two_leading.tools_sha256);
+
+        // A system message placed after the first user message is not part
+        // of the prefix: neither hash moves relative to the base.
+        let trailing = vec![
+            ChatMessage::system("You are a helpful assistant."),
+            ChatMessage::user("hello"),
+            ChatMessage::system("mid-conversation reminder"),
+        ];
+        let non_leading = prefix_fingerprint(&trailing, Some(&tools));
+        assert_eq!(non_leading.system_chars, base.system_chars);
+        assert_eq!(non_leading.system_sha256, base.system_sha256);
+        assert_eq!(non_leading.tools_sha256, base.tools_sha256);
+
+        // The JSON-array serialization keeps one message "a\n\nb" distinct
+        // from two messages "a", "b": merging with a separator would not.
+        let joined = vec![ChatMessage::system("a\n\nb"), ChatMessage::user("hello")];
+        let split = vec![
+            ChatMessage::system("a"),
+            ChatMessage::system("b"),
+            ChatMessage::user("hello"),
+        ];
+        assert_ne!(
+            prefix_fingerprint(&joined, Some(&tools)).system_sha256,
+            prefix_fingerprint(&split, Some(&tools)).system_sha256
+        );
+    }
+
+    /// Inserts a second leading system message at index 1, the way a
+    /// before-call hook may mutate the request messages.
     struct SystemInjectingHook;
 
     #[async_trait]
@@ -1479,11 +1094,9 @@ mod payload_capture_tests {
         fn name(&self) -> &str {
             "inject-second-system"
         }
-
         fn priority(&self) -> i32 {
             0
         }
-
         async fn before_llm_call(
             &self,
             messages: &mut Vec<ChatMessage>,
@@ -1495,7 +1108,7 @@ mod payload_capture_tests {
     }
 
     #[tokio::test]
-    async fn before_llm_hook_inserting_system_message_moves_system_fingerprint() {
+    async fn before_llm_call_hook_inserting_system_message_moves_system_fingerprint() {
         let tools = vec![test_tool_spec("alpha")];
         let mut messages = vec![
             ChatMessage::system("You are a helpful assistant."),
@@ -1506,13 +1119,14 @@ mod payload_capture_tests {
         let mut runner = HookRunner::new();
         runner.register(Box::new(SystemInjectingHook));
         let mut model = String::from("stub-model");
-        assert!(matches!(
-            runner.run_before_llm_call(&mut messages, &mut model).await,
-            HookResult::Continue(())
-        ));
+        let result = runner.run_before_llm_call(&mut messages, &mut model).await;
+        assert!(matches!(result, HookResult::Continue(())));
 
-        let after = prefix_fingerprint(&messages, Some(&tools));
+        // The hook inserted a second leading system message, so the runtime
+        // prefix the provider sees changed: the system fingerprint must move
+        // with it while the tools fingerprint stays put.
         assert_eq!(messages.len(), 3);
+        let after = prefix_fingerprint(&messages, Some(&tools));
         assert_ne!(after.system_sha256, before.system_sha256);
         assert_eq!(
             after.system_chars,
@@ -1526,6 +1140,7 @@ mod payload_capture_tests {
     async fn llm_request_payload_off_still_carries_prefix_fingerprints() {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
+
         zeroclaw_log::try_install_capture_subscriber();
         let mut rx = zeroclaw_log::subscribe_or_install();
 
@@ -1558,25 +1173,56 @@ mod payload_capture_tests {
 
         let attrs = record
             .get("attributes")
-            .cloned()
             .expect("llm_request record carries attributes");
-
-        assert!(attrs.get("request_messages").is_none());
-        assert_eq!(
-            attrs.get("system_chars").and_then(|v| v.as_u64()),
-            Some(expected.system_chars as u64)
+        assert!(
+            attrs.get("request_messages").is_none(),
+            "payload capture stays off: no message content may be recorded"
         );
         assert_eq!(
-            attrs.get("system_sha256").and_then(|v| v.as_str()),
-            expected.system_sha256.as_deref()
+            attrs.get("system_chars").and_then(|v| v.as_u64()),
+            Some(expected.system_chars as u64),
+            "system_chars counts the leading system message content"
+        );
+        let system_sha256 = attrs
+            .get("system_sha256")
+            .and_then(|v| v.as_str())
+            .expect("system_sha256 is present with a leading system message");
+        assert_eq!(system_sha256.len(), 16, "hash is truncated to 16 hex chars");
+        assert!(
+            system_sha256
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "hash is lowercase hex"
+        );
+        assert_eq!(
+            system_sha256,
+            expected
+                .system_sha256
+                .as_deref()
+                .expect("helper computes a system hash")
         );
         assert_eq!(
             attrs.get("tools_count").and_then(|v| v.as_u64()),
-            Some(expected.tools_count as u64)
+            Some(expected.tools_count as u64),
+            "tools_count counts the requested tool specs"
+        );
+        let tools_sha256 = attrs
+            .get("tools_sha256")
+            .and_then(|v| v.as_str())
+            .expect("tools_sha256 is present when tools are sent");
+        assert_eq!(tools_sha256.len(), 16, "hash is truncated to 16 hex chars");
+        assert!(
+            tools_sha256
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "hash is lowercase hex"
         );
         assert_eq!(
-            attrs.get("tools_sha256").and_then(|v| v.as_str()),
-            expected.tools_sha256.as_deref()
+            tools_sha256,
+            expected
+                .tools_sha256
+                .as_deref()
+                .expect("helper computes a tools hash")
         );
 
         zeroclaw_log::clear_broadcast_hook();
@@ -1586,7 +1232,6 @@ mod payload_capture_tests {
 #[cfg(test)]
 mod streaming_fallback_tests {
     use super::super::context::TurnCtx;
-    use super::super::stream_consume::consume_provider_streaming_response;
     use super::*;
     use crate::agent::cost::{
         TOOL_LOOP_COST_TRACKING_CONTEXT, TOOL_LOOP_TURN_USAGE, ToolLoopCostTrackingContext,
@@ -1597,21 +1242,19 @@ mod streaming_fallback_tests {
     use axum::{Router, http::StatusCode, routing::post};
     use futures_util::StreamExt;
     use futures_util::stream::BoxStream;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
     use zeroclaw_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
     use zeroclaw_api::model_provider::{
         ModelRefusalError, StreamError, StreamEvent, ToolRoundPolicy,
     };
-    use zeroclaw_config::schema::{PacingConfig, ResolvedContextLimits};
+    use zeroclaw_config::schema::PacingConfig;
+    use zeroclaw_providers::compatible::{AuthStyle, OpenAiCompatibleModelProvider};
     use zeroclaw_providers::reliable::ReliableModelProvider;
     use zeroclaw_providers::traits::{StreamOptions, StreamResult, TokenUsage};
     use zeroclaw_providers::{
         ModelProvider, ReliableProviderTerminalFailure, ReliableProviderTerminalFailureKind,
-        anthropic::AnthropicModelProvider,
     };
 
     fn recovery_test_ctx<'a>(observer: &'a NoopObserver, pacing: &'a PacingConfig) -> TurnCtx<'a> {
@@ -1640,132 +1283,6 @@ mod streaming_fallback_tests {
             serving_model: None,
         }
     }
-    struct StreamRefusalProvider {
-        stream_calls: std::sync::Arc<AtomicUsize>,
-        non_stream_calls: std::sync::Arc<AtomicUsize>,
-    }
-
-    struct RefusalRescueProvider {
-        non_stream_calls: std::sync::Arc<AtomicUsize>,
-    }
-
-    impl Attributable for StreamRefusalProvider {
-        fn role(&self) -> Role {
-            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
-        }
-
-        fn alias(&self) -> &str {
-            "StreamRefusalProvider"
-        }
-    }
-
-    impl Attributable for RefusalRescueProvider {
-        fn role(&self) -> Role {
-            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
-        }
-
-        fn alias(&self) -> &str {
-            "RefusalRescueProvider"
-        }
-    }
-
-    #[async_trait]
-    impl ModelProvider for StreamRefusalProvider {
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> Result<String> {
-            self.non_stream_calls.fetch_add(1, Ordering::Relaxed);
-            Ok("must not replay".to_string())
-        }
-
-        async fn chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> Result<ChatResponse> {
-            self.non_stream_calls.fetch_add(1, Ordering::Relaxed);
-            Ok(ChatResponse {
-                text: Some("must not replay".to_string()),
-                tool_calls: Vec::new(),
-                usage: None,
-                reasoning_content: None,
-            })
-        }
-
-        fn supports_streaming(&self) -> bool {
-            true
-        }
-
-        fn stream_chat(
-            &self,
-            _request: ChatRequest<'_>,
-            model: &str,
-            _temperature: Option<f64>,
-            _options: StreamOptions,
-        ) -> BoxStream<'static, StreamResult<StreamEvent>> {
-            self.stream_calls.fetch_add(1, Ordering::Relaxed);
-            // Exercise billable refusal usage with buffered, unexposed text.
-            // A refusal without text or tools is informational; separate
-            // controls below verify that its observed usage is not charged.
-            Box::pin(futures_util::stream::iter(vec![
-                Ok(StreamEvent::TextDelta(
-                    zeroclaw_api::model_provider::StreamChunk::delta("buffered text"),
-                )),
-                Err(StreamError::ModelRefusal(Box::new(ModelRefusalError {
-                    requested_model: model.to_string(),
-                    category: Some("private-safety-category".to_string()),
-                    usage: Some(Box::new(TokenUsage {
-                        input_tokens: Some(7),
-                        output_tokens: Some(3),
-                        cached_input_tokens: Some(1),
-                        cache_creation_input_tokens: None,
-                    })),
-                    provider_executed_tool_activity: false,
-                    attempted_candidate: None,
-                    attempted_candidate_index: None,
-                }))),
-            ]))
-        }
-    }
-
-    #[async_trait]
-    impl ModelProvider for RefusalRescueProvider {
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> Result<String> {
-            Ok("rescued".to_string())
-        }
-
-        async fn chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> Result<ChatResponse> {
-            self.non_stream_calls.fetch_add(1, Ordering::Relaxed);
-            Ok(ChatResponse {
-                text: Some("rescued".to_string()),
-                tool_calls: Vec::new(),
-                usage: Some(TokenUsage {
-                    input_tokens: Some(11),
-                    output_tokens: Some(4),
-                    cached_input_tokens: None,
-                    cache_creation_input_tokens: None,
-                }),
-                reasoning_content: None,
-            })
-        }
-    }
-
     struct RejectedImageThenPendingProvider {
         calls: AtomicUsize,
         recovery_started: tokio::sync::Notify,
@@ -1936,408 +1453,21 @@ mod streaming_fallback_tests {
         calls: AtomicUsize,
     }
 
+    struct StreamRefusalProvider {
+        stream_calls: std::sync::Arc<AtomicUsize>,
+        non_stream_calls: std::sync::Arc<AtomicUsize>,
+    }
+
+    struct RefusalRescueProvider {
+        non_stream_calls: std::sync::Arc<AtomicUsize>,
+    }
+
     struct StreamFailureNoReplayProvider {
         non_stream_calls: Arc<AtomicUsize>,
     }
 
     struct VisibleThenServerStreamFailureProvider {
         non_stream_calls: Arc<AtomicUsize>,
-    }
-
-    struct TerminalStreamProvider {
-        non_stream_calls: AtomicUsize,
-        text_delta: Option<&'static str>,
-    }
-
-    struct NonStreamingFallbackProvider {
-        calls: AtomicUsize,
-    }
-
-    #[derive(Clone, Copy)]
-    enum UsageTerminalKind {
-        OutputLimit,
-        Refusal,
-        SemanticEmpty,
-    }
-
-    struct UsageBeforeTerminalProvider {
-        kind: UsageTerminalKind,
-        terminal_usage: Option<TokenUsage>,
-        recover: bool,
-        non_stream_calls: AtomicUsize,
-    }
-
-    impl Attributable for UsageBeforeTerminalProvider {
-        fn role(&self) -> Role {
-            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
-        }
-
-        fn alias(&self) -> &str {
-            "usage-before-terminal"
-        }
-    }
-
-    #[async_trait]
-    impl ModelProvider for UsageBeforeTerminalProvider {
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> Result<String> {
-            anyhow::bail!("unused string projection")
-        }
-
-        async fn chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> Result<ChatResponse> {
-            self.non_stream_calls.fetch_add(1, Ordering::Relaxed);
-            if !self.recover {
-                return Err(
-                    zeroclaw_api::model_provider::TerminalCompletionFailure::new(
-                        zeroclaw_api::model_provider::TerminalCompletionError::OutputTokenLimit,
-                        None,
-                    )
-                    .into(),
-                );
-            }
-            Ok(ChatResponse {
-                text: Some("recovered".to_string()),
-                tool_calls: Vec::new(),
-                usage: Some(TokenUsage {
-                    input_tokens: Some(3),
-                    output_tokens: Some(1),
-                    ..TokenUsage::default()
-                }),
-                reasoning_content: None,
-            })
-        }
-
-        fn supports_streaming(&self) -> bool {
-            true
-        }
-
-        fn stream_chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-            _options: StreamOptions,
-        ) -> BoxStream<'static, StreamResult<StreamEvent>> {
-            let terminal = match self.kind {
-                UsageTerminalKind::OutputLimit => {
-                    zeroclaw_api::model_provider::StreamError::TerminalCompletion(
-                        zeroclaw_api::model_provider::TerminalCompletionFailure::new(
-                            zeroclaw_api::model_provider::TerminalCompletionError::OutputTokenLimit,
-                            self.terminal_usage.clone(),
-                        ),
-                    )
-                }
-                UsageTerminalKind::Refusal => {
-                    zeroclaw_api::model_provider::StreamError::ModelRefusal(Box::new(
-                        zeroclaw_api::model_provider::ModelRefusalError {
-                            requested_model: "requested-model".into(),
-                            category: None,
-                            usage: self.terminal_usage.clone().map(Box::new),
-                            provider_executed_tool_activity: false,
-                            attempted_candidate: None,
-                            attempted_candidate_index: None,
-                        },
-                    ))
-                }
-                UsageTerminalKind::SemanticEmpty => {
-                    zeroclaw_api::model_provider::StreamError::SemanticEmpty(
-                        zeroclaw_api::model_provider::SemanticEmptyTerminalFailure::new(
-                            self.terminal_usage.clone(),
-                        ),
-                    )
-                }
-            };
-            let mut events = vec![Ok(StreamEvent::Usage(TokenUsage {
-                input_tokens: Some(10),
-                output_tokens: Some(2),
-                ..TokenUsage::default()
-            }))];
-            if matches!(self.kind, UsageTerminalKind::Refusal) {
-                // Buffered, unexposed text makes this refusal billable without
-                // closing safe recovery. Informational refusals have separate
-                // accounting tests and must not be forced into this assertion.
-                events.push(Ok(StreamEvent::TextDelta(
-                    zeroclaw_api::model_provider::StreamChunk::delta("buffered text"),
-                )));
-            }
-            events.push(Err(terminal));
-            Box::pin(futures_util::stream::iter(events))
-        }
-    }
-
-    #[tokio::test]
-    async fn event_usage_survives_terminal_recovery_and_exhaustion_once() {
-        for kind in [
-            UsageTerminalKind::OutputLimit,
-            UsageTerminalKind::Refusal,
-            UsageTerminalKind::SemanticEmpty,
-        ] {
-            for recover in [true, false] {
-                for (terminal_usage, expected_input, expected_output) in [
-                    (None, 10, 2),
-                    (
-                        Some(TokenUsage {
-                            input_tokens: Some(12),
-                            output_tokens: Some(4),
-                            ..TokenUsage::default()
-                        }),
-                        12,
-                        4,
-                    ),
-                    (
-                        Some(TokenUsage {
-                            output_tokens: Some(4),
-                            ..TokenUsage::default()
-                        }),
-                        10,
-                        4,
-                    ),
-                ] {
-                    let selected = Arc::new(UsageBeforeTerminalProvider {
-                        kind,
-                        terminal_usage,
-                        recover,
-                        non_stream_calls: AtomicUsize::new(0),
-                    });
-                    // Prove the typed handoff independently of the dispatch
-                    // collector, which can retain earlier lower-bound usage even
-                    // when a runtime error wrapper accidentally omits it.
-                    let error = consume_provider_streaming_response(
-                        selected.as_ref(),
-                        &[ChatMessage::user("go")],
-                        None,
-                        "requested-model",
-                        Some(0.0),
-                        None,
-                        None,
-                        None,
-                        false,
-                        StreamReasoningMode::Status,
-                        None,
-                    )
-                    .await
-                    .expect_err("explicit output limit is not a successful final response");
-                    let usage = match kind {
-                        UsageTerminalKind::OutputLimit | UsageTerminalKind::Refusal => error
-                            .downcast_ref::<StreamTerminalCompletion>()
-                            .expect("typed terminal handoff survives")
-                            .failure
-                            .usage
-                            .as_ref(),
-                        UsageTerminalKind::SemanticEmpty => error
-                            .downcast_ref::<StreamSemanticEmptyCompletion>()
-                            .expect("semantic empty handoff survives")
-                            .usage
-                            .as_ref(),
-                    }
-                    .expect("observed usage survives");
-                    assert_eq!(usage.input_tokens, Some(expected_input));
-                    assert_eq!(usage.output_tokens, Some(expected_output));
-                    let mut candidates = vec![(
-                        "primary".to_string(),
-                        Box::new(Arc::clone(&selected)) as Box<dyn ModelProvider>,
-                    )];
-                    if matches!(kind, UsageTerminalKind::Refusal) {
-                        // Refusal skips the exact physical candidate even in
-                        // a one-entry configuration. Recovery therefore needs
-                        // a distinct configured entry, not same-entry replay.
-                        candidates.push((
-                            "backup".to_string(),
-                            Box::new(Arc::clone(&selected)) as Box<dyn ModelProvider>,
-                        ));
-                    }
-                    let provider = ReliableModelProvider::new("test", candidates, 0, 0);
-                    let observer = NoopObserver;
-                    let pacing = PacingConfig::default();
-                    let ctx = TurnCtx {
-                        observer: &observer,
-                        provider_name: "requested-provider",
-                        model: "requested-model",
-                        context_limits: ResolvedContextLimits::legacy_fallback(0),
-                        serving_provider_name: None,
-                        serving_model: None,
-                        temperature: Some(0.0),
-                        approval: None,
-                        channel_name: "test",
-                        channel_reply_target: None,
-                        cancellation_token: None,
-                        on_delta: None,
-                        event_tx: None,
-                        hooks: None,
-                        dedup_exempt_tools: &[],
-                        pacing: &pacing,
-                        strict_tool_parsing: false,
-                        channel: None,
-                        draft_reasoning: StreamReasoningMode::Status,
-                        turn_id: "test-turn",
-                        agent_alias: None,
-                        parent_agent_alias: None,
-                    };
-                    let outcome = call_provider(
-                        &ctx,
-                        &provider,
-                        "requested-provider",
-                        "requested-model",
-                        "requested-model",
-                        ChatRequest {
-                            messages: &[ChatMessage::user("go")],
-                            tools: None,
-                            thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                                .try_with(Clone::clone)
-                                .ok()
-                                .flatten(),
-                        },
-                        None,
-                        true,
-                        zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
-                        0,
-                        None,
-                    )
-                    .await
-                    .expect("terminal failure remains a provider-call outcome");
-                    assert_eq!(selected.non_stream_calls.load(Ordering::Relaxed), 1);
-                    assert_eq!(
-                        outcome.accounting.attempts().len(),
-                        2,
-                        "one rejected stream and one recovery leaf"
-                    );
-                    assert!(
-                        matches!(
-                            outcome.accounting.attempts()[0].outcome(),
-                            zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
-                                if usage.input_tokens == Some(expected_input)
-                                    && usage.output_tokens == Some(expected_output)
-                        ),
-                        "rejected usage must be reconciled once: {:?}",
-                        outcome.accounting.attempts()
-                    );
-                    if recover {
-                        let response = outcome.chat_result.expect("recovery succeeds");
-                        let usage = response.usage.expect("accepted usage exists");
-                        assert_eq!(usage.input_tokens, Some(3));
-                        assert_eq!(usage.output_tokens, Some(1));
-                        let route = outcome.accepted_route.expect("accepted route exists");
-                        assert_eq!(
-                            route.provider_ref(),
-                            if matches!(kind, UsageTerminalKind::Refusal) {
-                                "backup"
-                            } else {
-                                "primary"
-                            }
-                        );
-                        assert_eq!(route.model(), "requested-model");
-                    } else {
-                        assert!(outcome.chat_result.is_err());
-                        assert!(outcome.accepted_route.is_none());
-                    }
-                }
-            }
-        }
-    }
-
-    async fn anthropic_refusal_provider(
-        visible_text: bool,
-        readable_thinking: bool,
-        provider_tool_activity: bool,
-        client_tool_activity: bool,
-    ) -> (AnthropicModelProvider, tokio::task::JoinHandle<()>) {
-        use axum::{Router, http::header, routing::post};
-        use tokio::net::TcpListener;
-
-        let response = if provider_tool_activity {
-            concat!(
-                "event: message_start\n",
-                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
-                "event: content_block_start\n",
-                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srv_1\",\"name\":\"search\"}}\n\n",
-                "event: content_block_delta\n",
-                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n",
-                "event: content_block_stop\n",
-                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-                "event: message_delta\n",
-                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":5}}\n\n",
-                "event: message_stop\n",
-                "data: {\"type\":\"message_stop\"}\n\n",
-            )
-        } else if client_tool_activity {
-            concat!(
-                "event: message_start\n",
-                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
-                "event: content_block_start\n",
-                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"search\",\"input\":{}}}\n\n",
-                "event: message_delta\n",
-                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":5}}\n\n",
-                "event: message_stop\n",
-                "data: {\"type\":\"message_stop\"}\n\n",
-            )
-        } else if visible_text {
-            concat!(
-                "event: message_start\n",
-                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
-                "event: content_block_start\n",
-                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-                "event: content_block_delta\n",
-                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
-                "event: content_block_stop\n",
-                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-                "event: message_delta\n",
-                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":5}}\n\n",
-                "event: message_stop\n",
-                "data: {\"type\":\"message_stop\"}\n\n",
-            )
-        } else if readable_thinking {
-            concat!(
-                "event: message_start\n",
-                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
-                "event: content_block_start\n",
-                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
-                "event: content_block_delta\n",
-                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"internal\"}}\n\n",
-                "event: content_block_stop\n",
-                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-                "event: message_delta\n",
-                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":5}}\n\n",
-                "event: message_stop\n",
-                "data: {\"type\":\"message_stop\"}\n\n",
-            )
-        } else {
-            concat!(
-                "event: message_start\n",
-                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
-                "event: message_delta\n",
-                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":5}}\n\n",
-                "event: message_stop\n",
-                "data: {\"type\":\"message_stop\"}\n\n",
-            )
-        };
-        let app = Router::new().route(
-            "/v1/messages",
-            post(move || async move { ([(header::CONTENT_TYPE, "text/event-stream")], response) }),
-        );
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("test listener binds");
-        let addr = listener.local_addr().expect("listener has address");
-        let server = zeroclaw_spawn::spawn!(async move {
-            axum::serve(listener, app)
-                .await
-                .expect("test server serves requests");
-        });
-        let provider = AnthropicModelProvider::builder("test")
-            .credential(Some("test-key"))
-            .base_url(&format!("http://{addr}"))
-            .build();
-        (provider, server)
     }
 
     impl Attributable for EmptyStreamThenTextProvider {
@@ -2370,6 +1500,26 @@ mod streaming_fallback_tests {
         }
     }
 
+    impl Attributable for StreamRefusalProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+
+        fn alias(&self) -> &str {
+            "StreamRefusalProvider"
+        }
+    }
+
+    impl Attributable for RefusalRescueProvider {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+
+        fn alias(&self) -> &str {
+            "RefusalRescueProvider"
+        }
+    }
+
     impl Attributable for StreamFailureNoReplayProvider {
         fn role(&self) -> Role {
             Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
@@ -2387,26 +1537,6 @@ mod streaming_fallback_tests {
 
         fn alias(&self) -> &str {
             "VisibleThenServerStreamFailureProvider"
-        }
-    }
-
-    impl Attributable for TerminalStreamProvider {
-        fn role(&self) -> Role {
-            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
-        }
-
-        fn alias(&self) -> &str {
-            "TerminalStreamProvider"
-        }
-    }
-
-    impl Attributable for NonStreamingFallbackProvider {
-        fn role(&self) -> Role {
-            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
-        }
-
-        fn alias(&self) -> &str {
-            "NonStreamingFallbackProvider"
         }
     }
 
@@ -2590,6 +1720,96 @@ mod streaming_fallback_tests {
     }
 
     #[async_trait]
+    impl ModelProvider for StreamRefusalProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> Result<String> {
+            self.non_stream_calls.fetch_add(1, Ordering::Relaxed);
+            Ok("must not replay".to_string())
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> Result<ChatResponse> {
+            self.non_stream_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(ChatResponse {
+                text: Some("must not replay".to_string()),
+                tool_calls: Vec::new(),
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn stream_chat(
+            &self,
+            _request: ChatRequest<'_>,
+            model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+        ) -> BoxStream<'static, StreamResult<StreamEvent>> {
+            self.stream_calls.fetch_add(1, Ordering::Relaxed);
+            Box::pin(futures_util::stream::iter(vec![Err(
+                StreamError::ModelRefusal(Box::new(ModelRefusalError {
+                    requested_model: model.to_string(),
+                    category: Some("private-safety-category".to_string()),
+                    usage: Some(Box::new(TokenUsage {
+                        input_tokens: Some(7),
+                        output_tokens: Some(3),
+                        cached_input_tokens: Some(1),
+                        cache_creation_input_tokens: None,
+                    })),
+                    attempted_candidate: None,
+                    attempted_candidate_index: None,
+                })),
+            )]))
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for RefusalRescueProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> Result<String> {
+            Ok("rescued".to_string())
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> Result<ChatResponse> {
+            self.non_stream_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(ChatResponse {
+                text: Some("rescued".to_string()),
+                tool_calls: Vec::new(),
+                usage: Some(TokenUsage {
+                    input_tokens: Some(11),
+                    output_tokens: Some(4),
+                    cached_input_tokens: None,
+                    cache_creation_input_tokens: None,
+                }),
+                reasoning_content: None,
+            })
+        }
+    }
+
+    #[async_trait]
     impl ModelProvider for StreamFailureNoReplayProvider {
         async fn chat_with_system(
             &self,
@@ -2686,95 +1906,6 @@ mod streaming_fallback_tests {
         }
     }
 
-    #[async_trait]
-    impl ModelProvider for TerminalStreamProvider {
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> Result<String> {
-            anyhow::bail!("unused")
-        }
-
-        async fn chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> Result<ChatResponse> {
-            self.non_stream_calls.fetch_add(1, Ordering::Relaxed);
-            Ok(ChatResponse {
-                text: Some("must not be requested".to_string()),
-                tool_calls: Vec::new(),
-                usage: None,
-                reasoning_content: None,
-            })
-        }
-
-        fn supports_streaming(&self) -> bool {
-            true
-        }
-
-        fn stream_chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-            _options: StreamOptions,
-        ) -> BoxStream<'static, StreamResult<StreamEvent>> {
-            let mut events = Vec::new();
-            if let Some(delta) = self.text_delta {
-                events.push(Ok(StreamEvent::TextDelta(
-                    zeroclaw_api::model_provider::StreamChunk::delta(delta),
-                )));
-            }
-            events.push(Err(
-                zeroclaw_api::model_provider::StreamError::TerminalCompletion(
-                    zeroclaw_api::model_provider::TerminalCompletionFailure::new(
-                        zeroclaw_api::model_provider::TerminalCompletionError::OutputTokenLimit,
-                        Some(TokenUsage {
-                            input_tokens: Some(10),
-                            output_tokens: Some(5),
-                            cached_input_tokens: None,
-                            cache_creation_input_tokens: None,
-                        }),
-                    ),
-                ),
-            ));
-            Box::pin(futures_util::stream::iter(events))
-        }
-    }
-
-    #[async_trait]
-    impl ModelProvider for NonStreamingFallbackProvider {
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> Result<String> {
-            anyhow::bail!("unused")
-        }
-
-        async fn chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> Result<ChatResponse> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            Ok(ChatResponse {
-                text: Some("fallback response".to_string()),
-                tool_calls: Vec::new(),
-                usage: None,
-                reasoning_content: None,
-            })
-        }
-    }
-
     #[tokio::test]
     async fn completed_empty_stream_uses_one_non_streaming_fallback() {
         for policy in [ToolRoundPolicy::Batch, ToolRoundPolicy::Single] {
@@ -2811,33 +1942,30 @@ mod streaming_fallback_tests {
         let pacing = PacingConfig::default();
         let cost_context = ToolLoopCostTrackingContext::usage_only();
         let turn_usage = std::sync::Arc::new(parking_lot::Mutex::new(TurnUsage::default()));
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(8);
         let ctx = TurnCtx {
             observer: &observer,
             provider_name: "test-provider",
             model: "test-model",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
+            context_limits: zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(0),
             temperature: Some(0.0),
             approval: None,
             channel_name: "test",
             channel_reply_target: None,
             cancellation_token: Some(&token),
             on_delta: None,
-            event_tx: None,
+            event_tx: Some(&event_tx),
             hooks: None,
             dedup_exempt_tools: &[],
             pacing: &pacing,
             strict_tool_parsing: false,
             channel: None,
-            // This fixture exercises pre-output semantic-empty recovery. A
-            // forwarded reasoning update is caller-visible progress and must
-            // suppress replay; that boundary has dedicated coverage in
-            // `stream_consume`.
-            draft_reasoning: StreamReasoningMode::Off,
+            draft_reasoning: StreamReasoningMode::Status,
             turn_id: "test-turn",
             agent_alias: None,
             parent_agent_alias: None,
+            serving_provider_name: None,
+            serving_model: None,
         };
 
         let outcome = TOOL_LOOP_TURN_USAGE
@@ -2876,12 +2004,23 @@ mod streaming_fallback_tests {
             vec![policy; if cancel_on_final { 1 } else { 2 }],
             "non-stream recovery must preserve the stream request's explicit policy"
         );
+        assert!(matches!(
+            event_rx
+                .try_recv()
+                .expect("reasoning event must be forwarded once"),
+            zeroclaw_api::agent::TurnEvent::Thinking { delta }
+                if delta == "private reasoning"
+        ));
+        assert!(
+            event_rx.try_recv().is_err(),
+            "reasoning must be forwarded once"
+        );
         let recorded = *turn_usage.lock();
         assert_eq!(recorded.input_tokens, 0);
         assert_eq!(recorded.output_tokens, 0);
-        assert_eq!(outcome.accounting.attempts()[0].provider_ref(), "primary");
+        assert_eq!(outcome.attempts[0].provider_ref(), "primary");
         assert!(matches!(
-            outcome.accounting.attempts()[0].outcome(),
+            outcome.attempts[0].outcome(),
             zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown {
                 observed: Some(usage),
             } if usage.input_tokens == Some(10) && usage.output_tokens == Some(5)
@@ -2889,23 +2028,23 @@ mod streaming_fallback_tests {
         if cancel_on_final {
             assert!(outcome.chat_result.unwrap_err().is::<ToolLoopCancelled>());
             assert_eq!(non_stream_calls.load(Ordering::Relaxed), 0);
-            assert_eq!(outcome.accounting.attempts().len(), 1);
+            assert_eq!(outcome.attempts.len(), 1);
             return;
         }
         let response = outcome.chat_result.expect("fallback response succeeds");
         assert_eq!(response.text.as_deref(), Some("fallback response"));
         assert_eq!(non_stream_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(outcome.accounting.attempts().len(), 2);
-        assert_eq!(outcome.accounting.attempts()[1].provider_ref(), "primary");
+        assert_eq!(outcome.attempts.len(), 2);
+        assert_eq!(outcome.attempts[1].provider_ref(), "primary");
         assert!(matches!(
-            outcome.accounting.attempts()[1].outcome(),
+            outcome.attempts[1].outcome(),
             zeroclaw_providers::dispatch::AttemptUsageOutcome::Complete(usage)
                 if usage.input_tokens == Some(20) && usage.output_tokens == Some(7)
         ));
     }
 
     #[tokio::test]
-    async fn single_candidate_stream_failure_uses_one_non_streaming_recovery() {
+    async fn stream_failure_without_fallback_recovers_via_non_streaming() {
         let non_stream_calls = Arc::new(AtomicUsize::new(0));
         let provider = ReliableModelProvider::new(
             "test",
@@ -2924,9 +2063,7 @@ mod streaming_fallback_tests {
             observer: &observer,
             provider_name: "test-provider",
             model: "test-model",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
+            context_limits: zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(0),
             temperature: Some(0.0),
             approval: None,
             channel_name: "test",
@@ -2943,9 +2080,11 @@ mod streaming_fallback_tests {
             turn_id: "test-turn",
             agent_alias: None,
             parent_agent_alias: None,
+            serving_provider_name: None,
+            serving_model: None,
         };
 
-        let response = call_provider(
+        let outcome = call_provider(
             &ctx,
             &provider,
             "test-provider",
@@ -2966,12 +2105,12 @@ mod streaming_fallback_tests {
             None,
         )
         .await
-        .expect("stream recovery remains a provider-call outcome")
-        .chat_result
-        .expect("the only Reliable candidate receives its one recovery attempt");
+        .expect("stream fallback remains a provider-call outcome");
 
+        let response = outcome.chat_result.expect("fallback response succeeds");
         assert_eq!(response.text.as_deref(), Some("must not replay"));
         assert_eq!(non_stream_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(outcome.attempts.len(), 2);
     }
 
     #[tokio::test]
@@ -2987,9 +2126,7 @@ mod streaming_fallback_tests {
             observer: &observer,
             provider_name: "test-provider",
             model: "test-model",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
+            context_limits: zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(0),
             temperature: Some(0.0),
             approval: None,
             channel_name: "test",
@@ -3006,6 +2143,8 @@ mod streaming_fallback_tests {
             turn_id: "test-turn",
             agent_alias: None,
             parent_agent_alias: None,
+            serving_provider_name: None,
+            serving_model: None,
         };
 
         let error = call_provider(
@@ -3068,11 +2207,7 @@ mod streaming_fallback_tests {
     }
 
     #[tokio::test]
-    async fn compatible_stream_failures_keep_typed_kinds_after_single_candidate_recovery() {
-        use axum::{Router, http::StatusCode, routing::post};
-        use tokio::net::TcpListener;
-        use zeroclaw_providers::compatible::{AuthStyle, OpenAiCompatibleModelProvider};
-
+    async fn compatible_stream_failures_recover_to_typed_terminal_kinds_without_replay() {
         let observer = NoopObserver;
         let pacing = PacingConfig::default();
         let cases = [
@@ -3135,9 +2270,7 @@ mod streaming_fallback_tests {
                 observer: &observer,
                 provider_name: "test-provider",
                 model: "test-model",
-                context_limits: ResolvedContextLimits::legacy_fallback(0),
-                serving_provider_name: None,
-                serving_model: None,
+                context_limits: zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(0),
                 temperature: Some(0.0),
                 approval: None,
                 channel_name: "test",
@@ -3154,9 +2287,11 @@ mod streaming_fallback_tests {
                 turn_id: "test-turn",
                 agent_alias: None,
                 parent_agent_alias: None,
+                serving_provider_name: None,
+                serving_model: None,
             };
 
-            let error = call_provider(
+            let outcome = call_provider(
                 &ctx,
                 &provider,
                 "test-provider",
@@ -3177,9 +2312,10 @@ mod streaming_fallback_tests {
                 None,
             )
             .await
-            .expect("stream failure is returned as a provider-call outcome")
-            .chat_result
-            .expect_err("the compatible stream failure must remain terminal");
+            .expect("stream failure is returned as a provider-call outcome");
+            let error = outcome
+                .chat_result
+                .expect_err("the compatible stream failure must remain terminal");
             let terminal = error
                 .chain()
                 .find_map(|source| source.downcast_ref::<ReliableProviderTerminalFailure>())
@@ -3190,88 +2326,11 @@ mod streaming_fallback_tests {
                 expected_kind,
                 "{status} must retain its compatible streaming classification"
             );
-            assert_eq!(
-                request_count.load(Ordering::Relaxed),
-                2,
-                "{status} gets one stream attempt and one single-candidate recovery"
-            );
+            // With the fix, both stream and non-stream attempts are made
+            assert_eq!(request_count.load(Ordering::Relaxed), 2, "{status}");
+            assert_eq!(outcome.attempts.len(), 2);
             server.abort();
         }
-    }
-
-    #[tokio::test]
-    async fn single_reliable_terminal_stream_uses_one_non_streaming_recovery() {
-        let selected = std::sync::Arc::new(TerminalStreamProvider {
-            non_stream_calls: AtomicUsize::new(0),
-            text_delta: None,
-        });
-        let provider = ReliableModelProvider::new(
-            "test",
-            vec![(
-                "only".to_string(),
-                Box::new(std::sync::Arc::clone(&selected)) as Box<dyn ModelProvider>,
-            )],
-            0,
-            0,
-        );
-        let observer = NoopObserver;
-        let pacing = PacingConfig::default();
-        let ctx = TurnCtx {
-            observer: &observer,
-            provider_name: "requested-provider",
-            model: "requested-model",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
-            temperature: Some(0.0),
-            approval: None,
-            channel_name: "test",
-            channel_reply_target: None,
-            cancellation_token: None,
-            on_delta: None,
-            event_tx: None,
-            hooks: None,
-            dedup_exempt_tools: &[],
-            pacing: &pacing,
-            strict_tool_parsing: false,
-            channel: None,
-            draft_reasoning: StreamReasoningMode::Status,
-            turn_id: "test-turn",
-            agent_alias: None,
-            parent_agent_alias: None,
-        };
-
-        let response = call_provider(
-            &ctx,
-            &provider,
-            "requested-provider",
-            "requested-model",
-            "requested-model",
-            ChatRequest {
-                messages: &[ChatMessage::user("go")],
-                tools: None,
-                thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                    .try_with(Clone::clone)
-                    .ok()
-                    .flatten(),
-            },
-            None,
-            true,
-            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
-            0,
-            None,
-        )
-        .await
-        .expect("dispatch returns the recovered provider outcome")
-        .chat_result
-        .expect("the only Reliable candidate receives its one recovery attempt");
-
-        assert_eq!(response.text.as_deref(), Some("must not be requested"));
-        assert_eq!(
-            selected.non_stream_calls.load(Ordering::Relaxed),
-            1,
-            "a single candidate receives exactly one non-stream recovery request"
-        );
     }
 
     #[tokio::test]
@@ -3391,13 +2450,1056 @@ mod streaming_fallback_tests {
             Some("recovered")
         );
         assert!(outcome.image_recovery_succeeded);
-        assert_eq!(outcome.accounting.attempts().len(), 2);
+        assert_eq!(outcome.attempts.len(), 2);
         assert_eq!(
             request_count.load(Ordering::Relaxed),
             2,
             "recovery must add exactly one physical request"
         );
         server.abort();
+    }
+
+    const LIMIT_OPEN: &str = concat!(
+        "event: message_start\ndata: ",
+        r#"{"type":"message_start","message":{"id":"m","role":"assistant","content":[],"usage":"#,
+        r#"{"input_tokens":6,"cache_read_input_tokens":4,"cache_creation_input_tokens":2,"output_tokens":1}}}"#,
+        "\n\n",
+    );
+    const LIMIT_TAIL: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":3}}\n\n";
+    const LIMIT_CLOSE: &str = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+    async fn native_limit_provider(
+        before_limit: &'static str,
+        after_limit: &'static str,
+        stop: &'static str,
+        json_limit_text: Option<&'static str>,
+    ) -> (
+        zeroclaw_providers::anthropic::AnthropicModelProvider,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        native_limit_provider_with_nonstream(
+            before_limit,
+            after_limit,
+            stop,
+            json_limit_text.map_or(LimitFixtureReply::Success, LimitFixtureReply::Cap),
+        )
+        .await
+    }
+
+    #[derive(Clone, Copy)]
+    enum LimitFixtureReply {
+        Success,
+        Cap(&'static str),
+        Retryable,
+    }
+
+    async fn native_limit_provider_with_nonstream(
+        before_limit: &'static str,
+        after_limit: &'static str,
+        stop: &'static str,
+        nonstream: LimitFixtureReply,
+    ) -> (
+        zeroclaw_providers::anthropic::AnthropicModelProvider,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::response::IntoResponse;
+        let address = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", address.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let request_count = Arc::clone(&calls);
+        let sse = [LIMIT_OPEN, before_limit, LIMIT_TAIL, after_limit, stop].concat();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                let sse = sse.clone();
+                request_count.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if request["stream"] == true {
+                        ([("content-type", "text/event-stream")], sse).into_response()
+                    } else {
+                        match nonstream {
+                            LimitFixtureReply::Cap(text) => axum::Json(serde_json::json!({
+                                "content": [{"type": "text", "text": text}],
+                                "stop_reason": "max_tokens",
+                                "usage": {"input_tokens": 6, "output_tokens": 3},
+                            }))
+                            .into_response(),
+                            LimitFixtureReply::Success => axum::Json(serde_json::json!({
+                                "content": [{"type": "text", "text": "recovered"}],
+                                "stop_reason": "end_turn",
+                                "usage": {"input_tokens": 11, "output_tokens": 4},
+                            }))
+                            .into_response(),
+                            LimitFixtureReply::Retryable => (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                "fixture temporarily unavailable",
+                            )
+                                .into_response(),
+                        }
+                    }
+                }
+            }),
+        );
+        let server =
+            zeroclaw_spawn::spawn!(async move { axum::serve(address, app).await.unwrap() });
+        let provider =
+            zeroclaw_providers::anthropic::AnthropicModelProvider::builder("limit-fixture")
+                .credential(Some("fixture-only"))
+                .base_url(&base)
+                .build();
+        (provider, calls, server)
+    }
+
+    async fn call_native_limit(
+        ctx: &TurnCtx<'_>,
+        provider: &dyn ModelProvider,
+    ) -> ProviderCallOutcome {
+        call_native_limit_with_messages(ctx, provider, &[ChatMessage::user("go")]).await
+    }
+
+    async fn call_native_limit_with_messages(
+        ctx: &TurnCtx<'_>,
+        provider: &dyn ModelProvider,
+        messages: &[ChatMessage],
+    ) -> ProviderCallOutcome {
+        call_provider(
+            ctx,
+            provider,
+            "primary",
+            "requested-model",
+            "requested-model",
+            ChatRequest {
+                messages,
+                tools: None,
+                thinking: None,
+            },
+            None,
+            true,
+            ToolRoundPolicy::Batch,
+            0,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_recovers_only_without_output_or_tool_activity() {
+        const TEXT: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"partial answer\"}}\n\n";
+        const TOOL: &str = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"input\":{}}}\n\n";
+        const BAD_TEXT: &str =
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\"}}\n\n";
+        const EMPTY_START: &str = concat!(
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        const BAD_START: &str = concat!(
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        const NONEMPTY_START: &str = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"already written\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        const PARTIAL_MARKER: &str = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"<eom\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        const COMPLETE_MARKER: &str = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"<eom\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\">\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        const MISSING_REASON: &str = "data: {\"type\":\"message_delta\",\"delta\":{}}\n\n";
+        const NONE_LITERAL: &str =
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"none\"}}\n\n";
+        const NULL: &str =
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":null}}\n\n";
+        for (before, after, backup, reliable, successful) in [
+            (TEXT, "", true, true, false),
+            ("", TOOL, true, true, false),
+            (BAD_TEXT, "", true, true, false),
+            (BAD_START, "", true, true, false),
+            (NONEMPTY_START, "", true, true, false),
+            (EMPTY_START, "", true, true, true),
+            (PARTIAL_MARKER, "", true, true, false),
+            (COMPLETE_MARKER, "", true, true, true),
+            (MISSING_REASON, "", true, true, false),
+            ("", NONE_LITERAL, true, true, false),
+            ("", NULL, true, true, true),
+            ("", "", true, true, true),
+            ("", "", false, true, true),
+            ("", "", false, false, false),
+        ] {
+            let (primary, calls, server) =
+                native_limit_provider(before, after, LIMIT_CLOSE, None).await;
+            let backup_calls = Arc::new(AtomicUsize::new(0));
+            let provider: Box<dyn ModelProvider> = if reliable {
+                let mut entries: Vec<(String, Box<dyn ModelProvider>)> =
+                    vec![("primary".into(), Box::new(primary))];
+                if backup {
+                    entries.push((
+                        "rescue".into(),
+                        Box::new(RefusalRescueProvider {
+                            non_stream_calls: backup_calls.clone(),
+                        }),
+                    ));
+                }
+                Box::new(ReliableModelProvider::new("test", entries, 0, 0))
+            } else {
+                Box::new(primary)
+            };
+            let observer = NoopObserver;
+            let pacing = PacingConfig::default();
+            let ctx = recovery_test_ctx(&observer, &pacing);
+            let outcome = call_native_limit(&ctx, provider.as_ref()).await;
+            server.abort();
+            assert_eq!(
+                calls.load(Ordering::Relaxed),
+                1 + usize::from(successful && !backup)
+            );
+            assert_eq!(
+                backup_calls.load(Ordering::Relaxed),
+                usize::from(successful && backup),
+                "{before:?}"
+            );
+            assert_eq!(outcome.attempts.len(), 1 + usize::from(successful));
+            assert_eq!(outcome.accepted_route.is_some(), successful);
+            assert!(matches!(
+                outcome.attempts[0].outcome(),
+                zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                if usage.input_tokens == Some(12)
+                    && usage.output_tokens == Some(3)
+                    && usage.cached_input_tokens == Some(4)
+                    && usage.cache_creation_input_tokens == Some(2)
+            ));
+            if successful {
+                assert_eq!(
+                    outcome.chat_result.unwrap().usage.unwrap().input_tokens,
+                    Some(11)
+                );
+            } else {
+                let failure = outcome.chat_result.unwrap_err();
+                assert!(zeroclaw_providers::anthropic_incomplete_from_error(&failure).is_some());
+                assert!(!zeroclaw_providers::reliable::is_context_window_exceeded(
+                    &failure.context("token limit exceeded"),
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_untrusted_work_or_stop_never_dispatches_backup() {
+        const MALFORMED_STOP: &str = concat!(
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n",
+            "data: {\"type\":\"ping\"}\n\n",
+        );
+        for (label, before, stop, recover) in [
+            (
+                "named server work missing type",
+                "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\"}}\n\n",
+                LIMIT_CLOSE,
+                false,
+            ),
+            (
+                "named work delta disagreeing with ping",
+                "event: content_block_delta\ndata: {\"type\":\"ping\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n",
+                LIMIT_CLOSE,
+                false,
+            ),
+            (
+                "no work payload",
+                "event: content_block_stop\n\n",
+                LIMIT_CLOSE,
+                false,
+            ),
+            (
+                "typed work under an extension name",
+                concat!(
+                    "event: future_extension\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                ),
+                LIMIT_CLOSE,
+                false,
+            ),
+            (
+                "leading space before the event field",
+                " event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                LIMIT_CLOSE,
+                false,
+            ),
+            ("multi-data stop", "", MALFORMED_STOP, false),
+            (
+                "normal ping and extension",
+                concat!(
+                    "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+                    "event: future_extension\ndata: {\"type\":\"future_extension\"}\n\n",
+                ),
+                LIMIT_CLOSE,
+                true,
+            ),
+        ] {
+            let (primary, calls, server) = native_limit_provider(before, "", stop, None).await;
+            let backup = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new(
+                "test",
+                vec![
+                    ("primary".into(), Box::new(primary)),
+                    (
+                        "rescue".into(),
+                        Box::new(RefusalRescueProvider {
+                            non_stream_calls: backup.clone(),
+                        }),
+                    ),
+                ],
+                0,
+                0,
+            );
+            let observer = NoopObserver;
+            let pacing = PacingConfig::default();
+            let ctx = recovery_test_ctx(&observer, &pacing);
+            let outcome = call_native_limit(&ctx, &provider).await;
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            assert_eq!(calls.load(Ordering::Relaxed), 1, "{label}");
+            assert_eq!(
+                backup.load(Ordering::Relaxed),
+                usize::from(recover),
+                "{label}"
+            );
+            assert_eq!(outcome.attempts.len(), 1 + usize::from(recover), "{label}");
+            assert_eq!(outcome.accepted_route.is_some(), recover, "{label}");
+            assert!(
+                matches!(
+                    outcome.attempts[0].outcome(),
+                    zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                    if usage.input_tokens == Some(12)
+                        && usage.output_tokens == Some(3)
+                        && usage.cached_input_tokens == Some(4)
+                        && usage.cache_creation_input_tokens == Some(2)
+                ),
+                "{label}"
+            );
+            if recover {
+                assert_eq!(
+                    outcome.chat_result.unwrap().usage.unwrap().input_tokens,
+                    Some(11)
+                );
+            } else {
+                let error = outcome.chat_result.unwrap_err();
+                assert!(
+                    zeroclaw_providers::anthropic_incomplete_from_error(&error)
+                        .is_some_and(|cap| cap.output_limit_usage().is_some()),
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_nested_outer_index_exceeds_inner() {
+        check_native_output_limit_nested_route(true).await;
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_nested_inner_index_exceeds_outer() {
+        check_native_output_limit_nested_route(false).await;
+    }
+
+    async fn check_native_output_limit_nested_route(outer_predecessors: bool) {
+        let (primary, primary_calls, server) =
+            native_limit_provider("", "", LIMIT_CLOSE, None).await;
+        let first_skipped = Arc::new(AtomicUsize::new(0));
+        let second_skipped = Arc::new(AtomicUsize::new(0));
+        let backup = Arc::new(AtomicUsize::new(0));
+        let nonstream = |name: &str, calls: &Arc<AtomicUsize>| {
+            let provider: Box<dyn ModelProvider> = Box::new(RefusalRescueProvider {
+                non_stream_calls: Arc::clone(calls),
+            });
+            (name.to_owned(), provider)
+        };
+        let predecessors = || {
+            vec![
+                nonstream("skipped-a", &first_skipped),
+                nonstream("skipped-b", &second_skipped),
+            ]
+        };
+        let mut inner = if outer_predecessors {
+            Vec::new()
+        } else {
+            predecessors()
+        };
+        inner.push(("native-leaf".into(), Box::new(primary)));
+        let mut outer = if outer_predecessors {
+            predecessors()
+        } else {
+            Vec::new()
+        };
+        outer.push((
+            "selected-inner".into(),
+            Box::new(ReliableModelProvider::new("inner", inner, 0, 0)),
+        ));
+        outer.push(nonstream("rescue", &backup));
+        let provider = zeroclaw_providers::router::RouterModelProvider::new(
+            "router",
+            vec![(
+                "outer".into(),
+                Box::new(ReliableModelProvider::new("outer", outer, 0, 0)),
+            )],
+            vec![],
+            "requested-model".into(),
+        );
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let ctx = recovery_test_ctx(&observer, &pacing);
+        let outcome = call_native_limit(&ctx, &provider).await;
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            (
+                primary_calls.load(Ordering::Relaxed),
+                first_skipped.load(Ordering::Relaxed),
+                second_skipped.load(Ordering::Relaxed),
+                backup.load(Ordering::Relaxed),
+            ),
+            (1, 0, 0, 1),
+            "only the physical native stream and the outer suffix may dispatch",
+        );
+        let [rejected, accepted] = outcome.attempts.as_slice() else {
+            panic!("expected the two physical attempts: {:?}", outcome.attempts);
+        };
+        assert_eq!(rejected.provider_ref(), "native-leaf");
+        assert_eq!(accepted.provider_ref(), "rescue");
+        assert!(matches!(
+            rejected.outcome(),
+            zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                if usage.input_tokens == Some(12)
+                    && usage.output_tokens == Some(3)
+                    && usage.cached_input_tokens == Some(4)
+                    && usage.cache_creation_input_tokens == Some(2)
+        ));
+        assert_eq!(
+            outcome.chat_result.unwrap().usage.unwrap().input_tokens,
+            Some(11),
+        );
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_nested_inner_suffix_then_fresh_sibling() {
+        use zeroclaw_api::model_provider::{AnthropicIncompleteError, AnthropicIncompleteReason};
+        use zeroclaw_providers::model_pin::ModelPinnedProvider;
+        use zeroclaw_providers::reliable::scope_provider_attempt_allowlist;
+
+        #[derive(Clone, Copy)]
+        enum Reply {
+            Text,
+            Auth,
+            Context,
+            VisibleLimit,
+        }
+
+        struct Backup {
+            name: &'static str,
+            reply: Reply,
+            calls: Arc<std::sync::Mutex<Vec<(&'static str, String)>>>,
+        }
+
+        impl Attributable for Backup {
+            fn role(&self) -> Role {
+                Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+            }
+
+            fn alias(&self) -> &str {
+                self.name
+            }
+        }
+
+        #[async_trait]
+        impl ModelProvider for Backup {
+            async fn chat_with_system(
+                &self,
+                _: Option<&str>,
+                _: &str,
+                _: &str,
+                _: Option<f64>,
+            ) -> Result<String> {
+                panic!("the structured route must be used")
+            }
+
+            async fn chat(
+                &self,
+                request: ChatRequest<'_>,
+                model: &str,
+                _: Option<f64>,
+            ) -> Result<ChatResponse> {
+                self.calls.lock().unwrap().push((self.name, model.into()));
+                match self.reply {
+                    Reply::Context if request.messages.len() > 1 => {
+                        Err(anyhow::Error::msg("context_length_exceeded"))
+                    }
+                    Reply::Text | Reply::Context => Ok(ChatResponse {
+                        text: Some("accepted backup".into()),
+                        tool_calls: Vec::new(),
+                        usage: Some(TokenUsage {
+                            input_tokens: Some(11),
+                            output_tokens: Some(4),
+                            ..Default::default()
+                        }),
+                        reasoning_content: None,
+                    }),
+                    Reply::Auth => Err(anyhow::Error::msg("401 Unauthorized")),
+                    Reply::VisibleLimit => Err(AnthropicIncompleteError::new(
+                        AnthropicIncompleteReason::OutputLimit,
+                        Some(TokenUsage {
+                            input_tokens: Some(5),
+                            output_tokens: Some(1),
+                            ..Default::default()
+                        }),
+                        false,
+                        Some("partial backup".into()),
+                    )
+                    .into()),
+                }
+            }
+        }
+
+        for (label, first_reply, visible, expected) in [
+            (
+                "inner accepted",
+                Reply::Text,
+                &["first", "second", "fresh"][..],
+                &["first"][..],
+            ),
+            (
+                "inner advances",
+                Reply::Auth,
+                &["first", "second", "fresh"][..],
+                &["first", "second"][..],
+            ),
+            (
+                "outer fresh",
+                Reply::Auth,
+                &["first", "fresh"][..],
+                &["first", "fresh"][..],
+            ),
+            (
+                "preserve later auth",
+                Reply::Auth,
+                &["first"][..],
+                &["first"][..],
+            ),
+            ("preserve origin", Reply::Text, &[][..], &[][..]),
+            (
+                "preserve real context error",
+                Reply::Context,
+                &["first"][..],
+                &["first"][..],
+            ),
+            (
+                "trim within inner budget",
+                Reply::Context,
+                &["first"][..],
+                &["first", "first"][..],
+            ),
+            (
+                "visible inner cap",
+                Reply::VisibleLimit,
+                &["first", "second", "fresh"][..],
+                &["first"][..],
+            ),
+        ] {
+            let (native, primary_calls, server) =
+                native_limit_provider("", "", LIMIT_CLOSE, None).await;
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let backup = |name: &'static str, reply| {
+                let provider: Box<dyn ModelProvider> = Box::new(Backup {
+                    name,
+                    reply,
+                    calls: Arc::clone(&calls),
+                });
+                (name.to_owned(), provider)
+            };
+            let inner = ReliableModelProvider::new(
+                "nested",
+                vec![
+                    backup("predecessor", Reply::Text),
+                    ("native-leaf".into(), Box::new(native)),
+                    backup("first", first_reply),
+                    backup("second", Reply::Text),
+                ],
+                u32::from(label == "trim within inner budget"),
+                0,
+            );
+            let pinned = ModelPinnedProvider::builder("pin")
+                .pinned_model("pinned-inner")
+                .inner(Box::new(inner))
+                .build();
+            let sibling =
+                ReliableModelProvider::new("nested", vec![backup("fresh", Reply::Text)], 0, 0);
+            let outer = ReliableModelProvider::new(
+                "outer",
+                vec![
+                    ("selected-inner".into(), Box::new(pinned)),
+                    ("sibling".into(), Box::new(sibling)),
+                ],
+                2,
+                0,
+            );
+            let provider = zeroclaw_providers::router::RouterModelProvider::new(
+                "router",
+                vec![("outer".into(), Box::new(outer))],
+                vec![],
+                "requested-model".into(),
+            );
+            let allowed = ["selected-inner", "sibling", "native-leaf", "predecessor"]
+                .into_iter()
+                .chain(visible.iter().copied())
+                .map(str::to_owned)
+                .collect();
+            let observer = NoopObserver;
+            let pacing = PacingConfig::default();
+            let ctx = recovery_test_ctx(&observer, &pacing);
+            let messages = [
+                ChatMessage::user("an earlier question"),
+                ChatMessage::assistant("an earlier answer"),
+                ChatMessage::user("go"),
+            ];
+            let outcome = scope_provider_attempt_allowlist(
+                Some(Arc::new(allowed)),
+                call_native_limit_with_messages(&ctx, &provider, &messages),
+            )
+            .await;
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            assert_eq!(primary_calls.load(Ordering::Relaxed), 1, "{label}");
+            let actual = calls.lock().unwrap();
+            let actual_names: Vec<_> = actual.iter().map(|(name, _)| *name).collect();
+            assert_eq!(actual_names, expected, "{label}");
+            for (name, model) in actual.iter() {
+                let expected_model = if *name == "fresh" {
+                    "requested-model"
+                } else {
+                    "pinned-inner"
+                };
+                assert_eq!(model, expected_model, "{label}: {name}");
+            }
+            let attempts: Vec<_> = outcome.attempts.iter().map(|a| a.provider_ref()).collect();
+            assert_eq!(
+                attempts,
+                [&["native-leaf"][..], expected].concat(),
+                "{label}"
+            );
+            assert!(matches!(
+                outcome.attempts[0].outcome(),
+                zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                    if usage.input_tokens == Some(12) && usage.output_tokens == Some(3)
+                        && usage.cached_input_tokens == Some(4)
+                        && usage.cache_creation_input_tokens == Some(2)
+            ));
+
+            match label {
+                "preserve origin" | "visible inner cap" => {
+                    let error = outcome.chat_result.unwrap_err();
+                    let cap = zeroclaw_providers::anthropic_incomplete_from_error(&error).unwrap();
+                    assert_eq!(cap.reason, AnthropicIncompleteReason::OutputLimit);
+                    let last_input = if expected.is_empty() { 12 } else { 5 };
+                    assert_eq!(
+                        cap.output_limit_usage().unwrap().input_tokens,
+                        Some(last_input)
+                    );
+                    assert!(outcome.accepted_route.is_none());
+                }
+                "preserve later auth" | "preserve real context error" => {
+                    let error = outcome.chat_result.unwrap_err();
+                    assert!(zeroclaw_providers::anthropic_incomplete_from_error(&error).is_none());
+                    let cause = error
+                        .chain()
+                        .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
+                        .expect("later auth termination");
+                    assert_eq!(
+                        cause.kind(),
+                        if label == "preserve later auth" {
+                            ReliableProviderTerminalFailureKind::Authentication
+                        } else {
+                            ReliableProviderTerminalFailureKind::ContextWindow
+                        },
+                    );
+                    assert_eq!(cause.provider(), Some("first"));
+                    assert!(outcome.accepted_route.is_none());
+                }
+                _ => {
+                    let accepted = outcome.accepted_route.unwrap();
+                    assert_eq!(
+                        accepted.provider_ref(),
+                        *expected.last().unwrap(),
+                        "{label}"
+                    );
+                    assert!(accepted.fallback().is_some(), "{label}");
+                    assert_eq!(
+                        outcome.chat_result.unwrap().usage.unwrap().input_tokens,
+                        Some(11)
+                    );
+                    if label == "inner accepted" {
+                        check_priced_nested_limit_settlement(&outcome.attempts);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_nested_sole_uses_one_operation() {
+        for reply in [
+            LimitFixtureReply::Success,
+            LimitFixtureReply::Cap(""),
+            LimitFixtureReply::Retryable,
+        ] {
+            let (native, calls, server) =
+                native_limit_provider_with_nonstream("", "", LIMIT_CLOSE, reply).await;
+            let inner = ReliableModelProvider::new(
+                "inner",
+                vec![("native-leaf".into(), Box::new(native))],
+                2,
+                0,
+            );
+            let outer = ReliableModelProvider::new(
+                "outer",
+                vec![("selected-inner".into(), Box::new(inner))],
+                3,
+                0,
+            );
+            let observer = NoopObserver;
+            let pacing = PacingConfig::default();
+            let ctx = recovery_test_ctx(&observer, &pacing);
+            let outcome = call_native_limit(&ctx, &outer).await;
+            server.abort();
+            assert!(server.await.unwrap_err().is_cancelled());
+            let expected = if matches!(reply, LimitFixtureReply::Retryable) {
+                4
+            } else {
+                2
+            };
+            assert_eq!(calls.load(Ordering::Relaxed), expected);
+            assert_eq!(outcome.attempts.len(), expected);
+            assert!(
+                outcome
+                    .attempts
+                    .iter()
+                    .all(|attempt| attempt.provider_ref() == "native-leaf")
+            );
+            if matches!(reply, LimitFixtureReply::Success) {
+                let accepted = outcome.accepted_route.unwrap();
+                assert_eq!(accepted.provider_ref(), "native-leaf");
+                assert!(accepted.fallback().is_none());
+                assert_eq!(
+                    outcome.chat_result.unwrap().usage.unwrap().input_tokens,
+                    Some(11)
+                );
+            } else if matches!(reply, LimitFixtureReply::Cap(_)) {
+                let error = outcome.chat_result.unwrap_err();
+                let cap = zeroclaw_providers::anthropic_incomplete_from_error(&error).unwrap();
+                assert_eq!(cap.output_limit_usage().unwrap().input_tokens, Some(6));
+                assert!(outcome.accepted_route.is_none());
+            } else {
+                let error = outcome.chat_result.unwrap_err();
+                assert!(zeroclaw_providers::anthropic_incomplete_from_error(&error).is_none());
+                assert!(outcome.accepted_route.is_none());
+            }
+        }
+    }
+
+    fn check_priced_nested_limit_settlement(
+        attempts: &[zeroclaw_providers::dispatch::AccountedAttempt],
+    ) {
+        let workspace = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(
+            crate::cost::CostTracker::new(
+                zeroclaw_config::schema::CostConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                workspace.path(),
+            )
+            .unwrap(),
+        );
+        let pricing = [
+            (
+                "native-leaf",
+                &[
+                    ("input", 10.0),
+                    ("cached_input", 20.0),
+                    ("cache_write", 30.0),
+                    ("output", 50.0),
+                ][..],
+            ),
+            ("first", &[("input", 5.0), ("output", 7.0)][..]),
+        ]
+        .into_iter()
+        .map(|(provider, rates)| {
+            (
+                provider.to_owned(),
+                rates
+                    .iter()
+                    .map(|(dimension, rate)| (format!("pinned-inner.{dimension}"), *rate))
+                    .collect(),
+            )
+        })
+        .collect();
+        let context = ToolLoopCostTrackingContext::new(tracker, Arc::new(pricing));
+        let totals = Arc::clone(&context.turn_usage);
+        TOOL_LOOP_COST_TRACKING_CONTEXT.sync_scope(Some(context), || {
+            crate::agent::cost::settle_provider_attempts(attempts, Some(1));
+        });
+        let totals = *totals.lock();
+        assert_eq!(
+            (
+                totals.input_tokens,
+                totals.output_tokens,
+                totals.last_input_tokens
+            ),
+            (23, 7, 11)
+        );
+        let cap_cost = (6.0 * 10.0 + 4.0 * 20.0 + 2.0 * 30.0 + 3.0 * 50.0) / 1_000_000.0;
+        let accepted_cost = (11.0 * 5.0 + 4.0 * 7.0) / 1_000_000.0;
+        assert!(
+            (totals.cost_usd - cap_cost - accepted_cost).abs() < 1e-12,
+            "{totals:?}"
+        );
+        let rows = std::fs::read_to_string(workspace.path().join("state/costs.jsonl")).unwrap();
+        assert_eq!(rows.lines().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_json_marker_recovery_matches_sse() {
+        for (text, recover) in [
+            ("<eom", false),
+            ("<eom>", true),
+            ("<think>hidden</think>", true),
+        ] {
+            let (primary, primary_calls, server) =
+                native_limit_provider("", "", LIMIT_CLOSE, Some(text)).await;
+            let backup_calls = Arc::new(AtomicUsize::new(0));
+            let provider = ReliableModelProvider::new(
+                "test",
+                vec![
+                    ("primary".into(), Box::new(primary)),
+                    (
+                        "backup".into(),
+                        Box::new(RefusalRescueProvider {
+                            non_stream_calls: Arc::clone(&backup_calls),
+                        }),
+                    ),
+                ],
+                0,
+                0,
+            );
+            let result = provider
+                .chat(
+                    ChatRequest {
+                        messages: &[ChatMessage::user("go")],
+                        tools: None,
+                        thinking: None,
+                    },
+                    "requested-model",
+                    None,
+                )
+                .await;
+            server.abort();
+            assert_eq!(primary_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                backup_calls.load(Ordering::Relaxed),
+                usize::from(recover),
+                "{text}"
+            );
+            if recover {
+                assert_eq!(result.unwrap().text.as_deref(), Some("rescued"));
+            } else {
+                assert!(
+                    zeroclaw_providers::anthropic_incomplete_from_error(&result.unwrap_err())
+                        .is_some()
+                );
+            }
+        }
+    }
+
+    struct PendingLimitBackup {
+        started: Arc<tokio::sync::Notify>,
+        calls: AtomicUsize,
+    }
+
+    impl Attributable for PendingLimitBackup {
+        fn role(&self) -> Role {
+            Role::Provider(ProviderKind::Model(ModelProviderKind::Custom))
+        }
+        fn alias(&self) -> &str {
+            "pending"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for PendingLimitBackup {
+        async fn chat_with_system(
+            &self,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+            _: Option<f64>,
+        ) -> Result<String> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                self.started.notify_one();
+                std::future::pending().await
+            } else {
+                Ok("fresh turn recovered".into())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_drop_during_recovery_settles_only_rejected_attempt() {
+        check_native_output_limit_cancellation(true, false).await;
+        check_native_output_limit_cancellation(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_cooperative_cancel_settles_only_rejected_attempt() {
+        check_native_output_limit_cancellation(false, false).await;
+        check_native_output_limit_cancellation(false, true).await;
+    }
+
+    async fn check_native_output_limit_cancellation(abrupt: bool, nested: bool) {
+        let (primary, calls, server) = native_limit_provider("", "", LIMIT_CLOSE, None).await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let inner = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "primary".into(),
+                    Box::new(primary) as Box<dyn ModelProvider>,
+                ),
+                (
+                    "pending".into(),
+                    Box::new(PendingLimitBackup {
+                        started: Arc::clone(&started),
+                        calls: AtomicUsize::new(0),
+                    }),
+                ),
+            ],
+            0,
+            0,
+        );
+        let sibling_calls = Arc::new(AtomicUsize::new(0));
+        let provider: Box<dyn ModelProvider> = if nested {
+            Box::new(ReliableModelProvider::new(
+                "outer",
+                vec![
+                    ("inner".into(), Box::new(inner)),
+                    (
+                        "sibling".into(),
+                        Box::new(RefusalRescueProvider {
+                            non_stream_calls: Arc::clone(&sibling_calls),
+                        }),
+                    ),
+                ],
+                0,
+                0,
+            ))
+        } else {
+            Box::new(inner)
+        };
+        let observer = NoopObserver;
+        let pacing = PacingConfig::default();
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let mut ctx = recovery_test_ctx(&observer, &pacing);
+        ctx.cancellation_token = Some(&cancellation);
+        let workspace = tempfile::tempdir().unwrap();
+        let tracker = Arc::new(
+            crate::cost::CostTracker::new(
+                zeroclaw_config::schema::CostConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                workspace.path(),
+            )
+            .unwrap(),
+        );
+        let pricing = Arc::new(std::collections::HashMap::from([(
+            "primary".into(),
+            [
+                ("requested-model.input", 10.0),
+                ("requested-model.cached_input", 20.0),
+                ("requested-model.cache_write", 30.0),
+                ("requested-model.output", 50.0),
+            ]
+            .map(|(key, price)| (key.to_owned(), price))
+            .into_iter()
+            .collect(),
+        )]));
+        let context = ToolLoopCostTrackingContext::new(tracker, pricing);
+        let totals = context.turn_usage.clone();
+        let call = TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(context), async {
+            let mut call = Box::pin(call_native_limit(&ctx, &*provider));
+            tokio::select! {
+                result = &mut call => panic!("backup should still be pending: {}", result.chat_result.is_ok()),
+                result = tokio::time::timeout(Duration::from_secs(10), started.notified()) => {
+                    result.expect("backup request was not started");
+                }
+            }
+            assert_eq!(totals.lock().input_tokens, 0, "the handoff is still pending");
+            if abrupt {
+                Some(call)
+            } else {
+                cancellation.cancel();
+                let outcome = call.await;
+                assert!(is_tool_loop_cancelled(&outcome.chat_result.unwrap_err()));
+                assert!(outcome.accepted_route.is_none());
+                assert_eq!(outcome.attempts.len(), 2);
+                crate::agent::cost::settle_provider_attempts(&outcome.attempts, None);
+                None
+            }
+        }).await;
+        drop(call);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(sibling_calls.load(Ordering::Relaxed), 0);
+        let totals = *totals.lock();
+        assert_eq!(
+            (
+                totals.input_tokens,
+                totals.output_tokens,
+                totals.last_input_tokens
+            ),
+            (12, 3, 0)
+        );
+        // Six ordinary input, four read, two written, three output tokens.
+        let expected_cost = (6.0 * 10.0 + 4.0 * 20.0 + 2.0 * 30.0 + 3.0 * 50.0) / 1_000_000.0;
+        assert!(
+            (totals.cost_usd - expected_cost).abs() < 1e-12,
+            "{totals:?}"
+        );
+        let rows =
+            std::fs::read_to_string(workspace.path().join("state").join("costs.jsonl")).unwrap();
+        assert_eq!(rows.lines().count(), 1);
+        let row: zeroclaw_config::cost::types::CostRecord =
+            serde_json::from_str(rows.trim()).unwrap();
+        assert_eq!(row.usage.model, "requested-model");
+        let fresh_ctx = recovery_test_ctx(&observer, &pacing);
+        let fresh = tokio::time::timeout(
+            Duration::from_secs(10),
+            call_native_limit(&fresh_ctx, &*provider),
+        )
+        .await
+        .expect("a fresh turn must select its own route");
+        assert_eq!(
+            fresh.chat_result.unwrap().text.as_deref(),
+            Some("fresh turn recovered"),
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(sibling_calls.load(Ordering::Relaxed), 0);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]
@@ -3490,10 +3592,10 @@ mod streaming_fallback_tests {
             "the refusing candidate must not receive a replay"
         );
         assert_eq!(rescue_non_stream_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(outcome.accounting.attempts().len(), 2);
+        assert_eq!(outcome.attempts.len(), 2);
         assert!(
             matches!(
-                outcome.accounting.attempts()[0].outcome(),
+                outcome.attempts[0].outcome(),
                 zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown {
                     observed: Some(usage),
                 } if usage.input_tokens == Some(7)
@@ -3501,17 +3603,16 @@ mod streaming_fallback_tests {
                     && usage.cached_input_tokens == Some(1)
             ),
             "attempts: {:#?}",
-            outcome.accounting.attempts()
+            outcome.attempts
         );
         assert!(matches!(
-            outcome.accounting.attempts()[1].outcome(),
+            outcome.attempts[1].outcome(),
             zeroclaw_providers::dispatch::AttemptUsageOutcome::Complete(usage)
                 if usage.input_tokens == Some(11) && usage.output_tokens == Some(4)
         ));
         assert_eq!(
             outcome
-                .accounting
-                .attempts()
+                .attempts
                 .iter()
                 .filter(|attempt| matches!(
                     attempt.outcome(),
@@ -3535,239 +3636,6 @@ mod streaming_fallback_tests {
     }
 
     #[tokio::test]
-    async fn terminal_stream_recovers_through_non_streaming_candidate() {
-        let selected = std::sync::Arc::new(TerminalStreamProvider {
-            non_stream_calls: AtomicUsize::new(0),
-            text_delta: None,
-        });
-        let fallback = std::sync::Arc::new(NonStreamingFallbackProvider {
-            calls: AtomicUsize::new(0),
-        });
-        let provider = ReliableModelProvider::new(
-            "test",
-            vec![
-                (
-                    "selected".to_string(),
-                    Box::new(std::sync::Arc::clone(&selected)) as Box<dyn ModelProvider>,
-                ),
-                (
-                    "fallback".to_string(),
-                    Box::new(std::sync::Arc::clone(&fallback)) as Box<dyn ModelProvider>,
-                ),
-            ],
-            0,
-            0,
-        );
-        let observer = NoopObserver;
-        let pacing = PacingConfig::default();
-        let ctx = TurnCtx {
-            observer: &observer,
-            provider_name: "requested-provider",
-            model: "requested-model",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
-            temperature: Some(0.0),
-            approval: None,
-            channel_name: "test",
-            channel_reply_target: None,
-            cancellation_token: None,
-            on_delta: None,
-            event_tx: None,
-            hooks: None,
-            dedup_exempt_tools: &[],
-            pacing: &pacing,
-            strict_tool_parsing: false,
-            channel: None,
-            draft_reasoning: StreamReasoningMode::Status,
-            turn_id: "test-turn",
-            agent_alias: None,
-            parent_agent_alias: None,
-        };
-
-        let response = call_provider(
-            &ctx,
-            &provider,
-            "requested-provider",
-            "requested-model",
-            "requested-model",
-            ChatRequest {
-                messages: &[ChatMessage::user("go")],
-                tools: None,
-                thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                    .try_with(Clone::clone)
-                    .ok()
-                    .flatten(),
-            },
-            None,
-            true,
-            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
-            0,
-            None,
-        )
-        .await
-        .expect("dispatch returns the recovered provider outcome")
-        .chat_result
-        .expect("a distinct non-streaming candidate can recover the stream");
-
-        assert_eq!(response.text.as_deref(), Some("fallback response"));
-        assert_eq!(selected.non_stream_calls.load(Ordering::Relaxed), 0);
-        assert_eq!(fallback.calls.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn marker_only_terminal_stream_recovers_through_non_streaming_candidate() {
-        let selected = std::sync::Arc::new(TerminalStreamProvider {
-            non_stream_calls: AtomicUsize::new(0),
-            text_delta: Some("<eom><|eom|>"),
-        });
-        let fallback = std::sync::Arc::new(NonStreamingFallbackProvider {
-            calls: AtomicUsize::new(0),
-        });
-        let provider = ReliableModelProvider::new(
-            "test",
-            vec![
-                (
-                    "selected".to_string(),
-                    Box::new(std::sync::Arc::clone(&selected)) as Box<dyn ModelProvider>,
-                ),
-                (
-                    "fallback".to_string(),
-                    Box::new(std::sync::Arc::clone(&fallback)) as Box<dyn ModelProvider>,
-                ),
-            ],
-            0,
-            0,
-        );
-        let observer = NoopObserver;
-        let pacing = PacingConfig::default();
-        let ctx = TurnCtx {
-            observer: &observer,
-            provider_name: "requested-provider",
-            model: "requested-model",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
-            temperature: Some(0.0),
-            approval: None,
-            channel_name: "test",
-            channel_reply_target: None,
-            cancellation_token: None,
-            on_delta: None,
-            event_tx: None,
-            hooks: None,
-            dedup_exempt_tools: &[],
-            pacing: &pacing,
-            strict_tool_parsing: false,
-            channel: None,
-            draft_reasoning: StreamReasoningMode::Status,
-            turn_id: "test-turn",
-            agent_alias: None,
-            parent_agent_alias: None,
-        };
-
-        let response = call_provider(
-            &ctx,
-            &provider,
-            "requested-provider",
-            "requested-model",
-            "requested-model",
-            ChatRequest {
-                messages: &[ChatMessage::user("go")],
-                tools: None,
-                thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                    .try_with(Clone::clone)
-                    .ok()
-                    .flatten(),
-            },
-            None,
-            true,
-            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
-            0,
-            None,
-        )
-        .await
-        .expect("dispatch returns the recovered provider outcome")
-        .chat_result
-        .expect("marker-only terminal output permits one fallback request");
-
-        assert_eq!(response.text.as_deref(), Some("fallback response"));
-        assert_eq!(selected.non_stream_calls.load(Ordering::Relaxed), 0);
-        assert_eq!(fallback.calls.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn direct_call_uses_effective_provider_route_for_attempt_accounting() {
-        let provider = NonStreamingFallbackProvider {
-            calls: AtomicUsize::new(0),
-        };
-        let observer = NoopObserver;
-        let pacing = PacingConfig::default();
-        let ctx = TurnCtx {
-            observer: &observer,
-            provider_name: "base-provider",
-            model: "base-model",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
-            temperature: Some(0.0),
-            approval: None,
-            channel_name: "test",
-            channel_reply_target: None,
-            cancellation_token: None,
-            on_delta: None,
-            event_tx: None,
-            hooks: None,
-            dedup_exempt_tools: &[],
-            pacing: &pacing,
-            strict_tool_parsing: false,
-            channel: None,
-            draft_reasoning: StreamReasoningMode::Status,
-            turn_id: "test-turn",
-            agent_alias: None,
-            parent_agent_alias: None,
-        };
-
-        let outcome = call_provider(
-            &ctx,
-            &provider,
-            "effective-provider",
-            "effective-model",
-            "effective-model",
-            ChatRequest {
-                messages: &[ChatMessage::user("go")],
-                tools: None,
-                thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                    .try_with(Clone::clone)
-                    .ok()
-                    .flatten(),
-            },
-            None,
-            false,
-            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
-            0,
-            None,
-        )
-        .await
-        .expect("dispatch returns the direct provider outcome");
-
-        assert_eq!(
-            outcome
-                .chat_result
-                .expect("direct request succeeds")
-                .text
-                .as_deref(),
-            Some("fallback response")
-        );
-        assert_eq!(outcome.accounting.attempts().len(), 1);
-        assert_eq!(
-            outcome.accounting.attempts()[0].provider_ref(),
-            "effective-provider"
-        );
-        assert_eq!(outcome.accounting.attempts()[0].model(), "effective-model");
-    }
-
-    #[tokio::test]
     async fn pre_executed_tool_empty_stream_never_replays_request() {
         let provider = PreExecutedToolThenEmptyProvider {
             non_stream_calls: AtomicUsize::new(0),
@@ -3778,9 +3646,7 @@ mod streaming_fallback_tests {
             observer: &observer,
             provider_name: "test-provider",
             model: "test-model",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
+            context_limits: zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(0),
             temperature: Some(0.0),
             approval: None,
             channel_name: "test",
@@ -3797,6 +3663,8 @@ mod streaming_fallback_tests {
             turn_id: "test-turn",
             agent_alias: None,
             parent_agent_alias: None,
+            serving_provider_name: None,
+            serving_model: None,
         };
 
         let error = call_provider(
@@ -3857,9 +3725,7 @@ mod streaming_fallback_tests {
             observer: &observer,
             provider_name: "requested-provider",
             model: "requested-model",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
+            context_limits: zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(0),
             temperature: Some(0.0),
             approval: None,
             channel_name: "test",
@@ -3876,6 +3742,8 @@ mod streaming_fallback_tests {
             turn_id: "test-turn",
             agent_alias: None,
             parent_agent_alias: None,
+            serving_provider_name: None,
+            serving_model: None,
         };
 
         let outcome = call_provider(
@@ -3904,8 +3772,8 @@ mod streaming_fallback_tests {
         assert!(is_tool_loop_cancelled(
             &outcome.chat_result.expect_err("provider call is cancelled")
         ));
-        assert_eq!(outcome.accounting.attempts().len(), 1);
-        let attempt = &outcome.accounting.attempts()[0];
+        assert_eq!(outcome.attempts.len(), 1);
+        let attempt = &outcome.attempts[0];
         assert_eq!(attempt.provider_ref(), "primary");
         assert_eq!(attempt.model(), "requested-model");
         assert!(matches!(
@@ -3937,9 +3805,7 @@ mod streaming_fallback_tests {
             observer: &observer,
             provider_name: "requested-provider",
             model: "requested-model",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
+            context_limits: zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(0),
             temperature: Some(0.0),
             approval: None,
             channel_name: "test",
@@ -3956,6 +3822,8 @@ mod streaming_fallback_tests {
             turn_id: "test-turn",
             agent_alias: None,
             parent_agent_alias: None,
+            serving_provider_name: None,
+            serving_model: None,
         };
 
         let outcome = call_provider(
@@ -3988,8 +3856,8 @@ mod streaming_fallback_tests {
                 .to_string()
                 .contains("step_timeout_secs")
         );
-        assert_eq!(outcome.accounting.attempts().len(), 2);
-        let attempt = &outcome.accounting.attempts()[0];
+        assert_eq!(outcome.attempts.len(), 2);
+        let attempt = &outcome.attempts[0];
         assert_eq!(attempt.provider_ref(), "primary");
         assert_eq!(attempt.model(), "requested-model");
         assert!(matches!(
@@ -4384,7 +4252,7 @@ mod streaming_fallback_tests {
             Some("recovered")
         );
         assert!(outcome.image_recovery_succeeded);
-        assert_eq!(outcome.accounting.attempts().len(), 2);
+        assert_eq!(outcome.attempts.len(), 2);
         assert_eq!(non_stream_calls.load(Ordering::Relaxed), 1);
     }
 
@@ -4708,100 +4576,6 @@ mod streaming_fallback_tests {
             vec![],
             "test-model".to_string(),
         )
-    }
-
-    #[tokio::test]
-    async fn direct_informational_refusal_stream_does_not_charge_observed_usage() {
-        let (provider, server) = anthropic_refusal_provider(false, true, false, false).await;
-        let observer = NoopObserver;
-        let pacing = PacingConfig::default();
-        let cost_context = ToolLoopCostTrackingContext::usage_only();
-        let turn_usage = std::sync::Arc::new(parking_lot::Mutex::new(TurnUsage::default()));
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(4);
-        let ctx = TurnCtx {
-            observer: &observer,
-            provider_name: "anthropic.test",
-            model: "claude-test",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
-            temperature: Some(0.0),
-            approval: None,
-            channel_name: "test",
-            channel_reply_target: None,
-            cancellation_token: None,
-            on_delta: None,
-            event_tx: Some(&event_tx),
-            hooks: None,
-            dedup_exempt_tools: &[],
-            pacing: &pacing,
-            strict_tool_parsing: false,
-            channel: None,
-            draft_reasoning: StreamReasoningMode::Status,
-            turn_id: "test-turn",
-            agent_alias: None,
-            parent_agent_alias: None,
-        };
-
-        let outcome = TOOL_LOOP_TURN_USAGE
-            .scope(
-                Some(std::sync::Arc::clone(&turn_usage)),
-                TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(cost_context), async {
-                    let mut outcome = call_provider(
-                        &ctx,
-                        &provider,
-                        "anthropic.test",
-                        "claude-test",
-                        "claude-test",
-                        ChatRequest {
-                            messages: &[ChatMessage::user("go")],
-                            tools: None,
-                            thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                                .try_with(Clone::clone)
-                                .ok()
-                                .flatten(),
-                        },
-                        None,
-                        true,
-                        zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
-                        0,
-                        None,
-                    )
-                    .await?;
-                    outcome.accounting.settle_for_test(None);
-                    Ok::<_, anyhow::Error>(outcome)
-                }),
-            )
-            .await
-            .expect("terminal outcome stays in the provider-call result");
-        server.abort();
-
-        assert!(matches!(
-            event_rx.recv().await,
-            Some(zeroclaw_api::agent::TurnEvent::Thinking { delta }) if delta == "internal"
-        ));
-
-        let refusal_error = outcome
-            .chat_result
-            .expect_err("refusal is not a final response");
-        assert_eq!(
-            zeroclaw_api::model_provider::terminal_completion_error(&refusal_error),
-            Some(zeroclaw_api::model_provider::TerminalCompletionError::Refusal)
-        );
-        assert!(matches!(
-            outcome.accounting.attempts(),
-            [attempt]
-                if matches!(
-                    attempt.outcome(),
-                    zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown {
-                        observed: None
-                    }
-                )
-        ));
-        let recorded = *turn_usage.lock();
-        assert_eq!(recorded.input_tokens, 0);
-        assert_eq!(recorded.output_tokens, 0);
-        assert_eq!(recorded.cost_usd, 0.0);
     }
 
     #[tokio::test]
@@ -5267,207 +5041,6 @@ mod streaming_fallback_tests {
     }
 
     #[tokio::test]
-    async fn reliable_informational_refusal_stream_does_not_charge_before_fallback() {
-        let (primary, server) = anthropic_refusal_provider(false, false, false, false).await;
-        let fallback = std::sync::Arc::new(NonStreamingFallbackProvider {
-            calls: AtomicUsize::new(0),
-        });
-        let provider = ReliableModelProvider::new(
-            "test",
-            vec![
-                (
-                    "primary".to_string(),
-                    Box::new(primary) as Box<dyn ModelProvider>,
-                ),
-                (
-                    "fallback".to_string(),
-                    Box::new(std::sync::Arc::clone(&fallback)) as Box<dyn ModelProvider>,
-                ),
-            ],
-            0,
-            0,
-        );
-        let observer = NoopObserver;
-        let pacing = PacingConfig::default();
-        let cost_context = ToolLoopCostTrackingContext::usage_only();
-        let turn_usage = std::sync::Arc::new(parking_lot::Mutex::new(TurnUsage::default()));
-        let ctx = TurnCtx {
-            observer: &observer,
-            provider_name: "anthropic.test",
-            model: "claude-test",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
-            temperature: Some(0.0),
-            approval: None,
-            channel_name: "test",
-            channel_reply_target: None,
-            cancellation_token: None,
-            on_delta: None,
-            event_tx: None,
-            hooks: None,
-            dedup_exempt_tools: &[],
-            pacing: &pacing,
-            strict_tool_parsing: false,
-            channel: None,
-            draft_reasoning: StreamReasoningMode::Status,
-            turn_id: "test-turn",
-            agent_alias: None,
-            parent_agent_alias: None,
-        };
-
-        let outcome = TOOL_LOOP_TURN_USAGE
-            .scope(
-                Some(std::sync::Arc::clone(&turn_usage)),
-                TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(cost_context), async {
-                    let mut outcome = call_provider(
-                        &ctx,
-                        &provider,
-                        "anthropic.test",
-                        "claude-test",
-                        "claude-test",
-                        ChatRequest {
-                            messages: &[ChatMessage::user("go")],
-                            tools: None,
-                            thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                                .try_with(Clone::clone)
-                                .ok()
-                                .flatten(),
-                        },
-                        None,
-                        true,
-                        zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
-                        0,
-                        None,
-                    )
-                    .await?;
-                    outcome.accounting.settle_for_test(Some(1));
-                    Ok::<_, anyhow::Error>(outcome)
-                }),
-            )
-            .await
-            .expect("Reliable recovery stays in the provider-call result");
-        server.abort();
-
-        assert_eq!(
-            outcome
-                .chat_result
-                .expect("fallback response succeeds")
-                .text
-                .as_deref(),
-            Some("fallback response")
-        );
-        assert_eq!(fallback.calls.load(Ordering::Relaxed), 1);
-        assert_eq!(outcome.accounting.attempts().len(), 2);
-        assert!(matches!(
-            outcome.accounting.attempts()[0].outcome(),
-            zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: None }
-        ));
-        let recorded = *turn_usage.lock();
-        assert_eq!(recorded.input_tokens, 0);
-        assert_eq!(recorded.output_tokens, 0);
-        assert_eq!(recorded.cost_usd, 0.0);
-    }
-
-    #[tokio::test]
-    async fn reliable_provider_tool_refusal_stream_does_not_fallback_and_is_billed_once() {
-        let (primary, server) = anthropic_refusal_provider(false, false, true, false).await;
-        let fallback = std::sync::Arc::new(NonStreamingFallbackProvider {
-            calls: AtomicUsize::new(0),
-        });
-        let provider = ReliableModelProvider::new(
-            "test",
-            vec![
-                (
-                    "primary".to_string(),
-                    Box::new(primary) as Box<dyn ModelProvider>,
-                ),
-                (
-                    "fallback".to_string(),
-                    Box::new(std::sync::Arc::clone(&fallback)) as Box<dyn ModelProvider>,
-                ),
-            ],
-            0,
-            0,
-        );
-        let observer = NoopObserver;
-        let pacing = PacingConfig::default();
-        let cost_context = ToolLoopCostTrackingContext::usage_only();
-        let turn_usage = std::sync::Arc::new(parking_lot::Mutex::new(TurnUsage::default()));
-        let ctx = TurnCtx {
-            observer: &observer,
-            provider_name: "anthropic.test",
-            model: "claude-test",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
-            temperature: Some(0.0),
-            approval: None,
-            channel_name: "test",
-            channel_reply_target: None,
-            cancellation_token: None,
-            on_delta: None,
-            event_tx: None,
-            hooks: None,
-            dedup_exempt_tools: &[],
-            pacing: &pacing,
-            strict_tool_parsing: false,
-            channel: None,
-            draft_reasoning: StreamReasoningMode::Status,
-            turn_id: "test-turn",
-            agent_alias: None,
-            parent_agent_alias: None,
-        };
-
-        let outcome = TOOL_LOOP_TURN_USAGE
-            .scope(
-                Some(std::sync::Arc::clone(&turn_usage)),
-                TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(cost_context), async {
-                    let mut outcome = call_provider(
-                        &ctx,
-                        &provider,
-                        "anthropic.test",
-                        "claude-test",
-                        "claude-test",
-                        ChatRequest {
-                            messages: &[ChatMessage::user("go")],
-                            tools: None,
-                            thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                                .try_with(Clone::clone)
-                                .ok()
-                                .flatten(),
-                        },
-                        None,
-                        true,
-                        zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
-                        0,
-                        None,
-                    )
-                    .await?;
-                    outcome.accounting.settle_for_test(Some(1));
-                    Ok::<_, anyhow::Error>(outcome)
-                }),
-            )
-            .await
-            .expect("terminal outcome stays in the provider-call result");
-        server.abort();
-
-        assert_eq!(fallback.calls.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            zeroclaw_api::model_provider::terminal_completion_error(
-                &outcome
-                    .chat_result
-                    .expect_err("provider tool refusal remains terminal"),
-            ),
-            Some(zeroclaw_api::model_provider::TerminalCompletionError::Refusal)
-        );
-        assert_eq!(outcome.accounting.attempts().len(), 1);
-        let recorded = *turn_usage.lock();
-        assert_eq!(recorded.input_tokens, 10);
-        assert_eq!(recorded.output_tokens, 5);
-    }
-
-    #[tokio::test]
     async fn genuine_streaming_leaf_mid_stream_failure_still_falls_back() {
         // R4 scoping control: a GENUINE streaming leg keeps today's fallback.
         // Hidden thinking and usage are not committed output here. The
@@ -5555,329 +5128,25 @@ mod streaming_fallback_tests {
              fallback must still fire for non-terminal stream errors"
         );
     }
-
-    #[tokio::test]
-    async fn reliable_open_client_tool_refusal_does_not_replay_and_is_billed_once() {
-        // The client tool block has been admitted but not closed, so no
-        // ToolCall reaches the runtime. Its start is nevertheless a replay
-        // boundary: retrying this request could duplicate a tool turn whose
-        // history is no longer safe to reconstruct.
-        let (primary, server) = anthropic_refusal_provider(false, false, false, true).await;
-        let fallback = std::sync::Arc::new(NonStreamingFallbackProvider {
-            calls: AtomicUsize::new(0),
-        });
-        let provider = ReliableModelProvider::new(
-            "test",
-            vec![
-                (
-                    "primary".to_string(),
-                    Box::new(primary) as Box<dyn ModelProvider>,
-                ),
-                (
-                    "fallback".to_string(),
-                    Box::new(std::sync::Arc::clone(&fallback)) as Box<dyn ModelProvider>,
-                ),
-            ],
-            0,
-            0,
-        );
-        let observer = NoopObserver;
-        let pacing = PacingConfig::default();
-        let cost_context = ToolLoopCostTrackingContext::usage_only();
-        let turn_usage = std::sync::Arc::new(parking_lot::Mutex::new(TurnUsage::default()));
-        let ctx = TurnCtx {
-            observer: &observer,
-            provider_name: "anthropic.test",
-            model: "claude-test",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
-            temperature: Some(0.0),
-            approval: None,
-            channel_name: "test",
-            channel_reply_target: None,
-            cancellation_token: None,
-            on_delta: None,
-            event_tx: None,
-            hooks: None,
-            dedup_exempt_tools: &[],
-            pacing: &pacing,
-            strict_tool_parsing: false,
-            channel: None,
-            draft_reasoning: StreamReasoningMode::Status,
-            turn_id: "test-turn",
-            agent_alias: None,
-            parent_agent_alias: None,
-        };
-
-        let outcome = TOOL_LOOP_TURN_USAGE
-            .scope(
-                Some(std::sync::Arc::clone(&turn_usage)),
-                TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(cost_context), async {
-                    let mut outcome = call_provider(
-                        &ctx,
-                        &provider,
-                        "anthropic.test",
-                        "claude-test",
-                        "claude-test",
-                        ChatRequest {
-                            messages: &[ChatMessage::user("go")],
-                            tools: None,
-                            thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                                .try_with(Clone::clone)
-                                .ok()
-                                .flatten(),
-                        },
-                        None,
-                        true,
-                        zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
-                        0,
-                        None,
-                    )
-                    .await?;
-                    outcome.accounting.settle_for_test(Some(1));
-                    Ok::<_, anyhow::Error>(outcome)
-                }),
-            )
-            .await
-            .expect("terminal outcome stays in the provider-call result");
-        server.abort();
-
-        assert_eq!(
-            fallback.calls.load(Ordering::Relaxed),
-            0,
-            "the Reliable fallback must not replay an admitted client tool turn"
-        );
-        assert_eq!(
-            zeroclaw_api::model_provider::terminal_completion_error(
-                &outcome
-                    .chat_result
-                    .expect_err("open client-tool refusal remains terminal"),
-            ),
-            Some(zeroclaw_api::model_provider::TerminalCompletionError::Refusal)
-        );
-        assert_eq!(outcome.accounting.attempts().len(), 1);
-        let recorded = *turn_usage.lock();
-        assert_eq!(recorded.input_tokens, 10);
-        assert_eq!(recorded.output_tokens, 5);
-    }
-
-    #[tokio::test]
-    async fn reliable_reasoning_only_refusal_is_informational_without_replay() {
-        let (primary, server) = anthropic_refusal_provider(false, true, false, false).await;
-        let fallback = std::sync::Arc::new(NonStreamingFallbackProvider {
-            calls: AtomicUsize::new(0),
-        });
-        let provider = ReliableModelProvider::new(
-            "test",
-            vec![
-                (
-                    "primary".to_string(),
-                    Box::new(primary) as Box<dyn ModelProvider>,
-                ),
-                (
-                    "fallback".to_string(),
-                    Box::new(std::sync::Arc::clone(&fallback)) as Box<dyn ModelProvider>,
-                ),
-            ],
-            0,
-            0,
-        );
-        let observer = NoopObserver;
-        let pacing = PacingConfig::default();
-        let cost_context = ToolLoopCostTrackingContext::usage_only();
-        let turn_usage = std::sync::Arc::new(parking_lot::Mutex::new(TurnUsage::default()));
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(4);
-        let ctx = TurnCtx {
-            observer: &observer,
-            provider_name: "anthropic.test",
-            model: "claude-test",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
-            temperature: Some(0.0),
-            approval: None,
-            channel_name: "test",
-            channel_reply_target: None,
-            cancellation_token: None,
-            on_delta: None,
-            event_tx: Some(&event_tx),
-            hooks: None,
-            dedup_exempt_tools: &[],
-            pacing: &pacing,
-            strict_tool_parsing: false,
-            channel: None,
-            draft_reasoning: StreamReasoningMode::Status,
-            turn_id: "test-turn",
-            agent_alias: None,
-            parent_agent_alias: None,
-        };
-
-        let outcome = TOOL_LOOP_TURN_USAGE
-            .scope(
-                Some(std::sync::Arc::clone(&turn_usage)),
-                TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(cost_context), async {
-                    let mut outcome = call_provider(
-                        &ctx,
-                        &provider,
-                        "anthropic.test",
-                        "claude-test",
-                        "claude-test",
-                        ChatRequest {
-                            messages: &[ChatMessage::user("go")],
-                            tools: None,
-                            thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                                .try_with(Clone::clone)
-                                .ok()
-                                .flatten(),
-                        },
-                        None,
-                        true,
-                        zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
-                        0,
-                        None,
-                    )
-                    .await?;
-                    outcome.accounting.settle_for_test(Some(1));
-                    Ok::<_, anyhow::Error>(outcome)
-                }),
-            )
-            .await
-            .expect("terminal outcome stays in the provider-call result");
-        server.abort();
-
-        assert!(matches!(
-            event_rx.recv().await,
-            Some(zeroclaw_api::agent::TurnEvent::Thinking { delta }) if delta == "internal"
-        ));
-        assert_eq!(fallback.calls.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            zeroclaw_api::model_provider::terminal_completion_error(
-                &outcome
-                    .chat_result
-                    .expect_err("refusal remains a terminal failure after visible thinking"),
-            ),
-            Some(zeroclaw_api::model_provider::TerminalCompletionError::Refusal)
-        );
-        assert!(matches!(
-            outcome.accounting.attempts(),
-            [attempt]
-                if matches!(
-                    attempt.outcome(),
-                    zeroclaw_providers::dispatch::AttemptUsageOutcome::OutcomeUnknown {
-                        observed: None
-                    }
-                )
-        ));
-        let recorded = *turn_usage.lock();
-        assert_eq!(recorded.input_tokens, 0);
-        assert_eq!(recorded.output_tokens, 0);
-        assert_eq!(recorded.cost_usd, 0.0);
-    }
-
-    #[tokio::test]
-    async fn output_bearing_refusal_stream_remains_billable_once() {
-        let (provider, server) = anthropic_refusal_provider(true, false, false, false).await;
-        let observer = NoopObserver;
-        let pacing = PacingConfig::default();
-        let cost_context = ToolLoopCostTrackingContext::usage_only();
-        let turn_usage = std::sync::Arc::new(parking_lot::Mutex::new(TurnUsage::default()));
-        let ctx = TurnCtx {
-            observer: &observer,
-            provider_name: "anthropic.test",
-            model: "claude-test",
-            context_limits: ResolvedContextLimits::legacy_fallback(0),
-            serving_provider_name: None,
-            serving_model: None,
-            temperature: Some(0.0),
-            approval: None,
-            channel_name: "test",
-            channel_reply_target: None,
-            cancellation_token: None,
-            on_delta: None,
-            event_tx: None,
-            hooks: None,
-            dedup_exempt_tools: &[],
-            pacing: &pacing,
-            strict_tool_parsing: false,
-            channel: None,
-            draft_reasoning: StreamReasoningMode::Status,
-            turn_id: "test-turn",
-            agent_alias: None,
-            parent_agent_alias: None,
-        };
-
-        let outcome = TOOL_LOOP_TURN_USAGE
-            .scope(
-                Some(std::sync::Arc::clone(&turn_usage)),
-                TOOL_LOOP_COST_TRACKING_CONTEXT.scope(Some(cost_context), async {
-                    let mut outcome = call_provider(
-                        &ctx,
-                        &provider,
-                        "anthropic.test",
-                        "claude-test",
-                        "claude-test",
-                        ChatRequest {
-                            messages: &[ChatMessage::user("go")],
-                            tools: None,
-                            thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
-                                .try_with(Clone::clone)
-                                .ok()
-                                .flatten(),
-                        },
-                        None,
-                        true,
-                        zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
-                        0,
-                        None,
-                    )
-                    .await?;
-                    outcome.accounting.settle_for_test(None);
-                    Ok::<_, anyhow::Error>(outcome)
-                }),
-            )
-            .await
-            .expect("terminal outcome stays in the provider-call result");
-        server.abort();
-
-        assert_eq!(
-            zeroclaw_api::model_provider::terminal_completion_error(
-                &outcome
-                    .chat_result
-                    .expect_err("refusal is not a final response"),
-            ),
-            Some(zeroclaw_api::model_provider::TerminalCompletionError::Refusal)
-        );
-        let recorded = *turn_usage.lock();
-        assert_eq!(recorded.input_tokens, 10);
-        assert_eq!(recorded.output_tokens, 5);
-    }
-}
-/// The per-step timeout stop, shared by both `step_timeout_secs` arms.
-fn step_timeout_stop(step_secs: u64) -> TurnStop {
-    TurnStop::close_out(
-        TurnStopCode::StepTimeout,
-        format!("LLM inference step timed out after {step_secs}s (step_timeout_secs)"),
-    )
 }
 
 #[cfg(test)]
-mod timeout_regression_tests {
+mod tests {
     use super::*;
     use zeroclaw_api::turn_stop::turn_stop;
 
     #[test]
-    fn step_timeout_stop_is_typed_across_anyhow() {
+    fn the_step_timeout_stop_is_typed_and_says_what_it_always_said() {
         let stop = step_timeout_stop(30);
         assert_eq!(stop.code, TurnStopCode::StepTimeout);
         assert_eq!(
             stop.to_string(),
             "LLM inference step timed out after 30s (step_timeout_secs)"
         );
-        let error: anyhow::Error = stop.into();
+        let err: anyhow::Error = stop.into();
         assert_eq!(
-            turn_stop(&error)
-                .expect("typed step timeout must survive the anyhow boundary")
+            turn_stop(&err)
+                .expect("stop must survive the anyhow hop")
                 .code,
             TurnStopCode::StepTimeout
         );

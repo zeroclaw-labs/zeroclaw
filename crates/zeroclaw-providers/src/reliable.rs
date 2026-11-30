@@ -1,5 +1,9 @@
 use super::AnthropicRefusalError;
 use super::ModelProvider;
+use super::dispatch::accounting::{
+    CapBranchResult, CapCursor, CapRecovery, CapRouteMismatch, CapRouteOwner, CapRouteStep,
+    cap_recovery_branch, cap_recovery_current, cap_route_stream, mark_cap_walk,
+};
 use super::dispatch::{
     AcceptedRoute, AccountedCallReport, ProviderDispatch, current_dispatch_billable_usage,
     mark_current_dispatch_composite, stream_as_dispatch_composite,
@@ -13,11 +17,6 @@ use super::traits::{
     ChatMessage, ChatRequest, ChatResponse, StreamChunk, StreamError, StreamEvent, StreamOptions,
     StreamResult, TokenUsage,
 };
-#[cfg(test)]
-use crate::terminal::TerminalUsageChargeability;
-use crate::terminal::{
-    TerminalRecoveryDisposition, default_terminal_policy, terminal_completion_context,
-};
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
 use parking_lot::Mutex as ParkingMutex;
@@ -28,6 +27,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+#[cfg(test)]
+use zeroclaw_api::model_provider::AnthropicIncompleteError;
 use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode, tag, turn_stop};
 
 /// Info about a model_provider fallback that occurred during a request.
@@ -146,8 +147,13 @@ pub(crate) struct ReliableCallAccounting {
     stream_recovery_semantic_empty_permission: bool,
     stream_recovery_image_replacement_permission: bool,
     stream_recovery_failure: Option<ProviderErrorDiagnostic>,
-    /// A transport-reported stream connection failure may use the established
-    /// same-entry recovery budget. Text-only provider errors never grant this.
+    /// True iff the recorded stream failure carries a transport-reported
+    /// connect failure: some error in the chain downcasts to
+    /// `StreamError::ConnectFailed`, which only a send site emits. This
+    /// grant matches the non-streaming retry loop, which already retries
+    /// connect failures on the same entry; the redirect limit on that
+    /// variant applies equally to both paths. Provider error text never
+    /// sets this.
     stream_recovery_connect_failed: bool,
 }
 
@@ -200,8 +206,7 @@ fn accounted_rejected_attempt_usage() -> Option<TokenUsage> {
 /// this is continuation state, not an attempt record.
 fn activate_stream_recovery_after_first_poll(model_slot: usize, entry_index: usize) {
     let _ = RELIABLE_CALL_ACCOUNTING.try_with(|accounting| {
-        let mut accounting = accounting.lock();
-        accounting.stream_resume_after = Some(ReliableEntryId {
+        accounting.lock().stream_resume_after = Some(ReliableEntryId {
             model_slot,
             entry_index,
         });
@@ -248,20 +253,42 @@ fn record_accepted_attempt(
         .try_with(|accounting| accounting.lock().accepted_route = Some(route));
 }
 
-pub(crate) fn has_reliable_call_accounting() -> bool {
-    RELIABLE_CALL_ACCOUNTING.try_with(|_| ()).is_ok()
+fn record_cap_accepted(
+    actual: CapBranchResult,
+    origin: Option<&CapCursor>,
+    requested_provider: &str,
+    requested_model: &str,
+    diverged: bool,
+) {
+    let _ = RELIABLE_CALL_ACCOUNTING.try_with(|accounting| {
+        let mut accounting = accounting.lock();
+        if actual.delegated
+            && accounting.accepted_route.as_ref().is_some_and(|route| {
+                route.provider_ref() == actual.provider
+                    && route.model() == actual.model
+                    && route.fallback().is_some()
+            })
+        {
+            return;
+        }
+        let first = origin.map_or(requested_provider, |cursor| cursor.origin().0);
+        let fallback = diverged.then(|| ProviderFallbackAttribution {
+            fallback: ProviderFallbackInfo {
+                requested_provider: first.to_owned(),
+                requested_model: requested_model.to_owned(),
+                actual_provider: actual.provider.clone(),
+                actual_model: actual.model.clone(),
+            },
+            requested_candidate: first.to_owned(),
+            actual_candidate: actual.provider.clone(),
+        });
+        accounting.accepted_route =
+            Some(AcceptedRoute::new(actual.provider, actual.model, fallback));
+    });
 }
 
-/// Whether the current stream was actually selected by Reliable.
-///
-/// Every runtime provider call installs an accounting scope, including direct
-/// providers. Only Reliable's stream wrapper records `stream_resume_after` on
-/// first poll, so accounting-scope presence alone must not suppress direct
-/// pre-output recovery.
-pub(crate) fn has_reliable_stream_recovery_context() -> bool {
-    RELIABLE_CALL_ACCOUNTING
-        .try_with(|accounting| accounting.lock().stream_resume_after.is_some())
-        .unwrap_or(false)
+fn has_reliable_call_accounting() -> bool {
+    RELIABLE_CALL_ACCOUNTING.try_with(|_| ()).is_ok()
 }
 
 pub(crate) fn mark_stream_recovery_semantic_empty() {
@@ -287,9 +314,13 @@ pub fn permit_exact_image_recovery() {
 /// Preserve the classified stream failure while runtime attempts eligible
 /// non-streaming recovery candidates.
 ///
-/// The diagnostic is presentation-only. A transport-reported connection
-/// failure is the narrow same-entry recovery exception established by the
-/// non-streaming retry path; provider error text never grants it.
+/// The diagnostic is presentation-only. The recovery exception is decided
+/// from the error chain itself: it is granted only when some cause
+/// downcasts to `StreamError::ConnectFailed`, which a streaming adapter
+/// emits at the send site on a transport-reported connect failure. The
+/// exception matches the non-streaming retry loop, which already retries
+/// connect failures on the same entry; the redirect limit on that variant
+/// applies equally to both paths. Provider error text never grants it.
 pub(crate) fn record_stream_recovery_failure(error: &anyhow::Error) {
     let stream_recovery_connect_failed = error.chain().any(|cause| {
         matches!(
@@ -420,21 +451,19 @@ fn record_provider_fallback(
     fallback
 }
 
-/// Retain rejected usage and refusal presentation independently from the
-/// terminal cause. Direct structured callers receive combined usage after recovery;
-/// accounted callers instead retain rejected usage in the physical ledger.
-fn remember_rejected_attempt(
+/// Retain refusal accounting and presentation data independently from the
+/// terminal cause. A later candidate failure may replace the terminal error,
+/// while the billed usage and a successful-rescue notice must still survive.
+fn remember_refusal(
     refusal_seen: &mut Option<AnthropicRefusalError>,
-    rejected_attempt_usage: &mut Option<TokenUsage>,
+    rejected_attempt_usage: &mut RejectedAttemptUsage,
     error: &anyhow::Error,
 ) {
-    if !has_reliable_call_accounting() {
-        accumulate_usage(rejected_attempt_usage, terminal_error_usage(error).as_ref());
-    }
-    if let Some(refusal) = crate::model_refusal_from_error(error)
-        && refusal_seen.is_none()
-    {
-        *refusal_seen = Some(refusal.clone());
+    if let Some(refusal) = error.downcast_ref::<AnthropicRefusalError>() {
+        rejected_attempt_usage.record(refusal.usage.as_deref());
+        if refusal_seen.is_none() {
+            *refusal_seen = Some(refusal.clone());
+        }
     }
 }
 
@@ -702,7 +731,7 @@ pub fn is_non_retryable(err: &anyhow::Error) -> bool {
     // A typed model refusal cannot be repaired by replaying the same request
     // against the same candidate. Advance directly to the next configured
     // provider/model entry.
-    if crate::model_refusal_from_error(err).is_some() {
+    if err.downcast_ref::<AnthropicRefusalError>().is_some() {
         return true;
     }
 
@@ -849,6 +878,9 @@ pub fn is_tool_schema_error(err: &anyhow::Error) -> bool {
 }
 
 pub fn is_context_window_exceeded(err: &anyhow::Error) -> bool {
+    if crate::anthropic_incomplete_from_error(err).is_some() {
+        return false;
+    }
     if let Some(stop) = turn_stop(err)
         && stop.code == TurnStopCode::ContextOverflow
     {
@@ -972,6 +1004,35 @@ fn is_non_retryable_rate_limit(err: &anyhow::Error) -> bool {
     }
 
     false
+}
+
+/// Try to extract the time until a quota resets (in milliseconds) from an
+/// error body that states it. OpenAI Codex's `usage_limit_reached` 429 carries
+/// `"resets_in_seconds": <n>` (and `"resets_at": <unix seconds>`) for a rolling
+/// window that lasts hours; this is distinct from Retry-After, which asks for
+/// a short wait before retrying the same request.
+fn parse_stated_reset_ms(err: &anyhow::Error) -> Option<u64> {
+    let msg = err.to_string();
+    let number_after = |key: &str| -> Option<u64> {
+        let start = msg.find(key)? + key.len();
+        let rest =
+            msg[start..].trim_start_matches(|c: char| c == '"' || c == ':' || c.is_whitespace());
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u64>().ok()
+    };
+    let ms = if let Some(secs) = number_after("\"resets_in_seconds\"") {
+        secs.saturating_mul(1000)
+    } else {
+        let resets_at = number_after("\"resets_at\"")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        resets_at.saturating_sub(now).saturating_mul(1000)
+    };
+    // A reset that is already due says nothing about how long to wait, so
+    // leave the choice to Retry-After or the default cooldown.
+    (ms > 0).then_some(ms)
 }
 
 /// Try to extract a Retry-After value (in milliseconds) from an error message.
@@ -1737,7 +1798,7 @@ fn is_empty_completion(resp: &ChatResponse) -> bool {
 }
 
 fn is_empty_text_completion(text: &str) -> bool {
-    zeroclaw_api::model_provider::normalize_terminal_display_text(text).is_empty()
+    zeroclaw_api::model_provider::strip_think_tags(text).is_empty()
 }
 
 fn is_semantic_empty_completion_error(error: &anyhow::Error) -> bool {
@@ -1746,61 +1807,18 @@ fn is_semantic_empty_completion_error(error: &anyhow::Error) -> bool {
         .any(|cause| cause.is::<zeroclaw_api::model_provider::SemanticEmptyTerminalCompletion>())
 }
 
-/// Typed terminal outcomes select candidate progression before ordinary retry.
-///
-/// A normal transport failure may retry the selected entry. A terminal policy
-/// instead either advances to a distinct candidate or explicitly forbids
-/// replay, because repeating an already-completed provider request can
-/// duplicate billable work.
-fn terminal_recovery_disposition(error: &anyhow::Error) -> Option<TerminalRecoveryDisposition> {
-    crate::model_refusal_from_error(error)
-        .filter(|refusal| refusal.provider_executed_tool_activity)
-        .map(|_| TerminalRecoveryDisposition::NoReplay)
-        .or_else(|| {
-            terminal_completion_context(error)
-        .map(|context| context.policy().recovery())
-        .or_else(|| {
-            zeroclaw_api::model_provider::semantic_empty_terminal_failure(error)
-                .filter(|failure| !failure.is_replayable())
-                .map(|_| TerminalRecoveryDisposition::NoReplay)
-        })
-        // Public provider implementations may return the stable terminal
-        // failure directly instead of the internal policy context. Retain the
-        // conservative default policy rather than treating an already-complete
-        // request as an ordinary transport retry.
-        .or_else(|| {
-            zeroclaw_api::model_provider::terminal_completion_error(error)
-                .map(|reason| default_terminal_policy(reason).recovery())
-        })
-        })
+/// Extract billing metadata a Reliable terminal error preserves alongside its
+/// actual cause. The caller still returns the original error unchanged.
+pub(crate) fn terminal_error_usage(error: &anyhow::Error) -> Option<TokenUsage> {
+    crate::rejected_attempt_usage_from_error(error).cloned()
 }
 
-/// Extract billable typed terminal usage at the dispatch boundary.
-///
-/// Reliable aggregates rejected attempts in its sidecar; direct providers
-/// preserve their terminal failure instead. The caller still returns the
-/// original error unchanged.
-pub(crate) fn terminal_error_usage(error: &anyhow::Error) -> Option<TokenUsage> {
+pub(crate) fn rejected_usage_aggregate(
+    error: &anyhow::Error,
+) -> Option<&ReliableRejectedCompletionUsage> {
     error
         .chain()
-        .find_map(|cause| {
-            cause
-                .downcast_ref::<ReliableRejectedCompletionUsage>()
-                .map(|rejected| rejected.usage.clone())
-        })
-        // Direct providers have no Reliable aggregate. Preserve their typed
-        // terminal usage through the same dispatch boundary, while respecting
-        // a contextual policy that marks an outcome informational.
-        .or_else(|| crate::terminal::billable_terminal_usage(error).cloned())
-        .or_else(|| {
-            // A terminal context owns chargeability even when it retains a
-            // provider-specific source for diagnostics. Do not let that
-            // nested source resurrect usage an informational policy rejected.
-            crate::terminal::terminal_completion_context(error)
-                .is_none()
-                .then(|| crate::rejected_attempt_usage_from_error(error).cloned())
-                .flatten()
-        })
+        .find_map(|cause| cause.downcast_ref::<ReliableRejectedCompletionUsage>())
 }
 
 /// A Reliable chat request exhausted its candidates after receiving rejected
@@ -1812,26 +1830,22 @@ pub struct ReliableRejectedCompletionUsage {
     pub usage: TokenUsage,
     failures: FailureEvents,
     terminal_cause: Option<anyhow::Error>,
+    // A later failure can replace the cap as terminal cause without removing
+    // this aggregate's native-cap provenance.
+    includes_native_limit: bool,
 }
 
 impl ReliableRejectedCompletionUsage {
-    fn new(usage: TokenUsage, failures: FailureEvents) -> Self {
-        Self {
-            usage,
-            failures,
-            terminal_cause: None,
-        }
-    }
-
-    fn with_terminal_cause(
-        usage: TokenUsage,
+    fn from_snapshot(
+        (usage, includes_native_limit): (TokenUsage, bool),
         failures: FailureEvents,
-        cause: anyhow::Error,
+        terminal_cause: Option<anyhow::Error>,
     ) -> Self {
         Self {
             usage,
             failures,
-            terminal_cause: Some(cause),
+            terminal_cause,
+            includes_native_limit,
         }
     }
 }
@@ -1876,120 +1890,59 @@ impl std::error::Error for ReliableSemanticEmptyCompletion {
     }
 }
 
-fn reliable_terminal_error(
+fn reliable_terminal_error_with_cause(
+    provider: Option<&str>,
     failures: FailureEvents,
-    rejected_attempt_usage: Option<TokenUsage>,
+    rejected_attempt_usage: RejectedAttemptUsage,
     final_cause_is_semantic_empty: bool,
+    final_cause: Option<anyhow::Error>,
 ) -> anyhow::Error {
-    let rejected_attempt_usage = rejected_attempt_usage.or_else(accounted_rejected_attempt_usage);
+    let rejected_attempt_usage = rejected_attempt_usage.terminal_usage();
     if final_cause_is_semantic_empty {
         let terminal_cause = zeroclaw_api::model_provider::SemanticEmptyTerminalCompletion;
         return anyhow::Error::new(ReliableSemanticEmptyCompletion {
             failures: failures.clone(),
             rejected_usage: rejected_attempt_usage.map(|usage| {
-                ReliableRejectedCompletionUsage::with_terminal_cause(
+                ReliableRejectedCompletionUsage::from_snapshot(
                     usage,
                     failures,
-                    anyhow::Error::new(
+                    Some(anyhow::Error::new(
                         zeroclaw_api::model_provider::SemanticEmptyTerminalCompletion,
-                    ),
+                    )),
                 )
             }),
             terminal_cause,
         });
     }
 
-    match rejected_attempt_usage {
-        Some(usage) => anyhow::Error::new(ReliableRejectedCompletionUsage::new(usage, failures)),
-        None => anyhow::Error::msg(failure_aggregate(&failures)),
-    }
-}
-
-/// The cause and configured identity belong to one physical attempt. Keep
-/// them together so a later terminal cause cannot inherit an earlier provider.
-struct FinalAttemptFailure {
-    provider: Option<String>,
-    cause: anyhow::Error,
-}
-
-impl FinalAttemptFailure {
-    fn new(provider: &str, cause: anyhow::Error) -> Self {
-        Self {
-            provider: Some(provider.to_string()),
-            cause,
-        }
-    }
-
-    fn into_parts(self) -> (Option<String>, Option<anyhow::Error>) {
-        (self.provider, Some(self.cause))
-    }
-}
-
-fn reliable_terminal_error_with_cause(
-    provider: Option<&str>,
-    failures: FailureEvents,
-    rejected_attempt_usage: Option<TokenUsage>,
-    final_cause_is_semantic_empty: bool,
-    final_cause: Option<anyhow::Error>,
-) -> anyhow::Error {
-    let rejected_attempt_usage = rejected_attempt_usage.or_else(accounted_rejected_attempt_usage);
-    if !final_cause_is_semantic_empty && let Some(cause) = final_cause {
-        let terminal_failure = anyhow::Error::new(ReliableProviderTerminalFailure::with_cause(
+    let terminal_failure = if let Some(cause) = final_cause {
+        Some(ReliableProviderTerminalFailure::with_cause(
             provider,
             provider_error_diagnostic(&cause),
             failure_aggregate(&failures),
             cause,
-        ));
-        if let Some(usage) = rejected_attempt_usage {
-            return anyhow::Error::new(ReliableRejectedCompletionUsage::with_terminal_cause(
-                usage,
-                failures,
-                terminal_failure,
-            ));
-        }
-        return terminal_failure;
-    }
-    if !final_cause_is_semantic_empty && let Some(diagnostic) = stream_recovery_failure_diagnostic()
-    {
-        let terminal_failure = anyhow::Error::new(
+        ))
+    } else {
+        stream_recovery_failure_diagnostic().map(|diagnostic| {
             ReliableProviderTerminalFailure::new(
                 ReliableProviderTerminalFailureKind::from_diagnostic_kind(diagnostic.kind),
                 diagnostic.endpoint,
                 failure_aggregate(&failures),
             )
-            .with_provider(provider.unwrap_or_default()),
-        );
-        if let Some(usage) = rejected_attempt_usage {
-            return anyhow::Error::new(ReliableRejectedCompletionUsage::with_terminal_cause(
-                usage,
-                failures,
-                terminal_failure,
-            ));
-        }
-        return terminal_failure;
+            .with_provider(provider.unwrap_or_default())
+        })
     }
-    reliable_terminal_error(
-        failures,
-        rejected_attempt_usage,
-        final_cause_is_semantic_empty,
-    )
-}
-
-fn reliable_exhausted_error(
-    configured_provider: Option<&str>,
-    failures: FailureEvents,
-    rejected_attempt_usage: Option<TokenUsage>,
-    final_cause_is_semantic_empty: bool,
-    final_attempt: Option<FinalAttemptFailure>,
-) -> anyhow::Error {
-    let (provider, cause) = final_attempt.map_or((None, None), FinalAttemptFailure::into_parts);
-    provider_exhausted(reliable_terminal_error_with_cause(
-        provider.as_deref().or(configured_provider),
-        failures,
-        rejected_attempt_usage,
-        final_cause_is_semantic_empty,
-        cause,
-    ))
+    .map(anyhow::Error::new);
+    match rejected_attempt_usage {
+        Some(usage) => anyhow::Error::new(ReliableRejectedCompletionUsage::from_snapshot(
+            usage,
+            failures,
+            terminal_failure,
+        )),
+        None => {
+            terminal_failure.unwrap_or_else(|| anyhow::Error::msg(failure_aggregate(&failures)))
+        }
+    }
 }
 
 pub(crate) fn accumulate_usage(total: &mut Option<TokenUsage>, usage: Option<&TokenUsage>) {
@@ -2004,10 +1957,6 @@ pub(crate) fn accumulate_usage(total: &mut Option<TokenUsage>, usage: Option<&To
             &mut accumulated.cached_input_tokens,
             usage.cached_input_tokens,
         ),
-        (
-            &mut accumulated.cache_creation_input_tokens,
-            usage.cache_creation_input_tokens,
-        ),
     ] {
         if let Some(value) = value {
             *target = Some(target.unwrap_or(0).saturating_add(value));
@@ -2015,13 +1964,106 @@ pub(crate) fn accumulate_usage(total: &mut Option<TokenUsage>, usage: Option<&To
     }
 }
 
-fn combine_response_usage(response: &mut ChatResponse, prior_attempts: Option<TokenUsage>) {
-    let Some(prior_attempts) = prior_attempts else {
+fn accumulate_cache_creation(total: &mut Option<u64>, tokens: Option<u64>) {
+    if let Some(tokens) = tokens {
+        *total = Some(total.unwrap_or(0).saturating_add(tokens));
+    }
+}
+
+#[derive(Default)]
+struct RejectedAttemptUsage {
+    legacy: Option<TokenUsage>,
+    additional_cache_creation: Option<u64>,
+    includes_native_limit: bool,
+}
+
+impl RejectedAttemptUsage {
+    fn record(&mut self, usage: Option<&TokenUsage>) {
+        accumulate_usage(&mut self.legacy, usage);
+        accumulate_cache_creation(
+            &mut self.additional_cache_creation,
+            usage.and_then(|usage| usage.cache_creation_input_tokens),
+        );
+    }
+
+    fn into_usage(self) -> Option<TokenUsage> {
+        let mut usage = self.legacy?;
+        // Keep the legacy cap-free projection, including an existing streamed
+        // refusal seed. Native-limit ladders also retain later cache writes.
+        if self.includes_native_limit {
+            accumulate_cache_creation(
+                &mut usage.cache_creation_input_tokens,
+                self.additional_cache_creation,
+            );
+        }
+        Some(usage)
+    }
+
+    fn terminal_usage(self) -> Option<(TokenUsage, bool)> {
+        let includes_native_limit = self.includes_native_limit;
+        self.into_usage()
+            .map(|usage| (usage, includes_native_limit))
+            .or_else(|| accounted_rejected_attempt_usage().map(|usage| (usage, false)))
+    }
+}
+
+fn record_anthropic_incomplete_usage(
+    error: &anyhow::Error,
+    rejected: &mut RejectedAttemptUsage,
+) -> Option<bool> {
+    let incomplete = crate::anthropic_incomplete_from_error(error);
+    let is_limit = incomplete.is_some_and(|incomplete| {
+        incomplete.reason == zeroclaw_api::model_provider::AnthropicIncompleteReason::OutputLimit
+    });
+    if !has_reliable_call_accounting() {
+        let aggregate = rejected_usage_aggregate(error);
+        if let Some(aggregate) = aggregate.filter(|rejected| rejected.includes_native_limit) {
+            // Already-classified totals cover the whole inner ladder, even
+            // when its actual terminal cause is unrelated to the cap.
+            rejected.includes_native_limit = true;
+            rejected.record(Some(&aggregate.usage));
+        } else if is_limit {
+            rejected.includes_native_limit = true;
+            if let Some(usage) = crate::rejected_attempt_usage_from_error(error)
+                && usage
+                    .input_tokens
+                    .zip(usage.output_tokens)
+                    .is_some_and(|(i, o)| i.checked_add(o).is_some())
+            {
+                rejected.record(Some(usage));
+            }
+        }
+    }
+    incomplete.map(|incomplete| incomplete.recovery_eligible)
+}
+
+fn combine_response_usage(response: &mut ChatResponse, rejected: RejectedAttemptUsage) {
+    let include_creation = rejected.includes_native_limit;
+    let Some(prior_attempts) = rejected.into_usage() else {
         return;
     };
     let mut combined = Some(prior_attempts);
     accumulate_usage(&mut combined, response.usage.as_ref());
+    if include_creation && let (Some(total), Some(accepted)) = (&mut combined, &response.usage) {
+        accumulate_cache_creation(
+            &mut total.cache_creation_input_tokens,
+            accepted.cache_creation_input_tokens,
+        );
+    }
     response.usage = combined;
+}
+
+fn can_retry_after_context_trim(
+    attempt: u32,
+    retry_limit: u32,
+    prior_failure: Option<&anyhow::Error>,
+) -> bool {
+    // Do not take a final-iteration continue that would leave an earlier
+    // native cap as the terminal cause of the actual context failure.
+    attempt < retry_limit
+        || prior_failure
+            .and_then(crate::anthropic_incomplete_from_error)
+            .is_none()
 }
 
 enum ReliableModelProviderEntryProvider {
@@ -2161,6 +2203,7 @@ impl ReliableModelProviderEntry {
 pub struct ReliableModelProvider {
     /// `[providers.models.<family>.<alias>]` config-key alias.
     alias: String,
+    cap_route_owner: CapRouteOwner,
     model_providers: Vec<ReliableModelProviderEntry>,
     max_retries: u32,
     base_backoff_ms: u64,
@@ -2200,6 +2243,7 @@ impl ReliableModelProvider {
     ) -> Self {
         Self {
             alias: alias.to_string(),
+            cap_route_owner: CapRouteOwner::default(),
             model_providers,
             max_retries,
             base_backoff_ms: base_backoff_ms.max(50),
@@ -2290,18 +2334,6 @@ impl ReliableModelProvider {
             .filter(|provider| !provider.is_empty())
     }
 
-    /// Without a later failed request, exhaustion still belongs to the stream's
-    /// exact entry. Derive it from the recovery marker, not skipped loop entries.
-    fn exhaustion_provider_identity(&self) -> Option<&str> {
-        RELIABLE_CALL_ACCOUNTING
-            .try_with(|accounting| accounting.lock().stream_resume_after)
-            .ok()
-            .flatten()
-            .and_then(|failed| self.model_providers.get(failed.entry_index))
-            .map(ReliableModelProviderEntry::candidate_name)
-            .or_else(|| self.configured_provider_identity())
-    }
-
     fn provider_allowed_for_turn(entry: &ReliableModelProviderEntry) -> bool {
         provider_ref_allowed_for_turn(entry.candidate_name())
     }
@@ -2328,6 +2360,11 @@ impl ReliableModelProvider {
 
     /// Default cooldown after a retryable 429 when Retry-After is absent.
     const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(10);
+
+    /// Upper bound on a cooldown taken from a quota's stated reset time.
+    /// Long enough for a rolling five-hour subscription window, short
+    /// enough that a wrong or stale value cannot sideline a provider for days.
+    const STATED_RESET_COOLDOWN_CAP: Duration = Duration::from_secs(6 * 60 * 60);
 
     /// Minimum wait between attempts after an overload when no Retry-After
     /// is parsed. Overload sheds typically outlast one round trip.
@@ -2374,11 +2411,13 @@ impl ReliableModelProvider {
                 let exact_failed_entry = accounting.stream_resume_after.is_some_and(|failed| {
                     model_slot == failed.model_slot && entry_index == failed.entry_index
                 });
-                // Connect-failed is a typed transport fact, not an error-text
+                // Connect-failed is a transport fact, not an error-text
                 // reading: the flag is set only when the recorded failure
-                // carries `StreamError::ConnectFailed`, emitted at the send
-                // site on a transport-reported connection failure. Provider
-                // error text and unknown transport provenance keep the skip.
+                // carries `StreamError::ConnectFailed`, which adapters emit
+                // at the send site on a transport-reported connect failure.
+                // A provider's own error text (an SSE error frame on an
+                // accepted 200 response, an API error body) never grants
+                // this; unknown provenance keeps the skip.
                 let connect_failed = accounting.stream_recovery_connect_failed;
                 let decision = Self::stream_recovery_decision(
                     max_retries,
@@ -2432,11 +2471,19 @@ impl ReliableModelProvider {
         if image_replacement_permission || (max_retries > 0 && semantic_empty_permission) {
             return RetryDecision::Admit(0);
         }
+        // Connect failure on the stream send: the exception matches the
+        // non-streaming retry loop, which already retries connect failures
+        // on the same entry; the redirect limit on the variant applies
+        // equally to both paths. The grant carries the configured budget
+        // even when another candidate exists (a zero budget still means
+        // exactly one attempt).
         if connect_failed {
             return RetryDecision::Admit(max_retries);
         }
         // Single-candidate stream failure: no alternative entry exists, so a
-        // non-stream retry of the same entry is recovery, not replay.
+        // non-stream retry of the same entry is recovery, not replay, and it
+        // carries the configured budget (a zero budget still means exactly
+        // one attempt). Semantic-empty keeps its single-attempt grant.
         if !has_other_candidate {
             return RetryDecision::Admit(max_retries);
         }
@@ -2473,8 +2520,11 @@ impl ReliableModelProvider {
     }
 
     fn set_rate_limit_cooldown(&self, cooldown_key: &str, err: &anyhow::Error) -> Duration {
-        let cooldown = parse_retry_after_ms(err)
-            .map(|ms| Duration::from_millis(ms.min(60_000)))
+        // A quota that says when it resets is out until then: re-trying it on
+        // every call before that only adds a refused round trip and latency.
+        let cooldown = parse_stated_reset_ms(err)
+            .map(|ms| Duration::from_millis(ms).min(Self::STATED_RESET_COOLDOWN_CAP))
+            .or_else(|| parse_retry_after_ms(err).map(|ms| Duration::from_millis(ms.min(60_000))))
             .unwrap_or(Self::RATE_LIMIT_COOLDOWN);
 
         let mut cooldowns = self
@@ -2633,9 +2683,10 @@ impl ModelProvider for ReliableModelProvider {
         let models = self.model_chain(model);
         let mut failures = FailureEvents::default();
         let mut refusal_seen = None;
-        let mut rejected_attempt_usage = None;
+        let mut rejected_attempt_usage = RejectedAttemptUsage::default();
         let mut final_cause_is_semantic_empty = stream_recovery_was_semantic_empty();
-        let mut final_attempt = None;
+        let mut final_cause = None;
+        let mut final_cause_provider = None;
         let mut terminal_provider_keys = HashSet::new();
 
         // Outer: model fallback chain. Middle: model_provider priority. Inner: retries.
@@ -2746,22 +2797,17 @@ impl ModelProvider for ReliableModelProvider {
                             return Ok(resp);
                         }
                         Err(e) => {
-                            remember_rejected_attempt(
-                                &mut refusal_seen,
-                                &mut rejected_attempt_usage,
-                                &e,
-                            );
-                            final_cause_is_semantic_empty = false;
-                            if let Some(recovery) = terminal_recovery_disposition(&e) {
-                                let diagnostic = provider_error_diagnostic(&e);
+                            if let Some(recoverable) =
+                                record_anthropic_incomplete_usage(&e, &mut rejected_attempt_usage)
+                            {
                                 push_failure(
                                     &mut failures,
                                     attempt + 1,
                                     self.max_retries + 1,
-                                    "terminal_completion",
-                                    Some(&diagnostic),
+                                    "anthropic_incomplete",
+                                    None,
                                 );
-                                if recovery == TerminalRecoveryDisposition::NoReplay {
+                                if !recoverable {
                                     return Err(reliable_terminal_error_with_cause(
                                         Some(entry.candidate_name()),
                                         failures,
@@ -2770,10 +2816,12 @@ impl ModelProvider for ReliableModelProvider {
                                         Some(e),
                                     ));
                                 }
-                                final_attempt =
-                                    Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
+                                final_cause_is_semantic_empty = false;
                                 break;
                             }
+                            remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < self.max_retries {
                                     self.backoff_after_empty_completion(
@@ -2796,6 +2844,7 @@ impl ModelProvider for ReliableModelProvider {
                                 final_cause_is_semantic_empty = true;
                                 break;
                             }
+                            final_cause_is_semantic_empty = false;
                             // Context window exceeded: no history to truncate
                             // in chat_with_system, bail immediately.
                             if is_context_window_exceeded(&e) && !is_non_retryable(&e) {
@@ -2874,15 +2923,24 @@ impl ModelProvider for ReliableModelProvider {
                                 if has_typed_non_retryable_marker(&e) {
                                     terminal_provider_keys.insert(entry.cooldown_key.clone());
                                 }
-                                final_attempt =
-                                    Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
+                                }
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
                             }
 
                             if rate_limited && self.model_providers.len() > 1 {
                                 self.cool_down_rate_limited_provider(entry, served_model, &e);
-                                final_attempt =
-                                    Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
                             }
 
@@ -2911,8 +2969,8 @@ impl ModelProvider for ReliableModelProvider {
                                 tokio::time::sleep(Duration::from_millis(wait)).await;
                                 backoff_ms = (backoff_ms.saturating_mul(2)).min(10_000);
                             }
-                            final_attempt =
-                                Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                            final_cause = Some(e);
+                            final_cause_provider = Some(entry.candidate_name().to_string());
                         }
                     }
                 }
@@ -2936,13 +2994,15 @@ impl ModelProvider for ReliableModelProvider {
             }
         }
 
-        Err(reliable_exhausted_error(
-            self.exhaustion_provider_identity(),
+        Err(provider_exhausted(reliable_terminal_error_with_cause(
+            final_cause_provider
+                .as_deref()
+                .or_else(|| self.configured_provider_identity()),
             failures,
             rejected_attempt_usage,
             final_cause_is_semantic_empty,
-            final_attempt,
-        ))
+            final_cause,
+        )))
     }
 
     async fn chat_with_history(
@@ -2955,9 +3015,10 @@ impl ModelProvider for ReliableModelProvider {
         let models = self.model_chain(model);
         let mut failures = FailureEvents::default();
         let mut refusal_seen = None;
-        let mut rejected_attempt_usage = None;
+        let mut rejected_attempt_usage = RejectedAttemptUsage::default();
         let mut final_cause_is_semantic_empty = stream_recovery_was_semantic_empty();
-        let mut final_attempt = None;
+        let mut final_cause = None;
+        let mut final_cause_provider = None;
         let mut terminal_provider_keys = HashSet::new();
         let mut effective_messages = messages.to_vec();
         let mut context_truncated = false;
@@ -3066,22 +3127,17 @@ impl ModelProvider for ReliableModelProvider {
                             return Ok(resp);
                         }
                         Err(e) => {
-                            remember_rejected_attempt(
-                                &mut refusal_seen,
-                                &mut rejected_attempt_usage,
-                                &e,
-                            );
-                            final_cause_is_semantic_empty = false;
-                            if let Some(recovery) = terminal_recovery_disposition(&e) {
-                                let diagnostic = provider_error_diagnostic(&e);
+                            if let Some(recoverable) =
+                                record_anthropic_incomplete_usage(&e, &mut rejected_attempt_usage)
+                            {
                                 push_failure(
                                     &mut failures,
                                     attempt + 1,
                                     self.max_retries + 1,
-                                    "terminal_completion",
-                                    Some(&diagnostic),
+                                    "anthropic_incomplete",
+                                    None,
                                 );
-                                if recovery == TerminalRecoveryDisposition::NoReplay {
+                                if !recoverable {
                                     return Err(reliable_terminal_error_with_cause(
                                         Some(entry.candidate_name()),
                                         failures,
@@ -3090,10 +3146,12 @@ impl ModelProvider for ReliableModelProvider {
                                         Some(e),
                                     ));
                                 }
-                                final_attempt =
-                                    Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
+                                final_cause_is_semantic_empty = false;
                                 break;
                             }
+                            remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < self.max_retries {
                                     self.backoff_after_empty_completion(
@@ -3114,14 +3172,20 @@ impl ModelProvider for ReliableModelProvider {
                                     false,
                                 );
                                 final_cause_is_semantic_empty = true;
-                                final_attempt =
-                                    Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
                             }
+                            final_cause_is_semantic_empty = false;
                             // Context window exceeded: truncate history and retry
                             if is_context_window_exceeded(&e)
                                 && !is_non_retryable(&e)
                                 && !context_truncated
+                                && can_retry_after_context_trim(
+                                    attempt,
+                                    self.max_retries,
+                                    final_cause.as_ref(),
+                                )
                             {
                                 let diagnostic = provider_error_diagnostic(&e);
                                 push_failure(
@@ -3211,15 +3275,24 @@ impl ModelProvider for ReliableModelProvider {
                                 if has_typed_non_retryable_marker(&e) {
                                     terminal_provider_keys.insert(entry.cooldown_key.clone());
                                 }
-                                final_attempt =
-                                    Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
+                                }
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
                             }
 
                             if rate_limited && self.model_providers.len() > 1 {
                                 self.cool_down_rate_limited_provider(entry, served_model, &e);
-                                final_attempt =
-                                    Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
                             }
 
@@ -3248,8 +3321,8 @@ impl ModelProvider for ReliableModelProvider {
                                 tokio::time::sleep(Duration::from_millis(wait)).await;
                                 backoff_ms = (backoff_ms.saturating_mul(2)).min(10_000);
                             }
-                            final_attempt =
-                                Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                            final_cause = Some(e);
+                            final_cause_provider = Some(entry.candidate_name().to_string());
                         }
                     }
                 }
@@ -3269,13 +3342,15 @@ impl ModelProvider for ReliableModelProvider {
             }
         }
 
-        Err(reliable_exhausted_error(
-            self.exhaustion_provider_identity(),
+        Err(provider_exhausted(reliable_terminal_error_with_cause(
+            final_cause_provider
+                .as_deref()
+                .or_else(|| self.configured_provider_identity()),
             failures,
             rejected_attempt_usage,
             final_cause_is_semantic_empty,
-            final_attempt,
-        ))
+            final_cause,
+        )))
     }
 
     fn supports_single_tool_rounds(&self, model: &str) -> bool {
@@ -3414,8 +3489,9 @@ impl ModelProvider for ReliableModelProvider {
         let mut terminal_provider_keys = HashSet::new();
         let mut effective_messages = messages.to_vec();
         let mut context_truncated = false;
-        let mut rejected_attempt_usage = None;
-        let mut final_attempt = None;
+        let mut rejected_attempt_usage = RejectedAttemptUsage::default();
+        let mut final_cause = None;
+        let mut final_cause_provider = None;
 
         let has_other_candidate = models.len().saturating_mul(self.eligible_provider_count()) > 1;
 
@@ -3428,6 +3504,7 @@ impl ModelProvider for ReliableModelProvider {
                 let Some(retry_limit) =
                     self.effective_retry_limit(model_slot, entry_index, has_other_candidate)
                 else {
+                    final_cause_provider = Some(entry.candidate_name().to_string());
                     continue;
                 };
                 if terminal_provider_keys.contains(&entry.cooldown_key) {
@@ -3464,7 +3541,7 @@ impl ModelProvider for ReliableModelProvider {
                                 if let Some(usage) = resp.usage.clone()
                                     && !has_reliable_call_accounting()
                                 {
-                                    accumulate_usage(&mut rejected_attempt_usage, Some(&usage));
+                                    rejected_attempt_usage.record(Some(&usage));
                                 }
                                 if attempt < retry_limit {
                                     self.backoff_after_empty_completion(
@@ -3487,10 +3564,8 @@ impl ModelProvider for ReliableModelProvider {
                                 final_cause_is_semantic_empty = true;
                                 break;
                             }
-                            if let Some(usage) = rejected_attempt_usage.take()
-                                && !has_reliable_call_accounting()
-                            {
-                                combine_response_usage(&mut resp, Some(usage));
+                            if !has_reliable_call_accounting() {
+                                combine_response_usage(&mut resp, rejected_attempt_usage);
                             }
                             if attempt > 0
                                 || served_model != model
@@ -3539,22 +3614,17 @@ impl ModelProvider for ReliableModelProvider {
                             return Ok(resp);
                         }
                         Err(e) => {
-                            remember_rejected_attempt(
-                                &mut refusal_seen,
-                                &mut rejected_attempt_usage,
-                                &e,
-                            );
-                            final_cause_is_semantic_empty = false;
-                            if let Some(recovery) = terminal_recovery_disposition(&e) {
-                                let diagnostic = provider_error_diagnostic(&e);
+                            if let Some(recoverable) =
+                                record_anthropic_incomplete_usage(&e, &mut rejected_attempt_usage)
+                            {
                                 push_failure(
                                     &mut failures,
                                     attempt + 1,
-                                    self.max_retries + 1,
-                                    "terminal_completion",
-                                    Some(&diagnostic),
+                                    retry_limit + 1,
+                                    "anthropic_incomplete",
+                                    None,
                                 );
-                                if recovery == TerminalRecoveryDisposition::NoReplay {
+                                if !recoverable {
                                     return Err(reliable_terminal_error_with_cause(
                                         Some(entry.candidate_name()),
                                         failures,
@@ -3563,10 +3633,12 @@ impl ModelProvider for ReliableModelProvider {
                                         Some(e),
                                     ));
                                 }
-                                final_attempt =
-                                    Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
+                                final_cause_is_semantic_empty = false;
                                 break;
                             }
+                            remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
                                 if attempt < retry_limit {
                                     self.backoff_after_empty_completion(
@@ -3589,10 +3661,16 @@ impl ModelProvider for ReliableModelProvider {
                                 final_cause_is_semantic_empty = true;
                                 break;
                             }
+                            final_cause_is_semantic_empty = false;
                             // Context window exceeded: truncate history and retry
                             if is_context_window_exceeded(&e)
                                 && !is_non_retryable(&e)
                                 && !context_truncated
+                                && can_retry_after_context_trim(
+                                    attempt,
+                                    retry_limit,
+                                    final_cause.as_ref(),
+                                )
                             {
                                 let diagnostic = provider_error_diagnostic(&e);
                                 push_failure(
@@ -3682,15 +3760,24 @@ impl ModelProvider for ReliableModelProvider {
                                 if has_typed_non_retryable_marker(&e) {
                                     terminal_provider_keys.insert(entry.cooldown_key.clone());
                                 }
-                                final_attempt =
-                                    Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
+                                }
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
                             }
 
                             if rate_limited && self.model_providers.len() > 1 {
                                 self.cool_down_rate_limited_provider(entry, served_model, &e);
-                                final_attempt =
-                                    Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
                             }
 
@@ -3719,8 +3806,8 @@ impl ModelProvider for ReliableModelProvider {
                                 tokio::time::sleep(Duration::from_millis(wait)).await;
                                 backoff_ms = (backoff_ms.saturating_mul(2)).min(10_000);
                             }
-                            final_attempt =
-                                Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                            final_cause = Some(e);
+                            final_cause_provider = Some(entry.candidate_name().to_string());
                         }
                     }
                 }
@@ -3740,13 +3827,15 @@ impl ModelProvider for ReliableModelProvider {
             }
         }
 
-        Err(reliable_exhausted_error(
-            self.exhaustion_provider_identity(),
+        Err(provider_exhausted(reliable_terminal_error_with_cause(
+            final_cause_provider
+                .as_deref()
+                .or_else(|| self.configured_provider_identity()),
             failures,
             rejected_attempt_usage,
             final_cause_is_semantic_empty,
-            final_attempt,
-        ))
+            final_cause,
+        )))
     }
 
     async fn chat(
@@ -3773,36 +3862,82 @@ impl ModelProvider for ReliableModelProvider {
     ) -> anyhow::Result<ChatResponse> {
         mark_current_dispatch_composite();
         let models = self.model_chain(model);
+        let cap_mode = cap_recovery_current();
+        let witnessed = match cap_mode.as_ref() {
+            Some(CapRecovery::Witnessed(cursor)) => Some(cursor),
+            _ => None,
+        };
+        let cap_selection = if let Some(cursor) = witnessed {
+            let Some(CapRouteStep::Reliable {
+                owner,
+                model_slot,
+                entry_index,
+                requested,
+                current,
+                served,
+                candidate,
+                sole,
+            }) = cursor.step()
+            else {
+                return Err(cursor.mismatch());
+            };
+            if !owner.matches(&self.cap_route_owner)
+                || requested != model
+                || models
+                    .get(*model_slot)
+                    .is_none_or(|actual| actual != current)
+                || self.model_providers.get(*entry_index).is_none_or(|entry| {
+                    entry.served_model(current) != served || entry.candidate_name() != candidate
+                })
+            {
+                return Err(cursor.mismatch());
+            }
+            let still_sole =
+                cursor.sole && *sole && models.len() == 1 && self.eligible_provider_count() == 1;
+            Some((
+                (*model_slot, *entry_index),
+                still_sole,
+                cursor.has_reliable_child(),
+            ))
+        } else {
+            None
+        };
+        if cap_mode.is_some() {
+            mark_cap_walk();
+        }
         let mut failures = FailureEvents::default();
-        let mut streamed_refusal = take_stream_refusal_recovery();
+        let mut streamed_refusal = cap_mode
+            .is_none()
+            .then(take_stream_refusal_recovery)
+            .flatten();
         let mut refusal_seen = streamed_refusal.clone();
-        let mut final_cause_is_semantic_empty = stream_recovery_was_semantic_empty();
+        let mut final_cause_is_semantic_empty =
+            cap_mode.is_none() && stream_recovery_was_semantic_empty();
         let mut terminal_provider_keys = HashSet::new();
         let mut effective_messages = request.messages.to_vec();
         let mut context_truncated = false;
-        let mut rejected_attempt_usage = streamed_refusal
-            .as_ref()
-            .and_then(|refusal| refusal.usage.as_deref().cloned());
+        let mut rejected_attempt_usage = RejectedAttemptUsage {
+            legacy: streamed_refusal
+                .as_ref()
+                .and_then(|refusal| refusal.usage.as_deref().cloned()),
+            ..Default::default()
+        };
         // A streamed refusal is already a terminal typed failure for its
         // exact physical candidate. Retain it while skipping that candidate's
         // non-streaming replay; a later distinct failure deliberately
         // overwrites this cause below.
-        let mut final_attempt = streamed_refusal
+        let mut final_cause = streamed_refusal
             .as_ref()
-            .map(|refusal| FinalAttemptFailure {
-                provider: match refusal.attempted_candidate_index {
-                    Some(index) => self
-                        .model_providers
-                        .get(index)
-                        .map(|entry| entry.candidate_name().to_string()),
-                    None => refusal.attempted_candidate.clone().or_else(|| {
-                        self.model_providers
-                            .first()
-                            .map(|entry| entry.candidate_name().to_string())
-                    }),
-                },
-                cause: anyhow::Error::new(refusal.clone()),
-            });
+            .cloned()
+            .map(anyhow::Error::new)
+            .or_else(|| witnessed.map(|cursor| anyhow::Error::new(cursor.origin().1.clone())));
+        rejected_attempt_usage.includes_native_limit = final_cause
+            .as_ref()
+            .is_some_and(|cause| crate::anthropic_incomplete_from_error(cause).is_some());
+        let mut final_cause_provider = streamed_refusal
+            .as_ref()
+            .and_then(|refusal| refusal.attempted_candidate.clone())
+            .or_else(|| witnessed.map(|cursor| cursor.origin().0.to_owned()));
 
         let has_other_candidate = models.len().saturating_mul(self.eligible_provider_count()) > 1;
 
@@ -3828,13 +3963,35 @@ impl ModelProvider for ReliableModelProvider {
                         )
                 });
                 if skip_streamed_refusal {
+                    final_cause_provider = Some(entry.candidate_name().to_string());
                     streamed_refusal = None;
                     continue;
                 }
-                let Some(retry_limit) =
-                    self.effective_retry_limit(model_slot, entry_index, has_other_candidate)
-                else {
-                    continue;
+                let key = (model_slot, entry_index);
+                let mut child_mode = cap_mode.as_ref().map(|_| CapRecovery::Fresh);
+                let retry_limit = if let Some((selected, sole, delegated)) = cap_selection {
+                    if key < selected || (key == selected && !sole && !delegated) {
+                        continue;
+                    }
+                    if key == selected {
+                        let Some(cursor) = witnessed else { continue };
+                        let mut child = cursor.clone().next();
+                        child.sole = sole;
+                        child_mode = Some(CapRecovery::Witnessed(child));
+                        if delegated { 0 } else { self.max_retries }
+                    } else {
+                        self.max_retries
+                    }
+                } else if cap_mode.is_some() {
+                    self.max_retries
+                } else {
+                    let Some(limit) =
+                        self.effective_retry_limit(model_slot, entry_index, has_other_candidate)
+                    else {
+                        final_cause_provider = Some(entry.candidate_name().to_string());
+                        continue;
+                    };
+                    limit
                 };
                 if terminal_provider_keys.contains(&entry.cooldown_key) {
                     continue;
@@ -3858,24 +4015,45 @@ impl ModelProvider for ReliableModelProvider {
                         tools: request.tools,
                         thinking: request.thinking,
                     };
-                    match with_exact_dispatch_route(
-                        entry.cooldown_key.clone(),
-                        entry.served_model(current_model).to_string(),
-                        ProviderDispatch::from_ref(entry.provider()).chat_with_tool_round_policy(
-                            req,
-                            current_model,
-                            temperature,
-                            policy,
+                    let dispatch_model = if matches!(child_mode, Some(CapRecovery::Witnessed(_))) {
+                        served_model
+                    } else {
+                        current_model
+                    };
+                    let (result, actual) = cap_recovery_branch(
+                        child_mode.clone(),
+                        with_exact_dispatch_route(
+                            entry.cooldown_key.clone(),
+                            served_model.to_string(),
+                            ProviderDispatch::from_ref(entry.provider())
+                                .chat_with_tool_round_policy(
+                                    req,
+                                    dispatch_model,
+                                    temperature,
+                                    policy,
+                                ),
                         ),
                     )
-                    .await
-                    {
+                    .await;
+                    if cap_mode.is_some() && actual.is_none() {
+                        if let Err(error) = result
+                            && error.downcast_ref::<CapRouteMismatch>().is_some()
+                        {
+                            return Err(error);
+                        }
+                        break;
+                    }
+                    let actual_provider = actual.as_ref().map_or_else(
+                        || entry.candidate_name(),
+                        |attempt| attempt.provider.as_str(),
+                    );
+                    match result {
                         Ok(mut resp) => {
                             if is_empty_completion(&resp) {
                                 if let Some(usage) = resp.usage.clone()
                                     && !has_reliable_call_accounting()
                                 {
-                                    accumulate_usage(&mut rejected_attempt_usage, Some(&usage));
+                                    rejected_attempt_usage.record(Some(&usage));
                                 }
                                 if attempt < retry_limit {
                                     self.backoff_after_empty_completion(
@@ -3898,10 +4076,23 @@ impl ModelProvider for ReliableModelProvider {
                                 final_cause_is_semantic_empty = true;
                                 break;
                             }
-                            if let Some(usage) = rejected_attempt_usage.take()
-                                && !has_reliable_call_accounting()
-                            {
-                                combine_response_usage(&mut resp, Some(usage));
+                            if !has_reliable_call_accounting() {
+                                combine_response_usage(&mut resp, rejected_attempt_usage);
+                            }
+                            if let Some(actual) = actual {
+                                let diverged = cap_selection.map_or(
+                                    model_slot != 0 || entry_index != 0,
+                                    |(selected, _, _)| key != selected,
+                                );
+                                record_refusal_rescue(&refusal_seen, model, &actual.model);
+                                record_cap_accepted(
+                                    actual,
+                                    witnessed,
+                                    self.configured_provider_identity().unwrap_or_default(),
+                                    model,
+                                    diverged,
+                                );
+                                return Ok(resp);
                             }
                             if attempt > 0
                                 || served_model != model
@@ -3950,32 +4141,39 @@ impl ModelProvider for ReliableModelProvider {
                             return Ok(resp);
                         }
                         Err(e) => {
-                            remember_rejected_attempt(
-                                &mut refusal_seen,
-                                &mut rejected_attempt_usage,
-                                &e,
-                            );
-                            final_cause_is_semantic_empty = false;
-                            if let Some(recovery) = terminal_recovery_disposition(&e) {
-                                let diagnostic = provider_error_diagnostic(&e);
+                            if e.downcast_ref::<CapRouteMismatch>().is_some() {
+                                return Err(e);
+                            }
+                            if let Some(recoverable) =
+                                record_anthropic_incomplete_usage(&e, &mut rejected_attempt_usage)
+                            {
                                 push_failure(
                                     &mut failures,
                                     attempt + 1,
-                                    self.max_retries + 1,
-                                    "terminal_completion",
-                                    Some(&diagnostic),
+                                    retry_limit + 1,
+                                    "anthropic_incomplete",
+                                    None,
                                 );
-                                if recovery == TerminalRecoveryDisposition::NoReplay {
+                                if !recoverable {
                                     return Err(reliable_terminal_error_with_cause(
-                                        Some(entry.candidate_name()),
+                                        Some(actual_provider),
                                         failures,
                                         rejected_attempt_usage,
                                         false,
                                         Some(e),
                                     ));
                                 }
-                                final_attempt =
-                                    Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                                final_cause = Some(e);
+                                final_cause_provider = Some(actual_provider.to_owned());
+                                final_cause_is_semantic_empty = false;
+                                break;
+                            }
+                            remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
+                            if actual.as_ref().is_some_and(|attempt| attempt.delegated) {
+                                final_cause_is_semantic_empty =
+                                    is_semantic_empty_completion_error(&e);
+                                final_cause_provider = Some(actual_provider.to_owned());
+                                final_cause = Some(e);
                                 break;
                             }
                             if is_semantic_empty_completion_error(&e) {
@@ -4000,10 +4198,17 @@ impl ModelProvider for ReliableModelProvider {
                                 final_cause_is_semantic_empty = true;
                                 break;
                             }
+                            final_cause_is_semantic_empty = false;
                             // Context window exceeded: truncate history and retry
                             if is_context_window_exceeded(&e)
                                 && !is_non_retryable(&e)
                                 && !context_truncated
+                                && (cap_mode.is_none() || attempt < retry_limit)
+                                && can_retry_after_context_trim(
+                                    attempt,
+                                    retry_limit,
+                                    final_cause.as_ref(),
+                                )
                             {
                                 let diagnostic = provider_error_diagnostic(&e);
                                 push_failure(
@@ -4093,15 +4298,24 @@ impl ModelProvider for ReliableModelProvider {
                                 if has_typed_non_retryable_marker(&e) {
                                     terminal_provider_keys.insert(entry.cooldown_key.clone());
                                 }
-                                final_attempt =
-                                    Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                                // A quota refusal that states its reset time
+                                // keeps the provider out until then, not only
+                                // for this call.
+                                if rate_limited
+                                    && self.model_providers.len() > 1
+                                    && parse_stated_reset_ms(&e).is_some()
+                                {
+                                    self.cool_down_rate_limited_provider(entry, served_model, &e);
+                                }
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
                             }
 
                             if rate_limited && self.model_providers.len() > 1 {
                                 self.cool_down_rate_limited_provider(entry, served_model, &e);
-                                final_attempt =
-                                    Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                                final_cause = Some(e);
+                                final_cause_provider = Some(entry.candidate_name().to_string());
                                 break;
                             }
 
@@ -4130,8 +4344,8 @@ impl ModelProvider for ReliableModelProvider {
                                 tokio::time::sleep(Duration::from_millis(wait)).await;
                                 backoff_ms = (backoff_ms.saturating_mul(2)).min(10_000);
                             }
-                            final_attempt =
-                                Some(FinalAttemptFailure::new(entry.candidate_name(), e));
+                            final_cause = Some(e);
+                            final_cause_provider = Some(entry.candidate_name().to_string());
                         }
                     }
                 }
@@ -4155,13 +4369,15 @@ impl ModelProvider for ReliableModelProvider {
             }
         }
 
-        Err(reliable_exhausted_error(
-            self.exhaustion_provider_identity(),
+        Err(provider_exhausted(reliable_terminal_error_with_cause(
+            final_cause_provider
+                .as_deref()
+                .or_else(|| self.configured_provider_identity()),
             failures,
             rejected_attempt_usage,
             final_cause_is_semantic_empty,
-            final_attempt,
-        ))
+            final_cause,
+        )))
     }
 
     fn supports_streaming(&self) -> bool {
@@ -4278,6 +4494,19 @@ impl ModelProvider for ReliableModelProvider {
                 })
                 .boxed();
             let stream = stream_with_recovery_identity(stream, 0, entry_index);
+            let stream = cap_route_stream(
+                CapRouteStep::Reliable {
+                    owner: self.cap_route_owner.clone(),
+                    model_slot: 0,
+                    entry_index,
+                    requested: model.to_owned(),
+                    current: current_model,
+                    served: served_model.clone(),
+                    candidate: entry.candidate_name().to_owned(),
+                    sole: self.model_chain(model).len() == 1 && self.eligible_provider_count() == 1,
+                },
+                stream,
+            );
             let accepted_route = AcceptedRoute::new(
                 entry.cooldown_key.clone(),
                 served_model.clone(),
@@ -4769,7 +4998,6 @@ mod tests {
 
     enum RefusalThenFailureMode {
         Refusal,
-        ProviderToolRefusal,
         Failure,
     }
 
@@ -4780,24 +5008,18 @@ mod tests {
     impl RefusalThenFailureStub {
         fn outcome(&self, model: &str) -> anyhow::Result<ChatResponse> {
             match self.mode {
-                RefusalThenFailureMode::Refusal | RefusalThenFailureMode::ProviderToolRefusal => {
-                    Err(anyhow::Error::new(AnthropicRefusalError {
-                        requested_model: model.to_string(),
-                        category: Some("test-category".to_string()),
-                        usage: Some(Box::new(TokenUsage {
-                            input_tokens: Some(7),
-                            output_tokens: Some(3),
-                            cached_input_tokens: None,
-                            cache_creation_input_tokens: None,
-                        })),
-                        provider_executed_tool_activity: matches!(
-                            &self.mode,
-                            RefusalThenFailureMode::ProviderToolRefusal
-                        ),
-                        attempted_candidate: None,
-                        attempted_candidate_index: None,
-                    }))
-                }
+                RefusalThenFailureMode::Refusal => Err(anyhow::Error::new(AnthropicRefusalError {
+                    requested_model: model.to_string(),
+                    category: Some("test-category".to_string()),
+                    usage: Some(Box::new(TokenUsage {
+                        input_tokens: Some(7),
+                        output_tokens: Some(3),
+                        cached_input_tokens: None,
+                        cache_creation_input_tokens: None,
+                    })),
+                    attempted_candidate: None,
+                    attempted_candidate_index: None,
+                })),
                 RefusalThenFailureMode::Failure => {
                     anyhow::bail!("500 later provider failure")
                 }
@@ -4980,43 +5202,6 @@ mod tests {
             .await
             .expect_err("chat_with_system must report the later failure");
         assert_later_failure_keeps_refusal_usage(&error);
-    }
-
-    #[tokio::test]
-    async fn provider_tool_refusal_does_not_call_a_later_candidate() {
-        let fallback_calls = Arc::new(AtomicUsize::new(0));
-        let reliable = ReliableModelProvider::new(
-            "test",
-            vec![
-                (
-                    "primary".into(),
-                    Box::new(RefusalThenFailureStub {
-                        mode: RefusalThenFailureMode::ProviderToolRefusal,
-                    }) as Box<dyn ModelProvider>,
-                ),
-                (
-                    "fallback".into(),
-                    Box::new(MockModelProvider {
-                        calls: Arc::clone(&fallback_calls),
-                        fail_until_attempt: 0,
-                        response: "must not run",
-                        error: "unused",
-                    }) as Box<dyn ModelProvider>,
-                ),
-            ],
-            0,
-            1,
-        );
-
-        let error = reliable
-            .chat_with_system(None, "hello", "claude-primary", Some(0.0))
-            .await
-            .expect_err("provider-executed work must stop fallback");
-        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
-        assert!(
-            crate::model_refusal_from_error(&error)
-                .is_some_and(|refusal| refusal.provider_executed_tool_activity)
-        );
     }
 
     #[tokio::test]
@@ -5899,142 +6084,6 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
 
-    /// One physical result per leaf; an unexpected retry fails the fixture.
-    struct OneShotUsageOutcomeMock {
-        outcome: Mutex<Option<anyhow::Result<ChatResponse>>>,
-        calls: Arc<AtomicUsize>,
-    }
-
-    impl OneShotUsageOutcomeMock {
-        fn take_outcome(&self) -> anyhow::Result<ChatResponse> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            self.outcome
-                .lock()
-                .expect("fixture outcome lock")
-                .take()
-                .expect("a completed leaf must not be replayed")
-        }
-    }
-
-    #[async_trait]
-    impl ModelProvider for OneShotUsageOutcomeMock {
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<String> {
-            anyhow::bail!("fixture requires a structured request")
-        }
-
-        async fn chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<ChatResponse> {
-            self.take_outcome()
-        }
-
-        async fn chat_with_tools(
-            &self,
-            _messages: &[ChatMessage],
-            _tools: &[serde_json::Value],
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<ChatResponse> {
-            self.take_outcome()
-        }
-    }
-
-    impl ::zeroclaw_api::attribution::Attributable for OneShotUsageOutcomeMock {
-        fn role(&self) -> ::zeroclaw_api::attribution::Role {
-            ::zeroclaw_api::attribution::Role::Provider(
-                ::zeroclaw_api::attribution::ProviderKind::Model(
-                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
-        }
-
-        fn alias(&self) -> &str {
-            "usage-fixture"
-        }
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum RejectedUsageFixture {
-        SemanticEmpty,
-        Terminal,
-        ContextualTerminal,
-        Refusal,
-        InformationalRefusal,
-        NestedAggregate,
-    }
-
-    impl RejectedUsageFixture {
-        fn error(self) -> anyhow::Error {
-            use zeroclaw_api::model_provider::{
-                SemanticEmptyTerminalFailure, TerminalCompletionError, TerminalCompletionFailure,
-            };
-
-            let usage = TokenUsage {
-                input_tokens: Some(12),
-                output_tokens: Some(7),
-                cached_input_tokens: Some(4),
-                cache_creation_input_tokens: Some(2),
-            };
-            let terminal = || {
-                TerminalCompletionFailure::new(
-                    TerminalCompletionError::OutputTokenLimit,
-                    Some(usage.clone()),
-                )
-            };
-            match self {
-                Self::SemanticEmpty => {
-                    anyhow::Error::new(SemanticEmptyTerminalFailure::new(Some(usage)))
-                }
-                Self::Terminal => anyhow::Error::new(terminal()),
-                Self::ContextualTerminal => crate::terminal::terminal_completion_context_error(
-                    terminal(),
-                    default_terminal_policy(TerminalCompletionError::OutputTokenLimit),
-                ),
-                Self::Refusal | Self::InformationalRefusal => {
-                    let refusal = AnthropicRefusalError {
-                        requested_model: "test".to_string(),
-                        category: None,
-                        usage: Some(Box::new(usage.clone())),
-                        provider_executed_tool_activity: false,
-                        attempted_candidate: None,
-                        attempted_candidate_index: None,
-                    };
-                    if matches!(self, Self::InformationalRefusal) {
-                        crate::terminal::terminal_completion_context_error_with_source(
-                            TerminalCompletionFailure::new(
-                                TerminalCompletionError::Refusal,
-                                Some(usage),
-                            ),
-                            crate::terminal::TerminalCompletionPolicy::new(
-                                TerminalRecoveryDisposition::NextCandidate,
-                                TerminalUsageChargeability::Informational,
-                            ),
-                            refusal,
-                        )
-                    } else {
-                        anyhow::Error::new(refusal)
-                    }
-                }
-                Self::NestedAggregate => {
-                    anyhow::Error::new(ReliableRejectedCompletionUsage::with_terminal_cause(
-                        usage.clone(),
-                        FailureEvents::default(),
-                        anyhow::Error::new(terminal()),
-                    ))
-                }
-            }
-        }
-    }
-
     struct UsagePersistentEmptyMock {
         calls: Arc<AtomicUsize>,
     }
@@ -6042,30 +6091,6 @@ mod tests {
     struct ContextWindowErrorMock;
 
     struct TerminalUsageErrorMock;
-
-    /// Emits a completed provider outcome whose recovery policy must advance
-    /// to a distinct Reliable candidate rather than retry this leaf.
-    struct OutputLimitTerminalMock {
-        calls: Arc<AtomicUsize>,
-    }
-
-    /// Emits the stable public terminal failure without the private policy
-    /// context. Reliable must still apply the default terminal policy.
-    struct RawTerminalFailureMock {
-        calls: Arc<AtomicUsize>,
-    }
-
-    /// Emits a completed empty outcome that is explicitly ineligible for
-    /// retry or fallback because replay could duplicate provider-side work.
-    struct NoReplaySemanticEmptyMock {
-        calls: Arc<AtomicUsize>,
-    }
-
-    /// Emits a no-replay terminal failure after the provider reported billed
-    /// usage. Reliable must preserve that usage on its early terminal exit.
-    struct NoReplayTerminalUsageMock {
-        calls: Arc<AtomicUsize>,
-    }
 
     #[derive(Debug)]
     struct ContextWindowTypedError;
@@ -6090,65 +6115,17 @@ mod tests {
     impl std::error::Error for TerminalProviderTypedError {}
 
     fn terminal_usage_error() -> anyhow::Error {
-        anyhow::Error::new(ReliableRejectedCompletionUsage::with_terminal_cause(
-            TokenUsage {
+        anyhow::Error::new(ReliableRejectedCompletionUsage {
+            usage: TokenUsage {
                 input_tokens: Some(10),
                 output_tokens: Some(5),
                 cached_input_tokens: None,
                 cache_creation_input_tokens: None,
             },
-            FailureEvents::default(),
-            anyhow::Error::new(TerminalProviderTypedError),
-        ))
-    }
-
-    fn output_limit_terminal_error() -> anyhow::Error {
-        crate::terminal::terminal_completion_context_error(
-            zeroclaw_api::model_provider::TerminalCompletionFailure::new(
-                zeroclaw_api::model_provider::TerminalCompletionError::OutputTokenLimit,
-                None,
-            ),
-            crate::terminal::default_terminal_policy(
-                zeroclaw_api::model_provider::TerminalCompletionError::OutputTokenLimit,
-            ),
-        )
-    }
-
-    fn raw_output_limit_terminal_error() -> anyhow::Error {
-        anyhow::Error::new(
-            zeroclaw_api::model_provider::TerminalCompletionFailure::new(
-                zeroclaw_api::model_provider::TerminalCompletionError::OutputTokenLimit,
-                None,
-            ),
-        )
-    }
-
-    fn no_replay_semantic_empty_error() -> anyhow::Error {
-        anyhow::Error::new(
-            zeroclaw_api::model_provider::SemanticEmptyTerminalFailure::with_no_replay(None),
-        )
-    }
-
-    fn no_replay_terminal_usage_error() -> anyhow::Error {
-        let terminal = crate::terminal::terminal_completion_context_error(
-            zeroclaw_api::model_provider::TerminalCompletionFailure::new(
-                zeroclaw_api::model_provider::TerminalCompletionError::PausedTurn,
-                None,
-            ),
-            crate::terminal::default_terminal_policy(
-                zeroclaw_api::model_provider::TerminalCompletionError::PausedTurn,
-            ),
-        );
-        anyhow::Error::new(ReliableRejectedCompletionUsage::with_terminal_cause(
-            TokenUsage {
-                input_tokens: Some(10),
-                output_tokens: Some(5),
-                cached_input_tokens: None,
-                cache_creation_input_tokens: None,
-            },
-            FailureEvents::default(),
-            terminal,
-        ))
+            failures: FailureEvents::default(),
+            terminal_cause: Some(anyhow::Error::new(TerminalProviderTypedError)),
+            includes_native_limit: false,
+        })
     }
 
     struct ThinkOnlyThenTextMock {
@@ -6170,34 +6147,6 @@ mod tests {
             } else {
                 Ok(self.response.to_string())
             }
-        }
-    }
-
-    #[async_trait]
-    impl ModelProvider for RawTerminalFailureMock {
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<String> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(raw_output_limit_terminal_error())
-        }
-    }
-
-    impl ::zeroclaw_api::attribution::Attributable for RawTerminalFailureMock {
-        fn role(&self) -> ::zeroclaw_api::attribution::Role {
-            ::zeroclaw_api::attribution::Role::Provider(
-                ::zeroclaw_api::attribution::ProviderKind::Model(
-                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
-        }
-
-        fn alias(&self) -> &str {
-            "RawTerminalFailureMock"
         }
     }
     impl ::zeroclaw_api::attribution::Attributable for EmptyThenTextMock {
@@ -6422,183 +6371,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
-    impl ModelProvider for OutputLimitTerminalMock {
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<String> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(output_limit_terminal_error())
-        }
-
-        async fn chat_with_history(
-            &self,
-            _messages: &[ChatMessage],
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<String> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(output_limit_terminal_error())
-        }
-
-        async fn chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<ChatResponse> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(output_limit_terminal_error())
-        }
-
-        async fn chat_with_tools(
-            &self,
-            _messages: &[ChatMessage],
-            _tools: &[serde_json::Value],
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<ChatResponse> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(output_limit_terminal_error())
-        }
-    }
-
-    #[async_trait]
-    impl ModelProvider for NoReplaySemanticEmptyMock {
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<String> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(no_replay_semantic_empty_error())
-        }
-
-        async fn chat_with_history(
-            &self,
-            _messages: &[ChatMessage],
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<String> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(no_replay_semantic_empty_error())
-        }
-
-        async fn chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<ChatResponse> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(no_replay_semantic_empty_error())
-        }
-
-        async fn chat_with_tools(
-            &self,
-            _messages: &[ChatMessage],
-            _tools: &[serde_json::Value],
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<ChatResponse> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(no_replay_semantic_empty_error())
-        }
-    }
-
-    #[async_trait]
-    impl ModelProvider for NoReplayTerminalUsageMock {
-        async fn chat_with_system(
-            &self,
-            _system_prompt: Option<&str>,
-            _message: &str,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<String> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(no_replay_terminal_usage_error())
-        }
-
-        async fn chat_with_history(
-            &self,
-            _messages: &[ChatMessage],
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<String> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(no_replay_terminal_usage_error())
-        }
-
-        async fn chat(
-            &self,
-            _request: ChatRequest<'_>,
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<ChatResponse> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(no_replay_terminal_usage_error())
-        }
-
-        async fn chat_with_tools(
-            &self,
-            _messages: &[ChatMessage],
-            _tools: &[serde_json::Value],
-            _model: &str,
-            _temperature: Option<f64>,
-        ) -> anyhow::Result<ChatResponse> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            Err(no_replay_terminal_usage_error())
-        }
-    }
-
-    impl ::zeroclaw_api::attribution::Attributable for OutputLimitTerminalMock {
-        fn role(&self) -> ::zeroclaw_api::attribution::Role {
-            ::zeroclaw_api::attribution::Role::Provider(
-                ::zeroclaw_api::attribution::ProviderKind::Model(
-                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
-        }
-
-        fn alias(&self) -> &str {
-            "OutputLimitTerminalMock"
-        }
-    }
-
-    impl ::zeroclaw_api::attribution::Attributable for NoReplaySemanticEmptyMock {
-        fn role(&self) -> ::zeroclaw_api::attribution::Role {
-            ::zeroclaw_api::attribution::Role::Provider(
-                ::zeroclaw_api::attribution::ProviderKind::Model(
-                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
-        }
-
-        fn alias(&self) -> &str {
-            "NoReplaySemanticEmptyMock"
-        }
-    }
-
-    impl ::zeroclaw_api::attribution::Attributable for NoReplayTerminalUsageMock {
-        fn role(&self) -> ::zeroclaw_api::attribution::Role {
-            ::zeroclaw_api::attribution::Role::Provider(
-                ::zeroclaw_api::attribution::ProviderKind::Model(
-                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
-                ),
-            )
-        }
-
-        fn alias(&self) -> &str {
-            "NoReplayTerminalUsageMock"
-        }
-    }
-
     impl ::zeroclaw_api::attribution::Attributable for TerminalUsageErrorMock {
         fn role(&self) -> ::zeroclaw_api::attribution::Role {
             ::zeroclaw_api::attribution::Role::Provider(
@@ -6766,118 +6538,6 @@ mod tests {
         assert_eq!(usage.input_tokens, Some(20));
         assert_eq!(usage.output_tokens, Some(10));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn unscoped_typed_error_recovery_preserves_billed_usage() {
-        assert_typed_error_recovery_usage(false).await;
-    }
-
-    #[tokio::test]
-    async fn accounted_typed_error_recovery_preserves_billed_usage_separately() {
-        assert_typed_error_recovery_usage(true).await;
-    }
-
-    async fn assert_typed_error_recovery_usage(accounted: bool) {
-        for fixture in [
-            RejectedUsageFixture::SemanticEmpty,
-            RejectedUsageFixture::Terminal,
-            RejectedUsageFixture::ContextualTerminal,
-            RejectedUsageFixture::Refusal,
-            RejectedUsageFixture::InformationalRefusal,
-            RejectedUsageFixture::NestedAggregate,
-        ] {
-            for with_tools in [false, true] {
-                let primary_calls = Arc::new(AtomicUsize::new(0));
-                let fallback_calls = Arc::new(AtomicUsize::new(0));
-                let reliable = ReliableModelProvider::new(
-                    "test",
-                    vec![
-                        (
-                            "primary".into(),
-                            Box::new(OneShotUsageOutcomeMock {
-                                outcome: Mutex::new(Some(Err(fixture.error()))),
-                                calls: Arc::clone(&primary_calls),
-                            }) as Box<dyn ModelProvider>,
-                        ),
-                        (
-                            "fallback".into(),
-                            Box::new(OneShotUsageOutcomeMock {
-                                outcome: Mutex::new(Some(Ok(ChatResponse {
-                                    text: Some("recovered".to_string()),
-                                    tool_calls: Vec::new(),
-                                    usage: Some(TokenUsage {
-                                        input_tokens: Some(3),
-                                        output_tokens: Some(2),
-                                        cached_input_tokens: Some(1),
-                                        cache_creation_input_tokens: Some(1),
-                                    }),
-                                    reasoning_content: None,
-                                }))),
-                                calls: Arc::clone(&fallback_calls),
-                            }) as Box<dyn ModelProvider>,
-                        ),
-                    ],
-                    0,
-                    1,
-                );
-                let messages = [ChatMessage::user("hello")];
-                let request = ChatRequest {
-                    messages: &messages,
-                    tools: None,
-                    thinking: None,
-                };
-                let (response, rejected) = if accounted {
-                    let dispatch = ProviderDispatch::from_ref(&reliable);
-                    let result = if with_tools {
-                        dispatch
-                            .chat_with_tools_accounted(&messages, &[], "test", None)
-                            .await
-                    } else {
-                        dispatch.chat_accounted(request, "test", None).await
-                    }
-                    .expect("fallback succeeds");
-                    (result.response, result.rejected_attempt_usage)
-                } else {
-                    let response = if with_tools {
-                        reliable.chat_with_tools(&messages, &[], "test", None).await
-                    } else {
-                        reliable.chat(request, "test", None).await
-                    }
-                    .expect("fallback succeeds");
-                    (response, None)
-                };
-                let counters = |usage: &TokenUsage| {
-                    [
-                        usage.input_tokens,
-                        usage.output_tokens,
-                        usage.cached_input_tokens,
-                        usage.cache_creation_input_tokens,
-                    ]
-                };
-                let billable = !matches!(fixture, RejectedUsageFixture::InformationalRefusal);
-                let expected = if accounted || !billable {
-                    [Some(3), Some(2), Some(1), Some(1)]
-                } else {
-                    [Some(15), Some(9), Some(5), Some(3)]
-                };
-                assert_eq!(response.text.as_deref(), Some("recovered"));
-                assert_eq!(
-                    response.usage.as_ref().map(counters),
-                    Some(expected),
-                    "{fixture:?}, accounted={accounted}, tools={with_tools}"
-                );
-                let expected_rejected =
-                    (accounted && billable).then_some([Some(12), Some(7), Some(4), Some(2)]);
-                assert_eq!(
-                    rejected.as_ref().map(counters),
-                    expected_rejected,
-                    "{fixture:?}, accounted={accounted}, tools={with_tools}"
-                );
-                assert_eq!(primary_calls.load(Ordering::SeqCst), 1);
-                assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
-            }
-        }
     }
 
     #[tokio::test]
@@ -7324,529 +6984,6 @@ mod tests {
             outcome.result.map(|response| response.response),
             outcome.accounting,
         );
-    }
-
-    #[test]
-    fn direct_terminal_usage_respects_contextual_chargeability() {
-        use crate::terminal::{
-            TerminalCompletionPolicy, TerminalRecoveryDisposition, TerminalUsageChargeability,
-            terminal_completion_context_error,
-        };
-        use zeroclaw_api::model_provider::{TerminalCompletionError, TerminalCompletionFailure};
-
-        let usage = TokenUsage {
-            input_tokens: Some(10),
-            output_tokens: Some(5),
-            cached_input_tokens: None,
-            cache_creation_input_tokens: None,
-        };
-        let billable = anyhow::Error::new(TerminalCompletionFailure::new(
-            TerminalCompletionError::OutputTokenLimit,
-            Some(usage.clone()),
-        ));
-        let observed = terminal_error_usage(&billable).expect("direct usage must be preserved");
-        assert_eq!(observed.input_tokens, usage.input_tokens);
-        assert_eq!(observed.output_tokens, usage.output_tokens);
-        assert_eq!(observed.cached_input_tokens, usage.cached_input_tokens);
-
-        // A direct refusal does not carry Reliable's aggregate wrapper. Its
-        // provider-reported usage still belongs to the dispatch accounting
-        // boundary unless an explicit contextual policy makes it informational.
-        let bare_refusal = anyhow::Error::new(AnthropicRefusalError {
-            requested_model: "claude-primary".to_string(),
-            category: None,
-            usage: Some(Box::new(usage.clone())),
-            provider_executed_tool_activity: false,
-            attempted_candidate: None,
-            attempted_candidate_index: None,
-        });
-        let observed = terminal_error_usage(&bare_refusal)
-            .expect("a direct billable refusal must preserve observed usage");
-        assert_eq!(observed.input_tokens, usage.input_tokens);
-        assert_eq!(observed.output_tokens, usage.output_tokens);
-
-        let informational = terminal_completion_context_error(
-            TerminalCompletionFailure::new(TerminalCompletionError::Refusal, Some(usage)),
-            TerminalCompletionPolicy::new(
-                TerminalRecoveryDisposition::NextCandidate,
-                TerminalUsageChargeability::Informational,
-            ),
-        );
-        assert!(terminal_error_usage(&informational).is_none());
-    }
-
-    #[test]
-    fn informational_refusal_does_not_enter_rejected_usage_aggregation() {
-        use crate::terminal::{
-            TerminalCompletionPolicy, TerminalRecoveryDisposition, TerminalUsageChargeability,
-            terminal_completion_context_error_with_source,
-        };
-        use zeroclaw_api::model_provider::{TerminalCompletionError, TerminalCompletionFailure};
-
-        let refusal = AnthropicRefusalError {
-            requested_model: "claude-primary".to_string(),
-            category: None,
-            usage: Some(Box::new(TokenUsage {
-                input_tokens: Some(10),
-                output_tokens: Some(0),
-                cached_input_tokens: None,
-                cache_creation_input_tokens: None,
-            })),
-            provider_executed_tool_activity: false,
-            attempted_candidate: None,
-            attempted_candidate_index: None,
-        };
-        let error = terminal_completion_context_error_with_source(
-            TerminalCompletionFailure::new(
-                TerminalCompletionError::Refusal,
-                refusal.usage.as_deref().cloned(),
-            ),
-            TerminalCompletionPolicy::new(
-                TerminalRecoveryDisposition::NextCandidate,
-                TerminalUsageChargeability::Informational,
-            ),
-            refusal,
-        );
-        assert!(
-            terminal_error_usage(&error).is_none(),
-            "an informational contextual refusal must not fall through to its retained source"
-        );
-        let mut refusal_seen = None;
-        let mut rejected_usage = None;
-        remember_rejected_attempt(&mut refusal_seen, &mut rejected_usage, &error);
-
-        assert!(
-            refusal_seen.is_some(),
-            "fallback messaging keeps the refusal"
-        );
-        assert!(
-            rejected_usage.is_none(),
-            "informational refusal usage must not enter rejected-attempt accounting"
-        );
-    }
-
-    fn reliable_with_output_limit_primary()
-    -> (ReliableModelProvider, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-        let primary_calls = Arc::new(AtomicUsize::new(0));
-        let fallback_calls = Arc::new(AtomicUsize::new(0));
-        let reliable = ReliableModelProvider::new(
-            "test",
-            vec![
-                (
-                    "primary".into(),
-                    Box::new(OutputLimitTerminalMock {
-                        calls: Arc::clone(&primary_calls),
-                    }) as Box<dyn ModelProvider>,
-                ),
-                (
-                    "fallback".into(),
-                    Box::new(MockModelProvider {
-                        calls: Arc::clone(&fallback_calls),
-                        fail_until_attempt: 0,
-                        response: "recovered",
-                        error: "unused",
-                    }) as Box<dyn ModelProvider>,
-                ),
-            ],
-            2,
-            1,
-        );
-        (reliable, primary_calls, fallback_calls)
-    }
-
-    fn reliable_with_raw_output_limit_primary()
-    -> (ReliableModelProvider, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-        let primary_calls = Arc::new(AtomicUsize::new(0));
-        let fallback_calls = Arc::new(AtomicUsize::new(0));
-        let reliable = ReliableModelProvider::new(
-            "test",
-            vec![
-                (
-                    "primary".into(),
-                    Box::new(RawTerminalFailureMock {
-                        calls: Arc::clone(&primary_calls),
-                    }) as Box<dyn ModelProvider>,
-                ),
-                (
-                    "fallback".into(),
-                    Box::new(MockModelProvider {
-                        calls: Arc::clone(&fallback_calls),
-                        fail_until_attempt: 0,
-                        response: "recovered",
-                        error: "unused",
-                    }) as Box<dyn ModelProvider>,
-                ),
-            ],
-            2,
-            1,
-        );
-        (reliable, primary_calls, fallback_calls)
-    }
-
-    fn assert_terminal_fallback_calls(primary: &AtomicUsize, fallback: &AtomicUsize) {
-        assert_eq!(
-            primary.load(Ordering::SeqCst),
-            1,
-            "a typed output-limit outcome must not retry the failed candidate"
-        );
-        assert_eq!(
-            fallback.load(Ordering::SeqCst),
-            1,
-            "the next configured candidate receives the one recovery call"
-        );
-    }
-
-    fn reliable_with_no_replay_semantic_empty_primary()
-    -> (ReliableModelProvider, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-        let primary_calls = Arc::new(AtomicUsize::new(0));
-        let fallback_calls = Arc::new(AtomicUsize::new(0));
-        let reliable = ReliableModelProvider::new(
-            "test",
-            vec![
-                (
-                    "primary".into(),
-                    Box::new(NoReplaySemanticEmptyMock {
-                        calls: Arc::clone(&primary_calls),
-                    }) as Box<dyn ModelProvider>,
-                ),
-                (
-                    "fallback".into(),
-                    Box::new(MockModelProvider {
-                        calls: Arc::clone(&fallback_calls),
-                        fail_until_attempt: 0,
-                        response: "must-not-run",
-                        error: "unused",
-                    }) as Box<dyn ModelProvider>,
-                ),
-            ],
-            2,
-            1,
-        );
-        (reliable, primary_calls, fallback_calls)
-    }
-
-    fn reliable_with_no_replay_terminal_usage_primary()
-    -> (ReliableModelProvider, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-        let primary_calls = Arc::new(AtomicUsize::new(0));
-        let fallback_calls = Arc::new(AtomicUsize::new(0));
-        let reliable = ReliableModelProvider::new(
-            "test",
-            vec![
-                (
-                    "primary".into(),
-                    Box::new(NoReplayTerminalUsageMock {
-                        calls: Arc::clone(&primary_calls),
-                    }) as Box<dyn ModelProvider>,
-                ),
-                (
-                    "fallback".into(),
-                    Box::new(MockModelProvider {
-                        calls: Arc::clone(&fallback_calls),
-                        fail_until_attempt: 0,
-                        response: "must-not-run",
-                        error: "unused",
-                    }) as Box<dyn ModelProvider>,
-                ),
-            ],
-            2,
-            1,
-        );
-        (reliable, primary_calls, fallback_calls)
-    }
-
-    fn assert_no_replay_semantic_empty(
-        error: &anyhow::Error,
-        primary: &AtomicUsize,
-        fallback: &AtomicUsize,
-    ) {
-        assert!(
-            zeroclaw_api::model_provider::semantic_empty_terminal_failure(error).is_some(),
-            "the non-replayable semantic-empty cause must remain typed: {error:#}"
-        );
-        assert_eq!(
-            primary.load(Ordering::SeqCst),
-            1,
-            "a completed non-replayable request must not retry its selected candidate"
-        );
-        assert_eq!(
-            fallback.load(Ordering::SeqCst),
-            0,
-            "a completed non-replayable request must not advance to a fallback candidate"
-        );
-    }
-
-    fn assert_no_replay_terminal_usage(
-        error: &anyhow::Error,
-        primary: &AtomicUsize,
-        fallback: &AtomicUsize,
-    ) {
-        assert_rejected_usage_survives(error);
-        assert_eq!(
-            zeroclaw_api::model_provider::terminal_completion_error(error),
-            Some(zeroclaw_api::model_provider::TerminalCompletionError::PausedTurn),
-            "the terminal cause must survive the rejected-usage wrapper: {error:#}"
-        );
-        assert_eq!(
-            primary.load(Ordering::SeqCst),
-            1,
-            "a completed no-replay request must not retry its selected candidate"
-        );
-        assert_eq!(
-            fallback.load(Ordering::SeqCst),
-            0,
-            "a completed no-replay request must not advance to a fallback candidate"
-        );
-    }
-
-    #[test]
-    fn terminal_recovery_disposition_preserves_no_replay_policy() {
-        let error = crate::terminal::terminal_completion_context_error(
-            zeroclaw_api::model_provider::TerminalCompletionFailure::new(
-                zeroclaw_api::model_provider::TerminalCompletionError::PausedTurn,
-                None,
-            ),
-            crate::terminal::default_terminal_policy(
-                zeroclaw_api::model_provider::TerminalCompletionError::PausedTurn,
-            ),
-        );
-
-        assert_eq!(
-            terminal_recovery_disposition(&error),
-            Some(TerminalRecoveryDisposition::NoReplay)
-        );
-    }
-
-    #[test]
-    fn terminal_recovery_disposition_uses_default_for_raw_terminal_reason() {
-        let error = anyhow::Error::new(
-            zeroclaw_api::model_provider::TerminalCompletionError::OutputTokenLimit,
-        );
-
-        assert_eq!(
-            terminal_recovery_disposition(&error),
-            Some(TerminalRecoveryDisposition::NextCandidate)
-        );
-    }
-
-    #[test]
-    fn provider_tool_refusal_never_advances_to_a_fallback_candidate() {
-        let error = anyhow::Error::new(AnthropicRefusalError {
-            requested_model: "claude-primary".to_string(),
-            category: None,
-            usage: None,
-            provider_executed_tool_activity: true,
-            attempted_candidate: None,
-            attempted_candidate_index: None,
-        });
-
-        assert_eq!(
-            terminal_recovery_disposition(&error),
-            Some(TerminalRecoveryDisposition::NoReplay)
-        );
-    }
-
-    #[tokio::test]
-    async fn chat_with_system_terminal_next_candidate_skips_primary_retries() {
-        let (reliable, primary, fallback) = reliable_with_output_limit_primary();
-
-        let response = reliable
-            .chat_with_system(None, "hello", "test", Some(0.0))
-            .await
-            .expect("a later candidate must recover the terminal outcome");
-
-        assert_eq!(response, "recovered");
-        assert_terminal_fallback_calls(&primary, &fallback);
-    }
-
-    #[tokio::test]
-    async fn chat_with_history_terminal_next_candidate_skips_primary_retries() {
-        let (reliable, primary, fallback) = reliable_with_output_limit_primary();
-        let messages = vec![ChatMessage::user("hello")];
-
-        let response = reliable
-            .chat_with_history(&messages, "test", Some(0.0))
-            .await
-            .expect("a later candidate must recover the terminal outcome");
-
-        assert_eq!(response, "recovered");
-        assert_terminal_fallback_calls(&primary, &fallback);
-    }
-
-    #[tokio::test]
-    async fn chat_terminal_next_candidate_skips_primary_retries() {
-        let (reliable, primary, fallback) = reliable_with_output_limit_primary();
-        let messages = vec![ChatMessage::user("hello")];
-
-        let response = reliable
-            .chat(
-                ChatRequest {
-                    messages: &messages,
-                    tools: None,
-                    thinking: None,
-                },
-                "test",
-                Some(0.0),
-            )
-            .await
-            .expect("a later candidate must recover the terminal outcome");
-
-        assert_eq!(response.text.as_deref(), Some("recovered"));
-        assert_terminal_fallback_calls(&primary, &fallback);
-    }
-
-    #[tokio::test]
-    async fn chat_with_tools_terminal_next_candidate_skips_primary_retries() {
-        let (reliable, primary, fallback) = reliable_with_output_limit_primary();
-        let messages = vec![ChatMessage::user("hello")];
-
-        let response = reliable
-            .chat_with_tools(&messages, &[], "test", Some(0.0))
-            .await
-            .expect("a later candidate must recover the terminal outcome");
-
-        assert_eq!(response.text.as_deref(), Some("recovered"));
-        assert_terminal_fallback_calls(&primary, &fallback);
-    }
-
-    #[tokio::test]
-    async fn raw_terminal_failure_uses_default_policy_in_every_chat_entrypoint() {
-        let messages = vec![ChatMessage::user("hello")];
-
-        let (reliable, primary, fallback) = reliable_with_raw_output_limit_primary();
-        assert_eq!(
-            reliable
-                .chat_with_system(None, "hello", "test", Some(0.0))
-                .await
-                .expect("raw terminal failure must advance"),
-            "recovered"
-        );
-        assert_terminal_fallback_calls(&primary, &fallback);
-
-        let (reliable, primary, fallback) = reliable_with_raw_output_limit_primary();
-        assert_eq!(
-            reliable
-                .chat_with_history(&messages, "test", Some(0.0))
-                .await
-                .expect("raw terminal failure must advance"),
-            "recovered"
-        );
-        assert_terminal_fallback_calls(&primary, &fallback);
-
-        let (reliable, primary, fallback) = reliable_with_raw_output_limit_primary();
-        assert_eq!(
-            reliable
-                .chat(
-                    ChatRequest {
-                        messages: &messages,
-                        tools: None,
-                        thinking: None,
-                    },
-                    "test",
-                    Some(0.0),
-                )
-                .await
-                .expect("raw terminal failure must advance")
-                .text
-                .as_deref(),
-            Some("recovered")
-        );
-        assert_terminal_fallback_calls(&primary, &fallback);
-
-        let (reliable, primary, fallback) = reliable_with_raw_output_limit_primary();
-        assert_eq!(
-            reliable
-                .chat_with_tools(&messages, &[], "test", Some(0.0))
-                .await
-                .expect("raw terminal failure must advance")
-                .text
-                .as_deref(),
-            Some("recovered")
-        );
-        assert_terminal_fallback_calls(&primary, &fallback);
-    }
-
-    #[tokio::test]
-    async fn every_reliable_chat_entrypoint_returns_non_replayable_semantic_empty() {
-        let messages = vec![ChatMessage::user("hello")];
-        let tools = vec![serde_json::json!({"name": "noop"})];
-
-        let (reliable, primary, fallback) = reliable_with_no_replay_semantic_empty_primary();
-        let error = reliable
-            .chat_with_system(None, "hello", "test", Some(0.0))
-            .await
-            .expect_err("non-replayable semantic emptiness must fail chat_with_system");
-        assert_no_replay_semantic_empty(&error, &primary, &fallback);
-
-        let (reliable, primary, fallback) = reliable_with_no_replay_semantic_empty_primary();
-        let error = reliable
-            .chat_with_history(&messages, "test", Some(0.0))
-            .await
-            .expect_err("non-replayable semantic emptiness must fail chat_with_history");
-        assert_no_replay_semantic_empty(&error, &primary, &fallback);
-
-        let (reliable, primary, fallback) = reliable_with_no_replay_semantic_empty_primary();
-        let error = reliable
-            .chat(
-                ChatRequest {
-                    messages: &messages,
-                    tools: None,
-                    thinking: None,
-                },
-                "test",
-                Some(0.0),
-            )
-            .await
-            .expect_err("non-replayable semantic emptiness must fail chat");
-        assert_no_replay_semantic_empty(&error, &primary, &fallback);
-
-        let (reliable, primary, fallback) = reliable_with_no_replay_semantic_empty_primary();
-        let error = reliable
-            .chat_with_tools(&messages, &tools, "test", Some(0.0))
-            .await
-            .expect_err("non-replayable semantic emptiness must fail chat_with_tools");
-        assert_no_replay_semantic_empty(&error, &primary, &fallback);
-    }
-
-    #[tokio::test]
-    async fn every_reliable_chat_entrypoint_preserves_usage_for_no_replay_terminal_error() {
-        let messages = vec![ChatMessage::user("hello")];
-        let tools = vec![serde_json::json!({"name": "noop"})];
-
-        let (reliable, primary, fallback) = reliable_with_no_replay_terminal_usage_primary();
-        let error = reliable
-            .chat_with_system(None, "hello", "test", Some(0.0))
-            .await
-            .expect_err("no-replay terminal failure must fail chat_with_system");
-        assert_no_replay_terminal_usage(&error, &primary, &fallback);
-
-        let (reliable, primary, fallback) = reliable_with_no_replay_terminal_usage_primary();
-        let error = reliable
-            .chat_with_history(&messages, "test", Some(0.0))
-            .await
-            .expect_err("no-replay terminal failure must fail chat_with_history");
-        assert_no_replay_terminal_usage(&error, &primary, &fallback);
-
-        let (reliable, primary, fallback) = reliable_with_no_replay_terminal_usage_primary();
-        let error = reliable
-            .chat(
-                ChatRequest {
-                    messages: &messages,
-                    tools: None,
-                    thinking: None,
-                },
-                "test",
-                Some(0.0),
-            )
-            .await
-            .expect_err("no-replay terminal failure must fail chat");
-        assert_no_replay_terminal_usage(&error, &primary, &fallback);
-
-        let (reliable, primary, fallback) = reliable_with_no_replay_terminal_usage_primary();
-        let error = reliable
-            .chat_with_tools(&messages, &tools, "test", Some(0.0))
-            .await
-            .expect_err("no-replay terminal failure must fail chat_with_tools");
-        assert_no_replay_terminal_usage(&error, &primary, &fallback);
     }
 
     #[tokio::test]
@@ -8488,86 +7625,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_string_entrypoints_fall_back_after_marker_only_text() {
-        let system_primary_calls = Arc::new(AtomicUsize::new(0));
-        let system_fallback_calls = Arc::new(AtomicUsize::new(0));
-        let system_provider = ReliableModelProvider::new(
-            "test",
-            vec![
-                (
-                    "primary".into(),
-                    Box::new(MockModelProvider {
-                        calls: Arc::clone(&system_primary_calls),
-                        fail_until_attempt: 0,
-                        response: "<think>internal reasoning</think><eom>",
-                        error: "unused",
-                    }),
-                ),
-                (
-                    "fallback".into(),
-                    Box::new(MockModelProvider {
-                        calls: Arc::clone(&system_fallback_calls),
-                        fail_until_attempt: 0,
-                        response: "from fallback",
-                        error: "unused",
-                    }),
-                ),
-            ],
-            0,
-            1,
-        );
-
-        assert_eq!(
-            system_provider
-                .chat_with_system(None, "hello", "test", Some(0.0))
-                .await
-                .expect("marker-only text must advance to provider fallback"),
-            "from fallback"
-        );
-        assert_eq!(system_primary_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(system_fallback_calls.load(Ordering::SeqCst), 1);
-
-        let history_primary_calls = Arc::new(AtomicUsize::new(0));
-        let history_fallback_calls = Arc::new(AtomicUsize::new(0));
-        let history_provider = ReliableModelProvider::new(
-            "test",
-            vec![
-                (
-                    "primary".into(),
-                    Box::new(MockModelProvider {
-                        calls: Arc::clone(&history_primary_calls),
-                        fail_until_attempt: 0,
-                        response: "<|eom|>",
-                        error: "unused",
-                    }),
-                ),
-                (
-                    "fallback".into(),
-                    Box::new(MockModelProvider {
-                        calls: Arc::clone(&history_fallback_calls),
-                        fail_until_attempt: 0,
-                        response: "from fallback",
-                        error: "unused",
-                    }),
-                ),
-            ],
-            0,
-            1,
-        );
-        let messages = vec![ChatMessage::user("hello")];
-
-        assert_eq!(
-            history_provider
-                .chat_with_history(&messages, "test", Some(0.0))
-                .await
-                .expect("marker-only text must advance to provider fallback"),
-            "from fallback"
-        );
-        assert_eq!(history_primary_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(history_fallback_calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
     async fn chat_with_system_retries_empty_string_then_succeeds() {
         let calls = Arc::new(AtomicUsize::new(0));
         let model_provider = ReliableModelProvider::new(
@@ -8731,147 +7788,6 @@ mod tests {
             .await
             .expect_err("the later provider failure must fail chat_with_system");
         assert_later_provider_failure_supersedes_semantic_empty(&error);
-    }
-
-    #[tokio::test]
-    async fn every_reliable_chat_entrypoint_binds_terminal_cause_to_its_provider() {
-        let messages = vec![ChatMessage::user("hello")];
-        for entrypoint in 0..4 {
-            let ordinary_calls = Arc::new(AtomicUsize::new(0));
-            let terminal_calls = Arc::new(AtomicUsize::new(0));
-            let reliable = ReliableModelProvider::new(
-                "test",
-                vec![
-                    (
-                        "earlier".into(),
-                        Box::new(MockModelProvider {
-                            calls: Arc::clone(&ordinary_calls),
-                            fail_until_attempt: usize::MAX,
-                            response: "never",
-                            error: "401 Unauthorized",
-                        }) as Box<dyn ModelProvider>,
-                    ),
-                    (
-                        "terminal".into(),
-                        Box::new(RawTerminalFailureMock {
-                            calls: Arc::clone(&terminal_calls),
-                        }) as Box<dyn ModelProvider>,
-                    ),
-                ],
-                0,
-                1,
-            );
-            let error = match entrypoint {
-                0 => reliable
-                    .chat_with_system(None, "hello", "test", None)
-                    .await
-                    .unwrap_err(),
-                1 => reliable
-                    .chat_with_history(&messages, "test", None)
-                    .await
-                    .unwrap_err(),
-                2 => reliable
-                    .chat_with_tools(&messages, &[], "test", None)
-                    .await
-                    .unwrap_err(),
-                _ => reliable
-                    .chat(
-                        ChatRequest {
-                            messages: &messages,
-                            tools: None,
-                            thinking: None,
-                        },
-                        "test",
-                        None,
-                    )
-                    .await
-                    .unwrap_err(),
-            };
-            assert_eq!(
-                zeroclaw_api::model_provider::terminal_completion_error(&error),
-                Some(zeroclaw_api::model_provider::TerminalCompletionError::OutputTokenLimit)
-            );
-            let failure = error
-                .chain()
-                .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
-                .expect("exhaustion must retain final attempt provenance");
-            assert_eq!(
-                failure.provider(),
-                Some("terminal"),
-                "entrypoint {entrypoint}: {error:#}"
-            );
-            assert_eq!(ordinary_calls.load(Ordering::SeqCst), 1);
-            assert_eq!(terminal_calls.load(Ordering::SeqCst), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn skipped_stream_candidates_preserve_failure_provider() {
-        let messages = vec![ChatMessage::user("hello")];
-        for use_tools in [false, true] {
-            let calls = Arc::new(AtomicUsize::new(0));
-            let reliable = ReliableModelProvider::new_with_entries(
-                "test",
-                ["earlier", "stream-failed", "cooling"]
-                    .into_iter()
-                    .map(|name| {
-                        ReliableModelProviderEntry::new(
-                            name,
-                            name,
-                            Box::new(MockModelProvider {
-                                calls: Arc::clone(&calls),
-                                fail_until_attempt: 0,
-                                response: "must not run",
-                                error: "unused",
-                            }),
-                        )
-                    })
-                    .collect(),
-                0,
-                1,
-            );
-            for name in ["earlier", "cooling"] {
-                reliable
-                    .rate_limit_cooldowns
-                    .lock()
-                    .unwrap()
-                    .insert(name.into(), Instant::now() + Duration::from_secs(60));
-            }
-            scope_reliable_call_accounting(async {
-                activate_stream_recovery_after_first_poll(0, 1);
-                record_stream_recovery_failure(&anyhow::Error::msg("401 Unauthorized"));
-                let error = if use_tools {
-                    reliable
-                        .chat_with_tools(&messages, &[], "test", None)
-                        .await
-                        .unwrap_err()
-                } else {
-                    reliable
-                        .chat(
-                            ChatRequest {
-                                messages: &messages,
-                                tools: None,
-                                thinking: None,
-                            },
-                            "test",
-                            None,
-                        )
-                        .await
-                        .unwrap_err()
-                };
-                let failure = error
-                    .chain()
-                    .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
-                    .expect("stream diagnostic must survive exhaustion without new attempts");
-                assert_eq!(failure.provider(), Some("stream-failed"));
-                assert_eq!(
-                    failure.kind(),
-                    ReliableProviderTerminalFailureKind::Authentication
-                );
-            })
-            .await;
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
-        }
     }
 
     fn assert_later_provider_failure_supersedes_semantic_empty(error: &anyhow::Error) {
@@ -9191,6 +8107,21 @@ mod tests {
     }
 
     #[test]
+    fn an_unsigned_thinking_rejection_is_not_retried() {
+        // The same history fails the same way on every attempt, streamed or not.
+        let message = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.0.thinking.signature: Field required"}}"#;
+        assert!(is_non_retryable(&anyhow::Error::msg(format!(
+            "Anthropic API error (400 Bad Request): {message}"
+        ))));
+        assert!(is_non_retryable(&anyhow::Error::new(
+            StreamError::HttpStatus {
+                status: 400,
+                message: message.to_string(),
+            }
+        )));
+    }
+
+    #[test]
     fn non_retryable_detects_common_patterns() {
         assert!(is_non_retryable(&anyhow::Error::msg("400 Bad Request")));
         assert!(is_non_retryable(&anyhow::Error::msg("401 Unauthorized")));
@@ -9273,7 +8204,6 @@ mod tests {
             requested_model: "test-model".to_string(),
             category: None,
             usage: None,
-            provider_executed_tool_activity: false,
             attempted_candidate: None,
             attempted_candidate_index: None,
         });
@@ -9871,7 +8801,7 @@ mod tests {
         let error = reliable_terminal_error_with_cause(
             Some("custom.truefoundry"),
             failures,
-            None,
+            RejectedAttemptUsage::default(),
             false,
             Some(anyhow::Error::msg(
                 "error sending request for url (http://127.0.0.1:11434/v1/chat/completions): \
@@ -9908,12 +8838,14 @@ mod tests {
         let error = reliable_terminal_error_with_cause(
             None,
             failures,
-            Some(TokenUsage {
-                input_tokens: Some(10),
-                output_tokens: Some(5),
-                cached_input_tokens: None,
-                cache_creation_input_tokens: None,
-            }),
+            RejectedAttemptUsage {
+                legacy: Some(TokenUsage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(5),
+                    ..TokenUsage::default()
+                }),
+                ..RejectedAttemptUsage::default()
+            },
             false,
             Some(anyhow::Error::msg(
                 "compatible API error (503 Service Unavailable)",
@@ -10837,6 +9769,157 @@ mod tests {
             !model_provider.provider_cooldown_active("primary"),
             "zero-length cooldown should expire and be removed on read"
         );
+    }
+
+    /// The 429 body OpenAI Codex returns when a subscription seat's rolling
+    /// window is used up, as the shared `api_error` renders it.
+    const CODEX_USAGE_LIMIT_429: &str = "OpenAI Codex API error (429 Too Many Requests): {\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"The usage limit has been reached\",\"plan_type\":\"team\",\"limit_window_minutes\":300,\"resets_in_seconds\":7144}}";
+
+    #[test]
+    fn stated_reset_is_read_from_the_quota_body() {
+        let codex = anyhow::Error::msg(CODEX_USAGE_LIMIT_429);
+        assert_eq!(parse_stated_reset_ms(&codex), Some(7_144_000));
+
+        let in_ten_minutes = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600;
+        let at = anyhow::Error::msg(format!(
+            "429 Too Many Requests: {{\"error\":{{\"resets_at\":{in_ten_minutes}}}}}"
+        ));
+        let ms = parse_stated_reset_ms(&at).unwrap();
+        assert!((595_000..=600_000).contains(&ms), "{ms}");
+
+        let plain = anyhow::Error::msg("429 Too Many Requests, Retry-After: 30");
+        assert_eq!(parse_stated_reset_ms(&plain), None);
+
+        let due_now = anyhow::Error::msg("429: {\"resets_in_seconds\":0}");
+        assert_eq!(parse_stated_reset_ms(&due_now), None);
+        let in_the_past = anyhow::Error::msg("429: {\"resets_at\":1000}");
+        assert_eq!(parse_stated_reset_ms(&in_the_past), None);
+    }
+
+    #[test]
+    fn a_stated_reset_sets_a_long_bounded_cooldown() {
+        let model_provider = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "primary".into(),
+                Box::new(MockModelProvider {
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    fail_until_attempt: 0,
+                    response: "ok",
+                    error: "boom",
+                }),
+            )],
+            0,
+            1,
+        );
+
+        let codex = anyhow::Error::msg(CODEX_USAGE_LIMIT_429);
+        assert_eq!(
+            model_provider.set_rate_limit_cooldown("primary", &codex),
+            Duration::from_secs(7144)
+        );
+
+        let days = anyhow::Error::msg("429: {\"resets_in_seconds\":999999}");
+        assert_eq!(
+            model_provider.set_rate_limit_cooldown("primary", &days),
+            ReliableModelProvider::STATED_RESET_COOLDOWN_CAP
+        );
+
+        // A reset already in the past leaves Retry-After in charge.
+        let stale = anyhow::Error::msg("429: {\"resets_at\":1000}, Retry-After: 30");
+        assert_eq!(
+            model_provider.set_rate_limit_cooldown("primary", &stale),
+            Duration::from_secs(30)
+        );
+
+        // Retry-After keeps its own, shorter cap.
+        let retry_after = anyhow::Error::msg("429 Too Many Requests, Retry-After: 600");
+        assert_eq!(
+            model_provider.set_rate_limit_cooldown("primary", &retry_after),
+            Duration::from_secs(60)
+        );
+    }
+
+    /// Two calls through a primary that keeps refusing with `error` and a
+    /// working fallback; returns how often the primary was tried.
+    async fn primary_calls_over_two_turns(error: &'static str) -> (usize, bool) {
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let model_provider = ReliableModelProvider::new(
+            "test",
+            vec![
+                (
+                    "primary".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::clone(&primary_calls),
+                        fail_until_attempt: usize::MAX,
+                        response: "never",
+                        error,
+                    }),
+                ),
+                (
+                    "fallback".into(),
+                    Box::new(MockModelProvider {
+                        calls: Arc::new(AtomicUsize::new(0)),
+                        fail_until_attempt: 0,
+                        response: "from fallback",
+                        error: "fallback down",
+                    }),
+                ),
+            ],
+            2,
+            1,
+        );
+        for _ in 0..2 {
+            let reply = model_provider
+                .simple_chat("hello", "test", Some(0.0))
+                .await
+                .unwrap();
+            assert_eq!(reply, "from fallback");
+        }
+        (
+            primary_calls.load(Ordering::SeqCst),
+            model_provider.provider_cooldown_active("primary"),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_seat_is_skipped_until_its_stated_reset() {
+        // Retryable classification (the type string alone): the cooldown now
+        // lasts until the stated reset instead of ten seconds, so the second
+        // turn goes straight to the fallback.
+        let (calls, cooling) = primary_calls_over_two_turns(CODEX_USAGE_LIMIT_429).await;
+        assert_eq!(
+            calls, 1,
+            "the second turn must not re-try the exhausted seat"
+        );
+        assert!(cooling);
+    }
+
+    #[tokio::test]
+    async fn a_business_quota_refusal_with_a_stated_reset_is_skipped_until_then() {
+        // Non-retryable classification (business-quota wording): it already
+        // moved on at once; with a stated reset it now also stays out.
+        let (calls, cooling) = primary_calls_over_two_turns(
+            "API error (429 Too Many Requests): {\"error\":{\"type\":\"insufficient_quota\",\"resets_in_seconds\":600}}",
+        )
+        .await;
+        assert_eq!(calls, 1);
+        assert!(cooling);
+    }
+
+    #[tokio::test]
+    async fn a_business_quota_refusal_without_a_reset_is_still_tried_each_turn() {
+        // Unchanged: no stated reset, no cooldown; one attempt per turn.
+        let (calls, cooling) = primary_calls_over_two_turns(
+            "API error (429 Too Many Requests): {\"error\":{\"type\":\"insufficient_quota\"}}",
+        )
+        .await;
+        assert_eq!(calls, 2);
+        assert!(!cooling);
     }
 
     #[tokio::test]
@@ -12020,6 +11103,430 @@ mod tests {
         }
     }
 
+    enum NativeLimitFixtureReply {
+        Limit,
+        Completion(Option<&'static str>),
+        Failure,
+    }
+
+    struct NativeLimitFixture {
+        reply: NativeLimitFixtureReply,
+        usage: TokenUsage,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for NativeLimitFixture {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok(self.reply()?.text.unwrap_or_default())
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.reply()
+        }
+
+        async fn chat_with_tools(
+            &self,
+            _messages: &[ChatMessage],
+            _tools: &[serde_json::Value],
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<ChatResponse> {
+            self.reply()
+        }
+    }
+
+    impl NativeLimitFixture {
+        fn reply(&self) -> anyhow::Result<ChatResponse> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let text = match self.reply {
+                NativeLimitFixtureReply::Limit => {
+                    return Err(AnthropicIncompleteError::new(
+                        zeroclaw_api::model_provider::AnthropicIncompleteReason::OutputLimit,
+                        Some(self.usage.clone()),
+                        true,
+                        None,
+                    )
+                    .into());
+                }
+                NativeLimitFixtureReply::Completion(text) => text,
+                NativeLimitFixtureReply::Failure => anyhow::bail!("HTTP 401 Unauthorized"),
+            };
+            Ok(ChatResponse {
+                text: text.map(str::to_owned),
+                usage: Some(self.usage.clone()),
+                tool_calls: Vec::new(),
+                reasoning_content: None,
+            })
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for NativeLimitFixture {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "NativeLimitFixture"
+        }
+    }
+
+    fn native_limit_fixture(
+        reply: NativeLimitFixtureReply,
+        [input, output, cache_read, cache_write]: [u64; 4],
+        calls: &Arc<AtomicUsize>,
+    ) -> Box<dyn ModelProvider> {
+        Box::new(NativeLimitFixture {
+            reply,
+            usage: TokenUsage {
+                input_tokens: Some(input),
+                output_tokens: Some(output),
+                cached_input_tokens: Some(cache_read),
+                cache_creation_input_tokens: Some(cache_write),
+            },
+            calls: Arc::clone(calls),
+        })
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_does_not_hide_a_later_context_failure() {
+        let messages = [
+            ChatMessage::system("system"),
+            ChatMessage::user("old request"),
+            ChatMessage::assistant("old response"),
+            ChatMessage::user("new request"),
+        ];
+        for route in ["history", "tools", "structured"] {
+            for budget in [0, 1] {
+                let caps = Arc::new(AtomicUsize::new(0));
+                let overflows = Arc::new(AtomicUsize::new(0));
+                let provider = ReliableModelProvider::new(
+                    "test",
+                    vec![
+                        (
+                            "cap".into(),
+                            native_limit_fixture(
+                                NativeLimitFixtureReply::Limit,
+                                [12, 3, 4, 2],
+                                &caps,
+                            ),
+                        ),
+                        (
+                            "overflow".into(),
+                            Box::new(ContextOverflowMock {
+                                calls: Arc::clone(&overflows),
+                                fail_until_attempt: 1,
+                                post_context_error: None,
+                                message_counts: parking_lot::Mutex::new(Vec::new()),
+                            }),
+                        ),
+                    ],
+                    budget,
+                    1,
+                );
+                let result = match route {
+                    "history" => provider.chat_with_history(&messages, "model", None).await,
+                    "tools" => provider
+                        .chat_with_tools(&messages, &[], "model", None)
+                        .await
+                        .map(|r| r.text.unwrap()),
+                    _ => provider
+                        .chat(
+                            ChatRequest {
+                                messages: &messages,
+                                tools: None,
+                                thinking: None,
+                            },
+                            "model",
+                            None,
+                        )
+                        .await
+                        .map(|r| r.text.unwrap()),
+                };
+                assert_eq!(caps.load(Ordering::SeqCst), 1, "{route}");
+                assert_eq!(
+                    overflows.load(Ordering::SeqCst),
+                    budget as usize + 1,
+                    "{route}"
+                );
+                if budget == 0 {
+                    let error = result.unwrap_err();
+                    assert!(is_context_window_exceeded(&error), "{route}: {error:#}");
+                    assert!(
+                        crate::anthropic_incomplete_from_error(&error).is_none(),
+                        "{route}: {error:#}"
+                    );
+                    assert_eq!(
+                        crate::rejected_attempt_usage_from_error(&error)
+                            .unwrap()
+                            .input_tokens,
+                        Some(12)
+                    );
+                } else {
+                    assert_eq!(result.unwrap(), "recovered after truncation");
+                }
+            }
+        }
+
+        let caps = Arc::new(AtomicUsize::new(0));
+        let sole = ReliableModelProvider::new(
+            "test",
+            vec![(
+                "cap".into(),
+                native_limit_fixture(NativeLimitFixtureReply::Limit, [12, 3, 4, 2], &caps),
+            )],
+            0,
+            1,
+        );
+        let error = sole
+            .chat_with_history(&messages, "model", None)
+            .await
+            .unwrap_err();
+        assert!(crate::anthropic_incomplete_from_error(&error).is_some());
+        assert_eq!(caps.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_preserves_nested_usage_with_a_different_terminal_cause() {
+        use NativeLimitFixtureReply::{Completion, Failure, Limit};
+
+        let messages = [ChatMessage::user("request")];
+        for tools in [false, true] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let inner = ReliableModelProvider::new(
+                "inner",
+                vec![
+                    (
+                        "cap".into(),
+                        native_limit_fixture(Limit, [10, 1, 3, 2], &calls),
+                    ),
+                    (
+                        "failure".into(),
+                        native_limit_fixture(Failure, [0; 4], &calls),
+                    ),
+                ],
+                0,
+                1,
+            );
+            let request = || ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+            };
+            let terminal = if tools {
+                inner.chat_with_tools(&messages, &[], "model", None).await
+            } else {
+                inner.chat(request(), "model", None).await
+            }
+            .unwrap_err();
+            assert!(
+                terminal
+                    .chain()
+                    .any(|cause| cause.to_string().contains("HTTP 401"))
+            );
+            assert!(crate::anthropic_incomplete_from_error(&terminal).is_none());
+            assert_eq!(
+                crate::rejected_attempt_usage_from_error(&terminal)
+                    .unwrap()
+                    .input_tokens,
+                Some(10)
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+            let outer = ReliableModelProvider::new(
+                "outer",
+                vec![
+                    ("nested".into(), Box::new(inner)),
+                    (
+                        "accepted".into(),
+                        native_limit_fixture(Completion(Some("answer")), [5, 1, 1, 1], &calls),
+                    ),
+                ],
+                0,
+                1,
+            );
+            let response = if tools {
+                outer.chat_with_tools(&messages, &[], "model", None).await
+            } else {
+                outer.chat(request(), "model", None).await
+            }
+            .unwrap();
+            let usage = response.usage.unwrap();
+            assert_eq!(
+                [
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_input_tokens,
+                    usage.cache_creation_input_tokens
+                ],
+                [Some(15), Some(2), Some(4), Some(3)]
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 5);
+
+            let dispatch = ProviderDispatch::from_ref(&outer);
+            let scope = crate::dispatch::AccountedChatScope::new();
+            let accepted = scope
+                .scope(async {
+                    if tools {
+                        dispatch
+                            .chat_with_tools(&messages, &[], "model", None)
+                            .await
+                    } else {
+                        dispatch.chat(request(), "model", None).await
+                    }
+                })
+                .await
+                .unwrap()
+                .usage
+                .unwrap();
+            scope.mark_logical_success();
+            let report = scope.take();
+            assert_eq!(accepted.input_tokens, Some(5));
+            assert_eq!(accepted.cache_creation_input_tokens, Some(1));
+            assert!(
+                matches!(report.attempts(),
+                    [capped, failed, accepted] if capped.provider_ref() == "cap"
+                        && matches!(capped.outcome(),
+                            crate::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                            if usage.input_tokens == Some(10) && usage.cache_creation_input_tokens == Some(2))
+                        && matches!(failed.outcome(),
+                            crate::dispatch::AttemptUsageOutcome::OutcomeUnknown { observed: None })
+                        && matches!(accepted.outcome(), crate::dispatch::AttemptUsageOutcome::Complete(_))
+                ),
+                "{report:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 8);
+        }
+    }
+
+    #[tokio::test]
+    async fn native_output_limit_preserves_nested_and_mixed_rejected_usage() {
+        use NativeLimitFixtureReply::{Completion, Limit};
+        let messages = [ChatMessage::user("request")];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner = ReliableModelProvider::new(
+            "inner",
+            vec![
+                (
+                    "first".into(),
+                    native_limit_fixture(Limit, [10, 1, 3, 2], &calls),
+                ),
+                (
+                    "second".into(),
+                    native_limit_fixture(Limit, [20, 2, 4, 3], &calls),
+                ),
+            ],
+            0,
+            1,
+        );
+        let outer = ReliableModelProvider::new(
+            "outer",
+            vec![
+                ("nested".into(), Box::new(inner)),
+                (
+                    "accepted".into(),
+                    native_limit_fixture(Completion(Some("answer")), [5, 1, 1, 1], &calls),
+                ),
+            ],
+            0,
+            1,
+        );
+        let response = outer
+            .chat_with_tools(&messages, &[], "model", None)
+            .await
+            .unwrap();
+        assert_eq!(response.text.as_deref(), Some("answer"));
+        let usage = response.usage.unwrap();
+        assert_eq!(
+            [
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cached_input_tokens,
+                usage.cache_creation_input_tokens
+            ],
+            [Some(35), Some(4), Some(8), Some(6)]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        for (cap, cap_first) in [(true, true), (true, false), (false, false)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut entries = vec![
+                (
+                    "first".into(),
+                    native_limit_fixture(
+                        if cap { Limit } else { Completion(None) },
+                        [10, 1, 3, 2],
+                        &calls,
+                    ),
+                ),
+                (
+                    "second".into(),
+                    native_limit_fixture(Completion(None), [20, 2, 4, 3], &calls),
+                ),
+            ];
+            if !cap_first {
+                entries.swap(0, 1);
+            }
+            entries.push((
+                "accepted".into(),
+                native_limit_fixture(Completion(Some("answer")), [5, 1, 1, 1], &calls),
+            ));
+            let provider = ReliableModelProvider::new("mixed", entries, 0, 1);
+            let request = || ChatRequest {
+                messages: &messages,
+                tools: None,
+                thinking: None,
+            };
+            let usage = provider
+                .chat(request(), "model", None)
+                .await
+                .unwrap()
+                .usage
+                .unwrap();
+            assert_eq!(
+                [
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_input_tokens,
+                    usage.cache_creation_input_tokens
+                ],
+                [Some(35), Some(4), Some(8), cap.then_some(6)]
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+            let scoped = ProviderDispatch::from_ref(&provider)
+                .chat_accounted(request(), "model", None)
+                .await
+                .unwrap();
+            let accepted = scoped.response.usage.unwrap();
+            assert_eq!(
+                [
+                    accepted.input_tokens,
+                    accepted.output_tokens,
+                    accepted.cached_input_tokens,
+                    accepted.cache_creation_input_tokens
+                ],
+                [Some(5), Some(1), Some(1), Some(1)]
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 6);
+        }
+    }
+
     fn all_non_stream_context_overflow_provider(calls: Arc<AtomicUsize>) -> ReliableModelProvider {
         ReliableModelProvider::new(
             "test",
@@ -12972,7 +12479,6 @@ mod tests {
                         cached_input_tokens: Some(1),
                         cache_creation_input_tokens: None,
                     })),
-                    provider_executed_tool_activity: false,
                     attempted_candidate: None,
                     attempted_candidate_index: None,
                 },
@@ -13429,8 +12935,11 @@ mod tests {
         assert_eq!(backup_calls.load(Ordering::SeqCst), 1);
     }
 
-    /// A typed transport connection failure receives the primary's configured
-    /// non-streaming recovery budget before a backup is considered.
+    /// A stream failure carrying the transport's own connect-failed verdict
+    /// must hand the exact failed entry its non-streaming recovery attempt
+    /// before any other candidate is tried. The recorded error is the
+    /// stream error the mock actually emitted, wrapped the way the runtime
+    /// wraps it.
     #[tokio::test]
     async fn connect_failed_stream_recovery_retries_the_failed_entry_before_other_candidates() {
         let primary_chat_calls = Arc::new(AtomicUsize::new(0));
@@ -13491,13 +13000,17 @@ mod tests {
         })
         .await;
 
+        // The transport reported the connect failure, so the primary gets
+        // the non-streaming attempt and the backup is never called.
         assert_eq!(response.unwrap().text.as_deref(), Some("must not replay"));
         assert_eq!(primary_chat_calls.load(Ordering::SeqCst), 1);
         assert_eq!(backup_calls.load(Ordering::SeqCst), 0);
     }
 
-    /// A typed connection failure spends the selected entry's configured retry
-    /// budget before a distinct backup is tried.
+    /// The connect-failed grant carries the configured retry budget: the
+    /// failed entry sees exactly `max_retries + 1` non-streaming attempts
+    /// before the backup is reached, and the backup keeps its own ordinary
+    /// budget.
     #[tokio::test(start_paused = true)]
     async fn connect_failed_stream_recovery_exhausts_the_failed_entry_budget_before_the_backup() {
         let primary_chat_calls = Arc::new(AtomicUsize::new(0));
@@ -13847,7 +13360,10 @@ mod tests {
             ReliableModelProvider::stream_recovery_decision(0, true, false, true, false, true),
             RetryDecision::Skip
         );
-        // A single candidate retains the configured recovery budget.
+        // Single-candidate stream failure: recovery is not replay, so the
+        // entry is admitted with the configured budget (exactly one attempt
+        // when that budget is zero). Merges with semantic-empty into the
+        // same single attempt when both grants apply at a zero budget.
         assert_eq!(
             ReliableModelProvider::stream_recovery_decision(0, true, false, false, false, false),
             RetryDecision::Admit(0)
@@ -13873,6 +13389,9 @@ mod tests {
 
     #[test]
     fn connect_failed_stream_recovery_decision_boundaries() {
+        // A connect failure admits the configured budget even when another
+        // candidate exists, exactly as the single-candidate case does (a
+        // zero budget still means exactly one attempt).
         assert_eq!(
             ReliableModelProvider::stream_recovery_decision(0, true, true, false, false, true),
             RetryDecision::Admit(0)
@@ -13885,6 +13404,8 @@ mod tests {
             ReliableModelProvider::stream_recovery_decision(2, true, true, false, false, false),
             RetryDecision::Admit(2)
         );
+        // A failure that reached the upstream keeps the multi-candidate
+        // skip when no other exception applies.
         assert_eq!(
             ReliableModelProvider::stream_recovery_decision(2, true, false, false, false, true),
             RetryDecision::Skip
@@ -13901,8 +13422,9 @@ mod tests {
         );
     }
 
-    /// A pre-output stream failure on a single candidate receives its configured
-    /// non-streaming retry budget, including overload backoff.
+    /// A pre-output stream failure on a single candidate must hand the
+    /// recovery attempt the configured retry budget with overload backoff:
+    /// two overloaded non-streaming responses, then success on the third.
     #[tokio::test(start_paused = true)]
     async fn single_candidate_stream_recovery_uses_configured_budget_on_overload() {
         let chat_calls = Arc::new(AtomicUsize::new(0));
@@ -13920,6 +13442,7 @@ mod tests {
             2_000,
         );
         let messages = vec![ChatMessage::user("hello")];
+        let started = tokio::time::Instant::now();
         let scope = crate::dispatch::AccountedChatScope::new();
         scope
             .scope(async {
@@ -13934,7 +13457,7 @@ mod tests {
                     StreamOptions::new(true),
                 );
                 assert!(stream.next().await.expect("stream error event").is_err());
-                let response = ProviderDispatch::from_ref(&provider)
+                let resp = ProviderDispatch::from_ref(&provider)
                     .chat(
                         ChatRequest {
                             messages: &messages,
@@ -13945,12 +13468,22 @@ mod tests {
                         None,
                     )
                     .await
-                    .expect("recovery should consume its configured retry budget");
-                assert_eq!(response.text.as_deref(), Some("recovered after overload"));
+                    .expect("chat succeeds after overloaded recovery attempts");
+                assert_eq!(resp.text.as_deref(), Some("recovered after overload"));
             })
             .await;
 
+        // Budget 2 → up to 3 non-streaming attempts; the first two overload.
         assert_eq!(chat_calls.load(Ordering::SeqCst), 3);
+        // Paused-clock waits: at base 2000 the floor is inert — the
+        // 2000 + 4000 schedule is the loop's doubling alone, so deleting
+        // the floor would not fail this test. The below-floor case is
+        // pinned by `compute_backoff_overload_floors_at_2s_without_retry_after`.
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(6_000),
+            "overload backoff waits missing: {elapsed:?}"
+        );
     }
 
     /// A zero budget stays exactly one attempt even when that attempt hits
@@ -14009,8 +13542,8 @@ mod tests {
     }
 
     /// With another candidate available, the stream-failed entry is skipped
-    /// regardless of transport error provenance; recovery proceeds to the
-    /// next entry instead.
+    /// unless the adapter recorded a transport connect failure; the
+    /// recovery request goes to the next entry instead.
     #[tokio::test]
     async fn multi_candidate_stream_failure_skips_failed_entry() {
         let first_chat_calls = Arc::new(AtomicUsize::new(0));
@@ -14302,11 +13835,6 @@ mod tests {
             .chain()
             .find_map(|cause| cause.downcast_ref::<AnthropicRefusalError>())
             .expect("streamed refusal must remain the typed terminal cause");
-        let terminal = error
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<ReliableProviderTerminalFailure>())
-            .expect("streamed refusal must retain its physical provider");
-        assert_eq!(terminal.provider(), Some("refusing"));
         assert_eq!(refusal.requested_model, "requested-model");
         assert_eq!(refusal.category.as_deref(), Some("private-safety-category"));
         assert!(matches!(

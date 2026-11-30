@@ -1,87 +1,75 @@
 //! Regression coverage for direct `zeroclaw agent` terminal-failure delivery.
 //!
-//! Local compatible and Anthropic fixtures launch the production binary and
-//! verify final localized error delivery, process status, and request counts.
+//! These tests launch the production binary against loopback provider fixtures
+//! and check terminal delivery, request counts, and interactive recovery.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use wiremock::matchers::{body_partial_json, method, path};
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
-async fn anthropic_incomplete_reasons_reach_final_cli_output() {
-    for (reason, expected) in [
-        (
-            "max_tokens",
-            "The provider reached its output token limit before completing the response.",
-        ),
-        (
-            "model_context_window_exceeded",
-            "The provider reached its context window before completing the response.",
-        ),
-        (
-            "pause_turn",
-            "The provider paused the turn before completing the response.",
-        ),
-        (
-            "unknown-terminal",
-            "The provider ended with an invalid terminal response state.",
-        ),
-        (
-            "refusal",
-            "The model's safety system declined this request.",
-        ),
-    ] {
-        for interactive in [false, true] {
-            let server = MockServer::start().await;
-            let response = if interactive {
-                ResponseTemplate::new(200)
-                    .insert_header("content-type", "text/event-stream")
-                    .set_body_string(format!(
-                        concat!(
-                            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"usage\":{{\"input_tokens\":10}}}}}}\n\n",
-                            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
-                            "event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"unfinished provider text\"}}}}\n\n",
-                            "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
-                            "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{}\"}},\"usage\":{{\"output_tokens\":2}}}}\n\n",
-                            "event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
-                        ), reason
-                    ))
-            } else {
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "content": [{"type": "text", "text": "unfinished provider text"}],
-                    "stop_reason": reason,
-                    "usage": {"input_tokens": 10, "output_tokens": 2},
-                }))
-            };
-            let request = Mock::given(method("POST")).and(path("/v1/messages"));
-            let request = if interactive {
-                request.and(body_partial_json(serde_json::json!({"stream": true})))
-            } else {
-                request
-            };
-            request.respond_with(response).mount(&server).await;
-            let config_dir = tempfile::tempdir().expect("isolated CLI configuration");
-            std::fs::write(
-                config_dir.path().join("config.toml"),
-                format!(
-                    r#"schema_version = 3
-locale = "en"
+async fn anthropic_output_limit_is_incomplete_at_both_cli_boundaries() {
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
 
+    const MARKER: &str = "Amber ledger 617 ends here.";
+    const DIAGNOSTIC: &str =
+        "The provider reached its output token limit before completing the response.";
+
+    for streaming in [false, true] {
+        for reason in ["end_turn", "max_tokens"] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/messages"))
+                .respond_with(move |request: &wiremock::Request| {
+                    use serde_json::json;
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    let follow_up = body["messages"].as_array().unwrap().last().unwrap()
+                        .to_string().contains("second fixture turn");
+                    let text = if follow_up { "Next turn completed." } else { MARKER };
+                    let stop = if follow_up { "end_turn" } else { reason };
+                    if body["stream"] != true {
+                        return ResponseTemplate::new(200).set_body_json(json!({
+                            "type": "message", "id": "msg_fixture", "role": "assistant",
+                            "model": "test-model", "stop_reason": stop,
+                            "content": [{"type": "text", "text": text}],
+                            "usage": {"input_tokens": 10, "output_tokens": 7},
+                        }));
+                    }
+                    let mut sse = String::new();
+                    for frame in [
+                        json!({"type":"message_start","message":{"id":"msg_fixture","type":"message","role":"assistant","model":"test-model","content":[],"stop_reason":null,"usage":{"input_tokens":10,"output_tokens":0}}}),
+                        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+                        json!({"type":"content_block_stop","index":0}),
+                        json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":7}}),
+                        json!({"type":"message_stop"}),
+                    ] {
+                        sse.push_str(&format!("event: {}\ndata: {frame}\n\n", frame["type"].as_str().unwrap()));
+                    }
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(sse)
+                })
+                .mount(&server)
+                .await;
+            let config = tempfile::tempdir().unwrap();
+            std::fs::write(
+                config.path().join("config.toml"),
+                format!(
+                    r#"schema_version = 4
+locale = "en"
 [reliability]
 provider_retries = 0
 provider_backoff_ms = 0
-
 [risk_profiles.default]
-
 [runtime_profiles.default]
-
 [providers.models.anthropic.mock]
-api_key = "test-key"
+api_key = "fixture-only"
 uri = "{}"
 model = "test-model"
-
 [agents.default]
 model_provider = "anthropic.mock"
 risk_profile = "default"
@@ -90,70 +78,77 @@ runtime_profile = "default"
                     server.uri()
                 ),
             )
-            .expect("write isolated CLI fixture");
-            let config_path = config_dir.path().to_path_buf();
-            let output = std::thread::spawn(move || {
-                let mut command = Command::new(env!("CARGO_BIN_EXE_zeroclaw"));
-                command.env("RUST_LOG", "off").args([
-                    "--config-dir",
-                    config_path.to_str().expect("UTF-8 fixture path"),
-                    "agent",
-                    "--agent",
-                    "default",
-                ]);
-                if !interactive {
-                    return command
-                        .args(["--message", "test prompt"])
-                        .output()
-                        .expect("run one-shot CLI");
-                }
-                let mut child = command
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .expect("run interactive CLI");
+            .unwrap();
+            let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_zeroclaw"));
+            command
+                .env("RUST_LOG", "off")
+                .current_dir(config.path())
+                .arg("--config-dir")
+                .arg(config.path())
+                .args(["agent", "--agent", "default"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            if !streaming {
+                command.args(["--message", "first fixture turn"]);
+            }
+            let mut child = command.spawn().unwrap();
+            if streaming {
                 child
                     .stdin
-                    .as_mut()
-                    .expect("piped input")
-                    .write_all(b"test prompt\n/quit\n")
-                    .expect("send prompt and exit command");
-                child
-                    .wait_with_output()
-                    .expect("collect interactive CLI output")
-            })
-            .join()
-            .expect("CLI fixture thread completes");
+                    .take()
+                    .unwrap()
+                    .write_all(b"first fixture turn\nsecond fixture turn\n/quit\n")
+                    .await
+                    .unwrap();
+            }
+            let output = tokio::time::timeout(Duration::from_secs(90), child.wait_with_output())
+                .await
+                .expect("CLI finished")
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.success(), interactive, "{reason}: {stderr}");
-            assert!(
-                stderr.contains(expected),
-                "{reason}: expected {expected:?}, received {stderr:?}"
+            let limited = reason == "max_tokens";
+            assert_eq!(
+                output.status.success(),
+                streaming || !limited,
+                "{stdout}\n{stderr}"
             );
-            assert!(
-                !stderr.contains("unfinished provider text"),
-                "incomplete text must not become final output"
+            assert_eq!(
+                stderr.matches(DIAGNOSTIC).count(),
+                usize::from(limited),
+                "{stderr}"
             );
-            if !interactive {
-                assert!(
-                    !String::from_utf8_lossy(&output.stdout).contains("unfinished provider text")
+            assert_eq!(
+                stdout.matches(MARKER).count(),
+                usize::from(streaming || !limited),
+                "{stdout}"
+            );
+            assert_eq!(
+                stderr.matches(MARKER).count(),
+                usize::from(!streaming && limited),
+                "{stderr}"
+            );
+            if !streaming && limited {
+                assert!(stderr.contains("Partial response:"), "{stderr}");
+            }
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(
+                requests.len(),
+                if streaming { 2 } else { 1 },
+                "no hidden replay"
+            );
+            if streaming {
+                assert!(stdout.contains("Next turn completed."), "{stdout}");
+                let second = String::from_utf8_lossy(&requests[1].body);
+                assert!(second.contains("second fixture turn"));
+                assert_eq!(
+                    second.contains(MARKER),
+                    !limited,
+                    "drafts are not committed history"
                 );
             }
-            assert_eq!(
-                server
-                    .received_requests()
-                    .await
-                    .expect("recorded requests")
-                    .len(),
-                1,
-                "{reason}: an incomplete visible response must not replay"
-            );
-            println!(
-                "CLI_TERMINAL reason={reason} interactive={interactive} locale=en status={} stdout={:?} stderr={stderr:?}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout)
-            );
         }
     }
 }
@@ -326,7 +321,8 @@ runtime_profile = "default"
             .last()
             .expect("newest user message")["content"]
             .as_str()
-            .is_some_and(|text| text.ends_with("next text-only turn")),
+            // The follow-up also carries the note that no new image is attached.
+            .is_some_and(|text| text.contains("next text-only turn")),
         "the third request must be the next user turn, not another recovery attempt"
     );
     let saved: serde_json::Value =
