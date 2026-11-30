@@ -22,6 +22,8 @@ use zeroclaw_api::channel::{Channel, ChannelControl, ChannelMessage, ProgressEve
 use zeroclaw_config::live::{ConfigRevision, LiveConfigHandle};
 
 mod cli;
+mod format;
+mod ingress;
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
@@ -197,6 +199,69 @@ impl SimplexChannel {
                 crate::allowlist::Match::Sensitive,
             )
     }
+    fn uses_native_text(&self) -> bool {
+        self.inner
+            .config
+            .read()
+            .channels
+            .simplex
+            .get(&self.inner.alias)
+            .is_some_and(|settings| settings.bridge_command.is_empty())
+    }
+
+    async fn send_native_text(&self, message: &SendMessage) -> Result<()> {
+        let settings = self
+            .inner
+            .config
+            .read()
+            .channels
+            .simplex
+            .get(&self.inner.alias)
+            .cloned()
+            .context("simplex_alias_missing")?;
+        let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
+        for (delivered, text) in format::simplex_text_messages(&message.content)
+            .into_iter()
+            .enumerate()
+        {
+            let result = async {
+                ensure!(
+                    self.allowed(&message.recipient, false),
+                    "simplex_contact_not_authorized"
+                );
+                ensure!(
+                    message
+                        .cancellation_token
+                        .as_ref()
+                        .is_none_or(|token| !token.is_cancelled()),
+                    "simplex_message_cancelled"
+                );
+                let content = json!([{"msgContent":{"type":"text","text":text}}]);
+                let reply = cli
+                    .command(&format!("/_send @{} json {content}", message.recipient))
+                    .await
+                    .map_err(|_| zeroclaw_api::channel::FinalizeUncertainDelivery {
+                        reason: "simplex_cli_delivery_unconfirmed".into(),
+                    })?;
+                ensure!(
+                    reply["type"] == "newChatItems",
+                    zeroclaw_api::channel::FinalizeUncertainDelivery {
+                        reason: "simplex_cli_delivery_unconfirmed".into(),
+                    }
+                );
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            if let Err(error) = result {
+                if delivered != 0 {
+                    return Err(zeroclaw_api::channel::FinalizePartialDelivery { delivered }.into());
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     async fn request(&self, value: Value) -> Result<()> {
         self.request_reply(value).await.map(|_| ())
     }
@@ -1330,7 +1395,7 @@ impl Channel for SimplexChannel {
         }
     }
     fn supports_draft_updates(&self) -> bool {
-        true
+        !self.uses_native_text()
     }
     fn is_direct_message(&self, message: &ChannelMessage) -> bool {
         message.channel == "simplex"
@@ -1347,6 +1412,24 @@ impl Channel for SimplexChannel {
             .cloned()
             .context("simplex_alias_missing")?;
         settings.validate(&self.inner.alias)?;
+        if settings.bridge_command.is_empty() {
+            let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
+            let cancel = self.inner.cancel.lock().clone();
+            let mut ingress = OrderedMessageIngress::new(self.clone(), tx, 1);
+            loop {
+                tokio::select! {
+                    () = cancel.cancelled() => return Ok(()),
+                    frame = cli.next_event() => {
+                        for event in ingress::text_events(&frame?) {
+                            ingress.submit(event)?;
+                        }
+                    }
+                    Some(joined) = ingress.join_next(), if ingress.has_workers() => {
+                        ingress.complete(joined).await?;
+                    }
+                }
+            }
+        }
         let (program, args) = settings
             .bridge_command
             .split_first()
@@ -1491,6 +1574,9 @@ impl Channel for SimplexChannel {
             self.allowed(&message.recipient, false),
             "simplex_contact_not_authorized"
         );
+        if self.uses_native_text() {
+            return self.send_native_text(message).await;
+        }
         if message.thread_ts.is_none() {
             return self
                 .finish_reply(
@@ -1516,6 +1602,9 @@ impl Channel for SimplexChannel {
         Ok(())
     }
     async fn send_draft(&self, message: &SendMessage) -> Result<Option<String>> {
+        if self.uses_native_text() {
+            return Ok(None);
+        }
         ensure!(
             self.allowed(&message.recipient, false),
             "simplex_contact_not_authorized"

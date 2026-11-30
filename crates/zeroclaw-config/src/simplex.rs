@@ -41,7 +41,8 @@ impl SimplexConfig {
         if self
             .bridge_command
             .first()
-            .is_none_or(|s| s.trim().is_empty())
+            .is_some_and(|s| s.trim().is_empty())
+            || (self.calls_enabled && self.bridge_command.is_empty())
         {
             crate::validation_bail!(
                 ValidationFailed,

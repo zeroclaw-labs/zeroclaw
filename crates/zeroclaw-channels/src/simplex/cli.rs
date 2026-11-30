@@ -33,6 +33,32 @@ impl Cli {
         Ok(Self(socket))
     }
 
+    pub(super) async fn next_event(&mut self) -> Result<Value> {
+        while let Some(message) = self.0.next().await {
+            match message.map_err(|_| anyhow::anyhow!("simplex_cli_read_failed"))? {
+                Message::Text(text) => {
+                    let frame: Value = serde_json::from_str(&text)
+                        .map_err(|_| anyhow::anyhow!("simplex_cli_invalid_json"))?;
+                    if frame["corrId"].is_null() {
+                        return frame
+                            .get("resp")
+                            .cloned()
+                            .context("simplex_cli_invalid_response");
+                    }
+                }
+                Message::Ping(_) => self
+                    .0
+                    .flush()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("simplex_cli_send_failed"))?,
+                Message::Close(_) => break,
+                Message::Binary(_) => anyhow::bail!("simplex_cli_unexpected_binary"),
+                _ => {}
+            }
+        }
+        anyhow::bail!("simplex_cli_disconnected")
+    }
+
     /// A short-lived command connection has no subscriber. Unsolicited events
     /// belong to the listener and must never be mistaken for acknowledgements.
     pub(super) async fn command(&mut self, command: &str) -> Result<Value> {
