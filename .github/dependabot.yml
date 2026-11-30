@@ -41,6 +41,8 @@ updates:
 
   - package-ecosystem: npm
     directory: "/contrib/simplex"
+    cooldown:
+      default-days: 7
     schedule:
       interval: weekly
     open-pull-requests-limit: 2

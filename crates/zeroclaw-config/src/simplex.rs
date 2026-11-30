@@ -35,7 +35,7 @@ impl SimplexConfig {
             crate::validation_bail!(
                 ValidationFailed,
                 format!("channels.simplex.{alias}.websocket_url"),
-                "Set a ws:// URL on localhost, 127.0.0.1 or [::1] without credentials"
+                "Set a plain WebSocket URL on localhost, 127.0.0.1 or [::1] without credentials"
             );
         }
         if self
