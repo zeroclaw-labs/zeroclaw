@@ -7740,7 +7740,7 @@ mod tests {
         );
     }
 
-    // ---- #11675: a transcript replacement keeps the `created_at` of the rows it retains ----
+    // ---- a transcript replacement keeps the `created_at` of the rows it retains ----
 
     fn ca_user(text: &str) -> ConversationMessage {
         ConversationMessage::Chat(ChatMessage::user(text))
@@ -8325,7 +8325,7 @@ mod tests {
         assert_eq!(ca_children(&store, "b"), b_kids);
     }
 
-    // ---- #11675: `align_retained_entries` against a plain reference ----
+    // ---- `align_retained_entries` against a plain reference ----
 
     /// Four distinguishable persisted entries: two roles, and one that carries an
     /// `in` tool-call row with another tool name than a fifth would.
