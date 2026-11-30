@@ -1287,13 +1287,16 @@ mod tests {
         assert_eq!(cfg.gateway.port, 42617);
         assert_eq!(cfg.gateway.host, "[::]");
         assert!(cfg.gateway.allow_public_bind);
-        assert!(!cfg.gateway.require_pairing);
     }
 
     #[test]
     fn dev_config_template_preserves_dispatch_contract() {
         let cfg = parse_dev_template(DEV_CONFIG_TEMPLATE, "dev/config.template.toml");
         assert_common_dev_template_contract(&cfg);
+        assert!(
+            cfg.gateway.require_pairing,
+            "dev/config.template.toml is shipped in production Alpine images and must require pairing by default"
+        );
 
         assert_eq!(
             cfg.gateway.web_dist_dir.as_deref(),
@@ -1310,6 +1313,7 @@ mod tests {
     fn dev_harness_template_preserves_runtime_contract() {
         let cfg = parse_dev_template(DEV_HARNESS_TEMPLATE, "dev/config.harness-test.toml");
         assert_common_dev_template_contract(&cfg);
+        assert!(!cfg.gateway.require_pairing);
 
         let runtime = cfg
             .runtime_profile_for_agent("default")
@@ -1375,7 +1379,7 @@ mod tests {
         let mut cfg = zeroclaw_config::schema::Config::default();
         let cases = [
             ("providers.models", "atomic_chat"),
-            ("providers.models", "gemini_cli"),
+            ("providers.models", "grok_cli"),
             ("providers.transcription", "local_whisper"),
         ];
 
@@ -1390,8 +1394,8 @@ mod tests {
             "created Atomic Chat alias should land in the atomic_chat provider map",
         );
         assert!(
-            cfg.providers.models.gemini_cli.contains_key("default"),
-            "created Gemini CLI alias should land in the gemini_cli provider map",
+            cfg.providers.models.grok_cli.contains_key("default"),
+            "created Grok CLI alias should land in the grok_cli provider map",
         );
         assert!(
             cfg.providers
