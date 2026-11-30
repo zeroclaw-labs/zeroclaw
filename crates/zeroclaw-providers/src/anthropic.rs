@@ -3970,6 +3970,11 @@ impl AnthropicModelProvider {
         options: StreamOptions,
         policy: zeroclaw_api::model_provider::ToolRoundPolicy,
     ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        enum CredentialSource<'a> {
+            Inline(&'a str),
+            Profile(&'a AuthService),
+        }
+
         // The accepted streaming response supersedes any safeguard attribution
         // from a prior rejected attempt or tool-loop round in this turn.
         commit_safeguard_fallback(None);
@@ -3977,14 +3982,19 @@ impl AnthropicModelProvider {
             return stream::once(async { Ok(StreamEvent::Final) }).boxed();
         }
 
-        if self.credential.is_none() && self.auth_service.is_none() {
-            return stream::once(async {
-                Err(StreamError::ModelProvider(
-                    Self::missing_credentials_error().to_string(),
-                ))
-            })
-            .boxed();
-        }
+        // Static credentials take precedence; refuse absence before preparation.
+        let source = match (self.credential.as_deref(), self.auth_service.as_ref()) {
+            (Some(token), _) => CredentialSource::Inline(token),
+            (None, Some(service)) => CredentialSource::Profile(service),
+            (None, None) => {
+                return stream::once(async {
+                    Err(StreamError::ModelProvider(
+                        Self::missing_credentials_error().to_string(),
+                    ))
+                })
+                .boxed();
+            }
+        };
 
         let prepared = self.prepare_stream_request(request, model, temperature, policy);
         let use_native_thinking_fallback = prepared.uses_native_thinking_fallback();
@@ -3998,23 +4008,18 @@ impl AnthropicModelProvider {
                 return stream::once(async move { Err(StreamError::Http(message)) }).boxed();
             }
         };
-        if let Some(credential) = self.credential.as_deref() {
-            return Self::stream_prepared(
-                prepared,
-                ResolvedAnthropicCredential {
-                    token: credential.to_string(),
-                    auth_kind: Self::legacy_auth_kind(credential),
-                },
-                transport,
-            );
-        }
-        let Some(auth_service) = self.auth_service.clone() else {
-            return stream::once(async {
-                Err(StreamError::ModelProvider(
-                    Self::missing_credentials_error().to_string(),
-                ))
-            })
-            .boxed();
+        let auth_service = match source {
+            CredentialSource::Inline(token) => {
+                return Self::stream_prepared(
+                    prepared,
+                    ResolvedAnthropicCredential {
+                        token: token.to_string(),
+                        auth_kind: Self::legacy_auth_kind(token),
+                    },
+                    transport,
+                );
+            }
+            CredentialSource::Profile(service) => service.clone(),
         };
         if let Err(error) = self.ensure_profile_auth_official_endpoint() {
             return stream::once(async move {
