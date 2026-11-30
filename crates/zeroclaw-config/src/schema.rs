@@ -17016,6 +17016,10 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub mochat: HashMap<String, MochatConfig>,
+    /// Time Atlas app chat instances (`[channels.timeatlas.<alias>]`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub timeatlas: HashMap<String, TimeAtlasConfig>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub nostr: HashMap<String, NostrConfig>,
@@ -17319,6 +17323,13 @@ impl ChannelsConfig {
                 configured: !self.mochat.is_empty(),
             },
             ChannelInfo {
+                kind: "timeatlas",
+                config_key: "timeatlas",
+                name: "Time Atlas",
+                desc: "Time Atlas app chat",
+                configured: !self.timeatlas.is_empty(),
+            },
+            ChannelInfo {
                 kind: "line",
                 config_key: "line",
                 name: "LINE",
@@ -17405,6 +17416,7 @@ impl ChannelsConfig {
             || self.qq.values().any(|c| c.enabled)
             || self.twitter.values().any(|c| c.enabled)
             || self.mochat.values().any(|c| c.enabled)
+            || self.timeatlas.values().any(|c| c.enabled)
             || self.nostr.values().any(|c| c.enabled)
             || self.clawdtalk.values().any(|c| c.enabled)
             || self.reddit.values().any(|c| c.enabled)
@@ -17426,7 +17438,7 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 34] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 35] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
@@ -17450,6 +17462,7 @@ impl ChannelsConfig {
             ("qq", !self.qq.is_empty(), true),
             ("twitter", !self.twitter.is_empty(), true),
             ("mochat", !self.mochat.is_empty(), true),
+            ("timeatlas", !self.timeatlas.is_empty(), true),
             ("nostr", !self.nostr.is_empty(), true),
             ("clawdtalk", !self.clawdtalk.is_empty(), true),
             ("reddit", !self.reddit.is_empty(), true),
@@ -17547,6 +17560,7 @@ impl Default for ChannelsConfig {
             qq: HashMap::new(),
             twitter: HashMap::new(),
             mochat: HashMap::new(),
+            timeatlas: HashMap::new(),
             nostr: HashMap::new(),
             clawdtalk: HashMap::new(),
             reddit: HashMap::new(),
@@ -21434,6 +21448,51 @@ impl ChannelConfig for MochatConfig {
     }
     fn desc() -> &'static str {
         "Mochat Customer Service"
+    }
+}
+
+/// Time Atlas channel configuration: the user's chat in the Time Atlas app,
+/// through the Time Atlas proxy. `time-atlas-skills/setup_zeroclaw.py` sets
+/// it up with a code from the app.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "channels.timeatlas"]
+pub struct TimeAtlasConfig {
+    /// Whether this channel is active. The runtime only loads channels whose
+    /// `enabled = true`. Default: `false` so an operator who pastes a partial
+    /// `[channels.<type>.<alias>]` block doesn't accidentally bring a channel
+    /// live before the rest of its config is filled in.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub enabled: bool,
+    /// The channel's token from the Time Atlas proxy, traded for a code from
+    /// the app by setup_zeroclaw.py.
+    #[secret]
+    #[tab(Connection)]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub token: String,
+    /// The Time Atlas proxy. Default: `https://ai.timeatlas.app`
+    #[tab(Advanced)]
+    #[serde(default = "default_timeatlas_proxy_url")]
+    pub proxy_url: String,
+
+    /// Tools excluded from this channel's tool spec. When set, these tools
+    /// are not exposed to the model when responding via this channel.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub excluded_tools: Vec<String>,
+}
+
+fn default_timeatlas_proxy_url() -> String {
+    "https://ai.timeatlas.app".to_string()
+}
+
+impl ChannelConfig for TimeAtlasConfig {
+    fn name() -> &'static str {
+        "Time Atlas"
+    }
+    fn desc() -> &'static str {
+        "Time Atlas app chat"
     }
 }
 
@@ -36265,6 +36324,7 @@ auto_save = true
                 qq: HashMap::new(),
                 twitter: HashMap::new(),
                 mochat: HashMap::new(),
+                timeatlas: HashMap::new(),
                 nostr: HashMap::new(),
                 clawdtalk: HashMap::new(),
                 reddit: HashMap::new(),
@@ -38744,6 +38804,7 @@ access_token = "tok"
             qq: HashMap::new(),
             twitter: HashMap::new(),
             mochat: HashMap::new(),
+            timeatlas: HashMap::new(),
             nostr: HashMap::new(),
             clawdtalk: HashMap::new(),
             reddit: HashMap::new(),
@@ -39363,6 +39424,7 @@ allowed_numbers = ["+1", "+2"]
             qq: HashMap::new(),
             twitter: HashMap::new(),
             mochat: HashMap::new(),
+            timeatlas: HashMap::new(),
             nostr: HashMap::new(),
             clawdtalk: HashMap::new(),
             reddit: HashMap::new(),

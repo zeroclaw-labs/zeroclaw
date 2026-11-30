@@ -109,6 +109,36 @@ TLS, supports SASL PLAIN and EXTERNAL, NickServ, and multiple channels. See the
 
 ## Mochat
 
+## Time Atlas
+
+Answers the chat in the [Time Atlas](https://timeatlas.app) app: the user's
+messages come from the Time Atlas proxy, which the channel long polls, and the
+answers go back to the app. Built into the default channel bundle
+(`channel-timeatlas`).
+
+Set it up with a code from the app (Connect AI Assistant › OpenClaw shows one)
+and `setup_zeroclaw.py` from
+[time-atlas-skills](https://github.com/timeatlaslabs/time-atlas-skills):
+
+```bash
+git clone https://github.com/timeatlaslabs/time-atlas-skills.git
+python3 time-atlas-skills/setup_zeroclaw.py CODE
+```
+
+It trades the code for a token for this channel and one for the Time Atlas MCP
+server, and writes both into the config: `[channels.timeatlas.default]` with
+the `token`, the `time-atlas` MCP server, and both granted to the agent.
+
+```toml
+[channels.timeatlas.default]
+enabled = true
+token = "..."                            # secret, from setup_zeroclaw.py
+# proxy_url = "https://ai.timeatlas.app" # the default
+```
+
+The proxy hands over only the paired user's messages, so the channel takes no
+peer allow-list.
+
 ## Notion
 
 Treats a Notion database as a message surface. Useful for asynchronous workflows where the "channel" is a task inbox.

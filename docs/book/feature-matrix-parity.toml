@@ -159,6 +159,10 @@ hermes = "none"
 openclaw = "none"
 hermes = "none"
 
+[channels.timeatlas]
+openclaw = "none"
+hermes = "none"
+
 [channels.line]
 openclaw = "supported"
 hermes = "supported"

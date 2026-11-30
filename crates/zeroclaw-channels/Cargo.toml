@@ -199,6 +199,7 @@ channels-full = [
   "channel-linq",
   "channel-mattermost",
   "channel-mochat",
+  "channel-timeatlas",
   "channel-mqtt",
   "channel-amqp",
   "channel-nextcloud",
@@ -267,6 +268,7 @@ channel-amqp = ["dep:lapin", "dep:tokio-executor-trait", "dep:tokio-reactor-trai
 channel-linq = []
 channel-nextcloud = []
 channel-mochat = []
+channel-timeatlas = []
 channel-wechat = [
   "dep:aes",
   "dep:ecb",

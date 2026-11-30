@@ -117,6 +117,8 @@ pub enum ChannelKind {
     Signal,
     Slack,
     Telegram,
+    #[strum(serialize = "timeatlas")]
+    TimeAtlas,
     /// Retained after the built-in Twitch channel moved to the `twitch`
     /// plugin so historical attribution records that name it still
     /// deserialize.

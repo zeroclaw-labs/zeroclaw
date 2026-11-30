@@ -54,6 +54,8 @@ pub use crate::reddit::RedditChannel;
 pub use crate::signal::SignalChannel;
 #[cfg(feature = "channel-slack")]
 pub use crate::slack::SlackChannel;
+#[cfg(feature = "channel-timeatlas")]
+pub use crate::timeatlas::TimeAtlasChannel;
 pub use crate::transcription;
 pub use crate::tts::{TtsManager, TtsProvider};
 #[cfg(feature = "channel-twitter")]
@@ -13365,7 +13367,7 @@ impl std::fmt::Display for UnknownChannelId {
             f,
             "Unknown channel '{channel_id}'. Supported: telegram, discord, slack, mattermost, \
             signal, matrix, whatsapp, qq, lark, feishu, dingtalk, wecom, wecom_ws, nextcloud_talk, \
-            linq, email, gmail_push, git, twitter, mochat, imessage, line, voice-call"
+            linq, email, gmail_push, git, twitter, mochat, timeatlas, imessage, line, voice-call"
         )
     }
 }
@@ -14107,6 +14109,23 @@ fn build_channel_by_id(
         #[cfg(not(feature = "channel-mochat"))]
         "mochat" => {
             anyhow::bail!("Mochat channel requires the `channel-mochat` feature");
+        }
+        #[cfg(feature = "channel-timeatlas")]
+        "timeatlas" => {
+            let ta = config
+                .channels
+                .timeatlas
+                .get("default")
+                .context("Time Atlas channel is not configured")?;
+            Ok(Arc::new(TimeAtlasChannel::new(
+                ta.proxy_url.clone(),
+                ta.token.clone(),
+                "default",
+            )))
+        }
+        #[cfg(not(feature = "channel-timeatlas"))]
+        "timeatlas" => {
+            anyhow::bail!("Time Atlas channel requires the `channel-timeatlas` feature");
         }
         #[cfg(feature = "channel-imessage")]
         "imessage" => {
@@ -16024,6 +16043,36 @@ fn collect_configured_channels_with_authority(
                 .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
             "Mochat channel is configured but this build was compiled without \
              `channel-mochat`; skipping Mochat."
+        );
+    }
+
+    #[cfg(feature = "channel-timeatlas")]
+    for (alias, ta) in &config.channels.timeatlas {
+        if !active_channel_aliases.contains(&format!("timeatlas.{alias}")) {
+            continue;
+        }
+        if !ta.enabled {
+            continue;
+        }
+        channels.push(ConfiguredChannel {
+            display_name: "Time Atlas",
+            alias: Some(alias.clone()),
+            channel: Arc::new(TimeAtlasChannel::new(
+                ta.proxy_url.clone(),
+                ta.token.clone(),
+                alias.clone(),
+            )),
+        });
+    }
+
+    #[cfg(not(feature = "channel-timeatlas"))]
+    if !config.channels.timeatlas.is_empty() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            "Time Atlas channel is configured but this build was compiled without \
+             `channel-timeatlas`; skipping Time Atlas."
         );
     }
 
@@ -18401,6 +18450,20 @@ pub async fn deliver_announcement(
         #[cfg(not(feature = "whatsapp-web"))]
         "whatsapp" | "whatsapp-web" | "whatsapp_web" => {
             anyhow::bail!("WhatsApp channel requires the `whatsapp-web` feature");
+        }
+        #[cfg(feature = "channel-timeatlas")]
+        "timeatlas" => {
+            let ta = config
+                .channels
+                .timeatlas
+                .get(alias)
+                .ok_or_else(not_configured)?;
+            let ch = TimeAtlasChannel::new(ta.proxy_url.clone(), ta.token.clone(), alias);
+            zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
+        }
+        #[cfg(not(feature = "channel-timeatlas"))]
+        "timeatlas" => {
+            anyhow::bail!("Time Atlas channel requires the `channel-timeatlas` feature");
         }
         other => anyhow::bail!("unsupported delivery channel: {other}"),
     }

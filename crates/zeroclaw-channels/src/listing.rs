@@ -149,6 +149,11 @@ const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
         compiled: cfg!(feature = "channel-mochat"),
     },
     ChannelCompileSpec {
+        schema_name: Some("Time Atlas"),
+        type_keys: &["timeatlas"],
+        compiled: cfg!(feature = "channel-timeatlas"),
+    },
+    ChannelCompileSpec {
         schema_name: Some("LINE"),
         type_keys: &["line"],
         compiled: cfg!(feature = "channel-line"),

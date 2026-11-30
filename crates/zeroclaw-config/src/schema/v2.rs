@@ -89,6 +89,7 @@ pub const V3_CHANNEL_TYPES: &[&str] = &[
     "qq",
     "twitter",
     "mochat",
+    "timeatlas",
     "nostr",
     "clawdtalk",
     "reddit",
