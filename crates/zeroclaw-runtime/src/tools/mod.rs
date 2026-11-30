@@ -8350,6 +8350,7 @@ permissions = ["http_client"]
             None,
             None,
             None,
+            None,
         )
         .expect("tool registry builds without a shell")
         .tools;
