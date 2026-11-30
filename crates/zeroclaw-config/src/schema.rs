@@ -15678,6 +15678,12 @@ pub struct RiskProfileConfig {
     /// `<server>__<tool>` MCP names that would otherwise be auto-admitted
     /// by the `allowed_tools` MCP exception described above.
     pub excluded_tools: Vec<String>,
+    /// Glob patterns that `file_read` paths must match (matched against the
+    /// canonicalized absolute path). Empty list disables glob filtering,
+    /// preserving the backward-compatible behaviour where any path inside an
+    /// allowed root is readable. Example: `["**/SKILL.md", "**/references/*.md"]`.
+    #[serde(default)]
+    pub file_read_allowed_patterns: Vec<String>,
     // ── Sandbox (from security.sandbox) ─────────────────────────────
     /// Whether the sandbox is enabled for this profile. `None` inherits global.
     pub sandbox_enabled: Option<bool>,
@@ -15710,6 +15716,7 @@ impl Default for RiskProfileConfig {
             allowed_tools: Vec::new(),
             deny_all_tools: false,
             excluded_tools: Vec::new(),
+            file_read_allowed_patterns: Vec::new(),
             sandbox_enabled: None,
             sandbox_backend: None,
             firejail_args: Vec::new(),
@@ -18869,6 +18876,14 @@ pub struct MatrixConfig {
     #[tab(Behavior)]
     #[serde(default = "default_channel_approval_timeout_secs")]
     pub approval_timeout_secs: u64,
+    /// When true (default), approval prompts that offer reactions also show
+    /// the typed `<TOKEN> approve` / `<TOKEN> deny` / `<TOKEN> always`
+    /// commands. When false, they show only the reaction instruction, and the
+    /// typed commands follow in a separate message if any reaction cannot be
+    /// added. Typed replies are accepted either way.
+    #[tab(Behavior)]
+    #[serde(default = "default_true")]
+    pub approval_typed_instructions: bool,
     /// When true (default), replies are sent as thread replies. Starts a new thread from the
     /// incoming message when none exists. When false, only continues existing threads.
     #[tab(Behavior)]
@@ -38474,6 +38489,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -38514,6 +38530,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -38597,6 +38614,17 @@ allowed_users = ["@u:matrix.org"]
 "#;
         let parsed: MatrixConfig = toml::from_str(toml).unwrap();
         assert!(parsed.reply_in_thread);
+    }
+
+    #[test]
+    async fn matrix_config_approval_typed_instructions_defaults_to_true() {
+        let toml = r#"
+homeserver = "https://matrix.org"
+access_token = "tok"
+"#;
+        let parsed: MatrixConfig = toml::from_str(toml).unwrap();
+        assert!(parsed.approval_typed_instructions);
+        assert!(MatrixConfig::default().approval_typed_instructions);
     }
 
     #[test]
@@ -38700,6 +38728,7 @@ allowed_users = ["@u:matrix.org"]
                     mention_only: false,
                     password: None,
                     approval_timeout_secs: 300,
+                    approval_typed_instructions: true,
                     reply_in_thread: true,
                     ack_reactions: Some(true),
                     excluded_tools: vec![],
@@ -49166,6 +49195,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49217,6 +49247,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49249,6 +49280,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49282,6 +49314,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49326,6 +49359,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 mention_only: false,
                 password: None,
                 approval_timeout_secs: 300,
+                approval_typed_instructions: true,
                 reply_in_thread: true,
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
@@ -49369,6 +49403,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 mention_only: false,
                 password: None,
                 approval_timeout_secs: 300,
+                approval_typed_instructions: true,
                 reply_in_thread: true,
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
@@ -49417,6 +49452,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 recovery_key: None,
                 password: None,
                 approval_timeout_secs: 300,
+                approval_typed_instructions: true,
                 reply_in_thread: true,
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
@@ -49533,6 +49569,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49577,6 +49614,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49617,6 +49655,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49664,6 +49703,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
