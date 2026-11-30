@@ -7,11 +7,13 @@ import type {
   DiagResult,
   MemoryEntry,
   CostSummary,
+  OpenRouterCredits,
   CliTool,
   HealthSnapshot,
   Session,
   ChannelDetail,
   SessionMessagesResponse,
+  SessionStateResponse,
   TuiEntry,
 } from "../types/api";
 import type { components } from "./api-generated";
@@ -2227,6 +2229,14 @@ export function getCostForAgent(alias: string): Promise<CostSummary> {
   );
 }
 
+/** Account-level OpenRouter credits. Returns null when the integration is not
+ * active, lacks a management key, or cannot currently reach the credits API. */
+export function getOpenRouterCredits(): Promise<OpenRouterCredits | null> {
+  return apiFetch<OpenRouterCredits | undefined>("/api/openrouter/credits").then(
+    (credits) => credits ?? null,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Sessions
 // ---------------------------------------------------------------------------
@@ -2250,6 +2260,21 @@ export function getSessionMessages(
 ): Promise<SessionMessagesResponse> {
   return apiFetch<SessionMessagesResponse>(
     `/api/sessions/${encodeURIComponent(id)}/messages`,
+  );
+}
+
+/**
+ * Whether a persisted session's turn is still running on the gateway. The
+ * signal lets a caller that stops watching cancel the request rather than
+ * leave it to finish unobserved.
+ */
+export function getSessionState(
+  id: string,
+  signal?: AbortSignal,
+): Promise<SessionStateResponse> {
+  return apiFetch<SessionStateResponse>(
+    `/api/sessions/${encodeURIComponent(id)}/state`,
+    signal ? { signal } : {},
   );
 }
 
