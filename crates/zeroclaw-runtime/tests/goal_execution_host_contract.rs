@@ -2776,6 +2776,7 @@ impl EngineFixture {
 
 mod supervisor_error_contract {
     use super::*;
+    use std::sync::Weak;
     use tokio::sync::Semaphore;
 
     #[derive(Clone, Copy)]
@@ -2920,6 +2921,215 @@ mod supervisor_error_contract {
         }
     }
 
+    type ResumeAtProjection = Mutex<Option<(Weak<GoalExecutionSupervisor>, GoalExecutionScope)>>;
+
+    struct ProjectionRaceRegistry {
+        store: Arc<SqliteTaskStore>,
+        resume: Arc<ResumeAtProjection>,
+    }
+
+    #[async_trait]
+    impl GoalTaskRegistry for ProjectionRaceRegistry {
+        async fn current_goal_for_session(
+            &self,
+            session_id: &str,
+        ) -> anyhow::Result<Option<TaskRecord>> {
+            let current = self.store.current_goal_for_session(session_id).await?;
+            let armed = self.resume.lock().unwrap().clone();
+            if let (Some(task), Some((supervisor, scope))) = (&current, armed)
+                && task.id == scope.task_id()
+                && task.status == TaskStatus::Paused
+                && scope.execution_epoch().checked_add(1) == Some(task.execution_epoch)
+                && !supervisor.upgrade().unwrap().owns_scope(&scope).await
+            {
+                // Earlier reads still see the predecessor owned by the supervisor.
+                // This read has captured the paused task for the final response, but
+                // its extension has not been loaded yet. Commit the real guarded
+                // Resume before allowing that response read to proceed.
+                assert!(self.resume.lock().unwrap().take().is_some());
+                assert_eq!(
+                    self.store
+                        .resume_session_goal(
+                            &task.id,
+                            session_id,
+                            task.execution_epoch,
+                            task.owner_pid,
+                            &task.owner_boot_id,
+                        )
+                        .await?,
+                    GoalTransitionResult::Applied
+                );
+            }
+            Ok(current)
+        }
+
+        async fn get_goal_task(&self, task_id: &str) -> anyhow::Result<Option<GoalTaskRecord>> {
+            self.store.get_goal_task(task_id).await
+        }
+
+        async fn create_or_replace_session_goal(
+            &self,
+            task: TaskRecord,
+            goal: GoalTaskRecord,
+        ) -> anyhow::Result<GoalTransitionResult> {
+            self.store.create_or_replace_session_goal(task, goal).await
+        }
+
+        async fn pause_session_goal(
+            &self,
+            task_id: &str,
+            session_id: &str,
+            expected_epoch: i64,
+            pause: GoalPauseState,
+        ) -> anyhow::Result<GoalTransitionResult> {
+            self.store
+                .pause_session_goal(task_id, session_id, expected_epoch, pause)
+                .await
+        }
+
+        async fn terminal_reason_for_session_goal(
+            &self,
+            task_id: &str,
+            session_id: &str,
+        ) -> anyhow::Result<Option<String>> {
+            self.store
+                .terminal_reason_for_session_goal(task_id, session_id)
+                .await
+        }
+
+        async fn finish_session_goal(
+            &self,
+            task_id: &str,
+            session_id: &str,
+            expected_epoch: i64,
+            status: TaskStatus,
+            error: Option<String>,
+        ) -> anyhow::Result<GoalTransitionResult> {
+            self.store
+                .finish_session_goal(task_id, session_id, expected_epoch, status, error)
+                .await
+        }
+
+        async fn latest_active_goal_for_agent(
+            &self,
+            _agent: &str,
+        ) -> anyhow::Result<Option<TaskRecord>> {
+            panic!("unexpected legacy agent lookup")
+        }
+
+        async fn latest_active_goal_for_context(
+            &self,
+            _agent: &str,
+            _originator_route: Option<&str>,
+            _principal_id: Option<&str>,
+        ) -> anyhow::Result<Option<TaskRecord>> {
+            panic!("unexpected legacy context lookup")
+        }
+
+        async fn latest_active_goal_id_for_context(
+            &self,
+            _agent: &str,
+            _originator_route: Option<&str>,
+            _principal_id: Option<&str>,
+        ) -> anyhow::Result<Option<String>> {
+            panic!("unexpected legacy context-id lookup")
+        }
+
+        async fn update_goal_limits(
+            &self,
+            _task_id: &str,
+            _token_limit: Option<u64>,
+            _cost_limit_usd: Option<f64>,
+        ) -> anyhow::Result<()> {
+            panic!("unexpected legacy limits update")
+        }
+
+        async fn update_goal_pause(
+            &self,
+            _task_id: &str,
+            _pause: Option<GoalPauseState>,
+        ) -> anyhow::Result<()> {
+            panic!("unexpected legacy pause update")
+        }
+
+        async fn set_continuation_context(
+            &self,
+            _task_id: &str,
+            _context: Option<TaskContinuationContext>,
+        ) -> anyhow::Result<()> {
+            panic!("unexpected continuation update")
+        }
+
+        async fn get_continuation_context(
+            &self,
+            _task_id: &str,
+        ) -> anyhow::Result<Option<TaskContinuationContext>> {
+            panic!("unexpected continuation lookup")
+        }
+
+        async fn begin_operation_dispatch(
+            &self,
+            _task_id: &str,
+            _session_id: &str,
+            _expected_epoch: i64,
+            _pending_call_id: &str,
+        ) -> anyhow::Result<Option<zeroclaw_goal::task::GoalDispatchStart>> {
+            panic!("unexpected provider dispatch")
+        }
+
+        async fn resume_session_goal(
+            &self,
+            _task_id: &str,
+            _session_id: &str,
+            _expected_epoch: i64,
+            _owner_pid: u32,
+            _owner_boot_id: &str,
+        ) -> anyhow::Result<GoalTransitionResult> {
+            panic!("the concurrent writer must use the underlying durable store")
+        }
+
+        async fn admit_pending_operation(
+            &self,
+            _task_id: &str,
+            _session_id: &str,
+            _expected_epoch: i64,
+            _pending_call_id: &str,
+        ) -> anyhow::Result<GoalTransitionResult> {
+            panic!("unexpected provider operation admission")
+        }
+
+        async fn settle_pending_operation(
+            &self,
+            _task_id: &str,
+            _session_id: &str,
+            _admitted_epoch: i64,
+            _pending_call_id: &str,
+            _accounting_state: GoalAccountingState,
+        ) -> anyhow::Result<GoalTransitionResult> {
+            panic!("unexpected provider operation settlement")
+        }
+
+        async fn update_session_goal_limits(
+            &self,
+            _task_id: &str,
+            _session_id: &str,
+            _expected_epoch: i64,
+            _token_limit: Option<u64>,
+            _cost_limit_usd: Option<f64>,
+        ) -> anyhow::Result<GoalTransitionResult> {
+            panic!("unexpected limits update")
+        }
+
+        async fn delete_session_goal(
+            &self,
+            _task_id: &str,
+            _session_id: &str,
+            _expected_epoch: i64,
+        ) -> anyhow::Result<GoalTransitionResult> {
+            panic!("unexpected goal deletion")
+        }
+    }
+
     struct Fixture {
         config: Config,
         source: GoalHostSettingsSource,
@@ -2946,6 +3156,19 @@ mod supervisor_error_contract {
             accounting: Option<GoalAccountingState>,
             real_accounting: bool,
         ) -> Self {
+            Self::new_with_registry(turn, Some(fault), accounting, real_accounting, |store| {
+                store
+            })
+            .await
+        }
+
+        async fn new_with_registry(
+            turn: HeldTurn,
+            fault: Option<ScriptedFault>,
+            accounting: Option<GoalAccountingState>,
+            real_accounting: bool,
+            registry: impl FnOnce(Arc<SqliteTaskStore>) -> Arc<dyn GoalTaskRegistry>,
+        ) -> Self {
             let directory = TempDir::new().unwrap();
             let store = Arc::new(SqliteTaskStore::new(&directory.path().join("control")).unwrap());
             let config = valid_goal_config(true);
@@ -2961,7 +3184,7 @@ mod supervisor_error_contract {
                     verifiers: VecDeque::from([SCRIPTED_COMPLETE.to_owned()]),
                     steps: Vec::new(),
                     events: Vec::new(),
-                    fault: Some(fault),
+                    fault,
                 })),
                 control_db: directory.path().join("control/control_plane.db"),
                 ledger_file: directory.path().join("state/costs.jsonl"),
@@ -2978,7 +3201,7 @@ mod supervisor_error_contract {
                 rebind_entered: Semaphore::new(0),
                 release_rebind: Semaphore::new(0),
             });
-            let runtime = GoalRuntime::new(store.clone() as Arc<dyn GoalTaskRegistry>);
+            let runtime = GoalRuntime::new(registry(store.clone()));
             let factory: Arc<dyn GoalOperationAccountingFactory> = if real_accounting {
                 let tracker = Arc::new(
                     zeroclaw_config::cost::CostTracker::new(
@@ -3160,6 +3383,68 @@ mod supervisor_error_contract {
                 .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap()
         }
+    }
+
+    async fn fenced_pause_projection(
+        resume_between_reads: bool,
+    ) -> (Fixture, Option<GoalResponse>) {
+        let resume = Arc::new(ResumeAtProjection::default());
+        let mut fixture =
+            Fixture::new_with_registry(HeldTurn::Parent, None, None, false, |store| {
+                Arc::new(ProjectionRaceRegistry {
+                    store,
+                    resume: Arc::clone(&resume),
+                })
+            })
+            .await;
+        fixture.start().await;
+        let mut pause = fixture.pause().await;
+        if resume_between_reads {
+            *resume.lock().unwrap() =
+                Some((Arc::downgrade(&fixture.supervisor), fixture.scope.clone()));
+        }
+        fixture.driver.release.add_permits(1);
+        let response = fixture
+            .supervisor
+            .launch_after_response(&fixture.source, &mut pause)
+            .await
+            .unwrap();
+        assert!(resume.lock().unwrap().is_none(), "Resume hook did not fire");
+        assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+        (fixture, response)
+    }
+
+    #[tokio::test]
+    async fn supervisor_fenced_pause_projection_preserves_stable_pause() {
+        let (fixture, response) = fenced_pause_projection(false).await;
+        let Some(GoalResponse::Paused(projection)) = response else {
+            panic!("stable pause must project after predecessor drain: {response:?}");
+        };
+        assert_eq!(projection.task_id, fixture.scope.task_id());
+        assert_eq!(projection.status, TaskStatus::Paused);
+        assert_eq!(
+            projection.execution_epoch,
+            fixture.scope.execution_epoch() + 1
+        );
+        assert_eq!(
+            projection.pause_reason,
+            Some(GoalPauseReason::OperatorPaused)
+        );
+        assert!(projection.resumable);
+    }
+
+    #[tokio::test]
+    async fn supervisor_fenced_pause_projection_omits_superseded_resume() {
+        let (fixture, response) = fenced_pause_projection(true).await;
+        let resumed = fixture.task().await;
+        assert_eq!(resumed.id, fixture.scope.task_id());
+        assert_eq!(resumed.status, TaskStatus::Running);
+        assert_eq!(resumed.execution_epoch, fixture.scope.execution_epoch() + 2);
+        assert_eq!(fixture.goal().await.pause_reason, None);
+        assert!(
+            response.is_none(),
+            "the superseded pause must not be projected with resumed extension data: {response:?}"
+        );
     }
 
     #[tokio::test]

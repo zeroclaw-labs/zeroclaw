@@ -1300,13 +1300,14 @@ impl GoalExecutionSupervisor {
         if current.status == TaskStatus::Running {
             return Ok(None);
         }
-        let goal = self
-            .engine
-            .registry
-            .get_goal_task(&current.id)
-            .await?
-            .context("Goal extension disappeared after fenced-operation classification")?;
-        let projection = super::GoalStatusProjection::from_parts(&current, &goal);
+        let registry = self.engine.registry.as_ref();
+        let Some(projection) = super::project_task_snapshot(registry, &current, async || {
+            registry.current_goal_for_session(scope.session_id()).await
+        })
+        .await?
+        else {
+            return Ok(None);
+        };
         Ok(Some(match current.status {
             TaskStatus::Paused => GoalResponse::Paused(projection),
             TaskStatus::Cancelled => GoalResponse::Cancelled(projection),
