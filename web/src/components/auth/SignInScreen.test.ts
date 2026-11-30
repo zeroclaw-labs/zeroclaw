@@ -187,6 +187,37 @@ test("choosing a provider starts its sign-in once", async () => {
   });
 });
 
+test("localhost pairing recovery shows the CLI command directly, never a generate button", async () => {
+  const originalHostname = fakeWindow.location.hostname;
+  const originalPort = fakeWindow.location.port;
+  fakeWindow.location.hostname = "localhost";
+  fakeWindow.location.port = "42617";
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(JSON.stringify({ pairing_code: null, pairing_required: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(createElement(PairingDialog, { onPair }));
+    });
+    const rendered = JSON.stringify(renderer!.toJSON());
+    assert.equal(rendered.includes("Generate pairing code"), false);
+    assert.ok(rendered.includes("Pairing codes can only be generated on the machine running the gateway"));
+    assert.ok(rendered.includes("zeroclaw gateway get-paircode --new --port 42617"));
+    assert.equal(renderer!.root.findAllByType("button").length, 1);
+    await act(async () => {
+      renderer!.unmount();
+    });
+  } finally {
+    globalThis.fetch = realFetch;
+    fakeWindow.location.hostname = originalHostname;
+    fakeWindow.location.port = originalPort;
+  }
+});
+
 test("every shipped locale has the sign-in strings, placeholders intact", () => {
   const source = readFileSync(new URL("../../lib/i18n.ts", import.meta.url), "utf8");
   const blocks = new Map<string, string>();
