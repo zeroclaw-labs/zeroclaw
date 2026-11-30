@@ -389,8 +389,11 @@ pub trait GoalTaskRegistry: Send + Sync {
 
     /// Complete a lifecycle transition only for the exact running or paused
     /// Goal epoch. Terminal state remains owned by the task record. This method
-    /// does not inspect or clear the pending-operation slot; callers must
-    /// settle that slot before finishing. If an executor disappears with the
+    /// does not inspect or clear the pending-operation slot. Completion must
+    /// settle the slot first. Cancellation may fence the Goal immediately
+    /// while an operation is pending; the admitted operation still owns its
+    /// exact settlement and the reservation still prevents replacement.
+    /// If an executor disappears with the
     /// slot still reserved, the Goal remains fenced for the rest of that daemon
     /// boot. The store does not recover an abandoned reservation during the
     /// same daemon boot; a controller must explicitly classify or settle it
