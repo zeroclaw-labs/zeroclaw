@@ -947,11 +947,16 @@ pub(crate) async fn run_responses_sse(
             None => break,
         }
 
-        while let Some(idx) = chunk_buf.find("\n\n") {
-            let chunk_str = chunk_buf[..idx].to_string();
-            chunk_buf = chunk_buf[idx + 2..].to_string();
+        // Cursor-based SSE framing: scan all complete records in `chunk_buf`
+        // without shifting on each event, then compact once per read.
+        let mut cursor = 0;
+        let mut stop_stream = false;
+        while let Some(rel_idx) = chunk_buf[cursor..].find("\n\n") {
+            let end = cursor + rel_idx;
+            let chunk_str = &chunk_buf[cursor..end];
+            cursor = end + 2;
 
-            match process_sse_chunk(&chunk_str, &mut state) {
+            match process_sse_chunk(chunk_str, &mut state) {
                 Ok(events) => {
                     for event in events {
                         if let StreamEvent::TextDelta(ref chunk) = event {
@@ -970,7 +975,8 @@ pub(crate) async fn run_responses_sse(
                         }
                     }
                     if state.saw_completion {
-                        break 'stream;
+                        stop_stream = true;
+                        break;
                     }
                 }
                 Err(err) => {
@@ -982,6 +988,12 @@ pub(crate) async fn run_responses_sse(
                     }
                 }
             }
+        }
+        if cursor > 0 {
+            chunk_buf.drain(..cursor);
+        }
+        if stop_stream {
+            break 'stream;
         }
     }
 
@@ -1299,7 +1311,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             native_tool_calling: true,
-            vision: false,
+            vision: true,
             prompt_caching: false,
             extended_thinking: false,
         }
@@ -1370,12 +1382,8 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             messages.push(ChatMessage::system(sys));
         }
         messages.push(ChatMessage::user(message));
-        let (instructions, input) = build_responses_input(&messages);
-        let instructions = if instructions.is_empty() {
-            None
-        } else {
-            Some(instructions)
-        };
+        let (instructions, input) = build_responses_input(&messages, model);
+        let instructions = instructions.filter(|text| !text.is_empty());
         let req = self.build_request(instructions, input, None, model, temperature, false);
         let response = self
             .apply_opencode_session_header(
@@ -1419,12 +1427,8 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         let credential = self.credential.as_ref().ok_or_else(|| {
             anyhow::Error::msg("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
         })?;
-        let (instructions, input) = build_responses_input(request.messages);
-        let instructions = if instructions.is_empty() {
-            None
-        } else {
-            Some(instructions)
-        };
+        let (instructions, input) = build_responses_input(request.messages, model);
+        let instructions = instructions.filter(|text| !text.is_empty());
         let tools = convert_tools(request.tools);
         let tools_count = tools.as_ref().map_or(0, Vec::len);
         let mut req = self.build_request(instructions, input, tools, model, temperature, false);
@@ -1526,12 +1530,8 @@ impl ModelProvider for OpenAiResponsesModelProvider {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
         let handle = ::zeroclaw_spawn::spawn!(async move {
-            let (instructions, input) = build_responses_input(&messages_owned);
-            let instructions = if instructions.is_empty() {
-                None
-            } else {
-                Some(instructions)
-            };
+            let (instructions, input) = build_responses_input(&messages_owned, &model);
+            let instructions = instructions.filter(|text| !text.is_empty());
             let tools = convert_tools(tools_owned.as_deref());
             let tools_count = tools.as_ref().map_or(0, Vec::len);
             let has_tools = has_responses_tools(tools.as_deref());
@@ -1820,6 +1820,10 @@ mod tool_round_policy_tests {
         policy: Option<ToolRoundPolicy>,
         tool_shape: u8,
     ) -> serde_json::Value {
+        // The proxy tests point the process-wide runtime proxy at a throwaway
+        // server for the OpenAI services; a client built while one of them
+        // runs would send this fixture's request there instead.
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
         let captured = Arc::new(Mutex::new(None));
         let capture = Arc::clone(&captured);
         let path = match wire {
@@ -2271,6 +2275,184 @@ mod tests {
         }
         assert_eq!(text.as_deref(), Some("fallback"));
         assert!(saw_final, "response.completed must emit Final");
+    }
+
+    async fn capture_responses_bodies(
+        stream: bool,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        String,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::http::header;
+        use axum::response::IntoResponse;
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/responses",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    sink.lock().unwrap().push(body);
+                    if stream {
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"output_text\":\"ok\"}}\n\n",
+                        )
+                            .into_response()
+                    } else {
+                        Json(serde_json::json!({"output_text": "ok", "output": []}))
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (captured, format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn responses_api_key_requests_use_developer_prompt_for_gpt62_only() {
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let messages = vec![
+            ChatMessage::system("PROMPT-UNIQUE"),
+            ChatMessage::user("hi"),
+        ];
+        let tools = vec![ToolSpec::new(
+            "shell",
+            "run",
+            serde_json::json!({"type": "object"}),
+        )];
+
+        for stream in [false, true] {
+            let (captured, url, server) = capture_responses_bodies(stream).await;
+            let provider = OpenAiResponsesModelProvider::builder("test")
+                .api_url(&url)
+                .credential(Some("test-key"))
+                .build();
+            for model in ["gpt-6.2-sol", "us.openai.gpt-6.2-astra", "gpt-6.1"] {
+                let request = ProviderChatRequest {
+                    messages: &messages,
+                    tools: Some(&tools),
+                    thinking: None,
+                };
+                if stream {
+                    let mut events =
+                        provider.stream_chat(request, model, None, StreamOptions::new(true));
+                    while let Some(event) = events.next().await {
+                        event.expect("stream event");
+                    }
+                } else {
+                    provider.chat(request, model, None).await.expect("chat");
+                }
+            }
+            server.abort();
+
+            let bodies = captured.lock().unwrap();
+            assert_eq!(bodies.len(), 3);
+            for body in &bodies[..2] {
+                assert!(
+                    body.get("instructions").is_none(),
+                    "stream={stream}: {body}"
+                );
+                let input = body["input"].as_array().unwrap();
+                assert_eq!(input[0]["type"], "message");
+                assert_eq!(input[0]["role"], "developer");
+                assert_eq!(input[0]["content"][0]["type"], "input_text");
+                assert_eq!(input[0]["content"][0]["text"], "PROMPT-UNIQUE");
+                assert_eq!(input[1]["role"], "user");
+                assert_eq!(body.to_string().matches("PROMPT-UNIQUE").count(), 1);
+                assert_eq!(body["tools"][0]["name"], "shell");
+            }
+            assert_eq!(bodies[1]["model"], "us.openai.gpt-6.2-astra");
+            let legacy = &bodies[2];
+            assert_eq!(legacy["instructions"], "PROMPT-UNIQUE");
+            assert_eq!(legacy["input"].as_array().unwrap().len(), 1);
+            assert_eq!(legacy["input"][0]["role"], "user");
+            assert_eq!(legacy["tools"][0]["name"], "shell");
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_api_key_empty_system_keeps_instructions_semantically_valid() {
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let (captured, url, server) = capture_responses_bodies(false).await;
+        let provider = OpenAiResponsesModelProvider::builder("test")
+            .api_url(&url)
+            .credential(Some("test-key"))
+            .build();
+        let messages = vec![ChatMessage::system(""), ChatMessage::user("hi")];
+        for model in ["gpt-6.2-sol", "gpt-6.1"] {
+            provider
+                .chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    model,
+                    None,
+                )
+                .await
+                .expect("chat");
+        }
+        server.abort();
+        let bodies = captured.lock().unwrap();
+        for body in bodies.iter() {
+            assert!(body.get("instructions").is_none(), "{body}");
+        }
+        // No empty developer placeholder for GPT-6.2; only the user turn remains.
+        assert_eq!(bodies[0]["input"].as_array().unwrap().len(), 1);
+        assert_eq!(bodies[0]["input"][0]["role"], "user");
+    }
+
+    #[tokio::test]
+    async fn responses_api_key_missing_system_preserves_default_prompt() {
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let (captured, url, server) = capture_responses_bodies(false).await;
+        let provider = OpenAiResponsesModelProvider::builder("test")
+            .api_url(&url)
+            .credential(Some("test-key"))
+            .build();
+        let messages = [ChatMessage::user("hi")];
+        for model in ["gpt-6.2-sol", "gpt-6.1"] {
+            provider
+                .chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    model,
+                    None,
+                )
+                .await
+                .expect("chat");
+        }
+        server.abort();
+
+        let bodies = captured.lock().unwrap();
+        let [modern, legacy] = bodies.as_slice() else {
+            panic!("expected two requests, got {}", bodies.len());
+        };
+        let fallback = "You are ZeroClaw, a concise and helpful coding assistant.";
+        let user = serde_json::json!({
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]
+        });
+        let developer = serde_json::json!({
+            "type": "message", "role": "developer",
+            "content": [{"type": "input_text", "text": fallback}]
+        });
+        assert!(modern.get("instructions").is_none(), "{modern}");
+        assert_eq!(modern["input"], serde_json::json!([developer, &user]));
+        assert_eq!(legacy["instructions"], fallback);
+        assert_eq!(legacy["input"], serde_json::json!([user]));
     }
 
     #[tokio::test]
@@ -3807,6 +3989,100 @@ mod tests {
         assert!(
             message.contains("raise timeout_secs above 300s"),
             "idle message must name the knob that raises the bound: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_completions_does_not_advertise_vision_while_responses_emits_input_image() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(
+                    |State(log): State<Arc<Mutex<Vec<serde_json::Value>>>>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        log.lock().unwrap().push(body);
+                        Json(serde_json::json!({
+                            "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/responses",
+                post(
+                    |State(log): State<Arc<Mutex<Vec<serde_json::Value>>>>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        log.lock().unwrap().push(body);
+                        Json(serde_json::json!({
+                            "output": [{
+                                "type": "message",
+                                "content": [{"type": "output_text", "text": "ok"}]
+                            }]
+                        }))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&captured));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let user_msg = ChatMessage::user("describe [IMAGE:data:image/png;base64,QUJD]");
+
+        // 1. Legacy Chat Completions provider: does NOT advertise vision and serializes content as string.
+        let chat_provider = OpenAiModelProvider::builder("openai.chat")
+            .credential(Some("sk-test"))
+            .base_url(&format!("http://{addr}"))
+            .build();
+        assert!(!chat_provider.capabilities().vision);
+        let _ = chat_provider
+            .chat_with_history(std::slice::from_ref(&user_msg), "gpt-4o", None)
+            .await
+            .unwrap();
+
+        // 2. Responses provider: advertises vision AND emits an `input_image` content part.
+        let responses_provider = OpenAiResponsesModelProvider::builder("openai.responses")
+            .credential(Some("sk-test"))
+            .api_url(&format!("http://{addr}/responses"))
+            .build();
+        assert!(responses_provider.capabilities().vision);
+        let req = crate::traits::ChatRequest {
+            messages: std::slice::from_ref(&user_msg),
+            tools: None,
+            thinking: None,
+        };
+        let _ = responses_provider.chat(req, "gpt-4o", None).await.unwrap();
+
+        server.abort();
+
+        let payloads = captured.lock().unwrap();
+        assert_eq!(payloads.len(), 2);
+
+        // Chat Completions sends user content as a plain string (not image_url parts).
+        let chat_user_content = &payloads[0]["messages"][0]["content"];
+        assert!(
+            chat_user_content.is_string(),
+            "Chat Completions payload should remain string content: {chat_user_content}"
+        );
+
+        // Responses wire emits an `input_image` block carrying the data URI.
+        let responses_content = payloads[1]["input"][0]["content"]
+            .as_array()
+            .expect("Responses input message content must be an array of parts");
+        assert!(
+            responses_content.iter().any(|part| {
+                part.get("type").and_then(|v| v.as_str()) == Some("input_image")
+                    && part.get("image_url").and_then(|v| v.as_str())
+                        == Some("data:image/png;base64,QUJD")
+            }),
+            "Responses payload must include an input_image part: {responses_content:?}"
         );
     }
 }
