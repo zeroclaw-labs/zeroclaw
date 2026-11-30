@@ -14630,7 +14630,7 @@ async fn handle_estop_command(
             // transport nor the exported credential. Only the handshake ran:
             // nothing was sent and the state did not change.
             Err(LocalRpcCallError::Remote { code, .. })
-                if code == zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED =>
+                if code == i64::from(zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED) =>
             {
                 bail!(t("cli-estop-auth-required", ""))
             }

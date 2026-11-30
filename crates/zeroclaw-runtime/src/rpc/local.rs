@@ -386,7 +386,7 @@ pub async fn call_local(
     let mut stream = match connect_initialized(&path, None).await {
         Ok(stream) => stream,
         Err(refused @ LocalRpcCallError::Remote { code, .. })
-            if code == zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED =>
+            if code == i64::from(zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED) =>
         {
             match OperatorCredential::from_env() {
                 Some(credential) => connect_initialized(&path, Some(&credential)).await?,
