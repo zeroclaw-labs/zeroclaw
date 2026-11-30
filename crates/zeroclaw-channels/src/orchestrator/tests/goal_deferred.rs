@@ -3952,6 +3952,30 @@ async fn matrix_goal_new_disposal_failure_preserves_history_and_releases_reserva
 }
 
 #[tokio::test]
+async fn matrix_goal_new_stale_resident_disposal_preserves_history() {
+    if matrix_goal_ingress_delegated_to_fresh_process(stringify!(
+        matrix_goal_new_stale_resident_disposal_preserves_history
+    ))
+    .await
+    {
+        return;
+    }
+    assert_matrix_goal_reset_ingress(MatrixGoalResetCase::StaleDisposal { resident: true }).await;
+}
+
+#[tokio::test]
+async fn matrix_goal_new_stale_nonresident_disposal_preserves_history() {
+    if matrix_goal_ingress_delegated_to_fresh_process(stringify!(
+        matrix_goal_new_stale_nonresident_disposal_preserves_history
+    ))
+    .await
+    {
+        return;
+    }
+    assert_matrix_goal_reset_ingress(MatrixGoalResetCase::StaleDisposal { resident: false }).await;
+}
+
+#[tokio::test]
 async fn matrix_goal_new_dropped_completion_preserves_history_and_releases_reservation() {
     if matrix_goal_ingress_delegated_to_fresh_process(stringify!(
         matrix_goal_new_dropped_completion_preserves_history_and_releases_reservation
@@ -4000,6 +4024,18 @@ async fn matrix_goal_new_full_lane_refusal_releases_reservation_without_reset() 
 }
 
 #[tokio::test]
+async fn matrix_goal_new_full_lane_refusal_preserves_paused_goal() {
+    if matrix_goal_ingress_delegated_to_fresh_process(stringify!(
+        matrix_goal_new_full_lane_refusal_preserves_paused_goal
+    ))
+    .await
+    {
+        return;
+    }
+    assert_matrix_goal_reset_ingress(MatrixGoalResetCase::RefusedAdmissionWithGoal).await;
+}
+
+#[tokio::test]
 async fn matrix_goal_new_keeps_rejection_until_last_overlapping_reset_finishes() {
     if matrix_goal_ingress_delegated_to_fresh_process(stringify!(
         matrix_goal_new_keeps_rejection_until_last_overlapping_reset_finishes
@@ -4020,10 +4056,12 @@ enum MatrixGoalResetCase {
     QueuedBudget,
     QueuedStart,
     DisposalFailure,
+    StaleDisposal { resident: bool },
     DroppedCompletion,
     CancelledAdmission,
     DroppedAdmission,
     RefusedAdmission,
+    RefusedAdmissionWithGoal,
     Overlapping,
     ImmediatePause,
     ImmediateCancel,
@@ -4179,15 +4217,22 @@ impl Channel for HeldMatrixResetChannel {
 
 async fn assert_matrix_goal_reset_ingress(case: MatrixGoalResetCase) {
     use zeroclaw_runtime::control_plane::{ControlPlaneHandle, TaskStatus};
+    use zeroclaw_runtime::cost::CostTracker;
+    use zeroclaw_runtime::goal_accounting::{
+        ModelProviderGoalUsagePricer, RuntimeGoalOperationAccountingFactory,
+    };
 
     let queued_budget = matches!(case, MatrixGoalResetCase::QueuedBudget);
     let queued_start = matches!(case, MatrixGoalResetCase::QueuedStart);
     let disposal_failure = matches!(case, MatrixGoalResetCase::DisposalFailure);
+    let stale_disposal = matches!(case, MatrixGoalResetCase::StaleDisposal { .. });
     let dropped_completion = matches!(case, MatrixGoalResetCase::DroppedCompletion);
     let failed_reset = disposal_failure || dropped_completion;
     let cancelled_admission = matches!(case, MatrixGoalResetCase::CancelledAdmission);
     let dropped_admission = matches!(case, MatrixGoalResetCase::DroppedAdmission);
-    let refused_admission = matches!(case, MatrixGoalResetCase::RefusedAdmission);
+    let refused_with_goal = matches!(case, MatrixGoalResetCase::RefusedAdmissionWithGoal);
+    let refused_admission =
+        matches!(case, MatrixGoalResetCase::RefusedAdmission) || refused_with_goal;
     let abandoned_admission = cancelled_admission || dropped_admission || refused_admission;
     let directory = tempfile::tempdir().unwrap();
     let verifier_server = wiremock::MockServer::start().await;
@@ -4247,7 +4292,7 @@ async fn assert_matrix_goal_reset_ingress(case: MatrixGoalResetCase) {
     let mut message = matrix_msg("@fixture:example.test");
     message.content = "ordinary request before reset".into();
     let key = runtime_conversation_history_key(&context, &message);
-    foreground::install_goal_test_control_plane(&context.persist_locks, &key, handle);
+    foreground::install_goal_test_control_plane(&context.persist_locks, &key, handle.clone());
     if dropped_completion {
         foreground::drop_next_goal_test_reset_completion(&context.persist_locks, &key);
     }
@@ -4258,10 +4303,12 @@ async fn assert_matrix_goal_reset_ingress(case: MatrixGoalResetCase) {
         foreground::drop_next_goal_test_reset_admission(&context.persist_locks, &key);
     }
     let audit = rusqlite::Connection::open(directory.path().join("control_plane.db")).unwrap();
-    if matches!(
+    let existing_goal = if matches!(
         case,
         MatrixGoalResetCase::QueuedBudget
             | MatrixGoalResetCase::DisposalFailure
+            | MatrixGoalResetCase::StaleDisposal { .. }
+            | MatrixGoalResetCase::RefusedAdmissionWithGoal
             | MatrixGoalResetCase::ImmediatePause
             | MatrixGoalResetCase::ImmediateCancel
             | MatrixGoalResetCase::ReadOnlyAndStop
@@ -4279,15 +4326,12 @@ async fn assert_matrix_goal_reset_ingress(case: MatrixGoalResetCase) {
         .await
         .unwrap();
         start.response_delivery_failed().await.unwrap();
-        assert_eq!(
-            registry
-                .current_goal_for_session(&key)
-                .await
-                .unwrap()
-                .unwrap()
-                .status,
-            TaskStatus::Paused
-        );
+        let current = registry
+            .current_goal_for_session(&key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.status, TaskStatus::Paused);
         // Disposal may delete a bound intent before its waiter settles it.
         // Observe claims and applications without requiring a commit order.
         if queued_budget {
@@ -4300,6 +4344,42 @@ async fn assert_matrix_goal_reset_ingress(case: MatrixGoalResetCase) {
                 )
                 .unwrap();
         }
+        Some(current)
+    } else {
+        None
+    };
+    if let MatrixGoalResetCase::StaleDisposal { resident } = case {
+        let slot = foreground::goal_supervisor_slot(&context.persist_locks, &key);
+        // The failed launch delivery left a paused record with no worker.
+        // Select an idle owner or a persisted-only session explicitly.
+        if resident {
+            let accounting = RuntimeGoalOperationAccountingFactory::new(
+                registry.clone(),
+                Arc::new(CostTracker::new(Default::default(), directory.path()).unwrap()),
+                context.agent_alias.to_string(),
+                Arc::new(ModelProviderGoalUsagePricer::new(Arc::default())),
+            )
+            .unwrap();
+            let supervisor = handle
+                .goal_execution_restart()
+                .new_supervisor(Arc::new(
+                    zeroclaw_goal::GoalRuntime::new(registry.clone())
+                        .execution_engine(Arc::new(accounting)),
+                ))
+                .await;
+            *slot.lock().await = Some(supervisor);
+        } else {
+            *slot.lock().await = None;
+        }
+        // A successful SQL statement with zero deleted rows and a surviving
+        // task maps to GoalTransitionResult::Stale, not a storage error.
+        audit
+            .execute_batch(
+                "CREATE TRIGGER fixture_stale_reset_disposal
+                 BEFORE DELETE ON tasks WHEN OLD.kind = 'goal'
+                 BEGIN SELECT RAISE(IGNORE); END;",
+            )
+            .unwrap();
     }
     if disposal_failure {
         audit
@@ -4560,6 +4640,48 @@ async fn assert_matrix_goal_reset_ingress(case: MatrixGoalResetCase) {
         message.id = "fixture-reset".into();
         message.content = "/new".into();
         sender.send(message.clone()).await.unwrap();
+        if stale_disposal {
+            provider.ordinary_release.notify_one();
+            let reset_id = Some(message.id.as_str());
+            let reply = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let replies = channel.sent_messages.lock().await;
+                    if let Some(reply) = replies
+                        .iter()
+                        .find(|reply| reply.in_reply_to.as_deref() == reset_id)
+                    {
+                        break reply.content.clone();
+                    }
+                    drop(replies);
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("reset must reply after the stale deletion");
+            assert_eq!(
+                reply,
+                channel_runtime_cli_string("goal-mode-command-failed"),
+                "reset must not report success when guarded Goal deletion is stale"
+            );
+            let current = registry
+                .current_goal_for_session(&key)
+                .await
+                .unwrap()
+                .expect("stale disposal must leave the durable Goal visible");
+            assert_eq!(current.id, existing_goal.as_ref().unwrap().id);
+            assert_eq!(current.status, TaskStatus::Cancelled);
+            assert!(
+                context
+                    .session_store
+                    .as_ref()
+                    .unwrap()
+                    .load(&key)
+                    .iter()
+                    .any(|row| row.content.contains("ordinary boundary candidate")),
+                "stale disposal must preserve the persisted history"
+            );
+            return;
+        }
         if matches!(case, MatrixGoalResetCase::LaneOrder) {
             message.id = "fixture-following-ordinary".into();
             message.content = "ordinary request after reset".into();
@@ -5009,6 +5131,26 @@ async fn assert_matrix_goal_reset_ingress(case: MatrixGoalResetCase) {
                 })
                 .await
                 .expect("full lane must refuse the reset at actual admission");
+            }
+            if refused_with_goal {
+                // Ingress disposal, if started, holds this lease before the
+                // busy reply. Wait for it to settle before inspecting the row.
+                let _lease = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    foreground::goal_command_lock(&context.persist_locks, &key).lock_owned(),
+                )
+                .await
+                .expect("refused reset must release Goal command serialization");
+                let current = registry
+                    .current_goal_for_session(&key)
+                    .await
+                    .unwrap()
+                    .expect("refused reset must not remove a paused Goal");
+                let before = existing_goal.as_ref().unwrap();
+                assert_eq!(current.id, before.id);
+                assert_eq!(current.status, TaskStatus::Paused);
+                assert_eq!(current.execution_epoch, before.execution_epoch);
+                return;
             }
             message.id = "fixture-start-after-cancelled-reset".into();
             message.content = "/goal start --unlimited fixture retained history objective".into();
