@@ -1003,22 +1003,19 @@ impl QQChannel {
             self.send_media_message(recipient, &file_info, in_reply_to)
                 .await?;
         } else {
-            // Local file upload
-            let path = Path::new(target);
-            if !path.exists() {
-                anyhow::bail!("QQ attachment path not found: {target}");
-            }
-
-            let metadata = tokio::fs::metadata(path).await?;
-            if metadata.len() > QQ_MAX_UPLOAD_BYTES {
-                anyhow::bail!(
-                    "QQ attachment too large ({} bytes, max {}): {target}",
-                    metadata.len(),
-                    QQ_MAX_UPLOAD_BYTES
-                );
-            }
-
-            let file_bytes = tokio::fs::read(path).await?;
+            // Local file upload — open and read bounded bytes from one capability-scoped handle.
+            let ws = self.workspace_dir.clone();
+            let target_owned = target.to_string();
+            let opened = tokio::task::spawn_blocking(move || {
+                crate::util::read_workspace_attachment_limited(
+                    ws.as_deref(),
+                    &target_owned,
+                    QQ_MAX_UPLOAD_BYTES,
+                )
+            })
+            .await
+            .map_err(|e| anyhow::Error::msg(format!("QQ attachment read task failed: {e}")))??;
+            let file_bytes = opened.bytes;
             let (scope_label, target_id) = Self::resolve_recipient(recipient);
             let scope = if scope_label == "groups" {
                 "group"
