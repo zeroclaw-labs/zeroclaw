@@ -1605,7 +1605,7 @@ impl Channel for SimplexChannel {
         }
         result
     }
-    async fn prepare_voice_draft(&self, recipient: &str, id: &str, text: &str) -> Result<()> {
+    async fn prepare_voice_draft(&self, recipient: &str, id: &str, text: &str, force_voice: bool) -> Result<()> {
         ensure!(
             self.allowed(recipient, false),
             "simplex_contact_not_authorized"
@@ -1616,13 +1616,13 @@ impl Channel for SimplexChannel {
             if draft.cancelled {
                 return Ok(());
             }
-            if draft.scope.is_empty() && self.wants_note(recipient, draft.force_voice) {
+            if draft.scope.is_empty() && self.wants_note(recipient, force_voice) {
                 if draft
                     .note
                     .as_ref()
                     .is_none_or(|note| note.revision != self.inner.config.revision())
                 {
-                    draft.note = Some(self.start_note(recipient, draft.force_voice)?);
+                    draft.note = Some(self.start_note(recipient, force_voice)?);
                 }
                 if let Some(note) = &draft.note {
                     note.job.update(text);
@@ -3275,7 +3275,7 @@ mod tests {
         let opener =
             "The opening sentence is long enough to synthesize before the response finishes.";
         channel
-            .prepare_voice_draft("17", &draft, &format!("{opener} Still writing"))
+            .prepare_voice_draft("17", &draft, &format!("{opener} Still writing"), true)
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
