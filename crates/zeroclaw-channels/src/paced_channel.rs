@@ -633,6 +633,20 @@ impl Channel for PacedChannel {
     fn supports_free_form_ask(&self) -> bool {
         self.inner.supports_free_form_ask()
     }
+
+    /// A question waits for a person, so it is not paced, like `request_choice`.
+    fn supports_request_answer(&self) -> bool {
+        self.inner.supports_request_answer()
+    }
+
+    async fn request_answer(
+        &self,
+        question: &str,
+        choices: &[String],
+        timeout: Duration,
+    ) -> Result<zeroclaw_api::channel::AskOutcome> {
+        self.inner.request_answer(question, choices, timeout).await
+    }
 }
 
 #[cfg(test)]
@@ -1535,7 +1549,7 @@ mod tests {
 mod forwarding_tests {
     use super::tests::PacingFixture;
     use super::*;
-    use zeroclaw_api::channel::ChannelRoomContext;
+    use zeroclaw_api::channel::{AskOutcome, ChannelRoomContext};
 
     struct ContextChannel;
 
@@ -1563,6 +1577,21 @@ mod forwarding_tests {
             (room_id == "room1").then(|| ChannelRoomContext {
                 purpose: Some("Arch packaging".to_string()),
             })
+        }
+        fn supports_request_answer(&self) -> bool {
+            true
+        }
+        async fn request_answer(
+            &self,
+            question: &str,
+            choices: &[String],
+            timeout: Duration,
+        ) -> Result<AskOutcome> {
+            Ok(AskOutcome::Answered(format!(
+                "{question}|{}|{}",
+                choices.join(","),
+                timeout.as_secs()
+            )))
         }
     }
 
@@ -1596,5 +1625,16 @@ mod forwarding_tests {
     #[test]
     fn unknown_room_still_reports_no_context() {
         assert!(paced(ContextChannel).room_context("other").is_none());
+    }
+
+    #[tokio::test]
+    async fn request_answer_is_forwarded_to_the_inner_channel() {
+        let wrapped = paced(ContextChannel);
+        assert!(wrapped.supports_request_answer());
+        let outcome = wrapped
+            .request_answer("Pick", &["A".to_string()], Duration::from_secs(7))
+            .await
+            .expect("the inner channel answers");
+        assert_eq!(outcome, AskOutcome::Answered("Pick|A|7".to_string()));
     }
 }
