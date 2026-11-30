@@ -7101,7 +7101,7 @@ async fn update_one_plugin(
             "cli-plugin-update-package-name-reserved",
             &[("name", &reserved)],
             format!(
-                "it will not register: package name '{reserved}' is reserved by a built-in tool. Rename the plugin package so it does not use a reserved built-in tool name."
+                "it will not register: package name '{reserved}' is reserved by a built-in tool. Rename the plugin package so it does not use a reserved built-in tool name"
             ),
         ));
     }
@@ -7140,7 +7140,7 @@ async fn update_one_plugin(
                     "cli-plugin-update-tool-name-reserved",
                     &[("name", &reserved)],
                     format!(
-                        "it will not register: its tool name '{reserved}' is reserved by a built-in tool. Declare a different tool name in the plugin."
+                        "it will not register: its tool name '{reserved}' is reserved by a built-in tool. Declare a different tool name in the plugin"
                     ),
                 ));
             }
