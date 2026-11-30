@@ -7915,6 +7915,46 @@ mod tests {
     }
 
     #[test]
+    fn replace_and_breadcrumb_true_keeps_the_rows_after_the_breadcrumb() {
+        // The caller that sets the flag puts the breadcrumb row first: that row
+        // is new, and the rows it was inserted before keep their time.
+        let (_tmp, store) = open_store();
+        store.create_session("s", "alpha", "/tmp/p", None).unwrap();
+        let session_created = store.load_session("s").unwrap().unwrap().created_at;
+        store
+            .replace_messages_and_breadcrumb("s", &[ca_user("q1"), ca_assistant("a1")], false)
+            .unwrap();
+        let before = ca_messages(&store, "s");
+        ca_pause();
+        store
+            .replace_messages_and_breadcrumb(
+                "s",
+                &[
+                    ca_user(HISTORY_TRIM_BREADCRUMB_CANONICAL),
+                    ca_user("q1"),
+                    ca_assistant("a1"),
+                    ca_user("q2"),
+                ],
+                true,
+            )
+            .unwrap();
+        let after = ca_messages(&store, "s");
+        assert_eq!(after.len(), 4);
+        assert_eq!(after[1].2, before[0].2, "q1 keeps its created_at");
+        assert_eq!(after[2].2, before[1].2, "a1 keeps its created_at");
+        assert!(
+            after[0].2 > before[1].2,
+            "the breadcrumb is new: stamped at the replace"
+        );
+        assert_eq!(after[0].2, after[3].2, "q2 is new, same replace");
+        assert_eq!(
+            store.load_session("s").unwrap().unwrap().created_at,
+            session_created,
+            "acp_sessions.created_at is never rewritten"
+        );
+    }
+
+    #[test]
     fn append_turn_control_keeps_created_at_and_ids() {
         // Control: `append_turn` never deletes, so it already keeps both id and time.
         let (_tmp, store) = open_store();
