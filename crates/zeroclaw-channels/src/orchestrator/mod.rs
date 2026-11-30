@@ -4,6 +4,7 @@
 pub mod acp_embedded;
 #[cfg(feature = "channel-acp-server")]
 pub mod acp_server;
+pub mod consolidation;
 pub mod media_pipeline;
 #[cfg(feature = "channel-mqtt")]
 pub mod mqtt;
@@ -256,7 +257,6 @@ const WHATSAPP_OBSERVED_GROUP_MESSAGE_LABEL: &str = "Observed WhatsApp group mes
 const WHATSAPP_CURRENT_GROUP_MESSAGE_LABEL: &str = "Current WhatsApp group message";
 
 // System prompt functions live in `zeroclaw_runtime::agent::system_prompt`.
-#[allow(unused_imports)]
 pub use zeroclaw_runtime::agent::system_prompt::{
     BOOTSTRAP_MAX_CHARS, COMPACT_BOOTSTRAP_MAX_CHARS, build_system_prompt,
     build_system_prompt_with_mode, build_system_prompt_with_mode_and_autonomy,
@@ -271,8 +271,6 @@ const MIN_CHANNEL_MESSAGE_TIMEOUT_SECS: u64 = 30;
 const CHANNEL_MESSAGE_TIMEOUT_SECS: u64 = 300;
 /// Cap timeout scaling so large max_tool_iterations values do not create unbounded waits.
 const CHANNEL_MESSAGE_TIMEOUT_SCALE_CAP: u64 = 4;
-const CHANNEL_MIN_IN_FLIGHT_MESSAGES: usize = 8;
-const CHANNEL_MAX_IN_FLIGHT_MESSAGES: usize = 64;
 const CHANNEL_TYPING_REFRESH_INTERVAL_SECS: u64 = 4;
 // matrix-sdk typing notices expire after four seconds and suppress resends for
 // the first three seconds. Refresh between those boundaries while the
@@ -7933,20 +7931,36 @@ fn is_non_retryable_channel_listener_error(channel_name: &str, error: &anyhow::E
 fn compute_max_in_flight_messages(
     channel_count: usize,
     max_concurrent_per_channel: usize,
+    min_in_flight_messages: usize,
+    max_in_flight_messages: usize,
 ) -> usize {
+    // Single defensive choke point for the in-flight budget. It computes the
+    // natural budget (`channel_count × per_channel`) and normalizes
+    // out-of-domain config so a config that slips past validation cannot
+    // panic `clamp`, build a zero-permit semaphore, or exceed the global
+    // ceiling. `max_in_flight_messages` is the hard cap: when an inverted
+    // range (`min > max`) arrives, the configured maximum wins and the
+    // floor collapses to it.
+    let hi =
+        max_in_flight_messages.clamp(1, zeroclaw_config::schema::CHANNEL_MAX_IN_FLIGHT_MESSAGES);
+    let lo = min_in_flight_messages
+        .clamp(1, zeroclaw_config::schema::CHANNEL_MAX_IN_FLIGHT_MESSAGES)
+        .min(hi);
     channel_count
         .saturating_mul(max_concurrent_per_channel)
-        .clamp(
-            CHANNEL_MIN_IN_FLIGHT_MESSAGES,
-            CHANNEL_MAX_IN_FLIGHT_MESSAGES,
-        )
+        .clamp(lo, hi)
 }
 
 fn max_in_flight_messages_for_config(
     channel_count: usize,
     config: &zeroclaw_config::schema::ChannelsConfig,
 ) -> usize {
-    compute_max_in_flight_messages(channel_count, config.max_concurrent_per_channel)
+    compute_max_in_flight_messages(
+        channel_count,
+        config.max_concurrent_per_channel,
+        config.min_in_flight_messages,
+        config.max_in_flight_messages,
+    )
 }
 
 fn log_worker_join_result(result: Result<(), tokio::task::JoinError>) {
@@ -12021,6 +12035,39 @@ fn text_gate_reply_matches_approval_route(
         })
 }
 
+/// Text SOP-gate answers from Telegram must still come from a peer-authorized
+/// sender. `trusted_groups` admits group members to the agent, but it must not
+/// turn a group member into an approval authority for a parked SOP run.
+fn telegram_sop_reply_is_peer_authorized(
+    msg: &zeroclaw_api::channel::ChannelMessage,
+    config: &zeroclaw_config::schema::Config,
+) -> bool {
+    if msg.channel != "telegram" {
+        return true;
+    }
+    let Some(alias) = msg.channel_alias.as_deref() else {
+        return false;
+    };
+    let normalize = |entry: &str| {
+        let (prefix, rest) = match entry.strip_prefix('!') {
+            Some(rest) => ("!", rest),
+            None => ("", entry),
+        };
+        format!("{prefix}{}", rest.trim().trim_start_matches('@'))
+    };
+    let peers: Vec<String> = config
+        .channel_external_peers("telegram", alias)
+        .into_iter()
+        .map(|peer| normalize(&peer))
+        .collect();
+    let mut identities: Vec<String> = vec![normalize(&msg.sender)];
+    if let Some(sender_id) = msg.platform_sender_id.as_deref() {
+        identities.push(normalize(sender_id));
+    }
+    let identities: Vec<&str> = identities.iter().map(String::as_str).collect();
+    crate::allowlist::is_identity_allowed(&peers, &identities, crate::allowlist::Match::Sensitive)
+}
+
 /// Resolve a SOP gate answered from a chat channel. Two answer forms converge
 /// here, per the channel-agnostic gate-prompt seam:
 ///
@@ -12038,6 +12085,7 @@ async fn dispatch_channel_sop_gate(
     router: &AgentRouter,
     msg: &zeroclaw_api::channel::ChannelMessage,
     config: &zeroclaw_config::schema::Config,
+    live_config: &zeroclaw_config::live::LiveConfigHandle,
     gate_prompt_channels: &[Arc<dyn Channel>],
     gate_channel_route_keys: &[String],
 ) -> bool {
@@ -12209,6 +12257,30 @@ async fn dispatch_channel_sop_gate(
             Form::Text => false,
         };
     };
+
+    let telegram_reply_peer_authorized = if matches!(form, Form::Text) {
+        let live = live_config.read();
+        telegram_sop_reply_is_peer_authorized(msg, &live)
+    } else {
+        true
+    };
+    if matches!(form, Form::Text) && !telegram_reply_peer_authorized {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                .with_attrs(::serde_json::json!({
+                    "run_id": run_id,
+                    "reference": reference,
+                    "sender": msg.sender.as_str(),
+                    "channel": channel_key_for_message(msg),
+                })),
+            "telegram SOP-gate text reply rejected: sender is not peer-authorized"
+        );
+        // Consume the text so it cannot become an agent turn, but do not
+        // resolve the gate. A peer-authorized sender can still answer it.
+        return true;
+    }
 
     use zeroclaw_api::channel::GateChoiceKind;
     use zeroclaw_runtime::sop::approval::ApprovalDecision;
@@ -12524,10 +12596,14 @@ async fn run_message_dispatch_loop_until_cancelled(
                 })
                 .unwrap_or_else(|| vec![channel_key_for_message(&msg)]);
             let gate_prompt_channels = unique_channel_handles(&gate_ctx.channels_by_name);
+            // Pairing and peer-group edits publish through the live authority;
+            // the prompt snapshot predates a successful `/bind`. The gate path
+            // reads peer authorization from the live handle.
             if dispatch_channel_sop_gate(
                 &router,
                 &msg,
                 gate_ctx.prompt_config.as_ref(),
+                &gate_ctx.live_config,
                 &gate_prompt_channels,
                 &gate_channel_route_keys,
             )
@@ -13335,6 +13411,19 @@ fn build_channel_by_id(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_voice_peers("telegram", &alias))
             };
+            let trusted_group_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+                let cfg_arc = config_arc.clone();
+                let alias = alias.clone();
+                Arc::new(move || {
+                    cfg_arc
+                        .read()
+                        .channels
+                        .telegram
+                        .get(&alias)
+                        .map(|tg| tg.trusted_groups.clone())
+                        .unwrap_or_default()
+                })
+            };
             Ok(Arc::new(
                 TelegramChannel::new(
                     tg.bot_token.clone(),
@@ -13343,6 +13432,7 @@ fn build_channel_by_id(
                     tg.mention_only,
                 )
                 .with_voice_peer_resolver(voice_peer_resolver)
+                .with_trusted_group_resolver(trusted_group_resolver)
                 .with_persistence_authority(authority.clone())
                 .with_api_base(tg.api_base_url.clone())
                 .with_ack_reactions(ack)
@@ -14886,6 +14976,19 @@ fn collect_configured_channels_with_authority(
             let alias = alias.clone();
             Arc::new(move || cfg_arc.read().channel_voice_peers("telegram", &alias))
         };
+        let trusted_group_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || {
+                cfg_arc
+                    .read()
+                    .channels
+                    .telegram
+                    .get(&alias)
+                    .map(|tg| tg.trusted_groups.clone())
+                    .unwrap_or_default()
+            })
+        };
         channels.push(ConfiguredChannel {
             display_name: "Telegram",
             alias: Some(alias.clone()),
@@ -14898,6 +15001,7 @@ fn collect_configured_channels_with_authority(
                         tg.mention_only,
                     )
                     .with_voice_peer_resolver(voice_peer_resolver)
+                    .with_trusted_group_resolver(trusted_group_resolver)
                     .with_persistence_authority(authority.clone())
                     .with_api_base(tg.api_base_url.clone())
                     .with_ack_reactions(ack)
@@ -22437,9 +22541,10 @@ temperature = 0.3
         );
     }
 
-    struct CronChannelRegistryRestore(Option<CronChannelRegistry>);
+    pub(super) struct CronChannelRegistryRestore(pub(super) Option<CronChannelRegistry>);
 
-    static STARTUP_REGISTRY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(super) static STARTUP_REGISTRY_TEST_LOCK: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
 
     impl Drop for CronChannelRegistryRestore {
         fn drop(&mut self) {
@@ -23769,8 +23874,8 @@ temperature = 0.3
 
     #[test]
     fn compute_max_in_flight_messages_uses_configured_per_channel_budget() {
-        assert_eq!(compute_max_in_flight_messages(3, 4), 12);
-        assert_eq!(compute_max_in_flight_messages(3, 8), 24);
+        assert_eq!(compute_max_in_flight_messages(3, 4, 8, 64), 12);
+        assert_eq!(compute_max_in_flight_messages(3, 8, 8, 64), 24);
     }
 
     #[test]
@@ -23784,15 +23889,61 @@ temperature = 0.3
     }
 
     #[test]
+    fn max_in_flight_messages_for_config_uses_configured_bounds() {
+        let config = zeroclaw_config::schema::ChannelsConfig {
+            max_concurrent_per_channel: 4,
+            min_in_flight_messages: 1,
+            max_in_flight_messages: 1,
+            ..Default::default()
+        };
+        assert_eq!(max_in_flight_messages_for_config(2, &config), 1);
+    }
+
+    #[test]
     fn compute_max_in_flight_messages_preserves_global_bounds() {
-        assert_eq!(
-            compute_max_in_flight_messages(1, 1),
-            CHANNEL_MIN_IN_FLIGHT_MESSAGES
-        );
-        assert_eq!(
-            compute_max_in_flight_messages(100, 4),
-            CHANNEL_MAX_IN_FLIGHT_MESSAGES
-        );
+        assert_eq!(compute_max_in_flight_messages(1, 1, 8, 64), 8);
+        assert_eq!(compute_max_in_flight_messages(100, 4, 8, 64), 64);
+    }
+
+    #[test]
+    fn compute_max_in_flight_messages_forces_low_memory_ceiling() {
+        // A low ceiling wins over the natural budget.
+        assert_eq!(compute_max_in_flight_messages(2, 1, 1, 1), 1);
+        assert_eq!(compute_max_in_flight_messages(20, 4, 1, 1), 1);
+        assert_eq!(compute_max_in_flight_messages(2, 4, 1, 2), 2);
+    }
+
+    #[test]
+    fn compute_max_in_flight_messages_normalizes_invalid_min_max() {
+        // min > max must not panic: the configured hard cap (max) wins and
+        // the floor collapses to it, so an operator-set ceiling is honored.
+        assert_eq!(compute_max_in_flight_messages(2, 4, 5, 4), 4);
+        // Zero-permit input must not deadlock every worker: floor at 1.
+        assert_eq!(compute_max_in_flight_messages(1, 1, 0, 0), 1);
+    }
+
+    #[test]
+    fn compute_max_in_flight_messages_handles_pinched_and_extreme_bounds() {
+        // min == max forces the exact value regardless of the natural budget.
+        assert_eq!(compute_max_in_flight_messages(2, 4, 64, 64), 64);
+        // Wide bounds let the natural budget through untouched.
+        assert_eq!(compute_max_in_flight_messages(2, 4, 1, 64), 8);
+        // Single channel, per_channel=1, default bounds → floor 8 preserved.
+        assert_eq!(compute_max_in_flight_messages(1, 1, 8, 64), 8);
+        // A max that slips past validation (>128) is still clamped to the
+        // 128-message global ceiling.
+        assert_eq!(compute_max_in_flight_messages(100, 4, 1, 200), 128);
+        assert_eq!(compute_max_in_flight_messages(2, 4, 129, 200), 128);
+    }
+
+    #[test]
+    fn compute_max_in_flight_messages_edge_channel_and_bounds() {
+        // Zero channel count must not panic (natural budget = 0 → floor).
+        assert_eq!(compute_max_in_flight_messages(0, 4, 8, 64), 8);
+        // min == max == 128 forces the ceiling exactly.
+        assert_eq!(compute_max_in_flight_messages(2, 4, 128, 128), 128);
+        // min = 0 with a valid max is clamped up to 1 (deadlock guard).
+        assert_eq!(compute_max_in_flight_messages(2, 4, 0, 8), 8);
     }
 
     #[test]
@@ -54047,6 +54198,7 @@ This is an example JSON object for profile settings."#;
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -54082,6 +54234,7 @@ This is an example JSON object for profile settings."#;
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -59122,7 +59275,16 @@ Done."#;
         let route_keys = vec![channel_key_for_message(msg)];
         let gate_prompt_channels = gate_channel.into_iter().collect::<Vec<_>>();
         let config = zeroclaw_config::schema::Config::default();
-        dispatch_channel_sop_gate(router, msg, &config, &gate_prompt_channels, &route_keys).await
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
+        dispatch_channel_sop_gate(
+            router,
+            msg,
+            &config,
+            &live,
+            &gate_prompt_channels,
+            &route_keys,
+        )
+        .await
     }
 
     async fn dispatch_test_channel_sop_gate_with_route_keys(
@@ -59132,7 +59294,28 @@ Done."#;
     ) -> bool {
         let route_keys: Vec<String> = route_keys.iter().map(|key| (*key).to_string()).collect();
         let config = zeroclaw_config::schema::Config::default();
-        dispatch_channel_sop_gate(router, msg, &config, &[], &route_keys).await
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
+        dispatch_channel_sop_gate(router, msg, &config, &live, &[], &route_keys).await
+    }
+
+    async fn dispatch_test_channel_sop_gate_with_config(
+        router: &AgentRouter,
+        msg: &ChannelMessage,
+        config: &zeroclaw_config::schema::Config,
+    ) -> bool {
+        let route_keys = vec![channel_key_for_message(msg)];
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
+        dispatch_channel_sop_gate(router, msg, config, &live, &[], &route_keys).await
+    }
+
+    async fn dispatch_test_channel_sop_gate_with_live_config(
+        router: &AgentRouter,
+        msg: &ChannelMessage,
+        config: &zeroclaw_config::schema::Config,
+        live: &zeroclaw_config::live::LiveConfigHandle,
+    ) -> bool {
+        let route_keys = vec![channel_key_for_message(msg)];
+        dispatch_channel_sop_gate(router, msg, config, live, &[], &route_keys).await
     }
 
     #[tokio::test]
@@ -59288,6 +59471,111 @@ Done."#;
         assert_eq!(
             active_run_status(&engine, &run_id),
             Some(zeroclaw_runtime::sop::types::SopRunStatus::WaitingApproval)
+        );
+    }
+
+    #[tokio::test]
+    async fn sop_gate_text_reply_from_trusted_group_requires_peer_authorization() {
+        let (router, engine, run_id) =
+            parked_channel_gate_router(Some("prod"), Some("telegram.home:-100200300"));
+        let config = zeroclaw_config::schema::Config::default();
+        let msg = ChannelMessage {
+            channel: "telegram".to_string(),
+            channel_alias: Some("home".to_string()),
+            sender: "stranger".to_string(),
+            platform_sender_id: Some("777".to_string()),
+            reply_target: "-100200300".to_string(),
+            content: format!("approve {run_id}"),
+            internal_sop_event: None,
+            ..ChannelMessage::new("1", "stranger", "-100200300", "", "telegram", 0)
+        };
+
+        assert!(
+            dispatch_test_channel_sop_gate_with_config(&router, &msg, &config).await,
+            "a trusted-group text reply must be consumed, not become an agent turn"
+        );
+        assert_eq!(
+            active_run_status(&engine, &run_id),
+            Some(zeroclaw_runtime::sop::types::SopRunStatus::WaitingApproval),
+            "a sender admitted only through trusted_groups must not resolve the gate"
+        );
+    }
+
+    #[tokio::test]
+    async fn sop_gate_text_reply_from_peer_authorized_telegram_sender_resolves() {
+        use zeroclaw_config::multi_agent::{PeerGroupConfig, PeerUsername};
+        use zeroclaw_config::providers::ChannelRef;
+
+        let (router, engine, run_id) =
+            parked_channel_gate_router(Some("prod"), Some("telegram.home:-100200300"));
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.peer_groups.insert(
+            "telegram_home".to_string(),
+            PeerGroupConfig {
+                channel: ChannelRef::new("telegram.home".to_string()),
+                external_peers: vec![PeerUsername::new("operator".to_string())],
+                ..Default::default()
+            },
+        );
+        let msg = ChannelMessage {
+            channel: "telegram".to_string(),
+            channel_alias: Some("home".to_string()),
+            sender: "operator".to_string(),
+            platform_sender_id: Some("111".to_string()),
+            reply_target: "-100200300".to_string(),
+            content: format!("approve {run_id}"),
+            internal_sop_event: None,
+            ..ChannelMessage::new("1", "operator", "-100200300", "", "telegram", 0)
+        };
+
+        assert!(
+            dispatch_test_channel_sop_gate_with_config(&router, &msg, &config).await,
+            "a peer-authorized text reply must still be consumed as a gate answer"
+        );
+        assert_ne!(
+            active_run_status(&engine, &run_id),
+            Some(zeroclaw_runtime::sop::types::SopRunStatus::WaitingApproval),
+            "a peer-authorized sender must be able to resolve the gate"
+        );
+    }
+
+    #[tokio::test]
+    async fn sop_gate_text_reply_reads_peer_grants_from_live_config() {
+        use zeroclaw_config::multi_agent::{PeerGroupConfig, PeerUsername};
+        use zeroclaw_config::providers::ChannelRef;
+
+        let (router, engine, run_id) =
+            parked_channel_gate_router(Some("prod"), Some("telegram.home:-100200300"));
+        let stale = zeroclaw_config::schema::Config::default();
+        let mut live_config = zeroclaw_config::schema::Config::default();
+        live_config.peer_groups.insert(
+            "telegram_home".to_string(),
+            PeerGroupConfig {
+                channel: ChannelRef::new("telegram.home".to_string()),
+                external_peers: vec![PeerUsername::new("operator".to_string())],
+                ..Default::default()
+            },
+        );
+        let live = zeroclaw_config::live::LiveConfig::new(live_config).handle();
+        let msg = ChannelMessage {
+            channel: "telegram".to_string(),
+            channel_alias: Some("home".to_string()),
+            sender: "operator".to_string(),
+            platform_sender_id: Some("111".to_string()),
+            reply_target: "-100200300".to_string(),
+            content: format!("approve {run_id}"),
+            internal_sop_event: None,
+            ..ChannelMessage::new("1", "operator", "-100200300", "", "telegram", 0)
+        };
+
+        assert!(
+            dispatch_test_channel_sop_gate_with_live_config(&router, &msg, &stale, &live).await,
+            "the gate path must consume the reply"
+        );
+        assert_ne!(
+            active_run_status(&engine, &run_id),
+            Some(zeroclaw_runtime::sop::types::SopRunStatus::WaitingApproval),
+            "a newly paired peer must be read from live config, not the prompt snapshot"
         );
     }
 
@@ -59462,10 +59750,18 @@ Done."#;
             ..ChannelMessage::new("1", "111222333", "room-1", "", "discord", 0)
         };
         let config = zeroclaw_config::schema::Config::default();
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
 
         assert!(
-            dispatch_channel_sop_gate(&router, &msg, &config, &[], &["discord.ops".to_string()],)
-                .await,
+            dispatch_channel_sop_gate(
+                &router,
+                &msg,
+                &config,
+                &live,
+                &[],
+                &["discord.ops".to_string()],
+            )
+            .await,
             "the channel approval must resolve the parked gate"
         );
 
@@ -59551,11 +59847,14 @@ Done."#;
             ..ChannelMessage::new("1", "111222333", "room-2", "", "discord", 0)
         };
 
+        let config = zeroclaw_config::schema::Config::default();
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone()).handle();
         assert!(
             dispatch_channel_sop_gate(
                 &router,
                 &msg,
-                &zeroclaw_config::schema::Config::default(),
+                &config,
+                &live,
                 &prompt_channels,
                 &["discord.oncall".to_string()],
             )

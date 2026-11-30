@@ -1561,6 +1561,23 @@ pub struct OpenRouterModelProviderConfig {
     #[nested]
     #[serde(flatten)]
     pub base: ModelProviderConfig,
+    /// OpenRouter Management API key used only for account-level credit
+    /// reporting. This credential is never used for model inference and is
+    /// never returned by the gateway. When unset, the dashboard omits the
+    /// OpenRouter credit balance card.
+    #[secret]
+    #[credential_class = "encrypted_secret"]
+    #[tab(Connection)]
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_api_key: Option<String>,
+    /// Enable the dashboard credit balance card for this OpenRouter alias.
+    /// Disabled by default. Requires a Management API key and an enabled agent
+    /// using this alias. Turning this off preserves both stored API keys and
+    /// does not affect model inference.
+    #[tab(Connection)]
+    #[serde(default)]
+    pub credit_balance_enabled: bool,
 }
 
 // ── Ollama (local-default endpoint) ──
@@ -4641,16 +4658,15 @@ impl Default for AliasedAgentConfig {
 }
 
 impl AliasedAgentConfig {
-    /// True when this agent has the bindings required to dispatch a turn:
-    /// enabled, non-empty `model_provider`, `risk_profile`, and
-    /// `runtime_profile`. `Config::validate()` emits the per-field errors
-    /// that, when all passed, mean this returns `true`.
+    /// True when this agent can take a turn: enabled, with a non-empty
+    /// `model_provider` and `risk_profile`. A `runtime_profile` is optional;
+    /// a turn without one runs on the global runtime defaults, and
+    /// `Config::validate()` accepts an enabled agent that omits one.
     #[must_use]
     pub fn is_dispatchable(&self) -> bool {
         self.enabled
             && !self.model_provider.trim().is_empty()
             && !self.risk_profile.trim().is_empty()
-            && !self.runtime_profile.trim().is_empty()
     }
 }
 
@@ -6942,7 +6958,12 @@ pub struct ToolFilterGroup {
     pub keywords: Vec<String>,
 }
 
-/// OpenAI Whisper STT model_provider configuration (`[transcription.openai]`).
+/// OpenAI Whisper STT provider configuration (`[transcription.openai]`).
+///
+/// A missing API key can be supplied at config-load time by the native
+/// `TRANSCRIPTION_API_KEY` / `OPENAI_API_KEY` bridge when this table is
+/// configured; the resolved value still uses this typed field and normal
+/// secret masking rules.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "transcription.openai"]
@@ -15650,6 +15671,12 @@ pub struct RiskProfileConfig {
     /// `<server>__<tool>` MCP names that would otherwise be auto-admitted
     /// by the `allowed_tools` MCP exception described above.
     pub excluded_tools: Vec<String>,
+    /// Glob patterns that `file_read` paths must match (matched against the
+    /// canonicalized absolute path). Empty list disables glob filtering,
+    /// preserving the backward-compatible behaviour where any path inside an
+    /// allowed root is readable. Example: `["**/SKILL.md", "**/references/*.md"]`.
+    #[serde(default)]
+    pub file_read_allowed_patterns: Vec<String>,
     // ── Sandbox (from security.sandbox) ─────────────────────────────
     /// Whether the sandbox is enabled for this profile. `None` inherits global.
     pub sandbox_enabled: Option<bool>,
@@ -15682,6 +15709,7 @@ impl Default for RiskProfileConfig {
             allowed_tools: Vec::new(),
             deny_all_tools: false,
             excluded_tools: Vec::new(),
+            file_read_allowed_patterns: Vec::new(),
             sandbox_enabled: None,
             sandbox_backend: None,
             firejail_args: Vec::new(),
@@ -17046,11 +17074,23 @@ pub struct ChannelsConfig {
     #[serde(default = "default_channel_message_timeout_secs")]
     pub message_timeout_secs: u64,
     /// Per-channel multiplier for the global channel message in-flight budget.
-    /// Runtime multiplies this value by the configured channel count, then
-    /// applies its global minimum and maximum bounds to one shared dispatcher
-    /// semaphore. Default: `4`.
+    /// Effective concurrency = `channel_count × max_concurrent_per_channel`,
+    /// clamped to [`min_in_flight_messages`, `max_in_flight_messages`] on one
+    /// shared dispatcher semaphore. Default: `4`.
     #[serde(default = "default_channel_max_concurrent_per_channel")]
     pub max_concurrent_per_channel: usize,
+    /// Lower bound for the global channel in-flight budget (the dispatcher
+    /// semaphore is never smaller). `0` is not supported: validation rejects
+    /// it and the runtime clamps any bypassed `0` to `1` to avoid a
+    /// zero-permit semaphore deadlock. Low-memory deployments set this below
+    /// the historical floor of `8`. Default: `8`.
+    #[serde(default = "default_channel_min_in_flight_messages")]
+    pub min_in_flight_messages: usize,
+    /// Upper bound (hard cap) for the global channel in-flight budget. Set
+    /// both this and `min_in_flight_messages` to `1` to force fully-serialized
+    /// channel processing. Default: `64`.
+    #[serde(default = "default_channel_max_in_flight_messages")]
+    pub max_in_flight_messages: usize,
     /// Whether to add acknowledgement reactions (👀 on receipt, ✅/⚠️ on
     /// completion) to incoming channel messages. Default: `true`.
     #[serde(default = "default_true")]
@@ -17464,6 +17504,19 @@ fn default_channel_max_concurrent_per_channel() -> usize {
     4
 }
 
+fn default_channel_min_in_flight_messages() -> usize {
+    8
+}
+
+/// Absolute ceiling for `channels.max_in_flight_messages`. Kept as a shared
+/// constant so schema validation and the orchestrator's defensive clamp stay
+/// in sync when the ceiling is raised.
+pub const CHANNEL_MAX_IN_FLIGHT_MESSAGES: usize = 128;
+
+fn default_channel_max_in_flight_messages() -> usize {
+    64
+}
+
 fn default_session_backend() -> String {
     "sqlite".into()
 }
@@ -17508,6 +17561,8 @@ impl Default for ChannelsConfig {
             plugin: HashMap::new(),
             message_timeout_secs: default_channel_message_timeout_secs(),
             max_concurrent_per_channel: default_channel_max_concurrent_per_channel(),
+            min_in_flight_messages: default_channel_min_in_flight_messages(),
+            max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: false,
             model_fallback_notice: ModelFallbackNotice::default(),
@@ -17774,6 +17829,21 @@ pub struct TelegramConfig {
     #[tab(Behavior)]
     #[serde(default)]
     pub mention_only: bool,
+    /// Telegram group/supergroup `chat.id` values whose member messages are
+    /// authorized without a matching peer-group sender entry.
+    ///
+    /// This is an additional grant, not a restriction: groups absent from the
+    /// list keep using the normal peer-group sender allowlist. Entries are
+    /// negative numeric chat IDs; positive user IDs and non-numeric values are
+    /// rejected by config validation.
+    ///
+    /// The grant does not bypass `mention_only`, does not override `ignore`
+    /// deny entries, and does not grant approval authority. It applies to
+    /// text, voice, attachment, and media-group updates from groups and
+    /// supergroups only; direct messages are unaffected.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub trusted_groups: Vec<String>,
     /// Notice sent to a sender this channel has not authorized. `{identity}`
     /// expands to the sender's Telegram user ID (or username when no ID is
     /// available) and `{bind_command}` to the `zeroclaw channel bind-telegram`
@@ -17874,6 +17944,7 @@ impl Default for TelegramConfig {
             multi_message_delay_ms: default_multi_message_delay_ms(),
             interrupt_on_new_message: false,
             mention_only: false,
+            trusted_groups: Vec::new(),
             unauthorized_message: None,
             rich_messages: false,
             per_user_session: true,
@@ -17897,6 +17968,27 @@ impl TelegramConfig {
             self.enabled,
             &self.bot_token,
         )
+    }
+
+    /// Validate `trusted_groups` entries.
+    ///
+    /// The field is a chat-level grant, so a user ID or username here would
+    /// silently authorize nothing. Reject anything that is not a negative
+    /// numeric chat ID instead of accepting a no-op entry.
+    pub fn validate_trusted_groups(&self, alias: &str) -> Result<()> {
+        for (index, entry) in self.trusted_groups.iter().enumerate() {
+            let path = format!("channels.telegram.{alias}.trusted_groups[{index}]");
+            let trimmed = entry.trim();
+            let valid = trimmed.parse::<i64>().is_ok_and(|chat_id| chat_id < 0);
+            if !valid {
+                validation_bail!(
+                    InvalidFormat,
+                    path,
+                    "{path} must be a negative numeric Telegram group chat.id (for example \"-1001234567890\"); a user ID or username is not accepted"
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -18777,6 +18869,14 @@ pub struct MatrixConfig {
     #[tab(Behavior)]
     #[serde(default = "default_channel_approval_timeout_secs")]
     pub approval_timeout_secs: u64,
+    /// When true (default), approval prompts that offer reactions also show
+    /// the typed `<TOKEN> approve` / `<TOKEN> deny` / `<TOKEN> always`
+    /// commands. When false, they show only the reaction instruction, and the
+    /// typed commands follow in a separate message if any reaction cannot be
+    /// added. Typed replies are accepted either way.
+    #[tab(Behavior)]
+    #[serde(default = "default_true")]
+    pub approval_typed_instructions: bool,
     /// When true (default), replies are sent as thread replies. Starts a new thread from the
     /// incoming message when none exists. When false, only continues existing threads.
     #[tab(Behavior)]
@@ -25361,6 +25461,7 @@ impl Config {
 
         for (alias, tg) in &self.channels.telegram {
             tg.validate_bot_token(alias)?;
+            tg.validate_trusted_groups(alias)?;
             validate_http_base_url(
                 &format!("channels.telegram.{alias}.api_base_url"),
                 &tg.api_base_url,
@@ -25507,6 +25608,27 @@ impl Config {
                 InvalidNumericRange,
                 "channels.max_concurrent_per_channel",
                 "channels.max_concurrent_per_channel must be greater than 0"
+            );
+        }
+        if self.channels.min_in_flight_messages == 0 {
+            validation_bail!(
+                InvalidNumericRange,
+                "channels.min_in_flight_messages",
+                "channels.min_in_flight_messages must be greater than 0"
+            );
+        }
+        if self.channels.min_in_flight_messages > self.channels.max_in_flight_messages {
+            validation_bail!(
+                InvalidNumericRange,
+                "channels.max_in_flight_messages",
+                "channels.max_in_flight_messages must be >= channels.min_in_flight_messages"
+            );
+        }
+        if self.channels.max_in_flight_messages > CHANNEL_MAX_IN_FLIGHT_MESSAGES {
+            validation_bail!(
+                InvalidNumericRange,
+                "channels.max_in_flight_messages",
+                "channels.max_in_flight_messages must be at most 128"
             );
         }
         // Typed-memory producers are a SQLite-only slice: the enabled write
@@ -34670,6 +34792,62 @@ custom_ca_secret = "corp_ca"
     }
 
     #[test]
+    async fn validate_accepts_negative_trusted_group_ids() {
+        let mut config = Config::default();
+        let tg = TelegramConfig {
+            bot_token: "tok".into(),
+            trusted_groups: vec!["-1001234567890".into(), " -1009876543210 ".into()],
+            ..Default::default()
+        };
+        config.channels.telegram.insert("default".to_string(), tg);
+        config
+            .validate()
+            .expect("negative group chat IDs must be accepted");
+    }
+
+    #[test]
+    async fn validate_rejects_positive_trusted_group_id() {
+        let mut config = Config::default();
+        let tg = TelegramConfig {
+            bot_token: "tok".into(),
+            trusted_groups: vec!["8734062810".into()],
+            ..Default::default()
+        };
+        config.channels.telegram.insert("home".to_string(), tg);
+        let err = config
+            .validate()
+            .expect_err("a user ID is not a group chat ID");
+        let message = err.to_string();
+        assert!(
+            message.contains("channels.telegram.home.trusted_groups[0]"),
+            "error must name the offending entry; got: {message}"
+        );
+        assert!(
+            message.contains("negative numeric Telegram group chat.id"),
+            "error must explain the expected shape; got: {message}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_non_numeric_trusted_group_id() {
+        let mut config = Config::default();
+        let tg = TelegramConfig {
+            bot_token: "tok".into(),
+            trusted_groups: vec!["@my_group".into()],
+            ..Default::default()
+        };
+        config.channels.telegram.insert("home".to_string(), tg);
+        let err = config
+            .validate()
+            .expect_err("a username is not a numeric chat ID");
+        assert!(
+            err.to_string()
+                .contains("channels.telegram.home.trusted_groups[0]"),
+            "error must name the offending entry; got: {err}"
+        );
+    }
+
+    #[test]
     async fn telegram_api_base_url_default_uses_official_endpoint() {
         assert_eq!(
             TelegramConfig::default().api_base_url,
@@ -35795,6 +35973,30 @@ auto_save = true
     }
 
     #[test]
+    async fn channels_in_flight_bounds_defaults_and_round_trips() {
+        let parsed: ChannelsConfig = toml::from_str("cli = true").unwrap();
+        assert_eq!(
+            parsed.min_in_flight_messages,
+            default_channel_min_in_flight_messages()
+        );
+        assert_eq!(
+            parsed.max_in_flight_messages,
+            default_channel_max_in_flight_messages()
+        );
+
+        let parsed: ChannelsConfig =
+            toml::from_str("cli = true\nmin_in_flight_messages = 1\nmax_in_flight_messages = 2")
+                .unwrap();
+        assert_eq!(parsed.min_in_flight_messages, 1);
+        assert_eq!(parsed.max_in_flight_messages, 2);
+
+        let toml_str = toml::to_string_pretty(&parsed).unwrap();
+        let reparsed: ChannelsConfig = toml::from_str(&toml_str).unwrap();
+        assert_eq!(reparsed.min_in_flight_messages, 1);
+        assert_eq!(reparsed.max_in_flight_messages, 2);
+    }
+
+    #[test]
     async fn validate_rejects_zero_channel_max_concurrent_per_channel() {
         let mut config = Config::default();
         config.channels.max_concurrent_per_channel = 0;
@@ -35805,6 +36007,69 @@ auto_save = true
         assert!(
             err.to_string()
                 .contains("channels.max_concurrent_per_channel must be greater than 0"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_zero_channel_min_in_flight_messages() {
+        let mut config = Config::default();
+        config.channels.min_in_flight_messages = 0;
+
+        let err = config
+            .validate()
+            .expect_err("zero channel min in-flight budget must fail validate");
+        assert!(
+            err.to_string()
+                .contains("channels.min_in_flight_messages must be greater than 0"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_rejects_min_greater_than_max_in_flight() {
+        let mut config = Config::default();
+        config.channels.min_in_flight_messages = 5;
+        config.channels.max_in_flight_messages = 4;
+
+        let err = config
+            .validate()
+            .expect_err("min > max in-flight bounds must fail validate");
+        assert!(
+            err.to_string().contains(
+                "channels.max_in_flight_messages must be >= channels.min_in_flight_messages"
+            ),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    async fn validate_accepts_in_flight_boundary_values() {
+        let mut serialized = Config::default();
+        serialized.channels.min_in_flight_messages = 1;
+        serialized.channels.max_in_flight_messages = 1;
+        serialized
+            .validate()
+            .expect("min == max == 1 (fully serialized) must be valid");
+
+        let mut at_ceiling = Config::default();
+        at_ceiling.channels.max_in_flight_messages = CHANNEL_MAX_IN_FLIGHT_MESSAGES;
+        at_ceiling
+            .validate()
+            .expect("max == 128 (the global ceiling) must be valid");
+    }
+
+    #[test]
+    async fn validate_rejects_max_above_global_ceiling() {
+        let mut config = Config::default();
+        config.channels.max_in_flight_messages = CHANNEL_MAX_IN_FLIGHT_MESSAGES + 1;
+
+        let err = config
+            .validate()
+            .expect_err("in-flight ceiling above 128 must fail validate");
+        assert!(
+            err.to_string()
+                .contains("channels.max_in_flight_messages must be at most 128"),
             "got: {err}"
         );
     }
@@ -35889,6 +36154,8 @@ auto_save = true
                             timeout_secs: Some(120),
                             ..Default::default()
                         },
+                        management_api_key: None,
+                        credit_balance_enabled: false,
                     },
                 );
                 p
@@ -35969,6 +36236,7 @@ auto_save = true
                         debounce_ms: None,
                         interrupt_on_new_message: false,
                         mention_only: false,
+                        trusted_groups: vec![],
                         unauthorized_message: None,
                         per_user_session: true,
                         passive_group_context: false,
@@ -36017,6 +36285,8 @@ auto_save = true
                 plugin: HashMap::new(),
                 message_timeout_secs: 300,
                 max_concurrent_per_channel: default_channel_max_concurrent_per_channel(),
+                min_in_flight_messages: default_channel_min_in_flight_messages(),
+                max_in_flight_messages: default_channel_max_in_flight_messages(),
                 ack_reactions: true,
                 show_tool_calls: true,
                 model_fallback_notice: ModelFallbackNotice::default(),
@@ -37452,6 +37722,8 @@ default_temperature = 0.7
                     timeout_secs: Some(120),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         let config = Config {
@@ -37681,6 +37953,8 @@ default_temperature = 0.7
                     model: Some("model-test".into()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         config.agents.insert(
@@ -37988,6 +38262,8 @@ default_temperature = 0.7
                     model: Some("model-a".into()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         config.save().await.unwrap();
@@ -38032,6 +38308,7 @@ default_temperature = 0.7
             multi_message_delay_ms: default_multi_message_delay_ms(),
             interrupt_on_new_message: true,
             mention_only: false,
+            trusted_groups: vec![],
             unauthorized_message: None,
             per_user_session: true,
             passive_group_context: false,
@@ -38211,6 +38488,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -38251,6 +38529,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -38334,6 +38613,17 @@ allowed_users = ["@u:matrix.org"]
 "#;
         let parsed: MatrixConfig = toml::from_str(toml).unwrap();
         assert!(parsed.reply_in_thread);
+    }
+
+    #[test]
+    async fn matrix_config_approval_typed_instructions_defaults_to_true() {
+        let toml = r#"
+homeserver = "https://matrix.org"
+access_token = "tok"
+"#;
+        let parsed: MatrixConfig = toml::from_str(toml).unwrap();
+        assert!(parsed.approval_typed_instructions);
+        assert!(MatrixConfig::default().approval_typed_instructions);
     }
 
     #[test]
@@ -38437,6 +38727,7 @@ allowed_users = ["@u:matrix.org"]
                     mention_only: false,
                     password: None,
                     approval_timeout_secs: 300,
+                    approval_typed_instructions: true,
                     reply_in_thread: true,
                     ack_reactions: Some(true),
                     excluded_tools: vec![],
@@ -38473,6 +38764,8 @@ allowed_users = ["@u:matrix.org"]
             plugin: HashMap::new(),
             message_timeout_secs: 300,
             max_concurrent_per_channel: default_channel_max_concurrent_per_channel(),
+            min_in_flight_messages: default_channel_min_in_flight_messages(),
+            max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: true,
             model_fallback_notice: ModelFallbackNotice::default(),
@@ -39090,6 +39383,8 @@ allowed_numbers = ["+1", "+2"]
             plugin: HashMap::new(),
             message_timeout_secs: 300,
             max_concurrent_per_channel: default_channel_max_concurrent_per_channel(),
+            min_in_flight_messages: default_channel_min_in_flight_messages(),
+            max_in_flight_messages: default_channel_max_in_flight_messages(),
             ack_reactions: true,
             show_tool_calls: true,
             model_fallback_notice: ModelFallbackNotice::default(),
@@ -39828,6 +40123,8 @@ model = "primary-model"
                     model: Some("primary-model".to_string()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         // resolve_default_model returns the first non-empty model across all model_providers.
@@ -39842,6 +40139,8 @@ model = "primary-model"
                     model: Some("beta-model".to_string()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         config.providers.models.openrouter.insert(
@@ -39851,6 +40150,8 @@ model = "primary-model"
                     model: Some("aaa-model".to_string()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         assert_eq!(config.resolve_default_model().as_deref(), Some("aaa-model"),);
@@ -41431,6 +41732,8 @@ runtime_profile = "default"
                     temperature: Some(99.0),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         let err = config.validate().unwrap_err();
@@ -41451,6 +41754,8 @@ runtime_profile = "default"
                     temperature: Some(-0.5),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         let err = config.validate().unwrap_err();
@@ -41470,6 +41775,8 @@ runtime_profile = "default"
                     temperature: Some(0.7),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         assert!(config.validate().is_ok());
@@ -45176,6 +45483,7 @@ high_entropy_tokens = false
                 multi_message_delay_ms: default_multi_message_delay_ms(),
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -48885,6 +49193,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -48936,6 +49245,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -48968,6 +49278,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49001,6 +49312,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49045,6 +49357,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 mention_only: false,
                 password: None,
                 approval_timeout_secs: 300,
+                approval_typed_instructions: true,
                 reply_in_thread: true,
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
@@ -49088,6 +49401,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 mention_only: false,
                 password: None,
                 approval_timeout_secs: 300,
+                approval_typed_instructions: true,
                 reply_in_thread: true,
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
@@ -49136,6 +49450,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 recovery_key: None,
                 password: None,
                 approval_timeout_secs: 300,
+                approval_typed_instructions: true,
                 reply_in_thread: true,
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
@@ -49252,6 +49567,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49296,6 +49612,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49336,6 +49653,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49383,6 +49701,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49485,6 +49804,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
 
         let email = crate::scattered_types::EmailConfig::default().prop_fields();
         assert_description(&email, ".observer_mode", "never modifies any IMAP flag");
+        assert_description(&email, ".quote_original", "quotes the message it answers");
 
         let model_provider = ModelProviderConfig::default().prop_fields();
         assert_description(
@@ -52229,6 +52549,8 @@ allowed_users = []
                     api_key: Some("secret-key".into()),
                     ..Default::default()
                 },
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
 
@@ -52242,7 +52564,6 @@ allowed_users = []
             .as_ref()
             .unwrap();
         assert!(crate::secrets::SecretStore::is_encrypted(encrypted_key));
-
         config.decrypt_secrets(&store).unwrap();
         assert_eq!(
             config
@@ -52253,6 +52574,61 @@ allowed_users = []
                 .api_key
                 .as_deref(),
             Some("secret-key")
+        );
+    }
+
+    #[test]
+    async fn openrouter_balance_settings_round_trip() {
+        let mut provider: OpenRouterModelProviderConfig = toml::from_str("").unwrap();
+        assert!(!provider.credit_balance_enabled);
+        provider.credit_balance_enabled = true;
+        provider.management_api_key = Some("test-management-key".into());
+        let encoded = toml::to_string(&provider).unwrap();
+        let restored: OpenRouterModelProviderConfig = toml::from_str(&encoded).unwrap();
+        assert!(restored.credit_balance_enabled);
+        assert_eq!(
+            restored.management_api_key.as_deref(),
+            Some("test-management-key")
+        );
+    }
+
+    #[test]
+    async fn openrouter_management_key_encrypts_and_decrypts() {
+        let dir = TempDir::new().unwrap();
+        let store = crate::secrets::SecretStore::new(dir.path(), true);
+        let mut config = Config::default();
+        config.providers.models.openrouter.insert(
+            "test".into(),
+            crate::schema::OpenRouterModelProviderConfig {
+                base: ModelProviderConfig::default(),
+                management_api_key: Some("management-secret-key".into()),
+                credit_balance_enabled: false,
+            },
+        );
+
+        config.encrypt_secrets(&store).unwrap();
+        let encrypted = config
+            .providers
+            .models
+            .openrouter
+            .get("test")
+            .expect("entry exists")
+            .management_api_key
+            .as_ref()
+            .unwrap();
+        assert!(crate::secrets::SecretStore::is_encrypted(encrypted));
+
+        config.decrypt_secrets(&store).unwrap();
+        assert_eq!(
+            config
+                .providers
+                .models
+                .openrouter
+                .get("test")
+                .expect("entry exists")
+                .management_api_key
+                .as_deref(),
+            Some("management-secret-key")
         );
     }
 
@@ -56527,6 +56903,36 @@ model_provider = \"ollama.default\"
             ..Default::default()
         };
         assert!(agent.is_dispatchable());
+    }
+
+    #[test]
+    async fn an_enabled_agent_without_a_runtime_profile_is_dispatchable() {
+        let agent = AliasedAgentConfig {
+            enabled: true,
+            risk_profile: "default".into(),
+            runtime_profile: Default::default(),
+            model_provider: "gpt4".into(),
+            ..Default::default()
+        };
+        assert!(agent.is_dispatchable());
+    }
+
+    #[test]
+    async fn a_disabled_agent_or_one_missing_risk_profile_is_not_dispatchable() {
+        let disabled = AliasedAgentConfig {
+            enabled: false,
+            risk_profile: "default".into(),
+            model_provider: "gpt4".into(),
+            ..Default::default()
+        };
+        assert!(!disabled.is_dispatchable());
+        let no_risk = AliasedAgentConfig {
+            enabled: true,
+            risk_profile: "   ".into(),
+            model_provider: "gpt4".into(),
+            ..Default::default()
+        };
+        assert!(!no_risk.is_dispatchable());
     }
 
     fn effort_routing_config() -> super::Config {
