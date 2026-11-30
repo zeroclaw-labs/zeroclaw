@@ -29,8 +29,6 @@ pub use crate::git::GitChannel;
 pub use crate::gmail_push::GmailPushChannel;
 #[cfg(feature = "channel-imessage")]
 pub use crate::imessage::IMessageChannel;
-#[cfg(feature = "channel-irc")]
-pub use crate::irc::IrcChannel;
 #[cfg(feature = "channel-lark")]
 pub use crate::lark::LarkChannel;
 #[cfg(feature = "channel-line")]
@@ -57,8 +55,6 @@ pub use crate::signal::SignalChannel;
 pub use crate::slack::SlackChannel;
 pub use crate::transcription;
 pub use crate::tts::{TtsManager, TtsProvider};
-#[cfg(feature = "channel-twitch")]
-pub use crate::twitch::TwitchChannel;
 #[cfg(feature = "channel-twitter")]
 pub use crate::twitter::TwitterChannel;
 #[cfg(feature = "channel-voice-call")]
@@ -275,8 +271,6 @@ const MIN_CHANNEL_MESSAGE_TIMEOUT_SECS: u64 = 30;
 const CHANNEL_MESSAGE_TIMEOUT_SECS: u64 = 300;
 /// Cap timeout scaling so large max_tool_iterations values do not create unbounded waits.
 const CHANNEL_MESSAGE_TIMEOUT_SCALE_CAP: u64 = 4;
-const CHANNEL_MIN_IN_FLIGHT_MESSAGES: usize = 8;
-const CHANNEL_MAX_IN_FLIGHT_MESSAGES: usize = 64;
 const CHANNEL_TYPING_REFRESH_INTERVAL_SECS: u64 = 4;
 // matrix-sdk typing notices expire after four seconds and suppress resends for
 // the first three seconds. Refresh between those boundaries while the
@@ -3425,9 +3419,10 @@ fn is_agent_scope_authorized(
 }
 
 /// Canonical peer-username form used by the agent-scope gate. Inbound
-/// channels (Telegram: `Self::normalize_identity`; IRC: `Match::CaseInsensitive`;
-/// Matrix: same) already collapse the inbound sender into a stripped /
-/// case-folded identity before calling `allowlist::is_user_allowed`. The
+/// channels (Telegram: `Self::normalize_identity`; Matrix:
+/// `Match::CaseInsensitive`) already collapse the inbound sender into a
+/// stripped / case-folded identity before calling
+/// `allowlist::is_user_allowed`. The
 /// gate must apply the same shape to the configured `external_peers`
 /// list so an operator's `"@user_1"` / `"user_1"` / `"@Alice"` entries
 /// all match the same channel-normalized sender identity.
@@ -6455,6 +6450,23 @@ pub(crate) fn remap_confirmed_offset(confirmed_prefix: &str, frame: &str) -> usi
 ///
 /// `known_tool_names` comes from the same registry the final sanitizer reads,
 /// so both boundaries judge a protocol payload by the same tool inventory.
+/// The outbound content format for a turn's reply or draft on `channel`.
+///
+/// Read from the config snapshot this runtime context was built from, the same
+/// snapshot that built `channels_by_name`, which is where both the originating
+/// channel and any `send_via` destination are resolved. Live config can
+/// already describe a newer binding for the alias (for example `plugin.libera`
+/// rebound from the plain-text `irc` package to a Markdown one) while this
+/// context's IRC instance still finishes a pending reply; judging that reply by
+/// the newer binding would apply Markdown link-destination protection and let
+/// a high-entropy destination through on a plain-text transport.
+fn turn_outbound_content_format(
+    ctx: &ChannelRuntimeContext,
+    channel: &str,
+) -> OutboundContentFormat {
+    outbound_content_format_for_channel(ctx.prompt_config.as_ref(), channel)
+}
+
 #[cfg(test)]
 async fn run_draft_updater(
     channel: Arc<dyn Channel>,
@@ -6467,7 +6479,10 @@ async fn run_draft_updater(
     outbound_channel: String,
     rx: tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::loop_::DraftEvent>,
 ) {
-    let content_format = outbound_content_format_for_channel(&outbound_channel);
+    let content_format = outbound_content_format_for_channel(
+        &zeroclaw_config::schema::Config::default(),
+        &outbound_channel,
+    );
     run_draft_updater_with_leak_detection(
         channel,
         reply_target,
@@ -6542,6 +6557,7 @@ async fn run_draft_updater_with_leak_detection(
                         &channel,
                         outbound_hooks.as_deref(),
                         &leak_detection,
+                        content_format,
                         &outbound_channel,
                         &reply_target,
                         &draft_id,
@@ -6628,6 +6644,7 @@ async fn run_draft_updater_with_leak_detection(
                         &channel,
                         outbound_hooks.as_deref(),
                         &leak_detection,
+                        content_format,
                         &outbound_channel,
                         &reply_target,
                         &draft_id,
@@ -6702,15 +6719,44 @@ enum OutboundContentFormat {
     PlainText,
 }
 
-fn outbound_content_format_for_channel(channel: &str) -> OutboundContentFormat {
-    let channel_type = channel
+fn outbound_content_format_for_channel(
+    config: &zeroclaw_config::schema::Config,
+    channel: &str,
+) -> OutboundContentFormat {
+    let (channel_type, alias) = channel
         .split_once('.')
-        .map_or(channel, |(channel_type, _)| channel_type);
+        .map_or((channel, None), |(t, a)| (t, Some(a)));
     if channel_type.eq_ignore_ascii_case("irc") || channel_type.eq_ignore_ascii_case("twitch") {
-        OutboundContentFormat::PlainText
-    } else {
-        OutboundContentFormat::Markdown
+        return OutboundContentFormat::PlainText;
     }
+    if channel_type.eq_ignore_ascii_case("plugin") {
+        // Plugin bindings carry plain-text transports too (notably the `irc`
+        // and `twitch` registry packages). When an alias names a known binding,
+        // inspect its configured package; when `channel` is bare `"plugin"` or
+        // the binding is unresolved, fall back to `PlainText` when any enabled
+        // plain-text plugin binding exists so Markdown link-destination syntax
+        // cannot shield high-entropy credentials on a plain-text transport.
+        let is_plain_text_package =
+            |pkg: &str| pkg.eq_ignore_ascii_case("irc") || pkg.eq_ignore_ascii_case("twitch");
+        if let Some(alias) = alias.filter(|a| !a.is_empty())
+            && let Some(decl) = config.channels.plugin.get(alias)
+        {
+            return if is_plain_text_package(decl.package.trim()) {
+                OutboundContentFormat::PlainText
+            } else {
+                OutboundContentFormat::Markdown
+            };
+        }
+        if config
+            .channels
+            .plugin
+            .values()
+            .any(|decl| decl.enabled && is_plain_text_package(decl.package.trim()))
+        {
+            return OutboundContentFormat::PlainText;
+        }
+    }
+    OutboundContentFormat::Markdown
 }
 
 #[cfg(test)]
@@ -6779,6 +6825,7 @@ fn sanitize_channel_response_for_format_with_leak_detection(
 async fn apply_multi_message_narration_policy(
     hooks: Option<&zeroclaw_runtime::hooks::HookRunner>,
     leak_detection: &zeroclaw_config::schema::LeakDetectionConfig,
+    content_format: OutboundContentFormat,
     channel: &str,
     reply_target: &str,
     prior_tail: &str,
@@ -6825,7 +6872,7 @@ async fn apply_multi_message_narration_policy(
         prior_tail,
         &outbound,
         leak_detection,
-        outbound_content_format_for_channel(channel),
+        content_format,
     ))
 }
 
@@ -6846,6 +6893,7 @@ async fn flush_completed_narration_turn(
     channel: &Arc<dyn Channel>,
     hooks: Option<&zeroclaw_runtime::hooks::HookRunner>,
     leak_detection: &zeroclaw_config::schema::LeakDetectionConfig,
+    content_format: OutboundContentFormat,
     outbound_channel: &str,
     reply_target: &str,
     draft_id: &str,
@@ -6895,6 +6943,7 @@ async fn flush_completed_narration_turn(
     match apply_multi_message_narration_policy(
         hooks,
         leak_detection,
+        content_format,
         outbound_channel,
         reply_target,
         &prior_tail,
@@ -7882,20 +7931,36 @@ fn is_non_retryable_channel_listener_error(channel_name: &str, error: &anyhow::E
 fn compute_max_in_flight_messages(
     channel_count: usize,
     max_concurrent_per_channel: usize,
+    min_in_flight_messages: usize,
+    max_in_flight_messages: usize,
 ) -> usize {
+    // Single defensive choke point for the in-flight budget. It computes the
+    // natural budget (`channel_count × per_channel`) and normalizes
+    // out-of-domain config so a config that slips past validation cannot
+    // panic `clamp`, build a zero-permit semaphore, or exceed the global
+    // ceiling. `max_in_flight_messages` is the hard cap: when an inverted
+    // range (`min > max`) arrives, the configured maximum wins and the
+    // floor collapses to it.
+    let hi =
+        max_in_flight_messages.clamp(1, zeroclaw_config::schema::CHANNEL_MAX_IN_FLIGHT_MESSAGES);
+    let lo = min_in_flight_messages
+        .clamp(1, zeroclaw_config::schema::CHANNEL_MAX_IN_FLIGHT_MESSAGES)
+        .min(hi);
     channel_count
         .saturating_mul(max_concurrent_per_channel)
-        .clamp(
-            CHANNEL_MIN_IN_FLIGHT_MESSAGES,
-            CHANNEL_MAX_IN_FLIGHT_MESSAGES,
-        )
+        .clamp(lo, hi)
 }
 
 fn max_in_flight_messages_for_config(
     channel_count: usize,
     config: &zeroclaw_config::schema::ChannelsConfig,
 ) -> usize {
-    compute_max_in_flight_messages(channel_count, config.max_concurrent_per_channel)
+    compute_max_in_flight_messages(
+        channel_count,
+        config.max_concurrent_per_channel,
+        config.min_in_flight_messages,
+        config.max_in_flight_messages,
+    )
 }
 
 fn log_worker_join_result(result: Result<(), tokio::task::JoinError>) {
@@ -10271,7 +10336,7 @@ async fn process_channel_message_body(
                     .collect();
                 let streamed_draft_text = Arc::clone(&streamed_draft_text);
                 let leak_detection = ctx.prompt_config.security.leak_detection.clone();
-                let content_format = outbound_content_format_for_channel(&msg.channel);
+                let content_format = turn_outbound_content_format(&ctx, &channel_composite);
                 Some(zeroclaw_spawn::spawn!(async move {
                     let _lease = draft_lease;
                     run_draft_updater_with_leak_detection(
@@ -10937,11 +11002,28 @@ async fn process_channel_message_body(
                 }
             }
 
+            // Read the last routing instruction set by `send_via` this turn from
+            // the per-turn handle scoped into TURN_ROUTING around the loop above
+            // so outbound leak redaction uses the actual delivery destination's
+            // format when a reply is redirected to a plain-text channel.
+            let turn_route = turn_routing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last()
+                .cloned();
+            let outbound_format_channel = turn_route
+                .as_ref()
+                .and_then(|r| r.channel.as_deref())
+                .filter(|k| !k.is_empty())
+                .unwrap_or(channel_composite.as_str());
+            let outbound_content_format =
+                turn_outbound_content_format(&ctx, outbound_format_channel);
+
             let sanitized_response = sanitize_channel_response_for_format_with_leak_detection(
                 &outbound_response,
                 ctx.tools_registry.as_ref(),
                 &ctx.prompt_config.security.leak_detection,
-                outbound_content_format_for_channel(&msg.channel),
+                outbound_content_format,
             );
             let mut delivered_response =
                 if sanitized_response.is_empty() && !outbound_response.trim().is_empty() {
@@ -11044,14 +11126,6 @@ async fn process_channel_message_body(
             } else {
                 None
             };
-
-            // Read the last routing instruction set by `send_via` this turn from
-            // the per-turn handle scoped into TURN_ROUTING around the loop above.
-            let turn_route = turn_routing
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .last()
-                .cloned();
 
             // Resolve the delivery channel and modality from the routing entry.
             // `None` entry → default delivery (originating channel, no modality override).
@@ -13228,7 +13302,7 @@ impl std::fmt::Display for UnknownChannelId {
             f,
             "Unknown channel '{channel_id}'. Supported: telegram, discord, slack, mattermost, \
             signal, matrix, whatsapp, qq, lark, feishu, dingtalk, wecom, wecom_ws, nextcloud_talk, \
-            linq, email, gmail_push, git, irc, twitter, mochat, imessage, line, voice-call"
+            linq, email, gmail_push, git, twitter, mochat, imessage, line, voice-call"
         )
     }
 }
@@ -13583,12 +13657,15 @@ fn build_channel_by_id(
                 let alias = alias.clone();
                 Arc::new(move || cfg_arc.read().channel_external_peers("qq", &alias))
             };
-            Ok(Arc::new(QQChannel::new(
-                qq.app_id.clone(),
-                qq.app_secret.clone(),
-                alias,
-                peer_resolver,
-            )))
+            Ok(Arc::new(
+                QQChannel::new(
+                    qq.app_id.clone(),
+                    qq.app_secret.clone(),
+                    alias,
+                    peer_resolver,
+                )
+                .with_workspace_dir(one_shot_channel_workspace_dir(&config, "qq", "default")),
+            ))
         }
         #[cfg(not(feature = "channel-qq"))]
         "qq" => {
@@ -13886,64 +13963,6 @@ fn build_channel_by_id(
         #[cfg(not(feature = "channel-email"))]
         "gmail_push" | "gmail-push" => {
             anyhow::bail!("Gmail Push channel requires the `channel-email` feature");
-        }
-        #[cfg(feature = "channel-irc")]
-        "irc" => {
-            let irc_cfg = config
-                .channels
-                .irc
-                .get("default")
-                .context("IRC channel is not configured")?;
-            let alias = "default".to_string();
-            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
-                let cfg_arc = config_arc.clone();
-                let alias = alias.clone();
-                Arc::new(move || cfg_arc.read().channel_external_peers("irc", &alias))
-            };
-            Ok(Arc::new(IrcChannel::new(crate::irc::IrcChannelConfig {
-                server: irc_cfg.server.clone(),
-                port: irc_cfg.port,
-                nickname: irc_cfg.nickname.clone(),
-                username: irc_cfg.username.clone(),
-                channels: irc_cfg.channels.clone(),
-                alias,
-                peer_resolver,
-                server_password: irc_cfg.server_password.clone(),
-                nickserv_password: irc_cfg.nickserv_password.clone(),
-                sasl_password: irc_cfg.sasl_password.clone(),
-                verify_tls: irc_cfg.verify_tls.unwrap_or(true),
-                mention_only: irc_cfg.mention_only,
-            })))
-        }
-        #[cfg(not(feature = "channel-irc"))]
-        "irc" => {
-            anyhow::bail!("IRC channel requires the `channel-irc` feature");
-        }
-        #[cfg(feature = "channel-twitch")]
-        "twitch" => {
-            let tw_cfg = config
-                .channels
-                .twitch
-                .get("default")
-                .context("Twitch channel is not configured")?;
-            let alias = "default".to_string();
-            let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
-                let cfg_arc = config_arc.clone();
-                let alias = alias.clone();
-                Arc::new(move || cfg_arc.read().channel_external_peers("twitch", &alias))
-            };
-            Ok(Arc::new(TwitchChannel::new(
-                tw_cfg.bot_username.clone(),
-                tw_cfg.oauth_token.clone(),
-                tw_cfg.channels.clone(),
-                tw_cfg.mention_only,
-                alias,
-                peer_resolver,
-            )))
-        }
-        #[cfg(not(feature = "channel-twitch"))]
-        "twitch" => {
-            anyhow::bail!("Twitch channel requires the `channel-twitch` feature");
         }
         #[cfg(feature = "channel-twitter")]
         "twitter" => {
@@ -15560,50 +15579,6 @@ fn collect_configured_channels_with_authority(
         );
     }
 
-    #[cfg(feature = "channel-irc")]
-    for (alias, irc) in &config.channels.irc {
-        if !active_channel_aliases.contains(&format!("irc.{alias}")) {
-            continue;
-        }
-        if !irc.enabled {
-            continue;
-        }
-        let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
-            let cfg_arc = config_arc.clone();
-            let alias = alias.clone();
-            Arc::new(move || cfg_arc.read().channel_external_peers("irc", &alias))
-        };
-        channels.push(ConfiguredChannel {
-            display_name: "IRC",
-            alias: Some(alias.clone()),
-            channel: Arc::new(IrcChannel::new(crate::irc::IrcChannelConfig {
-                server: irc.server.clone(),
-                port: irc.port,
-                nickname: irc.nickname.clone(),
-                username: irc.username.clone(),
-                channels: irc.channels.clone(),
-                alias: alias.clone(),
-                peer_resolver,
-                server_password: irc.server_password.clone(),
-                nickserv_password: irc.nickserv_password.clone(),
-                sasl_password: irc.sasl_password.clone(),
-                verify_tls: irc.verify_tls.unwrap_or(true),
-                mention_only: irc.mention_only,
-            })),
-        });
-    }
-
-    #[cfg(not(feature = "channel-irc"))]
-    if !config.channels.irc.is_empty() {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-            "IRC channel is configured but this build was compiled without \
-             `channel-irc`; skipping IRC."
-        );
-    }
-
     #[cfg(feature = "channel-amqp")]
     for (alias, amqp) in &config.channels.amqp {
         if !active_channel_aliases.contains(&format!("amqp.{alias}")) {
@@ -15666,44 +15641,6 @@ fn collect_configured_channels_with_authority(
                 .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
             "AMQP channel is configured but this build was compiled without \
              `channel-amqp`; skipping AMQP."
-        );
-    }
-
-    #[cfg(feature = "channel-twitch")]
-    for (alias, tw) in &config.channels.twitch {
-        if !active_channel_aliases.contains(&format!("twitch.{alias}")) {
-            continue;
-        }
-        if !tw.enabled {
-            continue;
-        }
-        let peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync> = {
-            let cfg_arc = config_arc.clone();
-            let alias = alias.clone();
-            Arc::new(move || cfg_arc.read().channel_external_peers("twitch", &alias))
-        };
-        channels.push(ConfiguredChannel {
-            display_name: "Twitch",
-            alias: Some(alias.clone()),
-            channel: Arc::new(TwitchChannel::new(
-                tw.bot_username.clone(),
-                tw.oauth_token.clone(),
-                tw.channels.clone(),
-                tw.mention_only,
-                alias.clone(),
-                peer_resolver,
-            )),
-        });
-    }
-
-    #[cfg(not(feature = "channel-twitch"))]
-    if !config.channels.twitch.is_empty() {
-        ::zeroclaw_log::record!(
-            WARN,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-            "Twitch channel is configured but this build was compiled without \
-             `channel-twitch`; skipping Twitch."
         );
     }
 
@@ -18051,7 +17988,7 @@ pub async fn deliver_announcement(
     let safe_output = redact_channel_outbound_leaks(
         output,
         &config.security.leak_detection,
-        outbound_content_format_for_channel(channel),
+        outbound_content_format_for_channel(config, channel),
     );
     let safe_output = ensure_nonempty_channel_reply(safe_output, output, channel, target);
 
@@ -18102,7 +18039,8 @@ pub async fn deliver_announcement(
             let ch =
                 TelegramChannel::new(tg.bot_token.clone(), alias, peer_resolver, tg.mention_only)
                     .with_api_base(tg.api_base_url.clone())
-                    .with_rich_messages(tg.rich_messages);
+                    .with_rich_messages(tg.rich_messages)
+                    .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
         }
         #[cfg(not(feature = "channel-telegram"))]
@@ -18229,7 +18167,8 @@ pub async fn deliver_announcement(
                 alias,
                 peer_resolver,
             )
-            .with_proxy_url(qq.proxy_url.clone());
+            .with_proxy_url(qq.proxy_url.clone())
+            .with_workspace_dir(config.channel_workspace_dir(channel));
             zeroclaw_api::channel::Channel::send(&ch, &make_msg(&safe_output)).await?;
         }
         #[cfg(not(feature = "channel-qq"))]
@@ -23844,8 +23783,8 @@ temperature = 0.3
 
     #[test]
     fn compute_max_in_flight_messages_uses_configured_per_channel_budget() {
-        assert_eq!(compute_max_in_flight_messages(3, 4), 12);
-        assert_eq!(compute_max_in_flight_messages(3, 8), 24);
+        assert_eq!(compute_max_in_flight_messages(3, 4, 8, 64), 12);
+        assert_eq!(compute_max_in_flight_messages(3, 8, 8, 64), 24);
     }
 
     #[test]
@@ -23859,15 +23798,61 @@ temperature = 0.3
     }
 
     #[test]
+    fn max_in_flight_messages_for_config_uses_configured_bounds() {
+        let config = zeroclaw_config::schema::ChannelsConfig {
+            max_concurrent_per_channel: 4,
+            min_in_flight_messages: 1,
+            max_in_flight_messages: 1,
+            ..Default::default()
+        };
+        assert_eq!(max_in_flight_messages_for_config(2, &config), 1);
+    }
+
+    #[test]
     fn compute_max_in_flight_messages_preserves_global_bounds() {
-        assert_eq!(
-            compute_max_in_flight_messages(1, 1),
-            CHANNEL_MIN_IN_FLIGHT_MESSAGES
-        );
-        assert_eq!(
-            compute_max_in_flight_messages(100, 4),
-            CHANNEL_MAX_IN_FLIGHT_MESSAGES
-        );
+        assert_eq!(compute_max_in_flight_messages(1, 1, 8, 64), 8);
+        assert_eq!(compute_max_in_flight_messages(100, 4, 8, 64), 64);
+    }
+
+    #[test]
+    fn compute_max_in_flight_messages_forces_low_memory_ceiling() {
+        // A low ceiling wins over the natural budget.
+        assert_eq!(compute_max_in_flight_messages(2, 1, 1, 1), 1);
+        assert_eq!(compute_max_in_flight_messages(20, 4, 1, 1), 1);
+        assert_eq!(compute_max_in_flight_messages(2, 4, 1, 2), 2);
+    }
+
+    #[test]
+    fn compute_max_in_flight_messages_normalizes_invalid_min_max() {
+        // min > max must not panic: the configured hard cap (max) wins and
+        // the floor collapses to it, so an operator-set ceiling is honored.
+        assert_eq!(compute_max_in_flight_messages(2, 4, 5, 4), 4);
+        // Zero-permit input must not deadlock every worker: floor at 1.
+        assert_eq!(compute_max_in_flight_messages(1, 1, 0, 0), 1);
+    }
+
+    #[test]
+    fn compute_max_in_flight_messages_handles_pinched_and_extreme_bounds() {
+        // min == max forces the exact value regardless of the natural budget.
+        assert_eq!(compute_max_in_flight_messages(2, 4, 64, 64), 64);
+        // Wide bounds let the natural budget through untouched.
+        assert_eq!(compute_max_in_flight_messages(2, 4, 1, 64), 8);
+        // Single channel, per_channel=1, default bounds → floor 8 preserved.
+        assert_eq!(compute_max_in_flight_messages(1, 1, 8, 64), 8);
+        // A max that slips past validation (>128) is still clamped to the
+        // 128-message global ceiling.
+        assert_eq!(compute_max_in_flight_messages(100, 4, 1, 200), 128);
+        assert_eq!(compute_max_in_flight_messages(2, 4, 129, 200), 128);
+    }
+
+    #[test]
+    fn compute_max_in_flight_messages_edge_channel_and_bounds() {
+        // Zero channel count must not panic (natural budget = 0 → floor).
+        assert_eq!(compute_max_in_flight_messages(0, 4, 8, 64), 8);
+        // min == max == 128 forces the ceiling exactly.
+        assert_eq!(compute_max_in_flight_messages(2, 4, 128, 128), 128);
+        // min = 0 with a valid max is clamped up to 1 (deadlock guard).
+        assert_eq!(compute_max_in_flight_messages(2, 4, 0, 8), 8);
     }
 
     #[test]
@@ -31714,6 +31699,7 @@ BTC is currently around $65,000 based on latest tool output."#
             &channel,
             Some(&hook_runner),
             &leak,
+            OutboundContentFormat::Markdown,
             "telegram",
             "123",
             "draft-1",
@@ -31727,6 +31713,7 @@ BTC is currently around $65,000 based on latest tool output."#
             &channel,
             Some(&hook_runner),
             &leak,
+            OutboundContentFormat::Markdown,
             "telegram",
             "123",
             "draft-1",
@@ -31799,6 +31786,7 @@ BTC is currently around $65,000 based on latest tool output."#
             &channel,
             None,
             &leak,
+            OutboundContentFormat::Markdown,
             "telegram",
             "123",
             "draft-1",
@@ -31813,6 +31801,7 @@ BTC is currently around $65,000 based on latest tool output."#
             &channel,
             None,
             &leak,
+            OutboundContentFormat::Markdown,
             "telegram",
             "123",
             "draft-1",
@@ -31922,6 +31911,7 @@ BTC is currently around $65,000 based on latest tool output."#
             &channel,
             Some(&hook_runner),
             &leak,
+            OutboundContentFormat::Markdown,
             "telegram",
             "123",
             "draft-1",
@@ -31936,6 +31926,7 @@ BTC is currently around $65,000 based on latest tool output."#
             &channel,
             Some(&hook_runner),
             &leak,
+            OutboundContentFormat::Markdown,
             "telegram",
             "123",
             "draft-1",
@@ -32002,6 +31993,7 @@ BTC is currently around $65,000 based on latest tool output."#
             &channel,
             None,
             &leak,
+            OutboundContentFormat::Markdown,
             "telegram",
             "123",
             "draft-1",
@@ -32017,6 +32009,7 @@ BTC is currently around $65,000 based on latest tool output."#
             &channel,
             None,
             &leak,
+            OutboundContentFormat::Markdown,
             "telegram",
             "123",
             "draft-1",
@@ -45190,28 +45183,28 @@ BTC is currently around $65,000 based on latest tool output."#
 
     #[test]
     fn agent_scope_gate_matches_case_insensitive_sender() {
-        // Inbound IRC and Matrix use `Match::CaseInsensitive`; the
+        // Inbound Matrix uses `Match::CaseInsensitive`; the
         // gate's ASCII-lowercase normalization must produce the same
         // outcome so a configured `"Alice"` matches an inbound `"alice"`.
         let tmp = tempfile::TempDir::new().unwrap();
         let mut groups = std::collections::HashMap::new();
         groups.insert(
-            "irc_admins".into(),
-            peer_group("irc.freenode", &["Alice"], true),
+            "matrix_admins".into(),
+            peer_group("matrix.home", &["Alice"], true),
         );
         let ctx = channel_runtime_context_with_peer_groups(tmp.path(), groups);
 
         assert!(
             is_agent_scope_authorized(
                 &ctx,
-                &agent_scope_msg_with_channel("alice", "irc", "freenode")
+                &agent_scope_msg_with_channel("alice", "matrix", "home")
             ),
-            "configured `Alice` must match an inbound `alice` sender (RFC 2812 case-insensitive)"
+            "configured `Alice` must match an inbound `alice` sender"
         );
         assert!(
             is_agent_scope_authorized(
                 &ctx,
-                &agent_scope_msg_with_channel("ALICE", "irc", "freenode")
+                &agent_scope_msg_with_channel("ALICE", "matrix", "home")
             ),
             "configured `Alice` must match an inbound `ALICE` sender"
         );
@@ -55582,21 +55575,428 @@ This is an example JSON object for profile settings."#;
     }
 
     #[test]
-    fn irc_family_outbound_format_is_plain_text() {
+    fn irc_family_plugin_bindings_use_plain_text_outbound_format() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.plugin.insert(
+            "libera".to_string(),
+            zeroclaw_config::schema::PluginChannelConfig {
+                package: "irc".to_string(),
+                enabled: true,
+            },
+        );
+        config.channels.plugin.insert(
+            "stream".to_string(),
+            zeroclaw_config::schema::PluginChannelConfig {
+                package: "twitch".to_string(),
+                enabled: true,
+            },
+        );
+        config.channels.plugin.insert(
+            "chat".to_string(),
+            zeroclaw_config::schema::PluginChannelConfig {
+                package: "matrix".to_string(),
+                enabled: true,
+            },
+        );
+
         assert_eq!(
-            outbound_content_format_for_channel("irc.default"),
+            outbound_content_format_for_channel(&config, "plugin.libera"),
             OutboundContentFormat::PlainText
         );
         assert_eq!(
-            outbound_content_format_for_channel("twitch.default"),
+            outbound_content_format_for_channel(&config, "plugin.stream"),
             OutboundContentFormat::PlainText
         );
         assert_eq!(
-            outbound_content_format_for_channel("twitch"),
+            outbound_content_format_for_channel(&config, "plugin.chat"),
+            OutboundContentFormat::Markdown
+        );
+        // Bare `"plugin"` is conservative whenever an enabled plain-text
+        // plugin binding exists.
+        assert_eq!(
+            outbound_content_format_for_channel(&config, "plugin"),
             OutboundContentFormat::PlainText
         );
         assert_eq!(
-            outbound_content_format_for_channel("telegram.default"),
+            outbound_content_format_for_channel(&config, "telegram.default"),
+            OutboundContentFormat::Markdown
+        );
+        assert_eq!(
+            outbound_content_format_for_channel(&config, "irc.default"),
+            OutboundContentFormat::PlainText
+        );
+        assert_eq!(
+            outbound_content_format_for_channel(&config, "twitch.default"),
+            OutboundContentFormat::PlainText
+        );
+
+        // When no plain-text plugin binding is enabled, bare `"plugin"` stays
+        // Markdown.
+        let mut markdown_only = zeroclaw_config::schema::Config::default();
+        markdown_only.channels.plugin.insert(
+            "chat".to_string(),
+            zeroclaw_config::schema::PluginChannelConfig {
+                package: "matrix".to_string(),
+                enabled: true,
+            },
+        );
+        assert_eq!(
+            outbound_content_format_for_channel(&markdown_only, "plugin"),
+            OutboundContentFormat::Markdown
+        );
+    }
+
+    /// A model provider that answers every turn with one fixed reply.
+    struct StaticReplyProvider(String);
+    impl ::zeroclaw_api::attribution::Attributable for StaticReplyProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "StaticReplyProvider"
+        }
+    }
+    #[async_trait::async_trait]
+    impl ModelProvider for StaticReplyProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok(self.0.clone())
+        }
+        async fn chat_with_history(
+            &self,
+            _messages: &[ChatMessage],
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// Records outbound replies for the `plugin.libera` binding.
+    struct PluginAliasRecordingChannel {
+        sent: tokio::sync::Mutex<Vec<String>>,
+    }
+    impl ::zeroclaw_api::attribution::Attributable for PluginAliasRecordingChannel {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Channel(
+                ::zeroclaw_api::attribution::ChannelKind::Plugin,
+            )
+        }
+        fn alias(&self) -> &str {
+            "libera"
+        }
+    }
+    #[async_trait::async_trait]
+    impl Channel for PluginAliasRecordingChannel {
+        fn name(&self) -> &str {
+            "plugin"
+        }
+        async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
+            self.sent.lock().await.push(message.content.clone());
+            Ok(())
+        }
+        async fn listen(
+            &self,
+            _tx: tokio::sync::mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn irc_plugin_outbound_redacts_credentials_in_markdown_link_destinations() {
+        let secret = "aB3xK9mW2pQ7vL4nR8sT1yU6hD0jF5cG";
+        let secret_two = "zC9vN4mK8pQ2rL7xT5yU1hD6jF0gB3wE";
+
+        // Contrast Markdown vs PlainText directly on non-http relative and
+        // autolink-shaped destinations: Markdown link-destination protection
+        // shields non-http destinations from the high-entropy heuristic, while
+        // PlainText skips Markdown link-destination protection so visible
+        // link text on IRC/Twitch is still scanned.
+        let non_http_link = format!("[x](/download/{secret})");
+        let md_redacted = redact_channel_outbound_leaks(
+            &non_http_link,
+            &zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::Markdown,
+        );
+        assert_eq!(
+            md_redacted, non_http_link,
+            "precondition: Markdown format protects parsed link destinations from entropy false positives"
+        );
+        let plain_redacted = redact_channel_outbound_leaks(
+            &non_http_link,
+            &zeroclaw_config::schema::LeakDetectionConfig::default(),
+            OutboundContentFormat::PlainText,
+        );
+        assert!(
+            !plain_redacted.contains(secret)
+                && plain_redacted.contains("[REDACTED_HIGH_ENTROPY_TOKEN]"),
+            "PlainText format must not protect Markdown link destinations: {plain_redacted}"
+        );
+
+        // Full orchestrator turn to `plugin.libera` bound to `package = "irc"`,
+        // covering both `[x](https://h/?token=<high-entropy>)` and the relative
+        // destination above so the test exercises the real turn pipeline and
+        // fails if `plugin.libera` takes the Markdown path.
+        let mut prompt_config = zeroclaw_config::schema::Config::default();
+        prompt_config.channels.plugin.insert(
+            "libera".to_string(),
+            zeroclaw_config::schema::PluginChannelConfig {
+                package: "irc".to_string(),
+                enabled: true,
+            },
+        );
+        let channel_impl = Arc::new(PluginAliasRecordingChannel {
+            sent: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let reply = format!(
+            "[x](https://h/?token={secret}) and [y](/download/{secret_two}) and <ftp://h/{secret_two}>"
+        );
+        let mut ctx = test_runtime_ctx_with_observer(
+            Arc::clone(&channel),
+            Arc::new(StaticReplyProvider(reply)),
+            prompt_config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+        );
+        let mut channels_by_name = HashMap::new();
+        channels_by_name.insert("plugin.libera".to_string(), channel);
+        Arc::get_mut(&mut ctx).unwrap().channels_by_name = Arc::new(channels_by_name);
+
+        process_channel_message(
+            ctx,
+            zeroclaw_api::channel::ChannelMessage {
+                id: "msg-irc-plugin-1".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "#ops".to_string(),
+                content: "send report".to_string(),
+                channel: "plugin".to_string(),
+                channel_alias: Some("libera".to_string()),
+                timestamp: 1,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await;
+
+        let sent = channel_impl.sent.lock().await;
+        assert_eq!(sent.len(), 1, "expected one outbound reply, got {sent:?}");
+        assert!(
+            !sent[0].contains(secret),
+            "query credential in `[x](https://h/?token=...)` sent to `plugin.libera` must be redacted: {}",
+            sent[0]
+        );
+        assert!(
+            !sent[0].contains(secret_two),
+            "high-entropy destination in Markdown link/autolink syntax sent to `plugin.libera` must not be shielded by Markdown link protection: {}",
+            sent[0]
+        );
+        assert!(sent[0].contains("[REDACTED"), "sent: {}", sent[0]);
+        drop(sent);
+
+        // Announcements (cron / peer sends) targeting `plugin.libera` must use
+        // the same PlainText format.
+        let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
+        let previous = CRON_CHANNEL_REGISTRY
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let _restore = CronChannelRegistryRestore(previous);
+
+        let announce_channel = Arc::new(PluginAliasRecordingChannel {
+            sent: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let (_published, _lease) = publish_cron_channel_registry(&[ConfiguredChannel {
+            display_name: "Plugin",
+            alias: Some("libera".to_string()),
+            channel: announce_channel.clone(),
+        }]);
+
+        let mut announce_config = zeroclaw_config::schema::Config::default();
+        announce_config.channels.plugin.insert(
+            "libera".to_string(),
+            zeroclaw_config::schema::PluginChannelConfig {
+                package: "irc".to_string(),
+                enabled: true,
+            },
+        );
+        deliver_announcement(
+            &announce_config,
+            "plugin.libera",
+            "#ops",
+            None,
+            &format!("[x](/download/{secret_two})"),
+        )
+        .await
+        .expect("announcement delivery to published plugin channel should succeed");
+
+        let announced = announce_channel.sent.lock().await;
+        assert_eq!(announced.len(), 1);
+        assert!(
+            !announced[0].contains(secret_two)
+                && announced[0].contains("[REDACTED_HIGH_ENTROPY_TOKEN]"),
+            "announcement to `plugin.libera` must skip Markdown link protection: {}",
+            announced[0]
+        );
+    }
+
+    /// Holds the first `on_message_sending` call until the test releases it,
+    /// so a test can publish config while a reply waits in its outbound hook.
+    /// Later calls pass straight through.
+    struct HeldSendHook {
+        held: std::sync::atomic::AtomicBool,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl zeroclaw_runtime::hooks::HookHandler for HeldSendHook {
+        fn name(&self) -> &str {
+            "held-send"
+        }
+
+        async fn on_message_sending(
+            &self,
+            channel: String,
+            recipient: String,
+            content: String,
+        ) -> zeroclaw_runtime::hooks::HookResult<(String, String, String)> {
+            if !self.held.swap(true, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            zeroclaw_runtime::hooks::HookResult::Continue((channel, recipient, content))
+        }
+    }
+
+    /// A config binding `plugin.libera` to `package`.
+    fn libera_bound_to(package: &str) -> zeroclaw_config::schema::Config {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.plugin.insert(
+            "libera".to_string(),
+            zeroclaw_config::schema::PluginChannelConfig {
+                package: package.to_string(),
+                enabled: true,
+            },
+        );
+        config
+    }
+
+    /// A reply already in flight on an IRC binding must be scanned as plain
+    /// text even if the operator rebinds the alias to a Markdown package while
+    /// the reply waits in its outbound hook. The sending channel is still the
+    /// IRC instance this context was built with, so the newer binding's
+    /// Markdown check must not shield a high-entropy relative link destination.
+    #[tokio::test]
+    async fn binding_change_while_reply_waits_in_outbound_hook_keeps_plain_text_scan() {
+        let secret = "zC9vN4mK8pQ2rL7xT5yU1hD6jF0gB3wE";
+        let reply = format!("report at [y](/download/{secret})");
+
+        let snapshot = libera_bound_to("irc");
+        let live = zeroclaw_config::live::LiveConfig::new(snapshot.clone());
+        let channel_impl = Arc::new(PluginAliasRecordingChannel {
+            sent: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let mut ctx = test_runtime_ctx_with_observer(
+            Arc::clone(&channel),
+            Arc::new(StaticReplyProvider(reply)),
+            snapshot,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+        );
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut hook_runner = zeroclaw_runtime::hooks::HookRunner::new();
+        hook_runner.register(Box::new(HeldSendHook {
+            held: std::sync::atomic::AtomicBool::new(false),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }));
+        {
+            let ctx = Arc::get_mut(&mut ctx).expect("fresh test context is unshared");
+            ctx.channels_by_name =
+                Arc::new(HashMap::from([("plugin.libera".to_string(), channel)]));
+            ctx.live_config = live.handle();
+            ctx.hooks = Some(Arc::new(hook_runner));
+        }
+
+        let rebind_while_held = async {
+            tokio::time::timeout(Duration::from_secs(10), entered.notified())
+                .await
+                .expect("the reply reaches its outbound hook");
+            let revision = live.next_revision().expect("revision available");
+            live.publish(revision, libera_bound_to("matrix"))
+                .expect("publication accepted");
+            release.notify_one();
+        };
+        let turn = process_channel_message(
+            ctx,
+            zeroclaw_api::channel::ChannelMessage {
+                id: "msg-irc-rebind-1".to_string(),
+                sender: "alice".to_string(),
+                reply_target: "#ops".to_string(),
+                content: "send report".to_string(),
+                channel: "plugin".to_string(),
+                channel_alias: Some("libera".to_string()),
+                timestamp: 1,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        );
+        tokio::join!(turn, rebind_while_held);
+
+        let sent = channel_impl.sent.lock().await;
+        assert_eq!(sent.len(), 1, "expected one outbound reply, got {sent:?}");
+        assert!(
+            !sent[0].contains(secret) && sent[0].contains("[REDACTED_HIGH_ENTROPY_TOKEN]"),
+            "a reply sent through the IRC instance must keep plain-text scanning after a rebind: {}",
+            sent[0]
+        );
+    }
+
+    /// Draft streaming and the final reply share one format source: the
+    /// context's own snapshot, not live config that may describe a newer
+    /// binding than the channels this context holds.
+    #[tokio::test]
+    async fn turn_outbound_content_format_reads_the_contexts_snapshot() {
+        let channel: Arc<dyn Channel> = Arc::new(PluginAliasRecordingChannel {
+            sent: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let mut ctx = test_runtime_ctx_with_observer(
+            channel,
+            Arc::new(StaticReplyProvider(String::new())),
+            libera_bound_to("irc"),
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+        );
+        Arc::get_mut(&mut ctx)
+            .expect("fresh test context is unshared")
+            .live_config =
+            zeroclaw_config::live::LiveConfig::new(libera_bound_to("matrix")).handle();
+
+        assert_eq!(
+            turn_outbound_content_format(&ctx, "plugin.libera"),
+            OutboundContentFormat::PlainText
+        );
+        assert_eq!(
+            turn_outbound_content_format(&ctx, "telegram.default"),
             OutboundContentFormat::Markdown
         );
     }
@@ -58108,8 +58508,6 @@ Done."#;
             "nextcloud_talk",
             "gmail-push",
             "gmail_push",
-            "irc",
-            "twitch",
             "dingtalk",
             "wecom",
             "wecom_ws",
@@ -58257,6 +58655,58 @@ Done."#;
             msg.contains("[channels.qq.qq] not configured"),
             "qq.qq must report the real config table; got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "channel-telegram")]
+    async fn deliver_announcement_telegram_sends_workspace_attachment() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/bot123:test-token/sendDocument"))
+            .and(body_string_contains("report-body"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok":true,"result":{}})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: data_dir.clone(),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        config.channels.telegram.insert(
+            "default".to_string(),
+            zeroclaw_config::schema::TelegramConfig {
+                enabled: true,
+                bot_token: "123:test-token".to_string(),
+                api_base_url: server.uri(),
+                ..Default::default()
+            },
+        );
+        let ws = config.channel_workspace_dir("telegram.default");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("note.txt"), b"report-body").unwrap();
+
+        deliver_announcement(
+            &config,
+            "telegram.default",
+            "42",
+            None,
+            "[DOCUMENT:note.txt]",
+        )
+        .await
+        .expect("deliver_announcement must wire workspace_dir for Telegram attachments");
+
+        server.verify().await;
     }
 
     #[tokio::test]
