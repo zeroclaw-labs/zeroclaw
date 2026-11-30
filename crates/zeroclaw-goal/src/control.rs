@@ -1559,6 +1559,8 @@ impl GoalController {
                     ingress,
                     &session_id,
                     &task.id,
+                    (task.status, task.execution_epoch),
+                    Some(limits),
                     GoalResponse::BudgetUpdated,
                 )
                 .await
@@ -1608,8 +1610,15 @@ impl GoalController {
             .await?
         {
             GoalTransitionResult::Applied => {
-                self.projection_response(ingress, &session_id, &task.id, GoalResponse::Paused)
-                    .await
+                self.projection_response(
+                    ingress,
+                    &session_id,
+                    &task.id,
+                    (TaskStatus::Paused, task.execution_epoch.saturating_add(1)),
+                    None,
+                    GoalResponse::Paused,
+                )
+                .await
             }
             GoalTransitionResult::Stale | GoalTransitionResult::Missing => Ok(GoalResponse::Stale),
         }
@@ -1725,8 +1734,18 @@ impl GoalController {
             .await?
         {
             GoalTransitionResult::Applied => {
-                self.projection_response(ingress, &session_id, &task.id, GoalResponse::Cancelled)
-                    .await
+                self.projection_response(
+                    ingress,
+                    &session_id,
+                    &task.id,
+                    (
+                        TaskStatus::Cancelled,
+                        task.execution_epoch.saturating_add(1),
+                    ),
+                    None,
+                    GoalResponse::Cancelled,
+                )
+                .await
             }
             GoalTransitionResult::Stale | GoalTransitionResult::Missing => Ok(GoalResponse::Stale),
         }
@@ -1804,8 +1823,18 @@ impl GoalController {
         execution_epoch: i64,
         response: impl FnOnce(GoalStatusProjection) -> GoalResponse,
     ) -> Result<GoalResponse> {
+        // The projection supplies the execution handoff for this epoch.
+        // A budget update within the same epoch changes live limits but
+        // must not discard the handoff for the still-running Goal.
         match self
-            .projection_response(ingress, session_id, task_id, response)
+            .projection_response(
+                ingress,
+                session_id,
+                task_id,
+                (TaskStatus::Running, execution_epoch),
+                None,
+                response,
+            )
             .await
         {
             Ok(response) => Ok(response),
@@ -1854,9 +1883,23 @@ impl GoalController {
         ingress: &GoalIngressContext,
         session_id: &str,
         task_id: &str,
+        expected_state: (TaskStatus, i64),
+        expected_limits: Option<GoalBudgetLimits>,
         response: impl FnOnce(GoalStatusProjection) -> GoalResponse,
     ) -> Result<GoalResponse> {
-        let projection = self.projection_for(ingress, session_id, task_id).await?;
+        // A different command can win before the first read after our write.
+        // Budget writes do not advance the epoch, so also check the values
+        // for commands that wrote the limits.
+        let projection = self
+            .projection_for(ingress, session_id, task_id)
+            .await?
+            .filter(|projection| {
+                (projection.status, projection.execution_epoch) == expected_state
+                    && expected_limits.is_none_or(|limits| {
+                        projection.token_limit == limits.token_limit
+                            && projection.cost_limit_usd == limits.cost_limit_usd
+                    })
+            });
         Ok(projection.map_or(GoalResponse::Stale, response))
     }
 
