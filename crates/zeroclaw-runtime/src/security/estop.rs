@@ -63,8 +63,22 @@ pub struct EstopState {
     pub frozen_tools: Vec<String>,
     #[serde(default)]
     pub updated_at: Option<String>,
-    /// Monotonic across restarts: a restart resumes from the persisted value
-    /// plus one, so a revision is never reused for different contents.
+    /// The revision contract:
+    ///
+    /// - Within one process every committed state has its own revision and
+    ///   revisions only grow.
+    /// - A snapshot with `durable == true` carries a revision that is in the
+    ///   state file. Every later start recovers above the file's value (and
+    ///   writes it back), so no later process hands that number to different
+    ///   contents, and a start that engages nothing does not repeat the
+    ///   previous start's number.
+    /// - A snapshot with `durable == false` carries a revision that exists
+    ///   only in this process: the file holds an older state. After a restart
+    ///   the same number can name other contents, so a client must not order
+    ///   it against revisions of a later start.
+    /// - A state file that cannot be parsed keeps its numbering when it still
+    ///   names a `revision`. One that cannot be read at all gives no number to
+    ///   continue from, so that start counts from `1` again.
     #[serde(default)]
     pub revision: u64,
 }
@@ -205,16 +219,27 @@ impl EstopAuthority {
 
         let state_path = resolve_state_file_path(config_dir, &config.state_file);
         let mut fail_closed = false;
+        // Whether a state file was there to recover from. Only then does the
+        // bumped revision below have to be written back; with no file there is
+        // nothing a later start could reuse a number from.
+        let mut recovered_from_file = true;
         let mut state = match fs::read_to_string(&state_path) {
             Ok(raw) => match serde_json::from_str::<EstopState>(&raw) {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"path": state_path.display().to_string(), "error": format!("{}", error)})), "Failed to parse estop state file; entering fail-closed mode: ");
                     fail_closed = true;
-                    EstopState::fail_closed()
+                    let mut state = EstopState::fail_closed();
+                    // Keep the numbering when the unparsable file still names
+                    // a revision, so recovery does not go backwards.
+                    state.revision = salvage_revision(&raw);
+                    state
                 }
             },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => EstopState::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                recovered_from_file = false;
+                EstopState::default()
+            }
             Err(error) => {
                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"path": state_path.display().to_string(), "error": format!("{}", error)})), "Failed to read estop state file; entering fail-closed mode: ");
                 fail_closed = true;
@@ -225,9 +250,15 @@ impl EstopAuthority {
         // Never reuse a revision that an earlier process may have handed out.
         state.revision = state.revision.saturating_add(1);
 
+        // Record the recovery revision. Without this a start that engages
+        // nothing leaves the file at the old number, and the next start would
+        // hand out the same one again. A failed write is reported the same way
+        // as a failed engage: the snapshot is not durable.
         let mut durable = true;
         let mut persist_error = None;
-        if fail_closed && let Err(error) = persist(&state_path, &state) {
+        if (fail_closed || recovered_from_file)
+            && let Err(error) = persist(&state_path, &state)
+        {
             durable = false;
             persist_error = Some(format!("{error:#}"));
         }
@@ -723,6 +754,16 @@ fn normalize_tool_name(raw: &str) -> Result<String> {
     Ok(value)
 }
 
+/// The `revision` an unparsable state file still names, or `0` when it names
+/// none. The file is read as loose JSON so one wrongly typed field does not
+/// also discard the numbering.
+fn salvage_revision(raw: &str) -> u64 {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|value| value.get("revision").and_then(serde_json::Value::as_u64))
+        .unwrap_or(0)
+}
+
 fn dedup_sort(values: &[String]) -> Vec<String> {
     let mut deduped = values
         .iter()
@@ -845,6 +886,94 @@ mod tests {
         assert!(second.status().state.kill_all, "engage survives restart");
         assert!(second.status().revision > r3);
         assert!(second.check_tool("shell").is_err());
+    }
+
+    /// A start that engages nothing must still advance the number: it handed
+    /// out `previous + 1`, and the next start would otherwise hand out the
+    /// same one again.
+    #[test]
+    fn restarts_that_engage_nothing_never_repeat_a_revision() {
+        let dir = tempdir().unwrap();
+        let cfg = estop_config(&dir.path().join("estop-state.json"));
+        let first = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
+        let engaged = first.engage(EstopLevel::KillAll).unwrap();
+        assert!(engaged.durable);
+        drop(first);
+
+        let second = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
+        let second_status = second.status();
+        assert!(second_status.durable, "{:?}", second_status.persist_error);
+        assert!(second_status.revision > engaged.revision);
+        drop(second);
+
+        let third = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
+        assert!(
+            third.status().revision > second_status.revision,
+            "the third start repeated the second's revision {}",
+            second_status.revision
+        );
+        let on_disk: EstopState =
+            serde_json::from_str(&fs::read_to_string(dir.path().join("estop-state.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            on_disk.revision,
+            third.status().revision,
+            "a durable snapshot's revision is the one in the file"
+        );
+    }
+
+    /// An engage whose write fails is live and acknowledged as not durable;
+    /// a restart recovers from the file, which never held it. The revision
+    /// the engage returned is then free to be reused, which is what
+    /// `durable == false` tells the client: that number is local to the
+    /// process that handed it out.
+    #[test]
+    fn an_engage_that_could_not_be_saved_is_not_durable_and_is_lost_on_restart() {
+        let dir = tempdir().unwrap();
+        let state_path = dir.path().join("estop-state.json");
+        let cfg = estop_config(&state_path);
+        let first = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
+        let before = first
+            .engage(EstopLevel::ToolFreeze(vec!["shell".into()]))
+            .unwrap();
+        assert!(before.durable);
+
+        // Make the file unwritable: a directory sits where `rename` lands.
+        let saved = fs::read(&state_path).unwrap();
+        fs::remove_file(&state_path).unwrap();
+        fs::create_dir(&state_path).unwrap();
+        let lost = first.engage(EstopLevel::KillAll).unwrap();
+        assert!(lost.state.kill_all, "the engage is live in memory");
+        assert!(!lost.durable, "and acknowledged as not restart-safe");
+        assert!(lost.persist_error.is_some());
+        assert!(lost.revision > before.revision);
+        drop(first);
+
+        // The operator fixes the path; the file still holds the older state.
+        fs::remove_dir(&state_path).unwrap();
+        fs::write(&state_path, saved).unwrap();
+        let restarted = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
+        let status = restarted.status();
+        assert!(!status.state.kill_all, "the unsaved engage did not survive");
+        assert!(status.durable, "{:?}", status.persist_error);
+        assert!(
+            status.revision > before.revision,
+            "recovery stays above the last durable revision"
+        );
+    }
+
+    /// A file that no longer parses still says how far the numbering got;
+    /// recovery continues from it instead of starting over.
+    #[test]
+    fn an_unparsable_state_file_keeps_its_revision_when_it_names_one() {
+        let dir = tempdir().unwrap();
+        let state_path = dir.path().join("estop-state.json");
+        fs::write(&state_path, r#"{"kill_all": "yes", "revision": 41}"#).unwrap();
+        let authority = EstopAuthority::new(&estop_config(&state_path), dir.path(), None).unwrap();
+
+        let status = authority.status();
+        assert!(status.state.kill_all, "an unparsable file fails closed");
+        assert_eq!(status.revision, 42);
     }
 
     #[test]
