@@ -14547,6 +14547,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "zeroclaw-api",
  "zeroclaw-config",
+ "zeroclaw-infra",
  "zeroclaw-log",
  "zeroclaw-spawn",
 ]
@@ -14730,6 +14731,14 @@ dependencies = [
  "serde_json",
  "zeroclaw-api",
  "zeroclaw-log",
+]
+
+[[package]]
+name = "zeroclaw-tool-dispatch-plugin-fixture"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "wit-bindgen 0.51.0",
 ]
 
 [[package]]
