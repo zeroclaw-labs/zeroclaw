@@ -14488,6 +14488,7 @@ dependencies = [
  "webpki-roots 1.0.10",
  "windows",
  "winx",
+ "wit-parser 0.254.2",
  "zeroclaw-api",
  "zeroclaw-config",
  "zeroclaw-infra",

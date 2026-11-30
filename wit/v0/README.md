@@ -9,3 +9,8 @@ dedicated PR when `zeroclaw-plugins` ships the first 0.1.0 stable release with
 the Component Model path enabled. After that point only additive changes via
 `@since(version = 0.x.0)` are accepted in this directory. See `wit/VERSIONING.md`
 for how to create a stabilizing PR.
+
+The experimental `observer-plugin` world exports one post-turn callback with a
+typed outcome, elapsed milliseconds, and optional token counts. It has no host
+imports. This defines the component ABI; runtime subscription and delivery are
+tracked in [#10574](https://github.com/zeroclaw-labs/zeroclaw/issues/10574).

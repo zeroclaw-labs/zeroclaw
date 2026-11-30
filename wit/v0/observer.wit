@@ -1,0 +1,37 @@
+package zeroclaw:plugin@0.1.0;
+
+/// Best-effort observation after a logical turn has reached its final outcome.
+@unstable(feature = plugins-wit-v0)
+interface observer {
+    @unstable(feature = plugins-wit-v0)
+    enum turn-outcome {
+        completed,
+        cancelled,
+        failed,
+    }
+
+    @unstable(feature = plugins-wit-v0)
+    record token-usage {
+        input-tokens: u64,
+        output-tokens: u64,
+    }
+
+    /// Fixed-size operational metadata. Missing usage means it was unavailable.
+    @unstable(feature = plugins-wit-v0)
+    record turn-completion {
+        outcome: turn-outcome,
+        duration-ms: u64,
+        usage: option<token-usage>,
+    }
+
+    /// Return an acknowledgement or a delivery failure. Neither changes the turn.
+    on-turn-complete: func(completion: turn-completion) -> result;
+}
+
+/// The observer receives only the completion record. No host services are
+/// imported, including services the package may use in another world.
+@unstable(feature = plugins-wit-v0)
+world observer-plugin {
+    export plugin-info;
+    export observer;
+}
