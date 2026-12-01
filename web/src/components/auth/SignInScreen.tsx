@@ -25,6 +25,7 @@ export function PairingDialog({
   // the config-default `get-paircode` miss the running instance (#5266).
   const gatewayPort = window.location.port;
   const cliRecoveryCommand = `zeroclaw gateway get-paircode --new${gatewayPort ? ` --port ${gatewayPort}` : ""}`;
+  const [recoveryBeforeCommand, recoveryAfterCommand] = t("auth.signin.pairing_recovery").split("{command}");
 
   // Load pairing status and prefill any code the gateway returns. The current
   // public `/pair/code` endpoint never includes the code (see getAdminPairCode).
@@ -65,9 +66,9 @@ export function PairingDialog({
     <SignInFrame
       status={
         codeLoading
-          ? "Checking pairing status…"
+          ? t("auth.signin.pairing_status_checking")
           : displayCode
-            ? "Your pairing code — click Pair to connect"
+            ? t("auth.signin.pairing_status_ready")
             : t("auth.signin.pairing_status_host")
       }
     >
@@ -85,7 +86,7 @@ export function PairingDialog({
             color: "var(--pc-text-muted)",
           }}
         >
-          <p className="mb-2">{t("auth.signin.pairing_recovery")}</p>
+          {recoveryBeforeCommand && <p className="mb-2">{recoveryBeforeCommand}</p>}
           <code
             className="block px-3 py-2 rounded-lg font-mono text-xs break-words select-all text-left"
             style={{
@@ -95,6 +96,7 @@ export function PairingDialog({
           >
             {cliRecoveryCommand}
           </code>
+          {recoveryAfterCommand && <p className="mt-2">{recoveryAfterCommand}</p>}
         </div>
       )}
 
