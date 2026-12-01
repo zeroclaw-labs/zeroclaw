@@ -7329,6 +7329,53 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .map(|id| id.to_string())
     }
 
+    /// Inbound message for an inline-keyboard tap the runtime does not own.
+    /// `callback_query` updates carry no `message` text of their own, so the
+    /// tap is synthesized as `callback_data: <data>` (the OpenClaw contract)
+    /// before it reaches the agent. Authorization uses the tap's author.
+    fn callback_tap_message(&self, cb: &serde_json::Value, data: &str) -> Option<ChannelMessage> {
+        let message = cb.get("message")?;
+        let chat_id = message
+            .get("chat")
+            .and_then(|chat| chat.get("id"))
+            .and_then(serde_json::Value::as_i64)?
+            .to_string();
+        let message_id = message
+            .get("message_id")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        // The tap's author is `callback_query.from`; the message may predate it.
+        let mut sender_source = message.clone();
+        if let Some(from) = cb.get("from") {
+            sender_source["from"] = from.clone();
+        }
+        if !self.is_inbound_sender_authorized(&sender_source) {
+            return None;
+        }
+        let (_, platform_sender_id, sender) = Self::extract_sender_info(&sender_source);
+        let thread_id = Self::topic_thread_id(message);
+        let reply_target = match thread_id {
+            Some(ref thread) => format!("{chat_id}:{thread}"),
+            None => chat_id.clone(),
+        };
+        Some(ChannelMessage {
+            id: format!("telegram_{chat_id}_{message_id}_callback"),
+            sender,
+            platform_sender_id,
+            reply_target,
+            content: format!("callback_data: {data}"),
+            channel: "telegram".into(),
+            channel_alias: Some(self.alias.clone()),
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            thread_ts: thread_id,
+            conversation_scope: self.conversation_scope_for(message),
+            ..Default::default()
+        })
+    }
+
     fn parse_update_message(&self, update: &serde_json::Value) -> Option<ChannelMessage> {
         let message = update.get("message")?;
 
@@ -8947,6 +8994,25 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             }
 
             self.handle_approval_callback(cb).await;
+
+            // A callback_query the runtime does not own (an inline keyboard
+            // posted by an external script or a user workflow) carries no
+            // message, so the tap used to be acknowledged and dropped. Hand it
+            // to the agent as the inbound line OpenClaw delivers instead.
+            if !cb_data.is_empty()
+                && !cb_data.starts_with("approval:")
+                && let Some(msg) = self.callback_tap_message(cb, cb_data)
+            {
+                let _ = self.dispatch_incoming_message(tx, update, msg).await;
+                if let Some(callback_id) = cb.get("id").and_then(serde_json::Value::as_str) {
+                    self.answer_model_picker_callback(callback_id, String::new())
+                        .await;
+                }
+                if uid.is_some() {
+                    *transient_retry = None;
+                }
+                return UpdateOutcome::Advanced;
+            }
 
             // A callback_query is terminal for inbound processing: there is
             // no message to deliver downstream, so nothing can be lost by
@@ -28522,6 +28588,60 @@ mod tests {
             classified,
             EditMessageResult::Failed(reqwest::StatusCode::OK)
         );
+    }
+
+    #[tokio::test]
+    async fn process_update_delivers_an_unowned_callback_as_an_inbound_message() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/answerCallbackQuery$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": true
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendChatAction$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": true
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let ch = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri());
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ChannelMessage>(4);
+        let mut transient_retry = None;
+        let update = serde_json::json!({
+            "update_id": 42,
+            "callback_query": {
+                "id": "cb-external",
+                "from": { "id": 1001, "first_name": "zeroclaw_operator" },
+                "message": { "message_id": 88, "chat": { "id": 12345 } },
+                "data": "deploy:rollback"
+            }
+        });
+
+        let outcome = ch.process_update(&update, &tx, &mut transient_retry).await;
+        assert!(matches!(outcome, UpdateOutcome::Advanced));
+        let delivered = rx
+            .try_recv()
+            .expect("an unowned callback tap must reach the agent");
+        assert_eq!(delivered.content, "callback_data: deploy:rollback");
+        assert_eq!(delivered.reply_target, "12345");
+        assert_eq!(delivered.platform_sender_id.as_deref(), Some("1001"));
     }
 
     #[tokio::test]
