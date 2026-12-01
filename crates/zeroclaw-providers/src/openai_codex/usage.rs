@@ -307,7 +307,7 @@ impl OpenAiCodexModelProvider {
             ));
         }
         let credentials = self.read_subscription_credentials().await?;
-        let client = subscription_client(USAGE_TIMEOUT)?;
+        let client = subscription_client(USAGE_TIMEOUT, USAGE_PROXY_SERVICE_KEY)?;
 
         let mut response = client
             .get(url)
@@ -394,14 +394,17 @@ impl OpenAiCodexModelProvider {
 
 /// Dedicated client: no redirects, no retries (reqwest retries protocol NACKs
 /// by default), bounded connect/total timeouts, and the
-/// runtime proxy policy for the OpenAI service key.
-pub(super) fn subscription_client(timeout: Duration) -> Result<reqwest::Client, CodexUsageError> {
+/// runtime proxy policy for the calling service.
+pub(super) fn subscription_client(
+    timeout: Duration,
+    service_key: &str,
+) -> Result<reqwest::Client, CodexUsageError> {
     let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(USAGE_CONNECT_TIMEOUT)
         .timeout(timeout);
-    zeroclaw_config::schema::try_apply_runtime_proxy_to_builder(builder, USAGE_PROXY_SERVICE_KEY)
+    zeroclaw_config::schema::try_apply_runtime_proxy_to_builder(builder, service_key)
         .and_then(|builder| builder.build().map_err(anyhow::Error::from))
         .map_err(|_| CodexUsageError::ClientUnavailable)
 }
@@ -1214,6 +1217,7 @@ mod tests {
                     "example query",
                     2,
                     Duration::from_secs(5),
+                    || panic!("invalid profile reached dispatch"),
                 )
                 .await
                 .unwrap_err()
@@ -1223,6 +1227,65 @@ mod tests {
         }
         server.abort();
         assert_eq!(std::fs::read(store).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn search_uses_tool_proxy_and_charges_dispatch_not_validation() {
+        use zeroclaw_config::{
+            policy::SecurityPolicy,
+            schema::{ProxyConfig, ProxyScope, set_runtime_proxy_config},
+        };
+
+        let _proxy = crate::RuntimeProxyTestGuard::acquire().await;
+        let dir = tempfile::tempdir().unwrap();
+        store_profile(&dir, "research", FAKE_ACCOUNT, true).await;
+        let provider = provider_in(&dir, Some("research"));
+        let origin = start_mock(Reply::Json(usage_body())).await;
+        let budget = SecurityPolicy {
+            max_actions_per_hour: 1,
+            ..Default::default()
+        };
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = proxy.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let app = Router::new().fallback(|headers: HeaderMap| async move {
+                assert_eq!(headers["chatgpt-account-id"], FAKE_ACCOUNT);
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n"
+            });
+            axum::serve(proxy, app).await.unwrap();
+        });
+        set_runtime_proxy_config(ProxyConfig {
+            enabled: true,
+            scope: ProxyScope::Services,
+            services: vec!["tool.web_search".into()],
+            all_proxy: Some(format!("http://{addr}")),
+            ..Default::default()
+        });
+        // Use a real local destination even if routing regresses. Only the proxy returns SSE.
+        let url = &origin.base;
+        for (model, expected) in [("  ", "requires a model"), ("test-model", "cited answer")] {
+            let slot = budget
+                .reserve_action()
+                .expect("validation must leave the slot free");
+            let error = provider
+                .search_web_at(url, model, "query", 1, Duration::from_secs(5), || {
+                    slot.commit()
+                })
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        assert!(
+            budget.reserve_action().is_none(),
+            "an uncited response still consumes the one slot"
+        );
+        // Same runtime config, different service: usage must still reach the ordinary quota origin.
+        provider_in(&dir, Some("research"))
+            .fetch_usage_from(&origin.base)
+            .await
+            .unwrap();
+        assert_eq!(sent_account(&origin), FAKE_ACCOUNT);
+        server.abort();
     }
 
     #[tokio::test]
@@ -1260,6 +1323,7 @@ mod tests {
                 "example query",
                 2,
                 Duration::from_secs(5),
+                || (),
             )
             .await
             .unwrap();

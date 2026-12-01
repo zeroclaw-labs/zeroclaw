@@ -42,12 +42,15 @@ fn request_body(model: &str, query: &str) -> Value {
 }
 
 impl OpenAiCodexModelProvider {
+    /// Invoke `on_dispatch` exactly once after local validation and request construction,
+    /// immediately before attempting I/O. Transport failure is still an attempt.
     pub async fn search_web(
         &self,
         model: &str,
         query: &str,
         max_sources: usize,
         timeout: Duration,
+        on_dispatch: impl FnOnce(),
     ) -> Result<SearchAnswer> {
         self.search_web_at(
             DEFAULT_CODEX_RESPONSES_URL,
@@ -55,6 +58,7 @@ impl OpenAiCodexModelProvider {
             query,
             max_sources,
             timeout,
+            on_dispatch,
         )
         .await
     }
@@ -67,6 +71,7 @@ impl OpenAiCodexModelProvider {
         query: &str,
         max_sources: usize,
         timeout: Duration,
+        on_dispatch: impl FnOnce(),
     ) -> Result<SearchAnswer> {
         ensure!(
             !self.custom_endpoint && self.responses_url == DEFAULT_CODEX_RESPONSES_URL,
@@ -82,12 +87,15 @@ impl OpenAiCodexModelProvider {
                 .is_some_and(|p| !p.trim().is_empty()),
             "Codex search requires an explicit OAuth profile"
         );
+        let model = model.trim();
+        ensure!(!model.is_empty(), "Codex search requires a model");
         let credentials = self.read_subscription_credentials().await.map_err(|err| match err {
             CodexUsageError::TokenExpired => Error::msg("Codex search: the selected token is expired; run `zeroclaw auth refresh --model-provider openai-codex --profile NAME` with NAME set to your codex_auth_profile"),
             other => Error::msg(format!("Codex search: {other}")),
         })?;
-        let mut response = subscription_client(timeout)
-            .map_err(|_| Error::msg("Codex search client unavailable"))?
+        let client = subscription_client(timeout, "tool.web_search")
+            .map_err(|_| Error::msg("Codex search client unavailable"))?;
+        let request = client
             .post(url)
             .bearer_auth(credentials.access_token)
             .header("chatgpt-account-id", credentials.account_id)
@@ -95,7 +103,11 @@ impl OpenAiCodexModelProvider {
             .header("OpenAI-Beta", "responses=experimental")
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .json(&request_body(model, query))
-            .send()
+            .build()
+            .map_err(|_| Error::msg("Invalid Codex search request"))?;
+        on_dispatch();
+        let mut response = client
+            .execute(request)
             .await
             .map_err(|_| Error::msg("Codex search request failed or timed out"))?;
         ensure!(
@@ -149,22 +161,33 @@ fn push_url(urls: &mut Vec<String>, field: &Value, limit: usize) {
 fn parse_stream(body: &str, limit: usize) -> Result<SearchAnswer> {
     let mut done_items = Vec::new();
     let mut completed = false;
-    for data in body
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:").map(str::trim))
-    {
-        if data == "[DONE]" || data.is_empty() {
+    // One SSE event may have several data lines; a blank line delimits the event.
+    let mut data = String::new();
+    for line in body.lines().chain(std::iter::once("")) {
+        if !line.is_empty() {
+            if let Some(value) = line.strip_prefix("data:") {
+                data.push_str(value.strip_prefix(' ').unwrap_or(value));
+                data.push('\n');
+            }
+            continue;
+        }
+        if data.trim().is_empty() || data.trim() == "[DONE]" {
+            data.clear();
             continue;
         }
         let mut event: Value =
-            serde_json::from_str(data).map_err(|_| Error::msg("Invalid Codex search event"))?;
+            serde_json::from_str(&data).map_err(|_| Error::msg("Invalid Codex search event"))?;
+        data.clear();
         match event["type"].as_str() {
             Some("response.output_item.done") if !completed => {
                 done_items.push(event["item"].take())
             }
-            Some("response.completed") if !completed => {
+            Some(kind @ ("response.completed" | "response.done")) if !completed => {
                 ensure!(
-                    event["response"]["status"] == "completed",
+                    event["response"]["status"] == "completed"
+                        || (kind == "response.completed"
+                            && event["response"].is_object()
+                            && event["response"].get("status").is_none()),
                     "Codex search did not complete"
                 );
                 completed = true;
@@ -175,7 +198,13 @@ fn parse_stream(body: &str, limit: usize) -> Result<SearchAnswer> {
                     done_items = std::mem::take(output);
                 }
             }
-            Some("response.failed" | "response.incomplete" | "error" | "response.completed") => {
+            Some(
+                "response.failed"
+                | "response.incomplete"
+                | "error"
+                | "response.completed"
+                | "response.done",
+            ) => {
                 bail!("Codex search did not complete")
             }
             _ => (),
@@ -287,6 +316,22 @@ mod tests {
         assert_eq!(excerpt.additional_sources, ["https://example.org/another"]);
         output[1]["content"][0]["annotations"] = json!([]);
         assert!(parse_stream(&end(output), 2).is_err());
+    }
+    #[test]
+    fn codex_search_accepts_successful_terminal_variants_but_not_failed_status() {
+        let wire = |kind, status: Option<&str>| {
+            let mut response = json!({"output":items()});
+            if let Some(status) = status {
+                response["status"] = json!(status);
+            }
+            format!("data: {}\n\n", json!({"type":kind,"response":response}))
+        };
+        let multiline =
+            wire("response.completed", None).replacen("data: {", "data: {\r\ndata: ", 1);
+        assert!(parse_stream(&multiline, 2).is_ok());
+        assert!(parse_stream(&wire("response.done", Some("completed")), 2).is_ok());
+        assert!(parse_stream(&wire("response.done", Some("incomplete")), 2).is_err());
+        assert!(parse_stream(&wire("response.completed", Some("failed")), 2).is_err());
     }
     #[test]
     fn codex_backend_requires_terminal_success_search_and_citation() {
