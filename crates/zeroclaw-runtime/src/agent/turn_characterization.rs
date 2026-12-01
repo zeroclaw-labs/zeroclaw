@@ -1,9 +1,9 @@
-//! Phase 0 characterization for the turn-assembler convergence (#11012,
-//! RFC #9487).
+//! Characterization tests for the convergence of the turn assemblers onto
+//! one runtime-owned ingress path.
 //!
 //! Each test drives several entry points over one config and one workspace
 //! and pins what each one does today, divergences included. A pin is not an
-//! endorsement: #11012 will flip specific assertions on purpose as the paths
+//! endorsement: the convergence will flip specific assertions on purpose as the paths
 //! converge on one runtime-owned assembler. When a test here fails, a
 //! per-path behaviour changed; confirm that was the intent and update the pin
 //! in the same change.
@@ -473,7 +473,7 @@ fn listed_description(prompt: &str, tool: &str) -> Option<String> {
 
 // ── Characterization ────────────────────────────────────────────────────────
 
-/// Pins current behaviour; #11012 will change this deliberately.
+/// Pins current behaviour; the turn-path convergence will change this deliberately.
 ///
 /// Per-file workspace cap: A and B cap each injected file at
 /// `COMPACT_BOOTSTRAP_MAX_CHARS` (6,000) while the runtime profile's
@@ -519,7 +519,7 @@ async fn characterize_workspace_file_cap_per_entry_point() {
     );
 }
 
-/// Pins current behaviour; #11012 will change this deliberately.
+/// Pins current behaviour; the turn-path convergence will change this deliberately.
 ///
 /// Memory recall limit: A and B recall `memory_inject::DEFAULT_RECALL_LIMIT`
 /// (5) whatever the runtime profile sets; D recalls the profile's
@@ -548,7 +548,7 @@ async fn characterize_memory_recall_limit_per_entry_point() {
     );
 }
 
-/// Pins current behaviour; #11012 will change this deliberately.
+/// Pins current behaviour; the turn-path convergence will change this deliberately.
 ///
 /// Session history: B builds every turn from `[system, user]`, even when the
 /// caller passes the same session id twice. D carries the prior exchange into
@@ -591,7 +591,7 @@ async fn characterize_session_history_per_entry_point() {
     );
 }
 
-/// Pins current behaviour; #11012 will change this deliberately.
+/// Pins current behaviour; the turn-path convergence will change this deliberately.
 ///
 /// Tool-description source: A and B list tools from two different
 /// hand-written tables in `loop_.rs` and leave out registered tools those
@@ -642,7 +642,7 @@ async fn characterize_tool_description_source_per_entry_point() {
     );
 }
 
-/// Pins current behaviour; #11012 will change this deliberately.
+/// Pins current behaviour; the turn-path convergence will change this deliberately.
 ///
 /// Iteration cap: A, B and D's streamed turn ask the model for a tools-free
 /// summary when the cap is reached (`MaxIterationBehavior::GracefulSummary`);
@@ -678,7 +678,7 @@ async fn characterize_max_iteration_behaviour_per_entry_point() {
     );
 }
 
-/// Pins current behaviour; #11012 will change this deliberately.
+/// Pins current behaviour; the turn-path convergence will change this deliberately.
 ///
 /// Duplicate tool calls: when one model response repeats an identical call,
 /// A and B run it once (`LoopKnobs::dedup_enabled`); both D turns run it
@@ -706,7 +706,7 @@ async fn characterize_duplicate_tool_call_handling_per_entry_point() {
     );
 }
 
-/// Pins current behaviour; #11012 will change this deliberately.
+/// Pins current behaviour; the turn-path convergence will change this deliberately.
 ///
 /// Pacing source: A applies `config.pacing` (here a 1 s `step_timeout_secs`);
 /// B runs on `PacingConfig::default()` and waits out the slow model.
@@ -734,7 +734,7 @@ async fn characterize_pacing_source_per_entry_point() {
     );
 }
 
-/// Pins current behaviour; #11012 will change this deliberately.
+/// Pins current behaviour; the turn-path convergence will change this deliberately.
 ///
 /// Turn origin seen at the loop's ingress boundary: A and B forward the origin
 /// their caller passes, with no internal principal; D's non-streamed turn

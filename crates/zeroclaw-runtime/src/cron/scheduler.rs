@@ -3196,8 +3196,8 @@ mod tests {
         );
     }
 
-    /// Pins current behaviour for the turn-assembler convergence (#11012),
-    /// which will change it deliberately: a cron agent job enters the turn
+    /// Pins current behaviour for the turn-path convergence, which will
+    /// change it deliberately: a cron agent job enters the turn
     /// loop stamped `TurnOrigin::Cron` with its job as the internal principal.
     /// The other entry points' stamps are pinned in
     /// `agent::turn_characterization`.
