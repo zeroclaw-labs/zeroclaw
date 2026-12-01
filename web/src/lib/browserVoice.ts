@@ -1,6 +1,6 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { apiFetch, getProp, putProp } from './api';
-import { getOidcSession, getToken, subscribeOidcSession } from './auth';
+import { getOidcSession, getUsableOidcSession, getToken, subscribeOidcSession, subscribeUsableOidcSession } from './auth';
 
 export const voicePlaybackIdle = 'zeroclaw-voice-playback-idle';
 let activeVoicePlayback: SpeechSynthesisUtterance | null = null;
@@ -81,6 +81,10 @@ export function useOidcVoiceSession() {
   return useSyncExternalStore(subscribeOidcSession, getOidcSession, () => null);
 }
 
+export function useUsableOidcVoiceSession() {
+  return useSyncExternalStore(subscribeUsableOidcSession, getUsableOidcSession, () => null);
+}
+
 async function oidcPreferenceKey(principal: string): Promise<string> {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(principal));
   const digest = Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
@@ -106,16 +110,24 @@ function parseOidcPreferences(raw: string | null): VoicePreferences {
 
 export async function saveVoicePreferences(changes: Partial<VoicePreferences>, deviceId?: string): Promise<void> {
   const session = getOidcSession();
+  if (session && getUsableOidcSession() !== session) throw new Error('OIDC voice session unavailable');
   if (session && !deviceId) {
     if (!session.features.chat || !session.features.config) throw new Error('Invalid OIDC voice preference target');
-    const key = await oidcPreferenceKey(session.principal_id);
-    const current = getOidcSession();
-    if (current?.principal_id !== session.principal_id || !current.features.chat || !current.features.config) {
-      throw new Error('OIDC voice session changed');
+    // Invalidate pending work even if the same account signs in before hashing completes.
+    let changed = false;
+    const unsubscribe = subscribeUsableOidcSession(() => { changed = true; });
+    try {
+      const key = await oidcPreferenceKey(session.principal_id);
+      const current = getUsableOidcSession();
+      if (changed || current !== session || !current.features.chat || !current.features.config) {
+        throw new Error('OIDC voice session changed');
+      }
+      const saved = parseOidcPreferences(readOidcPreferences(key));
+      localStorage.setItem(key, JSON.stringify({ ...saved, ...changes }));
+      window.dispatchEvent(new Event(oidcPreferenceEvent));
+    } finally {
+      unsubscribe();
     }
-    const saved = parseOidcPreferences(readOidcPreferences(key));
-    localStorage.setItem(key, JSON.stringify({ ...saved, ...changes }));
-    window.dispatchEvent(new Event(oidcPreferenceEvent));
     return;
   }
   if (session && !session.admin) throw new Error('Invalid OIDC voice preference target');
@@ -144,15 +156,16 @@ function subscribePairedToken(changed: () => void) {
 
 export function useVoicePreferences(targetDeviceId?: string): VoicePreferenceState {
   const session = useOidcVoiceSession();
+  const usableSession = useUsableOidcVoiceSession();
   const identity = useSyncExternalStore(subscribePairedToken, getToken, () => null);
-  const principal = !targetDeviceId && session?.features.chat && session.features.config ? session.principal_id : null;
+  const principal = !targetDeviceId && usableSession?.features.chat && usableSession.features.config ? usableSession.principal_id : null;
   const [keyState, setKeyState] = useState<{ principal: string; key: string } | null>(null);
   const key = principal && keyState?.principal === principal ? keyState.key : null;
   useEffect(() => {
     if (!principal) return;
     let active = true;
     void oidcPreferenceKey(principal).then(derivedKey => {
-      if (!active || getOidcSession()?.principal_id !== principal) return;
+      if (!active || getUsableOidcSession()?.principal_id !== principal) return;
       try {
         const previous = `zeroclaw-oidc-voice:${encodeURIComponent(principal)}`;
         const raw = readOidcPreferences(previous);
@@ -180,7 +193,7 @@ export function useVoicePreferences(targetDeviceId?: string): VoicePreferenceSta
   }, [key]);
   const [state, setState] = useState<VoicePreferenceState>({ path, pairedIdentity: identity, preferences: { ...defaults }, ready: false, error: '' });
   useEffect(() => {
-    if (session && (!targetDeviceId || !session.admin)) return;
+    if (session && (!usableSession || !targetDeviceId || !session.admin)) return;
     let active = true;
     let deviceId: string | undefined;
     let requestVersion = 0;
@@ -231,7 +244,8 @@ export function useVoicePreferences(targetDeviceId?: string): VoicePreferenceSta
       window.removeEventListener('focus', focused);
       document.removeEventListener('visibilitychange', visible);
     };
-  }, [session, path, targetDeviceId, identity]);
+  }, [session, usableSession, path, targetDeviceId, identity]);
+  if (session && !usableSession) return { path, preferences: { ...defaults }, ready: false, error: '' };
   if (session && (!targetDeviceId || !session.admin)) {
     const ready = key !== null && !targetDeviceId;
     return { path, pairedIdentity: identity, preferences: ready && key ? parseOidcPreferences(readOidcPreferences(key)) : { ...defaults }, ready, error: '' };

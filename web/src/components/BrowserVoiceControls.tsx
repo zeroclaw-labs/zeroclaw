@@ -4,7 +4,7 @@ import { Mic, MicOff, Volume2, VolumeX } from 'lucide-react';
 import type { ChatMessage } from '@/contexts/AgentContext';
 import { t } from '@/lib/i18n';
 import { speechText } from '@/lib/speechText';
-import { beginVoiceCapture, playVoice, releaseVoice, voicePlaybackBusy, voicePlaybackIdle, useGlobalVoiceTimeout, readGlobalVoiceTimeout, localRecognitionStatus, recognitionConstructor, shortPressAction, useBrowserVoices, useOidcVoiceSession, useVoicePreferences, type Recognition } from '@/lib/browserVoice';
+import { beginVoiceCapture, playVoice, releaseVoice, voicePlaybackBusy, voicePlaybackIdle, useGlobalVoiceTimeout, readGlobalVoiceTimeout, localRecognitionStatus, recognitionConstructor, shortPressAction, useBrowserVoices, useOidcVoiceSession, useUsableOidcVoiceSession, useVoicePreferences, type Recognition } from '@/lib/browserVoice';
 
 const readableMessage = (message: ChatMessage) => speechText(displayMessageText(message));
 
@@ -16,8 +16,9 @@ type BrowserVoiceControlsProps = {
 
 export default function BrowserVoiceControls(props: BrowserVoiceControlsProps) {
   const session = useOidcVoiceSession();
+  const usable = useUsableOidcVoiceSession();
   // A new principal must not inherit capture, playback or a continuous-reading override.
-  return <VoiceControls key={session ? `oidc:${session.principal_id}` : 'paired'} {...props} />;
+  return <VoiceControls key={session ? `oidc:${session.principal_id}:${!!usable}` : 'paired'} {...props} />;
 }
 
 function VoiceControls({ messages, hydrated, typing, onTranscript, onSilence, captureRef }: BrowserVoiceControlsProps) {

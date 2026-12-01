@@ -884,6 +884,77 @@ test('OIDC voice settings enable chat controls without pairing and isolate accou
 });
 
 
+test('held OIDC account stops audio and pending saves until same-account sign-in', async (context) => {
+  const { setOidcSession, getOidcSession, markReauthPending } = await import('../lib/auth.ts');
+  const { default: Settings } = await import('./BrowserVoiceSettings.tsx');
+  const key = 'zeroclaw-oidc-voice:v2:' + createHash('sha256').update('voice-lifecycle-fixture').digest('hex');
+  const session = {
+    kind: 'oidc' as const, provider: 'oidc.test', principal_id: 'voice-lifecycle-fixture',
+    display_name: 'Voice fixture', admin: true, expires_at: 2_000_000_000,
+    csrf_token: 'test-csrf', features: { chat: true, config: true, operator_pages: true },
+  };
+  let completeDigest: (() => void) | undefined;
+  let delayDigest = false;
+  context.mock.method(crypto.subtle, 'digest', async (_algorithm: string, input: Uint8Array) => {
+    if (delayDigest) await new Promise<void>(resolve => { completeDigest = resolve; });
+    return Uint8Array.from(createHash('sha256').update(input).digest()).buffer;
+  });
+  let cancelled = 0;
+  context.mock.method(speech, 'cancel', () => { cancelled++; });
+  const token = values.get('zeroclaw_token');
+  values.delete('zeroclaw_token');
+  values.set(key, JSON.stringify(preferences));
+  const saved = values.get(key);
+  const transcripts = ['Existing draft'];
+  let chat: ReactTestRenderer | undefined;
+  let settings: ReactTestRenderer | undefined;
+  try {
+    setOidcSession(session);
+    chat = await mount(text => transcripts.push(text));
+    await act(async () => { await chat!.root.findAllByType('button')[0]!.props.onClick(); });
+    const lateTranscript = capture.onresult!;
+    await act(async () => { markReauthPending(true); });
+    assert.equal(getOidcSession(), session, 'expiry preserves the held account');
+    assert.equal(aborted, 1);
+    lateTranscript({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'Expired capture' } }] });
+    assert.deepEqual(transcripts, ['Existing draft']);
+    assert.equal(chat.root.findAllByType('button').length, 0);
+    await assert.rejects(saveVoicePreferences({ reading: false }));
+
+    await act(async () => { setOidcSession({ ...session }); });
+    assert.equal(chat.root.findAllByType('button').length, 2);
+    assert.deepEqual(spoken, [], 're-authentication does not resume old replies');
+    await act(async () => { chat!.root.findAllByType('button')[1]!.props.onClick(); });
+    assert.deepEqual(spoken, ['Historical reply']);
+    await act(async () => { markReauthPending(true); });
+    assert.equal(cancelled, 1, 'expiry stops narration');
+    await act(async () => { setOidcSession({ ...session }); });
+    assert.equal(spoken.length, 1, 'same-account sign-in leaves narration stopped');
+
+    await act(async () => { settings = create(createElement(Settings), options); });
+    const preview = settings!.root.findAllByType('button').find(button => button.props.children === 'Test voice')!;
+    await act(async () => { preview.props.onClick(); });
+    const sample = spokenUtterance!;
+    delayDigest = true;
+    const pendingSave = assert.rejects(saveVoicePreferences({ reading: false }), /session changed/);
+    delayDigest = false;
+    await act(async () => { markReauthPending(true); });
+    assert.equal(cancelled, 2, 'expiry stops settings preview');
+    assert.equal(sample.onend, null, 'expired preview callbacks are detached');
+    await act(async () => { setOidcSession({ ...session }); });
+    delayDigest = false;
+    await act(async () => { completeDigest!(); await pendingSave; });
+    assert.equal(values.get(key), saved, 'pending save cannot survive expiry and re-authentication');
+    assert.equal(spoken.length, 2, 'preview does not restart after sign-in');
+    assert.equal(settings!.root.findAllByType('input').filter(input => input.props.type === 'checkbox')[1]!.props.checked, true);
+  } finally {
+    await act(async () => { settings?.unmount(); chat?.unmount(); });
+    setOidcSession(null);
+    values.delete(key);
+    if (token) values.set('zeroclaw_token', token);
+  }
+});
+
 test('dictation waits for another pane playback instead of capturing its reply', async () => {
   const owner = await mount(); const other = await mount();
   try {

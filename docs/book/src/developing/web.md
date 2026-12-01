@@ -109,6 +109,13 @@ browser profile under a SHA-256 digest of the verified account ID. The browser's
 microphone permission and the gateway's existing permissions for chat and
 global settings still apply.
 
+When the dashboard requires sign-in again, local capture, narration and voice
+previews stop. Pending voice work is discarded; the existing message draft and
+saved preferences remain. Signing in again as the same account makes those
+preferences available without restarting old audio. Preferences persist in this
+browser profile across sign-out and UI rollback. Reverting the UI does not erase
+them; clear this dashboard origin's site data to remove its locally saved data.
+
 Paired browsers can open **Config → Other → Browser Voice and Audio** to enable microphone and
 speaker controls in chat. Preferences live in the gateway's `devices.db`, on the
 existing paired-device record, and survive page reloads and gateway restarts.
