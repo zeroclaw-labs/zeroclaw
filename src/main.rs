@@ -1818,7 +1818,7 @@ fn quickstart_edit_text(seed: &str) -> Option<String> {
     let candidates: &[&str] = if cfg!(windows) {
         &["notepad.exe"]
     } else {
-        &["editor", "nano", "vi"]
+        &["editor", "nano", "vi", "vim", "nvim"]
     };
     let Some(command) = configured.as_deref().or_else(|| {
         candidates
