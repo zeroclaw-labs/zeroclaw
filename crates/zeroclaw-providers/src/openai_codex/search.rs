@@ -28,7 +28,7 @@ fn request_body(model: &str, query: &str) -> Value {
     let user = response_message_item("user", vec![json!({"type":"input_text","text":query})]);
     let mut body = json!({"model":normalize_model_id(model),"input":[user],"store":false,"stream":true,
         "reasoning":{"effort":"low"},"tools":[{"type":"web_search","external_web_access":true}],
-        "tool_choice":"auto","include":["web_search_call.action.sources"]});
+        "tool_choice":"required","include":["web_search_call.action.sources"]});
     if uses_developer_prompt_input(model) {
         body["input"] = json!([
             response_message_item(
@@ -346,6 +346,7 @@ mod tests {
             wire["tools"],
             json!([{"type":"web_search","external_web_access":true}])
         );
+        assert_eq!(wire["tool_choice"], "required");
         assert_eq!(wire["store"], false);
         assert!(wire.get("prompt_cache_key").is_none());
     }

@@ -280,10 +280,26 @@ pub struct WebSearchTool {
 
 enum CodexConfig {
     Live(zeroclaw_config::live::LiveConfigHandle),
-    Fixed {
-        model: Option<String>,
-        profile: Option<String>,
-    },
+    Fixed(CodexSearchSettings),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CodexSearchSettings {
+    model: Option<String>,
+    profile: Option<String>,
+    max_results: usize,
+    timeout: Duration,
+}
+
+impl From<&zeroclaw_config::schema::WebSearchConfig> for CodexSearchSettings {
+    fn from(config: &zeroclaw_config::schema::WebSearchConfig) -> Self {
+        Self {
+            model: config.codex_model.clone(),
+            profile: config.codex_auth_profile.clone(),
+            max_results: config.max_results.clamp(1, 10),
+            timeout: Duration::from_secs(config.timeout_secs.max(1)),
+        }
+    }
 }
 
 impl WebSearchTool {
@@ -468,16 +484,17 @@ impl WebSearchTool {
             }
             self.codex_config = Some(match live {
                 Some(handle) => CodexConfig::Live(handle),
-                None => CodexConfig::Fixed {
-                    model: config.codex_model.clone(),
-                    profile: config.codex_auth_profile.clone(),
-                },
+                None => CodexConfig::Fixed(config.into()),
             });
         }
         self
     }
 
-    fn codex_selection(&self) -> anyhow::Result<(Option<String>, Option<String>)> {
+    // Run synchronous admission under the publication guard, never across network I/O.
+    fn with_codex_settings<T>(
+        &self,
+        apply: impl FnOnce(&CodexSearchSettings) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         match &self.codex_config {
             Some(CodexConfig::Live(handle)) => {
                 let current = handle.read();
@@ -489,29 +506,29 @@ impl WebSearchTool {
                     "{}",
                     get_required_tool_string("tool-web-search-tool-error-codex-revoked")
                 );
-                Ok((
-                    config.codex_model.clone(),
-                    config.codex_auth_profile.clone(),
-                ))
+                apply(&config.into())
             }
-            Some(CodexConfig::Fixed { model, profile }) => Ok((model.clone(), profile.clone())),
-            None => Ok((None, None)),
+            Some(CodexConfig::Fixed(settings)) => apply(settings),
+            None => Err(anyhow::Error::msg(get_required_tool_string(
+                "tool-web-search-tool-error-codex-model",
+            ))),
         }
     }
 
-    /// Credential lookup can yield. Recheck the billing choice at the dispatch boundary.
-    fn check_codex_dispatch(
+    fn admit_codex_dispatch(
         &self,
-        expected: &(Option<String>, Option<String>),
+        prepared: &CodexSearchSettings,
+        reservation: zeroclaw_config::policy::ActionReservation,
     ) -> anyhow::Result<()> {
-        if matches!(self.codex_config, Some(CodexConfig::Live(_)))
-            && self.codex_selection()? != *expected
-        {
-            return Err(anyhow::Error::msg(get_required_tool_string(
-                "tool-web-search-tool-error-codex-changed",
-            )));
-        }
-        Ok(())
+        self.with_codex_settings(|current| {
+            anyhow::ensure!(
+                current == prepared,
+                "{}",
+                get_required_tool_string("tool-web-search-tool-error-codex-changed")
+            );
+            reservation.commit();
+            Ok(())
+        })
     }
 
     /// All backends use the caller's action budget. Only subscription search commits
@@ -530,9 +547,9 @@ impl WebSearchTool {
         use zeroclaw_providers::{
             ModelProviderRuntimeOptions, openai_codex::OpenAiCodexModelProvider,
         };
-        let selection = self.codex_selection()?;
+        let selection = self.with_codex_settings(|settings| Ok(settings.clone()))?;
         let model = selection
-            .0
+            .model
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty())
@@ -542,7 +559,7 @@ impl WebSearchTool {
                 ))
             })?;
         let profile = selection
-            .1
+            .profile
             .as_deref()
             .map(str::trim)
             .filter(|p| !p.is_empty())
@@ -577,13 +594,9 @@ impl WebSearchTool {
             .search_web(
                 model,
                 query,
-                self.max_results,
-                Duration::from_secs(self.timeout_secs),
-                || {
-                    self.check_codex_dispatch(&selection)?;
-                    reservation.commit();
-                    Ok(())
-                },
+                selection.max_results,
+                selection.timeout,
+                || self.admit_codex_dispatch(&selection, reservation),
             )
             .await?;
         Ok(ToolResult::ok(serde_json::to_string(&result)?))
@@ -3233,23 +3246,50 @@ mod tests {
         let live = LiveConfig::new(config.clone());
         let tool = WebSearchTool::new("codex".into(), None, None, 1, 1)
             .with_codex_config(&config.web_search, Some(live.handle()));
-        let prepared = tool.codex_selection().unwrap();
+        let settings = || tool.with_codex_settings(|current| Ok(current.clone()));
+        let budget = SecurityPolicy {
+            max_actions_per_hour: 1,
+            ..Default::default()
+        };
+        let admit = |prepared: &CodexSearchSettings| {
+            tool.admit_codex_dispatch(prepared, budget.reserve_action().unwrap())
+        };
+        let original = settings().unwrap();
         config.web_search.codex_model = Some("second".into());
         config.web_search.codex_auth_profile = Some("two".into());
         live.publish(live.next_revision().unwrap(), config.clone())
             .unwrap();
-        assert!(tool.check_codex_dispatch(&prepared).is_err());
-        assert_eq!(
-            tool.codex_selection().unwrap(),
-            (Some("second".into()), Some("two".into()))
-        );
-        config.web_search.codex_auth_profile = None;
+        assert!(admit(&original).is_err());
+        let rotated = settings().unwrap();
+        assert_eq!(rotated.model.as_deref(), Some("second"));
+        assert_eq!(rotated.profile.as_deref(), Some("two"));
+
+        // Changing just the limits also invalidates an already prepared request.
+        config.web_search.timeout_secs = 93;
+        config.web_search.max_results = 8;
         live.publish(live.next_revision().unwrap(), config.clone())
             .unwrap();
-        assert_eq!(tool.codex_selection().unwrap().1, None);
+        assert!(admit(&rotated).is_err());
+        let updated = settings().unwrap();
+        assert_eq!(updated.timeout, Duration::from_secs(93));
+        assert_eq!(updated.max_results, 8);
+
+        config.web_search.enabled = false;
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        assert!(admit(&updated).is_err());
+        config.web_search.enabled = true;
         config.web_search.search_provider = "searxng".into();
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        assert!(admit(&updated).is_err());
+        config.web_search.search_provider = "codex".into();
         live.publish(live.next_revision().unwrap(), config).unwrap();
-        assert!(tool.codex_selection().is_err());
+        admit(&settings().unwrap()).unwrap();
+        assert!(
+            budget.reserve_action().is_none(),
+            "only the admitted dispatch was charged"
+        );
     }
 
     #[test]
