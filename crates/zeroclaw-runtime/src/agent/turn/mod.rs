@@ -103,6 +103,7 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_api::agent::TurnEvent;
 use zeroclaw_api::channel::Channel;
 use zeroclaw_api::ingress::{IngressContext, IngressDecision};
+use zeroclaw_providers::multimodal::ImagePreparationPolicy;
 use zeroclaw_providers::{ChatMessage, ModelProvider};
 
 /// The injector's exact raw-history position, carried through prefix trims.
@@ -987,9 +988,9 @@ impl ToolContextRetention<'_> {
 /// The transient per-request growth such a hook adds is accounted by the
 /// caller through a measured reserve instead of a second execution.
 #[allow(clippy::too_many_arguments)]
-async fn projected_provider_facing_tokens(
+async fn projected_provider_facing_tokens<'policy>(
     history: &[ChatMessage],
-    multimodal_config: &zeroclaw_config::schema::MultimodalConfig,
+    multimodal_config: impl Into<ImagePreparationPolicy<'policy>> + Copy,
     degrade_strip_images: bool,
     image_cache: Option<&mut zeroclaw_providers::multimodal::LocalImageCache>,
     tool_schema_tokens: usize,
@@ -1231,7 +1232,7 @@ fn surface_oversized_dispatch_if_needed(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn enforce_reported_budget(
+async fn enforce_reported_budget<'policy>(
     injected_memory_preamble: &mut Option<MemoryPreamble>,
     history: &mut Vec<ChatMessage>,
     reported_input_tokens: usize,
@@ -1258,7 +1259,7 @@ async fn enforce_reported_budget(
     // large base64 provider payload, so selection and the recount must describe
     // the same provider-facing population actually sent next — not the raw
     // transcript the marker-only estimate sees.
-    multimodal_config: &zeroclaw_config::schema::MultimodalConfig,
+    multimodal_config: impl Into<ImagePreparationPolicy<'policy>> + Copy,
     degrade_strip_images: bool,
     mut image_cache: Option<&mut zeroclaw_providers::multimodal::LocalImageCache>,
     // The native-tool signal the NEXT iteration resolves to. The real iteration
@@ -2310,7 +2311,7 @@ async fn run_tool_call_loop_impl<'a>(
         let (prepared_messages, prepared_source_rows) =
             vision_route::prepare_messages_with_source_rows(
                 &collapsed.messages,
-                multimodal_config,
+                ImagePreparationPolicy::for_turn(multimodal_config, config),
                 degrade_strip_images,
                 image_cache.as_mut().map(|state| &mut *state.cache),
             )
@@ -3402,7 +3403,7 @@ async fn run_tool_call_loop_impl<'a>(
                     observer,
                     agent_alias,
                     turn_id,
-                    multimodal_config,
+                    ImagePreparationPolicy::for_turn(multimodal_config, config),
                     degrade_strip_images,
                     image_cache.as_mut().map(|state| &mut *state.cache),
                     use_native_tools,
@@ -6136,7 +6137,12 @@ mod reported_budget_tests {
                 .await
                 .expect("preparation must succeed for the regression");
         let prepared_estimated = crate::agent::history::estimate_history_tokens(&prepared.messages);
-        let raw_estimated = crate::agent::history::estimate_history_tokens(&history);
+        // Preparation also notes on the text-only follow-ups that no new image
+        // is attached, so compare against the prepared messages with only the
+        // image turn left raw: that isolates the per-image pricing.
+        let mut raw_image_turn = prepared.messages.clone();
+        raw_image_turn[1] = history[1].clone();
+        let raw_estimated = crate::agent::history::estimate_history_tokens(&raw_image_turn);
         assert_eq!(
             prepared_estimated, raw_estimated,
             "per-image pricing must stay identical between the raw marker and its prepared payload"
