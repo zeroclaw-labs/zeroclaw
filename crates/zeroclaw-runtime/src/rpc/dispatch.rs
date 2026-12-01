@@ -19869,7 +19869,7 @@ pub(crate) mod connection_test_support {
         pub(crate) text: String,
         pub(crate) candidates: Vec<String>,
         pub(crate) expect_superseded_budget: bool,
-        pub(crate) superseded_budget: Option<crate::rpc::types::GoalStatusWire>,
+        pub(crate) superseded_budget: bool,
         pub(crate) queued_budget_limit: Option<u64>,
         pub(crate) applied_budget: Option<crate::rpc::types::GoalStatusWire>,
         initial_control: crate::rpc::types::GoalQueuedControlWire,
@@ -19882,7 +19882,7 @@ pub(crate) mod connection_test_support {
                 text: String::new(),
                 candidates: Vec::new(),
                 expect_superseded_budget: false,
-                superseded_budget: None,
+                superseded_budget: false,
                 queued_budget_limit: None,
                 applied_budget: None,
                 initial_control: case
@@ -19958,10 +19958,9 @@ pub(crate) mod connection_test_support {
                                     assert_eq!(self.candidates, ["ordinary answer"]);
                                     Some(status)
                                 }
-                                GoalResponse::AlreadyPaused(status)
-                                    if self.expect_superseded_budget =>
-                                {
-                                    assert!(self.superseded_budget.replace(status).is_none());
+                                GoalResponse::Stale if self.expect_superseded_budget => {
+                                    assert!(!self.superseded_budget);
+                                    self.superseded_budget = true;
                                     None
                                 }
                                 GoalResponse::BudgetUpdated(status)
