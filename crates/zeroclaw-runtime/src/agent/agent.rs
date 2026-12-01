@@ -630,7 +630,7 @@ pub struct Agent {
     /// Cross-channel HITL: resolved from the active risk profile's
     /// `approval_route`. When set, the per-turn approval bridge asks the named
     /// approver channel (bounded + fail-closed) instead of the originating
-    /// fan-out. `None` ⇒ today's behavior. See EPIC B.
+    /// fan-out. `None` ⇒ today's behavior.
     approval_route: Option<zeroclaw_config::autonomy::ApprovalRoute>,
     /// Activated MCP tools for deferred loading mode.
     /// When MCP deferred loading is enabled, tools are activated via `tool_search`

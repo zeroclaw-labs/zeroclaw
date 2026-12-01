@@ -2488,7 +2488,7 @@ async fn run_tool_call_loop_body<'a>(
             // Phase 2: divert the turn into a managed SOP run instead of the loop.
             // Not reachable under the default policy; proceed-as-loop for now.
             IngressDecision::Gate { .. } => {
-                // TODO(PR C): hand this turn to the SOP run the gate names.
+                // The named SOP run does not receive the turn yet.
             }
             // Not reachable under the default policy; refuse the turn when it is.
             IngressDecision::Drop { ref reason } => {
@@ -2756,8 +2756,8 @@ async fn run_tool_call_loop_body<'a>(
                     // Phase 2: divert this injection into the SOP run rather than
                     // history. Not reachable under the default policy.
                     IngressDecision::Gate { .. } => {
-                        // TODO(PR C): route this steering message into the gated
-                        // SOP run instead of appending it to history.
+                        // No SOP run receives the message yet; it is appended to
+                        // history as for `Loop`.
                     }
                     // Not reachable under the default policy; drop the injection
                     // (do not append it) when it is.

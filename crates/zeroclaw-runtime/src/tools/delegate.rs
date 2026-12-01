@@ -442,7 +442,7 @@ pub struct DelegateTool {
     /// `max_delegation_depth`. Each constructed sub-delegate tool carries the
     /// owner's effective ceiling tightened (min) with the next target's own
     /// profile cap, so a parent's cap binds its entire subtree and a chain
-    /// can only tighten. `None` resolves per use in `effective_max_depth`.
+    /// can only tighten. `None` resolves per use in `effective_max_depth_from_config`.
     max_delegation_depth: Option<u32>,
     /// Whether this instance may manage background delegate tasks
     /// (`check_result`, `list_results`, `cancel_task`, `await_sessions`).
