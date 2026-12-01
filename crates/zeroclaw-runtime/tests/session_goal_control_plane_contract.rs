@@ -33,6 +33,65 @@ fn runtime_task_paths_reexport_the_canonical_api_types() {
     accepts_runtime_record(&record);
 }
 
+#[tokio::test]
+async fn terminal_goal_with_unknown_principal_is_not_replaced_by_a_named_principal() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = SqliteTaskStore::new(directory.path()).unwrap();
+    let mut predecessor = session_goal_task("legacy-goal", "shared-session");
+    predecessor.principal_id = None;
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(predecessor, session_goal_extension("legacy-goal"))
+            .await
+            .unwrap(),
+        GoalTransitionResult::Applied
+    );
+    assert_eq!(
+        store
+            .finish_session_goal(
+                "legacy-goal",
+                "shared-session",
+                1,
+                TaskStatus::Completed,
+                None
+            )
+            .await
+            .unwrap(),
+        GoalTransitionResult::Applied
+    );
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(
+                session_goal_task("new-goal", "shared-session"),
+                session_goal_extension("new-goal")
+            )
+            .await
+            .unwrap(),
+        GoalTransitionResult::Stale
+    );
+    assert_eq!(
+        store
+            .current_goal_for_session("shared-session")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        "legacy-goal"
+    );
+    let mut same_principal = session_goal_task("same-principal", "shared-session");
+    same_principal.principal_id = None;
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(
+                same_principal,
+                session_goal_extension("same-principal")
+            )
+            .await
+            .unwrap(),
+        GoalTransitionResult::Applied
+    );
+}
+
 fn insert_current_goal(
     connection: &Connection,
     task_id: &str,
@@ -642,6 +701,13 @@ async fn goal_tool_batch_marker_clears_only_after_parent_turn_finalization() {
         assert!(before_finalize.pending_tool_batch_id.is_some());
         assert_eq!(before_finalize.pending_tool_epoch, Some(1));
 
+        zeroclaw_goal::tool_pairing::admit_goal_tool_batch(1)
+            .await
+            .expect("admit another batch in the same running epoch")
+            .expect("the running Goal retains its marker")
+            .settle()
+            .expect("pair the second round");
+
         zeroclaw_goal::tool_pairing::finalize_goal_tool_pairing()
             .await
             .expect("finalize paired marker at parent-turn boundary");
@@ -655,6 +721,90 @@ async fn goal_tool_batch_marker_clears_only_after_parent_turn_finalization() {
         assert!(after_finalize.pending_tool_epoch.is_none());
     })
     .await;
+}
+
+async fn assert_later_tool_batch_is_refused(session_id: &str, stop: &str) {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Arc::new(SqliteTaskStore::new(directory.path()).unwrap());
+    let task_id = "later-tool-batch";
+    assert_eq!(
+        store
+            .create_or_replace_session_goal(
+                session_goal_task(task_id, session_id),
+                session_goal_extension(task_id)
+            )
+            .await
+            .unwrap(),
+        GoalTransitionResult::Applied
+    );
+    let registry: Arc<dyn GoalTaskRegistry> = store.clone();
+    let scope = zeroclaw_goal::GoalExecutionScope::new(task_id, session_id, 1).unwrap();
+    zeroclaw_goal::tool_pairing::scope_goal_tool_pairing(registry, scope, async {
+        zeroclaw_goal::tool_pairing::admit_goal_tool_batch(1)
+            .await
+            .unwrap()
+            .unwrap()
+            .settle()
+            .unwrap();
+        let transition = if stop == "cancel" {
+            store
+                .finish_session_goal(task_id, session_id, 1, TaskStatus::Cancelled, None)
+                .await
+                .unwrap()
+        } else {
+            store
+                .pause_session_goal(
+                    task_id,
+                    session_id,
+                    1,
+                    GoalPauseState {
+                        reason: if stop == "restart" {
+                            GoalPauseReason::DaemonRestart
+                        } else {
+                            GoalPauseReason::OperatorPaused
+                        },
+                        description: None,
+                        blockers: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap()
+        };
+        assert_eq!(transition, GoalTransitionResult::Applied);
+        let error = match zeroclaw_goal::tool_pairing::admit_goal_tool_batch(1).await {
+            Err(error) => error,
+            Ok(_) => panic!("a later tool batch must not be admitted after the epoch is fenced"),
+        };
+        assert!(
+            error
+                .downcast_ref::<zeroclaw_goal::accounting::GoalOperationFenced>()
+                .is_some()
+        );
+        zeroclaw_goal::tool_pairing::finalize_goal_tool_pairing()
+            .await
+            .unwrap();
+        assert!(
+            store
+                .get_goal_task(task_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .pending_tool_batch_id
+                .is_none()
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn later_tool_batch_is_refused_after_immediate_fence_on_both_surfaces() {
+    let matrix = zeroclaw_goal::GoalSessionKey::matrix("matrix_later_batch").unwrap();
+    let zerocode = zeroclaw_goal::GoalSessionKey::zero_code("zerocode-later-batch").unwrap();
+    for session in [matrix.durable_id(), zerocode.durable_id()] {
+        for stop in ["pause", "cancel", "restart"] {
+            assert_later_tool_batch_is_refused(&session, stop).await;
+        }
+    }
 }
 
 #[tokio::test]
