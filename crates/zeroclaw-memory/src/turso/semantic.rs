@@ -2,12 +2,13 @@
 use super::{COLUMNS, META, RecallScope, TursoMemory, entry, terms};
 use crate::{
     MemoryConfig, MemoryEntry, ResolvedEmbeddingConfig,
-    embeddings::{EmbeddingProvider, OpenAiEmbedding, query_embedding_text},
+    embeddings::{OpenAiEmbedding, query_embedding_text},
     vector,
 };
 use ::turso::{Connection, Value, params};
 use anyhow::{Context, Result, ensure};
 use std::{collections::HashMap, sync::Arc};
+use zeroclaw_api::embedding::EmbeddingProvider;
 use zeroclaw_config::schema::SearchMode;
 
 pub(super) const ON_EDIT: &str = ", embedding=CASE WHEN shared.content=excluded.content THEN shared.embedding ELSE NULL END, text_revision=shared.text_revision+(shared.content<>excluded.content)";
