@@ -1496,6 +1496,7 @@ impl FamilyProviderFactory for GeminiModelProviderConfig {
         Ok(Box::new(
             crate::gemini::GeminiModelProvider::builder(alias)
                 .api_key(key)
+                .max_tokens(opts.provider_max_tokens)
                 .managed_auth(auth_service, opts.auth_profile_override.clone())
                 .oauth_project_seed(self.oauth_project.clone())
                 .oauth_client(
