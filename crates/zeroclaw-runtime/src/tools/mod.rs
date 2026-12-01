@@ -42,6 +42,7 @@ pub mod sop_status;
 pub mod sop_workshop;
 pub mod spawn_subagent;
 pub mod todo_write;
+pub(crate) mod undeclared_arguments;
 pub mod verifiable_intent;
 
 // Tool types from zeroclaw-tools (direct imports, no shims)
@@ -3433,15 +3434,21 @@ fn all_tools_with_runtime_on_thread(
     );
     #[cfg(feature = "tool-linkedin")]
     if root_config.linkedin.enabled && select_tool!("linkedin") {
+        let live = live_config.clone().unwrap_or_else(|| {
+            zeroclaw_config::live::LiveConfig::new(root_config.clone()).handle()
+        });
         register_tool!(
             "linkedin",
-            Arc::new(LinkedInTool::new(
-                security.clone(),
-                workspace_dir.to_path_buf(),
-                root_config.linkedin.api_version.clone(),
-                root_config.linkedin.content.clone(),
-                root_config.linkedin.image.clone(),
-            ))
+            Arc::new(
+                LinkedInTool::new(
+                    security.clone(),
+                    workspace_dir.to_path_buf(),
+                    root_config.linkedin.api_version.clone(),
+                    root_config.linkedin.content.clone(),
+                    root_config.linkedin.image.clone(),
+                )
+                .with_live_config(live)
+            )
         );
     }
 
