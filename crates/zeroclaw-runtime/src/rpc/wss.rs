@@ -2100,7 +2100,7 @@ mod accept_error_tests {
             tui_id: Some(TUI_ID.to_owned()),
             tui_sig: Some(ctx.tui_registry.sign(TUI_ID).expect("fixture signing key")),
             env: Default::default(),
-            client_capabilities: None,
+            client_capabilities: Some(serde_json::json!({ "goalStreamOwnership": {} })),
             auth_token: Some("zc_tok".to_owned()),
             auth_provider: None,
         };
@@ -3404,7 +3404,7 @@ mod accept_error_tests {
             tui_id: Some(OWNER.into()),
             tui_sig: Some(ctx.tui_registry.sign(OWNER).unwrap()),
             env: Default::default(),
-            client_capabilities: None,
+            client_capabilities: Some(serde_json::json!({ "goalStreamOwnership": {} })),
             auth_token: Some("synthetic-fixture-token".into()),
             auth_provider: None,
         };
@@ -5271,7 +5271,7 @@ mod accept_error_tests {
             tui_id: Some(OWNER.into()),
             tui_sig: Some(ctx.tui_registry.sign(OWNER).unwrap()),
             env: Default::default(),
-            client_capabilities: None,
+            client_capabilities: Some(serde_json::json!({ "goalStreamOwnership": {} })),
             auth_token: Some("synthetic-fixture-token".into()),
             auth_provider: None,
         };

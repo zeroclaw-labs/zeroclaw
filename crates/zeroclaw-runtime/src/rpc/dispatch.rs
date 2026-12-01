@@ -1079,6 +1079,8 @@ pub struct RpcDispatcher {
     client_elicitation_caps: zeroclaw_api::elicitation::ElicitationCapabilities,
     /// Presentation metadata requested by this native connection registration.
     client_reply_occurrence: bool,
+    /// This registration can distinguish asynchronous Goal output from its own prompt.
+    client_goal_stream_ownership: bool,
     /// Generation token for the transport connection that accepted work.
     /// Every detached prompt is linked to it and drained before teardown.
     connection_cancel: CancellationToken,
@@ -1279,6 +1281,7 @@ impl RpcDispatcher {
             peer_label,
             client_elicitation_caps: zeroclaw_api::elicitation::ElicitationCapabilities::default(),
             client_reply_occurrence: false,
+            client_goal_stream_ownership: false,
             connection_cancel,
             owns_connection: true,
             connection_activity: None,
@@ -1641,7 +1644,7 @@ impl GoalFrameDestination {
     }
 
     pub(super) fn register(&self, recipient: &Arc<super::session::GoalRecipient>) -> bool {
-        self.0.goal_destinations.lock().register(recipient)
+        self.0.client_goal_stream_ownership && self.0.goal_destinations.lock().register(recipient)
     }
 
     pub(super) fn admit_frame(
@@ -4306,6 +4309,7 @@ impl RpcDispatcher {
             peer_label: self.peer_label.clone(),
             client_elicitation_caps: self.client_elicitation_caps,
             client_reply_occurrence: self.client_reply_occurrence,
+            client_goal_stream_ownership: self.client_goal_stream_ownership,
             connection_cancel: self.connection_cancel.clone(),
             owns_connection: false,
             // Shared, not re-created: this handle is moved into the spawned
@@ -5224,14 +5228,17 @@ impl RpcDispatcher {
         let principal_id = connection_auth.principal.id.as_str().to_owned();
         let auth_provider_label = connection_auth.principal.auth_provider_label();
         self.auth = Some(connection_auth);
-        self.client_reply_occurrence = matches!(
-            self.transport_kind,
-            crate::rpc::transport::TransportKind::Local | crate::rpc::transport::TransportKind::Wss
-        ) && req
-            .client_capabilities
-            .as_ref()
-            .and_then(|capabilities| capabilities.get("replyOccurrence"))
-            .is_some_and(Value::is_object);
+        let native_capability = |name: &str| {
+            self.goal_transport_available()
+                && req
+                    .client_capabilities
+                    .as_ref()
+                    .and_then(|capabilities| capabilities.get(name))
+                    .is_some_and(Value::is_object)
+        };
+        let goal_available = native_capability("goalStreamOwnership");
+        self.client_reply_occurrence = native_capability("replyOccurrence");
+        self.client_goal_stream_ownership = goal_available;
         ::zeroclaw_log::record!(
             INFO,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -5244,7 +5251,6 @@ impl RpcDispatcher {
             "RPC principal bound"
         );
 
-        let goal_available = self.goal_transport_available();
         let capabilities: Vec<String> = Method::ALL
             .iter()
             .filter(|(method, _)| goal_available || *method != Method::SessionGoal)
@@ -5911,7 +5917,9 @@ impl RpcDispatcher {
             message_count: existing.message_count,
             workspace_dir: existing.workspace_dir,
         })?;
-        if matches!(chat_mode, crate::rpc::types::ChatMode::Chat) {
+        if self.client_goal_stream_ownership
+            && matches!(chat_mode, crate::rpc::types::ChatMode::Chat)
+        {
             *attach_intent = Some(GoalAttachIntent {
                 session_id,
                 generation,
@@ -9795,6 +9803,12 @@ impl RpcDispatcher {
     ) -> Result<(Value, super::goal::RpcGoalCommandSubmission), JsonRpcError> {
         if !self.goal_transport_available() {
             return Err(rpc_err(METHOD_NOT_FOUND, "Method not found"));
+        }
+        if !self.client_goal_stream_ownership {
+            return Err(rpc_err(
+                METHOD_NOT_FOUND,
+                crate::i18n::get_required_cli_string("rpc-goal-client-update-required"),
+            ));
         }
         let req: SessionGoalParams = parse_params(params)?;
         let authorized = self
@@ -22702,7 +22716,7 @@ pub(crate) mod connection_test_support {
         async fn initialize(&mut self, ctx: &RpcContext, owner: &str, token: Option<&str>) {
             let result = self.result(super::Method::Initialize, serde_json::json!({
                 "protocol_version":1, "tui_id":owner, "tui_sig":ctx.tui_registry.sign(owner),
-                "auth_token":token
+                "auth_token":token, "clientCapabilities":{"goalStreamOwnership":{}}
             }), 1).await;
             assert_eq!(result["tui_id"], owner);
         }
@@ -23047,6 +23061,98 @@ pub(crate) mod connection_test_support {
         assert_eq!(results, [(REBUILD_TOOL_ID, REBUILD_TOOL_RESULT)]);
     }
 
+    /// A peer that understands reply identifiers is still a legacy Goal peer.
+    /// Exercise the normal resume/history handoff, then attempt to deliver a
+    /// Goal failure while an independent ordinary prompt is inside its provider.
+    async fn assert_legacy_goal_stream_isolation(
+        ctx: &RpcContext,
+        peer: &mut impl GoalReattachPeer,
+        held: &HeldOrdinaryTurn,
+    ) {
+        use super::{Method, TurnCompleteExtras, turn_completion_notification};
+        use crate::rpc::session::{GoalFrameClass, GoalFrameDelivery};
+        use crate::rpc::types::TurnCompletionOutcome;
+        use serde_json::json;
+
+        let sid = OCCURRENCE_DELETE_SID;
+        for target in [sid, "absent-legacy-goal-session"] {
+            peer.write_request(
+                Method::SessionGoal,
+                &json!({"session_id":target,"command":"/goal status"}),
+                101,
+            )
+            .await;
+            let refused = peer.next_frame().await;
+            assert_eq!(refused["id"], 101);
+            assert_eq!(refused["error"]["code"], super::METHOD_NOT_FOUND);
+            assert_eq!(
+                refused["error"]["message"],
+                crate::i18n::get_required_cli_string("rpc-goal-client-update-required")
+            );
+            assert!(refused.get("result").is_none());
+        }
+        let opened = peer
+            .result(
+                Method::SessionNew,
+                json!({"session_id":sid,"agent_alias":"test-agent","chat_mode":"chat"}),
+                102,
+            )
+            .await;
+        assert_eq!(opened["session_id"], sid);
+        let history = peer
+            .result(Method::SessionMessages, json!({"session_id":sid}), 103)
+            .await;
+        assert_eq!(history["messages"][0]["content"], "Existing history");
+        peer.write_request(
+            Method::SessionPrompt,
+            &json!({"session_id":sid,"prompt":"An independent ordinary turn"}),
+            104,
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), held.started.notified())
+            .await
+            .unwrap();
+        let recipient = ctx
+            .sessions
+            .goal_session_snapshot(sid)
+            .await
+            .unwrap()
+            .goal_recipient;
+        let failure = turn_completion_notification(
+            sid,
+            TurnCompletionOutcome::Failed,
+            "Goal failure".into(),
+            None,
+            None,
+            TurnCompleteExtras::for_goal(),
+        )
+        .unwrap();
+        assert_eq!(
+            ctx.sessions
+                .publish_goal_frame(sid, &recipient, failure, GoalFrameClass::Notice)
+                .await,
+            GoalFrameDelivery::NotDelivered
+        );
+        held.release.notify_one();
+        let (mut ack, mut completed) = (false, false);
+        while !ack || !completed {
+            let frame = peer.next_frame().await;
+            if frame["id"] == 104 {
+                assert!(!ack);
+                assert_ordinary_prompt_acknowledgement(&frame, sid);
+                ack = true;
+            } else {
+                assert_eq!(frame["method"], "session/update", "{frame}");
+                if frame["params"]["type"] == "turn_complete" {
+                    assert!(!completed);
+                    assert_eq!(frame["params"]["outcome"], "completed", "{frame}");
+                    assert_eq!(frame["params"]["content"], "ordinary answer", "{frame}");
+                    completed = true;
+                }
+            }
+        }
+    }
+
     pub(crate) async fn assert_ordinary_reply_occurrences(
         ctx: &Arc<RpcContext>,
         peer: &mut impl GoalReattachPeer,
@@ -23068,6 +23174,21 @@ pub(crate) mod connection_test_support {
         }
         let initialized = peer.result(Method::Initialize, init, 1).await;
         assert_eq!(initialized["tui_id"], OCCURRENCE_OWNER);
+        assert!(
+            initialized["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|method| method != "session/goal")
+        );
+        assert!(
+            initialized["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|cmd| cmd["id"] != "goal")
+        );
+        assert_legacy_goal_stream_isolation(ctx, peer, held).await;
 
         let mut live = Vec::new();
         let mut history = Vec::new();
@@ -42489,6 +42610,7 @@ mod tests {
         // connection/session binding: even possession of the same TUI id does
         // not confer session ownership on a different scoped principal.
         bob.set_tui_id_for_test(Some("tui-alice".into()));
+        bob.client_goal_stream_ownership = true;
         let error = bob
             .handle_session_goal(&json!({
                 "session_id": "goal-owner-isolation",
@@ -42713,6 +42835,7 @@ mod tests {
             );
             dispatcher.set_authenticated_for_test();
             dispatcher.register_tui_for_test(Self::OWNER);
+            dispatcher.client_goal_stream_ownership = true;
             Self {
                 _directory: directory,
                 dispatcher,
@@ -42760,6 +42883,7 @@ mod tests {
             .await;
             let (mut dispatcher, receiver) = roster_peer(&ctx, 4242).await;
             dispatcher.register_tui_for_test(Self::OWNER);
+            dispatcher.client_goal_stream_ownership = true;
             Self {
                 _directory: directory,
                 dispatcher,
@@ -46899,6 +47023,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut dispatcher = environment_principal_fixture(&directory).await;
         let (sender, receiver) = tokio::sync::mpsc::channel(64);
+        dispatcher.client_goal_stream_ownership = true;
         dispatcher.rpc = Arc::new(RpcOutbound::new(sender));
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         dispatcher
@@ -50865,9 +50990,12 @@ mod tests {
             serde_json::json!("enabled"),
             serde_json::json!([]),
         ] {
-            init["clientCapabilities"] = serde_json::json!({ "replyOccurrence": malformed });
+            init["clientCapabilities"] = serde_json::json!({
+                "replyOccurrence": malformed, "goalStreamOwnership": malformed,
+            });
             opted.handle_initialize(&init).await.unwrap();
             assert!(!opted.spawn_handle().client_reply_occurrence);
+            assert!(!opted.spawn_handle().client_goal_stream_ownership);
         }
     }
 
@@ -50917,7 +51045,8 @@ mod tests {
             make_acp_test_dispatcher(zeroclaw_config::schema::Config::default());
         let result = dispatcher
             .handle_initialize(&serde_json::json!({
-                "protocol_version": RPC_PROTOCOL_VERSION
+                "protocol_version": RPC_PROTOCOL_VERSION,
+                "clientCapabilities": { "goalStreamOwnership": {} },
             }))
             .await
             .unwrap();
@@ -51114,6 +51243,7 @@ mod tests {
             let (mut dispatcher, sessions, receiver) =
                 make_acp_test_dispatcher_with_receiver(make_acp_test_config(&dir));
             dispatcher.register_tui_for_test(TUI);
+            dispatcher.client_goal_stream_ownership = true;
             dispatcher
                 .handle_session_new_for_test(&json!({
                     "agent_alias": "test-agent",
@@ -51265,6 +51395,7 @@ mod tests {
             let (mut existing, sessions, _existing_rx) =
                 make_acp_test_dispatcher_with_receiver(make_acp_test_config(&tmp));
             existing.register_tui_for_test(TUI);
+            existing.client_goal_stream_ownership = true;
             new_chat_session_for_eviction_test(&existing, SID, None).await;
             let snapshot = sessions.goal_session_snapshot(SID).await.unwrap();
             let recipient = snapshot.goal_recipient;
@@ -51273,6 +51404,7 @@ mod tests {
             let mut issuer = RpcDispatcher::new(Arc::clone(&existing.ctx), sender, "issuer".into());
             issuer.set_authenticated_for_test();
             issuer.register_tui_for_test(TUI);
+            issuer.client_goal_stream_ownership = true;
             let old = GoalFrameDestination::new(&existing);
             let target = GoalFrameDestination::new(&issuer);
             match case {
@@ -51375,6 +51507,7 @@ mod tests {
             let (mut old, sessions, _old_receiver) =
                 make_acp_test_dispatcher_with_receiver(make_acp_test_config(&tmp));
             old.register_tui_for_test(TUI);
+            old.client_goal_stream_ownership = true;
             old.client_reply_occurrence = !successor_is_active;
             new_chat_session_for_eviction_test(&old, SESSION, None).await;
             let generation = sessions.get_generation(SESSION).await.unwrap();
@@ -51382,6 +51515,7 @@ mod tests {
             let mut successor = RpcDispatcher::new(Arc::clone(&old.ctx), tx, "successor".into());
             successor.set_authenticated_for_test();
             successor.register_tui_for_test(TUI);
+            successor.client_goal_stream_ownership = true;
             successor.client_reply_occurrence = successor_is_active;
 
             // Launch from a spawned authorization handle, not from the root.
@@ -58497,6 +58631,7 @@ mod tests {
         let mut owner = RpcDispatcher::new(Arc::clone(&context), tx, "unix:fixture".into());
         owner.set_authenticated_for_test();
         owner.register_tui_for_test("jsonl-delete-fixture");
+        owner.client_goal_stream_ownership = true;
         assert_eq!(owner.access_policy, RpcAccessPolicy::TrustedLocal);
         let created = request(
             &mut owner,
