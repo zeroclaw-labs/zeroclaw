@@ -2160,6 +2160,8 @@ jobs:
         run: bash scripts/ci/install_target_triple_test.sh
       - name: Test installer CLI package-version parsing
         run: bash scripts/ci/install_cli_package_version_test.sh
+      - name: Test installer gateway feature selection
+        run: bash scripts/ci/install_gateway_selection_test.sh
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
         with:
           toolchain: 1.98.0
