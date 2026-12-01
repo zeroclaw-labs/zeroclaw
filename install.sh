@@ -443,7 +443,7 @@ Options:
   --list-features      Print all available features and exit
   --prefix PATH        Install everything under PATH (default: \$HOME)
                        Sets CARGO_HOME, RUSTUP_HOME, source checkout, config
-  --dry-run            Show what would happen without building or installing
+  --dry-run            Preview the install or uninstall steps
   --no-modify-path     Don't add ZeroClaw to PATH in your shell profile; just
                        print the line to add manually
   --skip-quickstart       Skip the post-install quickstart prompt
@@ -479,25 +479,39 @@ do_uninstall() {
   echo
 
   local bin="$CARGO_HOME/bin/zeroclaw"
-
   if [ -f "$bin" ]; then
-    "$bin" service stop 2>/dev/null || true
-    "$bin" service uninstall 2>/dev/null || true
-    rm -f "$bin"
-    info "Removed $bin"
+    if [ "$DRY_RUN" = true ]; then
+      info "[dry-run] Would stop and uninstall the ZeroClaw service if present"
+      info "[dry-run] Would remove $bin"
+    else
+      "$bin" service stop 2>/dev/null || true
+      "$bin" service uninstall 2>/dev/null || true
+      rm -f "$bin"
+      info "Removed $bin"
+    fi
   else
     warn "Binary not found at $bin"
   fi
 
   local tui_bin="$CARGO_HOME/bin/$TUI_BIN_NAME"
   if [ -f "$tui_bin" ]; then
-    rm -f "$tui_bin"
-    info "Removed $tui_bin"
+    if [ "$DRY_RUN" = true ]; then
+      info "[dry-run] Would remove $tui_bin"
+    else
+      rm -f "$tui_bin"
+      info "Removed $tui_bin"
+    fi
   fi
 
   local config_dir="$PREFIX/.zeroclaw"
   if [ -d "$config_dir" ]; then
-    if [ -t 0 ]; then
+    if [ "$DRY_RUN" = true ]; then
+      if [ -t 0 ]; then
+        info "[dry-run] Would ask whether to remove config and data at $config_dir"
+      else
+        info "[dry-run] Would preserve config and data at $config_dir"
+      fi
+    elif [ -t 0 ]; then
       printf "  Remove config and data (%s)? [y/N] " "$config_dir"
       read -r confirm
       case "$confirm" in
@@ -516,16 +530,22 @@ do_uninstall() {
   local profile
   profile=$(detect_shell_profile)
   if [ -f "$profile" ] && grep -q "# >>> zeroclaw >>>" "$profile" 2>/dev/null; then
-    local tmp_profile
-    tmp_profile=$(mktemp)
-    if sed '/# >>> zeroclaw >>>/,/# <<< zeroclaw <<</d' "$profile" >"$tmp_profile" 2>/dev/null &&
-      cat "$tmp_profile" >"$profile" 2>/dev/null; then
-      info "Removed PATH entry from $profile"
+    if [ "$DRY_RUN" = true ]; then
+      info "[dry-run] Would remove the ZeroClaw PATH entry from $profile"
     else
-      warn "Could not edit $profile — remove the zeroclaw PATH block manually"
+      local tmp_profile
+      tmp_profile=$(mktemp)
+      if sed '/# >>> zeroclaw >>>/,/# <<< zeroclaw <<</d' "$profile" >"$tmp_profile" 2>/dev/null &&
+        cat "$tmp_profile" >"$profile" 2>/dev/null; then
+        info "Removed PATH entry from $profile"
+      else
+        warn "Could not edit $profile — remove the zeroclaw PATH block manually"
+      fi
+      rm -f "$tmp_profile"
     fi
-    rm -f "$tmp_profile"
   fi
+
+  [ "$DRY_RUN" = true ] && exit 0
 
   # Check if another zeroclaw still lurks in PATH
   local other_bin
