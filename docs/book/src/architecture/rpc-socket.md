@@ -139,7 +139,14 @@ the operating system:
 `session/goal` uses the existing authenticated session and the same Goal control
 plane as Matrix. It is available through local IPC and WSS, not through Web
 chat or the in-process dashboard transport. The latter does not advertise the
-method or command. A TUI identity provides continuity; it is not a grant.
+method or command. Native clients opt in during each `initialize` with
+`"clientCapabilities": {"goalStreamOwnership": {}}`, declaring they handle
+Goal output without settling a separately submitted ordinary prompt. Without
+this capability the daemon does not advertise Goal Mode, refuses explicit
+`session/goal` requests, and does not attach the connection to Goal output,
+including after a successful resume and history read. Ordinary chat and
+authorized transcript reads remain available. A TUI identity provides
+continuity; neither the identity nor the capability is an authorization grant.
 `session/goal` requires `sessions:execute`.
 Session ownership and current permissions are rechecked after admission waits,
 before preparing a parent operation.
@@ -166,7 +173,6 @@ on native `agent_message_chunk` events for a Goal parent's trailing tool
 receipts, model fallback notice, or safeguard notice. Clients display these
 chunks in arrival order after the answer; restoring the complete answer must
 not discard them. Ordinary text omits the field (equivalent to `false`).
-Clients that ignore the field still receive the notices as ordinary text.
 These notices are not part of the saved answer or the verifier input.
 
 If the pane has already displayed part of the answer before a tool call, it
@@ -201,7 +207,8 @@ channel rules, and approvals move to it between turns.
 
 During initialization a native client can send
 `"clientCapabilities": {"replyOccurrence": {}}`. This opts in only that
-connection. Without the capability, the daemon omits `reply_occurrence`
+connection to reply identifiers, independently of `goalStreamOwnership`.
+Without the reply-identifier capability, the daemon omits `reply_occurrence`
 from notifications and history. An older daemon can ignore the capability;
 no echo or protocol-version change is required.
 
@@ -217,9 +224,9 @@ When replaying held events, ZeroCode shows text without a matching ID
 even if it could be a duplicate. An ID is not a grant, a verifier verdict,
 or proof of persistence. This does not replay events the client never received.
 
-An older ZeroCode client may show only the streamed tail of the final response
-until it reloads history. With an older daemon that does not deliver the live
-remainder, the current client still displays the response as it did before.
+An older client must be updated to receive live Goal output from a daemon
+that requires `goalStreamOwnership`. An older daemon may ignore that
+capability; its existing delivery behavior remains unchanged.
 
 If the daemon starts without control-plane supervision, ordinary live-session
 eviction can still run. Neither automatic sweep fences, settles, or deletes a

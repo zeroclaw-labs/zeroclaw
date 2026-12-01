@@ -744,6 +744,18 @@ impl fmt::Display for AuthenticationRequired {
 }
 impl std::error::Error for AuthenticationRequired {}
 
+/// Both native transports implement the same presentation and elicitation contracts.
+fn native_initialize_params() -> Value {
+    serde_json::json!({
+        "protocol_version": jsonrpc::ACP_PROTOCOL_VERSION,
+        "clientCapabilities": {
+            "elicitation": { "form": {} },
+            "replyOccurrence": {},
+            "goalStreamOwnership": {}
+        }
+    })
+}
+
 async fn request_initialize(
     rpc: &RpcOutbound,
     init_params: Value,
@@ -1836,19 +1848,7 @@ impl RpcClient {
             }
         });
 
-        let mut init_params = serde_json::json!({
-            "protocol_version": jsonrpc::ACP_PROTOCOL_VERSION,
-            // Advertise the ACP `elicitation` capability (form mode) so the
-            // daemon's per-session `RpcApprovalChannel` routes `request_choice`
-            // / `request_multi_choice` over `elicitation/create` instead of
-            // silently returning `Ok(None)`. The Code tab handles inbound
-            // `elicitation/create` requests via `route_inbound_frame` →
-            // the chat widget's pending-elicitation modal.
-            "clientCapabilities": {
-                "elicitation": { "form": {} },
-                "replyOccurrence": {}
-            }
-        });
+        let mut init_params = native_initialize_params();
         if let Some(id) = prev_tui_id {
             init_params["tui_id"] = serde_json::Value::String(id.to_string());
         }
@@ -2120,16 +2120,7 @@ impl RpcClient {
             }
         });
 
-        // Initialize handshake — identical to Unix socket path.
-        let mut init_params = serde_json::json!({
-            "protocol_version": jsonrpc::ACP_PROTOCOL_VERSION,
-            // Advertise ACP elicitation form-mode support. See
-            // `connect` above for the rationale.
-            "clientCapabilities": {
-                "elicitation": { "form": {} },
-                "replyOccurrence": {}
-            }
-        });
+        let mut init_params = native_initialize_params();
         if let Some(id) = prev_tui_id {
             init_params["tui_id"] = serde_json::Value::String(id.to_string());
         }
@@ -3312,6 +3303,15 @@ pub struct ConfigMapKeyMutationResult {
 mod initialize_version_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn native_initialize_advertises_independent_goal_reply_and_form_capabilities() {
+        let params = native_initialize_params();
+        let caps = &params["clientCapabilities"];
+        assert!(caps["goalStreamOwnership"].is_object());
+        assert!(caps["replyOccurrence"].is_object());
+        assert!(caps["elicitation"]["form"].is_object());
+    }
 
     #[test]
     fn initialize_response_accepts_matching_server_version() {

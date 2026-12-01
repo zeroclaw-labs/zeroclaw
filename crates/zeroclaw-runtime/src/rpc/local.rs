@@ -1669,7 +1669,7 @@ mod tests {
             tui_id: Some(TUI_ID.to_owned()),
             tui_sig: None,
             env: Default::default(),
-            client_capabilities: None,
+            client_capabilities: Some(serde_json::json!({ "goalStreamOwnership": {} })),
             auth_token: None,
             auth_provider: None,
         };
@@ -2366,7 +2366,7 @@ mod tests {
             tui_id: Some(OWNER.into()),
             tui_sig: None,
             env: Default::default(),
-            client_capabilities: None,
+            client_capabilities: Some(serde_json::json!({ "goalStreamOwnership": {} })),
             auth_token: None,
             auth_provider: None,
         };
@@ -2609,7 +2609,7 @@ mod tests {
             tui_id: Some(OWNER.into()),
             tui_sig: None,
             env: Default::default(),
-            client_capabilities: None,
+            client_capabilities: Some(serde_json::json!({ "goalStreamOwnership": {} })),
             auth_token: None,
             auth_provider: None,
         };
@@ -4088,7 +4088,7 @@ mod tests {
             tui_id: Some(OWNER.into()),
             tui_sig: None,
             env: Default::default(),
-            client_capabilities: None,
+            client_capabilities: Some(serde_json::json!({ "goalStreamOwnership": {} })),
             auth_token: None,
             auth_provider: None,
         };
