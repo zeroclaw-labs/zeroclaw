@@ -14,7 +14,6 @@ pub enum TaskKind {
     Goal,
     /// Peer inbox task.
     PeerInbox,
-    // EPIC E: RemoteTurn
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

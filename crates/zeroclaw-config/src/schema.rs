@@ -1241,7 +1241,7 @@ pub struct ModelProviderConfig {
 // - Family with computed-endpoint template: see `AzureModelProviderConfig`
 // - Multi-region family with a required `endpoint` field: see `MoonshotModelProviderConfig`
 //
-// The `ModelProviders` container in `crates/zeroclaw-config/src/model_providers.rs`
+// The `ModelProviders` container in `crates/zeroclaw-config/src/providers.rs`
 // holds a typed slot per family; the runtime impls in zeroclaw-providers
 // consume the typed configs directly.
 
@@ -8641,7 +8641,7 @@ pub struct GatewayClientAuthConfig {
     #[serde(default)]
     pub pinned_certs: Vec<String>,
     /// Optional path to a revoked-fingerprint list (one SHA-256 hex per line). A
-    /// client cert whose fingerprint is listed is refused at the handshake (A5);
+    /// client cert whose fingerprint is listed is refused at the handshake;
     /// the file is re-read when it changes. Empty disables the check.
     #[serde(default)]
     pub crl_path: String,
@@ -8686,7 +8686,7 @@ pub struct WssClientAuthConfig {
     #[serde(default)]
     pub pinned_certs: Vec<String>,
     /// Optional path to a revoked-fingerprint list (one SHA-256 hex per line). A
-    /// client cert whose fingerprint is listed is refused at the handshake (A5);
+    /// client cert whose fingerprint is listed is refused at the handshake;
     /// the file is re-read when it changes. Empty (default) makes the daemon use
     /// its ledger-materialized list at `<data_dir>/tls/revoked`.
     #[serde(default)]
@@ -46351,7 +46351,7 @@ high_entropy_tokens = false
 
     // The two `validate_*_transcription_default_provider` tests were removed
     // alongside the deleted `TranscriptionConfig.default_transcription_provider`
-    // field in. there is no global default-provider concept; the equivalent
+    // field. There is no global default-provider concept; the equivalent
     // dangling-reference enforcement now lives on the per-agent
     // `agent.transcription_provider` field (see
     // `Config::validate()` checks for `tts_provider` / `transcription_provider`).
@@ -53314,7 +53314,7 @@ allowed_users = []
     ///
     /// Mirrors the production boundary of
     /// `local_whisper_config_init_preserves_transcription_section`
-    /// (crates/zeroclaw-channels/src/transcription.rs) but drives a bare
+    /// (crates/zeroclaw-providers/src/transcription.rs) but drives a bare
     /// full init instead of an exact-prefix one.
     #[test]
     async fn config_init_full_produces_strict_roundtrippable_config() {
