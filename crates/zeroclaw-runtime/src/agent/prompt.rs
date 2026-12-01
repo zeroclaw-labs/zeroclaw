@@ -137,7 +137,7 @@ pub struct PromptContext<'a> {
     /// Pre-rendered security policy summary for inclusion in the Safety
     /// prompt section.  When present, the LLM sees the concrete constraints
     /// (allowed commands, forbidden paths, autonomy level) so it can plan
-    /// tool calls without trial-and-error.  See
+    /// tool calls without trial-and-error.
     pub security_summary: Option<String>,
     /// Autonomy level the prompt describes. Full autonomy omits "ask before
     /// acting" instructions so the model executes tools directly without

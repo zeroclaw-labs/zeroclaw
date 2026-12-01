@@ -684,7 +684,11 @@ cli-cron-added-oneshot-agent = ✅ Added one-shot agent cron job {$id}
 cli-cron-added-oneshot = ✅ Added one-shot cron job {$id}
 cli-cron-added-interval-agent = ✅ Added interval agent cron job {$id}
 cli-cron-added-interval = ✅ Added interval cron job {$id}
+cli-cron-agent = {"  "}Agent: {$v}
 cli-cron-updated = ✅ Updated cron job {$id}
+cli-cron-owner-empty = Cron job '{$id}': the agent alias cannot be empty
+cli-cron-owner-declarative = Cron job '{$id}': the owning agent of a declarative job is set by [agents.<alias>].cron_jobs in config.toml, not the database. Move the id between agents' cron_jobs lists and restart the daemon.
+cli-cron-update-owner-forbidden = cron_update cannot change a job's owning agent. Ask an operator to reassign it with `zeroclaw cron update <id> --agent <alias>`.
 cli-cron-update-no-field = At least one of --expression, --tz, --command, --name, --allowed-tool, --uses-memory, or a delivery flag (--channel, --to, --thread, --best-effort, --no-best-effort) must be provided
 cli-cron-removed = ✅ Removed cron job {$id}
 cli-cron-paused = ⏸️  Paused cron job {$id}
@@ -1690,12 +1694,30 @@ sop-rpc-policy-unavailable = The parked SOP policy is unavailable: {$reason}.
 tool-runtime-command-build-failed = Failed to build runtime command: {$error}
 tool-runtime-command-docker-workspace-path = Failed to build runtime command: Failed to canonicalize Docker workspace path {$path}: {$cause}
 tool-runtime-command-docker-allowed-root = Failed to build runtime command: Failed to canonicalize Docker workspace root {$path}: {$cause}
+tool-file-read-error-pattern-not-allowed = Path not allowed by file_read allowed patterns: '{ $path }'
 
 # ── Shell tool failure labels (user-facing ToolComplete.error) ──
 tool-shell-exit-status = exit status { $code }
 tool-shell-killed-by-signal = killed by signal { $signal }
 tool-shell-exited-unsuccessfully = exited unsuccessfully
 tool-shell-failure-with-detail = { $status }: { $detail }
+
+# ── Tool arguments a tool's schema does not declare ──
+# Returned to the model when a call carries a top-level argument the tool does
+# not accept. $names lists the undeclared names, each in single quotes,
+# separated by ", "; $declared lists the accepted names separated by ", ".
+# $count_plural is "one" for a single undeclared name, otherwise "other".
+tool-error-undeclared-arguments =
+    { $count_plural ->
+        [one] Unknown argument { $names }. Use { $declared }.
+       *[other] Unknown arguments { $names }. Use { $declared }.
+    }
+# The same refusal for a tool that accepts no arguments at all.
+tool-error-undeclared-arguments-none-declared =
+    { $count_plural ->
+        [one] Unknown argument { $names }. This tool takes no arguments.
+       *[other] Unknown arguments { $names }. This tool takes no arguments.
+    }
 
 # ── Terminal tool approval ──
 # The ASCII shortcut tokens stay aligned with the Rust-owned response parser.
@@ -1718,6 +1740,7 @@ channel-approval-args-label = Args
 channel-approval-btn-approve = Approve
 channel-approval-btn-deny = Deny
 channel-approval-btn-always = Always
+channel-approval-react-instruction = React ✅ to approve once, 🔁 to allow this tool for the rest of the session, or ❌ to deny.
 channel-approval-tap-instruction = Tap a button below:
 channel-approval-position = Tool call { $index } of { $total }
 channel-approval-reply-instruction-yesno = Reply: "{ $yes_command }", "{ $no_command }", or "{ $always_command }"

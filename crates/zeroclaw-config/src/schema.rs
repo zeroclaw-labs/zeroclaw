@@ -1232,7 +1232,7 @@ pub struct ModelProviderConfig {
 // - Family with computed-endpoint template: see `AzureModelProviderConfig`
 // - Multi-region family with a required `endpoint` field: see `MoonshotModelProviderConfig`
 //
-// The `ModelProviders` container in `crates/zeroclaw-config/src/model_providers.rs`
+// The `ModelProviders` container in `crates/zeroclaw-config/src/providers.rs`
 // holds a typed slot per family; the runtime impls in zeroclaw-providers
 // consume the typed configs directly.
 
@@ -2754,6 +2754,64 @@ pub struct CheaperInferenceModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Bf16Endpoint {
+    #[default]
+    Default,
+}
+
+impl Bf16Endpoint {
+    /// Canonical bf16.ai endpoint. Single source of truth:
+    /// `CompatFamilySpec::DEFAULT_URL` for `Bf16ModelProviderConfig`
+    /// references this const so the schema and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.bf16.ai/v1";
+}
+
+impl ModelEndpoint for Bf16Endpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.bf16"]
+pub struct Bf16ModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+#[cfg(test)]
+mod bf16_tests {
+    use super::*;
+
+    #[test]
+    fn bf16_endpoint_uri() {
+        assert_eq!(Bf16Endpoint::Default.uri(), "https://api.bf16.ai/v1");
+    }
+
+    #[test]
+    fn bf16_config_deserializes_with_defaults() {
+        let cfg: Bf16ModelProviderConfig = toml::from_str(
+            r#"
+            model = "deepseek/deepseek-v4.1-flash-uncensored"
+            api_key = "sk-bf16-v1-test"
+            "#,
+        )
+        .expect("bf16 config should deserialize");
+        assert_eq!(
+            cfg.base.model.as_deref(),
+            Some("deepseek/deepseek-v4.1-flash-uncensored")
+        );
+        assert_eq!(cfg.base.api_key.as_deref(), Some("sk-bf16-v1-test"));
+    }
+}
+
 #[cfg(test)]
 mod cheaperinference_tests {
     use super::*;
@@ -4004,6 +4062,7 @@ impl_default_family_endpoint! {
     CloudflareModelProviderConfig,
     AtlasCloudModelProviderConfig,
     CheaperInferenceModelProviderConfig,
+    Bf16ModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,
@@ -8573,7 +8632,7 @@ pub struct GatewayClientAuthConfig {
     #[serde(default)]
     pub pinned_certs: Vec<String>,
     /// Optional path to a revoked-fingerprint list (one SHA-256 hex per line). A
-    /// client cert whose fingerprint is listed is refused at the handshake (A5);
+    /// client cert whose fingerprint is listed is refused at the handshake;
     /// the file is re-read when it changes. Empty disables the check.
     #[serde(default)]
     pub crl_path: String,
@@ -8618,7 +8677,7 @@ pub struct WssClientAuthConfig {
     #[serde(default)]
     pub pinned_certs: Vec<String>,
     /// Optional path to a revoked-fingerprint list (one SHA-256 hex per line). A
-    /// client cert whose fingerprint is listed is refused at the handshake (A5);
+    /// client cert whose fingerprint is listed is refused at the handshake;
     /// the file is re-read when it changes. Empty (default) makes the daemon use
     /// its ledger-materialized list at `<data_dir>/tls/revoked`.
     #[serde(default)]
@@ -9670,7 +9729,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), or "firecrawl" (requires API key)
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), or "firecrawl" (requires API key)
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Brave Search API key (required if search_provider is "brave")
@@ -10252,6 +10311,13 @@ pub struct PluginEntryConfig {
     /// field, `*` is not accepted here.
     #[serde(default)]
     pub egress_allow_private: Vec<String>,
+    /// Agent aliases this plugin instance may wake via `dispatch.wake`.
+    /// Default empty (`[]` = deny all). `"*"` permits any enabled agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dispatch_agents: Vec<String>,
+    /// Optional per-instance wake ceiling per minute (default 30 when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_rate_per_min: Option<u32>,
     /// Named TLS trust and optional client-certificate profiles a transport
     /// may select for a destination. A profile chooses certificates only: its
     /// `hosts` must each be granted by `egress_hosts`, and selecting it never
@@ -15671,6 +15737,12 @@ pub struct RiskProfileConfig {
     /// `<server>__<tool>` MCP names that would otherwise be auto-admitted
     /// by the `allowed_tools` MCP exception described above.
     pub excluded_tools: Vec<String>,
+    /// Glob patterns that `file_read` paths must match (matched against the
+    /// canonicalized absolute path). Empty list disables glob filtering,
+    /// preserving the backward-compatible behaviour where any path inside an
+    /// allowed root is readable. Example: `["**/SKILL.md", "**/references/*.md"]`.
+    #[serde(default)]
+    pub file_read_allowed_patterns: Vec<String>,
     // ── Sandbox (from security.sandbox) ─────────────────────────────
     /// Whether the sandbox is enabled for this profile. `None` inherits global.
     pub sandbox_enabled: Option<bool>,
@@ -15703,6 +15775,7 @@ impl Default for RiskProfileConfig {
             allowed_tools: Vec::new(),
             deny_all_tools: false,
             excluded_tools: Vec::new(),
+            file_read_allowed_patterns: Vec::new(),
             sandbox_enabled: None,
             sandbox_backend: None,
             firejail_args: Vec::new(),
@@ -18862,6 +18935,14 @@ pub struct MatrixConfig {
     #[tab(Behavior)]
     #[serde(default = "default_channel_approval_timeout_secs")]
     pub approval_timeout_secs: u64,
+    /// When true (default), approval prompts that offer reactions also show
+    /// the typed `<TOKEN> approve` / `<TOKEN> deny` / `<TOKEN> always`
+    /// commands. When false, they show only the reaction instruction, and the
+    /// typed commands follow in a separate message if any reaction cannot be
+    /// added. Typed replies are accepted either way.
+    #[tab(Behavior)]
+    #[serde(default = "default_true")]
+    pub approval_typed_instructions: bool,
     /// When true (default), replies are sent as thread replies. Starts a new thread from the
     /// incoming message when none exists. When false, only continues existing threads.
     #[tab(Behavior)]
@@ -27128,6 +27209,45 @@ impl Config {
         // `zeroclaw_infra::net_guard`, including containment of the private
         // address carveout by the host grant.
         for entry in &self.plugins.entries {
+            // The wake allowlist gates which agents this plugin instance may
+            // wake, so a malformed alias is a hard error rather than a line
+            // silently dropped at dispatch time.
+            if !entry.dispatch_agents.is_empty() {
+                let dispatch_path = format!("plugins.entries.{}.dispatch_agents", entry.name);
+                for target in &entry.dispatch_agents {
+                    // Padding is rejected rather than trimmed so the alias that
+                    // is stored is exactly the alias that is matched at
+                    // dispatch time, matching `egress_hosts` / `net_guard`
+                    // strictness.
+                    if target.trim().is_empty() {
+                        validation_bail!(
+                            InvalidFormat,
+                            dispatch_path.clone(),
+                            "{dispatch_path} lists {target:?}, which must be a 1-64 byte agent alias of letters, digits, '-' or '_' without leading or trailing whitespace"
+                        );
+                    }
+                    let canonical = target.len() <= 64
+                        && target
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+                    if target != "*" && !canonical {
+                        validation_bail!(
+                            InvalidFormat,
+                            dispatch_path.clone(),
+                            "{dispatch_path} lists {target:?}, which is neither '*' nor a 1-64 byte agent alias of letters, digits, '-' or '_'"
+                        );
+                    }
+                }
+            }
+            if entry.dispatch_rate_per_min == Some(0) {
+                let path = format!("plugins.entries.{}.dispatch_rate_per_min", entry.name);
+                validation_bail!(
+                    InvalidNumericRange,
+                    path,
+                    "{path} must be greater than 0; a zero ceiling denies every wake this plugin attempts"
+                );
+            }
+
             let hosts = {
                 let path = format!("plugins.entries.{}.egress_hosts", entry.name);
                 match zeroclaw_infra::net_guard::normalize_egress_patterns(
@@ -34258,6 +34378,7 @@ enabled = true
             egress_hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
             egress_allow_private: private.iter().map(|h| (*h).to_string()).collect(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -34536,6 +34657,64 @@ custom_ca_secret = "corp_ca"
             err.to_string()
                 .contains("plugins.limits.max_connections_per_instance"),
             "error must name the offending path; got: {err}"
+        );
+    }
+
+    #[test]
+    async fn plugin_entry_rejects_empty_dispatch_agent_or_zero_rate() {
+        for bad in ["  ", "alpha.beta", "bad target", " alpha ", &"a".repeat(65)] {
+            let mut config = Config::default();
+            let mut entry = plugin_entry_with_egress(&[], &[]);
+            entry.dispatch_agents = vec![bad.to_string()];
+            config.plugins.entries.push(entry);
+            let err = config
+                .validate()
+                .expect_err("a malformed dispatch agent must be rejected");
+            let text = err.to_string();
+            assert!(
+                text.contains("dispatch_agents"),
+                "error must name the offending path for {bad:?}; got: {text}"
+            );
+            let structured = crate::api_error::ConfigApiError::from_validation(err);
+            assert_eq!(
+                structured.code,
+                crate::api_error::ConfigApiCode::InvalidFormat,
+                "padded or oversized alias must classify as InvalidFormat for {bad:?}"
+            );
+        }
+
+        let mut config = Config::default();
+        let mut entry = plugin_entry_with_egress(&[], &[]);
+        entry.dispatch_rate_per_min = Some(0);
+        config.plugins.entries.push(entry);
+        let err = config
+            .validate()
+            .expect_err("a zero dispatch rate must be rejected");
+        assert!(
+            err.to_string().contains("dispatch_rate_per_min"),
+            "error must name the offending path; got: {err}"
+        );
+    }
+
+    #[test]
+    async fn plugin_entry_accepts_wildcard_and_valid_dispatch_agents() {
+        let mut config = Config::default();
+        let mut entry = plugin_entry_with_egress(&[], &[]);
+        entry.dispatch_agents = vec!["*".to_string(), "alpha-1_b".to_string()];
+        entry.dispatch_rate_per_min = Some(15);
+        config.plugins.entries.push(entry);
+        config
+            .validate()
+            .expect("wildcard plus a canonical agent alias must validate");
+
+        let default = super::PluginEntryConfig::default();
+        assert!(
+            default.dispatch_agents.is_empty(),
+            "the default must wake no agents"
+        );
+        assert_eq!(
+            default.dispatch_rate_per_min, None,
+            "the default must defer to the host rate ceiling"
         );
     }
 
@@ -38467,6 +38646,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -38507,6 +38687,7 @@ allowed_contacts = ["+1234567890", "user@icloud.com"]
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -38590,6 +38771,17 @@ allowed_users = ["@u:matrix.org"]
 "#;
         let parsed: MatrixConfig = toml::from_str(toml).unwrap();
         assert!(parsed.reply_in_thread);
+    }
+
+    #[test]
+    async fn matrix_config_approval_typed_instructions_defaults_to_true() {
+        let toml = r#"
+homeserver = "https://matrix.org"
+access_token = "tok"
+"#;
+        let parsed: MatrixConfig = toml::from_str(toml).unwrap();
+        assert!(parsed.approval_typed_instructions);
+        assert!(MatrixConfig::default().approval_typed_instructions);
     }
 
     #[test]
@@ -38693,6 +38885,7 @@ allowed_users = ["@u:matrix.org"]
                     mention_only: false,
                     password: None,
                     approval_timeout_secs: 300,
+                    approval_typed_instructions: true,
                     reply_in_thread: true,
                     ack_reactions: Some(true),
                     excluded_tools: vec![],
@@ -45417,7 +45610,7 @@ high_entropy_tokens = false
 
     // The two `validate_*_transcription_default_provider` tests were removed
     // alongside the deleted `TranscriptionConfig.default_transcription_provider`
-    // field in. there is no global default-provider concept; the equivalent
+    // field. There is no global default-provider concept; the equivalent
     // dangling-reference enforcement now lives on the per-agent
     // `agent.transcription_provider` field (see
     // `Config::validate()` checks for `tts_provider` / `transcription_provider`).
@@ -49158,6 +49351,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49209,6 +49403,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49241,6 +49436,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49274,6 +49470,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49318,6 +49515,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 mention_only: false,
                 password: None,
                 approval_timeout_secs: 300,
+                approval_typed_instructions: true,
                 reply_in_thread: true,
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
@@ -49361,6 +49559,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 mention_only: false,
                 password: None,
                 approval_timeout_secs: 300,
+                approval_typed_instructions: true,
                 reply_in_thread: true,
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
@@ -49409,6 +49608,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
                 recovery_key: None,
                 password: None,
                 approval_timeout_secs: 300,
+                approval_typed_instructions: true,
                 reply_in_thread: true,
                 ack_reactions: Some(true),
                 excluded_tools: vec![],
@@ -49525,6 +49725,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49569,6 +49770,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49609,6 +49811,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -49656,6 +49859,7 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
             mention_only: false,
             password: None,
             approval_timeout_secs: 300,
+            approval_typed_instructions: true,
             reply_in_thread: true,
             ack_reactions: Some(true),
             excluded_tools: vec![],
@@ -52369,7 +52573,7 @@ allowed_users = []
     ///
     /// Mirrors the production boundary of
     /// `local_whisper_config_init_preserves_transcription_section`
-    /// (crates/zeroclaw-channels/src/transcription.rs) but drives a bare
+    /// (crates/zeroclaw-providers/src/transcription.rs) but drives a bare
     /// full init instead of an exact-prefix one.
     #[test]
     async fn config_init_full_produces_strict_roundtrippable_config() {

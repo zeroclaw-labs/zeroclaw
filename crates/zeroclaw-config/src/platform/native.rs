@@ -1256,8 +1256,7 @@ mod tests {
             "debug output must contain the path, got: {debug}"
         );
 
-        // On Windows, raw_arg must NOT produce backslash-escaped quotes
-        // (the core issue in
+        // On Windows, raw_arg must NOT produce backslash-escaped quotes.
         #[cfg(target_os = "windows")]
         {
             assert!(

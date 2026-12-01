@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 
 # Comment hygiene gate for Rust, TOML, shell, Python, and Nix sources.
-# Rejects issue/PR refs, review-process leakage, dated notes, and mechanical
-# sweep artifacts in comments. It does not judge architectural vocabulary.
+# Rejects issue/PR refs, review-process leakage, dated notes, planning labels,
+# mechanical sweep artifacts, and repo paths that `git ls-files` no longer
+# lists in comments. It does not judge architectural vocabulary.
 # Optional args: paths to scan (defaults to the supported files in the repo).
 
 set -euo pipefail
