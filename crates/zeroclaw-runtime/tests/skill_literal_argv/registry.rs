@@ -1,5 +1,6 @@
 //! Exercise the sandbox selected by the native registry and carried into scoped skill assembly.
 use super::{TOOL, write_manifest};
+use anyhow::Context as _;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Arc};
 use zeroclaw_api::tool::ToolResult;
 use zeroclaw_config::schema::{AliasedAgentConfig, Config, RiskProfileConfig};
@@ -136,7 +137,7 @@ for arg do printf '%s\000' "$arg"; done
             .registry
             .iter()
             .find(|t| t.name() == TOOL)
-            .ok_or_else(|| anyhow::anyhow!("recorder not registered"))?;
+            .context("recorder not registered")?;
         tool.execute(serde_json::json!({"text": TEXT, "label": ""}))
             .await
     }
