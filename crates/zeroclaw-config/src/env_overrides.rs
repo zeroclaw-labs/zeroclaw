@@ -7,6 +7,10 @@ use std::sync::LazyLock;
 
 const PREFIX: &str = "ZEROCLAW_";
 const SEP: &str = "__";
+const OPENAI_STT_API_KEY_PATH: &str = "transcription.openai.api_key";
+const MIGRATED_OPENAI_STT_API_KEY_PATH: &str =
+    "/providers/connections/legacy.asr.section.openai/auth/api_key";
+
 
 /// `[todotracker]` was a daemon schema section in v0.8.3 only; TodoWrite
 /// display config now lives in ZeroCode's `zerocode-config.toml`. Removing the
@@ -236,6 +240,84 @@ pub fn apply_env_overrides(config: &mut Config) -> Result<AppliedOverrides> {
             })
         };
     apply_registry_edits(config, &registry_edits)?;
+    // Keep the ecosystem-standard names as a narrow bridge into the canonical
+    // typed config field. This runs after ZEROCLAW_<path> overrides, so the
+    // schema-mirror value remains authoritative when both are set. Explicit
+    // config (including a decrypted secret) wins because the bridge only fills
+    // a missing or whitespace-only key.
+    let has_openai_stt_key = config
+        .transcription
+        .openai
+        .as_ref()
+        .and_then(|openai| openai.api_key.as_deref())
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    if config.transcription.openai.is_some()
+        && !paths.contains(OPENAI_STT_API_KEY_PATH)
+        && !has_openai_stt_key
+        && let Some((env_name, value)) = ["TRANSCRIPTION_API_KEY", "OPENAI_API_KEY"]
+            .into_iter()
+            .find_map(|name| {
+                std::env::var(name)
+                    .ok()
+                    .map(|value| (name, value.trim().to_string()))
+                    .filter(|(_, value)| !value.is_empty())
+            })
+    {
+        let snapshot = raw_value_for_path(config, OPENAI_STT_API_KEY_PATH).unwrap_or_default();
+        snapshots
+            .entry(OPENAI_STT_API_KEY_PATH.to_string())
+            .or_insert(snapshot);
+        if let Some(openai) = config.transcription.openai.as_mut() {
+            openai.api_key = Some(value);
+        }
+        paths.insert(OPENAI_STT_API_KEY_PATH.to_string());
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({
+                    "path": OPENAI_STT_API_KEY_PATH,
+                    "env_var": env_name,
+                })),
+            "Secret applied from OpenAI STT environment bridge"
+        );
+    }
+
+    // The legacy section has already been projected when loading a V4 file.
+    // Keep the native aliases bound to that migrated connection only; an
+    // unrelated OpenAI connection must never opt into ASR from ambient keys.
+    let migrated_openai = MIGRATED_OPENAI_STT_API_KEY_PATH;
+    if let Some(connection) = config
+        .providers
+        .connections
+        .get("legacy.asr.section.openai")
+        && !paths.contains(migrated_openai)
+        && !connection
+            .api_key()
+            .is_some_and(|key| !key.trim().is_empty())
+        && let Some((env_name, value)) = ["TRANSCRIPTION_API_KEY", "OPENAI_API_KEY"]
+            .into_iter()
+            .find_map(|name| {
+                std::env::var(name)
+                    .ok()
+                    .map(|value| (name, value.trim().to_owned()))
+                    .filter(|(_, value)| !value.is_empty())
+            })
+    {
+        snapshots.entry(migrated_openai.into()).or_insert(
+            crate::provider_registry::env_input::snapshot(config, migrated_openai)?,
+        );
+        crate::provider_registry::env_input::set_many(config, &[(migrated_openai.into(), value)])?;
+        paths.insert(migrated_openai.into());
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({"path": migrated_openai, "env_var": env_name})),
+            "Secret applied from OpenAI STT environment bridge"
+        );
+    }
+
     if !paths.is_empty() {
         ::zeroclaw_log::record!(
             INFO,

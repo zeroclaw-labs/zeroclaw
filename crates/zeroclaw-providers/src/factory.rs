@@ -339,7 +339,9 @@ pub fn apply_compat_options(
     // The configured `[multimodal]` policy. Without this the provider boundary
     // would re-normalize already-prepared messages under defaults and could
     // trim images the runtime had accepted under the operator's settings.
-    b = b.multimodal(opts.multimodal.clone());
+    b = b
+        .multimodal(opts.multimodal.clone())
+        .nat64_prefixes(opts.nat64_prefixes.clone());
     if opts.cache_passthrough {
         b = b.with_cache_passthrough();
     }
@@ -1216,7 +1218,8 @@ impl FamilyProviderFactory for OpenRouterModelProviderConfig {
     ) -> Result<Box<dyn ModelProvider>> {
         let mut b = crate::openrouter::OpenRouterModelProvider::builder(alias)
             .credential(key)
-            .max_tokens(opts.provider_max_tokens);
+            .max_tokens(opts.provider_max_tokens)
+            .tool_result_image_policy(opts.tool_result_image_policy);
         b = b.stream_request_timeout(opts.provider_stream_request_timeout_secs.clone());
         if let Some(t) = opts.provider_timeout_secs {
             b = b.timeout_secs(t);

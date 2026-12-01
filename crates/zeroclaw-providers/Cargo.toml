@@ -13,6 +13,7 @@ zeroclaw-log.workspace = true
 zeroclaw-api.workspace = true
 zeroclaw-tool-call-parser.workspace = true
 zeroclaw-spawn.workspace = true
+zeroclaw-infra.workspace = true
 zeroclaw-config = { workspace = true, default-features = false }
 anyhow = "1.0"
 async-trait = "0.1"
@@ -22,7 +23,6 @@ cap-std = "4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 directories = "6.0"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
-chacha20poly1305 = "0.10"
 hex = "0.4"
 hmac = "0.12"
 image = { version = "0.25", default-features = false, features = [

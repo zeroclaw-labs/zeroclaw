@@ -120,12 +120,12 @@ Applied automatically by `pr-path-labeler.yml`. Globs live in `.github/labeler.y
 | `cron` | `src/cron/**`, `crates/zeroclaw-runtime/src/cron/**` |
 | `daemon` | `src/daemon/**`, `crates/zeroclaw-runtime/src/daemon/**` |
 | `doctor` | `src/doctor/**`, `crates/zeroclaw-runtime/src/doctor/**` |
-| `health` | `src/health/**`, `crates/zeroclaw-runtime/src/health/**` |
-| `heartbeat` | `src/heartbeat/**`, `crates/zeroclaw-runtime/src/heartbeat/**` |
+| `health` | `crates/zeroclaw-runtime/src/health/**` |
+| `heartbeat` | `crates/zeroclaw-runtime/src/heartbeat/**` |
 | `integration` | `src/integrations/**`, `crates/zeroclaw-runtime/src/integrations/**` |
 | `memory` | `src/memory/**`, `crates/zeroclaw-memory/src/**` |
 | `security` | `src/security/**`, `crates/zeroclaw-runtime/src/security/**` |
-| `runtime` | `src/runtime/**`, `crates/zeroclaw-runtime/src/**` |
+| `runtime` | `crates/zeroclaw-runtime/src/**` |
 | `quickstart` | `crates/zeroclaw-runtime/src/quickstart/**`, `crates/zeroclaw-gateway/src/api_quickstart.rs`, `apps/zerocode/src/quickstart_pane.rs`, `web/src/pages/quickstart/**` |
 | `desktop` | `apps/tauri/**` |
 | `hardware` | `src/hardware/**`, `src/peripherals/mod.rs`, `crates/zeroclaw-hardware/**`, `crates/zeroclaw-api/src/peripherals_traits.rs`, `firmware/**` |
@@ -211,10 +211,9 @@ Each channel gets a `channel:<name>` label in addition to the base `channel` lab
 | `channel:clawdtalk` | `clawdtalk.rs` |
 | `channel:cli` | `cli.rs` |
 | `channel:dingtalk` | `dingtalk.rs` |
-| `channel:discord` | `discord.rs`, `discord_history.rs` |
+| `channel:discord` | `discord/**`, `discord_slash_state.rs` |
 | `channel:email` | `email_channel.rs`, `gmail_push.rs` |
 | `channel:imessage` | `imessage.rs` |
-| `channel:irc` | `irc.rs` |
 | `channel:lark` | `lark.rs` |
 | `channel:line` | `line.rs`, `channels/line.md` |
 | `channel:linq` | `linq.rs` |

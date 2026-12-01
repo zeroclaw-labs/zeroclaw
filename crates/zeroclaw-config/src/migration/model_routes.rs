@@ -243,6 +243,8 @@ pub(super) const LEGACY_CONNECTION_EXTRA_FIELDS: &[(&str, &str)] = &[
     ("api_version", "api_version"),
     ("region", "region"),
     ("oauth_project", "project"),
+    ("management_api_key", "management_api_key"),
+    ("credit_balance_enabled", "credit_balance_enabled"),
 ];
 
 pub(super) const LEGACY_OAUTH_FIELDS: &[(&str, &str)] = &[
@@ -518,6 +520,39 @@ pub(super) fn legacy_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openrouter_account_reporting_moves_to_the_connection() {
+        let config = crate::migration::migrate_to_current(
+            r#"
+schema_version = 4
+[providers.models.openrouter."prod.eu"]
+api_key = "inference-fixture"
+model = "openai/gpt-4o-mini"
+management_api_key = "management-fixture"
+credit_balance_enabled = true
+"#,
+        )
+        .unwrap();
+        let registry = config.provider_registry().unwrap();
+        let chat = registry.resolve_chat(&"openrouter.prod.eu".into()).unwrap();
+        let ProviderConnection::OpenRouter(connection) = chat.selection.connection else {
+            panic!("OpenRouter connection");
+        };
+        assert_eq!(
+            connection.extra.management_api_key.as_deref(),
+            Some("management-fixture")
+        );
+        assert!(connection.extra.credit_balance_enabled);
+        let mut masked = chat.selection.connection.clone();
+        masked.mask_secrets().unwrap();
+        let value = serde_json::to_value(masked).unwrap();
+        assert_eq!(
+            value["extra"]["management_api_key"],
+            crate::traits::MASKED_SECRET
+        );
+        assert!(!value.to_string().contains("management-fixture"));
+    }
 
     #[test]
     fn cli_routes_preserve_driver_settings_without_http_fields() {

@@ -455,6 +455,44 @@ Schema-mirror env overrides win at startup. They replace the in-memory credentia
 
 `zeroclaw quickstart` writes credentials to the secrets store by default. Configs you commit should not contain inline keys. For ecosystem-default names you already export in your shell (`$ANTHROPIC_API_KEY`, `$OPENROUTER_API_KEY`, …), the [env-vars reference](../reference/env-vars.md#bridging-ecosystem-default-env-vars) shows the one-line bash expansions that point a schema-mirror name at the existing value.
 
+### OpenRouter dashboard balance
+
+An OpenRouter connection may also carry a separate `extra.management_api_key`.
+Enable `extra.credit_balance_enabled` to opt in (the default is `false`). When an
+enabled agent uses a chat model on that connection, the dashboard queries OpenRouter's credits API
+through the authenticated ZeroClaw gateway and shows the remaining account
+balance. The card is omitted when the connection is inactive, either credential is
+missing, balance reporting is disabled, or the credits API cannot be reached.
+
+Edit the connection in the canonical provider registry. Set
+`extra.management_api_key`, enable `extra.credit_balance_enabled`, and save.
+A stored key is represented by `********`; use **Change**
+to replace it. The saved key is never read back into the browser. Disabling
+the balance option retains the key and leaves inference enabled. Installations
+upgrading from automatic balance reporting must explicitly enable this option.
+
+The credits response identifies the exact connection key. If more than one
+enabled agent qualifies, the first agent in alphabetical order selects the
+reported connection. Credit requests honor the proxy configured for
+`model_provider.openrouter` and retain a five-second timeout.
+
+Create this credential as a Management API key in OpenRouter. It is distinct
+from the connection's inference `auth.api_key`, is stored as a secret, and is never sent
+to the browser. For example:
+
+```toml
+[providers.connections."router.prod"]
+kind = "openrouter"
+auth = { mode = "api_key", api_key = "op://platform/openrouter/inference-key" }
+[providers.connections."router.prod".extra]
+management_api_key = "op://platform/openrouter/management-key"
+credit_balance_enabled = true
+[providers.models."chat.primary"]
+capability = "chat"
+provider = "router.prod"
+model = "openai/gpt-4o-mini"
+```
+
 ## OAuth and subscription auth
 
 Several providers accept OAuth or subscription-style tokens instead of raw API keys. Get the token from the vendor's own dashboard or CLI flow, then put it in the referenced connection's `auth` or `extra` table as documented below:
