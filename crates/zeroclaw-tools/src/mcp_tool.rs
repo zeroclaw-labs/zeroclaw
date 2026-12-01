@@ -512,17 +512,19 @@ fn strip_file_uri_path(raw: &str) -> Option<Result<String, ()>> {
             rest = &rest[9..];
         }
     }
-    let mut decoded = match percent_decode_uri_path(rest) {
+    let decoded = match percent_decode_uri_path(rest) {
         Ok(s) => s,
         Err(()) => return Some(Err(())),
     };
     #[cfg(target_os = "windows")]
-    if let Some(after_slash) = decoded.strip_prefix('/')
+    let decoded = if let Some(after_slash) = decoded.strip_prefix('/')
         && after_slash.as_bytes().get(1) == Some(&b':')
         && after_slash.as_bytes()[0].is_ascii_alphabetic()
     {
-        decoded = after_slash.to_string();
-    }
+        after_slash.to_string()
+    } else {
+        decoded
+    };
     Some(Ok(decoded))
 }
 
