@@ -977,6 +977,12 @@ fi
     SIZE=$(du -h "$BIN" | awk '{print $1}')
     echo
     info "Installed: $BIN (v$NEW_VERSION, $SIZE)"
+
+    ACTIVE_BIN=$(PATH="$ORIGINAL_PATH" command -v zeroclaw 2>/dev/null || true)
+    if [ -n "$ACTIVE_BIN" ] && [ ! "$ACTIVE_BIN" -ef "$BIN" ]; then
+      warn "zeroclaw at $ACTIVE_BIN will shadow the v$NEW_VERSION binary installed at $BIN"
+      warn "Put $CARGO_HOME/bin earlier in your PATH to use the new binary"
+    fi
   fi
   TUI_BIN="$CARGO_HOME/bin/$TUI_BIN_NAME"
   if [ -f "$TUI_BIN" ]; then
