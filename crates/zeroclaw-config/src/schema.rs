@@ -6278,7 +6278,7 @@ pub struct McpServerConfig {
     /// Ignored by HTTP/SSE transports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
-    /// Enforce [`SecurityPolicy`] filesystem and shell path checks on tool and
+    /// Enforce `SecurityPolicy` filesystem and shell path checks on tool and
     /// resource arguments routed to this server (default: `true`). Set to
     /// `false` for non-filesystem servers (e.g., REST, browser, database, or
     /// remote-shell integrations) whose arguments carry URL paths, XPaths, or
