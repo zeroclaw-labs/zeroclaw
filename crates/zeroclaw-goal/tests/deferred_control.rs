@@ -706,8 +706,21 @@ async fn custody_disposal_closes_a_pending_control_without_waiting_for_its_bound
         .await
         .unwrap()
         .unwrap_err();
-    assert_eq!(closed.response(), &GoalResponse::NoCurrentGoal);
+    assert_eq!(closed.response(), &GoalResponse::Stale);
     assert!(retire_without_waiting(&supervisor).await);
+    drop(ordinary);
+}
+
+#[tokio::test]
+async fn closed_control_never_projects_the_original_goal_without_fresh_settings() {
+    let (_, ingress, registry, supervisor, ordinary, deferred) = queued_pause_fixture().await;
+    let session = ingress.session_key().durable_id();
+    supervisor.dispose_session(&session).await.unwrap();
+    registry.seed(&session, TaskStatus::Paused);
+    let before = registry.0.lock().unwrap().session_lookups;
+    let closed = deferred.wait().await.unwrap_err();
+    assert_eq!(closed.response(), &GoalResponse::Stale);
+    assert_eq!(registry.0.lock().unwrap().session_lookups, before);
     drop(ordinary);
 }
 

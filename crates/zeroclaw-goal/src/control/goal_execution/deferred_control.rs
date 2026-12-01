@@ -550,27 +550,11 @@ impl GoalDeferredControl {
                         cause,
                     });
                 }
-                let response = if closed {
-                    // A closed checkpoint is not a live authority grant.
-                    // Release its ticket before attempting a fresh command bind.
-                    drop(self.resource.take());
-                    match self.driver.bind(&self.ingress).await {
-                        Ok(lease) => match self.current_response(&lease).await {
-                            Ok(response) => response,
-                            Err(cause) => {
-                                return Err(GoalDeferredClosed {
-                                    response: GoalResponse::Stale,
-                                    cause,
-                                });
-                            }
-                        },
-                        Err(_) => GoalResponse::Stale,
-                    }
-                } else {
-                    GoalResponse::Stale
-                };
+                // This error path has no fresh host settings. Do not expose
+                // a projection based on the settings from initial admission.
+                drop(self.resource.take());
                 Err(GoalDeferredClosed {
-                    response,
+                    response: GoalResponse::Stale,
                     cause: error,
                 })
             }

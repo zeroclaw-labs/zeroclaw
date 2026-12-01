@@ -2784,7 +2784,7 @@ async fn disposal_withdraws_failed_tail_and_closes_its_queued_start() {
         .await
         .expect("disposal must close the queued Start")
         .unwrap_err();
-    assert!(matches!(closed.response(), GoalResponse::NoCurrentGoal));
+    assert!(matches!(closed.response(), GoalResponse::Stale));
     drop(release);
     assert!(registry.0.lock().unwrap().task.is_none());
     assert!(driver.script.events.lock().unwrap().is_empty());
@@ -2827,7 +2827,7 @@ async fn restart_closes_queued_start_while_failed_tail_publication_is_pending() 
         .await
         .expect("restart must close the queued Start")
         .unwrap_err();
-    assert!(matches!(closed.response(), GoalResponse::Terminal(_)));
+    assert!(matches!(closed.response(), GoalResponse::Stale));
     drop(release);
     {
         let state = registry.0.lock().unwrap();

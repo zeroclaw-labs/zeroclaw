@@ -4947,14 +4947,14 @@ async fn assert_matrix_goal_reset_ingress(case: MatrixGoalResetCase) {
             }
         }
         if queued_start {
-            let no_current = channel_runtime_cli_string("goal-mode-no-current");
+            let stale = channel_runtime_cli_string("goal-mode-stale");
             tokio::time::timeout(Duration::from_secs(2), async {
                 while !channel
                     .sent_messages
                     .lock()
                     .await
                     .iter()
-                    .any(|reply| reply.content == no_current)
+                    .any(|reply| reply.content == stale)
                 {
                     tokio::task::yield_now().await;
                 }
