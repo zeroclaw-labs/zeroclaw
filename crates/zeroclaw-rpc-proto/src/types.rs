@@ -312,6 +312,17 @@ rpc_type! {
 }
 
 rpc_type! {
+    /// Known totals from the canonical Goal usage ledger.
+    #[derive(PartialEq)]
+    pub struct GoalUsageTotalsWire {
+        pub total_tokens: u64,
+        pub cost_usd: Option<f64>,
+        pub pricing_available: bool,
+        pub ledger_complete: bool,
+    }
+}
+
+rpc_type! {
     /// Read-only Goal status presented to a native RPC client.
     #[derive(PartialEq)]
     pub struct GoalStatusWire {
@@ -323,6 +334,8 @@ rpc_type! {
         pub accounting_state: GoalAccountingStateWire,
         pub pause_reason: Option<GoalPauseReasonWire>,
         pub resumable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub usage_totals: Option<GoalUsageTotalsWire>,
     }
 }
 

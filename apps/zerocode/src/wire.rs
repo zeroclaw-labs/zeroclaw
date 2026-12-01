@@ -113,6 +113,34 @@ mod goal_wire_tests {
     }
 
     #[test]
+    fn goal_status_projection_reads_known_incomplete_usage() {
+        let raw = serde_json::json!({
+            "task_id": "goal-fixture",
+            "status": "failed",
+            "execution_epoch": 2,
+            "token_limit": null,
+            "cost_limit_usd": null,
+            "accounting_state": "missing",
+            "pause_reason": null,
+            "resumable": false,
+            "usage_totals": {
+                "total_tokens": 123456,
+                "cost_usd": 1.25,
+                "pricing_available": false,
+                "ledger_complete": false
+            }
+        });
+        let totals = serde_json::from_value::<GoalStatusProjection>(raw)
+            .unwrap()
+            .usage_totals
+            .unwrap();
+        assert_eq!(totals.total_tokens, 123_456);
+        assert_eq!(totals.cost_usd, Some(1.25));
+        assert!(!totals.pricing_available);
+        assert!(!totals.ledger_complete);
+    }
+
+    #[test]
     fn goal_status_projection_omits_empty_detail_fields() {
         let projection = GoalStatusProjection {
             task_id: "goal-1".to_owned(),

@@ -641,6 +641,8 @@ pub trait GoalTaskRegistry: Send + Sync {
     ) -> anyhow::Result<GoalTransitionResult>;
 
     /// Fence one executable tool batch for the exact running Goal epoch.
+    /// Re-admitting the same marker rechecks that epoch without clearing it;
+    /// a different marker cannot replace an unsettled one.
     /// This is independent of the provider-operation fence: a tool batch has
     /// no spend reservation, but it must be durably paired before resumption.
     async fn admit_pending_tool_batch(

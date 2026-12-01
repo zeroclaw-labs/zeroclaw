@@ -15062,6 +15062,7 @@ mod tool_lifecycle_abandonment_tests {
         events: Arc<Mutex<Vec<String>>>,
         turn_id: &'static str,
         admissions: AtomicUsize,
+        untyped_failure: bool,
     }
 
     #[async_trait::async_trait]
@@ -15272,6 +15273,9 @@ mod tool_lifecycle_abandonment_tests {
                     format!("before:b:{}:0:1", self.turn_id),
                 ]
             );
+            if self.untyped_failure {
+                anyhow::bail!("fixture untyped admission failure");
+            }
             assert_eq!(
                 self.store
                     .finish_session_goal(task_id, session_id, epoch, TaskStatus::Cancelled, None)
@@ -15296,6 +15300,7 @@ mod tool_lifecycle_abandonment_tests {
             events: Arc::clone(&fixture.events),
             turn_id: "turn-goal-fenced",
             admissions: AtomicUsize::new(0),
+            untyped_failure: false,
         });
         let mut history = vec![ChatMessage::user("run the tools".to_string())];
         let error = zeroclaw_goal::tool_pairing::scope_goal_tool_pairing(
@@ -15339,6 +15344,55 @@ mod tool_lifecycle_abandonment_tests {
                 "abandoned:b:turn-goal-fenced:0:1",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn goal_tool_batch_admission_closes_phase_only_for_typed_fence() {
+        for untyped_failure in [false, true] {
+            let fixture = goal_tool_batch_fixture();
+            fixture.provider.responses.lock().unwrap()[0].usage =
+                Some(zeroclaw_api::model_provider::TokenUsage {
+                    input_tokens: Some(8),
+                    output_tokens: Some(3),
+                    ..Default::default()
+                });
+            let (store, scope) = running_tool_batch_goal().await;
+            let registry = Arc::new(CancelAtToolBatchAdmission {
+                store,
+                events: Arc::clone(&fixture.events),
+                turn_id: "turn-goal-phase-fence",
+                admissions: AtomicUsize::new(0),
+                untyped_failure,
+            });
+            let mut history = vec![ChatMessage::user("run the tools")];
+            let error =
+                scope_goal_phase_fixture(zeroclaw_goal::tool_pairing::scope_goal_tool_pairing(
+                    registry,
+                    scope,
+                    run_scripted_loop(
+                        &fixture.provider,
+                        &fixture.registry,
+                        &NoopObserver,
+                        Some(&fixture.hooks),
+                        &zeroclaw_config::schema::PacingConfig::default(),
+                        "turn-goal-phase-fence",
+                        false,
+                        None,
+                        &mut history,
+                    ),
+                ))
+                .await
+                .unwrap_err();
+            if untyped_failure {
+                assert!(error.is::<GoalToolPhaseIntegrityError>());
+                assert!(format!("{error:#}").contains("fixture untyped admission failure"));
+            } else {
+                assert!(error.is::<zeroclaw_goal::accounting::GoalOperationFenced>());
+                assert!(!error.is::<GoalToolPhaseIntegrityError>());
+            }
+            assert_eq!(fixture.calls[0].load(Ordering::SeqCst), 0);
+            assert_eq!(fixture.calls[1].load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]
