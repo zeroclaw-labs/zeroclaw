@@ -559,6 +559,10 @@ impl GoalExecutionSupervisor {
             .host
             .submit(settings, ingress, driver, command)
             .await?;
+        // Capture the worker while holding the authenticated command lease
+        // and before taking a transition projection. An ordinary drainer
+        // can still retire it while the command projects its result.
+        let previous = self.scope_for_session(&retained_ingress).await?;
         let rejection = if check_predecessor {
             // Authenticate and bind first, then refuse a direct Resume while
             // the exact paused predecessor still belongs to this supervisor.
@@ -572,11 +576,9 @@ impl GoalExecutionSupervisor {
                 .as_ref()
                 .filter(|task| task.status == TaskStatus::Paused)
             {
-                self.scope_for_session(&retained_ingress)
-                    .await?
-                    .is_some_and(|scope| {
-                        task.id == scope.task_id() && is_fenced_lifecycle_epoch(task, &scope)
-                    })
+                previous.as_ref().is_some_and(|scope| {
+                    task.id == scope.task_id() && is_fenced_lifecycle_epoch(task, scope)
+                })
             } else {
                 false
             };
@@ -596,7 +598,6 @@ impl GoalExecutionSupervisor {
                 .apply_submission(settings, submission, Some(&mut launch_guard))
                 .await?
         };
-        let previous = self.scope_for_session(&retained_ingress).await?;
         Ok(self.execution_submission(
             runtime_submission,
             previous,
@@ -728,6 +729,12 @@ impl GoalExecutionSupervisor {
         if task.id != receipt.task_id {
             return Ok(None);
         }
+        // A Resume from MAX-1 reaches MAX, where a later finish cannot
+        // increment again. Resume clears the durable pause reason; a
+        // direct finish of the paused row retains it.
+        let ambiguous_failure = receipt.status == TaskStatus::Paused
+            && task.status == TaskStatus::Failed
+            && receipt.execution_epoch == i64::MAX - 1;
         let render: fn(GoalStatusProjection) -> GoalResponse = match (receipt.status, task.status) {
             (TaskStatus::Paused, TaskStatus::Paused)
                 if task.execution_epoch == receipt.execution_epoch =>
@@ -740,7 +747,7 @@ impl GoalExecutionSupervisor {
                 GoalResponse::Cancelled
             }
             // Settlement can fail an exact Pause even when another drainer
-            // retired the worker. Status still distinguishes it at saturation.
+            // retired the worker.
             (TaskStatus::Paused, TaskStatus::Failed)
                 if task.execution_epoch == receipt.execution_epoch.saturating_add(1) =>
             {
@@ -751,6 +758,7 @@ impl GoalExecutionSupervisor {
         Ok(controller
             .project_current(ingress, &receipt.session_id, &task)
             .await?
+            .filter(|projection| !ambiguous_failure || projection.pause_reason.is_some())
             .map(render))
     }
 

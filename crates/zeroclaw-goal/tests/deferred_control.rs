@@ -711,6 +711,52 @@ async fn custody_disposal_closes_a_pending_control_without_waiting_for_its_bound
 }
 
 #[tokio::test]
+async fn closed_control_cannot_project_a_replacement_task() {
+    let (_, ingress, registry, supervisor, ordinary, deferred) = queued_pause_fixture().await;
+    let session = ingress.session_key().durable_id();
+    supervisor.dispose_session(&session).await.unwrap();
+    registry.seed(&session, TaskStatus::Paused);
+    let transitions_before = {
+        let mut state = registry.0.lock().unwrap();
+        state.task.as_mut().unwrap().id = "replacement-goal".into();
+        state.goal.as_mut().unwrap().task_id = "replacement-goal".into();
+        state.transitions.clone()
+    };
+
+    let closed = tokio::time::timeout(Duration::from_secs(1), deferred.wait())
+        .await
+        .expect("the obsolete command must not wait on the ordinary turn")
+        .unwrap_err();
+    assert_eq!(closed.response(), &GoalResponse::Stale);
+    let state = registry.0.lock().unwrap();
+    assert_eq!(state.task.as_ref().unwrap().id, "replacement-goal");
+    assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Paused);
+    assert_eq!(state.transitions, transitions_before);
+    drop(ordinary);
+}
+
+#[tokio::test]
+async fn closed_control_must_not_read_after_live_authority_is_revoked() {
+    let (driver, ingress, registry, supervisor, ordinary, deferred) = queued_pause_fixture().await;
+    supervisor
+        .dispose_session(&ingress.session_key().durable_id())
+        .await
+        .unwrap();
+    driver
+        .deny_bind
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let before = registry.0.lock().unwrap().session_lookups;
+
+    let closed = tokio::time::timeout(Duration::from_secs(1), deferred.wait())
+        .await
+        .expect("closure must not wait on an obsolete ordinary turn")
+        .unwrap_err();
+    assert_eq!(closed.response(), &GoalResponse::Stale);
+    assert_eq!(registry.0.lock().unwrap().session_lookups, before);
+    drop(ordinary);
+}
+
+#[tokio::test]
 async fn ready_abandon_reason_is_preserved_after_boundary_acquisition() {
     let (_, _, registry, _, ordinary, deferred) = queued_pause_fixture().await;
     let deferred =
