@@ -1332,7 +1332,7 @@ impl GoalTaskRegistry for SqliteTaskStore {
             // after compatibility normalization. A terminal predecessor is
             // still an audit record for its exact durable principal, so only
             // that principal may replace it.
-            if current.principal_id.is_some() && current.principal_id != task.principal_id {
+            if current.principal_id != task.principal_id {
                 return Ok(GoalTransitionResult::Stale);
             }
             let settled = tx
@@ -1598,7 +1598,8 @@ impl GoalTaskRegistry for SqliteTaskStore {
             "UPDATE goal_tasks
                 SET pending_tool_batch_id = ?4, pending_tool_epoch = ?3
               WHERE task_id = ?1
-                AND pending_tool_batch_id IS NULL AND pending_tool_epoch IS NULL
+                AND ((pending_tool_batch_id IS NULL AND pending_tool_epoch IS NULL)
+                     OR (pending_tool_batch_id = ?4 AND pending_tool_epoch = ?3))
                 AND accounting_state = 'complete'
                 AND EXISTS (
                     SELECT 1 FROM tasks

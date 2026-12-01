@@ -82,7 +82,7 @@ pub async fn admit_goal_tool_batch(executable_call_count: usize) -> Result<Optio
     let Some(pairing) = GOAL_TOOL_PAIRING.try_with(Clone::clone).ok() else {
         return Ok(None);
     };
-    let nested = {
+    let nested_batch_id = {
         let mut active = pairing.active.lock();
         if let Some(active) = active.as_mut() {
             ensure!(
@@ -90,12 +90,42 @@ pub async fn admit_goal_tool_batch(executable_call_count: usize) -> Result<Optio
                 "Goal tool batch admitted while its prior history pairing settles"
             );
             active.open_batches += 1;
-            true
+            Some(active.batch_id.clone())
         } else {
-            false
+            None
         }
     };
-    if nested {
+    if let Some(batch_id) = nested_batch_id {
+        // A marker spans the parent turn, not just one tool round. Recheck
+        // the same marker against the running epoch before every later batch.
+        let admission = pairing
+            .registry
+            .admit_pending_tool_batch(
+                pairing.scope.task_id(),
+                pairing.scope.session_id(),
+                pairing.scope.execution_epoch(),
+                &batch_id,
+            )
+            .await;
+        if !matches!(admission, Ok(GoalTransitionResult::Applied)) {
+            let mut active = pairing.active.lock();
+            let active_batch = active
+                .as_mut()
+                .context("Goal tool batch lost its active marker")?;
+            ensure!(
+                active_batch.batch_id == batch_id && active_batch.open_batches > 0,
+                "Goal tool batch changed while rechecking its fence"
+            );
+            active_batch.open_batches -= 1;
+            return match admission.context("recheck Goal tool batch fence")? {
+                GoalTransitionResult::Stale | GoalTransitionResult::Missing => {
+                    Err(anyhow::Error::new(
+                        crate::accounting::GoalOperationFenced::TOOL_BATCH_FENCE_LOST,
+                    ))
+                }
+                GoalTransitionResult::Applied => unreachable!(),
+            };
+        }
         return Ok(Some(GoalToolBatch {
             pairing,
             settled: false,
@@ -436,7 +466,12 @@ mod tests {
                 (task, session, epoch),
                 ("fixture-task", "fixture-session", 1)
             );
-            assert!(self.admitted_batch.lock().replace(batch.into()).is_none());
+            let mut admitted = self.admitted_batch.lock();
+            if let Some(existing) = admitted.as_deref() {
+                assert_eq!(existing, batch);
+            } else {
+                *admitted = Some(batch.into());
+            }
             Ok(GoalTransitionResult::Applied)
         }
 
