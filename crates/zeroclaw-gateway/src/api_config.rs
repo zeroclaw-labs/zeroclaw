@@ -6172,6 +6172,69 @@ model = "effective-before"
         assert_eq!(obj.get("populated"), Some(&serde_json::Value::Bool(true)));
     }
 
+    #[tokio::test]
+    async fn openrouter_balance_settings_are_editable_without_reading_the_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.providers = toml::from_str(
+            r#"
+[connections."router.prod"]
+kind = "openrouter"
+auth = { mode = "api_key", api_key = "test-inference-credential" }
+extra = { management_api_key = "test-management-credential", credit_balance_enabled = false }
+[models."chat.primary"]
+capability = "chat"
+provider = "router.prod"
+model = "openai/gpt-4o-mini"
+"#,
+        )
+        .unwrap();
+        config.save().await.unwrap();
+        let state = test_state(config);
+        for enabled in [true, false] {
+            let (status, expected) =
+                response_json(handle_registry_get(State(state.clone())).await).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                expected["connections"]["router.prod"]["extra"]["management_api_key"],
+                zeroclaw_config::traits::MASKED_SECRET
+            );
+            assert!(!expected.to_string().contains("test-management-credential"));
+            let mut registry = expected.clone();
+            registry["connections"]["router.prod"]["extra"]["credit_balance_enabled"] =
+                enabled.into();
+            let response = handle_registry_put(
+                State(state.clone()),
+                None,
+                Json(zeroclaw_config::provider_registry::editor::RegistryEdit {
+                    expected,
+                    registry,
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let saved = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+            assert!(!saved.contains("test-management-credential"));
+            let saved: toml::Value = toml::from_str(&saved).unwrap();
+            assert_eq!(
+                saved["providers"]["connections"]["router.prod"]["extra"]["credit_balance_enabled"]
+                    .as_bool(),
+                Some(enabled)
+            );
+            let current = state.config.read();
+            let zeroclaw_config::provider_registry::ProviderConnection::OpenRouter(connection) =
+                &current.providers.connections["router.prod"]
+            else {
+                panic!("OpenRouter connection")
+            };
+            assert_eq!(
+                connection.extra.management_api_key.as_deref(),
+                Some("test-management-credential")
+            );
+            assert_eq!(connection.extra.credit_balance_enabled, enabled);
+        }
+    }
+
     #[test]
     fn gateway_paired_tokens_is_gateway_managed() {
         // The `Configurable` derive emits prop-field names in the field's
