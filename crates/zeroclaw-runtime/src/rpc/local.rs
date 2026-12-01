@@ -204,8 +204,12 @@ type ClientStream = tokio::net::UnixStream;
 #[cfg(windows)]
 type ClientStream = tokio::net::windows::named_pipe::NamedPipeClient;
 
+/// Decides whether the server on a stream may be sent a credential. An error
+/// is "could not tell", which the caller treats as no. Production passes
+/// [`server_runs_as_this_user`]; a test passes its own to reach the refusal.
+type TrustCheck = fn(&ClientStream) -> std::io::Result<bool>;
+
 /// Whether the process serving `stream` runs as the user of this process.
-/// An error is "could not tell", which the caller treats as no.
 #[cfg(unix)]
 fn server_runs_as_this_user(stream: &ClientStream) -> std::io::Result<bool> {
     // SAFETY: `geteuid` is a parameter-free process query with no pointer
@@ -449,6 +453,7 @@ fn initialize_params(credential: Option<&OperatorCredential>) -> serde_json::Val
 async fn connect_initialized(
     path: &std::path::Path,
     credential: Option<&OperatorCredential>,
+    trusted: TrustCheck,
 ) -> std::result::Result<BufReader<ClientStream>, LocalRpcCallError> {
     let stream = connect_client(path)
         .await
@@ -460,7 +465,7 @@ async fn connect_initialized(
     // name is predictable and, until the daemon holds it, anyone can create
     // it: without this a local process could answer the first handshake with
     // AUTH_REQUIRED and collect the token the retry then sends.
-    if credential.is_some() && !server_runs_as_this_user(&stream).unwrap_or(false) {
+    if credential.is_some() && !trusted(&stream).unwrap_or(false) {
         return Err(LocalRpcCallError::UntrustedServer {
             path: path.to_path_buf(),
         });
@@ -505,14 +510,33 @@ pub async fn call_local(
     method: &str,
     params: serde_json::Value,
 ) -> std::result::Result<serde_json::Value, LocalRpcCallError> {
-    let path = socket_path(config);
-    let mut stream = match connect_initialized(&path, None).await {
+    call_endpoint(
+        &socket_path(config),
+        method,
+        params,
+        OperatorCredential::from_env(),
+        server_runs_as_this_user,
+    )
+    .await
+}
+
+/// [`call_local`] against an endpoint, with the credential and the trust
+/// check given. The credential is used only after a credential-less handshake
+/// was refused with AUTH_REQUIRED, and only if `trusted` accepts the server.
+async fn call_endpoint(
+    path: &std::path::Path,
+    method: &str,
+    params: serde_json::Value,
+    credential: Option<OperatorCredential>,
+    trusted: TrustCheck,
+) -> std::result::Result<serde_json::Value, LocalRpcCallError> {
+    let mut stream = match connect_initialized(path, None, trusted).await {
         Ok(stream) => stream,
         Err(refused @ LocalRpcCallError::Remote { code, .. })
             if code == i64::from(zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED) =>
         {
-            match OperatorCredential::from_env() {
-                Some(credential) => connect_initialized(&path, Some(&credential)).await?,
+            match credential {
+                Some(credential) => connect_initialized(path, Some(&credential), trusted).await?,
                 None => return Err(refused),
             }
         }
@@ -1511,6 +1535,192 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod credential_flow {
+        use super::super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        /// A daemon that refuses the credential-less handshake (or admits it,
+        /// when `admits_without_token`) and records whether any handshake ever
+        /// carried an `auth_token`.
+        fn serve_fake_daemon(
+            admits_without_token: bool,
+        ) -> (tempfile::TempDir, std::path::PathBuf, Arc<AtomicBool>) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("d.sock");
+            let listener = tokio::net::UnixListener::bind(&path).unwrap();
+            let saw_token = Arc::new(AtomicBool::new(false));
+            let seen = Arc::clone(&saw_token);
+            zeroclaw_spawn::spawn!(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let mut reader = tokio::io::BufReader::new(stream);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let request: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                        let has_token = request["params"].get("auth_token").is_some();
+                        if has_token {
+                            seen.store(true, Ordering::SeqCst);
+                        }
+                        let response = if request["method"] == "initialize"
+                            && !has_token
+                            && !admits_without_token
+                        {
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": request["id"],
+                                "error": {
+                                    "code": zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED,
+                                    "message": "a local roster is configured",
+                                },
+                            })
+                        } else if request["method"] == "initialize" {
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": request["id"],
+                                "result": {"server_version": env!("CARGO_PKG_VERSION")},
+                            })
+                        } else {
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": request["id"],
+                                "result": {"ok": true},
+                            })
+                        };
+                        let mut encoded = serde_json::to_vec(&response).unwrap();
+                        encoded.push(b'\n');
+                        if reader.get_mut().write_all(&encoded).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            (dir, path, saw_token)
+        }
+
+        fn credential() -> Option<OperatorCredential> {
+            OperatorCredential::from_values(Some("zc_secret".into()), None)
+        }
+
+        fn trust(_: &ClientStream) -> std::io::Result<bool> {
+            Ok(true)
+        }
+
+        fn distrust(_: &ClientStream) -> std::io::Result<bool> {
+            Ok(false)
+        }
+
+        fn cannot_tell(_: &ClientStream) -> std::io::Result<bool> {
+            Err(std::io::Error::other("could not identify the server"))
+        }
+
+        /// Control: a trusted server that refused the first handshake gets the
+        /// token on the second, and the request goes through once.
+        #[tokio::test]
+        async fn a_trusted_server_that_refused_the_first_handshake_receives_the_token() {
+            let (_dir, path, saw_token) = serve_fake_daemon(false);
+            let result = call_endpoint(
+                &path,
+                "estop/status",
+                serde_json::json!({}),
+                credential(),
+                trust,
+            )
+            .await
+            .expect("the retry with the token is admitted");
+            assert_eq!(result["ok"], true);
+            assert!(saw_token.load(Ordering::SeqCst));
+        }
+
+        /// The negative path: a server that does not run as this user answers
+        /// AUTH_REQUIRED, and the token is never sent to it.
+        #[tokio::test]
+        async fn a_server_that_is_not_this_users_never_receives_the_token() {
+            let (_dir, path, saw_token) = serve_fake_daemon(false);
+            let error = call_endpoint(
+                &path,
+                "estop/status",
+                serde_json::json!({}),
+                credential(),
+                distrust,
+            )
+            .await
+            .expect_err("an untrusted server is refused");
+            assert!(
+                matches!(error, LocalRpcCallError::UntrustedServer { .. }),
+                "{error:?}"
+            );
+            assert!(
+                !saw_token.load(Ordering::SeqCst),
+                "the credential reached an untrusted server"
+            );
+        }
+
+        /// When the server cannot be identified the answer is the same: no token.
+        #[tokio::test]
+        async fn a_server_that_cannot_be_identified_never_receives_the_token() {
+            let (_dir, path, saw_token) = serve_fake_daemon(false);
+            let error = call_endpoint(
+                &path,
+                "estop/status",
+                serde_json::json!({}),
+                credential(),
+                cannot_tell,
+            )
+            .await
+            .expect_err("an unidentified server is refused");
+            assert!(
+                matches!(error, LocalRpcCallError::UntrustedServer { .. }),
+                "{error:?}"
+            );
+            assert!(!saw_token.load(Ordering::SeqCst));
+        }
+
+        /// The token is not sent first: a server that admits the credential-less
+        /// handshake never sees it, even from a trusted client with one exported.
+        #[tokio::test]
+        async fn the_token_is_not_sent_when_the_first_handshake_is_admitted() {
+            let (_dir, path, saw_token) = serve_fake_daemon(true);
+            call_endpoint(
+                &path,
+                "estop/status",
+                serde_json::json!({}),
+                credential(),
+                trust,
+            )
+            .await
+            .expect("admitted without a credential");
+            assert!(
+                !saw_token.load(Ordering::SeqCst),
+                "an admitted connection must not be sent the exported token"
+            );
+        }
+
+        /// Without an exported credential the refusal is returned as it is.
+        #[tokio::test]
+        async fn a_refusal_without_an_exported_credential_is_returned() {
+            let (_dir, path, saw_token) = serve_fake_daemon(false);
+            let error = call_endpoint(&path, "estop/status", serde_json::json!({}), None, trust)
+                .await
+                .expect_err("refused");
+            assert!(
+                matches!(
+                    error,
+                    LocalRpcCallError::Remote { code, .. }
+                        if code == i64::from(zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED)
+                ),
+                "{error:?}"
+            );
+            assert!(!saw_token.load(Ordering::SeqCst));
+        }
+    }
+
     /// A server in this very process runs as this user. The negative case
     /// (another user's server) cannot be built without a second account; the
     /// Windows verification job exercises the positive path on a real pipe.

@@ -3425,6 +3425,47 @@ mod tests {
         server.abort();
     }
 
+    /// The public entry point that runs a model turn asks the stop itself.
+    #[tokio::test]
+    async fn run_agent_job_with_capabilities_is_refused_by_the_stop() {
+        use crate::composition::test_support::{
+            NoTools, RecordingMemory, RecordingProviders, recording_capabilities,
+        };
+
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp).await;
+        let mut job = test_job("");
+        job.job_type = JobType::Agent;
+        job.prompt = Some("Say hello".into());
+        let security = test_security(&config);
+        let providers = Arc::new(RecordingProviders::default());
+        let capabilities = recording_capabilities(
+            Arc::clone(&providers),
+            Arc::new(RecordingMemory::default()),
+            Arc::new(NoTools),
+        );
+
+        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(DenyWorkGate);
+        let (success, output) = zeroclaw_api::dispatch_gate::with_scoped_gate(
+            gate,
+            Box::pin(run_agent_job_with_capabilities(
+                &config,
+                &capabilities,
+                &security,
+                TEST_AGENT,
+                &job,
+            )),
+        )
+        .await;
+
+        assert!(!success, "{output}");
+        assert!(output.contains("scheduled agent job"), "{output}");
+        assert!(
+            providers.seen.lock().is_empty(),
+            "a refused job must not reach the provider"
+        );
+    }
+
     #[tokio::test]
     async fn run_agent_job_serves_the_job_from_supplied_capabilities() {
         use crate::composition::test_support::{
