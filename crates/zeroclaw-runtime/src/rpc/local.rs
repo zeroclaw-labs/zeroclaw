@@ -1337,8 +1337,9 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn goal_ack_failure_delete_withdraws_notice_local_ipc() {
-        exercise_failed_predecessor_local_ipc(None, Some(AckFailureCase::Delete), None).await;
+    async fn goal_ack_failure_delete_retries_after_notice_local_ipc() {
+        exercise_failed_predecessor_local_ipc(None, Some(AckFailureCase::DeleteAfterNotice), None)
+            .await;
     }
 
     #[cfg(unix)]
@@ -1456,7 +1457,7 @@ mod tests {
             tui_id: Some(OWNER.into()),
             tui_sig: None,
             env: Default::default(),
-            client_capabilities: None,
+            client_capabilities: Some(serde_json::json!({ "goalStreamOwnership": {} })),
             auth_token: None,
             auth_provider: None,
         };
@@ -1637,7 +1638,7 @@ mod tests {
             tui_id: Some(OWNER.into()),
             tui_sig: None,
             env: Default::default(),
-            client_capabilities: None,
+            client_capabilities: Some(serde_json::json!({ "goalStreamOwnership": {} })),
             auth_token: None,
             auth_provider: None,
         };
@@ -2518,7 +2519,7 @@ mod tests {
                 tui_id: Some(OWNER.into()),
                 tui_sig: None,
                 env: Default::default(),
-                client_capabilities: None,
+                client_capabilities: Some(serde_json::json!({ "goalStreamOwnership": {} })),
                 auth_token: None,
                 auth_provider: None,
             };

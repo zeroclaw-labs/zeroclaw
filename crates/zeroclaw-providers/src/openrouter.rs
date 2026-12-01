@@ -1435,7 +1435,7 @@ mod tests {
         let _server = scopeguard::guard(server, |server| server.abort());
         let provider = OpenRouterModelProvider::builder("fixture")
             .credential(Some("synthetic-key"))
-            .streaming_base_url(&url)
+            .test_base_url(&url)
             .build();
         let dispatch = ProviderDispatch::new(Arc::new(provider));
         let messages = [ChatMessage::user("hello")];
