@@ -86,6 +86,8 @@ pub struct AgentBuildContext<'a> {
     pub execution_capability: Option<AgentExecutionCapability>,
     pub model_overrides: ModelOverrides<'a>,
     pub capabilities: Option<crate::composition::BoundCapabilities>,
+    /// Prepared session memory, shared with the entry point's consolidation task.
+    pub session_memory: Option<Arc<dyn Memory>>,
 }
 
 impl Default for AgentBuildContext<'_> {
@@ -107,6 +109,7 @@ impl Default for AgentBuildContext<'_> {
             execution_capability: None,
             model_overrides: ModelOverrides::default(),
             capabilities: None,
+            session_memory: None,
         }
     }
 }
@@ -3302,6 +3305,7 @@ impl Agent {
             execution_capability,
             model_overrides,
             capabilities: supplied_capabilities,
+            session_memory,
         } = context;
         let provider_override = model_overrides.provider.map(str::to_owned);
         let model_override = model_overrides.model.map(str::to_owned);
@@ -3341,6 +3345,7 @@ impl Agent {
                     execution_capability,
                     canvas_store,
                     capabilities: supplied_capabilities,
+                    session_memory,
                     model_overrides: ModelOverrides {
                         provider: provider_override.as_deref(),
                         model: model_override.as_deref(),
@@ -3412,6 +3417,7 @@ impl Agent {
             execution_capability,
             model_overrides,
             capabilities: supplied_capabilities,
+            session_memory,
         } = context;
         let agent_cfg = config
             .agent(agent_alias)
@@ -3496,7 +3502,10 @@ impl Agent {
             policy
         });
 
-        let memory: Arc<dyn Memory> = capabilities.agent_memory(config, agent_alias).await?;
+        let memory = match session_memory {
+            Some(memory) => memory,
+            None => capabilities.agent_memory(config, agent_alias).await?,
+        };
         let tool_config = Arc::new(config.clone());
         let tool_request = crate::composition::ToolRequest {
             config: &tool_config,
