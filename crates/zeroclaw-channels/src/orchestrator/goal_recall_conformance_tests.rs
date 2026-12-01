@@ -168,6 +168,7 @@ async fn scenario(test_name: &str, recalled: bool) {
     slot.live_pricing = false;
     let agent_config = AliasedAgentConfig {
         enabled: true,
+        channels: vec!["matrix.goal-test".into()],
         model_provider: "openai.goal-test".into(),
         ..Default::default()
     };

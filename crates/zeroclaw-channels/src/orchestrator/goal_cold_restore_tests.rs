@@ -30,7 +30,7 @@ const P3_PHASE_ONE: &str = "graceful-shutdown-phase-one";
 const P3_PHASE_TWO: &str = "graceful-shutdown-phase-two";
 const P3_SNAPSHOT: &str = "p3-daemon-restart-snapshot.json";
 const P3_PROVIDER_HELD: &str = "p3-provider-held";
-const P3_SIGNAL_PROCESSED: &str = "p3-signal-processed";
+const P3_RESTART_FENCED: &str = "p3-restart-fenced";
 const P3_STILL_HELD: &str = "p3-responder-still-held";
 const P3_RELEASE: &str = "p3-release-response";
 const P3_RESPONSE_RETURNED: &str = "p3-response-returned";
@@ -112,6 +112,7 @@ async fn cold_phase_fixture(
     slot.live_pricing = false;
     let agent_config = AliasedAgentConfig {
         enabled: true,
+        channels: vec!["matrix.goal-test".into()],
         model_provider: "openai.goal-test".into(),
         ..Default::default()
     };
@@ -525,6 +526,7 @@ async fn cold_scenario_inner(
     slot.live_pricing = false;
     let mut agent_config = AliasedAgentConfig {
         enabled: true,
+        channels: vec!["matrix.goal-test".into()],
         model_provider: "openai.goal-test".into(),
         ..Default::default()
     };
@@ -1318,11 +1320,13 @@ async fn graceful_shutdown_phase_one(data_dir: &Path, mock_uri: &str) {
     )
     .await;
     wait_for_marker(data_dir, P3_PROVIDER_HELD).await;
-    let task_id = tokio::time::timeout(Duration::from_secs(15), async {
+    let (task_id, epoch, call_id) = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let (task, goal) = current_goal(&fixture).await;
-            if goal.pending_call_id.is_some() && goal.pending_call_epoch.is_some() {
-                break task.id;
+            if let Some(call_id) = goal.pending_call_id {
+                assert_eq!(task.status, TaskStatus::Running);
+                assert_eq!(goal.pending_call_epoch, Some(task.execution_epoch));
+                break (task.id, task.execution_epoch, call_id);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1335,23 +1339,26 @@ async fn graceful_shutdown_phase_one(data_dir: &Path, mock_uri: &str) {
         .await
         .unwrap();
     assert!(signal.success());
+    // The daemon fences the exact Goal before awaiting its admitted operation.
+    // The shutdown health update follows the drain, so it cannot gate release.
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let snapshot = zeroclaw_runtime::health::snapshot();
-            if snapshot
-                .components
-                .get("daemon")
-                .and_then(|component| component.last_error.as_deref())
-                == Some("shutdown requested")
+            let (task, goal) = current_goal(&fixture).await;
+            assert_eq!(task.id, task_id);
+            if task.status == TaskStatus::Paused
+                && goal.pause_reason == Some(GoalPauseReason::DaemonRestart)
             {
+                assert_eq!(task.execution_epoch, epoch + 1);
+                assert_eq!(goal.pending_call_id.as_deref(), Some(call_id.as_str()));
+                assert_eq!(goal.pending_call_epoch, Some(epoch));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("daemon must publish the processed shutdown signal");
-    write_marker(data_dir, P3_SIGNAL_PROCESSED);
+    .expect("daemon must durably fence the Goal while the provider response is held");
+    write_marker(data_dir, P3_RESTART_FENCED);
     wait_for_marker(data_dir, P3_STILL_HELD).await;
     let finished_while_held = fixture.daemon.is_finished();
     write_marker(data_dir, P3_RELEASE);
@@ -1466,10 +1473,10 @@ async fn matrix_goal_graceful_shutdown_drains_admitted_parent_then_restart_keeps
         .await;
     let release = ReleaseResponseOnDrop(marker(tmp.path(), P3_RELEASE));
     isolated_phase(TEST, P3_PHASE_ONE, tmp.path(), &server.uri(), async {
-        wait_for_marker(tmp.path(), P3_SIGNAL_PROCESSED).await;
+        wait_for_marker(tmp.path(), P3_RESTART_FENCED).await;
         assert!(
             !marker(tmp.path(), P3_RESPONSE_RETURNED).exists(),
-            "provider response escaped before shutdown processing was observed"
+            "provider response escaped before the restart fence was observed"
         );
         write_marker(tmp.path(), P3_STILL_HELD);
         wait_for_marker(tmp.path(), P3_RELEASE).await;

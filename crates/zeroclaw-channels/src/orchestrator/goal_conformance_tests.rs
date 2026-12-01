@@ -410,6 +410,7 @@ async fn scenario(test_name: &str, mode: MatrixStreamMode, scenario: SessionScen
     slot.live_pricing = false;
     let agent_config = AliasedAgentConfig {
         enabled: true,
+        channels: vec!["matrix.goal-test".into()],
         model_provider: "openai.goal-test".into(),
         ..Default::default()
     };
@@ -677,8 +678,23 @@ async fn assert_turn_delivery(
 ) {
     let events = channel.events.lock().await;
     let admitted = zeroclaw_runtime::i18n::get_required_cli_string(admission);
-    assert_eq!(events[0].0, DeliveryKind::Message);
-    assert!(events[0].1.contains(&admitted), "{events:?}");
+    let queued_resume = zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-queued-resume");
+    let queue_notices = events
+        .iter()
+        .enumerate()
+        .filter(|(_, (kind, text))| *kind == DeliveryKind::Message && text == &queued_resume)
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let admission_index = match queue_notices.as_slice() {
+        [] => 0,
+        [0] if admission == "goal-mode-resumed" => 1,
+        _ => panic!("unexpected queued resume notice: {events:?}"),
+    };
+    assert!(
+        matches!(events.get(admission_index), Some((DeliveryKind::Message, text))
+            if text.lines().next() == Some(admitted.as_str())),
+        "{events:?}"
+    );
     let final_index = events
         .iter()
         .position(|(kind, text)| *kind == DeliveryKind::Final && text == candidate)
@@ -695,7 +711,10 @@ async fn assert_turn_delivery(
         .iter()
         .position(|(kind, text)| *kind == DeliveryKind::Message && text == &notice)
         .unwrap();
-    assert!(final_index < notice_index, "{events:?}");
+    assert!(
+        admission_index < final_index && final_index < notice_index,
+        "{events:?}"
+    );
     if mode == MatrixStreamMode::Off {
         assert!(
             events
@@ -707,7 +726,10 @@ async fn assert_turn_delivery(
             .iter()
             .position(|(kind, _)| *kind == DeliveryKind::Draft)
             .unwrap();
-        assert!(draft_index > 0 && draft_index < final_index, "{events:?}");
+        assert!(
+            admission_index < draft_index && draft_index < final_index,
+            "{events:?}"
+        );
         assert!(
             events
                 .iter()
@@ -879,6 +901,7 @@ async fn matrix_goal_parent_turn_reports_agent_end_usage_like_ordinary() {
     }
     let agent_config = AliasedAgentConfig {
         enabled: true,
+        channels: vec!["matrix.goal-test".into()],
         model_provider: "openai.goal-test".into(),
         ..Default::default()
     };
@@ -1107,6 +1130,7 @@ async fn matrix_goal_cost_budget_case(case: MatrixCostBudgetCase) {
     }
     let agent_config = AliasedAgentConfig {
         enabled: true,
+        channels: vec!["matrix.goal-test".into()],
         model_provider: "openai.goal-test".into(),
         ..Default::default()
     };

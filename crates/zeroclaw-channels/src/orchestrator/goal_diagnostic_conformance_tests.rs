@@ -92,6 +92,7 @@ async fn matrix_goal_diagnostics_guard_single_message() {
     slot.live_pricing = false;
     let agent_config = AliasedAgentConfig {
         enabled: true,
+        channels: vec!["matrix.goal-test".into()],
         model_provider: "openai.goal-test".into(),
         ..Default::default()
     };
