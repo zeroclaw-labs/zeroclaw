@@ -624,7 +624,7 @@ impl Peer {
                         "protocol_version": 1,
                         "tui_id": tui_id,
                         "tui_sig": ctx.tui_registry.sign(tui_id),
-                        "clientCapabilities": { "replyOccurrence": {} },
+                        "clientCapabilities": { "replyOccurrence": {}, "goalStreamOwnership": {} },
                     }),
                     1,
                 )
@@ -1049,6 +1049,36 @@ async fn goal_parent_occurrence_follows_negotiated_delivery_and_saved_row() {
         case.a.notice(true).await;
         case.finish(QUESTION).await;
     }
+}
+
+#[tokio::test]
+async fn goal_legacy_reader_cannot_displace_live_owner_after_full_history() {
+    let mut case = HistoryCase::new(NativeBurstMode::SplitFinal).await;
+    // Re-register B with the same TUI identity but only the older, unrelated
+    // reply-id capability. It can resume and read the transcript normally.
+    case.b
+        .result(
+            Method::Initialize,
+            json!({
+                "protocol_version":1, "tui_id": REATTACH_OWNER,
+                "tui_sig": case.ctx.tui_registry.sign(REATTACH_OWNER),
+                "clientCapabilities": {"replyOccurrence": {}},
+            }),
+            1,
+        )
+        .await;
+    case.offer().await;
+    let read = case.b.start_history();
+    case.b.history(None).await;
+    join_history(read).await;
+    case.goal.parent.turn.release.notify_one();
+    case.a.original_candidate(QUESTION).await;
+    case.verifier_started().await;
+    case.goal.verifier.turn.release.notify_one();
+    case.a.notice(true).await;
+    // The very next frame must be this response, not any part of the Goal.
+    case.b.result(Method::Status, json!({}), 7).await;
+    case.finish(QUESTION).await;
 }
 
 #[tokio::test]
