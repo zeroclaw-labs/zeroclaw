@@ -14642,6 +14642,16 @@ async fn handle_estop_command(
                 &[("path", &path.display().to_string())],
                 ""
             )),
+            // The server answered but could not be identified: nothing secret
+            // was sent to it either.
+            Err(LocalRpcCallError::ServerNotIdentified { path, source }) => bail!(ta(
+                "cli-estop-server-unidentified",
+                &[
+                    ("path", &path.display().to_string()),
+                    ("error", &source.to_string())
+                ],
+                ""
+            )),
             // The versions differ: only `initialize` was sent, so the request
             // did not reach the daemon and the state did not change.
             Err(LocalRpcCallError::VersionMismatch { daemon, cli }) => bail!(ta(
@@ -20660,6 +20670,7 @@ mod tests {
             "cli-estop-version-mismatch",
             "cli-estop-auth-required",
             "cli-estop-server-untrusted",
+            "cli-estop-server-unidentified",
             "cli-estop-disabled",
             "cli-estop-kill-all",
             "cli-estop-revision",
