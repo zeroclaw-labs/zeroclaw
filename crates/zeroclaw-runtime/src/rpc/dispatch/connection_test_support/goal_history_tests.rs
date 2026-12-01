@@ -1054,6 +1054,12 @@ async fn goal_parent_occurrence_follows_negotiated_delivery_and_saved_row() {
 #[tokio::test]
 async fn goal_legacy_reader_cannot_displace_live_owner_after_full_history() {
     let mut case = HistoryCase::new(NativeBurstMode::SplitFinal).await;
+    let (approval_waiting, allow_approval_wait) = case
+        .ctx
+        .sessions
+        .set_test_effect_pause("approval-agent-wait");
+    let (approval_installing, allow_approval_install) =
+        case.ctx.sessions.set_test_effect_pause("approval-install");
     // Re-register B with the same TUI identity but only the older, unrelated
     // reply-id capability. It can resume and read the transcript normally.
     case.b
@@ -1068,12 +1074,66 @@ async fn goal_legacy_reader_cannot_displace_live_owner_after_full_history() {
         )
         .await;
     case.offer().await;
+    arrived(&approval_waiting, "legacy approval rebind").await;
     let read = case.b.start_history();
     case.b.history(None).await;
     join_history(read).await;
     case.goal.parent.turn.release.notify_one();
+    allow_approval_wait.notify_one();
     case.a.original_candidate(QUESTION).await;
+    arrived(&approval_installing, "legacy approval installation").await;
+    allow_approval_install.notify_one();
     case.verifier_started().await;
+    let agent = case.ctx.sessions.get_agent(REATTACH_SID).await.unwrap();
+    let channel = tokio::time::timeout(Duration::from_secs(5), agent.lock())
+        .await
+        .unwrap()
+        .channel_handles()
+        .get_channel("rpc")
+        .expect("the resumed session must have an approval route");
+    let approval = zeroclaw_spawn::spawn!(async move {
+        channel
+            .request_approval_attributed(
+                "",
+                &zeroclaw_api::channel::ChannelApprovalRequest {
+                    tool_name: "synthetic-approval-fixture".into(),
+                    arguments_summary: "No operation will execute.".into(),
+                    raw_arguments: None,
+                    position: None,
+                },
+            )
+            .await
+    });
+    let frame = case.b.next_frame().await;
+    assert_eq!(frame["method"], "session/update", "{frame}");
+    assert_eq!(frame["params"]["type"], "approval_request", "{frame}");
+    assert_eq!(frame["params"]["session_id"], REATTACH_SID, "{frame}");
+    assert_eq!(frame["params"]["tool_name"], "synthetic-approval-fixture");
+    let request_id = frame["params"]["request_id"].as_str().unwrap();
+    let response = case
+        .b
+        .result(
+            Method::SessionApprove,
+            json!({"session_id": REATTACH_SID, "request_id": request_id, "decision": "reject"}),
+            8,
+        )
+        .await;
+    assert_eq!(response["request_id"], request_id);
+    assert_eq!(response["acknowledged"], true);
+    let response = tokio::time::timeout(Duration::from_secs(5), approval)
+        .await
+        .expect("the legacy operator's decision must resolve the approval")
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        response.response,
+        zeroclaw_api::channel::ChannelApprovalResponse::Deny
+    );
+    assert_eq!(
+        response.source,
+        zeroclaw_api::channel::ApprovalSource::Operator
+    );
     case.goal.verifier.turn.release.notify_one();
     case.a.notice(true).await;
     // The very next frame must be this response, not any part of the Goal.
