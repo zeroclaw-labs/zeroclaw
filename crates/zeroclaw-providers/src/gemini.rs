@@ -540,9 +540,11 @@ pub struct GeminiBuilder {
 }
 
 impl GeminiBuilder {
-    /// Use the configured output token cap, or the Gemini adapter's default.
+    /// Use a positive output token cap, or the Gemini adapter's default.
     pub fn max_tokens(mut self, max_tokens: Option<u32>) -> Self {
-        self.max_output_tokens = max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+        self.max_output_tokens = max_tokens
+            .filter(|&limit| limit > 0)
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
         self
     }
 
@@ -1993,7 +1995,7 @@ mod tests {
 
     #[test]
     fn generate_content_uses_configured_max_tokens() {
-        for (configured, expected) in [(None, 8192), (Some(1536), 1536)] {
+        for (configured, expected) in [(None, 8192), (Some(0), 8192), (Some(1536), 1536)] {
             let provider = GeminiModelProvider::builder("test")
                 .api_key(Some("test-key"))
                 .max_tokens(configured)
@@ -2021,7 +2023,11 @@ mod tests {
                     .unwrap();
                 let payload = request.body().and_then(reqwest::Body::as_bytes).unwrap();
                 let json: serde_json::Value = serde_json::from_slice(payload).unwrap();
-                assert_eq!(json.pointer(pointer).unwrap(), expected);
+                assert_eq!(
+                    json.pointer(pointer).unwrap(),
+                    expected,
+                    "configured {configured:?} at {pointer}"
+                );
             }
         }
     }
