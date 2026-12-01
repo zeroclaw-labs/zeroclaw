@@ -7,7 +7,7 @@ ZeroClaw has exactly one logging surface: the `zeroclaw_log::record!` macro. Eve
 3. The process-wide broadcast channel for live subscribers such as the dashboard's SSE stream.
 4. The asynchronous JSONL writer for `<workspace>/state/runtime-trace.jsonl` (when `[observability] log_persistence` is `"rolling"`, `"full"`, or `"rotating"`).
 
-When configured, the Observer projection, OTLP queue, and broadcast send happen before the persistence enqueue attempt. Those four destinations have different completeness and durability guarantees; sharing one `LogEvent` does not make them interchangeable.
+Ordinary events are offered to the Observer, OTLP and broadcast before persistence. For shared tool-executor events with policy-gated I/O, the writer admits the event and pins its destinations under the reload guard before invoking any sink callbacks. If the writer changed between capture and admission, only metadata is delivered, even for a replacement with the same policy. Verbose terminal formatting never exposes this gated payload. Those four destinations have different completeness and durability guarantees; sharing one `LogEvent` does not make them interchangeable.
 
 ## Read this first: attribution is not attrs
 

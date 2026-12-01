@@ -364,45 +364,6 @@ pub(crate) async fn execute_one_tool(
     .map(|completed| completed.outcome)
 }
 
-// Only the shared executor log uses this rendering. Model-visible output,
-// receipts, UI delivery and the separate OTel span policy are unchanged.
-fn tool_log_attrs(
-    tool: &str,
-    requested: &str,
-    call_id: Option<&str>,
-    payload: impl FnOnce() -> serde_json::Value,
-) -> serde_json::Value {
-    let mut attrs = serde_json::json!({"tool": requested, "tool_call_id": call_id});
-    zeroclaw_log::writer::with_tool_io_capture(tool, |policy| {
-        if requested != tool && policy.is_tool_denylisted(requested) {
-            return;
-        }
-        let serde_json::Value::Object(fields) =
-            super::turn::redact::scrub_credentials_value(payload())
-        else {
-            return;
-        };
-        for (key, value) in fields {
-            let rendered = match &value {
-                serde_json::Value::String(text) => std::borrow::Cow::Borrowed(text.as_str()),
-                other => std::borrow::Cow::Owned(other.to_string()),
-            };
-            if let Some(capture) = zeroclaw_log::capture_tool_output(policy, tool, &rendered) {
-                // Preserve the existing JSON shape unless truncation actually
-                // requires returning an excerpt rather than a structured value.
-                if capture.truncated {
-                    attrs[format!("{key}_truncated")] = true.into();
-                    attrs[format!("{key}_original_bytes")] = capture.original_bytes.into();
-                    attrs[key] = capture.text.into();
-                } else {
-                    attrs[key] = value;
-                }
-            }
-        }
-    });
-    attrs
-}
-
 async fn execute_one_tool_with_provenance(
     call_name: &str,
     call_arguments: serde_json::Value,
@@ -463,18 +424,19 @@ async fn execute_one_tool_with_provenance(
         tool = %call_name,
     );
 
-    // Apply log capture policy to each event before it reaches any log sink.
+    let tool_meta = || ::serde_json::json!({"tool": call_name, "tool_call_id": tool_call_id});
     let _start_guard = tool_span.clone().entered();
     ::zeroclaw_log::record!(
         DEBUG,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Invoke)
             .with_category(::zeroclaw_log::EventCategory::Tool)
-            .with_attrs(tool_log_attrs(tool.name(), call_name, tool_call_id, || {
-                ::serde_json::json!({
-                    "input": call_arguments,
-                })
-            })),
-        format!("tool call: {call_name}")
+            .with_attrs(tool_meta()),
+        format!("tool call: {call_name}"),
+        tool_io = zeroclaw_log::writer::ToolLogPayload::capture(tool.name(), call_name, || {
+            super::turn::redact::scrub_credentials_value(::serde_json::json!({
+                "input": call_arguments,
+            }))
+        })
     );
     drop(_start_guard);
 
@@ -527,18 +489,16 @@ async fn execute_one_tool_with_provenance(
                         .with_category(::zeroclaw_log::EventCategory::Tool)
                         .with_outcome(::zeroclaw_log::EventOutcome::Success)
                         .with_duration(duration.as_millis() as u64)
-                        .with_attrs(tool_log_attrs(
+                        .with_attrs(tool_meta()),
+                        format!("tool result: {call_name}"),
+                        tool_io = zeroclaw_log::writer::ToolLogPayload::capture(
                             tool.name(),
                             call_name,
-                            tool_call_id,
-                            || {
-                                ::serde_json::json!({
-                                    "input": call_arguments,
-                                    "output": r.output,
-                                })
-                            }
-                        )),
-                        format!("tool result: {call_name}")
+                            || super::turn::redact::scrub_credentials_value(::serde_json::json!({
+                                "input": call_arguments,
+                                "output": r.output,
+                            }))
+                        )
                     );
                 } else {
                     ::zeroclaw_log::record!(
@@ -547,19 +507,19 @@ async fn execute_one_tool_with_provenance(
                             .with_category(::zeroclaw_log::EventCategory::Tool)
                             .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                             .with_duration(duration.as_millis() as u64)
-                            .with_attrs(tool_log_attrs(
-                                tool.name(),
-                                call_name,
-                                tool_call_id,
-                                || {
-                                    ::serde_json::json!({
-                                        "input": call_arguments,
-                                        "error": r.error.clone().unwrap_or_default(),
-                                        "output": r.output,
-                                    })
-                                }
-                            )),
-                        format!("tool failed: {call_name}")
+                            .with_attrs(tool_meta()),
+                        format!("tool failed: {call_name}"),
+                        tool_io = zeroclaw_log::writer::ToolLogPayload::capture(
+                            tool.name(),
+                            call_name,
+                            || {
+                                super::turn::redact::scrub_credentials_value(::serde_json::json!({
+                                    "input": call_arguments,
+                                    "error": r.error.clone().unwrap_or_default(),
+                                    "output": r.output,
+                                }))
+                            }
+                        )
                     );
                 }
                 if r.success {
@@ -653,13 +613,16 @@ async fn execute_one_tool_with_provenance(
                         .with_category(::zeroclaw_log::EventCategory::Tool)
                         .with_outcome(::zeroclaw_log::EventOutcome::Failure)
                         .with_duration(duration.as_millis() as u64)
-                        .with_attrs(tool_log_attrs(tool.name(), call_name, tool_call_id, || {
-                            ::serde_json::json!({
-                                "input": call_arguments,
-                                "error": format!("{e:?}"),
-                            })
-                        })),
-                    format!("tool error: {call_name}")
+                        .with_attrs(tool_meta()),
+                    format!("tool error: {call_name}"),
+                    tool_io = zeroclaw_log::writer::ToolLogPayload::capture(
+                        tool.name(),
+                        call_name,
+                        || super::turn::redact::scrub_credentials_value(::serde_json::json!({
+                            "input": call_arguments,
+                            "error": format!("{e:?}"),
+                        }))
+                    )
                 );
                 let reason = format!("Error executing {}: {e}", tool.name());
                 // Same model-visible egress boundary as the
