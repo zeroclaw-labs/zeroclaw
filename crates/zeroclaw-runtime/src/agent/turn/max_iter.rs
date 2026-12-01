@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_api::agent::TurnEvent;
 use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode};
 use zeroclaw_config::schema::{Config, MultimodalConfig, PacingConfig, ResolvedContextLimits};
+use zeroclaw_providers::multimodal::ImagePreparationPolicy;
 use zeroclaw_providers::{ChatMessage, ModelProvider};
 use zeroclaw_tool_call_parser::{strip_think_tags, strip_trailing_terminal_markers};
 
@@ -198,7 +199,7 @@ pub(crate) async fn finish_after_max_iterations(
             // remain in the latest run and receive normal image validation.
             let mut messages = super::vision_route::prepare_messages_for_iteration(
                 &tool_context.request_view(history, *crumb_present).messages,
-                multimodal_config,
+                ImagePreparationPolicy::for_turn(multimodal_config, config),
                 degrade_strip_images,
                 image_cache.as_deref_mut(),
             )
@@ -277,7 +278,7 @@ pub(crate) async fn finish_after_max_iterations(
                     dropped_turns += 1;
                     messages = super::vision_route::prepare_messages_for_iteration(
                         &tool_context.request_view(history, *crumb_present).messages,
-                        multimodal_config,
+                        ImagePreparationPolicy::for_turn(multimodal_config, config),
                         degrade_strip_images,
                         image_cache.as_deref_mut(),
                     )
