@@ -148,7 +148,7 @@ use self::goal_execution::{
 };
 mod goal_control;
 use self::goal_control::{
-    boxed_matrix_goal_command, deliver_prepared_matrix_goal_command, matrix_goal_command_snapshot,
+    deliver_prepared_matrix_goal_command, matrix_goal_command_snapshot,
     prepare_matrix_goal_command, should_drop_channel_message,
 };
 use self::turn_execution::resolved_channel_execution;
@@ -9845,11 +9845,6 @@ async fn process_channel_message_body(
 
     let target_channel = find_channel_for_message(&ctx.channels_by_name, &msg).cloned();
     if should_drop_channel_message(target_channel.as_ref(), &msg) {
-        return;
-    }
-
-    if let Some((history_key, original, parsed)) = goal_snapshot {
-        boxed_matrix_goal_command(Arc::clone(&ctx), history_key, original, parsed).await;
         return;
     }
 

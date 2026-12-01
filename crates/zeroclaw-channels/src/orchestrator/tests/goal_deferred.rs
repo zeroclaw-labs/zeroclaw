@@ -24,9 +24,7 @@ async fn matrix_goal_managed_factory_uses_canonical_settings_and_scope() {
         let provider = Arc::new(GatedProbeModelProvider::default());
         let mut config = matrix_control_test_config();
         config.data_dir = directory.path().to_owned();
-        config.goal.enabled = true;
-        config.goal.verifier.model_provider = "custom.fixture".into();
-        config.providers.models.ensure("custom", "fixture").unwrap();
+        configure_matrix_fixture_verifier(&mut config);
         if validity == "agent-disabled" {
             config.agents.get_mut("test-agent").unwrap().enabled = false;
         } else if validity == "matrix-disabled" {
@@ -4103,12 +4101,16 @@ async fn matrix_goal_and_rpc_pending_controls_are_revoked_by_one_live_disable() 
     let mut config = matrix_control_test_config();
     config.data_dir = directory.path().to_path_buf();
     config.config_path = directory.path().join("config.toml");
-    config.goal.enabled = true;
-    config.goal.verifier.model_provider = "custom.fixture".into();
-    config.providers.models.ensure("custom", "fixture").unwrap();
-    // Keep the fixture's Matrix binding; only the workspace is test-owned.
+    configure_matrix_fixture_verifier(&mut config);
+    // Keep the fixture's Matrix binding and configure a dispatchable test agent.
     let mut agent = config.agents["test-agent"].clone();
     agent.workspace.path = Some(directory.path().to_path_buf());
+    agent.model_provider = "custom.fixture".into();
+    agent.risk_profile = "goal-fixture".into();
+    config
+        .risk_profiles
+        .entry("goal-fixture".into())
+        .or_default();
     config.agents.insert("test-agent".into(), agent.clone());
     config.save().await.unwrap();
     let authority = zeroclaw_runtime::LiveConfigAuthority::new_owned(config.clone()).unwrap();
@@ -4245,6 +4247,7 @@ async fn matrix_goal_and_rpc_pending_controls_are_revoked_by_one_live_disable() 
             "protocol_version": 1,
             "tui_id": RPC_OWNER,
             "tui_sig": tui_sig,
+            "clientCapabilities": { "goalStreamOwnership": {} },
         }),
     )
     .await;
@@ -4518,6 +4521,7 @@ async fn matrix_goal_and_rpc_pending_controls_are_revoked_by_one_live_disable() 
                         SessionGoalUpdate::VerifiedCandidate {
                             session_id,
                             candidate,
+                            ..
                         } if session_id == RPC_SESSION
                             && candidate == "Goal boundary candidate" =>
                         {
@@ -4557,14 +4561,20 @@ async fn matrix_goal_and_rpc_pending_controls_are_revoked_by_one_live_disable() 
                 "the admitted RPC Goal operation's ordinary output must be delivered exactly once"
             );
             assert_eq!(lifecycle.len(), 2);
-            assert!(lifecycle.iter().all(|response| matches!(
-                response,
-                GoalResponseWire::Disabled | GoalResponseWire::Terminal(_)
-            )));
+            assert!(
+                lifecycle.iter().all(|response| matches!(
+                    response,
+                    GoalResponseWire::Disabled
+                        | GoalResponseWire::Terminal(_)
+                        | GoalResponseWire::Stale
+                )),
+                "unexpected post-disable lifecycle responses: {lifecycle:?}"
+            );
 
             let matrix_final = [
                 channel_runtime_cli_string("goal-mode-disabled"),
                 channel_runtime_cli_string("goal-mode-terminal"),
+                channel_runtime_cli_string("goal-mode-stale"),
             ];
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -5559,10 +5569,18 @@ async fn assert_matrix_goal_reset_ingress(case: MatrixGoalResetCase) {
             .unwrap();
             let supervisor = handle
                 .goal_execution_restart()
-                .new_supervisor(Arc::new(
-                    zeroclaw_goal::GoalRuntime::new(registry.clone())
-                        .execution_engine(Arc::new(accounting)),
-                ))
+                .new_supervisor(
+                    Arc::new(
+                        zeroclaw_goal::GoalRuntime::new(registry.clone())
+                            .execution_engine(Arc::new(accounting)),
+                    ),
+                    zeroclaw_goal::GoalHostSettingsSource::new(
+                        context.live_config.clone(),
+                        std::process::id(),
+                        handle.boot_id.clone(),
+                    )
+                    .unwrap(),
+                )
                 .await;
             *slot.lock().await = Some(supervisor);
         } else {
