@@ -115,22 +115,18 @@ impl OpenAiCodexModelProvider {
             "Codex search returned HTTP {}",
             response.status().as_u16()
         );
-        let mut bytes = Vec::new();
+        let mut stream = SearchStream::default();
+        let limit = max_sources.clamp(1, 10);
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(|_| Error::msg("Codex search stream interrupted"))?
         {
-            ensure!(
-                bytes.len().saturating_add(chunk.len()) <= BODY_LIMIT,
-                "Codex search response too large"
-            );
-            bytes.extend_from_slice(&chunk);
+            if let Some(answer) = stream.push(&chunk, limit)? {
+                return Ok(answer);
+            }
         }
-        parse_stream(
-            std::str::from_utf8(&bytes).map_err(|_| Error::msg("Invalid Codex search stream"))?,
-            max_sources.clamp(1, 10),
-        )
+        stream.finish(limit)
     }
 }
 
@@ -158,31 +154,68 @@ fn push_url(urls: &mut Vec<String>, field: &Value, limit: usize) {
     }
 }
 
-fn parse_stream(body: &str, limit: usize) -> Result<SearchAnswer> {
-    let mut done_items = Vec::new();
-    let mut completed = false;
-    // One SSE event may have several data lines; a blank line delimits the event.
-    let mut data = String::new();
-    for line in body.lines().chain(std::iter::once("")) {
-        if !line.is_empty() {
-            if let Some(value) = line.strip_prefix("data:") {
-                data.push_str(value.strip_prefix(' ').unwrap_or(value));
-                data.push('\n');
+/// Split on bytes, not transport chunks, so a split UTF-8 code point or CRLF is harmless.
+#[derive(Default)]
+struct SearchStream {
+    received: usize,
+    line: Vec<u8>,
+    data: String,
+    items: Vec<Value>,
+}
+impl SearchStream {
+    fn push(&mut self, bytes: &[u8], limit: usize) -> Result<Option<SearchAnswer>> {
+        for &byte in bytes {
+            self.received += 1;
+            ensure!(
+                self.received <= BODY_LIMIT,
+                "Codex search response too large"
+            );
+            if byte != b'\n' {
+                self.line.push(byte);
+                continue;
             }
-            continue;
+            if let Some(answer) = self.end_line(limit)? {
+                return Ok(Some(answer));
+            }
         }
-        if data.trim().is_empty() || data.trim() == "[DONE]" {
-            data.clear();
-            continue;
+        Ok(None)
+    }
+    fn finish(mut self, limit: usize) -> Result<SearchAnswer> {
+        // Accept a final complete data record at EOF even without the blank separator.
+        if let Some(answer) = self.end_line(limit)? {
+            return Ok(answer);
+        }
+        self.end_line(limit)?
+            .ok_or_else(|| Error::msg("Codex search response missing completion"))
+    }
+    fn end_line(&mut self, limit: usize) -> Result<Option<SearchAnswer>> {
+        let line = self.line.strip_suffix(b"\r").unwrap_or(&self.line);
+        if !line.is_empty() {
+            if let Some(value) = line.strip_prefix(b"data:") {
+                self.data.push_str(
+                    std::str::from_utf8(value.strip_prefix(b" ").unwrap_or(value))
+                        .map_err(|_| Error::msg("Invalid Codex search stream"))?,
+                );
+                self.data.push('\n');
+            }
+            self.line.clear();
+            return Ok(None);
+        }
+        self.line.clear();
+        let data = self.data.trim();
+        if data == "[DONE]" {
+            bail!("Codex search response missing completion");
+        }
+        if data.is_empty() {
+            self.data.clear();
+            return Ok(None);
         }
         let mut event: Value =
-            serde_json::from_str(&data).map_err(|_| Error::msg("Invalid Codex search event"))?;
-        data.clear();
+            serde_json::from_str(data).map_err(|_| Error::msg("Invalid Codex search event"))?;
+        self.data.clear();
         match event["type"].as_str() {
-            Some("response.output_item.done") if !completed => {
-                done_items.push(event["item"].take())
-            }
-            Some(kind @ ("response.completed" | "response.done")) if !completed => {
+            Some("response.output_item.done") => self.items.push(event["item"].take()),
+            Some(kind @ ("response.completed" | "response.done")) => {
                 ensure!(
                     event["response"]["status"] == "completed"
                         || (kind == "response.completed"
@@ -190,27 +223,24 @@ fn parse_stream(body: &str, limit: usize) -> Result<SearchAnswer> {
                             && event["response"].get("status").is_none()),
                     "Codex search did not complete"
                 );
-                completed = true;
                 if let Some(output) = event["response"]["output"]
                     .as_array_mut()
                     .filter(|x| !x.is_empty())
                 {
-                    done_items = std::mem::take(output);
+                    self.items = std::mem::take(output);
                 }
+                return cited_answer(std::mem::take(&mut self.items), limit).map(Some);
             }
-            Some(
-                "response.failed"
-                | "response.incomplete"
-                | "error"
-                | "response.completed"
-                | "response.done",
-            ) => {
+            Some("response.failed" | "response.incomplete" | "error") => {
                 bail!("Codex search did not complete")
             }
             _ => (),
         }
+        Ok(None)
     }
-    ensure!(completed, "Codex search response missing completion");
+}
+
+fn cited_answer(done_items: Vec<Value>, limit: usize) -> Result<SearchAnswer> {
     let mut searched = false;
     let mut result = SearchAnswer {
         answer: String::new(),
@@ -268,6 +298,15 @@ fn parse_stream(body: &str, limit: usize) -> Result<SearchAnswer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn parse_stream(body: &str, limit: usize) -> Result<SearchAnswer> {
+        let mut stream = SearchStream::default();
+        for part in body.as_bytes().chunks(3) {
+            if let Some(answer) = stream.push(part, limit)? {
+                return Ok(answer);
+            }
+        }
+        stream.finish(limit)
+    }
     fn items() -> Vec<Value> {
         vec![
             json!({"type":"web_search_call","status":"completed","action":{"sources":[{"url":"https://example.org/cited"},{"url":"https://example.org/another"},{"url":"https://example.org/third"}]}}),
@@ -350,9 +389,17 @@ mod tests {
             .collect();
         assert!(parse_stream(&(chunks.clone() + "data: [DONE]\n"), 2).is_err());
         assert!(parse_stream(&(chunks + &end(vec![])), 2).is_ok());
+        // Only the first terminal record controls the result, not EOF or trailing bytes.
         assert!(
             parse_stream(
                 &(end(items()) + "data: {\"type\":\"response.failed\"}\n"),
+                2
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_stream(
+                &("data: {\"type\":\"response.failed\"}\n\n".to_string() + &end(items())),
                 2
             )
             .is_err()
