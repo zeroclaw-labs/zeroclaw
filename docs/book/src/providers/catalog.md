@@ -485,6 +485,13 @@ Voice-oriented AI endpoint. Pair with the `clawdtalk` channel for real-time SIP 
 
 Local inference via KiloCLI.
 
+ZeroClaw starts `kilo` with a limited environment. It forwards `KILO_*`
+variables and standard process settings. Provider keys such as `OPENAI_API_KEY`
+in the ZeroClaw service environment are excluded. If your installation relied
+on an inherited key, run `kilo auth login` as the same OS account that runs
+ZeroClaw and configure the provider in Kilo before upgrading.
+See the [Kilo CLI credential commands](https://kilo.ai/docs/code-with-ai/platforms/cli-reference).
+
 ### Kilo AI Gateway: slot `kilo`
 
 ```toml
