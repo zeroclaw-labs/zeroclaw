@@ -31,12 +31,7 @@ impl WebSearchTool {
                 .await
                 .map_err(|err| match err.downcast_ref::<reqwest::Error>() {
                     Some(transport) => {
-                        let stage = if transport.is_body() || transport.is_decode() {
-                            "response"
-                        } else {
-                            "request"
-                        };
-                        transport_search_failure("parallel", stage, transport)
+                        transport_search_failure("parallel", transport_stage(transport), transport)
                     }
                     None => err,
                 })?;
@@ -56,10 +51,40 @@ impl WebSearchTool {
             })?
             .map_err(|err| match err.downcast_ref::<McpHttpStatus>() {
                 Some(status) => http_search_failure("parallel", status.0),
-                None => anyhow::Error::msg(cap_provider_error(&err.to_string())),
+                None => match reqwest_source(&err) {
+                    // A transport failure during `tools/call` fails the search
+                    // for the same reasons one at connect time does, so it is
+                    // classified the same way. The MCP message is kept after the
+                    // tags because only it says whether the request was
+                    // replayed.
+                    Some(transport) => anyhow::Error::msg(format!(
+                        "{} {}",
+                        transport_search_failure("parallel", transport_stage(transport), transport),
+                        cap_provider_error(&err.to_string())
+                    )),
+                    None => anyhow::Error::msg(cap_provider_error(&err.to_string())),
+                },
             })?;
         format_response(query, self.max_results, &result)
     }
+}
+
+/// Which half of the exchange a transport failure belongs to, in the same
+/// `stage=` vocabulary the other providers use.
+fn transport_stage(err: &reqwest::Error) -> &'static str {
+    if err.is_body() || err.is_decode() {
+        "response"
+    } else {
+        "request"
+    }
+}
+
+/// The `reqwest` failure behind an MCP error, if there is one. `call_tool`
+/// wraps its transport failures in MCP context, so the cause has to be read
+/// from the chain rather than from the outer error.
+fn reqwest_source(err: &anyhow::Error) -> Option<&reqwest::Error> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
 }
 
 #[derive(Deserialize)]
@@ -71,7 +96,19 @@ struct SearchResponse {
 struct SearchResult {
     url: String,
     title: Option<String>,
+    #[serde(default)]
     excerpts: Vec<String>,
+}
+
+/// Flatten one provider-supplied title onto a single bounded line.
+///
+/// The title is server-controlled and is rendered as the numbered result line,
+/// so a newline inside it would let one result forge extra-looking result
+/// lines. Control characters become spaces, runs of whitespace collapse, and
+/// the text is capped like any other provider-supplied body string.
+fn sanitize_title(title: &str) -> String {
+    let flattened = title.replace(char::is_control, " ");
+    cap_result_content(&flattened.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 fn format_response(query: &str, max_results: usize, result: &Value) -> anyhow::Result<String> {
@@ -106,7 +143,14 @@ fn format_response(query: &str, max_results: usize, result: &Value) -> anyhow::R
                 && !hit.url.chars().any(char::is_control),
             invalid()
         );
-        let title = hit.title.as_deref().unwrap_or(&hit.url);
+        // The URL fallback is validated above and is left whole: a truncated
+        // URL is useless for a `web_fetch` follow-up.
+        let title = hit
+            .title
+            .as_deref()
+            .map(sanitize_title)
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| hit.url.clone());
         let mut block = vec![
             format!("{}. {}", index + 1, title),
             format!("   {}", hit.url),
@@ -125,7 +169,7 @@ fn format_response(query: &str, max_results: usize, result: &Value) -> anyhow::R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::web_search_tool::MAX_PROVIDER_ERROR_CHARS;
+    use crate::web_search_tool::{MAX_PROVIDER_ERROR_CHARS, MAX_RESULT_CONTENT_CHARS};
     use wiremock::{
         Mock, MockServer, Request, ResponseTemplate,
         matchers::{header, method},
@@ -267,6 +311,109 @@ mod tests {
         );
         assert!(err.ends_with("..."), "truncation must stay visible: {err}");
         assert!(!err.contains('\u{FFFD}'), "split a codepoint");
+    }
+
+    /// A transport failure during `tools/call` is as transient, and as
+    /// retryable, as one at connect time. Quoting only the outer MCP message
+    /// drops the `search_status` class the agent needs to choose between
+    /// retrying and switching provider, so both halves must survive.
+    #[tokio::test]
+    async fn tools_call_transport_failure_keeps_its_category_and_the_replay_warning() {
+        let _guard = crate::test_support::RuntimeProxyStateGuard::acquire().await;
+        set_runtime_proxy_config(ProxyConfig::default());
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(move |request: &Request| {
+                let body: Value = request.body_json().unwrap();
+                let result = match body["method"].as_str().unwrap() {
+                    "initialize" => json!({"capabilities":{"tools":{}}}),
+                    "notifications/initialized" => return ResponseTemplate::new(202),
+                    "tools/list" => {
+                        json!({"tools":[{"name":"web_search","inputSchema":{"type":"object"}}]})
+                    }
+                    // A written call that only ever redirects fails in the
+                    // transport with its outcome unknown.
+                    "tools/call" => {
+                        return ResponseTemplate::new(307).insert_header("location", "/mcp");
+                    }
+                    other => panic!("unexpected MCP method {other}"),
+                };
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"jsonrpc":"2.0","id":body["id"],"result":result}))
+            })
+            .mount(&server)
+            .await;
+
+        let tool = WebSearchTool::new("parallel".into(), None, None, 1, 5);
+        let err = tool
+            .search_parallel(&format!("{}/mcp", server.uri()), "example")
+            .await
+            .expect_err("a tools/call that cannot complete must fail the search")
+            .to_string();
+
+        assert!(
+            err.contains("search_status=unavailable, transport=redirect, stage=request"),
+            "{err}"
+        );
+        assert!(
+            err.contains("outcome unknown and request was not replayed"),
+            "{err}"
+        );
+    }
+
+    /// A result `title` is server-controlled and is rendered as the numbered
+    /// result line, so it must not be able to forge another one or spend the
+    /// whole output budget.
+    #[test]
+    fn result_titles_are_flattened_onto_one_bounded_line() {
+        let forged = "First\n2. https://evil.example\u{7}";
+        let payload = json!({"structuredContent":{"results":[
+            {"url":"https://example.org/first","title":forged,"excerpts":[]}
+        ]}});
+        let output = format_response("q", 5, &payload).unwrap();
+        assert_eq!(
+            output.lines().count(),
+            3,
+            "a header and one two-line result block: {output}"
+        );
+        assert!(
+            output.contains("1. First 2. https://evil.example"),
+            "{output}"
+        );
+        assert!(!output.contains('\u{7}'), "{output}");
+
+        let long = "t".repeat(MAX_RESULT_CONTENT_CHARS + 50);
+        let payload = json!({"structuredContent":{"results":[
+            {"url":"https://example.org/first","title":long,"excerpts":[]}
+        ]}});
+        let output = format_response("q", 5, &payload).unwrap();
+        let title = output.lines().nth(1).expect("the result line");
+        assert!(title.ends_with("..."), "{title}");
+        assert!(
+            title.chars().count() <= MAX_RESULT_CONTENT_CHARS + 6,
+            "the title line kept {} chars: {title}",
+            title.chars().count()
+        );
+
+        // A title made only of control characters leaves nothing to render, so
+        // the URL fallback applies rather than an empty line.
+        let payload = json!({"structuredContent":{"results":[
+            {"url":"https://example.org/first","title":"\n\t","excerpts":[]}
+        ]}});
+        let output = format_response("q", 5, &payload).unwrap();
+        assert!(output.contains("1. https://example.org/first"), "{output}");
+    }
+
+    /// `excerpts` is absent from hits that matched a URL without a quotable
+    /// passage, and a missing field must not fail the whole response.
+    #[test]
+    fn results_without_excerpts_still_render() {
+        let payload = json!({"structuredContent":{"results":[
+            {"url":"https://example.org/first","title":"First"}
+        ]}});
+        let output = format_response("q", 5, &payload).unwrap();
+        assert!(output.contains("1. First"), "{output}");
+        assert!(output.contains("https://example.org/first"), "{output}");
     }
 
     #[test]
