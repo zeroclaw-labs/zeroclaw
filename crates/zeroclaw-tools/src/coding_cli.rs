@@ -6,20 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
-/// Environment variables coding CLI subprocesses may inherit after the
-/// executor clears the ambient environment.
-///
-/// Keep these lists shared so every adapter reconstructs the same base
-/// environment without propagating variables that are irrelevant to the host
-/// platform.
+/// Unix environment variables shared by coding CLI and MCP stdio subprocesses.
 #[cfg(not(target_os = "windows"))]
-#[cfg(any(
-    test,
-    feature = "tool-claude-code",
-    feature = "tool-codex-cli",
-    feature = "tool-opencode-cli"
-))]
-const SAFE_ENV_VARS: &[&str] = &[
+pub(crate) const SAFE_ENV_VARS: &[&str] = &[
     "PATH", "HOME", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "USER", "SHELL", "TMPDIR",
 ];
 

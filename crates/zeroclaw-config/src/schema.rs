@@ -6169,7 +6169,8 @@ pub struct McpServerConfig {
     /// Command arguments for stdio transport.
     #[serde(default)]
     pub args: Vec<String>,
-    /// Optional environment variables for stdio transport.
+    /// Add or override environment variables for this stdio server. The child
+    /// inherits only daemon variables on the shell tool's built-in allowlist.
     #[serde(default)]
     #[secret]
     #[credential_class = "encrypted_secret"]

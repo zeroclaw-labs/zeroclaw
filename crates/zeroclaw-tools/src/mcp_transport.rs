@@ -15,6 +15,8 @@ use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, RwLock, oneshot};
 use tokio::time::{Duration, timeout};
 use tokio_stream::StreamExt;
 
+#[cfg(not(target_os = "windows"))]
+use crate::coding_cli::SAFE_ENV_VARS as STDIO_ENV_VARS;
 use crate::mcp_protocol::{JsonRpcRequest, JsonRpcResponse};
 use zeroclaw_config::schema::{McpServerConfig, McpTransport};
 
@@ -481,6 +483,29 @@ pub(crate) trait SharedMcpTransportConn: Send + Sync {
 
 // ── Stdio Transport ──────────────────────────────────────────────────────
 
+// Mirror the runtime shell tool's SAFE_SHELL_ENV_VARS on Windows. Coding CLIs
+// have a different allowlist for discovery of their own configuration.
+#[cfg(target_os = "windows")]
+const STDIO_ENV_VARS: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "PSModulePath",
+    "PSModuleAnalysisCachePath",
+    "TEMP",
+    "TMP",
+    "TERM",
+    "LANG",
+    "USERNAME",
+];
+
 type PendingMap = Arc<ParkingMutex<HashMap<(u64, u64), oneshot::Sender<JsonRpcResponse>>>>;
 
 struct StdioPendingGuard {
@@ -638,7 +663,14 @@ impl StdioTransport {
         active_generation: Arc<AtomicU64>,
         child_exited: Arc<AtomicBool>,
     ) -> Result<StdioConn> {
-        let mut child = Command::new(&config.command)
+        let mut command = Command::new(&config.command);
+        command.env_clear();
+        for &key in STDIO_ENV_VARS {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let mut child = command
             .args(&config.args)
             .envs(&config.env)
             .stdin(std::process::Stdio::piped())
@@ -2561,6 +2593,60 @@ mod tests {
         SharedMcpTransportConn::close(transport.as_ref())
             .await
             .expect("close transport");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_inherits_only_baseline_and_configured_env() -> Result<()> {
+        const DAEMON_KEY: &str = "ZEROCLAW_TEST_MCP_STDIO_API_KEY";
+        const TEST_PATH: &str = "/mcp-test/bin";
+
+        // Give the spawner a known environment without mutating the parallel test runner.
+        if std::env::var(DAEMON_KEY).as_deref() != Ok("test-only") {
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "mcp_transport::tests::stdio_inherits_only_baseline_and_configured_env",
+                ])
+                .env_clear()
+                .env(DAEMON_KEY, "test-only")
+                .env("PATH", TEST_PATH)
+                .env("HOME", "/daemon-home")
+                .output()
+                .await?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        let report = tempfile::NamedTempFile::new()?;
+        let mut transport = create_transport(&McpServerConfig {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"printf '%s\n' "${ZEROCLAW_TEST_MCP_STDIO_API_KEY+present}" \
+                    "$PATH" "$MCP_TEST_OPTION" "$HOME" > "$1""#
+                    .into(),
+                "sh".into(),
+                report.path().to_string_lossy().into_owned(),
+            ],
+            env: HashMap::from([
+                ("MCP_TEST_OPTION".into(), "from-config".into()),
+                ("HOME".into(), "/server-home".into()),
+            ]),
+            ..Default::default()
+        })?;
+        transport.close().await?;
+        let observed = std::fs::read_to_string(report.path())?;
+        assert_eq!(
+            observed.lines().collect::<Vec<_>>(),
+            ["", TEST_PATH, "from-config", "/server-home"]
+        );
+        Ok(())
     }
 
     /// `close()` must deliver stdin EOF and let a well-behaved server exit on
