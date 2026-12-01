@@ -179,8 +179,16 @@ async fn exercise_matrix_revision_delivery(
     };
     let task_id = started.task_id.clone();
     let epoch = started.execution_epoch;
-    let slot = command.supervisor_slot.clone();
-    let owner = command.supervisor.clone();
+    let MatrixGoalCommandSubmission::Deferred {
+        supervisor,
+        supervisor_slot,
+        ..
+    } = &command
+    else {
+        panic!("managed Start must defer launch until delivery");
+    };
+    let slot = Arc::clone(supervisor_slot);
+    let owner = Arc::clone(supervisor);
     config.goal.include_channel_turn_context = !config.goal.include_channel_turn_context;
     config.validate().unwrap();
     live.publish(live.next_revision().unwrap(), config.clone())
@@ -238,7 +246,13 @@ async fn exercise_matrix_revision_delivery(
         panic!("Resume must be admitted before publication")
     };
     assert_eq!(refused_projection.task_id, task_id);
-    let refused_slot = refused.supervisor_slot.clone();
+    let MatrixGoalCommandSubmission::Deferred {
+        supervisor_slot, ..
+    } = &refused
+    else {
+        panic!("managed Resume must defer launch until delivery");
+    };
+    let refused_slot = Arc::clone(supervisor_slot);
     config.goal.include_channel_turn_context = !config.goal.include_channel_turn_context;
     live.publish(live.next_revision().unwrap(), config.clone())
         .unwrap();
@@ -286,7 +300,10 @@ async fn exercise_matrix_revision_delivery(
     assert_eq!(projection.task_id, task_id);
     assert_eq!(projection.execution_epoch, paused.execution_epoch + 1);
     let retry_scope = GoalExecutionScope::new(&task_id, key, projection.execution_epoch).unwrap();
-    let retry_owner = resumed.supervisor.clone();
+    let MatrixGoalCommandSubmission::Deferred { supervisor, .. } = &resumed else {
+        panic!("explicit retry must defer launch until delivery");
+    };
+    let retry_owner = Arc::clone(supervisor);
     let acquisition = publish_after_registration.then(|| {
         super::super::super::foreground::install_goal_test_execution_barrier(
             &context.persist_locks,
@@ -545,14 +562,14 @@ async fn matrix_launch_handoff_rechecks_live_revocation() {
     assert!(
         format!("{error:#}").contains("Goal policy changed while this command was being admitted")
     );
+    let MatrixGoalCommandSubmission::Deferred { supervisor, .. } = &command else {
+        panic!("managed Start must retain the admitted launch owner");
+    };
     assert!(
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            command.supervisor.drain(&scope)
-        )
-        .await
-        .unwrap()
-        .is_err()
+        tokio::time::timeout(std::time::Duration::from_secs(1), supervisor.drain(&scope))
+            .await
+            .unwrap()
+            .is_err()
     );
     assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 0);
     let task = store.current_goal_for_session(key).await.unwrap().unwrap();

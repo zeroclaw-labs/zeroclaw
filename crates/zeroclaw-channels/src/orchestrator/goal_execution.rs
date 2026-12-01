@@ -15986,6 +15986,7 @@ mod tests {
             provider.clone(),
             0,
         );
+        install_matrix_test_control_plane(&context, tmp.path(), &key);
         let operation = GoalOperationScope::new(
             GoalExecutionScope::new("goal-cold-recovery-fixture", key.clone(), 1).unwrap(),
         );
@@ -16000,7 +16001,10 @@ mod tests {
             pending_fallback: None,
             history_has_trim_breadcrumb: false,
         };
-        let captured = lease.take_canonical_history().unwrap();
+        let captured = lease
+            .canonical_history(&matrix_history_input())
+            .await
+            .unwrap();
         assert!(lease.history_has_trim_breadcrumb);
         assert_eq!(
             serde_json::to_value(&captured).unwrap(),
