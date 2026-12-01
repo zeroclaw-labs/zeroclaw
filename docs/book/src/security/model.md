@@ -38,6 +38,11 @@ Credential Manager trees, and Chromium/Edge `User Data` under
 Windows user profile (WSL or Git Bash layouts, relocated tools). Because the
 roots themselves are denied, a `workspace_dir` of `~` cannot read AppData, and
 a workspace pointed at the AppData root is denied by the equal-depth tie.
+Forbidding `%LOCALAPPDATA%` as a whole also covers the default `%TEMP%`
+(`%LOCALAPPDATA%\Temp`) and per-user installs under
+`%LOCALAPPDATA%\Programs` while `workspace_only = false`; point the workspace
+and tools at another directory, or narrow those entries in
+`security.forbidden_paths`, if an agent has to use either tree.
 Absolute allow and forbidden entries use
 component-prefix specificity: the most specific matching entry wins, with
 forbidden winning an equal-depth tie. This lets a nested forbidden subtree
