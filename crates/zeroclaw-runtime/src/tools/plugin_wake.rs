@@ -312,7 +312,9 @@ impl RuntimeAgentWakeBackend {
         coordinator: Arc<SharedWakeCoordinator>,
     ) -> Self {
         Self {
-            fallback_config: Some(config),
+            fallback_config: Some(Arc::new(zeroclaw_config::migration::admit_test_input(
+                &config,
+            ))),
             live_config,
             execution_capability,
             capabilities: Arc::new(std::sync::OnceLock::new()),
@@ -1353,7 +1355,9 @@ mod tests {
         let key = instance_key();
         let mut initial = base_config(workspace.path());
         initial.plugins.entries = vec![entry(&key, &[], None)];
-        let live = zeroclaw_config::live::LiveConfig::new(initial);
+        let live = zeroclaw_config::live::LiveConfig::new(
+            zeroclaw_config::migration::admit_test_input(&initial),
+        );
         let control_plane =
             ControlPlaneHandle::open(workspace.path()).expect("isolated control plane");
         let store = Arc::clone(&control_plane.store);
@@ -1691,7 +1695,7 @@ mod tests {
         let control_plane =
             ControlPlaneHandle::open(workspace.path()).expect("isolated control plane");
         let store = Arc::clone(&control_plane.store);
-        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let authority = crate::LiveConfigAuthority::for_tests(config.clone());
         let coordinator = Arc::new(SharedWakeCoordinator::new());
         let backend = RuntimeAgentWakeBackend::for_tests(
             Arc::new(config.clone()),
@@ -2275,7 +2279,7 @@ mod tests {
         let control_plane =
             ControlPlaneHandle::open(workspace.path()).expect("isolated control plane");
         let store = Arc::clone(&control_plane.store);
-        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let authority = crate::LiveConfigAuthority::for_tests(config.clone());
         let coordinator = Arc::new(SharedWakeCoordinator::new());
         let backend = RuntimeAgentWakeBackend::for_tests(
             Arc::new(config),
@@ -2655,7 +2659,9 @@ mod tests {
         let key = instance_key();
         let mut initial = base_config(workspace.path());
         initial.plugins.entries = vec![entry(&key, &["recipient"], None)];
-        let live = zeroclaw_config::live::LiveConfig::new(initial);
+        let live = zeroclaw_config::live::LiveConfig::new(
+            zeroclaw_config::migration::admit_test_input(&initial),
+        );
 
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
@@ -3098,7 +3104,7 @@ mod tests {
 
         let workspace = tempfile::TempDir::new().expect("temp data dir");
         let config = mock_provider_config(workspace.path(), mock_addr);
-        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let authority = crate::LiveConfigAuthority::for_tests(config.clone());
         let lifecycle = authority.agent_lifecycle();
 
         let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3197,7 +3203,7 @@ mod tests {
 
         let workspace = tempfile::TempDir::new().expect("temp data dir");
         let config = mock_provider_config(workspace.path(), mock_addr);
-        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let authority = crate::LiveConfigAuthority::for_tests(config.clone());
         let lifecycle = authority.agent_lifecycle();
 
         let settle_failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3271,7 +3277,7 @@ mod tests {
         let workspace = tempfile::TempDir::new().expect("temp data dir");
         let mut config = mock_provider_config(workspace.path(), mock_addr);
         config.plugins.entries = vec![entry(&instance_key(), &["*"], None)];
-        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let authority = crate::LiveConfigAuthority::for_tests(config.clone());
         let lifecycle = authority.agent_lifecycle();
 
         let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3399,7 +3405,7 @@ mod tests {
             granted.plugins.entries = vec![entry(&instance_key(), &["recipient"], None)];
             let mut published = granted.clone();
             publish(&mut published);
-            let authority = crate::LiveConfigAuthority::new(published);
+            let authority = crate::LiveConfigAuthority::for_tests(published);
             let lifecycle = authority.agent_lifecycle();
 
             let control_plane =
@@ -3448,7 +3454,7 @@ mod tests {
         let workspace = tempfile::TempDir::new().expect("temp data dir");
         let config = mock_provider_config(workspace.path(), mock_addr);
         let earlier_view = zeroclaw_config::live::LiveConfig::new(config.clone());
-        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let authority = crate::LiveConfigAuthority::for_tests(config.clone());
 
         let control_plane =
             ControlPlaneHandle::open(workspace.path()).expect("isolated control plane");
@@ -3507,7 +3513,7 @@ mod tests {
         let workspace = tempfile::TempDir::new().expect("temp data dir");
         let mut config = mock_provider_config(workspace.path(), mock_addr);
         config.plugins.entries = vec![entry(&instance_key(), &["*"], None)];
-        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let authority = crate::LiveConfigAuthority::for_tests(config.clone());
         let lifecycle = authority.agent_lifecycle();
         // The view the grant is read from. It never sees the deletion, which
         // is what a grant read taken just before the deletion observes.
@@ -3718,8 +3724,8 @@ mod tests {
         let mut reloaded = retired.clone();
         reloaded.file_download.allowed_private_hosts.clear();
 
-        let old_authority = crate::LiveConfigAuthority::new(retired.clone());
-        let new_authority = crate::LiveConfigAuthority::new(reloaded.clone());
+        let old_authority = crate::LiveConfigAuthority::for_tests(retired.clone());
+        let new_authority = crate::LiveConfigAuthority::for_tests(reloaded.clone());
         let control_plane =
             ControlPlaneHandle::open(workspace.path()).expect("isolated control plane");
         let store = Arc::clone(&control_plane.store);
@@ -3982,7 +3988,7 @@ mod tests {
         let control_plane =
             ControlPlaneHandle::open(workspace.path()).expect("isolated control plane");
         let store = Arc::clone(&control_plane.store);
-        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let authority = crate::LiveConfigAuthority::for_tests(config.clone());
         let coordinator = Arc::new(SharedWakeCoordinator::new());
         let backend = RuntimeAgentWakeBackend::for_tests(
             Arc::new(config),
@@ -4105,7 +4111,7 @@ mod tests {
         let control_plane =
             ControlPlaneHandle::open(workspace.path()).expect("isolated control plane");
         let store = Arc::clone(&control_plane.store);
-        let authority = crate::LiveConfigAuthority::new(config.clone());
+        let authority = crate::LiveConfigAuthority::for_tests(config.clone());
         let coordinator = Arc::new(SharedWakeCoordinator::new());
         let backend = RuntimeAgentWakeBackend::for_tests(
             Arc::new(config.clone()),
@@ -4136,17 +4142,19 @@ mod tests {
         let mut updated = authority.live_handle().read().clone();
         updated.cost.enabled = true;
         updated.cost.track_per_agent = true;
-        updated
+        let zeroclaw_config::provider_registry::ModelDefinition::Chat(model) = updated
             .providers
             .models
-            .ollama
-            .get_mut("default")
+            .canonical_model_mut(&"ollama.default".into())
             .expect("ollama default")
-            .base
-            .pricing = HashMap::from([
-            ("mock-model.input".to_string(), 6.0),
-            ("mock-model.output".to_string(), 30.0),
-        ]);
+        else {
+            panic!("ollama chat model");
+        };
+        model.metadata.pricing = Some(zeroclaw_config::schema::ModelCostRates {
+            input_per_mtok: Some(6.0),
+            output_per_mtok: Some(30.0),
+            ..Default::default()
+        });
         authority.publish_for_test(updated.clone());
 
         release.notify_one();
