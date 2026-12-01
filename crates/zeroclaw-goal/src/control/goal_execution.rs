@@ -3638,8 +3638,7 @@ impl GoalExecutionEngine {
                             )
                             .await;
                         let pairing_result =
-                            crate::tool_pairing::finalize_goal_tool_pairing(parent_result.is_ok())
-                                .await;
+                            crate::tool_pairing::finalize_goal_tool_pairing().await;
                         (parent_result, pairing_result)
                     },
                 ),

@@ -2,9 +2,9 @@
 //!
 //! The marker is intentionally narrower than tool execution itself: ordinary
 //! tools retain their existing parallel behavior.  It only records that a
-//! Goal-owned assistant tool-use record is between dispatch and its complete
-//! paired history append, which makes a crash or forced interruption
-//! non-resumable instead of guessing which effects occurred.
+//! Goal-owned assistant tool-use record is between dispatch and its validated
+//! paired append in the process-local working history. A crash or forced
+//! interruption before settlement remains non-resumable.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -157,10 +157,9 @@ pub struct GoalToolBatch {
 impl GoalToolBatch {
     /// Mark one assistant/tool round as paired in the isolated transcript.
     ///
-    /// The durable marker remains until the enclosing parent turn returns its
-    /// complete working transcript to the Goal executor. That one boundary
-    /// covers every sequential or nested round without clearing crash evidence
-    /// between an external tool effect and the parent-turn result.
+    /// The durable marker remains until the enclosing parent turn exits and
+    /// every admitted sequential or nested batch has settled. The paired rows
+    /// are process-local; V1 persists accepted candidates and resume responses.
     pub fn settle(mut self) -> Result<()> {
         let mut active = self.pairing.active.lock();
         let active_batch = active
@@ -197,9 +196,10 @@ impl Drop for GoalToolBatch {
     }
 }
 
-/// Clear a durable marker only after the complete isolated parent turn has
-/// returned its paired working transcript to the Goal executor.
-pub async fn finalize_goal_tool_pairing(parent_returned: bool) -> Result<()> {
+/// Clear the marker when every admitted batch was paired and settled, whether
+/// the parent returned successfully or errored. Open or unpaired batches fail
+/// closed; the engine separately classifies errors and accounting completeness.
+pub async fn finalize_goal_tool_pairing() -> Result<()> {
     let Some(pairing) = GOAL_TOOL_PAIRING.try_with(Clone::clone).ok() else {
         return Ok(());
     };
@@ -215,10 +215,6 @@ pub async fn finalize_goal_tool_pairing(parent_returned: bool) -> Result<()> {
         ensure!(
             !active_batch.nested_pairing_failed,
             "Goal parent turn returned with an unpaired tool batch"
-        );
-        ensure!(
-            parent_returned,
-            "Goal parent turn failed before returning its paired working transcript"
         );
         ensure!(
             !active_batch.settling,
@@ -507,26 +503,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_parent_keeps_completed_batch_marker_but_allows_no_batch() {
+    async fn finalize_without_batch_is_a_noop() {
         let registry = Arc::new(SettlementRegistry::default());
-        let error = scope_goal_tool_pairing(registry.clone(), scope(), async {
-            admit_goal_tool_batch(1)
-                .await
-                .unwrap()
-                .unwrap()
-                .settle()
-                .unwrap();
-            finalize_goal_tool_pairing(false).await.unwrap_err()
-        })
-        .await;
-        assert_eq!(
-            error.to_string(),
-            "Goal parent turn failed before returning its paired working transcript"
-        );
-        assert_eq!(registry.settlement_calls.load(Ordering::SeqCst), 0);
-
         scope_goal_tool_pairing(registry.clone(), scope(), async {
-            finalize_goal_tool_pairing(false).await.unwrap();
+            finalize_goal_tool_pairing().await.unwrap();
         })
         .await;
         assert_eq!(registry.settlement_calls.load(Ordering::SeqCst), 0);
@@ -542,7 +522,7 @@ mod tests {
                 .unwrap()
                 .settle()
                 .unwrap();
-            finalize_goal_tool_pairing(true).await.unwrap_err()
+            finalize_goal_tool_pairing().await.unwrap_err()
         })
         .await;
         assert_eq!(registry.settlement_calls.load(Ordering::SeqCst), 1);
@@ -567,7 +547,7 @@ mod tests {
         let registry = Arc::new(SettlementRegistry::default());
         let error = scope_goal_tool_pairing(registry.clone(), scope(), async {
             let batch = admit_goal_tool_batch(1).await.unwrap().unwrap();
-            let error = finalize_goal_tool_pairing(true).await.unwrap_err();
+            let error = finalize_goal_tool_pairing().await.unwrap_err();
             drop(batch);
             error
         })
@@ -589,7 +569,7 @@ mod tests {
         let registry = Arc::new(SettlementRegistry::default());
         let error = scope_goal_tool_pairing(registry.clone(), scope(), async {
             drop(admit_goal_tool_batch(1).await.unwrap().unwrap());
-            finalize_goal_tool_pairing(true).await.unwrap_err()
+            finalize_goal_tool_pairing().await.unwrap_err()
         })
         .await;
         assert_eq!(
