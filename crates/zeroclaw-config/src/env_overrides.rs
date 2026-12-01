@@ -8,6 +8,8 @@ use std::sync::LazyLock;
 const PREFIX: &str = "ZEROCLAW_";
 const SEP: &str = "__";
 const OPENAI_STT_API_KEY_PATH: &str = "transcription.openai.api_key";
+const MIGRATED_OPENAI_STT_API_KEY_PATH: &str =
+    "/providers/connections/legacy.asr.section.openai/auth/api_key";
 
 /// `[todotracker]` was a daemon schema section in v0.8.3 only; TodoWrite
 /// display config now lives in ZeroCode's `zerocode-config.toml`. Removing the
@@ -43,6 +45,20 @@ pub struct AppliedOverrides {
     pub snapshots: HashMap<String, String>,
 }
 
+fn is_legacy_model_env_for_loaded_profile(config: &Config, tail: &str) -> bool {
+    let parts: Vec<_> = tail.split(SEP).collect();
+    let ["providers", "models", family, alias, ..] = parts.as_slice() else {
+        return false;
+    };
+    config
+        .providers
+        .models
+        .iter_entries()
+        .any(|(candidate_family, candidate_alias, _)| {
+            candidate_family == *family && candidate_alias == *alias
+        })
+}
+
 /// Apply every `ZEROCLAW_<lowercase>` env var to `config`. Returns the set of
 /// dotted prop-paths that were overridden plus the pre-override raw values
 /// for each. Hard-errors on any env var that doesn't resolve to a known
@@ -54,14 +70,29 @@ pub fn apply_env_overrides(config: &mut Config) -> Result<AppliedOverrides> {
             (!tail.is_empty()
                 && tail
                     .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                || [
+                    "providers__models__",
+                    "providers__connections__",
+                    "providers__model_presets__",
+                    "providers__fallback__",
+                ]
+                .iter()
+                .any(|prefix| tail.starts_with(prefix)))
             .then(|| (k.clone(), v, tail.to_string()))
         })
         .collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
+    // One admission-time source for snapshots, including several env names
+    // that address the same field or create the same optional auth table.
+    let registry_before = serde_json::to_value(&config.providers)?;
+    let mut registry_staged = registry_before.clone();
     let mut paths: HashSet<String> = HashSet::with_capacity(entries.len());
     let mut snapshots: HashMap<String, String> = HashMap::with_capacity(entries.len());
+    let mut canonical_registry_before = None;
+    let mut registry_edits = Vec::new();
+    let mut deferred_registry_edits = Vec::new();
     for (env_name, value, tail) in entries {
         // Recognized legacy `[todotracker]` vars are accepted and ignored so an
         // upgrade cannot turn a previously working deployment into a daemon
@@ -100,8 +131,21 @@ pub fn apply_env_overrides(config: &mut Config) -> Result<AppliedOverrides> {
                 });
             continue;
         }
-        let path = resolve_path(&tail, config)
+        for (path, snapshot) in
+            crate::migration::provider_inputs::prepare_memory_env_input(config, &tail)?
+        {
+            snapshots.entry(path.clone()).or_insert(snapshot);
+            paths.insert(path);
+        }
+        let path = resolve_path(&tail, config, &registry_staged)
             .with_context(|| format!("{env_name} did not resolve to a schema path"))?;
+        let value = crate::migration::provider_inputs::legacy_env_value(
+            config,
+            &registry_staged,
+            &tail,
+            &value,
+        )
+        .with_context(|| format!("{env_name} did not resolve to a canonical override value"))?;
         if NON_OVERRIDABLE_PATHS.contains(path.as_str()) {
             ::zeroclaw_log::record!(
                 WARN,
@@ -116,12 +160,48 @@ pub fn apply_env_overrides(config: &mut Config) -> Result<AppliedOverrides> {
         // `Config::get_prop`'s unconditional secret mask: secret fields on
         // `config` carry plaintext (post-`decrypt_secrets`), so the snapshot
         // captures the real value that should be restored at save time.
-        let snapshot = raw_value_for_path(config, &path).unwrap_or_default();
-        snapshots.insert(path.clone(), snapshot);
+        let snapshot = if path.starts_with("/providers/") {
+            let source = if is_legacy_model_env_for_loaded_profile(config, &tail) {
+                if canonical_registry_before.is_none() {
+                    let mut projected = config.clone();
+                    crate::migration::provider_inputs::normalize(&mut projected)?;
+                    canonical_registry_before = Some(serde_json::to_value(&projected.providers)?);
+                }
+                canonical_registry_before.as_ref().ok_or_else(|| {
+                    anyhow::Error::msg("canonical env snapshot was not initialized")
+                })?
+            } else {
+                &registry_before
+            };
+            crate::provider_registry::env_input::snapshot_document(source, &path)?
+        } else {
+            raw_value_for_path(config, &path).unwrap_or_default()
+        };
+        snapshots.entry(path.clone()).or_insert(snapshot);
 
-        config
-            .set_prop(&path, &value)
-            .with_context(|| format!("{env_name} → {path}"))?;
+        if path.starts_with("/providers/") {
+            crate::provider_registry::env_input::ensure_legacy_connection(
+                &mut registry_staged,
+                &path,
+            )?;
+            crate::provider_registry::env_input::ensure_legacy_model(&mut registry_staged, &path)?;
+            crate::provider_registry::env_input::stage(&mut registry_staged, &path, &value)?;
+            let edit = (path.clone(), value.clone(), env_name.clone());
+            if is_legacy_model_env_for_loaded_profile(config, &tail) {
+                // Keep historical typed input intact until the V4→V5
+                // projection has materialized the canonical registry. Applying
+                // a canonical leaf to the raw typed map would create a mixed
+                // document and make the generated legacy connection look
+                // like an explicit conflicting connection.
+                deferred_registry_edits.push(edit);
+            } else {
+                registry_edits.push(edit);
+            }
+            Ok(())
+        } else {
+            config.set_prop(&path, &value)
+        }
+        .with_context(|| format!("{env_name} → {path}"))?;
         if Config::prop_is_secret(&path) {
             ::zeroclaw_log::record!(
                 WARN,
@@ -140,6 +220,25 @@ pub fn apply_env_overrides(config: &mut Config) -> Result<AppliedOverrides> {
         }
         paths.insert(path);
     }
+    let apply_registry_edits =
+        |config: &mut Config, edits: &[(String, String, String)]| -> Result<()> {
+            if edits.is_empty() {
+                return Ok(());
+            }
+            let values: Vec<_> = edits
+                .iter()
+                .map(|(path, value, _)| (path.clone(), value.clone()))
+                .collect();
+            crate::provider_registry::env_input::set_many(config, &values).with_context(|| {
+                let names = edits
+                    .iter()
+                    .map(|(_, _, name)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("registry environment overrides ({names})")
+            })
+        };
+    apply_registry_edits(config, &registry_edits)?;
 
     // Keep the ecosystem-standard names as a narrow bridge into the canonical
     // typed config field. This runs after ZEROCLAW_<path> overrides, so the
@@ -185,6 +284,40 @@ pub fn apply_env_overrides(config: &mut Config) -> Result<AppliedOverrides> {
         );
     }
 
+    // The legacy section has already been projected when loading a V4 file.
+    // Keep the native aliases bound to that migrated connection only; an
+    // unrelated OpenAI connection must never opt into ASR from ambient keys.
+    let migrated_openai = MIGRATED_OPENAI_STT_API_KEY_PATH;
+    if let Some(connection) = config
+        .providers
+        .connections
+        .get("legacy.asr.section.openai")
+        && !paths.contains(migrated_openai)
+        && !connection
+            .api_key()
+            .is_some_and(|key| !key.trim().is_empty())
+        && let Some((env_name, value)) = ["TRANSCRIPTION_API_KEY", "OPENAI_API_KEY"]
+            .into_iter()
+            .find_map(|name| {
+                std::env::var(name)
+                    .ok()
+                    .map(|value| (name, value.trim().to_owned()))
+                    .filter(|(_, value)| !value.is_empty())
+            })
+    {
+        snapshots.entry(migrated_openai.into()).or_insert(
+            crate::provider_registry::env_input::snapshot(config, migrated_openai)?,
+        );
+        crate::provider_registry::env_input::set_many(config, &[(migrated_openai.into(), value)])?;
+        paths.insert(migrated_openai.into());
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_attrs(::serde_json::json!({"path": migrated_openai, "env_var": env_name})),
+            "Secret applied from OpenAI STT environment bridge"
+        );
+    }
+
     if !paths.is_empty() {
         ::zeroclaw_log::record!(
             INFO,
@@ -193,13 +326,57 @@ pub fn apply_env_overrides(config: &mut Config) -> Result<AppliedOverrides> {
             "Applied env-var config overrides"
         );
     }
-    Ok(AppliedOverrides { paths, snapshots })
+    config.env_overridden_paths.extend(paths.iter().cloned());
+    for (path, snapshot) in snapshots {
+        config
+            .pre_override_snapshots
+            .entry(path)
+            .or_insert(snapshot);
+    }
+    crate::migration::provider_inputs::normalize(config)?;
+    // Historical typed profiles are now canonical. Apply their staged leaves
+    // against that canonical document, preserving the original raw input for
+    // save-time restoration through the existing snapshots.
+    apply_registry_edits(config, &deferred_registry_edits)?;
+    Ok(AppliedOverrides {
+        paths: config.env_overridden_paths.clone(),
+        snapshots: config.pre_override_snapshots.clone(),
+    })
 }
 
 /// Walk an env-var tail against the schema. Map-keyed positions consume one
 /// `__`-delimited alias token (which may contain single `_` per the alias
 /// validator); everything else resolves via `prop_fields()` lookup.
-fn resolve_path(tail: &str, config: &mut Config) -> Result<String> {
+fn resolve_path(tail: &str, config: &mut Config, staged: &serde_json::Value) -> Result<String> {
+    // Preserve the released schema-mirror credential override after its V4
+    // section has moved into a canonical connection. In particular, an
+    // explicit empty value must suppress the native environment aliases.
+    if tail == "transcription__openai__api_key"
+        && config
+            .providers
+            .connections
+            .contains_key("legacy.asr.section.openai")
+    {
+        return Ok(MIGRATED_OPENAI_STT_API_KEY_PATH.into());
+    }
+    if let Some(path) =
+        crate::provider_registry::env_input::path_with_staged(config, tail, Some(staged))
+    {
+        return Ok(path);
+    }
+    if let ["providers", "models", family, alias, ..] =
+        tail.split(SEP).collect::<Vec<_>>().as_slice()
+        && config
+            .providers
+            .models
+            .canonical_model(&format!("{family}.{alias}").as_str().into())
+            .is_some()
+    {
+        anyhow::bail!(
+            "historical provider override is unsupported; use the canonical connection/model field"
+        );
+    }
+
     let mut sections = Config::map_key_sections();
     sections.sort_by_key(|s| std::cmp::Reverse(s.path.len()));
     for section in sections {
@@ -224,7 +401,7 @@ fn resolve_path(tail: &str, config: &mut Config) -> Result<String> {
         // *why* their alias was rejected (leading underscore, uppercase, …)
         // instead of the generic "Unknown property" that would surface from
         // a downstream `set_prop` against a non-existent map key.
-        config.create_map_key(section.path, alias).map_err(|e| {
+        config.create_map_key(&section.path, alias).map_err(|e| {
             ::zeroclaw_log::record!(
                 WARN,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
@@ -272,6 +449,30 @@ fn resolve_path(tail: &str, config: &mut Config) -> Result<String> {
 }
 
 pub(crate) fn raw_value_for_path(source: &Config, path: &str) -> Option<String> {
+    if path.starts_with("/providers/") {
+        return crate::provider_registry::env_input::snapshot(source, path).ok();
+    }
+    if let Some(rest) = path.strip_prefix("embedding_routes.") {
+        // Route entries use a natural key, not a numeric TOML array index.
+        // Match the configured key whole so dots in a hint retain their meaning.
+        let (route, leaf) = source
+            .embedding_routes
+            .iter()
+            .filter_map(|route| {
+                rest.strip_prefix(&route.hint)
+                    .and_then(|tail| tail.strip_prefix('.'))
+                    .map(|leaf| (route, leaf))
+            })
+            .max_by_key(|(route, _)| route.hint.len())?;
+        let document = serde_json::to_value(route).ok()?;
+        let value = document.get(leaf)?;
+        return Some(
+            value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string()),
+        );
+    }
     let table = toml::Value::try_from(source).ok()?;
     let mut current: &toml::Value = &table;
     for segment in path.split('.') {
@@ -294,7 +495,19 @@ pub fn mask_env_overrides_for_save(
     config_to_save: &mut Config,
     snapshots: &HashMap<String, String>,
 ) -> Result<()> {
+    crate::provider_registry::env_input::restore(config_to_save, snapshots)?;
     for (path, value) in snapshots {
+        if path.starts_with("/providers/") {
+            continue;
+        }
+        // Input migration can replace route credentials and upstream IDs with
+        // canonical model references. Restore the route collection atomically;
+        // the property editor only supports individual natural-key entries.
+        if path == "embedding_routes" {
+            config_to_save.embedding_routes =
+                serde_json::from_str(value).context("restore embedding bindings before save")?;
+            continue;
+        }
         config_to_save
             .set_prop(path, value)
             .with_context(|| format!("failed to restore env-overridden path {path} before save"))?;
@@ -365,6 +578,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_editor_promotes_override_snapshots_without_persisting_env_secrets() {
+        let _guard = super::env_test_lock().await;
+        let _key = EnvVarGuard::set(
+            "ZEROCLAW_providers__models__openai__default__api_key",
+            "env-only-secret",
+        );
+        let mut config = Config::default();
+        let entry = config.providers.models.ensure("openai", "default").unwrap();
+        entry.model = Some("wire-model".into());
+        entry.api_key = Some("original-file-key".into());
+        let applied = apply_env_overrides(&mut config).unwrap();
+        config.env_overridden_paths = applied.paths;
+        config.pre_override_snapshots = applied.snapshots;
+        crate::provider_registry::editor::update(&mut config, |_| Ok(())).unwrap();
+        assert!(config.providers.models.openai.is_empty());
+        assert!(
+            config
+                .prop_is_env_overridden("providers.connections.legacy.openai.default.auth.api_key")
+        );
+        let snapshots = config.pre_override_snapshots.clone();
+        mask_env_overrides_for_save(&mut config, &snapshots).unwrap();
+        assert!(
+            config.providers.models.openai.is_empty(),
+            "save must not recreate the retired input"
+        );
+        let registry = config.provider_registry().unwrap();
+        let model = registry.resolve_chat(&"openai.default".into()).unwrap();
+        assert_eq!(
+            model.selection.connection.api_key(),
+            Some("original-file-key")
+        );
+        assert!(
+            !serde_json::to_string(&config.providers)
+                .unwrap()
+                .contains("env-only-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_and_legacy_env_names_restore_one_original_snapshot() {
+        let _guard = super::env_test_lock().await;
+        let _legacy = EnvVarGuard::set(
+            "ZEROCLAW_providers__models__openai__default__api_key",
+            "legacy-env-key",
+        );
+        let _canonical = EnvVarGuard::set(
+            "ZEROCLAW_providers__connections__gateway.Prod__auth__api_key",
+            "canonical-env-key",
+        );
+        let _mode = EnvVarGuard::set(
+            "ZEROCLAW_providers__connections__gateway.Prod__auth__mode",
+            "api_key",
+        );
+        let _temperature = EnvVarGuard::set(
+            "ZEROCLAW_providers__models__openai.default__options__temperature",
+            "null",
+        );
+        let mut config = Config {
+            providers: serde_json::from_value(serde_json::json!({
+                "connections": {"gateway.Prod": {"kind": "custom", "uri": "https://example.invalid/v1"}},
+                "models": {"openai.default": {"capability": "chat", "provider": "gateway.Prod", "model": "wire-model"}},
+            })).unwrap(),
+            ..Config::default()
+        };
+        let original = serde_json::to_value(&config.providers).unwrap();
+        let applied = apply_env_overrides(&mut config).unwrap();
+        let registry = config.provider_registry().unwrap();
+        assert_eq!(
+            registry.connections["gateway.Prod"].api_key(),
+            Some("legacy-env-key")
+        );
+        assert_eq!(
+            applied.snapshots.len(),
+            3,
+            "two env names address one credential"
+        );
+        assert!(matches!(
+            registry
+                .resolve_chat(&"openai.default".into())
+                .unwrap()
+                .options
+                .temperature,
+            Some(crate::provider_registry::Override::Clear)
+        ));
+        // A concurrent, unrelated edit survives masking. Neither env secret
+        // nor an auth container created by env is persisted.
+        crate::provider_registry::env_input::set(
+            &mut config,
+            "/providers/connections/gateway.Prod/uri",
+            "https://updated.invalid/v1",
+            false,
+        )
+        .unwrap();
+        mask_env_overrides_for_save(&mut config, &applied.snapshots).unwrap();
+        let mut expected = original;
+        expected["connections"]["gateway.Prod"]["uri"] = "https://updated.invalid/v1".into();
+        assert_eq!(serde_json::to_value(&config.providers).unwrap(), expected);
+    }
+
+    #[tokio::test]
     async fn walker_resolves_typed_family_alias_default() {
         let _guard = super::env_test_lock().await;
         let _v = EnvVarGuard::set(
@@ -378,7 +691,7 @@ mod tests {
         assert!(
             applied
                 .paths
-                .contains("providers.models.anthropic.default.api_key"),
+                .contains("/providers/connections/legacy.anthropic.default/auth/api_key"),
             "kebab-translated path should be recorded: {:?}",
             applied.paths,
         );
@@ -386,12 +699,293 @@ mod tests {
         assert_eq!(
             config
                 .providers
-                .models
-                .anthropic
-                .get("default")
-                .and_then(|c| c.base.api_key.as_deref()),
+                .connections
+                .get("legacy.anthropic.default")
+                .and_then(|connection| connection.api_key()),
             Some("sk-ant-fixture"),
         );
+    }
+
+    #[tokio::test]
+    async fn historical_driver_and_nested_model_env_names_target_loaded_canonical_fields() {
+        let _guard = super::env_test_lock().await;
+        let _driver = EnvVarGuard::set(
+            "ZEROCLAW_providers__models__grok_cli__work__max_acp_stdout_bytes",
+            "8388608",
+        );
+        let _model = EnvVarGuard::set(
+            "ZEROCLAW_providers__models__grok_cli__work__models__fast.v2__temperature",
+            "0.25",
+        );
+        let mut config: Config = toml::from_str(
+            r#"
+[providers.models.grok_cli.work]
+model = "base-model"
+working_directory = "/fixture/workspace"
+max_acp_stdout_bytes = 1048576
+[providers.models.grok_cli.work.models."fast.v2"]
+id = "nested-model"
+temperature = 0.5
+"#,
+        )
+        .unwrap();
+        let before = serde_json::to_value(&config.providers).unwrap();
+        let applied = apply_env_overrides(&mut config).unwrap();
+        let after = serde_json::to_value(&config.providers).unwrap();
+        assert_eq!(
+            after["connections"]["legacy.grok_cli.work"]["api"]["chat"]["max_acp_stdout_bytes"],
+            8_388_608
+        );
+        assert_eq!(
+            after["models"]["grok_cli.work.fast.v2"]["options"]["temperature"],
+            0.25
+        );
+        assert!(config.providers.models.iter_entries().next().is_none());
+        mask_env_overrides_for_save(&mut config, &applied.snapshots).unwrap();
+        assert_eq!(serde_json::to_value(&config.providers).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn historical_oauth_env_preserves_the_loaded_client_and_restores_auth_before_save() {
+        let _guard = super::env_test_lock().await;
+        let _secret = EnvVarGuard::set(
+            "ZEROCLAW_providers__models__gemini__work__oauth_client_secret",
+            "env-client-secret",
+        );
+        let mut config: Config = toml::from_str(
+            r#"
+[providers.models.gemini.work]
+model = "gemini-test"
+oauth_client_id = "original-client"
+oauth_client_secret = "original-secret"
+"#,
+        )
+        .unwrap();
+        let before = serde_json::to_value(&config.providers).unwrap();
+        let applied = apply_env_overrides(&mut config).unwrap();
+        assert_eq!(
+            config
+                .gemini_oauth_client_credentials("gemini.work")
+                .unwrap(),
+            Some(("original-client".into(), "env-client-secret".into()))
+        );
+        mask_env_overrides_for_save(&mut config, &applied.snapshots).unwrap();
+        assert_eq!(serde_json::to_value(&config.providers).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn historical_oauth_pair_composes_before_registry_admission() {
+        let _guard = super::env_test_lock().await;
+        let _client = EnvVarGuard::set(
+            "ZEROCLAW_providers__models__gemini__work__oauth_client_id",
+            "env-client",
+        );
+        let _secret = EnvVarGuard::set(
+            "ZEROCLAW_providers__models__gemini__work__oauth_client_secret",
+            "env-client-secret",
+        );
+        let mut config: Config = toml::from_str(
+            r#"
+[providers.models.gemini.work]
+model = "gemini-test"
+oauth_client_id = "original-client"
+oauth_client_secret = "original-secret"
+"#,
+        )
+        .unwrap();
+        let before = serde_json::to_value(&config.providers).unwrap();
+        let applied = apply_env_overrides(&mut config).unwrap();
+        assert_eq!(
+            config
+                .gemini_oauth_client_credentials("gemini.work")
+                .unwrap(),
+            Some(("env-client".into(), "env-client-secret".into()))
+        );
+        mask_env_overrides_for_save(&mut config, &applied.snapshots).unwrap();
+        assert_eq!(serde_json::to_value(&config.providers).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn mixed_auth_env_names_preserve_json_looking_keys() {
+        let _guard = super::env_test_lock().await;
+        let _key = EnvVarGuard::set(
+            "ZEROCLAW_providers__connections__gemini__auth__api_key",
+            "123",
+        );
+        let _mode = EnvVarGuard::set(
+            "ZEROCLAW_providers__models__gemini__work__auth_mode",
+            "api_key",
+        );
+        let mut config: Config = toml::from_str(
+            r#"
+[providers.connections.gemini]
+kind = "gemini"
+[providers.models."gemini.work"]
+capability = "chat"
+provider = "gemini"
+model = "gemini-test"
+"#,
+        )
+        .unwrap();
+        let before = serde_json::to_value(&config.providers).unwrap();
+        let applied = apply_env_overrides(&mut config).unwrap();
+        assert_eq!(
+            config.providers.connections["gemini"].api_key(),
+            Some("123")
+        );
+        mask_env_overrides_for_save(&mut config, &applied.snapshots).unwrap();
+        assert_eq!(serde_json::to_value(&config.providers).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn mixed_oauth_env_names_preserve_a_numeric_client_secret() {
+        let _guard = super::env_test_lock().await;
+        let _secret = EnvVarGuard::set(
+            "ZEROCLAW_providers__connections__gemini__auth__client_secret",
+            "123",
+        );
+        let _mode = EnvVarGuard::set(
+            "ZEROCLAW_providers__connections__gemini__auth__mode",
+            "oauth",
+        );
+        let _client = EnvVarGuard::set(
+            "ZEROCLAW_providers__models__gemini__work__oauth_client_id",
+            "env-client",
+        );
+        let mut config: Config = toml::from_str(
+            r#"
+[providers.connections.gemini]
+kind = "gemini"
+[providers.models."gemini.work"]
+capability = "chat"
+provider = "gemini"
+model = "gemini-test"
+"#,
+        )
+        .unwrap();
+        let before = serde_json::to_value(&config.providers).unwrap();
+        let applied = apply_env_overrides(&mut config).unwrap();
+        assert_eq!(
+            config
+                .gemini_oauth_client_credentials("gemini.work")
+                .unwrap(),
+            Some(("env-client".into(), "123".into()))
+        );
+        mask_env_overrides_for_save(&mut config, &applied.snapshots).unwrap();
+        assert_eq!(serde_json::to_value(&config.providers).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn mixed_oauth_replacement_keeps_numeric_model_options() {
+        let _guard = super::env_test_lock().await;
+        let _mode = EnvVarGuard::set(
+            "ZEROCLAW_providers__connections__gemini__auth__mode",
+            "oauth",
+        );
+        let _client = EnvVarGuard::set(
+            "ZEROCLAW_providers__models__gemini__work__oauth_client_id",
+            "env-client",
+        );
+        let _temperature = EnvVarGuard::set(
+            "ZEROCLAW_providers__models__gemini.work__options__temperature",
+            "0.25",
+        );
+        let mut config: Config = toml::from_str(
+            r#"
+[providers.connections.gemini]
+kind = "gemini"
+auth = {mode = "api_key", api_key = "original-key"}
+[providers.models."gemini.work"]
+capability = "chat"
+provider = "gemini"
+model = "gemini-test"
+"#,
+        )
+        .unwrap();
+        let before = serde_json::to_value(&config.providers).unwrap();
+        let applied = apply_env_overrides(&mut config).unwrap();
+        let document = serde_json::to_value(&config.providers).unwrap();
+        assert_eq!(document["connections"]["gemini"]["auth"]["mode"], "oauth");
+        assert!(
+            document["connections"]["gemini"]["auth"]
+                .get("api_key")
+                .is_none()
+        );
+        assert_eq!(
+            document["models"]["gemini.work"]["options"]["temperature"],
+            serde_json::json!(0.25)
+        );
+        mask_env_overrides_for_save(&mut config, &applied.snapshots).unwrap();
+        assert_eq!(serde_json::to_value(&config.providers).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn legacy_model_credentials_follow_a_staged_provider_switch() {
+        let _guard = super::env_test_lock().await;
+        let _provider =
+            EnvVarGuard::set("ZEROCLAW_providers__models__openai.main__provider", "new");
+        let _key = EnvVarGuard::set(
+            "ZEROCLAW_providers__models__openai__main__api_key",
+            "new-key",
+        );
+        let mut config: Config = toml::from_str(
+            r#"
+[providers.connections.old]
+kind = "custom"
+auth = {mode = "api_key", api_key = "old-key"}
+[providers.connections.new]
+kind = "custom"
+[providers.models."openai.main"]
+capability = "chat"
+provider = "old"
+model = "primary"
+"#,
+        )
+        .unwrap();
+        apply_env_overrides(&mut config).unwrap();
+        let document = serde_json::to_value(&config.providers).unwrap();
+        assert_eq!(document["models"]["openai.main"]["provider"], "new");
+        assert_eq!(document["connections"]["new"]["auth"]["api_key"], "new-key");
+        assert_eq!(document["connections"]["old"]["auth"]["api_key"], "old-key");
+    }
+
+    #[tokio::test]
+    async fn historical_memory_env_overrides_rematerialize_a_loaded_model_without_persisting_it() {
+        let _guard = super::env_test_lock().await;
+        let _model = EnvVarGuard::set("ZEROCLAW_memory__embedding_model", "env-embedding");
+        let _dims = EnvVarGuard::set("ZEROCLAW_memory__embedding_dimensions", "768");
+        let mut config: Config = toml::from_str(
+            r#"
+[providers.connections.shared]
+kind = "openai"
+auth = {mode="api_key", api_key="original-key"}
+[providers.models."embedding.main"]
+capability="embedding"
+provider="shared"
+model="original-embedding"
+metadata={dimensions=384}
+[memory]
+embedding_model_ref="embedding.main"
+"#,
+        )
+        .unwrap();
+        let before = serde_json::to_value(&config).unwrap();
+        let applied = apply_env_overrides(&mut config).unwrap();
+        let registry = config.provider_registry().unwrap();
+        let selected = registry
+            .resolve_embedding(&config.memory.embedding_model_ref.as_deref().unwrap().into())
+            .unwrap();
+        assert_eq!(selected.model, "env-embedding");
+        assert_eq!(selected.dimensions, Some(768));
+        assert_eq!(
+            registry
+                .resolve_embedding(&"embedding.main".into())
+                .unwrap()
+                .model,
+            "original-embedding"
+        );
+        mask_env_overrides_for_save(&mut config, &applied.snapshots).unwrap();
+        assert_eq!(serde_json::to_value(&config).unwrap(), before);
     }
 
     #[tokio::test]
@@ -405,19 +999,13 @@ mod tests {
         let mut config = Config::default();
         let applied = apply_env_overrides(&mut config).expect("apply succeeds");
 
-        assert!(
-            applied
-                .paths
-                .contains("providers.models.grok_cli.default.max_acp_stdout_bytes"),
-        );
+        assert!(applied.paths.contains(
+            "/providers/connections/legacy.grok_cli.default/api/chat/max_acp_stdout_bytes"
+        ),);
         assert_eq!(
-            config
-                .providers
-                .models
-                .grok_cli
-                .get("default")
-                .and_then(|entry| entry.max_acp_stdout_bytes),
-            Some(8_388_608)
+            serde_json::to_value(&config.providers).unwrap()["connections"]["legacy.grok_cli.default"]
+                ["api"]["chat"]["max_acp_stdout_bytes"],
+            8_388_608
         );
     }
 
@@ -439,23 +1027,18 @@ mod tests {
         assert!(
             applied
                 .paths
-                .contains("providers.models.openrouter.prod_v2.api_key"),
+                .contains("/providers/connections/legacy.openrouter.prod_v2/auth/api_key"),
         );
         assert!(
             applied
                 .paths
-                .contains("providers.models.openrouter.prod_v2.model"),
+                .contains("/providers/models/openrouter.prod_v2/model"),
         );
-        let entry = config
-            .providers
-            .models
-            .openrouter
-            .get("prod_v2")
-            .expect("alias created");
-        assert_eq!(entry.base.api_key.as_deref(), Some("sk-or-fixture"));
+        let entry = &config.providers.connections["legacy.openrouter.prod_v2"];
+        assert_eq!(entry.api_key(), Some("sk-or-fixture"));
         assert_eq!(
-            entry.base.model.as_deref(),
-            Some("anthropic/claude-sonnet-4-6"),
+            config.resolve_model_id("openrouter.prod_v2").as_deref(),
+            Some("anthropic/claude-sonnet-4-6")
         );
     }
 
@@ -498,6 +1081,32 @@ mod tests {
 
         assert!(applied.paths.contains("gateway.request_timeout_secs"));
         assert_eq!(config.gateway.request_timeout_secs, 120);
+    }
+
+    #[tokio::test]
+    async fn registry_auth_overrides_are_decoded_after_the_whole_batch() {
+        let _guard = super::env_test_lock().await;
+        let _mode = EnvVarGuard::set(
+            "ZEROCLAW_providers__connections__gemini__auth__mode",
+            "oauth",
+        );
+        let _secret = EnvVarGuard::set(
+            "ZEROCLAW_providers__connections__gemini__auth__client_secret",
+            "client-secret",
+        );
+        let mut config = Config {
+            providers: serde_json::from_value(serde_json::json!({
+                "connections": {"gemini": {"kind": "gemini"}},
+                "models": {}
+            }))
+            .unwrap(),
+            ..Config::default()
+        };
+
+        apply_env_overrides(&mut config).expect("compound OAuth overrides must be atomic");
+        let connection = serde_json::to_value(&config.providers.connections["gemini"]).unwrap();
+        assert_eq!(connection["auth"]["mode"], "oauth");
+        assert_eq!(connection["auth"]["client_secret"], "client-secret");
     }
 
     #[tokio::test]
@@ -578,16 +1187,15 @@ mod tests {
         assert!(
             applied
                 .paths
-                .contains("providers.models.anthropic.default.api_key"),
+                .contains("/providers/connections/legacy.anthropic.default/auth/api_key"),
         );
         // Env value is live in memory.
         assert_eq!(
             config
                 .providers
-                .models
-                .anthropic
-                .get("default")
-                .and_then(|c| c.base.api_key.as_deref()),
+                .connections
+                .get("legacy.anthropic.default")
+                .and_then(|connection| connection.api_key()),
             Some("sk-ant-from-env"),
         );
 
@@ -599,20 +1207,18 @@ mod tests {
         assert_eq!(
             to_save
                 .providers
-                .models
-                .anthropic
-                .get("default")
-                .and_then(|c| c.base.api_key.as_deref()),
+                .connections
+                .get("legacy.anthropic.default")
+                .and_then(|connection| connection.api_key()),
             Some("sk-ant-on-disk"),
             "secret resets to pre-override plaintext (not the `**** (encrypted)` mask)",
         );
         assert_ne!(
             to_save
                 .providers
-                .models
-                .anthropic
-                .get("default")
-                .and_then(|c| c.base.api_key.as_deref()),
+                .connections
+                .get("legacy.anthropic.default")
+                .and_then(|connection| connection.api_key()),
             Some("**** (encrypted)"),
             "must not corrupt the field with the display mask",
         );
@@ -753,6 +1359,17 @@ mod tests {
         );
     }
 
+    fn openai_stt_key(config: &Config) -> Option<String> {
+        let registry = config.provider_registry().expect("canonical registry");
+        registry
+            .resolve_asr(&"asr.openai".into())
+            .expect("migrated ASR model")
+            .selection
+            .connection
+            .api_key()
+            .map(str::to_owned)
+    }
+
     #[tokio::test]
     async fn openai_stt_environment_does_not_enable_an_absent_provider() {
         let _guard = super::env_test_lock().await;
@@ -795,15 +1412,15 @@ mod tests {
         });
         let configured_overrides = apply_env_overrides(&mut configured).expect("apply succeeds");
         assert_eq!(
-            configured
-                .transcription
-                .openai
-                .as_ref()
-                .and_then(|openai| openai.api_key.as_deref()),
+            openai_stt_key(&configured).as_deref(),
             Some("configured-key"),
             "an explicit config credential must beat ecosystem env vars",
         );
-        assert!(!configured_overrides.paths.contains(OPENAI_STT_API_KEY_PATH),);
+        assert!(
+            !configured_overrides
+                .paths
+                .contains(MIGRATED_OPENAI_STT_API_KEY_PATH)
+        );
 
         let mut existing_table = Config::default();
         existing_table.transcription.openai = Some(crate::schema::OpenAiSttConfig {
@@ -811,15 +1428,30 @@ mod tests {
             model: "custom-whisper-model".to_string(),
         });
         let applied = apply_env_overrides(&mut existing_table).expect("apply succeeds");
-        let openai = existing_table
-            .transcription
-            .openai
-            .as_ref()
-            .expect("existing table stays present");
-        assert_eq!(openai.api_key.as_deref(), Some("transcription-key"));
-        assert_eq!(openai.model, "custom-whisper-model");
-        assert!(applied.paths.contains(OPENAI_STT_API_KEY_PATH));
-        assert!(Config::prop_is_secret(OPENAI_STT_API_KEY_PATH));
+        assert_eq!(
+            openai_stt_key(&existing_table).as_deref(),
+            Some("transcription-key")
+        );
+        assert_eq!(
+            existing_table
+                .provider_registry()
+                .unwrap()
+                .resolve_asr(&"asr.openai".into())
+                .unwrap()
+                .selection
+                .model
+                .upstream_model(),
+            Some("custom-whisper-model")
+        );
+        assert!(
+            applied
+                .paths
+                .iter()
+                .any(|path| MIGRATED_OPENAI_STT_API_KEY_PATH.starts_with(path))
+        );
+        assert!(crate::schema::OpenAiSttConfig::prop_is_secret(
+            OPENAI_STT_API_KEY_PATH
+        ));
     }
 
     #[tokio::test]
@@ -839,25 +1471,19 @@ mod tests {
             model: "whisper-1".to_string(),
         });
         let applied = apply_env_overrides(&mut config).expect("apply succeeds");
-        assert_eq!(
-            config
-                .transcription
-                .openai
-                .as_ref()
-                .and_then(|openai| openai.api_key.as_deref()),
-            Some("openai-key"),
+        assert_eq!(openai_stt_key(&config).as_deref(), Some("openai-key"),);
+        assert!(
+            applied
+                .paths
+                .iter()
+                .any(|path| MIGRATED_OPENAI_STT_API_KEY_PATH.starts_with(path))
         );
-        assert!(applied.paths.contains(OPENAI_STT_API_KEY_PATH));
 
         let mut to_save = config.clone();
         mask_env_overrides_for_save(&mut to_save, &applied.snapshots).expect("mask succeeds");
         assert!(
-            to_save
-                .transcription
-                .openai
-                .as_ref()
-                .is_some_and(|openai| openai.api_key.is_none()),
-            "saving must restore the existing table's missing key",
+            openai_stt_key(&to_save).is_none(),
+            "saving must restore the migrated connection's missing key",
         );
         assert!(
             !toml::to_string(&to_save)
@@ -889,6 +1515,8 @@ mod tests {
             api_key: None,
             model: "whisper-1".to_string(),
         });
+        crate::migration::provider_inputs::normalize(&mut config)
+            .expect("project the legacy input before saving current config");
         config.save().await.expect("write the pre-bridge config");
         config.loaded_from = Some(config_path.clone());
 
@@ -902,7 +1530,7 @@ mod tests {
 
         let contents = std::fs::read_to_string(&config_path).expect("saved config exists");
         assert!(
-            contents.contains("[transcription.openai]"),
+            contents.contains("legacy.asr.section.openai"),
             "the explicitly configured provider section must remain durable: {contents}",
         );
         assert!(
@@ -911,12 +1539,12 @@ mod tests {
         );
         let reloaded = crate::migration::migrate_to_current(&contents)
             .expect("saved config can be loaded again");
-        let openai = reloaded
-            .transcription
-            .openai
-            .expect("the explicitly configured provider remains enabled");
-        assert!(openai.api_key.is_none());
-        assert_eq!(openai.model, "whisper-1");
+        let registry = reloaded.provider_registry().expect("canonical registry");
+        let openai = registry
+            .resolve_asr(&"asr.openai".into())
+            .expect("the migrated provider remains enabled");
+        assert!(openai.selection.connection.api_key().is_none());
+        assert_eq!(openai.selection.model.upstream_model(), Some("whisper-1"));
         assert_eq!(reloaded.gateway.request_timeout_secs, 91);
     }
 
@@ -935,29 +1563,70 @@ mod tests {
         let mut config = Config::default();
         config.transcription.openai = Some(crate::schema::OpenAiSttConfig::default());
         let applied = apply_env_overrides(&mut config).expect("apply succeeds");
-        assert_eq!(
-            config
-                .transcription
-                .openai
-                .as_ref()
-                .and_then(|openai| openai.api_key.as_deref()),
-            Some("zeroclaw-key"),
+        assert_eq!(openai_stt_key(&config).as_deref(), Some("zeroclaw-key"),);
+        assert!(
+            applied
+                .paths
+                .iter()
+                .any(|path| MIGRATED_OPENAI_STT_API_KEY_PATH.starts_with(path))
         );
-        assert!(applied.paths.contains(OPENAI_STT_API_KEY_PATH));
 
         env.set("ZEROCLAW_transcription__openai__api_key", "");
         let mut explicitly_cleared = Config::default();
         explicitly_cleared.transcription.openai = Some(crate::schema::OpenAiSttConfig::default());
         let cleared = apply_env_overrides(&mut explicitly_cleared).expect("apply succeeds");
         assert!(
-            explicitly_cleared
-                .transcription
-                .openai
-                .as_ref()
-                .and_then(|openai| openai.api_key.as_deref())
-                .is_none(),
+            openai_stt_key(&explicitly_cleared).is_none(),
             "an explicit empty schema-mirror value must not be refilled by native aliases",
         );
-        assert!(cleared.paths.contains(OPENAI_STT_API_KEY_PATH));
+        assert!(
+            cleared.paths.is_empty()
+                || cleared
+                    .paths
+                    .iter()
+                    .any(|path| MIGRATED_OPENAI_STT_API_KEY_PATH.starts_with(path))
+        );
+    }
+
+    #[tokio::test]
+    async fn migrated_openai_stt_schema_mirror_key_beats_native_bridge_including_clear() {
+        let _guard = super::env_test_lock().await;
+        let env = EnvSnapshot::clear(&[
+            "TRANSCRIPTION_API_KEY",
+            "OPENAI_API_KEY",
+            "ZEROCLAW_transcription__openai__api_key",
+        ]);
+        env.set("TRANSCRIPTION_API_KEY", "native-fixture");
+        let config = crate::migration::migrate_to_current(
+            "schema_version = 4\n[transcription.openai]\nmodel = 'whisper-1'\n",
+        )
+        .unwrap();
+        for (value, expected) in [("schema-fixture", Some("schema-fixture")), ("", None)] {
+            env.set("ZEROCLAW_transcription__openai__api_key", value);
+            let mut candidate = config.clone();
+            let applied = apply_env_overrides(&mut candidate).unwrap();
+            let registry = candidate.provider_registry().unwrap();
+            assert_eq!(
+                registry
+                    .resolve_asr(&"asr.openai".into())
+                    .unwrap()
+                    .selection
+                    .connection
+                    .api_key(),
+                expected
+            );
+            assert!(applied.paths.contains(MIGRATED_OPENAI_STT_API_KEY_PATH));
+            mask_env_overrides_for_save(&mut candidate, &applied.snapshots).unwrap();
+            let registry = candidate.provider_registry().unwrap();
+            assert!(
+                registry
+                    .resolve_asr(&"asr.openai".into())
+                    .unwrap()
+                    .selection
+                    .connection
+                    .api_key()
+                    .is_none()
+            );
+        }
     }
 }

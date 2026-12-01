@@ -45,6 +45,7 @@ struct OpenRouterCreditsData {
 }
 
 fn active_openrouter_management_key(config: &Config) -> Option<(String, String)> {
+    let registry = config.provider_registry().ok()?;
     let mut agents: Vec<_> = config.agents.iter().collect();
     agents.sort_by_key(|(left, _)| *left);
 
@@ -52,24 +53,28 @@ fn active_openrouter_management_key(config: &Config) -> Option<(String, String)>
         if !agent.enabled {
             return None;
         }
-        let (family, alias) = agent.model_provider.as_str().split_once('.')?;
-        if family != "openrouter" {
+        let model = registry
+            .resolve_chat(&agent.model_provider.as_str().into())
+            .ok()?;
+        let zeroclaw_config::provider_registry::ProviderConnection::OpenRouter(provider) =
+            model.selection.connection
+        else {
+            return None;
+        };
+        if !provider.extra.credit_balance_enabled {
             return None;
         }
-        let provider = config.providers.models.openrouter.get(alias)?;
-        if !provider.credit_balance_enabled {
-            return None;
-        }
-        provider
-            .base
-            .api_key
-            .as_deref()
+        model
+            .selection
+            .connection
+            .api_key()
             .filter(|key| !key.is_empty())?;
         provider
+            .extra
             .management_api_key
             .as_deref()
             .filter(|key| !key.is_empty())
-            .map(|key| (alias.to_owned(), key.to_owned()))
+            .map(|key| (model.selection.model.provider().to_string(), key.to_owned()))
     })
 }
 
@@ -375,12 +380,10 @@ pub(crate) fn agent_model(config: &Config, alias: &str) -> Option<AgentModel> {
     } else {
         Some(agent.model_provider.as_str().to_string())
     };
-    let resolved = config.resolved_model_provider_for_agent(alias);
-    let model = resolved
-        .as_ref()
-        .and_then(|(_, _, cfg)| cfg.model.clone())
+    let model = config
+        .resolve_model_id(agent.model_provider.as_str())
         .unwrap_or_default();
-    let temperature = resolved.as_ref().and_then(|(_, _, cfg)| cfg.temperature);
+    let temperature = config.resolve_model_temperature(agent.model_provider.as_str());
     Some(AgentModel {
         provider_ref,
         model,
@@ -443,12 +446,15 @@ pub async fn handle_api_status(
                 (provider_ref, model, temperature, backend)
             }
             None => (
-                config
-                    .providers
-                    .models
-                    .iter_entries()
-                    .next()
-                    .map(|(ty, alias, _)| format!("{ty}.{alias}")),
+                config.provider_registry().ok().and_then(|registry| {
+                    registry
+                        .models
+                        .iter()
+                        .find(|(_, model)| {
+                            model.capability() == zeroclaw_api::capability::Capability::Chat
+                        })
+                        .map(|(reference, _)| reference.to_string())
+                }),
                 state.model.clone(),
                 state.temperature,
                 state.mem.name().to_string(),
@@ -1134,7 +1140,16 @@ pub async fn handle_api_doctor(
     }
 
     let config = state.config.read().clone();
-    let results = zeroclaw_runtime::doctor::diagnose(&config);
+    let results = match zeroclaw_runtime::doctor::diagnose_nonblocking(&config).await {
+        Ok(results) => results,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": error.to_string()})),
+            )
+                .into_response();
+        }
+    };
 
     let ok_count = results
         .iter()
@@ -1177,19 +1192,14 @@ async fn resolve_memory_handle(
             )})),
         ));
     }
-    let api_key = config
-        .resolved_model_provider_for_agent(alias)
-        .and_then(|(_, _, cfg)| cfg.api_key.clone());
-    zeroclaw_memory::create_memory_for_agent(&config, alias, api_key.as_deref())
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(
-                    serde_json::json!({"error": format!("Failed to build per-agent memory: {e:#}")}),
-                ),
-            )
-        })
+    zeroclaw_memory::create_memory_for_agent(&config, alias)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("Failed to build per-agent memory: {e:#}")})),
+        )
+    })
 }
 
 /// GET /api/memory — list or search memory entries
@@ -2534,8 +2544,10 @@ pub(crate) mod tests {
         config.agents.insert("assistant".into(), agent);
 
         assert_eq!(
-            active_openrouter_management_key(&config),
-            Some(("primary".into(), "management-key".into()))
+            active_openrouter_management_key(&zeroclaw_config::migration::admit_test_input(
+                &config
+            )),
+            Some(("legacy.openrouter.primary".into(), "management-key".into()))
         );
 
         config
@@ -2545,7 +2557,12 @@ pub(crate) mod tests {
             .get_mut("primary")
             .unwrap()
             .credit_balance_enabled = false;
-        assert!(active_openrouter_management_key(&config).is_none());
+        assert!(
+            active_openrouter_management_key(&zeroclaw_config::migration::admit_test_input(
+                &config
+            ))
+            .is_none()
+        );
         // Disabling reporting retains both credentials and inference routing.
         let provider = config
             .providers
@@ -2559,10 +2576,20 @@ pub(crate) mod tests {
             Some("management-key")
         );
         provider.credit_balance_enabled = true;
-        assert!(active_openrouter_management_key(&config).is_some());
+        assert!(
+            active_openrouter_management_key(&zeroclaw_config::migration::admit_test_input(
+                &config
+            ))
+            .is_some()
+        );
 
         config.agents.get_mut("assistant").unwrap().enabled = false;
-        assert!(active_openrouter_management_key(&config).is_none());
+        assert!(
+            active_openrouter_management_key(&zeroclaw_config::migration::admit_test_input(
+                &config
+            ))
+            .is_none()
+        );
     }
 
     #[test]
@@ -2585,7 +2612,12 @@ pub(crate) mod tests {
         };
         config.agents.insert("assistant".into(), agent);
 
-        assert!(active_openrouter_management_key(&config).is_none());
+        assert!(
+            active_openrouter_management_key(&zeroclaw_config::migration::admit_test_input(
+                &config
+            ))
+            .is_none()
+        );
     }
 
     #[tokio::test]
@@ -2648,13 +2680,17 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(
-            active_openrouter_management_key(&config),
-            Some(("first".into(), "key-first".into()))
+            active_openrouter_management_key(&zeroclaw_config::migration::admit_test_input(
+                &config
+            )),
+            Some(("legacy.openrouter.first".into(), "key-first".into()))
         );
         config.agents.get_mut("a-agent").unwrap().enabled = false;
         assert_eq!(
-            active_openrouter_management_key(&config),
-            Some(("second".into(), "key-second".into()))
+            active_openrouter_management_key(&zeroclaw_config::migration::admit_test_input(
+                &config
+            )),
+            Some(("legacy.openrouter.second".into(), "key-second".into()))
         );
     }
 
@@ -2761,7 +2797,7 @@ pub(crate) mod tests {
         assert_eq!(
             response_json(response).await,
             serde_json::json!({
-                "provider_alias":"primary","total_credits":40.0,"total_usage":7.5,"remaining_credits":32.5
+                "provider_alias":"legacy.openrouter.primary","total_credits":40.0,"total_usage":7.5,"remaining_credits":32.5
             })
         );
     }
@@ -3131,6 +3167,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_state(config: zeroclaw_config::schema::Config) -> AppState {
+        let config = zeroclaw_config::migration::admit_test_input(&config);
         let state_authority = zeroclaw_runtime::LiveConfigAuthority::new(config);
         AppState {
             config: state_authority.live_handle(),
@@ -3265,6 +3302,42 @@ pub(crate) mod tests {
                 "base_url": "http://10.0.0.2:42617/peer",
             }])
         );
+    }
+
+    #[test]
+    fn agent_model_resolves_canonical_model_and_preset_for_status_consumers() {
+        let mut config = Config {
+            providers: toml::from_str(
+                r#"
+[connections."gateway.prod"]
+kind = "custom"
+uri = "https://example.test/v1"
+[model_presets."chat.defaults"]
+capability = "chat"
+options = { temperature = 0.35 }
+[models."chat.fast.us"]
+capability = "chat"
+provider = "gateway.prod"
+model = "upstream-chat-model"
+preset = "chat.defaults"
+"#,
+            )
+            .unwrap(),
+            ..Config::default()
+        };
+        config.agents.insert(
+            "support".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                model_provider: "chat.fast.us".into(),
+                ..Default::default()
+            },
+        );
+
+        let model = agent_model(&config, "support").unwrap();
+        assert_eq!(model.provider_ref.as_deref(), Some("chat.fast.us"));
+        assert_eq!(model.model, "upstream-chat-model");
+        assert_eq!(model.temperature, Some(0.35));
+        assert!(agent_model(&config, "missing").is_none());
     }
 
     #[tokio::test]
