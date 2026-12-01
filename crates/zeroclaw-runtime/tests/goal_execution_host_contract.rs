@@ -13795,7 +13795,6 @@ async fn supervisor_external_cancel_pauses_before_the_admitted_parent_settles() 
     let cancellation = timeout(Duration::from_secs(2), cancel)
         .await
         .expect("external cancellation completes after the parent settles")
-        .unwrap()
         .unwrap();
     if let Some(delivery) = cancellation.failure_notice {
         delivery.deliver().await.unwrap();
@@ -14025,7 +14024,6 @@ async fn exercise_external_cancel_preserves_newer_epoch(owned_successor: bool) {
     let cancellation = timeout(Duration::from_secs(2), cancel)
         .await
         .expect("stale external cancellation completes after the parent settles")
-        .unwrap()
         .unwrap();
     if let Some(delivery) = cancellation.failure_notice {
         delivery.withdraw().await;

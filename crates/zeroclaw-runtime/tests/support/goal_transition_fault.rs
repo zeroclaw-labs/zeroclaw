@@ -191,7 +191,7 @@ impl FinishFaultRegistry {
         observation: Arc<GoalRegistryObservation>,
     ) -> Self {
         let mut registry = Self::new(store, "unused-fixture-fault", None, None);
-        *registry.remaining_reason.lock().unwrap() = None;
+        registry.remaining.lock().unwrap().clear();
         registry.observation = Some(observation);
         registry
     }
