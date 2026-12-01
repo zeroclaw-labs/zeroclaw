@@ -208,7 +208,7 @@ This approval route is independent of Goal stream ownership: an authorized
 older client that resumes the same session can receive approval requests even
 though it cannot receive the Goal stream; the stream owner no longer receives
 those requests. If the resumer lacks form capability, form prompts are not
-sent to either client and the agent receives them as dismissed.
+sent to either client.
 
 During initialization a native client can send
 `"clientCapabilities": {"replyOccurrence": {}}`. This opts in only that
