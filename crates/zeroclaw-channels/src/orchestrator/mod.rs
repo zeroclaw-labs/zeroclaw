@@ -60159,7 +60159,7 @@ Done."#;
         );
     }
 
-    // --- Surface 1(a) regression tests ---
+    // --- Channel prompt tool-framing regression tests ---
 
     fn build_msg_for_signal_test() -> zeroclaw_api::channel::ChannelMessage {
         zeroclaw_api::channel::ChannelMessage {
@@ -60437,7 +60437,7 @@ Done."#;
         // The wrapper now unpacks only the channel-name and bot_mention
         // from the ChannelMessage into `build_channel_system_prompt`. The
         // volatile per-turn fields (reply_target, sender, message_id) live
-        // in the turn-context preamble, not here. See
+        // in the turn-context preamble, not here.
         let msg = channel_message("discord", None);
         let prompt = build_channel_system_prompt_for_message("Base.", &msg, None);
         assert!(

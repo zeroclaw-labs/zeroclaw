@@ -379,7 +379,7 @@ impl Drop for RefreshOwner {
 }
 
 /// The revoked-fingerprint list the daemon's WSS mTLS verifier reads for
-/// connect-time revocation refusal (A5). The ledger materializes it on revoke.
+/// connect-time revocation refusal. The ledger materializes it on revoke.
 pub fn revoked_list_path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("tls").join("revoked")
 }
@@ -2923,7 +2923,7 @@ mod tests {
     #[test]
     fn revoke_materializes_the_crl_file_for_the_wss_verifier() {
         // P1 contract: revoking in the ledger writes <data_dir>/tls/revoked so the
-        // WSS verifier refuses that cert on the next connect (A5).
+        // WSS verifier refuses that cert on the next connect.
         let dir = tempfile::tempdir().unwrap();
         let led = CertLedger::open(dir.path(), None).unwrap();
         led.record_issued(&entry("fpA", "dev1"), false).unwrap();
