@@ -3,8 +3,8 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -18,12 +18,13 @@ use tokio::{
 use zeroclaw_api::{
     model_provider::ChatMessage,
     task::{TaskRecord, TaskStatus},
-    turn_stop::{TurnStopCode, turn_stop},
 };
 use zeroclaw_commands::goal::GoalCommand;
 
 use crate::{
-    accounting::{GOAL_OPERATION_ACCOUNTING, GoalOperationAccountingFactory},
+    accounting::{
+        GOAL_OPERATION_ACCOUNTING, GoalAccountingFailure, GoalOperationAccountingFactory,
+    },
     checkpoint::{GoalCheckpointClosed, GoalDeferredControlTicket, GoalParentTurnCheckpoint},
     task::{
         GoalAccountingState, GoalBlocker, GoalBlockerKind, GoalPauseReason, GoalPauseState,
@@ -33,30 +34,37 @@ use crate::{
 
 use super::{
     GoalExecutionNotice, GoalExecutionRequest, GoalExecutionScope, GoalFailureReason,
-    GoalHostSettings, GoalIngressContext, GoalParentTurn, GoalResponse, GoalRuntime,
-    GoalRuntimeSubmission, GoalSessionDriver, GoalSessionExecutionLease, GoalSessionLease,
-    GoalTurnBoundary, GoalVerifierAttribution, GoalVerifierTurn, goal_verifier_feedback_message,
+    GoalHostSettings, GoalHostSettingsSource, GoalIngressContext, GoalParentTurn, GoalResponse,
+    GoalRuntime, GoalRuntimeSubmission, GoalSessionDriver, GoalSessionExecutionLease,
+    GoalSessionLease, GoalStatusProjection, GoalTurnBoundary, GoalVerifierAttribution,
+    GoalVerifierTurn, goal_verifier_feedback_message,
 };
 
 mod deferred_control;
+mod external_stop;
 mod failure_delivery;
 mod launch_guard;
 pub use deferred_control::{
     GoalControlAbandonReason, GoalControlAdmission, GoalDeferredClosed, GoalDeferredCommit,
     GoalDeferredControl, GoalDeferredReady,
 };
+use external_stop::GoalExternalStopDuty;
+pub use external_stop::{
+    GoalExternalCancellation, GoalExternalCancellationFence, GoalExternalCancellationScope,
+    GoalExternalCancellationTarget, GoalExternalStopDisposition,
+};
 pub use failure_delivery::GoalFailureNoticeDelivery;
-use launch_guard::GoalLaunchGuard;
+pub(super) use launch_guard::GoalLaunchGuard;
+use launch_guard::GoalLaunchOwner;
 
 const MAX_VERIFIER_REASON_CHARS: usize = 2_000;
 const MAX_VERIFIER_BLOCKERS: usize = 16;
 const MAX_VERIFIER_BLOCKER_MESSAGE_CHARS: usize = 2_000;
-const MAX_VERIFIER_BLOCKER_PAYLOAD_BYTES: usize = 4 * 1024;
-const MAX_VERIFIER_RESPONSE_BYTES: usize = 512 * 1024;
-const ORDINARY_BUDGET_PAUSE_DESCRIPTION: &str =
-    "An ordinary [cost] daily or monthly limit refused the next Goal model call.";
-const ORDINARY_BUDGET_BLOCKER_MESSAGE: &str =
-    "Wait for that cost limit to reset or raise it, then resume explicitly.";
+const LIFECYCLE_PERSISTENCE_FAILED: &str = "lifecycle_persistence_failed";
+/// Maximum UTF-8 bytes accepted before parsing a verifier response.
+const MAX_VERIFIER_RESPONSE_BYTES: usize = 1_048_576;
+/// Maximum compact-JSON bytes retained for one blocker payload.
+pub(super) const MAX_VERIFIER_BLOCKER_PAYLOAD_BYTES: usize = 4_096;
 
 /// Terminal or paused result of one owned Goal execution epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,25 +75,13 @@ pub enum GoalExecutionOutcome {
     Fenced,
 }
 
-/// Durable external pause outcome and any outstanding failure publication.
-/// The caller must deliver or explicitly withdraw the notice without holding
-/// its session's foreground or command lease.
-#[derive(Debug)]
-#[must_use = "settle any returned failure publication"]
-pub struct GoalExternalCancellation {
-    /// Result of the exact task/epoch pause transition.
-    pub transition: GoalTransitionResult,
-    /// Publication custody retained after the admitted operation settles.
-    pub failure_notice: Option<GoalFailureNoticeDelivery>,
-}
-
 /// A Goal command result whose surface lease remains held until the transport
 /// has finished the post-transition lifecycle work for that exact command.
 ///
 /// The response is intentionally separate from the lease so an adapter can
 /// render it while retaining command ownership. A newly admitted execution also
-/// retains supervisor custody until launch or pre-launch pause settles; the
-/// supervisor cannot retire while that custody remains held.
+/// retains supervisor custody until worker registration or synchronous cleanup
+/// transfer; unresolved cleanup still prevents supervisor retirement.
 pub struct GoalExecutionSubmission {
     response: GoalResponse,
     /// A newly admitted epoch is held until its representation surface has
@@ -95,15 +91,73 @@ pub struct GoalExecutionSubmission {
     /// A replaced predecessor has been fenced durably, but must settle before
     /// the admitted successor can launch.
     predecessor: Option<GoalExecutionScope>,
+    lifecycle_receipt: Option<GoalLifecycleReceipt>,
     /// Retained so the surface can reacquire its command/liveness lease after
     /// waiting for a predecessor, without holding that lease across the wait.
     driver: Arc<dyn GoalSessionDriver>,
     ingress: GoalIngressContext,
+    /// Operation provenance only, not a retained settings or policy snapshot.
+    settings_stamp: Option<GoalAdmissionSettingsStamp>,
     _lease: Option<GoalSessionLease>,
     /// Idle ordinary-turn ownership remains held through response delivery.
     boundary: Option<GoalTurnBoundary>,
     /// Owns cancellation cleanup and restart admission until worker handoff.
     launch_guard: GoalLaunchGuard,
+}
+
+// Carry only the original publication identity across predecessor waits; live
+// policy is still read from the canonical source at the later use boundary.
+struct GoalAdmissionSettingsStamp {
+    source: GoalHostSettingsSource,
+    revision: zeroclaw_config::live::ConfigRevision,
+}
+
+impl GoalAdmissionSettingsStamp {
+    fn capture(settings: &GoalHostSettings<'_>) -> Option<Self> {
+        settings.snapshot.map(|snapshot| Self {
+            source: snapshot.source.clone(),
+            revision: snapshot.revision,
+        })
+    }
+
+    fn validate(&self, expected: &GoalHostSettingsSource) -> Result<()> {
+        self.validate_generation(expected)?;
+        super::validate_goal_settings_revision(self.revision, expected.config.revision())
+    }
+
+    fn validate_generation(&self, expected: &GoalHostSettingsSource) -> Result<()> {
+        ensure!(
+            self.source.config.same_storage(&expected.config)
+                && self.source.owner_pid == expected.owner_pid
+                && self.source.owner_boot_id == expected.owner_boot_id,
+            "Goal settings do not belong to this host generation"
+        );
+        Ok(())
+    }
+}
+
+fn is_forward_settings_conflict(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<super::GoalSettingsRevisionChange>()
+        == Some(&super::GoalSettingsRevisionChange::ForwardPublication)
+}
+
+/// Identifies the committed command outcome independently of the worker it fenced.
+struct GoalLifecycleReceipt {
+    task_id: String,
+    session_id: String,
+    status: TaskStatus,
+    execution_epoch: i64,
+}
+
+impl GoalLifecycleReceipt {
+    fn new(projection: GoalStatusProjection, ingress: &GoalIngressContext) -> Self {
+        Self {
+            task_id: projection.task_id,
+            session_id: ingress.session_key().durable_id(),
+            status: projection.status,
+            execution_epoch: projection.execution_epoch,
+        }
+    }
 }
 
 impl std::fmt::Debug for GoalExecutionSubmission {
@@ -159,13 +213,17 @@ pub struct GoalExecutionEngine {
 /// It deliberately knows neither transport routing nor provider policy.
 pub struct GoalExecutionSupervisor {
     engine: Arc<GoalExecutionEngine>,
-    workers: Arc<Mutex<HashMap<String, Arc<Mutex<GoalWorker>>>>>,
+    workers: GoalWorkerMap,
+    /// Exact unlaunched custody, independent of notice publication latches.
+    launches: Arc<GoalLaunchOwner>,
     /// Publication custody for unlaunched epochs, not durable lifecycle state.
     unlaunched_failure_notices:
         Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<GoalFailurePublication>>>>>,
     restart_gate: Option<Arc<GoalExecutionRestartGate>>,
+    /// Canonical generation source, required by coordinator-managed hosts.
+    settings_source: Option<GoalHostSettingsSource>,
     /// Process-local cancellation only; task rows remain lifecycle authority.
-    pending_boundaries: Mutex<HashMap<String, Vec<GoalParentTurnCheckpoint>>>,
+    pending_boundaries: Mutex<HashMap<String, Vec<deferred_control::PendingBoundary>>>,
     custody_gate: GoalSupervisorCustodyGate,
 }
 
@@ -212,13 +270,14 @@ impl GoalSupervisorCustodyGate {
 
 /// Process-local coordinator for the Goal executors admitted by one daemon.
 ///
-/// It retains only weak worker owners. Durable identity, lifecycle, and usage
-/// remain in the task control plane; this coordinator exists solely to fence
+/// It retains supervisors until atomic retirement proves their duties settled.
+/// Durable identity, lifecycle, and usage remain in the task control plane;
+/// this coordinator exists solely to fence
 /// fresh execution admission and drain already-admitted work before a daemon
 /// replacement tears down its transport hosts.
 pub struct GoalExecutionRestartCoordinator {
     gate: Arc<GoalExecutionRestartGate>,
-    supervisors: Mutex<Vec<Weak<GoalExecutionSupervisor>>>,
+    supervisors: Mutex<Vec<Arc<GoalExecutionSupervisor>>>,
 }
 
 impl Default for GoalExecutionRestartCoordinator {
@@ -237,19 +296,23 @@ impl GoalExecutionRestartCoordinator {
 
     /// Create and retain a supervisor for one transport-owned Goal host.
     ///
-    /// The weak registration is deliberately not a second session registry:
+    /// The retained registration is deliberately not a second session registry:
     /// the supervisor's durable scope remains the sole identity authority.
+    /// The settings source must be the actual host generation's canonical
+    /// handle. Every public admission verifies its captured pair against it.
     pub async fn new_supervisor(
         &self,
         engine: Arc<GoalExecutionEngine>,
+        settings_source: GoalHostSettingsSource,
     ) -> Arc<GoalExecutionSupervisor> {
         let supervisor = Arc::new(GoalExecutionSupervisor::with_restart_gate(
             engine,
             Arc::clone(&self.gate),
+            settings_source,
         ));
         let mut supervisors = self.supervisors.lock().await;
-        supervisors.retain(|candidate| candidate.strong_count() > 0);
-        supervisors.push(Arc::downgrade(&supervisor));
+        supervisors.retain(|candidate| !candidate.custody_gate.retired.load(Ordering::Acquire));
+        supervisors.push(Arc::clone(&supervisor));
         supervisor
     }
 
@@ -258,83 +321,170 @@ impl GoalExecutionRestartCoordinator {
     /// Once this returns, all Goal work admitted by the retiring daemon has
     /// either settled under a restart fence or has been classified fail-closed.
     pub async fn quiesce_for_restart(&self) -> Result<()> {
-        self.begin_policy_cutover().await;
+        self.gate.close_for_restart().await;
         let supervisors = {
             let mut registered = self.supervisors.lock().await;
-            let supervisors = registered
-                .iter()
-                .filter_map(Weak::upgrade)
-                .collect::<Vec<_>>();
-            registered.retain(|candidate| candidate.strong_count() > 0);
-            supervisors
+            registered.retain(|candidate| !candidate.custody_gate.retired.load(Ordering::Acquire));
+            registered.clone()
         };
         let mut restart_fences = Vec::with_capacity(supervisors.len());
         let mut failure = None;
-        for supervisor in supervisors {
+        for supervisor in &supervisors {
             let fence = supervisor.fence_for_restart().await;
             if let Some(error) = fence.error {
-                failure.get_or_insert(error);
+                retain_lifecycle_error(&mut failure, error);
             }
-            restart_fences.push((supervisor, fence.scopes));
+            restart_fences.push((supervisor.clone(), fence.scopes, fence.launch_scopes));
         }
         // Every host is durably fenced before any one host is allowed to wait
         // for an admitted operation. A slow worker must not leave another
         // transport host Running during the same daemon cutover.
         let mut deliveries = Vec::new();
-        for (supervisor, scopes) in restart_fences {
-            let drain = supervisor.drain_restart_fence(scopes).await;
+        for (supervisor, scopes, launch_scopes) in restart_fences {
+            let drain = supervisor.drain_restart_fence(scopes, launch_scopes).await;
             deliveries.extend(drain.failure_notices);
             if let Some(error) = drain.error {
-                failure.get_or_insert(error);
+                retain_lifecycle_error(&mut failure, error);
             }
         }
         for delivery in deliveries {
-            delivery.deliver().await;
+            settle_failure_notice(delivery).await;
         }
         if let Some(error) = failure {
+            self.gate.mark_unresolved();
             return Err(error);
         }
+        // Only atomic duty/custody checks authorize retirement, never external
+        // reference counts. A still-live adapter already replaces an exactly
+        // retired slot before retrying its next explicit command.
+        for supervisor in &supervisors {
+            supervisor.try_retire().await;
+        }
+        self.supervisors
+            .lock()
+            .await
+            .retain(|candidate| !candidate.custody_gate.retired.load(Ordering::Acquire));
         Ok(())
     }
 
     /// Close fresh Goal admission while a prospective runtime policy is being
-    /// classified and durably applied. A failed prospective cutover must call
-    /// [`Self::reopen_for_generation`] before retaining the current runtime.
-    pub async fn begin_policy_cutover(&self) {
-        self.gate.close_admission().await;
+    /// classified and durably applied. Retain the returned closure in the
+    /// existing config job until publication and every owed drain is observed.
+    /// Dropping it leaves this generation fail-closed; Drop never runs cleanup.
+    pub async fn begin_policy_cutover(&self) -> GoalPolicyCutover {
+        self.gate.begin_policy_cutover().await
+    }
+
+    /// Release only this job's closure after its complete disposition.
+    /// A pre-cancellation storage refusal may release it without fencing any
+    /// worker. After cancellation commits, the caller must first observe all
+    /// selected drains, even if saving or publishing failed. Expansion keeps
+    /// execution closed until an actually reconciled replacement generation.
+    /// Returns an error for a foreign token; its own selected launch custody
+    /// must already have been settled by the policy fence drain.
+    pub async fn finish_policy_cutover(
+        &self,
+        mut cutover: GoalPolicyCutover,
+        require_runtime_replacement: bool,
+    ) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&self.gate, &cutover.gate),
+            "Goal policy cutover belongs to another coordinator"
+        );
+        let _barrier = self.gate.barrier.write().await;
+        let mut state = self.gate.state();
+        state.runtime_replacement |= require_runtime_replacement;
+        state.policy_cutovers -= 1;
+        cutover.active = false;
+        self.gate.publish_closed(&state);
+        Ok(())
     }
 
     /// Reopen admission for the next daemon generation after the retiring
     /// generation has fully quiesced.
     pub async fn reopen_for_generation(&self) {
-        self.gate.reopen().await;
+        // Preserve the lower-level API. Production generation owners use the
+        // checked form so a refusal cannot be counted as successful startup.
+        if self.reopen_for_generation_checked().await.is_err() {
+            zeroclaw_log::record!(
+                ERROR,
+                zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note)
+                    .with_attrs(serde_json::json!({"error_key": "goal_policy_cutover_failed"})),
+                "Goal generation admission remains closed while lifecycle duties are unresolved"
+            );
+        }
     }
 
-    /// Return the current process-local Goal-policy generation.
-    pub fn policy_generation(&self) -> u64 {
-        self.gate.policy_generation()
+    /// Reopen only after old jobs and supervisor duties have actually drained.
+    /// The caller must reconcile the installed generation's canonical policy
+    /// before invoking this operation; this is not an authorization grant.
+    pub async fn reopen_for_generation_checked(&self) -> Result<()> {
+        let _barrier = self.gate.barrier.write().await;
+        let supervisors = self.supervisors.lock().await.clone();
+        for supervisor in &supervisors {
+            if !supervisor.launches.is_empty() {
+                supervisor.launches.log_reopen_refusal();
+            }
+            ensure!(
+                supervisor.duties_settled().await,
+                "Goal generation still owns worker, launch or publication duties"
+            );
+        }
+        let mut state = self.gate.state();
+        ensure!(
+            state.policy_cutovers == 0 && state.policy_drains == 0,
+            "Goal policy cutovers or drains remain active"
+        );
+        state.restart = false;
+        state.runtime_replacement = false;
+        state.unresolved = false;
+        self.gate.publish_closed(&state);
+        Ok(())
     }
 
     /// Drain only the exact pre-cancel epochs revoked by a live policy change.
     ///
     /// Every target and every registered live owner is attempted. The first
     /// failure is returned only after the remaining exact scopes have drained.
+    /// The retained policy job must call this only after its complete exact
+    /// batch cancellation commits; it must retain its cutover token throughout.
+    /// This lifecycle primitive never authorizes or performs cancellation.
     ///
     /// # Errors
     ///
     /// Returns the first invalid target or exact-scope drain failure after all
     /// remaining targets and registered owners have been attempted.
     pub async fn stop_revoked_in_place(&self, targets: &[GoalPolicyTarget]) -> Result<()> {
+        self.fence_revoked_in_place(targets).await.drain().await
+    }
+
+    /// Close all selected checkpoints after the cancellation batch commits,
+    /// without awaiting any worker, launch cleanup or failure publication.
+    /// Retain the result in the config job through save/publication and release
+    /// the config writer before calling [`GoalPolicyFence::drain`]. Invalid
+    /// targets are retained as errors while safe remaining targets are fenced.
+    pub async fn fence_revoked_in_place(&self, targets: &[GoalPolicyTarget]) -> GoalPolicyFence {
+        {
+            let mut state = self.gate.state();
+            state.policy_drains += 1;
+            self.gate.publish_closed(&state);
+        }
+        // Arm before the first await: cancellation leaves an explicit closed
+        // generation, while the existing supervisors retain their real duties.
+        let mut fence = GoalPolicyFence {
+            gate: self.gate.clone(),
+            scopes: Vec::new(),
+            error: None,
+            active: true,
+        };
         let supervisors = {
             let mut registered = self.supervisors.lock().await;
-            let supervisors = registered
-                .iter()
-                .filter_map(Weak::upgrade)
-                .collect::<Vec<_>>();
-            registered.retain(|candidate| candidate.strong_count() > 0);
-            supervisors
+            registered.retain(|candidate| !candidate.custody_gate.retired.load(Ordering::Acquire));
+            registered.clone()
         };
-        let mut failure = None;
+        let mut seen = std::collections::HashSet::new();
+        // Complete discovery and checkpoint fencing for the entire selected
+        // set before any worker, launch reconciliation or publication waits.
         for target in targets {
             let scope = match GoalExecutionScope::new(
                 target.task_id.clone(),
@@ -343,37 +493,208 @@ impl GoalExecutionRestartCoordinator {
             ) {
                 Ok(scope) => scope,
                 Err(error) => {
-                    failure.get_or_insert(error);
+                    retain_lifecycle_error(&mut fence.error, error);
                     continue;
                 }
             };
+            if !seen.insert(target.task_id.as_str()) {
+                zeroclaw_log::record!(
+                    ERROR,
+                    zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note)
+                        .with_attrs(
+                            serde_json::json!({"error_key": "goal_policy_drain_repeated_task"})
+                        ),
+                    "Goal policy drain contains a repeated task identity"
+                );
+                retain_lifecycle_error(
+                    &mut fence.error,
+                    anyhow::Error::msg("Goal policy drain contains a repeated task identity"),
+                );
+                continue;
+            }
             for supervisor in &supervisors {
-                if supervisor.owns_scope(&scope).await
-                    && let Err(error) = supervisor.drain_lifecycle_fence(&scope).await
-                {
-                    failure.get_or_insert(error);
+                // An ordinary-boundary deferred command may have no resident
+                // worker or armed launch yet. Its exact revoked session still
+                // loses eligibility before any selected worker is awaited.
+                supervisor
+                    .close_pending_boundaries(Some(scope.session_id()))
+                    .await;
+                if supervisor.owns_scope(&scope).await {
+                    supervisor.fence_revoked_scope(&scope).await;
+                    fence.scopes.push((supervisor.clone(), scope.clone()));
                 }
             }
         }
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        Ok(())
+        fence
     }
 }
 
 struct GoalExecutionRestartGate {
     closed: AtomicBool,
-    policy_generation: AtomicU64,
     barrier: Arc<RwLock<()>>,
+    /// This creates ordering ownership only, never policy or task state.
+    closures: std::sync::Mutex<GoalAdmissionClosures>,
+}
+
+#[derive(Default)]
+struct GoalAdmissionClosures {
+    policy_cutovers: usize,
+    policy_drains: usize,
+    restart: bool,
+    runtime_replacement: bool,
+    unresolved: bool,
+}
+
+/// One retained policy job's process-local execution-admission closure.
+/// It is not cloneable and cannot release a different job's closure.
+#[must_use = "retain until the config job observes all required drains"]
+pub struct GoalPolicyCutover {
+    gate: Arc<GoalExecutionRestartGate>,
+    active: bool,
+}
+
+/// Exact committed-policy cleanup retained across config publication.
+/// Dropping it never drains or certifies completion: supervisor duties remain
+/// retained and the generation stays closed for explicit lifecycle recovery.
+#[must_use = "observe every selected policy drain after releasing config serialization"]
+pub struct GoalPolicyFence {
+    gate: Arc<GoalExecutionRestartGate>,
+    scopes: Vec<(Arc<GoalExecutionSupervisor>, GoalExecutionScope)>,
+    error: Option<anyhow::Error>,
+    active: bool,
+}
+
+impl GoalPolicyFence {
+    /// Observe each exact owner and its owed failure delivery, preserving the
+    /// first actual error and real secondary causes without starting any model
+    /// work. The caller must not hold config/command/foreground serialization.
+    /// Errors are returned only after safe remaining scopes and owed notices
+    /// have been attempted. Owed notices are attempted once; a publication
+    /// failure is logged and is not a cutover error. An error never proves
+    /// the generation can reopen.
+    pub async fn drain(mut self) -> Result<()> {
+        let mut deliveries = Vec::new();
+        for (supervisor, scope) in &self.scopes {
+            match supervisor.drain_lifecycle_fence(scope).await {
+                Ok(mut drain) => {
+                    deliveries.extend(drain.failure_notice);
+                    if let Some(error) = drain.error.take() {
+                        retain_lifecycle_error(&mut self.error, error);
+                    }
+                    if supervisor.launches.owns(scope) {
+                        retain_lifecycle_error(
+                            &mut self.error,
+                            anyhow::Error::msg(
+                                "Goal policy cutover still owns unresolved launch cleanup",
+                            ),
+                        );
+                    }
+                }
+                Err(error) => retain_lifecycle_error(&mut self.error, error),
+            }
+        }
+        for delivery in deliveries {
+            settle_failure_notice(delivery).await;
+        }
+        {
+            let mut state = self.gate.state();
+            state.policy_drains -= 1;
+            state.unresolved |= self.error.is_some();
+            self.active = false;
+            self.gate.publish_closed(&state);
+        }
+        match self.error.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for GoalPolicyFence {
+    fn drop(&mut self) {
+        if self.active {
+            if let Some(error) = &self.error {
+                let text = format!("Goal policy fence was abandoned with an error: {error:#}");
+                let protected = self
+                    .scopes
+                    .first()
+                    .and_then(|(supervisor, _)| supervisor.engine.diagnostic_text_guard.as_ref())
+                    .map_or_else(
+                        || "[Goal policy cleanup diagnostic withheld]".to_owned(),
+                        |guard| guard.guard_diagnostic_text(&text),
+                    );
+                zeroclaw_log::record!(
+                    ERROR,
+                    zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note)
+                        .with_attrs(serde_json::json!({"error_key": "goal_policy_cutover_failed"})),
+                    protected
+                );
+            }
+            let mut state = self.gate.state();
+            state.policy_drains -= 1;
+            state.unresolved = true;
+            self.gate.publish_closed(&state);
+        }
+    }
+}
+
+impl Drop for GoalPolicyCutover {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.gate.state();
+            state.policy_cutovers -= 1;
+            state.unresolved = true;
+            self.gate.publish_closed(&state);
+        }
+    }
+}
+
+// The first native cause remains the error source. Secondary errors remain
+// owned, rather than being discarded after rendering diagnostic context.
+#[derive(Debug)]
+pub(super) struct GoalLifecycleSecondaryError {
+    pub(super) primary: anyhow::Error,
+    pub(super) secondary: anyhow::Error,
+}
+
+impl std::fmt::Display for GoalLifecycleSecondaryError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Goal lifecycle also failed: {:#}",
+            self.secondary
+        )
+    }
+}
+
+impl std::error::Error for GoalLifecycleSecondaryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.primary.as_ref())
+    }
+}
+
+fn retain_lifecycle_error(first: &mut Option<anyhow::Error>, error: anyhow::Error) {
+    *first = Some(match first.take() {
+        Some(primary) => anyhow::Error::new(GoalLifecycleSecondaryError {
+            primary,
+            secondary: error,
+        }),
+        None => error,
+    });
+}
+
+/// Delivery releases the latch and exact worker and already logs the guarded
+/// cause of a publication error; lost output is not an unresolved lifecycle duty.
+async fn settle_failure_notice(delivery: GoalFailureNoticeDelivery) {
+    let _result = delivery.deliver().await;
 }
 
 impl GoalExecutionRestartGate {
     fn new() -> Self {
         Self {
             closed: AtomicBool::new(false),
-            policy_generation: AtomicU64::new(0),
             barrier: Arc::new(RwLock::new(())),
+            closures: std::sync::Mutex::new(GoalAdmissionClosures::default()),
         }
     }
 
@@ -389,7 +710,16 @@ impl GoalExecutionRestartGate {
                 "Goal execution admission is closed for a configuration cutover or daemon restart"
             );
         }
-        let guard = Arc::clone(&self.barrier).read_owned().await;
+        // Never wait for the restart writer while a caller may hold a
+        // session lease needed by an earlier admission.
+        let guard = Arc::clone(&self.barrier).try_read_owned().map_err(|_| {
+            zeroclaw_log::record!(
+                DEBUG,
+                zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note),
+                "Goal admission refused while daemon restart is quiescing"
+            );
+            anyhow::Error::msg("Goal execution is quiescing for daemon restart")
+        })?;
         if self.closed.load(Ordering::Acquire) {
             drop(guard);
             bail!(
@@ -399,38 +729,52 @@ impl GoalExecutionRestartGate {
         Ok(Some(GoalExecutionAdmission { _guard: guard }))
     }
 
-    fn validate_policy_generation(
-        &self,
-        settings: &GoalHostSettings,
-        command: &GoalCommand,
-    ) -> Result<()> {
-        if matches!(
-            command,
-            GoalCommand::Start { .. } | GoalCommand::Resume { .. }
-        ) && settings
-            .policy_generation
-            .is_some_and(|observed| observed != self.policy_generation())
+    fn state(&self) -> std::sync::MutexGuard<'_, GoalAdmissionClosures> {
+        self.closures
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn publish_closed(&self, state: &GoalAdmissionClosures) {
+        self.closed.store(
+            state.policy_cutovers != 0
+                || state.policy_drains != 0
+                || state.restart
+                || state.runtime_replacement
+                || state.unresolved,
+            Ordering::Release,
+        );
+    }
+
+    fn mark_unresolved(&self) {
+        let mut state = self.state();
+        state.unresolved = true;
+        self.publish_closed(&state);
+    }
+
+    async fn begin_policy_cutover(self: &Arc<Self>) -> GoalPolicyCutover {
         {
-            bail!("Goal policy changed while this command was being admitted; retry the command");
+            let mut state = self.state();
+            state.policy_cutovers += 1;
+            self.publish_closed(&state);
         }
-        Ok(())
-    }
-
-    fn policy_generation(&self) -> u64 {
-        self.policy_generation.load(Ordering::Acquire)
-    }
-
-    async fn close_admission(&self) {
-        self.closed.store(true, Ordering::Release);
+        let closure = GoalPolicyCutover {
+            gate: self.clone(),
+            active: true,
+        };
         // Wait for a command that already passed the first check to finish its
         // durable transition and supervisor launch before collecting hosts.
         let _barrier = self.barrier.write().await;
+        closure
     }
 
-    async fn reopen(&self) {
+    async fn close_for_restart(&self) {
+        {
+            let mut state = self.state();
+            state.restart = true;
+            self.publish_closed(&state);
+        }
         let _barrier = self.barrier.write().await;
-        self.policy_generation.fetch_add(1, Ordering::AcqRel);
-        self.closed.store(false, Ordering::Release);
     }
 }
 
@@ -451,6 +795,8 @@ struct GoalWorker {
     /// A resume may be admitted while a pause is draining, but it cannot
     /// launch until this exact predecessor has been fully classified.
     lifecycle_finalization: Arc<Mutex<()>>,
+    /// Retained external-fence duty and native cause, independent of publication.
+    external_stop: Arc<GoalExternalStopDuty>,
     // Retaining the join handle keeps the worker owned until a lifecycle
     // drainer has observed its completion. Drainers wait on `completion` so
     // multiple lifecycle paths can safely observe one terminal result.
@@ -464,6 +810,23 @@ struct GoalFailurePublication {
     notice_published: bool,
     notice_withdrawn: bool,
     core_error: GoalCoreErrorPublication,
+    accounting: Option<GoalAccountingMetadata>,
+}
+
+fn terminal_worker_is_releasable(
+    status: TaskStatus,
+    completion: Option<&GoalWorkerCompletion>,
+    publication: &GoalFailurePublication,
+) -> bool {
+    if matches!(publication.core_error, GoalCoreErrorPublication::Parked(_)) {
+        return false;
+    }
+    match (status, completion) {
+        (TaskStatus::Completed, Some(Ok(GoalExecutionOutcome::Completed)))
+        | (TaskStatus::Cancelled, Some(Ok(GoalExecutionOutcome::Fenced))) => true,
+        (TaskStatus::Failed, Some(Err(_))) => publication.notice_published,
+        _ => false,
+    }
 }
 
 /// Owns one unlaunched notice until delivery settles or its task is torn down.
@@ -501,8 +864,15 @@ enum GoalCoreErrorPublication {
 enum GoalRunErrorReport {
     #[default]
     Unreported,
-    Surfaced,
+    // The host attempted its native delivery, or this is a Goal-only
+    // verdict whose lifecycle notice is the user-visible report.
+    Surfaced(Option<GoalAccountingMetadata>),
     Handed(anyhow::Error),
+}
+
+enum GoalSpendRefusalOutcome {
+    Fenced,
+    NotPaused(anyhow::Error),
 }
 
 fn report_run_error(report: &mut Option<&mut GoalRunErrorReport>, outcome: GoalRunErrorReport) {
@@ -527,10 +897,29 @@ fn report_transition_error(
     }
 }
 
-type GoalWorkerCompletion = std::result::Result<GoalExecutionOutcome, String>;
+type GoalWorkerMap = Arc<Mutex<HashMap<String, Arc<Mutex<GoalWorker>>>>>;
+type GoalAccountingMetadata = (GoalAccountingState, bool);
+
+#[derive(Clone, Debug)]
+struct GoalWorkerFailure {
+    message: String,
+    accounting: Option<GoalAccountingMetadata>,
+}
+
+type GoalWorkerCompletion = std::result::Result<GoalExecutionOutcome, GoalWorkerFailure>;
+
+// A queued control must also be released when the worker future unwinds or is dropped.
+struct GoalWorkerCheckpointGuard(GoalParentTurnCheckpoint);
+
+impl Drop for GoalWorkerCheckpointGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
 
 struct GoalRestartFence {
     scopes: Vec<GoalExecutionScope>,
+    launch_scopes: Vec<GoalExecutionScope>,
     error: Option<anyhow::Error>,
 }
 
@@ -543,6 +932,43 @@ struct GoalRestartDrain {
 struct GoalLifecycleDrain {
     response: Option<GoalResponse>,
     failure_notice: Option<GoalFailureNoticeDelivery>,
+    error: Option<anyhow::Error>,
+}
+
+/// Result of settling a worker for a pending session transition. A failure
+/// notice may need the ordinary session actor, so its delivery is a separate
+/// step from draining the already-admitted work.
+#[must_use = "settle the exact interruption and deliver any outstanding notice"]
+pub struct GoalSessionQuiescence {
+    scope: GoalExecutionScope,
+    drain: GoalLifecycleDrain,
+    notice_in_flight: bool,
+}
+
+impl GoalSessionQuiescence {
+    pub fn scope(&self) -> &GoalExecutionScope {
+        &self.scope
+    }
+
+    pub fn has_failure_notice(&self) -> bool {
+        self.notice_in_flight || self.drain.failure_notice.is_some()
+    }
+
+    /// Inspect a settlement error before committing a session transition.
+    pub fn has_error(&self) -> bool {
+        self.drain.error.is_some()
+    }
+
+    /// Transfer the original settlement error to the session-transition caller.
+    pub fn take_error(&mut self) -> Option<anyhow::Error> {
+        self.drain.error.take()
+    }
+
+    /// Deliver only after releasing command and actor admission, including
+    /// reservations that already hold a permit.
+    pub async fn deliver_notice(self) -> Result<()> {
+        self.drain.deliver().await.map(|_| ())
+    }
 }
 
 impl GoalLifecycleDrain {
@@ -550,24 +976,34 @@ impl GoalLifecycleDrain {
         Self {
             response,
             failure_notice: None,
+            error: None,
         }
     }
 
-    async fn deliver(self) -> Option<GoalResponse> {
+    async fn deliver(self) -> Result<Option<GoalResponse>> {
         if let Some(delivery) = self.failure_notice {
-            delivery.deliver().await;
+            settle_failure_notice(delivery).await;
         }
-        self.response
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(self.response),
+        }
     }
 }
 
 impl GoalExecutionSupervisor {
+    /// Construct a caller-owned lower-level primitive without generation
+    /// admission. Production hosts use the coordinator's bound factory.
     pub fn new(engine: Arc<GoalExecutionEngine>) -> Self {
+        let workers = Arc::new(Mutex::new(HashMap::new()));
+        let launches = GoalLaunchOwner::new(engine.clone(), workers.clone());
         Self {
             engine,
-            workers: Arc::new(Mutex::new(HashMap::new())),
+            workers,
+            launches,
             unlaunched_failure_notices: Arc::new(std::sync::Mutex::new(HashMap::new())),
             restart_gate: None,
+            settings_source: None,
             pending_boundaries: Mutex::new(HashMap::new()),
             custody_gate: GoalSupervisorCustodyGate::new(),
         }
@@ -576,12 +1012,17 @@ impl GoalExecutionSupervisor {
     fn with_restart_gate(
         engine: Arc<GoalExecutionEngine>,
         restart_gate: Arc<GoalExecutionRestartGate>,
+        settings_source: GoalHostSettingsSource,
     ) -> Self {
+        let workers = Arc::new(Mutex::new(HashMap::new()));
+        let launches = GoalLaunchOwner::new(engine.clone(), workers.clone());
         Self {
             engine,
-            workers: Arc::new(Mutex::new(HashMap::new())),
+            workers,
+            launches,
             unlaunched_failure_notices: Arc::new(std::sync::Mutex::new(HashMap::new())),
             restart_gate: Some(restart_gate),
+            settings_source: Some(settings_source),
             pending_boundaries: Mutex::new(HashMap::new()),
             custody_gate: GoalSupervisorCustodyGate::new(),
         }
@@ -595,16 +1036,163 @@ impl GoalExecutionSupervisor {
         Ok(guard)
     }
 
+    pub(super) fn validate_settings(
+        &self,
+        settings: &GoalHostSettings<'_>,
+        _ingress: &GoalIngressContext,
+    ) -> Result<()> {
+        if let Some(source) = &self.settings_source {
+            settings.validate_current_for(source)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn settings_scope_enabled(
+        &self,
+        settings: &GoalHostSettings<'_>,
+        ingress: &GoalIngressContext,
+    ) -> Result<bool> {
+        if self.settings_source.is_some() {
+            settings.scope_enabled(ingress)
+        } else {
+            // Lower-level primitives leave full policy provenance/admission
+            // to their caller, as documented by from_config and new.
+            Ok(settings.enabled())
+        }
+    }
+
+    fn require_execution_settings(
+        &self,
+        settings: &GoalHostSettings<'_>,
+        ingress: &GoalIngressContext,
+    ) -> Result<()> {
+        self.validate_settings(settings, ingress)?;
+        ensure!(
+            self.settings_scope_enabled(settings, ingress)?,
+            "Goal command scope is disabled by current policy"
+        );
+        Ok(())
+    }
+
+    async fn duties_settled(&self) -> bool {
+        if !self.launches.is_empty() {
+            return false;
+        }
+        if !self.workers.lock().await.is_empty() || !self.pending_boundaries.lock().await.is_empty()
+        {
+            return false;
+        }
+        self.unlaunched_failure_notices
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_empty()
+    }
+
+    /// Policy cancellation must already be the exact canonical winner. Unlike
+    /// restart fencing this never attempts a pause or rewrites that winner.
+    async fn fence_revoked_scope(&self, scope: &GoalExecutionScope) {
+        self.close_pending_boundaries(Some(scope.session_id()))
+            .await;
+        let worker = self.workers.lock().await.get(scope.session_id()).cloned();
+        if let Some(worker) = worker {
+            let worker = worker.lock().await;
+            if worker.task_id == scope.task_id()
+                && worker.execution_epoch == scope.execution_epoch()
+            {
+                worker.checkpoint.close();
+            }
+        }
+    }
+
     /// Retire an idle supervisor atomically with admission. This does not wait
     /// for custody or queue a writer behind active controls or launch handoffs.
     /// A retired supervisor still permits disposal, restart fencing and drains.
     pub async fn try_retire(&self) -> bool {
+        self.try_retire_with_terminal(None)
+    }
+
+    /// Release a settled terminal worker when the host retires a live session.
+    /// This uses durable state as evidence only; it never settles or deletes it.
+    /// Callers serialize this with lifecycle changes to the exact session.
+    pub async fn try_retire_terminal_session(&self, session_id: &str) -> Result<bool> {
+        let Some(task) = self
+            .engine
+            .registry
+            .current_goal_for_session(session_id)
+            .await?
+        else {
+            return Ok(self.try_retire_with_terminal(None));
+        };
+        if !task.status.is_terminal() {
+            return Ok(false);
+        }
+        let goal = self
+            .engine
+            .registry
+            .get_goal_task(&task.id)
+            .await?
+            .context("Goal extension disappeared during session retirement")?;
+        // An incomplete classification can be durably settled. Check the
+        // pending markers separately from the recorded accounting outcome.
+        if (task.status == TaskStatus::Completed
+            && goal.accounting_state != GoalAccountingState::Complete)
+            || goal.pending_call_id.is_some()
+            || goal.pending_call_epoch.is_some()
+        {
+            return Ok(false);
+        }
+        Ok(self.try_retire_with_terminal(Some((session_id, &task))))
+    }
+
+    fn try_retire_with_terminal(&self, terminal: Option<(&str, &TaskRecord)>) -> bool {
         let Ok(_barrier) = self.custody_gate.barrier.clone().try_write_owned() else {
             return false;
         };
-        if !self.workers.lock().await.is_empty() || !self.pending_boundaries.lock().await.is_empty()
+        let Ok(mut workers) = self.workers.try_lock() else {
+            return false;
+        };
+        let Ok(boundaries) = self.pending_boundaries.try_lock() else {
+            return false;
+        };
+        if !self.launches.is_empty()
+            || !self
+                .unlaunched_failure_notices
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .is_empty()
+            || !boundaries.is_empty()
         {
             return false;
+        }
+        if !workers.is_empty() {
+            let Some((session_id, task)) = terminal else {
+                return false;
+            };
+            if workers.len() != 1 {
+                return false;
+            }
+            let Some(worker) = workers.get(session_id).cloned() else {
+                return false;
+            };
+            let Ok(worker) = worker.try_lock() else {
+                return false;
+            };
+            let matches_completion = worker.execution_epoch == task.execution_epoch
+                || worker.execution_epoch.checked_add(1) == Some(task.execution_epoch);
+            if worker.task_id != task.id || !matches_completion {
+                return false;
+            }
+            let Ok(publication) = worker.failure_publication.try_lock() else {
+                return false;
+            };
+            if !terminal_worker_is_releasable(
+                task.status,
+                worker.completion.borrow().as_ref(),
+                &publication,
+            ) {
+                return false;
+            }
+            workers.remove(session_id);
         }
         self.custody_gate.retired.store(true, Ordering::Release);
         true
@@ -616,15 +1204,35 @@ impl GoalExecutionSupervisor {
     /// epoch remains supervisor-owned. Lifecycle callers must drain the old
     /// epoch first, preserving the durable epoch fence instead of relying on
     /// a best-effort detached task.
-    /// The caller must retain admission custody until worker registration.
+    /// The caller must retain admission custody and the bound session command
+    /// lease until worker registration, serializing it with control intake.
+    /// Supply the host generation's canonical live-config source; settings
+    /// are resolved by the worker immediately before execution acquisition.
+    /// A registered worker rechecks a newer same-generation publication before
+    /// continuing, without changing the pre-registration refusal boundary.
     pub async fn launch(
         &self,
-        settings: GoalHostSettings,
+        source: &GoalHostSettingsSource,
         request: GoalExecutionRequest,
         driver: Arc<dyn GoalSessionDriver>,
         ingress: GoalIngressContext,
     ) -> Result<()> {
+        self.launch_with_settings_stamp(source, request, driver, ingress, None)
+            .await
+    }
+
+    async fn launch_with_settings_stamp(
+        &self,
+        source: &GoalHostSettingsSource,
+        request: GoalExecutionRequest,
+        driver: Arc<dyn GoalSessionDriver>,
+        ingress: GoalIngressContext,
+        stamp: Option<&GoalAdmissionSettingsStamp>,
+    ) -> Result<()> {
         let scope = request.scope().clone();
+        let snapshot = source.snapshot();
+        self.require_execution_settings(&snapshot.settings(), &ingress)?;
+        self.launches.launch_permitted(&scope)?;
         ensure!(
             driver.session_key() == ingress.session_key()
                 && scope.session_id() == ingress.session_key().durable_id(),
@@ -633,6 +1241,11 @@ impl GoalExecutionSupervisor {
         let session_id = scope.session_id().to_owned();
         let task_id = scope.task_id().to_owned();
         let mut workers = self.workers.lock().await;
+        if let (Some(stamp), Some(expected)) = (stamp, &self.settings_source) {
+            stamp.validate(expected)?;
+        }
+        let snapshot = source.snapshot();
+        self.require_execution_settings(&snapshot.settings(), &ingress)?;
         ensure!(
             !workers.contains_key(&session_id),
             "Goal execution already has a live worker for this session"
@@ -641,16 +1254,23 @@ impl GoalExecutionSupervisor {
         let engine = Arc::clone(&self.engine);
         let execution_epoch = scope.execution_epoch();
         let checkpoint = GoalParentTurnCheckpoint::new();
+        self.hand_off_pending_boundaries(&scope, &checkpoint).await;
         let worker_checkpoint = checkpoint.clone();
         let failure_publication = Arc::new(Mutex::new(GoalFailurePublication::default()));
         let worker_failure_publication = Arc::clone(&failure_publication);
         let worker_driver = Arc::clone(&driver);
         let worker_ingress = ingress.clone();
+        let checkpoint_guard = GoalWorkerCheckpointGuard(checkpoint.clone());
+        let execution_liveness = driver.take_execution_liveness();
         let (completion_tx, completion) = watch::channel(None);
+        let source = source.clone();
         let handle = zeroclaw_spawn::spawn!(async move {
+            // Fallback publication still needs this checkpoint. Retain RAII
+            // cleanup through the whole worker, including panic or abort.
+            let _checkpoint_guard = checkpoint_guard;
             let result = engine
                 .run_with_failure_notice(
-                    &settings,
+                    &source,
                     request,
                     worker_checkpoint.clone(),
                     Arc::clone(&worker_failure_publication),
@@ -665,8 +1285,10 @@ impl GoalExecutionSupervisor {
                 Ok(outcome) => Ok(outcome),
                 Err(error) => {
                     let mut completion_text = format!("{error:#}");
+                    let mut accounting = accounting_failure_metadata(&error);
                     {
                         let mut publication = worker_failure_publication.lock().await;
+                        accounting = merge_accounting_metadata(accounting, publication.accounting);
                         if matches!(publication.core_error, GoalCoreErrorPublication::Absent) {
                             publication.core_error = GoalCoreErrorPublication::Parked(error);
                         }
@@ -674,8 +1296,13 @@ impl GoalExecutionSupervisor {
                     if engine.exact_running_task(&scope).await.is_ok()
                         && let Err(error) = engine.fail(&scope, "executor_failed").await
                     {
-                        completion_text =
-                            format!("failed to terminalize Goal executor failure: {error:#}");
+                        accounting = merge_accounting_metadata(
+                            accounting,
+                            accounting_failure_metadata(&error),
+                        );
+                        completion_text = format!(
+                            "{completion_text}; failed to terminalize Goal executor failure: {error:#}"
+                        );
                         let mut publication = worker_failure_publication.lock().await;
                         if matches!(
                             publication.core_error,
@@ -684,11 +1311,14 @@ impl GoalExecutionSupervisor {
                             publication.core_error = GoalCoreErrorPublication::Parked(error);
                         }
                     }
-                    Err(completion_text)
+                    Err(GoalWorkerFailure {
+                        message: completion_text,
+                        accounting,
+                    })
                 }
             };
             if result.is_err()
-                && let Err(_error) = publish_failure_notice_if_terminal(
+                && let Err(error) = publish_failure_notice_if_terminal(
                     engine.as_ref(),
                     &scope,
                     worker_driver.as_ref(),
@@ -698,10 +1328,11 @@ impl GoalExecutionSupervisor {
                 )
                 .await
             {
-                log_failure_notice_delivery_failure(&scope);
+                log_failure_notice_delivery_error(engine.as_ref(), &scope, &error);
             }
             worker_checkpoint.close();
             let _ = completion_tx.send(Some(result));
+            drop(execution_liveness);
         });
         workers.insert(
             session_id,
@@ -715,6 +1346,7 @@ impl GoalExecutionSupervisor {
                 notice_withdrawal: GoalParentTurnCheckpoint::new(),
                 completion,
                 lifecycle_finalization: Arc::new(Mutex::new(())),
+                external_stop: Arc::new(GoalExternalStopDuty::default()),
                 _handle: handle,
             })),
         );
@@ -734,9 +1366,12 @@ impl GoalExecutionSupervisor {
     /// A retired supervisor returns [`GoalSupervisorRetired`] before admission
     /// has any effects. The adapter must select a current supervisor before
     /// retrying the command.
+    /// Resume through [`Self::admit_control`] when a paused predecessor may
+    /// still be owned; this immediate primitive returns Stale until it drains.
+    /// Build settings from the current canonical config for this command.
     pub async fn submit(
         &self,
-        settings: GoalHostSettings,
+        settings: &GoalHostSettings<'_>,
         ingress: GoalIngressContext,
         driver: Arc<dyn GoalSessionDriver>,
         command: GoalCommand,
@@ -748,37 +1383,94 @@ impl GoalExecutionSupervisor {
 
     async fn submit_with_custody(
         &self,
-        settings: GoalHostSettings,
+        settings: &GoalHostSettings<'_>,
         ingress: GoalIngressContext,
         driver: Arc<dyn GoalSessionDriver>,
         command: GoalCommand,
         custody: OwnedRwLockReadGuard<()>,
     ) -> Result<GoalExecutionSubmission> {
-        let mut custody = Some(custody);
+        self.validate_settings(settings, &ingress)?;
+        if !self.settings_scope_enabled(settings, &ingress)? {
+            return Ok(self.execution_submission(
+                GoalRuntimeSubmission {
+                    response: GoalResponse::Disabled,
+                    execution: None,
+                    lease: None,
+                },
+                None,
+                driver,
+                ingress,
+                GoalLaunchGuard::new(self.launches.clone(), None, Some(custody)),
+                None,
+                settings,
+            ));
+        }
         let admission = match &self.restart_gate {
-            Some(gate) => {
-                let admission = gate.admit(&command).await?;
-                gate.validate_policy_generation(&settings, &command)?;
-                admission
-            }
+            Some(gate) => gate.admit(&command).await?,
             None => None,
         };
-        let previous = self.scope_for_session(&ingress).await?;
+        self.validate_settings(settings, &ingress)?;
         let retained_driver = Arc::clone(&driver);
         let retained_ingress = ingress.clone();
-        let runtime_submission = self
+        let mut launch_guard =
+            GoalLaunchGuard::new(self.launches.clone(), admission, Some(custody));
+        let check_predecessor = matches!(command, GoalCommand::Resume { .. });
+        let submission = self
             .engine
             .runtime
-            .submit(&settings, ingress, driver, command)
+            .host
+            .submit(settings, ingress, driver, command)
             .await?;
+        // Keep the binding to the worker seen under the authenticated command
+        // lease: an ordinary drainer may retire it during transition projection.
+        let previous = if submission.is_unavailable() {
+            None
+        } else {
+            self.scope_for_session(&retained_ingress).await?
+        };
+        let rejection = if check_predecessor {
+            // Authenticate and bind first, then refuse a direct Resume while
+            // the exact paused predecessor still belongs to this supervisor.
+            let (rejection, current) = self
+                .engine
+                .runtime
+                .controller
+                .preflight_normal(settings, &submission)
+                .await?;
+            let predecessor_owned = if let Some(task) = current
+                .as_ref()
+                .filter(|task| task.status == TaskStatus::Paused)
+            {
+                previous.as_ref().is_some_and(|scope| {
+                    task.id == scope.task_id() && is_fenced_lifecycle_epoch(task, scope)
+                })
+            } else {
+                false
+            };
+            rejection.or(predecessor_owned.then_some(GoalResponse::Stale))
+        } else {
+            None
+        };
+        let runtime_submission = if let Some(response) = rejection {
+            GoalRuntimeSubmission {
+                response,
+                execution: None,
+                lease: submission.into_admission_lease(),
+            }
+        } else {
+            self.engine
+                .runtime
+                .apply_submission_with_launch_guard(settings, submission, Some(&mut launch_guard))
+                .await?
+        };
         Ok(self.execution_submission(
             runtime_submission,
             previous,
             retained_driver,
             retained_ingress,
-            admission,
+            launch_guard,
             None,
-            &mut custody,
+            settings,
         ))
     }
 
@@ -788,11 +1480,11 @@ impl GoalExecutionSupervisor {
         previous: Option<GoalExecutionScope>,
         driver: Arc<dyn GoalSessionDriver>,
         ingress: GoalIngressContext,
-        admission: Option<GoalExecutionAdmission>,
+        launch_guard: GoalLaunchGuard,
         boundary: Option<GoalTurnBoundary>,
-        custody: &mut Option<OwnedRwLockReadGuard<()>>,
+        settings: &GoalHostSettings<'_>,
     ) -> GoalExecutionSubmission {
-        let (mut response, execution, lease) = runtime_submission.into_parts_with_lease();
+        let (response, execution, lease) = runtime_submission.into_parts_with_lease();
 
         let needs_predecessor_drain = execution.is_some()
             || matches!(
@@ -804,31 +1496,29 @@ impl GoalExecutionSupervisor {
                     | GoalResponse::Terminal(_)
             );
         let predecessor = needs_predecessor_drain.then_some(previous).flatten();
-        if predecessor.is_some() {
-            response = match response {
-                GoalResponse::Paused(_) | GoalResponse::AlreadyPaused(_) => {
-                    GoalResponse::TransitionPending(super::GoalPendingAction::Pause)
-                }
-                GoalResponse::Cancelled(_) | GoalResponse::AlreadyCancelled(_) => {
-                    GoalResponse::TransitionPending(super::GoalPendingAction::Cancel)
-                }
-                response => response,
-            };
-        }
+        let (response, lifecycle_receipt) = match (predecessor.is_some(), response) {
+            (true, GoalResponse::Paused(projection) | GoalResponse::AlreadyPaused(projection)) => (
+                GoalResponse::TransitionPending(super::GoalPendingAction::Pause),
+                Some(GoalLifecycleReceipt::new(projection, &ingress)),
+            ),
+            (
+                true,
+                GoalResponse::Cancelled(projection) | GoalResponse::AlreadyCancelled(projection),
+            ) => (
+                GoalResponse::TransitionPending(super::GoalPendingAction::Cancel),
+                Some(GoalLifecycleReceipt::new(projection, &ingress)),
+            ),
+            (_, response) => (response, None),
+        };
 
-        let launch_custody = execution.as_ref().and_then(|_| custody.take());
-        let launch_guard = GoalLaunchGuard::new(
-            self.engine.clone(),
-            execution.as_ref(),
-            admission,
-            launch_custody,
-        );
         GoalExecutionSubmission {
             response,
             execution,
             predecessor,
+            lifecycle_receipt,
             driver,
             ingress,
+            settings_stamp: GoalAdmissionSettingsStamp::capture(settings),
             _lease: lease,
             boundary,
             launch_guard,
@@ -837,14 +1527,24 @@ impl GoalExecutionSupervisor {
 
     /// Start a newly admitted Goal only after its owning surface has delivered
     /// the started/resumed response.
+    /// Pass the host generation's canonical live-config source, not settings
+    /// resolved before a predecessor drain or worker registration.
+    /// A managed same-generation forward publication conflict pauses an enabled,
+    /// freshly rebound and strictly valid scope before registration and returns
+    /// its canonical late lifecycle response. A new explicit Resume must retry;
+    /// refused response text is not replayed. Revocation and genuine failures
+    /// keep their existing terminal and cleanup policies.
     pub async fn launch_after_response(
         &self,
-        settings: GoalHostSettings,
+        source: &GoalHostSettingsSource,
         submission: &mut GoalExecutionSubmission,
     ) -> Result<Option<GoalResponse>> {
         let mut launch_guard = submission.launch_guard.take();
         let execution = submission.execution.take();
-        let mut failure_reported = false;
+        let mut worker_registered = false;
+        // Set only by the delimited settings checks below, never by predecessor,
+        // authority, registry, delivery or executing-worker errors.
+        let mut revision_conflict = false;
         let result = async {
             // The surface has already made the lifecycle response observable.
             // Release command serialization before waiting for the admitted
@@ -857,7 +1557,27 @@ impl GoalExecutionSupervisor {
                     .drain_lifecycle_fence(&predecessor)
                     .await?
                     .deliver()
-                    .await;
+                    .await?;
+                if let Some(receipt) = submission.lifecycle_receipt.take() {
+                    let lease = match submission.driver.bind(&submission.ingress).await {
+                        Ok(lease) => lease,
+                        Err(_) => return Ok(None),
+                    };
+                    if submission.driver.session_key() != submission.ingress.session_key()
+                        || lease.binding().session_key() != submission.ingress.session_key()
+                    {
+                        return Ok(None);
+                    }
+                    let snapshot = source.snapshot();
+                    let settings = snapshot.settings();
+                    self.validate_settings(&settings, &submission.ingress)?;
+                    if !self.settings_scope_enabled(&settings, &submission.ingress)? {
+                        return Ok(None);
+                    }
+                    return self
+                        .lifecycle_receipt_response(&submission.ingress, &receipt, &predecessor)
+                        .await;
+                }
                 if matches!(&submission.response, GoalResponse::TransitionPending(_)) {
                     return Ok(response);
                 }
@@ -866,81 +1586,283 @@ impl GoalExecutionSupervisor {
             let Some(request) = execution else {
                 return Ok(None);
             };
-            let scope = request.scope().clone();
-            let lease = match submission.driver.bind(&submission.ingress).await {
-                Ok(lease) => lease,
-                Err(error) => {
-                    launch_guard.failed();
-                    failure_reported |= self
-                        .reconcile_launch_failure(
-                            &scope,
-                            submission.driver.as_ref(),
-                            &submission.ingress,
-                        )
-                        .await?;
-                    return Err(error).context("revalidate Goal session before executor launch");
+            let scope = launch_guard
+                .scope()
+                .context("Goal launch scope missing")?
+                .clone();
+            let lease = submission
+                .driver
+                .bind_for_launch(&submission.ingress)
+                .await
+                .context("revalidate Goal session before executor launch")?;
+            let settings_check = (|| {
+                if let Some(expected) = &self.settings_source {
+                    submission
+                        .settings_stamp
+                        .as_ref()
+                        .context("Goal launch lacks canonical snapshot provenance")?
+                        .validate(expected)?;
                 }
-            };
+                let snapshot = source.snapshot();
+                self.require_execution_settings(&snapshot.settings(), &submission.ingress)
+            })();
+            if let Err(error) = settings_check {
+                revision_conflict = is_forward_settings_conflict(&error);
+                return Err(error);
+            }
             if !self.execution_is_current(&scope).await? {
                 return Ok(None);
             }
-            if let Err(error) = self
-                .launch(
-                    settings,
+            let launched = self
+                .launch_with_settings_stamp(
+                    source,
                     request,
                     Arc::clone(&submission.driver),
                     submission.ingress.clone(),
+                    submission.settings_stamp.as_ref(),
                 )
-                .await
-            {
-                launch_guard.failed();
-                failure_reported |= self
-                    .reconcile_launch_failure(
-                        &scope,
-                        submission.driver.as_ref(),
-                        &submission.ingress,
-                    )
-                    .await?;
-                return Err(error).context("Goal executor launch failed");
+                .await;
+            if let Err(error) = launched {
+                // This helper checks settings again after the workers-map wait
+                // and returns before registration on every error.
+                revision_conflict = is_forward_settings_conflict(&error);
+                return Err(error.context("Goal executor launch failed"));
             }
+            worker_registered = true;
             drop(lease);
             Ok(None)
         }
         .await;
-        // Once launch/failure handling is settled, restart may close admission
-        // and fence the now-registered worker even if the surface keeps the
-        // submission around while finishing its request handler.
-        if result.is_err() {
-            launch_guard.failed();
-            if let Some(scope) = launch_guard.scope() {
-                failure_reported |= self
+        match result {
+            Err(mut error) => {
+                if launch_guard.scope().is_none() {
+                    return Err(error);
+                }
+                if revision_conflict {
+                    match self
+                        .prove_retryable_revision_conflict(
+                            source,
+                            submission,
+                            launch_guard
+                                .scope()
+                                .context("Goal launch scope disappeared")?,
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            // Keep cancellation-only custody, including on error
+                            // or cancellation here. Cleanup faults must never be
+                            // fed into the genuine launch-failure branch.
+                            launch_guard.reconcile_held().await?;
+                            let response = self
+                                .fenced_response(
+                                    launch_guard
+                                        .scope()
+                                        .context("Goal launch scope disappeared")?,
+                                    None,
+                                )
+                                .await?;
+                            launch_guard.settled();
+                            return Ok(response);
+                        }
+                        Ok(false) => {}
+                        Err(secondary) => {
+                            let external_stop =
+                                secondary.is::<external_stop::GoalExternalStopClosed>();
+                            error = anyhow::Error::new(GoalLifecycleSecondaryError {
+                                primary: error,
+                                secondary,
+                            });
+                            if external_stop {
+                                error = error.context(external_stop::GoalExternalStopClosed);
+                            }
+                        }
+                    }
+                }
+                if error.is::<external_stop::GoalExternalStopClosed>() {
+                    // An accepted external stop is not an executor failure.
+                    // Its exact launch entry already owns any pause-write cause.
+                    launch_guard.pausing(GoalPauseReason::OperatorPaused);
+                    return match launch_guard.reconcile_held().await {
+                        Ok(_) => {
+                            launch_guard.settled();
+                            Err(error)
+                        }
+                        Err(cause) => Err(cause.context(external_stop::GoalExternalStopClosed)),
+                    };
+                }
+                // Store the original before fallback can suspend. Cancelling
+                // this future transfers that same cause with the exact scope.
+                launch_guard.retain_primary(error);
+                let cleanup = self
                     .reconcile_launch_failure(
-                        scope,
+                        &mut launch_guard,
                         submission.driver.as_ref(),
                         &submission.ingress,
                     )
-                    .await?;
+                    .await;
+                let primary = launch_guard
+                    .take_primary()
+                    .context("Goal launch failure lost its original cause")?;
+                match cleanup {
+                    Ok(true) => Err(primary.context(GoalLaunchFailureReported)),
+                    Ok(false) => Err(primary),
+                    Err(secondary) => {
+                        let reported = secondary.is::<GoalLaunchFailureReported>();
+                        let error =
+                            anyhow::Error::new(GoalLifecycleSecondaryError { primary, secondary });
+                        Err(if reported {
+                            error.context(GoalLaunchFailureReported)
+                        } else {
+                            error
+                        })
+                    }
+                }
+            }
+            Ok(response) => {
+                if !worker_registered && launch_guard.scope().is_some() {
+                    launch_guard.reconcile_held().await?;
+                }
+                // Worker registration or an authoritative fence, not merely
+                // returning from an error arm, discharges the launch guard.
+                launch_guard.settled();
+                Ok(response)
             }
         }
-        launch_guard.settled();
-        if failure_reported {
-            result.map_err(|error| error.context(GoalLaunchFailureReported))
-        } else {
-            result
+    }
+
+    /// A conflict withholds execution only after fresh authority and one paired
+    /// canonical snapshot prove the new exception. No locks from the failed
+    /// launch check survive into this rebind, and publications are not retried.
+    async fn prove_retryable_revision_conflict(
+        &self,
+        source: &GoalHostSettingsSource,
+        submission: &GoalExecutionSubmission,
+        scope: &GoalExecutionScope,
+    ) -> Result<bool> {
+        let Some(expected) = &self.settings_source else {
+            return Ok(false);
+        };
+        let stamp = submission
+            .settings_stamp
+            .as_ref()
+            .context("Goal launch lacks canonical snapshot provenance")?;
+        stamp.validate_generation(expected)?;
+        ensure!(
+            source.config.same_storage(&expected.config)
+                && source.owner_pid == expected.owner_pid
+                && source.owner_boot_id == expected.owner_boot_id,
+            "Goal settings do not belong to this host generation"
+        );
+        let _lease = submission
+            .driver
+            .bind(&submission.ingress)
+            .await
+            .context("revalidate Goal session after publication conflict")?;
+        let snapshot = source.snapshot();
+        if !snapshot.revision.same_epoch(&stamp.revision)
+            || !snapshot.revision.succeeds_within_epoch(&stamp.revision)
+            || !self.settings_scope_enabled(&snapshot.settings(), &submission.ingress)?
+        {
+            return Ok(false);
         }
+        snapshot
+            .config
+            .validate()
+            .context("Goal publication conflict configuration is invalid")?;
+        self.launches.launch_permitted(scope)?;
+        Ok(true)
+    }
+
+    async fn lifecycle_receipt_response(
+        &self,
+        ingress: &GoalIngressContext,
+        receipt: &GoalLifecycleReceipt,
+        predecessor: &GoalExecutionScope,
+    ) -> Result<Option<GoalResponse>> {
+        let controller = &self.engine.runtime.controller;
+        let Ok(task) = controller.current(ingress, &receipt.session_id).await? else {
+            return Ok(None);
+        };
+        if task.id != receipt.task_id {
+            return Ok(None);
+        }
+        // A Resume from MAX-1 reaches MAX, where a later failure cannot advance
+        // again. Resume cleared the pause reason; direct Paused failure did not.
+        let ambiguous_failure = receipt.status == TaskStatus::Paused
+            && task.status == TaskStatus::Failed
+            && receipt.execution_epoch == i64::MAX - 1;
+        let render: fn(GoalStatusProjection) -> GoalResponse = match (receipt.status, task.status) {
+            (TaskStatus::Paused, TaskStatus::Paused)
+                if task.execution_epoch == receipt.execution_epoch =>
+            {
+                GoalResponse::Paused
+            }
+            (TaskStatus::Cancelled, TaskStatus::Cancelled)
+                if task.execution_epoch == receipt.execution_epoch =>
+            {
+                GoalResponse::Cancelled
+            }
+            (TaskStatus::Paused, TaskStatus::Failed)
+                if task.execution_epoch == receipt.execution_epoch.saturating_add(1) =>
+            {
+                if predecessor.task_id() == receipt.task_id.as_str() {
+                    // Verify the ambiguous boundary before waiting for a
+                    // publication that might belong to the resumed epoch.
+                    if ambiguous_failure
+                        && !controller
+                            .project_current(ingress, &receipt.session_id, &task)
+                            .await?
+                            .is_some_and(|projection| projection.pause_reason.is_some())
+                    {
+                        return Ok(None);
+                    }
+                    self.wait_for_worker_failure_publication(predecessor).await;
+                }
+                GoalResponse::Terminal
+            }
+            _ => return Ok(None),
+        };
+        Ok(controller
+            .project_current(ingress, &receipt.session_id, &task)
+            .await?
+            .filter(|projection| !ambiguous_failure || projection.pause_reason.is_some())
+            .map(render))
+    }
+
+    // Another drainer can still own native publication after our drain returns,
+    // including when Failed is two epochs past the worker. Retirement cannot
+    // remove that worker while its publication latch is held. Wait outside the
+    // command, foreground, and finalization locks before projecting a reply.
+    async fn wait_for_worker_failure_publication(&self, scope: &GoalExecutionScope) {
+        let worker = self.workers.lock().await.get(scope.session_id()).cloned();
+        let Some(worker) = worker else {
+            return;
+        };
+        let publication = {
+            let worker = worker.lock().await;
+            if worker.task_id != scope.task_id()
+                || worker.execution_epoch != scope.execution_epoch()
+            {
+                return;
+            }
+            Arc::clone(&worker.failure_publication)
+        };
+        drop(publication.lock().await);
     }
 
     async fn reconcile_launch_failure(
         &self,
-        scope: &GoalExecutionScope,
+        guard: &mut GoalLaunchGuard,
         driver: &dyn GoalSessionDriver,
         ingress: &GoalIngressContext,
     ) -> Result<bool> {
-        let Some(notice) = self.fail_unlaunched_execution(scope).await? else {
+        let Some(notice) = self.fail_unlaunched_execution(guard).await? else {
             return Ok(false);
         };
         self.publish_unlaunched_failure_notice(notice, driver, ingress)
-            .await;
+            .await
+            .context(GoalLaunchFailureReported)?;
         Ok(true)
     }
 
@@ -949,8 +1871,12 @@ impl GoalExecutionSupervisor {
     /// The caller may or may not hold command serialization on this path.
     async fn fail_unlaunched_execution(
         &self,
-        scope: &GoalExecutionScope,
+        guard: &mut GoalLaunchGuard,
     ) -> Result<Option<GoalUnlaunchedFailureNotice>> {
+        let Some(scope) = guard.scope().cloned() else {
+            return Ok(None);
+        };
+        guard.failed();
         let latch = Arc::new(Mutex::new(GoalFailurePublication::default()));
         let publication = latch.clone().lock_owned().await;
         let previous = self
@@ -968,11 +1894,11 @@ impl GoalExecutionSupervisor {
             latch,
             slots: self.unlaunched_failure_notices.clone(),
         };
-        if !self.execution_is_current(scope).await? {
-            return Ok(None);
+        if guard.reconcile_held().await? {
+            Ok(Some(notice))
+        } else {
+            Ok(None)
         }
-        self.engine.fail(scope, "executor_start_failed").await?;
-        Ok(Some(notice))
     }
 
     /// Attempt delivery without ordinary-turn ownership: the publisher reacquires it.
@@ -982,9 +1908,9 @@ impl GoalExecutionSupervisor {
         mut notice: GoalUnlaunchedFailureNotice,
         driver: &dyn GoalSessionDriver,
         ingress: &GoalIngressContext,
-    ) {
+    ) -> Result<()> {
         let notice_checkpoint = GoalParentTurnCheckpoint::new();
-        if let Err(_error) = publish_failure_notice_body(
+        let result = publish_failure_notice_body(
             self.engine.as_ref(),
             &notice.scope,
             driver,
@@ -992,11 +1918,12 @@ impl GoalExecutionSupervisor {
             &notice_checkpoint,
             &mut notice.publication,
         )
-        .await
-        {
-            log_failure_notice_delivery_failure(&notice.scope);
+        .await;
+        if let Err(error) = &result {
+            log_failure_notice_delivery_error(self.engine.as_ref(), &notice.scope, error);
         }
         drop(notice);
+        result
     }
 
     /// Pause a newly admitted Goal without running its first model call when
@@ -1011,32 +1938,10 @@ impl GoalExecutionSupervisor {
         reason: GoalPauseReason,
     ) -> Result<()> {
         let mut launch_guard = submission.launch_guard.take();
-        let execution = submission.execution.take();
+        drop(submission.execution.take());
         launch_guard.pausing(reason);
         let result = async {
-            if let Some(request) = execution {
-                let scope = request.scope();
-                match self
-                    .engine
-                    .registry
-                    .pause_session_goal(
-                        scope.task_id(),
-                        scope.session_id(),
-                        scope.execution_epoch(),
-                        GoalPauseState {
-                            reason,
-                            description: None,
-                            blockers: Vec::new(),
-                        },
-                    )
-                    .await?
-                {
-                    GoalTransitionResult::Applied => {}
-                    GoalTransitionResult::Stale | GoalTransitionResult::Missing => {
-                        bail!("Goal pre-launch pause lost its execution fence")
-                    }
-                }
-            }
+            launch_guard.reconcile_held().await?;
             // The unseen launch is settled. As in launch_after_response,
             // release command and turn custody before draining or publishing.
             drop(submission._lease.take());
@@ -1046,17 +1951,56 @@ impl GoalExecutionSupervisor {
                     .await
                     .context("drain fenced Goal predecessor after acknowledgement failure")?
                     .deliver()
-                    .await;
+                    .await?;
             }
             Ok(())
         }
         .await;
         if result.is_ok() {
             launch_guard.settled();
-        } else {
-            launch_guard.failed();
         }
         result
+    }
+
+    /// Close pending admission and settle the exact resident worker before a
+    /// host attempts a session transition. The host must keep its session's
+    /// admission fence and settle a still-Running returned epoch even if
+    /// the session effect is rejected. This method grants no disposal
+    /// authority and never removes the binding.
+    pub async fn quiesce_session_worker(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<GoalSessionQuiescence>> {
+        ensure!(
+            !session_id.trim().is_empty(),
+            "Goal disposition session id must be nonblank"
+        );
+        self.close_pending_boundaries(Some(session_id)).await;
+        let worker = self.workers.lock().await.get(session_id).cloned();
+        let Some(worker) = worker else {
+            return Ok(None);
+        };
+        let scope = {
+            let worker = worker.lock().await;
+            let scope = GoalExecutionScope::new(
+                worker.task_id.clone(),
+                session_id.to_owned(),
+                worker.execution_epoch,
+            )?;
+            // Close only successor admission. The operation already admitted
+            // by this checkpoint retains its lease, output and accounting.
+            worker.checkpoint.close();
+            scope
+        };
+        let drain = self.drain_lifecycle_fence(&scope).await?;
+        // If another drainer is delivering through the original transport,
+        // the registered publication still owns this exact worker.
+        let notice_in_flight = self.owns_scope(&scope).await;
+        Ok(Some(GoalSessionQuiescence {
+            scope,
+            drain,
+            notice_in_flight,
+        }))
     }
 
     /// Hard-dispose one trusted session's current Goal control state.
@@ -1082,6 +2026,7 @@ impl GoalExecutionSupervisor {
             .current_goal_for_session(session_id)
             .await?
         else {
+            self.launches.retry_session(session_id).await?;
             return Ok(GoalTransitionResult::Missing);
         };
         let task_id = current.id.clone();
@@ -1105,6 +2050,10 @@ impl GoalExecutionSupervisor {
             }
         }
 
+        // Disposal's authorized terminal fence takes precedence over a faulting
+        // pause retry. A retained error still prevents reporting deletion.
+        self.launches.retry_session(session_id).await?;
+
         if let Some(scope) = self.scope_for_session_id(session_id).await?
             && scope.task_id() == task_id
         {
@@ -1112,12 +2061,17 @@ impl GoalExecutionSupervisor {
             // logical operation. Its worker gets the opportunity to settle;
             // any join error is classified from the durable pending slot
             // below rather than trusted as evidence that no usage occurred.
-            if let Some(delivery) = self.drain_lifecycle_fence(&scope).await?.failure_notice {
+            let drain = self.drain_lifecycle_fence(&scope).await?;
+            if let Some(delivery) = drain.failure_notice {
                 delivery.withdraw().await;
+            }
+            if let Some(error) = drain.error {
+                return Err(error);
             }
         }
 
-        dispose_unowned_session_goal(self.engine.registry.as_ref(), session_id).await
+        delete_exact_terminal_session_goal(self.engine.registry.as_ref(), session_id, &task_id)
+            .await
     }
 
     /// Fence and drain every resident epoch for daemon restart.
@@ -1133,51 +2087,20 @@ impl GoalExecutionSupervisor {
     /// transports.
     pub async fn pause_for_restart(&self) -> Result<()> {
         let fence = self.fence_for_restart().await;
-        let drain = self.drain_restart_fence(fence.scopes).await;
+        let drain = self
+            .drain_restart_fence(fence.scopes, fence.launch_scopes)
+            .await;
         for delivery in drain.failure_notices {
-            delivery.deliver().await;
+            settle_failure_notice(delivery).await;
         }
+        let mut failure = fence.error;
         if let Some(error) = drain.error {
-            return Err(error);
+            retain_lifecycle_error(&mut failure, error);
         }
-        if let Some(error) = fence.error {
+        if let Some(error) = failure {
             return Err(error);
         }
         Ok(())
-    }
-
-    /// Fence and drain the resident Goal owned by an externally cancelled
-    /// session without interrupting an already-admitted model operation.
-    /// Return outstanding publication custody; never wait for its foreground.
-    pub async fn pause_for_external_cancellation(
-        &self,
-        session_id: &str,
-    ) -> Result<GoalExternalCancellation> {
-        let Some(scope) = self.scope_for_session_id(session_id).await? else {
-            return Ok(GoalExternalCancellation {
-                transition: GoalTransitionResult::Missing,
-                failure_notice: None,
-            });
-        };
-        let transition = self
-            .engine
-            .registry
-            .pause_session_goal(
-                scope.task_id(),
-                session_id,
-                scope.execution_epoch(),
-                GoalPauseState {
-                    reason: GoalPauseReason::OperatorPaused,
-                    description: None,
-                    blockers: Vec::new(),
-                },
-            )
-            .await?;
-        let failure_notice = self.drain_lifecycle_fence(&scope).await?.failure_notice;
-        Ok(GoalExternalCancellation {
-            transition,
-            failure_notice,
-        })
     }
 
     /// Fence every resident epoch without waiting for any worker. The restart
@@ -1196,6 +2119,9 @@ impl GoalExecutionSupervisor {
         let mut error = None;
         for (session_id, worker) in workers {
             let worker = worker.lock().await;
+            // The durable pause can fail or its preceding read can fail. The
+            // resident checkpoint must still reject every successor operation.
+            worker.checkpoint.close();
             let scope = match GoalExecutionScope::new(
                 worker.task_id.clone(),
                 session_id,
@@ -1203,7 +2129,7 @@ impl GoalExecutionSupervisor {
             ) {
                 Ok(scope) => scope,
                 Err(candidate) => {
-                    error.get_or_insert(candidate);
+                    retain_lifecycle_error(&mut error, candidate);
                     continue;
                 }
             };
@@ -1216,13 +2142,14 @@ impl GoalExecutionSupervisor {
             {
                 Ok(current) => current,
                 Err(candidate) => {
-                    error.get_or_insert(candidate);
+                    retain_lifecycle_error(&mut error, candidate);
                     scopes.push(scope);
                     continue;
                 }
             };
             if let Some(current) = current
                 && current.id == scope.task_id()
+                && current.execution_epoch == scope.execution_epoch()
                 && current.status == TaskStatus::Running
             {
                 match self
@@ -1240,31 +2167,122 @@ impl GoalExecutionSupervisor {
                     )
                     .await
                 {
-                    Ok(
-                        GoalTransitionResult::Applied
-                        | GoalTransitionResult::Stale
-                        | GoalTransitionResult::Missing,
-                    ) => {}
+                    Ok(GoalTransitionResult::Applied | GoalTransitionResult::Missing) => {}
+                    Ok(GoalTransitionResult::Stale) => {
+                        // The worker checkpoint is already closed above. A
+                        // stale transition may still mean an exhausted epoch
+                        // rather than a competing lifecycle winner.
+                        match self
+                            .engine
+                            .registry
+                            .current_goal_for_session(scope.session_id())
+                            .await
+                        {
+                            Ok(Some(latest))
+                                if latest.id == scope.task_id()
+                                    && latest.execution_epoch == scope.execution_epoch()
+                                    && latest.status == TaskStatus::Running =>
+                            {
+                                if latest.execution_epoch == i64::MAX {
+                                    match self
+                                        .engine
+                                        .registry
+                                        .finish_session_goal(
+                                            &latest.id,
+                                            scope.session_id(),
+                                            latest.execution_epoch,
+                                            TaskStatus::Failed,
+                                            Some("goal_epoch_exhausted".to_owned()),
+                                        )
+                                        .await
+                                    {
+                                        Ok(GoalTransitionResult::Applied) => {}
+                                        Ok(_) => {
+                                            error.get_or_insert_with(|| {
+                                                zeroclaw_log::record!(
+                                                    ERROR,
+                                                    zeroclaw_log::Event::new(
+                                                        module_path!(),
+                                                        zeroclaw_log::Action::Note
+                                                    ),
+                                                    "Restart could not fence exhausted Goal epoch"
+                                                );
+                                                anyhow::Error::msg(
+                                                    "restart could not fence exhausted Goal epoch",
+                                                )
+                                            });
+                                        }
+                                        Err(candidate) => {
+                                            error.get_or_insert(candidate);
+                                        }
+                                    }
+                                } else {
+                                    error.get_or_insert_with(|| {
+                                        zeroclaw_log::record!(
+                                            ERROR,
+                                            zeroclaw_log::Event::new(
+                                                module_path!(),
+                                                zeroclaw_log::Action::Note
+                                            ),
+                                            "Restart could not fence running Goal epoch"
+                                        );
+                                        anyhow::Error::msg(
+                                            "restart could not fence running Goal epoch",
+                                        )
+                                    });
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(candidate) => {
+                                error.get_or_insert(candidate);
+                            }
+                        }
+                    }
                     Err(candidate) => {
-                        error.get_or_insert(candidate);
+                        retain_lifecycle_error(&mut error, candidate);
                     }
                 }
             }
             scopes.push(scope);
         }
-        GoalRestartFence { scopes, error }
+        // Admission is closed before coordinator entry. Dropped launch guards
+        // have released both readers and are discoverable here without a
+        // worker, command lease or ordinary-turn boundary.
+        let launch_scopes = self.launches.pending_scopes(None);
+        GoalRestartFence {
+            scopes,
+            launch_scopes,
+            error,
+        }
     }
 
-    async fn drain_restart_fence(&self, scopes: Vec<GoalExecutionScope>) -> GoalRestartDrain {
+    async fn drain_restart_fence(
+        &self,
+        scopes: Vec<GoalExecutionScope>,
+        launch_scopes: Vec<GoalExecutionScope>,
+    ) -> GoalRestartDrain {
         let mut result = GoalRestartDrain::default();
+        // Observing an initial launch-cleanup attempt may wait. Defer that
+        // observation until every host's checkpoints have been closed, and
+        // give each exact launch only this one explicit restart trigger.
+        for scope in launch_scopes {
+            if let Err(error) = self.launches.retry_scope(&scope, true).await {
+                retain_lifecycle_error(&mut result.error, error);
+            }
+        }
         for scope in scopes {
             // A stale or terminal task can still retain a finished worker.
             // Consume it as well, so restart never leaves a process-local
             // executor behind after the durable lifecycle has moved on.
             match self.drain_lifecycle_fence(&scope).await {
-                Ok(drain) => result.failure_notices.extend(drain.failure_notice),
+                Ok(mut drain) => {
+                    result.failure_notices.extend(drain.failure_notice);
+                    if let Some(error) = drain.error.take() {
+                        retain_lifecycle_error(&mut result.error, error);
+                    }
+                }
                 Err(error) => {
-                    result.error.get_or_insert(error);
+                    retain_lifecycle_error(&mut result.error, error);
                 }
             }
         }
@@ -1277,6 +2295,9 @@ impl GoalExecutionSupervisor {
     /// consumes its result. The durable task status—not this handle map—is the
     /// source of truth for whether the Goal is currently running.
     pub async fn owns_scope(&self, scope: &GoalExecutionScope) -> bool {
+        if self.launches.owns(scope) {
+            return true;
+        }
         let worker = {
             let workers = self.workers.lock().await;
             workers.get(scope.session_id()).cloned()
@@ -1335,7 +2356,18 @@ impl GoalExecutionSupervisor {
     /// Await the exact fenced epoch without interrupting its in-flight model
     /// operation. A pause path uses this after durable fencing so the admitted
     /// operation can settle its usage but cannot admit another operation.
+    /// A failure-notice delivery error, already reported through the guarded
+    /// diagnostic, never changes the returned result; lifecycle fence errors
+    /// keep precedence.
     pub async fn drain(&self, scope: &GoalExecutionScope) -> Result<GoalExecutionOutcome> {
+        if self.launches.owns(scope) {
+            self.launches.retry_scope(scope, false).await?;
+            ensure!(
+                !self.launches.owns(scope),
+                "Goal launch handoff remains held before drain"
+            );
+            return Ok(GoalExecutionOutcome::Fenced);
+        }
         let worker = {
             let workers = self.workers.lock().await;
             let Some(worker) = workers.get(scope.session_id()) else {
@@ -1360,16 +2392,28 @@ impl GoalExecutionSupervisor {
         let outcome = completion
             .borrow()
             .clone()
-            .context("Goal execution worker stopped without reporting its completion")?
-            .map_err(anyhow::Error::msg);
+            .context("Goal execution worker stopped without reporting its completion")
+            .and_then(|outcome| outcome.map_err(|failure| anyhow::Error::msg(failure.message)));
         // Lifecycle finalization owns worker retirement and pending-operation
         // classification. Never let a generic drainer remove the handle first.
-        self.drain_lifecycle_fence(scope).await?.deliver().await;
-        outcome
+        let mut drain = self.drain_lifecycle_fence(scope).await?;
+        if let Some(notice) = drain.failure_notice.take() {
+            settle_failure_notice(notice).await;
+        }
+        match drain.error {
+            Some(error) => Err(error),
+            None => outcome,
+        }
     }
 
     async fn remove_worker_if_settled(&self, session_id: &str, expected: &Arc<Mutex<GoalWorker>>) {
-        let publication = Arc::clone(&expected.lock().await.failure_publication);
+        let worker = expected.lock().await;
+        if worker.external_stop.active() {
+            return;
+        }
+        let external_stop = worker.external_stop.clone();
+        let publication = Arc::clone(&worker.failure_publication);
+        drop(worker);
         let Ok(_publication) = publication.try_lock() else {
             return;
         };
@@ -1377,6 +2421,7 @@ impl GoalExecutionSupervisor {
         if workers
             .get(session_id)
             .is_some_and(|worker| Arc::ptr_eq(worker, expected))
+            && external_stop.try_retire()
         {
             workers.remove(session_id);
         }
@@ -1481,7 +2526,7 @@ impl GoalExecutionSupervisor {
                     break;
                 }
             }
-            self.drain_lifecycle_fence(&scope).await?.deliver().await;
+            self.drain_lifecycle_fence(&scope).await?.deliver().await?;
             drop(publication.lock().await);
         }
     }
@@ -1504,9 +2549,10 @@ impl GoalExecutionSupervisor {
     }
 
     /// Drain a command-fenced worker and fail closed if its durable pending
-    /// operation did not settle. Pausing with unknown spend becomes Failed;
-    /// explicit cancellation remains Cancelled but carries the same durable
-    /// accounting classification for audit.
+    /// operation did not settle. Pausing with unknown or incomplete spend becomes
+    /// Failed; a fully accounted operation error that settles after the committed
+    /// pause keeps the pause. Explicit cancellation remains Cancelled but carries
+    /// the same durable accounting classification for audit.
     ///
     /// Classify once after settlement, using the pre-settlement Goal snapshot
     /// to retain evidence of an unsettled call. A pause followed by failure
@@ -1516,11 +2562,90 @@ impl GoalExecutionSupervisor {
         &self,
         scope: &GoalExecutionScope,
     ) -> Result<GoalLifecycleDrain> {
+        self.drain_lifecycle_fence_with_external_retry(scope, true)
+            .await
+    }
+
+    async fn drain_lifecycle_fence_with_external_retry(
+        &self,
+        scope: &GoalExecutionScope,
+        retry_external: bool,
+    ) -> Result<GoalLifecycleDrain> {
+        let worker = self.workers.lock().await.get(scope.session_id()).cloned();
+        let duty = if let Some(worker) = &worker {
+            let worker = worker.lock().await;
+            (worker.task_id == scope.task_id()
+                && worker.execution_epoch == scope.execution_epoch()
+                && worker.external_stop.active())
+            .then(|| worker.external_stop.clone())
+        } else {
+            None
+        };
+        if retry_external
+            && let Some(duty) = &duty
+            && let Err(error) = self.reconcile_external_scope(scope, duty, true).await
+        {
+            duty.retain(error);
+        }
+        let result = self.drain_lifecycle_fence_inner(scope).await;
+        let Some(duty) = duty.filter(|_| retry_external) else {
+            return result;
+        };
+        let mut drain = match result {
+            Ok(drain) => drain,
+            Err(error) => {
+                duty.retain(error);
+                return Err(duty.error().context("Goal external drain lost its cause")?);
+            }
+        };
+        if let Some(error) = drain.error.take() {
+            duty.retain(error);
+        }
+        let disposition = match self.reconcile_external_scope(scope, &duty, false).await {
+            Ok(disposition) => disposition,
+            Err(error) => {
+                duty.retain(error);
+                GoalExternalStopDisposition::Unresolved
+            }
+        };
+        let operation_drained = if let Some(worker) = &worker {
+            worker.lock().await.completion.borrow().is_some()
+        } else {
+            false
+        };
+        drain.error = if disposition.settled() && operation_drained {
+            duty.report(self.engine.as_ref(), scope);
+            duty.complete()
+        } else {
+            duty.error().or_else(|| {
+                zeroclaw_log::record!(
+                    ERROR,
+                    zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note)
+                        .with_attrs(
+                            serde_json::json!({"error_key": "goal_external_drain_unresolved"})
+                        ),
+                    "Goal external drain is unresolved"
+                );
+                Some(anyhow::Error::msg("Goal external drain is unresolved"))
+            })
+        };
+        if let Some(worker) = worker {
+            self.remove_worker_if_settled(scope.session_id(), &worker)
+                .await;
+        }
+        Ok(drain)
+    }
+
+    async fn drain_lifecycle_fence_inner(
+        &self,
+        scope: &GoalExecutionScope,
+    ) -> Result<GoalLifecycleDrain> {
         let worker = {
             let workers = self.workers.lock().await;
             workers.get(scope.session_id()).cloned()
         };
         let Some(worker) = worker else {
+            self.launches.retry_scope(scope, false).await?;
             return self
                 .fenced_response(scope, None)
                 .await
@@ -1534,13 +2659,16 @@ impl GoalExecutionSupervisor {
             ingress,
             failure_publication,
             withdrawal,
+            external_stop,
         ) = {
             let worker_guard = worker.lock().await;
-            ensure!(
-                worker_guard.task_id == scope.task_id()
-                    && worker_guard.execution_epoch == scope.execution_epoch(),
-                "Goal execution worker epoch is stale"
-            );
+            if worker_guard.task_id != scope.task_id()
+                || worker_guard.execution_epoch != scope.execution_epoch()
+            {
+                // A deferred command can reach the old scope after another
+                // command has drained it and launched its successor.
+                return Ok(GoalLifecycleDrain::from_response(None));
+            }
             (
                 Arc::clone(&worker_guard.lifecycle_finalization),
                 worker_guard.completion.clone(),
@@ -1549,18 +2677,23 @@ impl GoalExecutionSupervisor {
                 worker_guard.ingress.clone(),
                 Arc::clone(&worker_guard.failure_publication),
                 worker_guard.notice_withdrawal.clone(),
+                worker_guard.external_stop.clone(),
             )
         };
         let current = self
             .engine
             .registry
             .current_goal_for_session(scope.session_id())
-            .await?;
-        let exact_epoch_is_still_running = current.as_ref().is_some_and(|task| {
-            task.id == scope.task_id()
-                && task.execution_epoch == scope.execution_epoch()
-                && task.status == TaskStatus::Running
-        });
+            .await;
+        let exact_epoch_is_still_running = current
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .is_some_and(|task| {
+                task.id == scope.task_id()
+                    && task.execution_epoch == scope.execution_epoch()
+                    && task.status == TaskStatus::Running
+            });
         if !exact_epoch_is_still_running {
             // A reserved session replacement/removal may be ahead of this
             // worker in the ordinary foreground queue. Fence only its pending
@@ -1576,6 +2709,7 @@ impl GoalExecutionSupervisor {
                 .is_some_and(|candidate| Arc::ptr_eq(candidate, &worker))
         };
         if !still_registered {
+            let _ = current?;
             return self
                 .fenced_response(scope, None)
                 .await
@@ -1586,10 +2720,19 @@ impl GoalExecutionSupervisor {
                 break;
             }
         }
-        let completion_error = match completion.borrow().clone() {
-            Some(Ok(_)) => None,
-            Some(Err(error)) => Some(error),
-            None => Some("Goal worker stopped without reporting its completion".to_owned()),
+        // A failed pre-drain lookup must not let an admitted operation outlive
+        // this fence. Preserve that error, but only after the worker settles.
+        let _ = current?;
+        let (completion_missing, completion_failed, accounting_failure) = {
+            let completion = completion.borrow();
+            (
+                completion.is_none(),
+                matches!(completion.as_ref(), Some(Err(_))),
+                completion
+                    .as_ref()
+                    .and_then(|result| result.as_ref().err())
+                    .and_then(|failure| failure.accounting),
+            )
         };
 
         let Some(current) = self
@@ -1602,17 +2745,33 @@ impl GoalExecutionSupervisor {
                 .await;
             return Ok(GoalLifecycleDrain::from_response(None));
         };
-        if current.id != scope.task_id() || !is_fenced_lifecycle_epoch(&current, scope) {
+        let cancelled_after_pause = current.status == TaskStatus::Cancelled
+            && scope.execution_epoch().checked_add(2) == Some(current.execution_epoch);
+        // Pause followed by cancel does not revoke custody of the operation
+        // admitted by this worker. Settlement still uses its exact old epoch.
+        if current.id != scope.task_id()
+            || !(is_fenced_lifecycle_epoch(&current, scope) || cancelled_after_pause)
+        {
             self.remove_worker_if_settled(scope.session_id(), &worker)
                 .await;
             return Ok(GoalLifecycleDrain::from_response(None));
         }
-        let goal = self
-            .engine
-            .registry
-            .get_goal_task(&current.id)
-            .await?
-            .context("Goal extension disappeared while classifying a fenced operation")?;
+        let registry = self.engine.registry.as_ref();
+        let Some(goal) = registry.get_goal_task(&current.id).await? else {
+            // Terminal replacement can remove the old extension while this
+            // worker still owns cleanup. A same-task pause, by contrast, must
+            // not discard this worker's completion or accounting evidence.
+            ensure!(
+                registry
+                    .current_goal_for_session(scope.session_id())
+                    .await?
+                    .is_none_or(|task| task.id != current.id),
+                "Goal extension disappeared while classifying a fenced operation"
+            );
+            self.remove_worker_if_settled(scope.session_id(), &worker)
+                .await;
+            return Ok(GoalLifecycleDrain::from_response(None));
+        };
         if let Some((pending_id, admitted_epoch)) =
             goal.pending_call_id.as_deref().zip(goal.pending_call_epoch)
         {
@@ -1641,7 +2800,7 @@ impl GoalExecutionSupervisor {
                 }
             }
         }
-        let Some(current) = self
+        let Some(mut current) = self
             .engine
             .registry
             .current_goal_for_session(scope.session_id())
@@ -1657,8 +2816,18 @@ impl GoalExecutionSupervisor {
             return Ok(GoalLifecycleDrain::from_response(None));
         }
         let mut classified_epoch = None;
-        if matches!(current.status, TaskStatus::Paused | TaskStatus::Running)
-            && (goal.pending_call_id.is_some() || completion_error.is_some())
+        let pending_operation = goal.pending_call_id.is_some() || goal.pending_call_epoch.is_some();
+        let incomplete_accounting = goal.accounting_state != GoalAccountingState::Complete;
+        // A committed pause wins over a fully accounted operation error that
+        // settles after it. The worker can retain accounting failure evidence
+        // even after its durable operation markers have been cleared.
+        let durable_accounting = (pending_operation || incomplete_accounting)
+            .then_some((goal.accounting_state, pending_operation));
+        let accounting = merge_accounting_metadata(durable_accounting, accounting_failure);
+        while matches!(current.status, TaskStatus::Paused | TaskStatus::Running)
+            && (accounting.is_some()
+                || completion_missing
+                || (current.status == TaskStatus::Running && completion_failed))
         {
             let failure_epoch = current.execution_epoch;
             match self
@@ -1669,8 +2838,8 @@ impl GoalExecutionSupervisor {
                     scope.session_id(),
                     failure_epoch,
                     TaskStatus::Failed,
-                    Some(if goal.pending_call_id.is_some() {
-                        "accounting_outcome_unknown".to_owned()
+                    Some(if let Some((state, pending)) = accounting {
+                        accounting_failure_reason(state, pending).to_owned()
                     } else {
                         "executor_failed".to_owned()
                     }),
@@ -1683,8 +2852,22 @@ impl GoalExecutionSupervisor {
                     } else {
                         failure_epoch
                     });
+                    break;
                 }
                 GoalTransitionResult::Stale | GoalTransitionResult::Missing => {
+                    if current.status == TaskStatus::Running
+                        && let Some(paused) = registry
+                            .current_goal_for_session(scope.session_id())
+                            .await?
+                        && paused.id == current.id
+                        && paused.status == TaskStatus::Paused
+                        && paused.execution_epoch == current.execution_epoch.saturating_add(1)
+                    {
+                        // A winning pause cannot erase incomplete settlement
+                        // or a missing completion. Reclassify that pause once.
+                        current = paused;
+                        continue;
+                    }
                     self.remove_worker_if_settled(scope.session_id(), &worker)
                         .await;
                     return Ok(GoalLifecycleDrain::from_response(None));
@@ -1711,6 +2894,7 @@ impl GoalExecutionSupervisor {
                     ingress,
                     withdrawal,
                     publication,
+                    external_stop,
                 ))
             } else {
                 drop(publication);
@@ -1721,9 +2905,15 @@ impl GoalExecutionSupervisor {
         } else {
             None
         };
+        // A late projection error cannot drop an already acquired owed notice.
+        let (response, error) = match self.fenced_response(scope, classified_epoch).await {
+            Ok(response) => (response, None),
+            Err(error) => (None, Some(error)),
+        };
         Ok(GoalLifecycleDrain {
-            response: self.fenced_response(scope, classified_epoch).await?,
+            response,
             failure_notice,
+            error,
         })
     }
 
@@ -1862,12 +3052,17 @@ async fn publish_failure_notice_with_lease(
             .await?
             .as_deref(),
     );
-    publish_parked_core_error(scope, lease, &mut publication).await;
-    lease
+    let mut failure = publish_parked_core_error(scope, lease, &mut publication)
+        .await
+        .err();
+    match lease
         .publish_goal_notice(GoalExecutionNotice::Failed(reason))
-        .await?;
-    publication.notice_published = true;
-    Ok(())
+        .await
+    {
+        Ok(()) => publication.notice_published = true,
+        Err(error) => retain_lifecycle_error(&mut failure, error),
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 async fn publish_failure_notice_if_terminal(
@@ -1935,21 +3130,26 @@ async fn publish_failure_notice_body(
             .await?
             .as_deref(),
     );
-    publish_parked_core_error(scope, lease.as_mut(), publication).await;
-    lease
+    let mut failure = publish_parked_core_error(scope, lease.as_mut(), publication)
+        .await
+        .err();
+    match lease
         .publish_goal_notice(GoalExecutionNotice::Failed(reason))
-        .await?;
-    publication.notice_published = true;
-    Ok(())
+        .await
+    {
+        Ok(()) => publication.notice_published = true,
+        Err(error) => retain_lifecycle_error(&mut failure, error),
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 async fn publish_parked_core_error(
-    scope: &GoalExecutionScope,
+    _scope: &GoalExecutionScope,
     lease: &mut dyn GoalSessionExecutionLease,
     publication: &mut GoalFailurePublication,
-) {
+) -> Result<()> {
     if !matches!(publication.core_error, GoalCoreErrorPublication::Parked(_)) {
-        return;
+        return Ok(());
     }
     // Consume the slot before delivery, including failed delivery. Drainers
     // may retry the notice, but must never retry the original error.
@@ -1959,19 +3159,36 @@ async fn publish_parked_core_error(
     ) else {
         unreachable!("parked Goal error changed without releasing its mutex")
     };
-    if lease.publish_goal_core_error(&error).await.is_err() {
-        zeroclaw_log::record!(
-            WARN,
-            zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Fail)
-                .with_outcome(zeroclaw_log::EventOutcome::Unknown)
-                .with_attrs(serde_json::json!({
-                    "task_id": scope.task_id(),
-                    "execution_epoch": scope.execution_epoch(),
-                    "phase": "core_error_delivery",
-                })),
-            "Goal original execution error could not be delivered"
-        );
+    match lease.publish_goal_core_error(&error).await {
+        Ok(()) => Ok(()),
+        Err(secondary) => Err(anyhow::Error::new(GoalLifecycleSecondaryError {
+            primary: error,
+            secondary,
+        })),
     }
+}
+
+fn log_failure_notice_delivery_error(
+    engine: &GoalExecutionEngine,
+    scope: &GoalExecutionScope,
+    error: &anyhow::Error,
+) {
+    let text = format!("Goal failure publication failed: {error:#}");
+    let protected = engine.diagnostic_text_guard.as_ref().map_or_else(
+        || "[Goal failure publication diagnostic withheld]".to_owned(),
+        |guard| guard.guard_diagnostic_text(&text),
+    );
+    zeroclaw_log::record!(
+        WARN,
+        zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Fail)
+            .with_outcome(zeroclaw_log::EventOutcome::Unknown)
+            .with_attrs(serde_json::json!({
+                "error_key": "goal_failure_notice_delivery_failed",
+                "task_id": scope.task_id(),
+                "execution_epoch": scope.execution_epoch(),
+            })),
+        protected
+    );
 }
 
 fn log_failure_notice_delivery_failure(scope: &GoalExecutionScope) {
@@ -2023,10 +3240,20 @@ pub async fn dispose_unowned_session_goal(
         }
     }
 
+    delete_exact_terminal_session_goal(registry, session_id, &current.id).await
+}
+
+// The authorized task must survive the drain unchanged. Never fence whatever
+// task happens to own this session by the time the predecessor settles.
+async fn delete_exact_terminal_session_goal(
+    registry: &dyn GoalTaskRegistry,
+    session_id: &str,
+    task_id: &str,
+) -> Result<GoalTransitionResult> {
     let Some(reloaded) = registry.current_goal_for_session(session_id).await? else {
         return Ok(GoalTransitionResult::Missing);
     };
-    if reloaded.id != current.id || !reloaded.status.is_terminal() {
+    if reloaded.id != task_id || !reloaded.status.is_terminal() {
         return Ok(GoalTransitionResult::Stale);
     }
     let goal = registry
@@ -2068,6 +3295,65 @@ pub async fn dispose_unowned_session_goal(
         .await
 }
 
+// Anyhow contexts and foreign standard-error wrappers expose types differently.
+fn accounting_failure_metadata(error: &anyhow::Error) -> Option<(GoalAccountingState, bool)> {
+    let fields = |failure: &GoalAccountingFailure| {
+        (failure.accounting_state(), failure.has_pending_operation())
+    };
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<GoalAccountingFailure>())
+        .fold(
+            error.downcast_ref::<GoalAccountingFailure>().map(fields),
+            |acc, failure| merge_accounting_metadata(acc, Some(fields(failure))),
+        )
+}
+
+fn accounting_failure_reason(state: GoalAccountingState, pending: bool) -> &'static str {
+    if pending || state == GoalAccountingState::OutcomeUnknown {
+        "accounting_outcome_unknown"
+    } else {
+        "accounting_missing_or_invalid"
+    }
+}
+
+fn is_accounting_failure(error: &anyhow::Error) -> bool {
+    accounting_failure_metadata(error).is_some()
+}
+
+fn merge_accounting_metadata(
+    first: Option<GoalAccountingMetadata>,
+    second: Option<GoalAccountingMetadata>,
+) -> Option<GoalAccountingMetadata> {
+    match (first, second) {
+        (Some((left, left_pending)), Some((right, right_pending))) => Some((
+            crate::accounting::combine_accounting_state(left, right),
+            left_pending || right_pending,
+        )),
+        (first, second) => first.or(second),
+    }
+}
+
+#[derive(Debug)]
+struct VisibleErrorContext(String);
+
+impl std::fmt::Display for VisibleErrorContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+fn with_visible_context(error: anyhow::Error, context: &str) -> anyhow::Error {
+    let detail = if error.downcast_ref::<VisibleErrorContext>().is_some()
+        || error.downcast_ref::<GoalAccountingFailure>().is_some()
+    {
+        error.to_string()
+    } else {
+        format!("{error:#}")
+    };
+    error.context(VisibleErrorContext(format!("{context}: {detail}")))
+}
+
 impl GoalExecutionEngine {
     pub fn new(
         runtime: GoalRuntime,
@@ -2092,32 +3378,43 @@ impl GoalExecutionEngine {
     }
 
     /// Run one admitted Goal epoch to a verified completion or verifier pause.
-    /// A continuation keeps only a process-local transcript; intermediate
-    /// candidates and verifier feedback do not become authoritative user
-    /// history. Every model call uses the runtime's per-scope accountant.
+    /// Every accepted parent candidate is durably appended to the canonical
+    /// session before verification; verifier feedback stays process-local.
+    /// Every model call uses the runtime's per-scope accountant.
+    /// Resolve `source` immediately before execution acquisition, rechecking a
+    /// forward publication against current policy after registration. The
+    /// operation-local config is dropped before model work; no live-config read
+    /// guard is held across an await.
+    /// Errors before the first parent attempt—including objective lookup,
+    /// acquisition or its config refusal, resume-response append, and history
+    /// access—make no durable lifecycle change. The owning caller must settle
+    /// the exact execution epoch when such an error follows a transition.
+    /// After the first parent operation, errors either record a guarded Failed
+    /// disposition or leave a competing transition intact. The original error
+    /// is retained; restart reconciliation owns an epoch the store cannot write.
     pub async fn run(
         &self,
-        settings: &GoalHostSettings,
+        source: &GoalHostSettingsSource,
         request: GoalExecutionRequest,
         checkpoint: GoalParentTurnCheckpoint,
     ) -> Result<GoalExecutionOutcome> {
-        self.run_inner(settings, request, checkpoint, None).await
+        self.run_inner(source, request, checkpoint, None).await
     }
 
     async fn run_with_failure_notice(
         &self,
-        settings: &GoalHostSettings,
+        source: &GoalHostSettingsSource,
         request: GoalExecutionRequest,
         checkpoint: GoalParentTurnCheckpoint,
         failure_publication: Arc<Mutex<GoalFailurePublication>>,
     ) -> Result<GoalExecutionOutcome> {
-        self.run_inner(settings, request, checkpoint, Some(failure_publication))
+        self.run_inner(source, request, checkpoint, Some(failure_publication))
             .await
     }
 
     async fn run_inner(
         &self,
-        settings: &GoalHostSettings,
+        source: &GoalHostSettingsSource,
         request: GoalExecutionRequest,
         checkpoint: GoalParentTurnCheckpoint,
         failure_publication: Option<Arc<Mutex<GoalFailurePublication>>>,
@@ -2129,19 +3426,30 @@ impl GoalExecutionEngine {
             return Ok(GoalExecutionOutcome::Fenced);
         };
         let accountant = self.accounting_factory.for_scope(scope.clone());
-        let mut lease = match self
+        let config = source.snapshot();
+        let captured_revision = config.revision;
+        let acquired = self
             .runtime
-            .acquire_execution(settings, request, &checkpoint)
-            .await
-        {
+            .acquire_execution(&config.settings(), request, &checkpoint)
+            .await;
+        drop(config);
+        let mut lease = match acquired {
             Ok(lease) => lease,
             Err(error) => {
-                if self.exact_running_task_or_fenced(&scope).await?.is_none() {
+                // A restart can close local admission without committing its
+                // durable pause. Withdrawing the waiter isn't executor failure.
+                if checkpoint.is_closed()
+                    || self.exact_running_task_or_fenced(&scope).await?.is_none()
+                {
                     return Ok(GoalExecutionOutcome::Fenced);
                 }
                 if let Some(publication) = &failure_publication {
                     let text = format!("acquire Goal session execution lease: {error:#}");
                     let mut publication = publication.lock().await;
+                    publication.accounting = merge_accounting_metadata(
+                        publication.accounting,
+                        accounting_failure_metadata(&error),
+                    );
                     if matches!(publication.core_error, GoalCoreErrorPublication::Absent) {
                         publication.core_error = GoalCoreErrorPublication::Parked(error);
                     }
@@ -2151,6 +3459,12 @@ impl GoalExecutionEngine {
             }
         };
 
+        if source.config.revision() != captured_revision
+            && self.exact_running_task_or_fenced(&scope).await?.is_none()
+        {
+            return Ok(GoalExecutionOutcome::Fenced);
+        }
+
         if let Some(response) = resume_response {
             // A resumed answer belongs to the same canonical conversation and
             // must be durable before any Goal-owned model call.
@@ -2158,30 +3472,48 @@ impl GoalExecutionEngine {
         }
 
         let mut error_report = GoalRunErrorReport::Unreported;
-        let report = failure_publication.as_ref().map(|_| &mut error_report);
-        let result = GOAL_OPERATION_ACCOUNTING
-            .scope(Some(accountant), async {
-                self.run_scoped(
-                    &scope,
-                    &objective,
-                    initial_turn_kind,
-                    lease.as_mut(),
-                    &checkpoint,
-                    report,
-                )
-                .await
-            })
-            .await;
+        // The supervised report borrows its existing publication owner; public
+        // execution has neither and retains each original typed error.
+        let report = failure_publication
+            .as_deref()
+            .map(|publication| (&mut error_report, publication));
+        // Keep a scope-only participation sentinel at the accountant producer.
+        // A composite cannot silently turn a partially propagated Goal into an
+        // ordinary child invocation; the runtime still validates its real root.
+        let tool_context = zeroclaw_api::tool::ToolExecutionContext::current()
+            .unwrap_or_default()
+            .with_goal_foreground();
+        // Make the Send boundary explicit before nesting the task-local scopes.
+        let accounting_future: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<GoalExecutionOutcome>> + Send + '_>,
+        > = Box::pin(GOAL_OPERATION_ACCOUNTING.scope(Some(accountant), async {
+            self.run_scoped(
+                &scope,
+                &objective,
+                initial_turn_kind,
+                lease.as_mut(),
+                &checkpoint,
+                report,
+            )
+            .await
+        }));
+        let result = tool_context.scope_only(accounting_future).await;
         if let Some(publication) = &failure_publication {
             let mut publication = publication.lock().await;
             match error_report {
                 GoalRunErrorReport::Unreported => {}
-                GoalRunErrorReport::Surfaced => {
+                GoalRunErrorReport::Surfaced(accounting) => {
+                    publication.accounting =
+                        merge_accounting_metadata(publication.accounting, accounting);
                     if matches!(publication.core_error, GoalCoreErrorPublication::Absent) {
                         publication.core_error = GoalCoreErrorPublication::RunErrorRendered;
                     }
                 }
                 GoalRunErrorReport::Handed(error) => {
+                    publication.accounting = merge_accounting_metadata(
+                        publication.accounting,
+                        accounting_failure_metadata(&error),
+                    );
                     if matches!(publication.core_error, GoalCoreErrorPublication::Absent) {
                         publication.core_error = GoalCoreErrorPublication::Parked(error);
                     }
@@ -2190,7 +3522,7 @@ impl GoalExecutionEngine {
         }
         if result.is_err()
             && let Some(failure_publication) = failure_publication
-            && let Err(_error) = publish_failure_notice_with_lease(
+            && let Err(error) = publish_failure_notice_with_lease(
                 self,
                 &scope,
                 lease.as_mut(),
@@ -2198,7 +3530,7 @@ impl GoalExecutionEngine {
             )
             .await
         {
-            log_failure_notice_delivery_failure(&scope);
+            log_failure_notice_delivery_error(self, &scope, &error);
         }
         result
     }
@@ -2230,14 +3562,42 @@ impl GoalExecutionEngine {
         mut parent_turn_kind: super::GoalParentTurnKind,
         lease: &mut dyn GoalSessionExecutionLease,
         checkpoint: &GoalParentTurnCheckpoint,
-        mut error_report: Option<&mut GoalRunErrorReport>,
+        report: Option<(&mut GoalRunErrorReport, &Mutex<GoalFailurePublication>)>,
     ) -> Result<GoalExecutionOutcome> {
+        let (mut error_report, failure_publication) = match report {
+            Some((report, publication)) => (Some(report), Some(publication)),
+            None => (None, None),
+        };
         let accountant = GOAL_OPERATION_ACCOUNTING
             .try_with(Clone::clone)
             .ok()
             .flatten()
             .context("Goal operation accountant is not scoped")?;
-        let mut working_history = lease.take_canonical_history()?;
+        let input = super::GoalParentTurnInput::new(parent_turn_kind, objective.to_owned());
+        let mut working_history = match lease.canonical_history(&input).await {
+            Ok(history) => history,
+            Err(error) => {
+                let Some(publication) = failure_publication else {
+                    return Err(error);
+                };
+                let rendered = format!("{error:#}");
+                let accounting = accounting_failure_metadata(&error);
+                let mut publication = publication.lock().await;
+                if matches!(publication.core_error, GoalCoreErrorPublication::Absent) {
+                    publication.core_error = GoalCoreErrorPublication::Parked(error);
+                    // The held native lease must attempt the earliest original
+                    // before worker fallback can encounter a competing pause.
+                    if let Err(failure) =
+                        publish_parked_core_error(scope, lease, &mut publication).await
+                    {
+                        log_failure_notice_delivery_error(self, scope, &failure);
+                    }
+                }
+                report_run_error(&mut error_report, GoalRunErrorReport::Surfaced(accounting));
+                // The native host receives the typed original; the run returns its rendered chain.
+                return Err(anyhow::Error::msg(rendered));
+            }
+        };
         loop {
             // The driver may return from a previously admitted parent call
             // after a pause, cancellation, or replacement fenced this epoch.
@@ -2276,7 +3636,31 @@ impl GoalExecutionEngine {
             )
             .await;
             let parent = match (parent_result, pairing_result) {
-                (Ok(parent), Ok(())) => parent,
+                (Ok(parent), Ok(())) => {
+                    self.require_complete_accounting(scope, accountant.as_ref(), &mut error_report)
+                        .await?;
+                    if parent.candidate.trim().is_empty() {
+                        let verdict = anyhow::Error::msg("Goal parent returned an empty candidate");
+                        if let Err(transition) = self.fail(scope, "candidate_empty").await {
+                            return Err(report_transition_error(
+                                &mut error_report,
+                                verdict.context(format!("{transition:#}")),
+                            ));
+                        }
+                        report_run_error(&mut error_report, GoalRunErrorReport::Surfaced(None));
+                        return Err(verdict);
+                    }
+                    if let Err(error) = lease
+                        .append_parent_candidate(parent.candidate.clone())
+                        .await
+                    {
+                        let error = self
+                            .fail_with(scope, "candidate_persistence_failed", error)
+                            .await;
+                        return Err(report_transition_error(&mut error_report, error));
+                    }
+                    parent
+                }
                 (Ok(_), Err(pairing_error)) => {
                     let transition = self.fail(scope, "goal_tool_pairing_incomplete").await;
                     let context = match &transition {
@@ -2301,7 +3685,9 @@ impl GoalExecutionEngine {
                         Err(error) => {
                             report_run_error(&mut error_report, GoalRunErrorReport::Handed(error));
                         }
-                        Ok(()) => report_run_error(&mut error_report, GoalRunErrorReport::Surfaced),
+                        Ok(()) => {
+                            report_run_error(&mut error_report, GoalRunErrorReport::Surfaced(None))
+                        }
                     }
                     return Err(pairing_error).context(context);
                 }
@@ -2319,30 +3705,38 @@ impl GoalExecutionEngine {
                     {
                         return Ok(outcome);
                     }
-                    if let Some(outcome) = self
-                        .ordinary_budget_refusal_outcome(
-                            &parent_error,
+                    let error = match self
+                        .ordinary_spend_refusal_outcome(
+                            parent_error,
                             scope,
                             accountant.as_ref(),
                             &mut error_report,
                         )
                         .await?
                     {
-                        return Ok(outcome);
-                    }
-                    if let Err(transition_error) = self.fail(scope, "parent_operation_failed").await
-                    {
-                        let context = format!(
-                            "Goal parent operation failed and terminal transition also failed: {transition_error:#}"
-                        );
-                        report_run_error(
+                        GoalSpendRefusalOutcome::Fenced => return Ok(GoalExecutionOutcome::Fenced),
+                        GoalSpendRefusalOutcome::NotPaused(error) => error,
+                    };
+                    let (reason, error) = self
+                        .classify_operation_failure(
+                            scope,
+                            accountant.as_ref(),
+                            error,
+                            "parent_operation_failed",
+                            "Goal parent operation failed",
+                        )
+                        .await;
+                    if let Err(transition_error) = self.fail(scope, reason).await {
+                        return Err(report_transition_error(
                             &mut error_report,
-                            GoalRunErrorReport::Handed(transition_error),
-                        );
-                        return Err(parent_error).context(context);
+                            error.context(format!("{transition_error:#}")),
+                        ));
                     }
-                    report_run_error(&mut error_report, GoalRunErrorReport::Surfaced);
-                    return Err(parent_error).context("Goal parent operation failed");
+                    report_run_error(
+                        &mut error_report,
+                        GoalRunErrorReport::Surfaced(accounting_failure_metadata(&error)),
+                    );
+                    return Err(error);
                 }
                 (Err(parent_error), Err(pairing_error)) => {
                     let transition = self.fail(scope, "goal_tool_pairing_incomplete").await;
@@ -2366,33 +3760,10 @@ impl GoalExecutionEngine {
                     } else if let Err(error) = transition {
                         report_run_error(&mut error_report, GoalRunErrorReport::Handed(error));
                     } else {
-                        report_run_error(&mut error_report, GoalRunErrorReport::Surfaced);
+                        report_run_error(&mut error_report, GoalRunErrorReport::Surfaced(None));
                     }
                     return Err(parent_error).context(context);
                 }
-            };
-            let parent = {
-                if parent.candidate.trim().is_empty() {
-                    if let Err(error) = self.fail(scope, "candidate_empty").await {
-                        return Err(report_transition_error(&mut error_report, error));
-                    }
-                    report_run_error(&mut error_report, GoalRunErrorReport::Surfaced);
-                    bail!("Goal parent returned an empty candidate");
-                }
-
-                // Parent output is ordinary agent output, not verifier
-                // metadata. Persist and deliver it before any verifier
-                // decision can pause or terminate this execution.
-                if let Err(error) = lease
-                    .append_parent_candidate(parent.candidate.clone())
-                    .await
-                {
-                    report_run_error(&mut error_report, GoalRunErrorReport::Surfaced);
-                    return Err(error).context("publish Goal parent candidate before verification");
-                }
-                self.require_complete_accounting(scope, accountant.as_ref(), &mut error_report)
-                    .await?;
-                parent
             };
             let candidate = parent.candidate;
             working_history = parent.working_history;
@@ -2401,14 +3772,22 @@ impl GoalExecutionEngine {
             // A lifecycle transition can race with the parent call above.
             // Recheck the exact durable task and epoch before the verifier so
             // a drained parent result cannot start a second model operation.
-            if self.exact_running_task_or_fenced(scope).await?.is_none() {
+            if self
+                .running_after_operation_or_fenced(scope)
+                .await?
+                .is_none()
+            {
                 return Ok(GoalExecutionOutcome::Fenced);
             }
             let verifier_operation = match checkpoint.admit_operation().await {
                 Ok(operation) => operation,
                 Err(_) => return Ok(GoalExecutionOutcome::Fenced),
             };
-            if self.exact_running_task_or_fenced(scope).await?.is_none() {
+            if self
+                .running_after_operation_or_fenced(scope)
+                .await?
+                .is_none()
+            {
                 return Ok(GoalExecutionOutcome::Fenced);
             }
 
@@ -2438,8 +3817,8 @@ impl GoalExecutionEngine {
                             Some(DiagnosticReason::Fixed(
                                 "Verifier usage settlement was incomplete.",
                             )),
-                            "terminal_failure",
-                            "before_controller_action",
+                            "accounting_failure_reported",
+                            "after_accounting_check",
                         );
                         return Err(error);
                     }
@@ -2459,17 +3838,27 @@ impl GoalExecutionEngine {
                     {
                         return Ok(outcome);
                     }
-                    if let Some(outcome) = self
-                        .ordinary_budget_refusal_outcome(
-                            &error,
+                    let error = match self
+                        .ordinary_spend_refusal_outcome(
+                            error,
                             scope,
                             accountant.as_ref(),
                             &mut error_report,
                         )
                         .await?
                     {
-                        return Ok(outcome);
-                    }
+                        GoalSpendRefusalOutcome::Fenced => return Ok(GoalExecutionOutcome::Fenced),
+                        GoalSpendRefusalOutcome::NotPaused(error) => error,
+                    };
+                    let (reason, error) = self
+                        .classify_operation_failure(
+                            scope,
+                            accountant.as_ref(),
+                            error,
+                            "verifier_operation_failed",
+                            "Goal verifier operation failed",
+                        )
+                        .await;
                     log_verifier_diagnostic(
                         self.diagnostic_text_guard.as_deref(),
                         scope,
@@ -2483,9 +3872,9 @@ impl GoalExecutionEngine {
                         "pending",
                         "operation_failed",
                     );
-                    if let Err(transition_error) =
-                        self.fail(scope, "verifier_operation_failed").await
-                    {
+                    // A failed lifecycle transition must not replace the operation's
+                    // original error; it is added as context, as in `fail_with`.
+                    if let Err(transition_error) = self.fail(scope, reason).await {
                         log_verifier_diagnostic(
                             self.diagnostic_text_guard.as_deref(),
                             scope,
@@ -2499,7 +3888,10 @@ impl GoalExecutionEngine {
                             "terminal_transition_failed",
                             "after_controller_action",
                         );
-                        return Err(report_transition_error(&mut error_report, transition_error));
+                        return Err(report_transition_error(
+                            &mut error_report,
+                            error.context(format!("{transition_error:#}")),
+                        ));
                     }
                     log_verifier_diagnostic(
                         self.diagnostic_text_guard.as_deref(),
@@ -2514,56 +3906,17 @@ impl GoalExecutionEngine {
                         "terminal_failure",
                         "after_controller_action",
                     );
-                    report_run_error(&mut error_report, GoalRunErrorReport::Surfaced);
-                    return Err(error).context("Goal verifier operation failed");
-                }
-            };
-            drop(verifier_operation);
-
-            // Serialize validated verifier actions with controls submitted
-            // while the verifier operation was in flight. A pause/cancel
-            // fence must win before a completion transition or a successor
-            // operation can be admitted.
-            let _decision_operation = match checkpoint.admit_operation().await {
-                Ok(operation) => operation,
-                Err(_) => {
-                    log_verifier_diagnostic(
-                        self.diagnostic_text_guard.as_deref(),
-                        scope,
-                        &candidate_fingerprint,
-                        verifier.attribution.as_ref(),
-                        "not_validated",
-                        None,
-                        Some(DiagnosticReason::Fixed(
-                            "A control fence closed before the verifier result could be applied.",
-                        )),
-                        "fenced_before_decision",
-                        "before_controller_action",
+                    report_run_error(
+                        &mut error_report,
+                        GoalRunErrorReport::Surfaced(accounting_failure_metadata(&error)),
                     );
-                    return Ok(GoalExecutionOutcome::Fenced);
+                    return Err(error);
                 }
             };
 
-            // A control fence may commit while an admitted verifier call is
-            // settling. Its result cannot override that transition or admit
-            // another parent/verifier call.
-            if self.exact_running_task_or_fenced(scope).await?.is_none() {
-                log_verifier_diagnostic(
-                    self.diagnostic_text_guard.as_deref(),
-                    scope,
-                    &candidate_fingerprint,
-                    verifier.attribution.as_ref(),
-                    "not_validated",
-                    None,
-                    Some(DiagnosticReason::Fixed(
-                        "The Goal epoch was fenced before the verifier result could be applied.",
-                    )),
-                    "fenced_before_decision",
-                    "before_controller_action",
-                );
-                return Ok(GoalExecutionOutcome::Fenced);
-            }
-
+            // A malformed result remains an operation error even if a control
+            // fenced this epoch while the verifier was in flight. Only a
+            // validated decision proceeds to the control checkpoint below.
             let decision = match parse_verifier_response(&verifier.response) {
                 Ok(decision) => {
                     let (decision_name, reason) = verifier_decision_log_fields(&decision);
@@ -2581,6 +3934,7 @@ impl GoalExecutionEngine {
                     decision
                 }
                 Err(error) => {
+                    let error = error.context("Goal verifier response is invalid");
                     log_verifier_diagnostic(
                         self.diagnostic_text_guard.as_deref(),
                         scope,
@@ -2610,7 +3964,10 @@ impl GoalExecutionEngine {
                             "terminal_transition_failed",
                             "after_controller_action",
                         );
-                        return Err(report_transition_error(&mut error_report, transition_error));
+                        return Err(report_transition_error(
+                            &mut error_report,
+                            error.context(format!("{transition_error:#}")),
+                        ));
                     }
                     log_verifier_diagnostic(
                         self.diagnostic_text_guard.as_deref(),
@@ -2625,10 +3982,74 @@ impl GoalExecutionEngine {
                         "terminal_failure",
                         "after_controller_action",
                     );
-                    report_run_error(&mut error_report, GoalRunErrorReport::Surfaced);
-                    return Err(error).context("Goal verifier response is invalid");
+                    report_run_error(&mut error_report, GoalRunErrorReport::Surfaced(None));
+                    return Err(error);
                 }
             };
+            drop(verifier_operation);
+
+            // Serialize validated verifier actions with controls submitted
+            // while the verifier operation was in flight. A pause/cancel
+            // fence must win before a completion transition or a successor
+            // operation can be admitted.
+            let _decision_operation = match checkpoint.admit_operation().await {
+                Ok(operation) => operation,
+                Err(_) => {
+                    log_verifier_diagnostic(
+                        self.diagnostic_text_guard.as_deref(),
+                        scope,
+                        &candidate_fingerprint,
+                        verifier.attribution.as_ref(),
+                        "valid",
+                        None,
+                        Some(DiagnosticReason::Fixed(
+                            "A control fence closed before the verifier result could be applied.",
+                        )),
+                        "fenced_before_decision",
+                        "before_controller_action",
+                    );
+                    return Ok(GoalExecutionOutcome::Fenced);
+                }
+            };
+
+            // A control fence may commit while an admitted verifier call is
+            // settling. Its result cannot override that transition or admit
+            // another parent/verifier call.
+            let running = match self.running_after_operation_or_fenced(scope).await {
+                Ok(running) => running,
+                Err(error) => {
+                    log_verifier_diagnostic(
+                        self.diagnostic_text_guard.as_deref(),
+                        scope,
+                        &candidate_fingerprint,
+                        verifier.attribution.as_ref(),
+                        "valid",
+                        None,
+                        Some(DiagnosticReason::Fixed(
+                            "The Goal lifecycle could not be read before applying the verifier result.",
+                        )),
+                        "lifecycle_read_failed",
+                        "after_controller_action",
+                    );
+                    return Err(error);
+                }
+            };
+            if running.is_none() {
+                log_verifier_diagnostic(
+                    self.diagnostic_text_guard.as_deref(),
+                    scope,
+                    &candidate_fingerprint,
+                    verifier.attribution.as_ref(),
+                    "valid",
+                    None,
+                    Some(DiagnosticReason::Fixed(
+                        "The Goal epoch was fenced before the verifier result could be applied.",
+                    )),
+                    "fenced_before_decision",
+                    "before_controller_action",
+                );
+                return Ok(GoalExecutionOutcome::Fenced);
+            }
 
             match decision {
                 VerifierDecision::Complete { reason } => {
@@ -2677,6 +4098,13 @@ impl GoalExecutionEngine {
                         "continuation_prepared",
                         "after_controller_action",
                     );
+                    if self
+                        .running_after_operation_or_fenced(scope)
+                        .await?
+                        .is_none()
+                    {
+                        return Ok(GoalExecutionOutcome::Fenced);
+                    }
                 }
                 VerifierDecision::Blocked { reason, blockers } => {
                     if let Err(error) = self.pause_verifier_blocked(scope, blockers).await {
@@ -2723,71 +4151,93 @@ impl GoalExecutionEngine {
         if error
             .downcast_ref::<crate::accounting::GoalOperationFenced>()
             .is_none()
+            || accounting_failure_metadata(error).is_some()
             || self.exact_running_task_or_fenced(scope).await?.is_some()
         {
             return Ok(None);
         }
         self.require_complete_accounting(scope, accountant, error_report)
             .await?;
-        report_run_error(error_report, GoalRunErrorReport::Surfaced);
+        report_run_error(error_report, GoalRunErrorReport::Surfaced(None));
         Ok(Some(GoalExecutionOutcome::Fenced))
     }
 
-    /// An ordinary spend limit is an admission limit, like the Goal budget.
-    /// A refusal before dispatch pauses only after prior accounting is complete;
-    /// an explicit resume then repeats the same ordinary pre-call check.
-    async fn ordinary_budget_refusal_outcome(
+    /// Ordinary spend refusal is resumable only with positive local phase
+    /// evidence, complete canonical accounting, and the exact execution fence.
+    async fn ordinary_spend_refusal_outcome(
         &self,
-        error: &anyhow::Error,
+        error: anyhow::Error,
         scope: &GoalExecutionScope,
         accountant: &dyn crate::accounting::GoalOperationAccounting,
         error_report: &mut Option<&mut GoalRunErrorReport>,
-    ) -> Result<Option<GoalExecutionOutcome>> {
-        if !matches!(
-            turn_stop(error),
-            Some(stop) if stop.code == TurnStopCode::BudgetExhausted
-        ) {
-            return Ok(None);
+    ) -> Result<GoalSpendRefusalOutcome> {
+        use crate::accounting::GoalOrdinarySpendRefusal;
+        use zeroclaw_api::turn_stop::{TurnStopCode, turn_stop};
+
+        if turn_stop(&error).is_none_or(|stop| stop.code != TurnStopCode::BudgetExhausted)
+            || accounting_failure_metadata(&error).is_some()
+        {
+            return Ok(GoalSpendRefusalOutcome::NotPaused(error));
+        }
+        let mut checked_clean = false;
+        let mut non_clean = false;
+        if let Some(refusal) = error.downcast_ref::<GoalOrdinarySpendRefusal>() {
+            non_clean |= !refusal.clean_tool_phase();
+            checked_clean = true;
+        }
+        for refusal in error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<GoalOrdinarySpendRefusal>())
+        {
+            non_clean |= !refusal.clean_tool_phase();
+            checked_clean = true;
+        }
+        if !checked_clean || non_clean {
+            return Ok(GoalSpendRefusalOutcome::NotPaused(error));
         }
 
-        self.require_complete_accounting(scope, accountant, error_report)
-            .await?;
-        let transition = if self.exact_running_task_or_fenced(scope).await?.is_some() {
-            Some(
-                self.registry
-                    .pause_session_goal(
-                        scope.task_id(),
-                        scope.session_id(),
-                        scope.execution_epoch(),
-                        GoalPauseState {
-                            reason: GoalPauseReason::BudgetExhausted,
-                            description: Some(ORDINARY_BUDGET_PAUSE_DESCRIPTION.to_owned()),
-                            blockers: vec![GoalBlocker {
-                                kind: GoalBlockerKind::Budget,
-                                message: ORDINARY_BUDGET_BLOCKER_MESSAGE.to_owned(),
-                                payload: None,
-                            }],
-                        },
-                    )
-                    .await?,
-            )
-        } else {
-            None
-        };
-
-        match transition {
-            Some(GoalTransitionResult::Applied) => {
-                report_run_error(error_report, GoalRunErrorReport::Surfaced);
-                Ok(Some(GoalExecutionOutcome::Fenced))
+        // This guard may fail the exact Goal. Combine its original failure
+        // before handing anything to the supervised publication owner once.
+        let transition = async {
+            self.require_complete_accounting(scope, accountant, &mut None)
+                .await?;
+            if self.exact_running_task_or_fenced(scope).await?.is_none() {
+                return Ok(true);
             }
-            Some(GoalTransitionResult::Stale | GoalTransitionResult::Missing) | None => {
-                if self.exact_running_task_or_fenced(scope).await?.is_none() {
-                    report_run_error(error_report, GoalRunErrorReport::Surfaced);
-                    Ok(Some(GoalExecutionOutcome::Fenced))
-                } else {
-                    Ok(None)
+            let message = "An ordinary daily or monthly cost limit refused the next Goal call. Wait for the ordinary limit to reset or raise it, then explicitly resume.";
+            let pause = GoalPauseState {
+                reason: GoalPauseReason::BudgetExhausted,
+                description: Some(message.to_owned()),
+                blockers: vec![GoalBlocker {
+                    kind: GoalBlockerKind::Budget,
+                    message: message.to_owned(),
+                    payload: None,
+                }],
+            };
+            match self.registry.pause_session_goal(
+                scope.task_id(),
+                scope.session_id(),
+                scope.execution_epoch(),
+                pause,
+            ).await? {
+                GoalTransitionResult::Applied => Ok(true),
+                GoalTransitionResult::Stale | GoalTransitionResult::Missing => {
+                    // A lost CAS is not a pause. Adopt only a committed winner
+                    // that actually discharges this original execution epoch.
+                    Ok(self.exact_running_task_or_fenced(scope).await?.is_none())
                 }
             }
+        }.await;
+        match transition {
+            Ok(true) => {
+                report_run_error(error_report, GoalRunErrorReport::Surfaced(None));
+                Ok(GoalSpendRefusalOutcome::Fenced)
+            }
+            Ok(false) => Ok(GoalSpendRefusalOutcome::NotPaused(error)),
+            Err(secondary) => Err(report_transition_error(
+                error_report,
+                GoalAccountingFailure::preserving_primary_error(error, secondary),
+            )),
         }
     }
 
@@ -2797,37 +4247,150 @@ impl GoalExecutionEngine {
         accountant: &dyn crate::accounting::GoalOperationAccounting,
         error_report: &mut Option<&mut GoalRunErrorReport>,
     ) -> Result<()> {
-        let goal = self
-            .registry
-            .get_goal_task(scope.task_id())
-            .await?
-            .context("Goal extension disappeared while settling accounting")?;
+        accountant.quiesce().await;
+        if let Some(failure) = accountant.unsettled_failure() {
+            let reason = accounting_failure_reason(
+                failure.accounting_state(),
+                failure.has_pending_operation(),
+            );
+            let error = self.fail_with(scope, reason, failure.into()).await;
+            return Err(report_transition_error(error_report, error));
+        }
+        let goal = match self.registry.get_goal_task(scope.task_id()).await {
+            Ok(Some(goal)) => goal,
+            Ok(None) => {
+                let error =
+                    anyhow::Error::msg("Goal extension disappeared while settling accounting");
+                let error = self
+                    .fail_with(scope, "accounting_missing_or_invalid", error)
+                    .await;
+                return Err(report_transition_error(error_report, error));
+            }
+            Err(error) => {
+                let error = self
+                    .fail_with(
+                        scope,
+                        "accounting_missing_or_invalid",
+                        with_visible_context(
+                            error,
+                            "failed to read Goal accounting after an operation",
+                        ),
+                    )
+                    .await;
+                return Err(report_transition_error(error_report, error));
+            }
+        };
         if goal.accounting_state != GoalAccountingState::Complete
             || goal.pending_call_id.is_some()
             || goal.pending_call_epoch.is_some()
         {
-            if let Err(error) = self.fail(scope, "accounting_missing_or_invalid").await {
-                return Err(report_transition_error(error_report, error));
-            }
-            report_run_error(error_report, GoalRunErrorReport::Surfaced);
-            bail!("Goal accounting is incomplete");
+            let pending = goal.pending_call_id.is_some() || goal.pending_call_epoch.is_some();
+            let error = anyhow::Error::new(GoalAccountingFailure::incomplete(
+                goal.accounting_state,
+                pending,
+            ));
+            let error = self
+                .fail_with(
+                    scope,
+                    accounting_failure_reason(goal.accounting_state, pending),
+                    error,
+                )
+                .await;
+            return Err(report_transition_error(error_report, error));
         }
-        if goal.effective_cost_limit_usd.is_some() && !accountant.pricing_complete().await? {
-            if let Err(error) = self.fail(scope, "pricing_unavailable").await {
-                return Err(report_transition_error(error_report, error));
-            }
-            report_run_error(error_report, GoalRunErrorReport::Surfaced);
-            bail!("Goal cost budget lacks complete pricing for actual provider usage");
+        if goal.effective_cost_limit_usd.is_some() {
+            let (reason, error) = match accountant.pricing_complete().await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    let verdict = anyhow::Error::msg(
+                        "Goal cost budget lacks complete pricing for actual provider usage",
+                    );
+                    if let Err(transition) = self.fail(scope, "pricing_unavailable").await {
+                        let error = verdict.context(format!("{transition:#}"));
+                        return Err(report_transition_error(error_report, error));
+                    }
+                    report_run_error(error_report, GoalRunErrorReport::Surfaced(None));
+                    return Err(verdict);
+                }
+                Err(error) if is_accounting_failure(&error) => (
+                    "accounting_missing_or_invalid",
+                    error.context("failed to read Goal accounting after an operation"),
+                ),
+                Err(error) => (
+                    "pricing_unavailable",
+                    error.context("failed to check pricing for actual Goal provider usage"),
+                ),
+            };
+            let error = self.fail_with(scope, reason, error).await;
+            return Err(report_transition_error(error_report, error));
         }
         Ok(())
+    }
+
+    async fn classify_operation_failure(
+        &self,
+        scope: &GoalExecutionScope,
+        accountant: &dyn crate::accounting::GoalOperationAccounting,
+        error: anyhow::Error,
+        operation_reason: &'static str,
+        operation_context: &'static str,
+    ) -> (&'static str, anyhow::Error) {
+        accountant.quiesce().await;
+        if let Some((state, pending)) = accounting_failure_metadata(&error) {
+            return (accounting_failure_reason(state, pending), error);
+        }
+        if let Some(failure) = accountant.unsettled_failure() {
+            let reason = accounting_failure_reason(
+                failure.accounting_state(),
+                failure.has_pending_operation(),
+            );
+            return (
+                reason,
+                GoalAccountingFailure::preserving_primary_error(
+                    error.context(operation_context),
+                    failure.into(),
+                ),
+            );
+        }
+        match self.registry.get_goal_task(scope.task_id()).await {
+            Ok(Some(goal))
+                if goal.accounting_state != GoalAccountingState::Complete
+                    || goal.pending_call_id.is_some()
+                    || goal.pending_call_epoch.is_some() =>
+            {
+                let pending = goal.pending_call_id.is_some() || goal.pending_call_epoch.is_some();
+                let accounting = GoalAccountingFailure::incomplete(goal.accounting_state, pending);
+                (
+                    accounting_failure_reason(goal.accounting_state, pending),
+                    GoalAccountingFailure::preserving_primary_error(
+                        error.context(operation_context),
+                        accounting.into(),
+                    ),
+                )
+            }
+            Ok(_) => (operation_reason, error.context(operation_context)),
+            Err(check_error) => (
+                operation_reason,
+                error.context(format!(
+                    "{operation_context}; Goal accounting could not be checked: {check_error:#}"
+                )),
+            ),
+        }
     }
 
     async fn exact_running_task(&self, scope: &GoalExecutionScope) -> Result<TaskRecord> {
         let task = self
             .registry
             .current_goal_for_session(scope.session_id())
-            .await?
-            .context("Goal session no longer has a current task")?;
+            .await?;
+        Self::ensure_exact_running(scope, task)
+    }
+
+    fn ensure_exact_running(
+        scope: &GoalExecutionScope,
+        task: Option<TaskRecord>,
+    ) -> Result<TaskRecord> {
+        let task = task.context("Goal session no longer has a current task")?;
         ensure!(task.id == scope.task_id(), "Goal task identity is stale");
         ensure!(
             task.status == TaskStatus::Running,
@@ -2860,8 +4423,37 @@ impl GoalExecutionEngine {
         Ok(Some(task))
     }
 
+    async fn running_after_operation_or_fenced(
+        &self,
+        scope: &GoalExecutionScope,
+    ) -> Result<Option<TaskRecord>> {
+        let task = match self
+            .registry
+            .current_goal_for_session(scope.session_id())
+            .await
+        {
+            Ok(task) => task,
+            Err(error) => {
+                return Err(self
+                    .fail_with(
+                        scope,
+                        LIFECYCLE_PERSISTENCE_FAILED,
+                        with_visible_context(
+                            error,
+                            "failed to read Goal lifecycle after an operation",
+                        ),
+                    )
+                    .await);
+            }
+        };
+        Ok(task.filter(|task| {
+            task.id == scope.task_id()
+                && task.status == TaskStatus::Running
+                && task.execution_epoch == scope.execution_epoch()
+        }))
+    }
+
     async fn complete(&self, scope: &GoalExecutionScope) -> Result<()> {
-        self.exact_running_task(scope).await?;
         match self
             .registry
             .finish_session_goal(
@@ -2871,11 +4463,20 @@ impl GoalExecutionEngine {
                 TaskStatus::Completed,
                 None,
             )
-            .await?
+            .await
         {
-            GoalTransitionResult::Applied => {}
-            GoalTransitionResult::Stale | GoalTransitionResult::Missing => {
+            Ok(GoalTransitionResult::Applied) => {}
+            Ok(GoalTransitionResult::Stale | GoalTransitionResult::Missing) => {
                 bail!("Goal completion lost its execution fence")
+            }
+            Err(error) => {
+                return Err(self
+                    .fail_with(
+                        scope,
+                        LIFECYCLE_PERSISTENCE_FAILED,
+                        with_visible_context(error, "failed to record Goal completion"),
+                    )
+                    .await);
             }
         }
         Ok(())
@@ -2899,17 +4500,68 @@ impl GoalExecutionEngine {
                 scope.execution_epoch(),
                 pause,
             )
-            .await?
+            .await
         {
-            GoalTransitionResult::Applied => Ok(()),
-            GoalTransitionResult::Stale | GoalTransitionResult::Missing => {
-                bail!("Goal verifier pause lost its execution fence")
-            }
+            Ok(GoalTransitionResult::Applied) => Ok(()),
+            Ok(GoalTransitionResult::Stale | GoalTransitionResult::Missing) => Err(self
+                .fail_with(
+                    scope,
+                    LIFECYCLE_PERSISTENCE_FAILED,
+                    anyhow::Error::msg("Goal verifier pause lost its execution fence"),
+                )
+                .await),
+            Err(error) => Err(self
+                .fail_with(
+                    scope,
+                    LIFECYCLE_PERSISTENCE_FAILED,
+                    with_visible_context(error, "failed to record Goal verifier pause"),
+                )
+                .await),
+        }
+    }
+
+    // A failed lifecycle transition must not replace the operation's original error.
+    async fn fail_with(
+        &self,
+        scope: &GoalExecutionScope,
+        reason: &'static str,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        match self.fail(scope, reason).await {
+            Ok(()) => error,
+            Err(transition_error) => error.context(format!("{transition_error:#}")),
         }
     }
 
     async fn fail(&self, scope: &GoalExecutionScope, reason: &'static str) -> Result<()> {
-        let goal = self.registry.get_goal_task(scope.task_id()).await?;
+        let goal = match self.registry.get_goal_task(scope.task_id()).await {
+            Ok(goal) => goal,
+            Err(read_error) => {
+                // A corrupt extension must not leave the exact epoch running.
+                // Retain any unreadable pending marker for later reconciliation.
+                let transition = self
+                    .registry
+                    .finish_session_goal(
+                        scope.task_id(),
+                        scope.session_id(),
+                        scope.execution_epoch(),
+                        TaskStatus::Failed,
+                        Some(reason.to_owned()),
+                    )
+                    .await;
+                return match transition {
+                    Ok(GoalTransitionResult::Applied) => Err(read_error.context(
+                        "Goal failed but its tool-pairing state could not be read",
+                    )),
+                    Ok(GoalTransitionResult::Stale | GoalTransitionResult::Missing) => Err(
+                        read_error.context("Goal failure lost its execution fence"),
+                    ),
+                    Err(transition_error) => Err(read_error.context(format!(
+                        "Goal tool-pairing state read and failure transition both failed: {transition_error:#}"
+                    ))),
+                };
+            }
+        };
         if let Some((batch_id, admitted_epoch)) = goal.as_ref().and_then(|goal| {
             goal.pending_tool_batch_id
                 .as_deref()
@@ -3162,6 +4814,8 @@ fn log_verifier_diagnostic(
 }
 
 fn parse_verifier_response(raw: &str) -> Result<VerifierDecision> {
+    // The raw limit bounds parsing and the payload limit bounds stored pause
+    // state. Neither limit alters an accepted value.
     ensure!(
         raw.len() <= MAX_VERIFIER_RESPONSE_BYTES,
         "verifier response is too large"
@@ -3189,11 +4843,10 @@ fn parse_verifier_response(raw: &str) -> Result<VerifierDecision> {
                 payload.is_object(),
                 "verifier blocker payload must be a JSON object"
             );
+            let encoded = serde_json::to_string(payload)
+                .context("verifier blocker payload cannot be encoded")?;
             ensure!(
-                serde_json::to_vec(payload)
-                    .context("serialize verifier blocker payload")?
-                    .len()
-                    <= MAX_VERIFIER_BLOCKER_PAYLOAD_BYTES,
+                encoded.len() <= MAX_VERIFIER_BLOCKER_PAYLOAD_BYTES,
                 "verifier blocker payload is too large"
             );
         }
@@ -3236,16 +4889,736 @@ fn parse_verifier_response(raw: &str) -> Result<VerifierDecision> {
 }
 
 #[cfg(test)]
+#[path = "goal_execution_quiescence_tests.rs"]
+mod quiescence_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn live_policy_generation_changes_only_after_reopening_admission() {
-        let coordinator = GoalExecutionRestartCoordinator::new();
-        assert_eq!(coordinator.policy_generation(), 0);
-        coordinator.begin_policy_cutover().await;
-        assert_eq!(coordinator.policy_generation(), 0);
+    struct CoordinatorDriver(super::super::GoalSessionKey);
 
+    #[async_trait::async_trait]
+    impl GoalSessionDriver for CoordinatorDriver {
+        fn session_key(&self) -> &super::super::GoalSessionKey {
+            &self.0
+        }
+
+        async fn bind(&self, _: &GoalIngressContext) -> Result<GoalSessionLease> {
+            Ok(GoalSessionLease::new(
+                super::super::GoalSessionBinding::new(self.0.clone()),
+                (),
+            ))
+        }
+
+        async fn acquire_execution(
+            &self,
+            _: &GoalIngressContext,
+            _: &GoalExecutionScope,
+            _: &GoalParentTurnCheckpoint,
+        ) -> Result<Box<dyn GoalSessionExecutionLease>> {
+            bail!("coordinator fixture must never acquire model execution")
+        }
+    }
+
+    fn coordinator_config() -> zeroclaw_config::schema::Config {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.goal.enabled = true;
+        config.goal.verifier.model_provider =
+            zeroclaw_config::providers::ModelProviderRef::new("openai.default");
+        config.providers.models.openai.insert(
+            "default".into(),
+            zeroclaw_config::schema::OpenAIModelProviderConfig {
+                base: zeroclaw_config::schema::ModelProviderConfig {
+                    model: Some("gpt-test".into()),
+                    ..Default::default()
+                },
+            },
+        );
+        config
+            .agents
+            .entry("fixture-agent".into())
+            .or_default()
+            .enabled = true;
+        config
+    }
+
+    fn coordinator_ingress(raw: &str) -> GoalIngressContext {
+        GoalIngressContext::trusted(
+            super::super::GoalSessionKey::zero_code(raw).unwrap(),
+            "fixture-agent",
+            format!("zerocode:{raw}"),
+            super::super::GoalIngressPrincipal::ZeroCode {
+                tui_id: "fixture-client".into(),
+            },
+        )
+        .unwrap()
+    }
+
+    // These tests exercise managed launch custody, not physical provider or
+    // SQLite accounting. The real-surface retry tests own that separate proof.
+    struct RevisionConflictDriver {
+        key: super::super::GoalSessionKey,
+        binds: std::sync::atomic::AtomicUsize,
+        reject_bind: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl GoalSessionDriver for RevisionConflictDriver {
+        fn session_key(&self) -> &super::super::GoalSessionKey {
+            &self.key
+        }
+
+        async fn bind(&self, _: &GoalIngressContext) -> Result<GoalSessionLease> {
+            self.binds.fetch_add(1, Ordering::SeqCst);
+            if self.reject_bind.load(Ordering::SeqCst) {
+                return Err(
+                    crate::test_support::CleanupFault("fixture revoked session authority").into(),
+                );
+            }
+            Ok(GoalSessionLease::new(
+                super::super::GoalSessionBinding::new(self.key.clone()),
+                (),
+            ))
+        }
+
+        async fn acquire_execution(
+            &self,
+            _: &GoalIngressContext,
+            _: &GoalExecutionScope,
+            _: &GoalParentTurnCheckpoint,
+        ) -> Result<Box<dyn GoalSessionExecutionLease>> {
+            bail!("revision refusal must never acquire execution")
+        }
+    }
+
+    async fn revision_conflict_fixture() -> (
+        zeroclaw_config::live::LiveConfig,
+        GoalHostSettingsSource,
+        Arc<crate::test_support::Registry>,
+        Arc<GoalExecutionSupervisor>,
+        Arc<RevisionConflictDriver>,
+        GoalExecutionSubmission,
+    ) {
+        let mut config = coordinator_config();
+        let agent = config.agents.get_mut("fixture-agent").unwrap();
+        agent.model_provider = "openai.default".into();
+        agent.risk_profile = "fixture-risk".into();
+        config
+            .risk_profiles
+            .entry("fixture-risk".into())
+            .or_default();
+        config.validate().unwrap();
+        let live = zeroclaw_config::live::LiveConfig::new(config);
+        let source = GoalHostSettingsSource::new(live.handle(), 1, "fixture-boot").unwrap();
+        let registry = Arc::new(crate::test_support::Registry::default());
+        let supervisor = GoalExecutionRestartCoordinator::new()
+            .new_supervisor(
+                Arc::new(
+                    GoalRuntime::new(registry.clone())
+                        .execution_engine(Arc::new(crate::test_support::NoModelAccounting)),
+                ),
+                source.clone(),
+            )
+            .await;
+        let ingress = coordinator_ingress("revision-conflict");
+        let driver = Arc::new(RevisionConflictDriver {
+            key: ingress.session_key().clone(),
+            binds: std::sync::atomic::AtomicUsize::new(0),
+            reject_bind: AtomicBool::new(false),
+        });
+        let snapshot = source.snapshot();
+        let submission = supervisor
+            .submit(
+                &snapshot.settings(),
+                ingress,
+                driver.clone(),
+                GoalCommand::Start {
+                    budget: zeroclaw_commands::goal::GoalBudgetSelection::Unlimited,
+                    objective: "Preserve the exact admitted task across publication".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(submission.response(), GoalResponse::Started(_)));
+        (live, source, registry, supervisor, driver, submission)
+    }
+
+    fn publish_unrelated(live: &zeroclaw_config::live::LiveConfig) {
+        let config = live.snapshot();
+        live.publish(live.next_revision().unwrap(), config).unwrap();
+    }
+
+    fn assert_refused_without_execution(
+        registry: &crate::test_support::Registry,
+        supervisor: &GoalExecutionSupervisor,
+    ) {
+        let state = registry.0.lock().unwrap();
+        assert_eq!(state.pending_admissions, 0);
+        assert_eq!(state.accounting_settlements, 0);
+        assert!(supervisor.workers.try_lock().unwrap().is_empty());
+        assert!(
+            supervisor
+                .unlaunched_failure_notices
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn policy_revision_classification_never_orders_foreign_or_backward_publications() {
+        let live = zeroclaw_config::live::LiveConfig::new(coordinator_config());
+        let initial = live.published_revision();
+        let next = live.next_revision().unwrap();
+        assert!(super::super::validate_goal_settings_revision(initial, initial).is_ok());
+        assert!(is_forward_settings_conflict(
+            &super::super::validate_goal_settings_revision(initial, next).unwrap_err()
+        ));
+        let foreign = zeroclaw_config::live::LiveConfig::new(coordinator_config());
+        for (captured, current) in [(next, initial), (initial, foreign.published_revision())] {
+            let error =
+                super::super::validate_goal_settings_revision(captured, current).unwrap_err();
+            assert!(!is_forward_settings_conflict(&error));
+            assert_eq!(
+                error.to_string(),
+                "Goal policy changed while this command was being admitted; retry the command"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_managed_start_publication_conflict_settles_once_without_registration() {
+        let (live, source, registry, supervisor, driver, mut submission) =
+            revision_conflict_fixture().await;
+        let before = registry.0.lock().unwrap().task.clone().unwrap();
+        let objective = registry
+            .0
+            .lock()
+            .unwrap()
+            .goal
+            .as_ref()
+            .unwrap()
+            .objective
+            .clone();
+        let binds = driver.binds.load(Ordering::SeqCst);
+        publish_unrelated(&live);
+        publish_unrelated(&live);
+        let late = supervisor
+            .launch_after_response(&source, &mut submission)
+            .await
+            .unwrap();
+        let Some(GoalResponse::Paused(projection)) = late else {
+            panic!("the delivered Started acknowledgement needs its canonical late pause");
+        };
+        assert_eq!(projection.task_id, before.id);
+        assert_eq!(projection.execution_epoch, before.execution_epoch + 1);
+        assert_eq!(
+            projection.pause_reason,
+            Some(GoalPauseReason::ExternalDependency)
+        );
+        assert!(projection.resumable);
+        assert_eq!(driver.binds.load(Ordering::SeqCst), binds + 2);
+        {
+            let state = registry.0.lock().unwrap();
+            assert_eq!(state.task.as_ref().unwrap().session_id, before.session_id);
+            assert_eq!(state.goal.as_ref().unwrap().objective, objective);
+            assert_eq!(state.goal.as_ref().unwrap().effective_token_limit, None);
+            assert_eq!(state.transitions, ["start", "pause"]);
+            assert_eq!(state.pause_calls, 1);
+            assert_eq!(state.finish_calls, 0);
+        }
+        assert_refused_without_execution(&registry, &supervisor);
+        assert!(
+            supervisor
+                .launch_after_response(&source, &mut submission)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(registry.0.lock().unwrap().pause_calls, 1);
+        assert!(supervisor.try_retire().await);
+    }
+
+    #[tokio::test]
+    async fn policy_publication_during_final_worker_lock_requires_post_wait_authority() {
+        use std::future::Future as _;
+        for revoke_authority in [false, true] {
+            let (live, source, registry, supervisor, driver, mut submission) =
+                revision_conflict_fixture().await;
+            let workers = supervisor.workers.lock().await;
+            let binds = driver.binds.load(Ordering::SeqCst);
+            let mut launch = Box::pin(supervisor.launch_after_response(&source, &mut submission));
+            std::future::poll_fn(|cx| match launch.as_mut().poll(cx) {
+                std::task::Poll::Pending => std::task::Poll::Ready(()),
+                std::task::Poll::Ready(_) => panic!("launch must wait for the workers-map lock"),
+            })
+            .await;
+            assert_eq!(driver.binds.load(Ordering::SeqCst), binds + 1);
+            publish_unrelated(&live);
+            publish_unrelated(&live);
+            driver.reject_bind.store(revoke_authority, Ordering::SeqCst);
+            drop(workers);
+            let result = tokio::time::timeout(std::time::Duration::from_secs(1), launch)
+                .await
+                .unwrap();
+            assert_eq!(driver.binds.load(Ordering::SeqCst), binds + 2);
+            if revoke_authority {
+                let error = result.unwrap_err();
+                let compound = error
+                    .chain()
+                    .filter_map(|cause| cause.downcast_ref::<GoalLifecycleSecondaryError>())
+                    .find(|compound| is_forward_settings_conflict(&compound.primary))
+                    .unwrap();
+                assert!(is_forward_settings_conflict(&compound.primary));
+                assert!(compound.secondary.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<crate::test_support::CleanupFault>()
+                        .is_some()
+                }));
+                assert_eq!(
+                    registry.0.lock().unwrap().task.as_ref().unwrap().status,
+                    TaskStatus::Failed
+                );
+                assert_eq!(registry.0.lock().unwrap().pause_calls, 0);
+            } else {
+                assert!(matches!(result.unwrap(), Some(GoalResponse::Paused(_))));
+                assert_eq!(registry.0.lock().unwrap().pause_calls, 1);
+            }
+            assert_refused_without_execution(&registry, &supervisor);
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_revision_conflict_never_softens_disabled_invalid_or_foreign_settings() {
+        for invalid in [
+            "disabled",
+            "agent-removed",
+            "agent-disabled",
+            "invalid-reference",
+            "invalid-provider",
+            "invalid-numeric",
+            "foreign-source",
+            "wrong-pid",
+            "wrong-boot",
+            "foreign-epoch",
+            "missing-stamp",
+        ] {
+            let (live, source, registry, supervisor, _, mut submission) =
+                revision_conflict_fixture().await;
+            let mut config = live.snapshot();
+            match invalid {
+                "disabled" => config.goal.enabled = false,
+                "agent-removed" => {
+                    config.agents.remove("fixture-agent");
+                }
+                "agent-disabled" => config.agents.get_mut("fixture-agent").unwrap().enabled = false,
+                "invalid-reference" => {
+                    config.agents.get_mut("fixture-agent").unwrap().risk_profile = "missing".into()
+                }
+                "invalid-provider" => {
+                    config
+                        .agents
+                        .get_mut("fixture-agent")
+                        .unwrap()
+                        .model_provider = "openai.missing".into()
+                }
+                "invalid-numeric" => config.gateway.websocket_ping_interval_secs = u64::MAX,
+                "wrong-pid" => submission.settings_stamp.as_mut().unwrap().source.owner_pid += 1,
+                "wrong-boot" => {
+                    submission
+                        .settings_stamp
+                        .as_mut()
+                        .unwrap()
+                        .source
+                        .owner_boot_id = "other-boot".into()
+                }
+                "foreign-epoch" => {
+                    submission.settings_stamp.as_mut().unwrap().revision =
+                        zeroclaw_config::live::LiveConfig::new(config.clone()).published_revision()
+                }
+                "missing-stamp" => submission.settings_stamp = None,
+                "foreign-source" => {}
+                _ => unreachable!(),
+            }
+            live.publish(live.next_revision().unwrap(), config).unwrap();
+            let foreign = GoalHostSettingsSource::new(
+                zeroclaw_config::live::LiveConfig::new(live.snapshot()).handle(),
+                1,
+                "fixture-boot",
+            )
+            .unwrap();
+            let supplied = if invalid == "foreign-source" {
+                &foreign
+            } else {
+                &source
+            };
+            let error = supervisor
+                .launch_after_response(supplied, &mut submission)
+                .await
+                .unwrap_err();
+            let text = format!("{error:#}");
+            assert_eq!(
+                registry.0.lock().unwrap().task.as_ref().unwrap().status,
+                TaskStatus::Failed,
+                "{invalid}: {text}"
+            );
+            assert_eq!(registry.0.lock().unwrap().pause_calls, 0, "{invalid}");
+            assert_eq!(
+                registry.0.lock().unwrap().terminal_reason.as_deref(),
+                Some("executor_start_failed")
+            );
+            if matches!(invalid, "disabled" | "agent-removed" | "agent-disabled") {
+                assert!(text.contains(
+                    "Goal policy changed while this command was being admitted; retry the command"
+                ));
+            }
+            if matches!(
+                invalid,
+                "invalid-reference" | "invalid-provider" | "invalid-numeric"
+            ) {
+                let compound = error
+                    .chain()
+                    .filter_map(|cause| cause.downcast_ref::<GoalLifecycleSecondaryError>())
+                    .find(|compound| is_forward_settings_conflict(&compound.primary))
+                    .unwrap();
+                assert!(is_forward_settings_conflict(&compound.primary));
+                assert!(format!("{:#}", compound.secondary).contains("configuration is invalid"));
+            }
+            assert_refused_without_execution(&registry, &supervisor);
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_revision_conflict_preserves_canonical_pause_cancel_and_disposal_winners() {
+        use crate::test_support::PauseWinner;
+        for winner in ["operator", "restart", "cancel", "dispose"] {
+            let (live, source, registry, supervisor, _, mut submission) =
+                revision_conflict_fixture().await;
+            publish_unrelated(&live);
+            registry.0.lock().unwrap().pause_winner = Some(match winner {
+                "operator" | "restart" => PauseWinner::Pause(GoalPauseState {
+                    reason: if winner == "operator" {
+                        GoalPauseReason::OperatorPaused
+                    } else {
+                        GoalPauseReason::DaemonRestart
+                    },
+                    description: Some("canonical winner".into()),
+                    blockers: Vec::new(),
+                }),
+                "cancel" => PauseWinner::Finish(TaskStatus::Cancelled),
+                "dispose" => PauseWinner::Delete,
+                _ => unreachable!(),
+            });
+            let response = supervisor
+                .launch_after_response(&source, &mut submission)
+                .await
+                .unwrap();
+            match (winner, response) {
+                ("operator", Some(GoalResponse::Paused(projection))) => assert_eq!(
+                    projection.pause_reason,
+                    Some(GoalPauseReason::OperatorPaused)
+                ),
+                ("restart", Some(GoalResponse::Paused(projection))) => assert_eq!(
+                    projection.pause_reason,
+                    Some(GoalPauseReason::DaemonRestart)
+                ),
+                ("cancel", Some(GoalResponse::Cancelled(_))) | ("dispose", None) => {}
+                _ => panic!("late response must reflect the canonical {winner} winner"),
+            }
+            assert_refused_without_execution(&registry, &supervisor);
+            assert!(supervisor.try_retire().await);
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_revision_conflict_cleanup_fault_stays_cancellation_only_until_explicit_drain() {
+        for fail_read in [false, true] {
+            let (live, source, registry, supervisor, _, mut submission) =
+                revision_conflict_fixture().await;
+            publish_unrelated(&live);
+            let scope = submission.launch_guard.scope().unwrap().clone();
+            let failed = Arc::new(tokio::sync::Semaphore::new(0));
+            {
+                let mut state = registry.0.lock().unwrap();
+                state.fail_lookup = fail_read;
+                state.fail_pause = !fail_read;
+                state.lookup_failed = Some(failed.clone());
+                state.pause_failed = Some(failed.clone());
+            }
+            let error = supervisor
+                .launch_after_response(&source, &mut submission)
+                .await
+                .unwrap_err();
+            assert!(!error.is::<GoalLaunchFailureReported>());
+            assert!(error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<crate::test_support::CleanupFault>()
+                    .is_some()
+            }));
+            // One awaited attempt plus the existing Drop-owned initial attempt;
+            // neither a fault nor observation grants an automatic retry loop.
+            tokio::time::timeout(std::time::Duration::from_secs(1), failed.acquire_many(2))
+                .await
+                .unwrap()
+                .unwrap()
+                .forget();
+            assert!(supervisor.owns_scope(&scope).await);
+            assert!(!supervisor.try_retire().await);
+            {
+                let mut state = registry.0.lock().unwrap();
+                assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Running);
+                assert_eq!(
+                    state.task.as_ref().unwrap().execution_epoch,
+                    scope.execution_epoch()
+                );
+                assert_eq!(state.finish_calls, 0);
+                state.fail_lookup = false;
+                state.fail_pause = false;
+            }
+            let error = supervisor.drain(&scope).await.unwrap_err();
+            assert!(error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<crate::test_support::CleanupFault>()
+                    .is_some()
+            }));
+            {
+                let state = registry.0.lock().unwrap();
+                assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Paused);
+                assert_eq!(
+                    state.task.as_ref().unwrap().execution_epoch,
+                    scope.execution_epoch() + 1
+                );
+                assert_eq!(
+                    state.goal.as_ref().unwrap().pause_reason,
+                    Some(GoalPauseReason::ExternalDependency)
+                );
+                assert_eq!(state.finish_calls, 0);
+            }
+            assert_refused_without_execution(&registry, &supervisor);
+            assert!(supervisor.try_retire().await);
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_cancelled_revision_conflict_waiter_transfers_only_cancellation_custody() {
+        use std::future::Future as _;
+        let (live, source, registry, supervisor, _, mut submission) =
+            revision_conflict_fixture().await;
+        publish_unrelated(&live);
+        let scope = submission.launch_guard.scope().unwrap().clone();
+        let entered = Arc::new(tokio::sync::Semaphore::new(0));
+        let blocked = Arc::new(tokio::sync::Semaphore::new(0));
+        let failed = Arc::new(tokio::sync::Semaphore::new(0));
+        {
+            let mut state = registry.0.lock().unwrap();
+            state.lookup_wait_at = Some(state.session_lookups + 1);
+            state.lookup_wait = Some(blocked.clone());
+            state.lookup_entered = Some(entered.clone());
+            state.lookup_failed = Some(failed.clone());
+        }
+        let mut launch = Box::pin(supervisor.launch_after_response(&source, &mut submission));
+        std::future::poll_fn(|cx| match launch.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(()),
+            std::task::Poll::Ready(_) => panic!("cleanup read must be held"),
+        })
+        .await;
+        entered.try_acquire().unwrap().forget();
+        registry.0.lock().unwrap().fail_lookup = true;
+        drop(launch);
+        tokio::time::timeout(std::time::Duration::from_secs(1), failed.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        assert!(supervisor.owns_scope(&scope).await);
+        assert!(!supervisor.try_retire().await);
+        registry.0.lock().unwrap().fail_lookup = false;
+        assert!(
+            supervisor.drain(&scope).await.is_err(),
+            "explicit drain must preserve the retained fault while settling"
+        );
+        {
+            let state = registry.0.lock().unwrap();
+            assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Paused);
+            assert_eq!(
+                state.goal.as_ref().unwrap().pause_reason,
+                Some(GoalPauseReason::ExternalDependency)
+            );
+            assert_eq!(state.finish_calls, 0);
+        }
+        assert_refused_without_execution(&registry, &supervisor);
+        assert!(supervisor.try_retire().await);
+    }
+
+    #[tokio::test]
+    async fn policy_revision_conflict_stale_or_missing_pause_never_fabricates_settlement() {
+        for transition in [GoalTransitionResult::Stale, GoalTransitionResult::Missing] {
+            let (live, source, registry, supervisor, _, mut submission) =
+                revision_conflict_fixture().await;
+            publish_unrelated(&live);
+            let scope = submission.launch_guard.scope().unwrap().clone();
+            registry.0.lock().unwrap().pause_result = Some(transition);
+            let error = supervisor
+                .launch_after_response(&source, &mut submission)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("transition made no progress"));
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    if registry.0.lock().unwrap().pause_calls == 2 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(supervisor.owns_scope(&scope).await);
+            assert!(!supervisor.try_retire().await);
+            assert_eq!(
+                registry.0.lock().unwrap().task.as_ref().unwrap().status,
+                TaskStatus::Running
+            );
+            assert_eq!(registry.0.lock().unwrap().finish_calls, 0);
+            registry.0.lock().unwrap().pause_result = None;
+            assert!(supervisor.drain(&scope).await.is_err());
+            assert_eq!(
+                registry.0.lock().unwrap().task.as_ref().unwrap().status,
+                TaskStatus::Paused
+            );
+            assert_refused_without_execution(&registry, &supervisor);
+            assert!(supervisor.try_retire().await);
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_revision_conflict_late_projection_error_cannot_terminalize_committed_pause() {
+        let (live, source, registry, supervisor, _, mut submission) =
+            revision_conflict_fixture().await;
+        publish_unrelated(&live);
+        let scope = submission.launch_guard.scope().unwrap().clone();
+        {
+            let mut state = registry.0.lock().unwrap();
+            // Cleanup reads once, commits its pause, then the late projection
+            // reads again. Only that post-commit read fails.
+            state.fail_lookup_at = Some(state.session_lookups + 2);
+        }
+        let error = supervisor
+            .launch_after_response(&source, &mut submission)
+            .await
+            .unwrap_err();
+        assert!(error.chain().any(|cause| {
+            cause
+                .downcast_ref::<crate::test_support::CleanupFault>()
+                .is_some()
+        }));
+        assert!(!error.is::<GoalLaunchFailureReported>());
+        {
+            let mut state = registry.0.lock().unwrap();
+            assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Paused);
+            assert_eq!(
+                state.task.as_ref().unwrap().execution_epoch,
+                scope.execution_epoch() + 1
+            );
+            assert_eq!(
+                state.goal.as_ref().unwrap().pause_reason,
+                Some(GoalPauseReason::ExternalDependency)
+            );
+            assert_eq!(state.pause_calls, 1);
+            assert_eq!(state.finish_calls, 0);
+            state.fail_lookup_at = None;
+        }
+        assert!(matches!(
+            supervisor.fenced_response(&scope, None).await.unwrap(),
+            Some(GoalResponse::Paused(_))
+        ));
+        assert_refused_without_execution(&registry, &supervisor);
+        assert!(supervisor.try_retire().await);
+    }
+
+    #[tokio::test]
+    async fn policy_revision_conflict_reconciles_owned_successor_and_retains_unowned_running() {
+        for owned in [false, true] {
+            let (live, source, registry, supervisor, _, mut submission) =
+                revision_conflict_fixture().await;
+            publish_unrelated(&live);
+            let old = submission.launch_guard.scope().unwrap().clone();
+            let successor =
+                GoalExecutionScope::new(old.task_id(), old.session_id(), old.execution_epoch() + 1)
+                    .unwrap();
+            registry
+                .0
+                .lock()
+                .unwrap()
+                .task
+                .as_mut()
+                .unwrap()
+                .execution_epoch = successor.execution_epoch();
+            let mut owner = GoalLaunchGuard::new(supervisor.launches.clone(), None, None);
+            if owned {
+                owner.arm(successor.clone()).unwrap();
+            }
+            let result = supervisor
+                .launch_after_response(&source, &mut submission)
+                .await;
+            assert_eq!(
+                registry
+                    .0
+                    .lock()
+                    .unwrap()
+                    .task
+                    .as_ref()
+                    .unwrap()
+                    .execution_epoch,
+                successor.execution_epoch()
+            );
+            assert_eq!(
+                registry.0.lock().unwrap().task.as_ref().unwrap().status,
+                TaskStatus::Running
+            );
+            assert_eq!(registry.0.lock().unwrap().pause_calls, 0);
+            assert_eq!(registry.0.lock().unwrap().finish_calls, 0);
+            if owned {
+                assert!(result.unwrap().is_none());
+                assert!(!supervisor.owns_scope(&old).await);
+                assert!(supervisor.owns_scope(&successor).await);
+                owner.reconcile_held().await.unwrap();
+                owner.settled();
+            } else {
+                assert!(
+                    format!("{:#}", result.unwrap_err())
+                        .contains("Running successor without an exact process-local owner")
+                );
+                assert!(supervisor.owns_scope(&old).await);
+                assert!(!supervisor.try_retire().await);
+                // A later explicit authorized cancellation is a canonical
+                // winner, not a forged successor execution owner.
+                assert_eq!(
+                    registry
+                        .finish_session_goal(
+                            successor.task_id(),
+                            successor.session_id(),
+                            successor.execution_epoch(),
+                            TaskStatus::Cancelled,
+                            Some("fixture explicit cancel".into())
+                        )
+                        .await
+                        .unwrap(),
+                    GoalTransitionResult::Applied
+                );
+                assert!(supervisor.drain(&old).await.is_err());
+            }
+            assert_refused_without_execution(&registry, &supervisor);
+            assert!(supervisor.try_retire().await);
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_policy_closures_release_only_their_own_admission() {
+        let coordinator = GoalExecutionRestartCoordinator::new();
+        let first = coordinator.begin_policy_cutover().await;
+        let second = coordinator.begin_policy_cutover().await;
         let start = GoalCommand::Start {
             budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
             objective: "finish the bounded repair".into(),
@@ -3264,13 +5637,694 @@ mod tests {
             assert!(coordinator.gate.admit(&command).await.unwrap().is_none());
         }
 
-        coordinator.reopen_for_generation().await;
-        assert_eq!(coordinator.policy_generation(), 1);
-        // Release the admitted command before a later cutover takes the writer.
+        coordinator
+            .finish_policy_cutover(first, false)
+            .await
+            .unwrap();
+        assert!(coordinator.gate.admit(&start).await.is_err());
+        assert!(coordinator.reopen_for_generation_checked().await.is_err());
+        coordinator
+            .finish_policy_cutover(second, false)
+            .await
+            .unwrap();
         drop(coordinator.gate.admit(&start).await.unwrap());
-        coordinator.begin_policy_cutover().await;
-        coordinator.reopen_for_generation().await;
-        assert_eq!(coordinator.policy_generation(), 2);
+    }
+
+    #[tokio::test]
+    async fn unrelated_launch_custody_does_not_block_policy_cutover_finish() {
+        let (_, _, _, supervisor, _, submission) = revision_conflict_fixture().await;
+        let scope = submission.launch_guard.scope().unwrap().clone();
+        let coordinator = GoalExecutionRestartCoordinator::new();
+        coordinator
+            .supervisors
+            .lock()
+            .await
+            .push(supervisor.clone());
+        assert!(supervisor.launches.owns(&scope));
+
+        let token = coordinator.begin_policy_cutover().await;
+        coordinator
+            .fence_revoked_in_place(&[])
+            .await
+            .drain()
+            .await
+            .unwrap();
+        coordinator
+            .finish_policy_cutover(token, false)
+            .await
+            .unwrap();
+        assert!(!coordinator.gate.closed.load(Ordering::Acquire));
+        assert!(supervisor.launches.owns(&scope));
+        assert!(!supervisor.try_retire().await);
+        assert!(coordinator.reopen_for_generation_checked().await.is_err());
+
+        // A pre-commit refusal has no policy fence to drain and must also
+        // release only its own token.
+        let token = coordinator.begin_policy_cutover().await;
+        coordinator
+            .finish_policy_cutover(token, false)
+            .await
+            .unwrap();
+        assert!(!coordinator.gate.closed.load(Ordering::Acquire));
+        assert!(supervisor.launches.owns(&scope));
+        drop(submission);
+        let _ = supervisor.drain(&scope).await;
+    }
+
+    #[tokio::test]
+    async fn own_launch_custody_keeps_policy_cutover_fail_closed() {
+        let (_, _, _, supervisor, _, submission) = revision_conflict_fixture().await;
+        let scope = submission.launch_guard.scope().unwrap().clone();
+        let coordinator = GoalExecutionRestartCoordinator::new();
+        coordinator
+            .supervisors
+            .lock()
+            .await
+            .push(supervisor.clone());
+        let token = coordinator.begin_policy_cutover().await;
+        let fence = coordinator
+            .fence_revoked_in_place(&[GoalPolicyTarget {
+                task_id: scope.task_id().into(),
+                session_id: scope.session_id().into(),
+                execution_epoch: scope.execution_epoch(),
+            }])
+            .await;
+        let error = fence.drain().await.unwrap_err();
+        assert!(format!("{error:#}").contains("unresolved launch cleanup"));
+        coordinator
+            .finish_policy_cutover(token, false)
+            .await
+            .unwrap();
+        assert!(coordinator.gate.closed.load(Ordering::Acquire));
+        assert!(supervisor.launches.owns(&scope));
+        drop(submission);
+        let _ = supervisor.drain(&scope).await;
+    }
+
+    #[tokio::test]
+    async fn policy_completion_cannot_clear_restart_replacement_or_abandoned_duty() {
+        let coordinator = GoalExecutionRestartCoordinator::new();
+        let start = GoalCommand::Start {
+            budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
+            objective: "exercise independent generation closures".into(),
+        };
+        let policy = coordinator.begin_policy_cutover().await;
+        coordinator.quiesce_for_restart().await.unwrap();
+        coordinator
+            .finish_policy_cutover(policy, false)
+            .await
+            .unwrap();
+        assert!(coordinator.gate.admit(&start).await.is_err());
+        coordinator.reopen_for_generation_checked().await.unwrap();
+
+        let expansion = coordinator.begin_policy_cutover().await;
+        coordinator
+            .finish_policy_cutover(expansion, true)
+            .await
+            .unwrap();
+        let reduction = coordinator.begin_policy_cutover().await;
+        coordinator
+            .finish_policy_cutover(reduction, false)
+            .await
+            .unwrap();
+        assert!(coordinator.gate.admit(&start).await.is_err());
+        coordinator.reopen_for_generation_checked().await.unwrap();
+
+        let abandoned = coordinator.begin_policy_cutover().await;
+        drop(abandoned);
+        let later = coordinator.begin_policy_cutover().await;
+        coordinator
+            .finish_policy_cutover(later, false)
+            .await
+            .unwrap();
+        assert!(coordinator.gate.admit(&start).await.is_err());
+        coordinator.quiesce_for_restart().await.unwrap();
+        coordinator.reopen_for_generation_checked().await.unwrap();
+        drop(coordinator.gate.admit(&start).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn policy_token_cannot_release_another_coordinator() {
+        let owner = GoalExecutionRestartCoordinator::new();
+        let other = GoalExecutionRestartCoordinator::new();
+        let token = owner.begin_policy_cutover().await;
+        assert!(other.finish_policy_cutover(token, false).await.is_err());
+        assert!(owner.gate.closed.load(Ordering::Acquire));
+        assert!(!other.gate.closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn registered_execution_rechecks_forward_publication_without_softening_invalid_policy() {
+        for case in ["unrelated", "disabled", "invalid-risk"] {
+            let mut config = coordinator_config();
+            let agent = config.agents.get_mut("fixture-agent").unwrap();
+            agent.model_provider = "openai.default".into();
+            agent.risk_profile = "fixture-risk".into();
+            config
+                .risk_profiles
+                .entry("fixture-risk".into())
+                .or_default();
+            config.validate().unwrap();
+            let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+            let source = GoalHostSettingsSource::new(live.handle(), 1, "fixture-boot").unwrap();
+            let snapshot = source.snapshot();
+            let ingress = coordinator_ingress("registered-policy");
+            match case {
+                "unrelated" => {
+                    config.goal.include_channel_turn_context =
+                        !config.goal.include_channel_turn_context
+                }
+                "disabled" => config.goal.enabled = false,
+                "invalid-risk" => {
+                    config.agents.get_mut("fixture-agent").unwrap().risk_profile =
+                        "missing-risk".into()
+                }
+                _ => unreachable!(),
+            }
+            live.publish(live.next_revision().unwrap(), config).unwrap();
+            let result = snapshot
+                .settings()
+                .require_current_execution_policy(&ingress);
+            if case == "unrelated" {
+                result.unwrap();
+            } else {
+                let error = result.unwrap_err();
+                if case == "invalid-risk" {
+                    let compound = error.downcast_ref::<GoalLifecycleSecondaryError>().unwrap();
+                    assert!(is_forward_settings_conflict(&compound.primary));
+                    assert!(
+                        format!("{:#}", compound.secondary).contains("configuration is invalid")
+                    );
+                } else {
+                    assert!(is_forward_settings_conflict(&error));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn registered_execution_rejects_foreign_and_backward_revisions() {
+        let config = coordinator_config();
+        let live = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let foreign = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let first = live.handle().revision();
+        live.publish(live.next_revision().unwrap(), config).unwrap();
+        let later = live.handle().revision();
+        for (captured, current) in [(first, foreign.handle().revision()), (later, first)] {
+            let error =
+                super::super::validate_goal_settings_revision(captured, current).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<super::super::GoalSettingsRevisionChange>(),
+                Some(&super::super::GoalSettingsRevisionChange::DifferentOrBackwardRevision),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_intake_rejects_unstamped_foreign_and_stale_settings_without_effects() {
+        use crate::test_support::{NoModelAccounting, Registry};
+        use zeroclaw_config::live::LiveConfig;
+
+        let coordinator = GoalExecutionRestartCoordinator::new();
+        let config = coordinator_config();
+        let live = LiveConfig::new(config.clone());
+        let source = GoalHostSettingsSource::new(live.handle(), 1, "fixture-boot").unwrap();
+        let registry = Arc::new(Registry::default());
+        let supervisor = coordinator
+            .new_supervisor(
+                Arc::new(
+                    GoalRuntime::new(registry.clone())
+                        .execution_engine(Arc::new(NoModelAccounting)),
+                ),
+                source.clone(),
+            )
+            .await;
+        let ingress = coordinator_ingress("canonical-intake");
+        let driver: Arc<dyn GoalSessionDriver> =
+            Arc::new(CoordinatorDriver(ingress.session_key().clone()));
+        let unstamped = GoalHostSettings::from_config(&config, 1, "fixture-boot").unwrap();
+        assert!(
+            supervisor
+                .submit(
+                    &unstamped,
+                    ingress.clone(),
+                    driver.clone(),
+                    GoalCommand::Status
+                )
+                .await
+                .is_err()
+        );
+
+        let foreign = LiveConfig::new(config.clone());
+        let foreign_source =
+            GoalHostSettingsSource::new(foreign.handle(), 1, "fixture-boot").unwrap();
+        let foreign_snapshot = foreign_source.snapshot();
+        assert!(
+            supervisor
+                .submit(
+                    &foreign_snapshot.settings(),
+                    ingress.clone(),
+                    driver.clone(),
+                    GoalCommand::Status
+                )
+                .await
+                .is_err()
+        );
+
+        let captured = source.snapshot();
+        let stamp = GoalAdmissionSettingsStamp::capture(&captured.settings()).unwrap();
+        stamp.validate(&source).unwrap();
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        assert!(stamp.validate(&source).is_err());
+        assert!(
+            supervisor
+                .submit(
+                    &captured.settings(),
+                    ingress.clone(),
+                    driver.clone(),
+                    GoalCommand::Status
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(registry.0.lock().unwrap().session_lookups, 0);
+        assert!(registry.0.lock().unwrap().task.is_none());
+
+        let fresh = source.snapshot();
+        let response = supervisor
+            .submit(
+                &fresh.settings(),
+                ingress.clone(),
+                driver.clone(),
+                GoalCommand::Status,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(response.response(), GoalResponse::NoCurrentGoal));
+        drop(response);
+        let mut disabled = config;
+        disabled.goal.enabled = false;
+        live.publish(live.next_revision().unwrap(), disabled)
+            .unwrap();
+        let disabled = source.snapshot();
+        let lookups = registry.0.lock().unwrap().session_lookups;
+        let closed = coordinator.begin_policy_cutover().await;
+        for command in [
+            GoalCommand::Status,
+            GoalCommand::Budget,
+            GoalCommand::SetBudget(zeroclaw_commands::goal::GoalBudgetSelection::Unlimited),
+            GoalCommand::Cancel,
+            GoalCommand::Pause { immediate: true },
+            GoalCommand::Pause { immediate: false },
+            GoalCommand::Help,
+            GoalCommand::Resume { response: None },
+            GoalCommand::Start {
+                budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
+                objective: "disabled commands must not start work".into(),
+            },
+        ] {
+            let response = supervisor
+                .submit(
+                    &disabled.settings(),
+                    ingress.clone(),
+                    driver.clone(),
+                    command,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(response.response(), GoalResponse::Disabled));
+            drop(response);
+        }
+        assert_eq!(registry.0.lock().unwrap().session_lookups, lookups);
+        coordinator
+            .finish_policy_cutover(closed, false)
+            .await
+            .unwrap();
+        assert!(supervisor.try_retire().await);
+    }
+
+    #[tokio::test]
+    async fn policy_fences_all_selected_hosts_and_pending_boundaries_before_any_drain() {
+        use crate::test_support::{NoModelAccounting, Registry};
+        use zeroclaw_config::live::LiveConfig;
+
+        for include_invalid in [false, true] {
+            let coordinator = GoalExecutionRestartCoordinator::new();
+            let live = LiveConfig::new(coordinator_config());
+            let source = GoalHostSettingsSource::new(live.handle(), 1, "fixture-boot").unwrap();
+            let mut targets = Vec::new();
+            let mut checkpoints = Vec::new();
+            let mut completions = Vec::new();
+            let mut hosts = Vec::new();
+            let mut unaffected = None;
+            for raw in [
+                "first-policy-host",
+                "second-policy-host",
+                "unaffected-policy-host",
+            ] {
+                let selected = raw != "unaffected-policy-host";
+                let ingress = coordinator_ingress(raw);
+                let session = ingress.session_key().durable_id();
+                let registry = Arc::new(Registry::default());
+                // This coordinator case starts after the cancellation commit;
+                // atomicity and persistence belong to the SQLite cases.
+                registry.seed(
+                    &session,
+                    if selected {
+                        TaskStatus::Cancelled
+                    } else {
+                        TaskStatus::Running
+                    },
+                );
+                {
+                    let mut state = registry.0.lock().unwrap();
+                    state.task.as_mut().unwrap().id = raw.into();
+                    state.task.as_mut().unwrap().execution_epoch = if selected { 2 } else { 1 };
+                    state.goal.as_mut().unwrap().task_id = raw.into();
+                }
+                let supervisor = coordinator
+                    .new_supervisor(
+                        Arc::new(
+                            GoalRuntime::new(registry.clone())
+                                .execution_engine(Arc::new(NoModelAccounting)),
+                        ),
+                        source.clone(),
+                    )
+                    .await;
+                let checkpoint = GoalParentTurnCheckpoint::new();
+                let pending = GoalParentTurnCheckpoint::new();
+                supervisor
+                    .pending_boundaries
+                    .lock()
+                    .await
+                    .insert(session.clone(), vec![pending.clone().into()]);
+                let (sender, completion) = watch::channel(None);
+                supervisor.workers.lock().await.insert(
+                    session.clone(),
+                    Arc::new(Mutex::new(GoalWorker {
+                        task_id: raw.into(),
+                        execution_epoch: 1,
+                        driver: Arc::new(CoordinatorDriver(ingress.session_key().clone())),
+                        ingress,
+                        failure_publication: Arc::new(
+                            Mutex::new(GoalFailurePublication::default()),
+                        ),
+                        checkpoint: checkpoint.clone(),
+                        notice_withdrawal: GoalParentTurnCheckpoint::new(),
+                        completion,
+                        lifecycle_finalization: Arc::new(Mutex::new(())),
+                        external_stop: Arc::new(GoalExternalStopDuty::default()),
+                        _handle: zeroclaw_spawn::spawn!(async {}),
+                    })),
+                );
+                if selected {
+                    targets.push(GoalPolicyTarget {
+                        task_id: raw.into(),
+                        session_id: session,
+                        execution_epoch: 1,
+                    });
+                    checkpoints.push((checkpoint, pending));
+                    completions.push(sender);
+                    hosts.push(supervisor);
+                } else {
+                    unaffected = Some((supervisor, checkpoint, sender, registry));
+                }
+            }
+            if include_invalid {
+                targets.insert(
+                    0,
+                    GoalPolicyTarget {
+                        task_id: "invalid-policy-target".into(),
+                        session_id: String::new(),
+                        execution_epoch: 0,
+                    },
+                );
+            }
+            let token = coordinator.begin_policy_cutover().await;
+            let fence = coordinator.fence_revoked_in_place(&targets).await;
+            // Fencing returns before any worker settles; the retained job can
+            // now finish serialized publication before it starts these drains.
+            assert!(coordinator.gate.closed.load(Ordering::Acquire));
+            let stop = fence.drain();
+            tokio::pin!(stop);
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                tokio::select! {
+                    result = &mut stop => panic!("drain passed unreleased workers: {result:?}"),
+                    () = async {
+                        for (worker, pending) in &checkpoints {
+                            worker.wait_closed().await;
+                            pending.wait_closed().await;
+                        }
+                    } => {}
+                }
+            })
+            .await
+            .unwrap();
+            for host in &hosts {
+                assert!(!host.try_retire().await);
+            }
+            assert!(coordinator.reopen_for_generation_checked().await.is_err());
+            for completion in completions {
+                completion
+                    .send(Some(Ok(GoalExecutionOutcome::Fenced)))
+                    .unwrap();
+            }
+            let result = stop.await;
+            assert_eq!(result.is_err(), include_invalid);
+            coordinator
+                .finish_policy_cutover(token, false)
+                .await
+                .unwrap();
+            assert_eq!(
+                coordinator.gate.closed.load(Ordering::Acquire),
+                include_invalid
+            );
+            for host in hosts {
+                assert!(host.try_retire().await);
+            }
+            let (unaffected_host, checkpoint, completion, registry) = unaffected.unwrap();
+            // Ending a reduction does not require pausing an unaffected live
+            // epoch. A generation reopen is a different, stricter operation.
+            assert!(checkpoint.admit_operation().await.is_ok());
+            {
+                let state = registry.0.lock().unwrap();
+                assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Running);
+                assert!(state.transitions.is_empty());
+            }
+            assert!(!unaffected_host.try_retire().await);
+            completion
+                .send(Some(Ok(GoalExecutionOutcome::Fenced)))
+                .unwrap();
+            coordinator.quiesce_for_restart().await.unwrap();
+            coordinator.reopen_for_generation_checked().await.unwrap();
+            assert!(unaffected_host.try_retire().await);
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_fences_pending_session_without_a_worker_or_launch() {
+        use crate::test_support::{NoModelAccounting, Registry};
+        use zeroclaw_config::live::LiveConfig;
+
+        let coordinator = GoalExecutionRestartCoordinator::new();
+        let live = LiveConfig::new(coordinator_config());
+        let source = GoalHostSettingsSource::new(live.handle(), 1, "fixture-boot").unwrap();
+        let ingress = coordinator_ingress("pending-without-worker");
+        let session = ingress.session_key().durable_id();
+        let registry = Arc::new(Registry::default());
+        registry.seed(&session, TaskStatus::Cancelled);
+        registry
+            .0
+            .lock()
+            .unwrap()
+            .task
+            .as_mut()
+            .unwrap()
+            .execution_epoch = 2;
+        let supervisor = coordinator
+            .new_supervisor(
+                Arc::new(GoalRuntime::new(registry).execution_engine(Arc::new(NoModelAccounting))),
+                source,
+            )
+            .await;
+        let pending = GoalParentTurnCheckpoint::new();
+        supervisor
+            .pending_boundaries
+            .lock()
+            .await
+            .insert(session.clone(), vec![pending.clone().into()]);
+        let token = coordinator.begin_policy_cutover().await;
+        let fence = coordinator
+            .fence_revoked_in_place(&[GoalPolicyTarget {
+                task_id: "fixture-goal".into(),
+                session_id: session,
+                execution_epoch: 1,
+            }])
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), pending.wait_closed())
+            .await
+            .unwrap();
+        assert!(supervisor.pending_boundaries.lock().await.is_empty());
+        coordinator
+            .finish_policy_cutover(token, false)
+            .await
+            .unwrap();
+        assert!(coordinator.gate.closed.load(Ordering::Acquire));
+        assert!(coordinator.reopen_for_generation_checked().await.is_err());
+        fence.drain().await.unwrap();
+        assert!(!coordinator.gate.closed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn clean_generation_retirement_requires_fresh_host_and_preserves_explicit_resume() {
+        use crate::test_support::{NoModelAccounting, Registry};
+        use zeroclaw_config::live::LiveConfig;
+
+        let coordinator = GoalExecutionRestartCoordinator::new();
+        let live = LiveConfig::new(coordinator_config());
+        let source = GoalHostSettingsSource::new(live.handle(), 1, "fixture-boot").unwrap();
+        let ingress = coordinator_ingress("explicit-resume-after-restart");
+        let session = ingress.session_key().durable_id();
+        let registry = Arc::new(Registry::default());
+        registry.seed(&session, TaskStatus::Paused);
+        registry
+            .0
+            .lock()
+            .unwrap()
+            .task
+            .as_mut()
+            .unwrap()
+            .originator_route = Some(ingress.route().to_owned());
+        let objective = registry
+            .0
+            .lock()
+            .unwrap()
+            .goal
+            .as_ref()
+            .unwrap()
+            .objective
+            .clone();
+        let engine = Arc::new(
+            GoalRuntime::new(registry.clone()).execution_engine(Arc::new(NoModelAccounting)),
+        );
+        let old = coordinator
+            .new_supervisor(engine.clone(), source.clone())
+            .await;
+        coordinator.quiesce_for_restart().await.unwrap();
+        coordinator.reopen_for_generation_checked().await.unwrap();
+        let snapshot = source.snapshot();
+        let driver: Arc<dyn GoalSessionDriver> =
+            Arc::new(CoordinatorDriver(ingress.session_key().clone()));
+        let stale = old
+            .submit(
+                &snapshot.settings(),
+                ingress.clone(),
+                driver.clone(),
+                GoalCommand::Resume { response: None },
+            )
+            .await
+            .err()
+            .unwrap();
+        assert!(stale.is::<GoalSupervisorRetired>());
+        // The adapters' existing exact-slot retry selects a newly bound host;
+        // that internal handle replacement must not replace durable identity.
+        let current = coordinator.new_supervisor(engine, source).await;
+        let mut resumed = current
+            .submit(
+                &snapshot.settings(),
+                ingress,
+                driver,
+                GoalCommand::Resume { response: None },
+            )
+            .await
+            .unwrap();
+        let GoalResponse::Resumed(projection) = resumed.response() else {
+            panic!("fresh explicit resume must retain the paused Goal");
+        };
+        assert_eq!(projection.task_id, "fixture-goal");
+        assert_eq!(projection.execution_epoch, 2);
+        {
+            let state = registry.0.lock().unwrap();
+            assert_eq!(
+                state.task.as_ref().unwrap().session_id.as_deref(),
+                Some(session.as_str())
+            );
+            assert_eq!(state.goal.as_ref().unwrap().objective, objective);
+        }
+        current
+            .pause_before_launch(&mut resumed, GoalPauseReason::OperatorPaused)
+            .await
+            .unwrap();
+        drop(resumed);
+        assert!(current.try_retire().await);
+    }
+
+    #[test]
+    fn lifecycle_aggregation_preserves_native_primary_and_owned_secondary() {
+        use crate::test_support::CleanupFault;
+
+        let mut failure = Some(anyhow::Error::new(CleanupFault(
+            "first native lifecycle failure",
+        )));
+        retain_lifecycle_error(
+            &mut failure,
+            anyhow::Error::new(CleanupFault("second native lifecycle failure")),
+        );
+        let failure = failure.unwrap();
+        assert!(failure.chain().any(|cause| {
+            cause
+                .downcast_ref::<CleanupFault>()
+                .is_some_and(|error| error.0 == "first native lifecycle failure")
+        }));
+        let aggregate = failure
+            .downcast_ref::<GoalLifecycleSecondaryError>()
+            .unwrap();
+        assert_eq!(
+            aggregate
+                .secondary
+                .downcast_ref::<CleanupFault>()
+                .unwrap()
+                .0,
+            "second native lifecycle failure"
+        );
+    }
+
+    #[test]
+    fn retirement_requires_matching_completion_and_settled_publication() {
+        let failed = Err(GoalWorkerFailure {
+            message: "fixture failure".into(),
+            accounting: None,
+        });
+        let completed = Ok(GoalExecutionOutcome::Completed);
+        let cancelled = Ok(GoalExecutionOutcome::Fenced);
+        let mut publication = GoalFailurePublication::default();
+        for (status, completion, expected) in [
+            (TaskStatus::Failed, Some(&failed), false),
+            (TaskStatus::Failed, None, false),
+            (TaskStatus::Failed, Some(&completed), false),
+            (TaskStatus::Completed, Some(&completed), true),
+            (TaskStatus::Cancelled, Some(&cancelled), true),
+            (TaskStatus::Paused, Some(&cancelled), false),
+        ] {
+            assert_eq!(
+                terminal_worker_is_releasable(status, completion, &publication),
+                expected,
+            );
+        }
+        publication.notice_published = true;
+        assert!(terminal_worker_is_releasable(
+            TaskStatus::Failed,
+            Some(&failed),
+            &publication,
+        ));
+        publication.core_error =
+            GoalCoreErrorPublication::Parked(anyhow::Error::msg("fixture error"));
+        assert!(!terminal_worker_is_releasable(
+            TaskStatus::Failed,
+            Some(&failed),
+            &publication,
+        ));
     }
 
     #[tokio::test]
@@ -3324,7 +6378,7 @@ mod tests {
         let ingress = GoalIngressContext::trusted(
             key.clone(),
             "fixture-agent",
-            "fixture-route",
+            "zerocode:pending-boundary-fixture",
             GoalIngressPrincipal::ZeroCode {
                 tui_id: "fixture-client".into(),
             },
@@ -3332,20 +6386,48 @@ mod tests {
         .unwrap();
         let registry = Arc::new(Registry::default());
         registry.seed(&session, TaskStatus::Running);
+        registry
+            .0
+            .lock()
+            .unwrap()
+            .task
+            .as_mut()
+            .unwrap()
+            .originator_route = Some(ingress.route().to_owned());
         let runtime = GoalRuntime::new(registry.clone());
         let supervisor = Arc::new(GoalExecutionSupervisor::new(Arc::new(
             runtime.execution_engine(Arc::new(NoModelAccounting)),
         )));
-        let settings = GoalHostSettings::new(
-            true,
-            zeroclaw_commands::goal::GoalBudgetLimits {
-                token_limit: Some(1000),
-                cost_limit_usd: None,
+        let mut config = zeroclaw_config::schema::Config {
+            goal: zeroclaw_config::goal::GoalConfig {
+                enabled: true,
+                default_token_limit: Some(1000),
+                default_cost_limit_usd: Some(0.0),
+                include_channel_turn_context: true,
+                verifier: zeroclaw_config::goal::GoalVerifierConfig {
+                    model_provider: zeroclaw_config::providers::ModelProviderRef::new(
+                        "openai.default",
+                    ),
+                    model: None,
+                },
             },
-            1,
-            "fixture-boot",
-        )
-        .unwrap();
+            ..Default::default()
+        };
+        config
+            .agents
+            .entry("fixture-agent".into())
+            .or_default()
+            .enabled = true;
+        config.providers.models.openai.insert(
+            "default".into(),
+            zeroclaw_config::schema::OpenAIModelProviderConfig {
+                base: zeroclaw_config::schema::ModelProviderConfig {
+                    model: Some("gpt-test".into()),
+                    ..Default::default()
+                },
+            },
+        );
+        let settings = GoalHostSettings::from_config(&config, 1, "fixture-boot").unwrap();
         let driver = Arc::new(BoundaryDriver {
             key,
             command: Arc::new(Mutex::new(())),
@@ -3354,7 +6436,7 @@ mod tests {
         let ordinary = driver.boundary.clone().lock_owned().await;
         let GoalControlAdmission::Queued { deferred, .. } = supervisor
             .admit_control(
-                settings.clone(),
+                &settings,
                 ingress,
                 driver.clone(),
                 GoalCommand::Pause { immediate: false },
@@ -3380,9 +6462,261 @@ mod tests {
         assert!(driver.command.try_lock().is_err());
         assert!(driver.boundary.try_lock().is_err());
         assert!(registry.0.lock().unwrap().transitions.is_empty());
-        let committed = ready.commit(settings).await.unwrap();
+        let committed = ready.commit(&settings).await.unwrap();
         drop(committed.release());
         assert!(supervisor.try_retire().await);
+    }
+
+    #[test]
+    fn accounting_failures_are_classified_by_type_through_context_layers() {
+        #[derive(Debug)]
+        struct ForeignWrapper(GoalAccountingFailure);
+        impl std::fmt::Display for ForeignWrapper {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "foreign wrapper: {}", self.0)
+            }
+        }
+        impl std::error::Error for ForeignWrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        for (state, pending, expected) in [
+            (
+                GoalAccountingState::Missing,
+                false,
+                "accounting_missing_or_invalid",
+            ),
+            (
+                GoalAccountingState::Invalid,
+                false,
+                "accounting_missing_or_invalid",
+            ),
+            (
+                GoalAccountingState::OutcomeUnknown,
+                false,
+                "accounting_outcome_unknown",
+            ),
+            (
+                GoalAccountingState::Complete,
+                true,
+                "accounting_outcome_unknown",
+            ),
+            (
+                GoalAccountingState::Missing,
+                true,
+                "accounting_outcome_unknown",
+            ),
+        ] {
+            let failure = GoalAccountingFailure::incomplete(state, pending);
+            let same_text = failure.to_string();
+            let error = anyhow::Error::new(failure)
+                .context("fixture turn context")
+                .context("fixture outer context");
+            assert_eq!(accounting_failure_metadata(&error), Some((state, pending)));
+            assert_eq!(accounting_failure_reason(state, pending), expected);
+            assert!(accounting_failure_metadata(&anyhow::Error::msg(same_text)).is_none());
+
+            let wrapped = anyhow::Error::new(ForeignWrapper(GoalAccountingFailure::incomplete(
+                state, pending,
+            )))
+            .context("foreign outer context");
+            assert_eq!(
+                accounting_failure_metadata(&wrapped),
+                Some((state, pending))
+            );
+        }
+        assert!(
+            accounting_failure_metadata(&anyhow::Error::new(
+                crate::accounting::GoalOperationFenced::NOT_RUNNING,
+            ))
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn completeness_guard_uses_durable_state_and_pending_evidence() {
+        use crate::accounting::{
+            GoalOperationAccounting, GoalOperationRequest, GoalOperationSettlement,
+        };
+        use crate::test_support::{NoModelAccounting, Registry};
+
+        struct UnusedAccountant;
+        #[async_trait::async_trait]
+        impl GoalOperationAccounting for UnusedAccountant {
+            fn admission_guard(&self) -> Result<crate::accounting::GoalOperationGuard> {
+                unreachable!()
+            }
+            async fn begin_dispatch(&self) -> Result<crate::task::GoalDispatchStart> {
+                unreachable!()
+            }
+            async fn release_unstarted(&self) -> Result<()> {
+                unreachable!()
+            }
+            async fn admit(&self, _: GoalOperationRequest) -> Result<()> {
+                unreachable!()
+            }
+            async fn settle(&self, _: GoalOperationSettlement) -> Result<()> {
+                unreachable!()
+            }
+            async fn pricing_complete(&self) -> Result<bool> {
+                unreachable!()
+            }
+        }
+
+        for (state, pending, expected) in [
+            (
+                GoalAccountingState::Missing,
+                false,
+                "accounting_missing_or_invalid",
+            ),
+            (
+                GoalAccountingState::Invalid,
+                false,
+                "accounting_missing_or_invalid",
+            ),
+            (
+                GoalAccountingState::OutcomeUnknown,
+                false,
+                "accounting_outcome_unknown",
+            ),
+            (
+                GoalAccountingState::Complete,
+                true,
+                "accounting_outcome_unknown",
+            ),
+        ] {
+            let registry = Arc::new(Registry::default());
+            registry.seed("fixture-session", TaskStatus::Running);
+            {
+                let mut stored = registry.0.lock().unwrap();
+                let goal = stored.goal.as_mut().unwrap();
+                goal.accounting_state = state;
+                if pending {
+                    goal.pending_call_id = Some("fixture-call".into());
+                    goal.pending_call_epoch = Some(1);
+                }
+            }
+            let engine =
+                GoalRuntime::new(registry.clone()).execution_engine(Arc::new(NoModelAccounting));
+            let scope = GoalExecutionScope::new("fixture-goal", "fixture-session", 1).unwrap();
+            let error = engine
+                .require_complete_accounting(&scope, &UnusedAccountant, &mut None)
+                .await
+                .unwrap_err();
+            assert_eq!(accounting_failure_metadata(&error), Some((state, pending)));
+            let stored = registry.0.lock().unwrap();
+            assert_eq!(stored.terminal_reason.as_deref(), Some(expected));
+            assert_eq!(stored.task.as_ref().unwrap().status, TaskStatus::Failed);
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_spend_refusal_checks_each_pending_field_before_once_only_handoff() {
+        use crate::test_support::{NoModelAccounting, Registry};
+        use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode, turn_stop};
+
+        struct UnusedAccountant;
+        #[async_trait::async_trait]
+        impl crate::accounting::GoalOperationAccounting for UnusedAccountant {
+            fn admission_guard(&self) -> Result<crate::accounting::GoalOperationGuard> {
+                unreachable!()
+            }
+            async fn begin_dispatch(&self) -> Result<crate::task::GoalDispatchStart> {
+                unreachable!()
+            }
+            async fn release_unstarted(&self) -> Result<()> {
+                unreachable!()
+            }
+            async fn admit(&self, _: crate::accounting::GoalOperationRequest) -> Result<()> {
+                unreachable!()
+            }
+            async fn settle(&self, _: crate::accounting::GoalOperationSettlement) -> Result<()> {
+                unreachable!()
+            }
+            async fn pricing_complete(&self) -> Result<bool> {
+                unreachable!()
+            }
+        }
+
+        for (pending_id, pending_epoch) in [(true, false), (false, true), (true, true)] {
+            let registry = Arc::new(Registry::default());
+            registry.seed("fixture-session", TaskStatus::Running);
+            {
+                let mut stored = registry.0.lock().unwrap();
+                let goal = stored.goal.as_mut().unwrap();
+                goal.pending_call_id = pending_id.then(|| "fixture-prior-call".to_owned());
+                goal.pending_call_epoch = pending_epoch.then_some(1);
+            }
+            let factory = Arc::new(NoModelAccounting);
+            let scope = GoalExecutionScope::new("fixture-goal", "fixture-session", 1).unwrap();
+            let engine = GoalRuntime::new(registry.clone()).execution_engine(factory);
+            let original = anyhow::Error::new(crate::accounting::GoalOrdinarySpendRefusal::new(
+                TurnStop::fatal(
+                    TurnStopCode::BudgetExhausted,
+                    "original ordinary spend refusal",
+                )
+                .into(),
+                true,
+            ));
+            let mut report = GoalRunErrorReport::Unreported;
+            let returned = engine
+                .ordinary_spend_refusal_outcome(
+                    original,
+                    &scope,
+                    &UnusedAccountant,
+                    &mut Some(&mut report),
+                )
+                .await
+                .err()
+                .unwrap();
+            let GoalRunErrorReport::Handed(original) = report else {
+                panic!("combined guard error must be handed once, not marked already surfaced");
+            };
+            assert_eq!(
+                turn_stop(&original).unwrap().code,
+                TurnStopCode::BudgetExhausted
+            );
+            assert_eq!(
+                accounting_failure_metadata(&original),
+                Some((GoalAccountingState::Complete, true))
+            );
+            assert_eq!(returned.to_string(), format!("{original:#}"));
+            assert_eq!(
+                format!("{original:#}")
+                    .matches("original ordinary spend refusal")
+                    .count(),
+                1
+            );
+            let stored = registry.0.lock().unwrap();
+            assert_eq!(stored.task.as_ref().unwrap().status, TaskStatus::Failed);
+            assert_eq!(
+                stored.terminal_reason.as_deref(),
+                Some("accounting_outcome_unknown")
+            );
+        }
+    }
+
+    #[test]
+    fn accounting_failure_is_classified_through_standard_error_source() {
+        #[derive(Debug)]
+        struct Wrapper(GoalAccountingFailure);
+        impl std::fmt::Display for Wrapper {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("outer failure")
+            }
+        }
+        impl std::error::Error for Wrapper {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let error = anyhow::Error::new(Wrapper(GoalAccountingFailure::incomplete(
+            GoalAccountingState::OutcomeUnknown,
+            false,
+        )));
+        assert!(is_accounting_failure(&error));
     }
 
     #[test]
@@ -3492,17 +6826,18 @@ mod tests {
 
     #[test]
     fn verifier_protocol_bounds_payload_shape_and_size() {
-        let scalar_payload = serde_json::json!({
-            "decision": "blocked",
-            "reason": "choice required",
-            "blockers": [{
-                "kind": "needs_user_input",
-                "message": "Choose one option.",
-                "payload": "not structured context"
-            }]
-        })
-        .to_string();
-        assert!(parse_verifier_response(&scalar_payload).is_err());
+        for payload in [serde_json::json!("scalar"), serde_json::json!(["A", "B"])] {
+            let packet = serde_json::json!({
+                "decision": "blocked",
+                "reason": "choice required",
+                "blockers": [{
+                    "kind": "needs_user_input",
+                    "message": "Choose one option.",
+                    "payload": payload
+                }]
+            });
+            assert!(parse_verifier_response(&packet.to_string()).is_err());
+        }
 
         let oversized_payload = serde_json::json!({
             "decision": "blocked",
@@ -3674,5 +7009,72 @@ mod tests {
             pause_reason_for_verifier_blockers(&[blocker(GoalBlockerKind::ExternalDependency)]),
             GoalPauseReason::ExternalDependency
         );
+    }
+
+    #[test]
+    fn verifier_protocol_accepts_a_blocker_payload_at_the_byte_limit() {
+        // Multibyte data at the compact-JSON byte ceiling remains unchanged.
+        let payload = serde_json::json!({"context": "é".repeat(2_041)});
+        assert_eq!(
+            serde_json::to_string(&payload).unwrap().len(),
+            MAX_VERIFIER_BLOCKER_PAYLOAD_BYTES
+        );
+        let raw = serde_json::json!({
+            "decision": "blocked",
+            "reason": "operator choice required",
+            "blockers": [{
+                "kind": "needs_user_input",
+                "message": "choose an option",
+                "payload": payload,
+            }],
+        })
+        .to_string();
+        let VerifierDecision::Blocked { blockers, .. } = parse_verifier_response(&raw).unwrap()
+        else {
+            panic!("expected a bounded blocked decision");
+        };
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0].payload.as_ref(), Some(&payload));
+    }
+
+    #[test]
+    fn verifier_protocol_rejects_a_blocker_payload_over_the_byte_limit() {
+        // One ASCII byte over the multibyte boundary rejects the whole value.
+        let payload = serde_json::json!({"context": format!("{}x", "é".repeat(2_041))});
+        assert_eq!(
+            serde_json::to_string(&payload).unwrap().len(),
+            MAX_VERIFIER_BLOCKER_PAYLOAD_BYTES + 1
+        );
+        let raw = serde_json::json!({
+            "decision": "blocked",
+            "reason": "operator choice required",
+            "blockers": [{
+                "kind": "needs_user_input",
+                "message": "choose an option",
+                "payload": payload,
+            }],
+        })
+        .to_string();
+        let error = parse_verifier_response(&raw).err().unwrap();
+        assert!(error.to_string().contains("payload is too large"));
+    }
+
+    #[test]
+    fn verifier_protocol_bounds_the_raw_response_bytes() {
+        // Whitespace counts toward the pre-parse UTF-8 response ceiling.
+        let mut raw =
+            r#"{"decision":"continue","reason":"finish the criterion","blockers":[]}"#.to_owned();
+        raw.extend(std::iter::repeat_n(
+            ' ',
+            MAX_VERIFIER_RESPONSE_BYTES - raw.len(),
+        ));
+        assert_eq!(raw.len(), MAX_VERIFIER_RESPONSE_BYTES);
+        assert!(matches!(
+            parse_verifier_response(&raw).unwrap(),
+            VerifierDecision::Continue { .. }
+        ));
+        raw.push(' ');
+        let error = parse_verifier_response(&raw).err().unwrap();
+        assert!(error.to_string().contains("response is too large"));
     }
 }

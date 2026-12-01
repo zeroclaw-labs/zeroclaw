@@ -1,11 +1,14 @@
 //! Deferred controls retain command intent, never a snapshot of live authority.
+//! Matching boundary waiters are handed to a newly launched worker's checkpoint
+//! so that queued controls precede its first operation.
 
 use std::{fmt, sync::Weak};
 
 use chrono::Utc;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::super::{GoalControlClass, classify_goal_control};
+use super::super::{CurrentGoalFailure, GoalControlClass, classify_goal_control};
 use super::*;
 use crate::task::{GoalControlIntent, GoalControlIntentKind, GoalControlIntentSettlement};
 
@@ -38,11 +41,37 @@ impl GoalControlAbandonReason {
     }
 }
 
+pub(super) struct PendingBoundary {
+    checkpoint: GoalParentTurnCheckpoint,
+    handoff: Option<EpochHandoff>,
+}
+
+#[cfg(test)]
+impl From<GoalParentTurnCheckpoint> for PendingBoundary {
+    fn from(checkpoint: GoalParentTurnCheckpoint) -> Self {
+        Self {
+            checkpoint,
+            handoff: None,
+        }
+    }
+}
+
+struct EpochHandoff {
+    task_id: String,
+    execution_epoch: i64,
+    sender: oneshot::Sender<GoalDeferredControlTicket>,
+}
+
 enum WaitResource {
     Worker(GoalDeferredControlTicket),
     Boundary {
         checkpoint: GoalParentTurnCheckpoint,
         settle_predecessor: bool,
+        handoff: Option<oneshot::Receiver<GoalDeferredControlTicket>>,
+    },
+    Predecessor {
+        scope: GoalExecutionScope,
+        checkpoint: GoalParentTurnCheckpoint,
     },
 }
 
@@ -200,9 +229,11 @@ impl GoalExecutionSupervisor {
     /// A retired supervisor returns [`super::GoalSupervisorRetired`] before
     /// admission has any effects. The adapter must select a current supervisor
     /// before retrying the command.
+    /// Build settings from the current canonical config for this command;
+    /// queued controls retain intent, not these resolved settings.
     pub async fn admit_control(
         self: &Arc<Self>,
-        settings: GoalHostSettings,
+        settings: &GoalHostSettings<'_>,
         ingress: GoalIngressContext,
         driver: Arc<dyn GoalSessionDriver>,
         command: GoalCommand,
@@ -214,30 +245,50 @@ impl GoalExecutionSupervisor {
                 .await
                 .map(GoalControlAdmission::Direct);
         };
+        self.validate_settings(settings, &ingress)?;
+        if !self.settings_scope_enabled(settings, &ingress)? {
+            return Ok(GoalControlAdmission::Direct(self.execution_submission(
+                GoalRuntimeSubmission {
+                    response: GoalResponse::Disabled,
+                    execution: None,
+                    lease: None,
+                },
+                None,
+                driver,
+                ingress,
+                GoalLaunchGuard::new(self.launches.clone(), None, Some(custody)),
+                None,
+                settings,
+            )));
+        }
         let mut custody = Some(custody);
         // Restart closes admission before collecting pending waiters. Keep its
         // read guard only through registration, never through the queued wait;
         // commit obtains a fresh guard after the live boundary is reached.
         let intake_admission = match &self.restart_gate {
-            Some(gate) => {
-                let admission = gate.admit(&command).await?;
-                gate.validate_policy_generation(&settings, &command)?;
-                admission
-            }
+            Some(gate) => gate.admit(&command).await?,
             None => None,
         };
+        self.validate_settings(settings, &ingress)?;
         let submission = self
             .engine
             .runtime
             .host
-            .submit(&settings, ingress.clone(), driver.clone(), command.clone())
+            .submit(settings, ingress.clone(), driver.clone(), command.clone())
+            .await?;
+        self.validate_settings(settings, &ingress)?;
+        let retry_guard = GoalLaunchGuard::new(self.launches.clone(), None, None);
+        self.engine
+            .runtime
+            .retry_launch_cleanup(settings, &submission, &retry_guard, false)
             .await?;
         let (rejection, current) = self
             .engine
             .runtime
             .controller
-            .preflight_normal(&settings, &submission)
+            .preflight_normal(settings, &submission)
             .await?;
+        self.validate_settings(settings, &ingress)?;
         if let Some(response) = rejection {
             let result = GoalRuntimeSubmission {
                 response,
@@ -249,10 +300,41 @@ impl GoalExecutionSupervisor {
                 None,
                 driver,
                 ingress,
+                GoalLaunchGuard::new(self.launches.clone(), None, None),
                 None,
-                None,
-                &mut custody,
+                settings,
             )));
+        }
+
+        if matches!(command, GoalCommand::Resume { .. })
+            && let Some(task) = current
+                .as_ref()
+                .filter(|task| task.status == TaskStatus::Paused)
+            && let Some(scope) = self.scope_for_session(&ingress).await?
+            && task.id == scope.task_id()
+            && is_fenced_lifecycle_epoch(task, &scope)
+        {
+            // A paused row can precede the completion of its admitted worker.
+            // Preserve the exact predecessor until accounting is classified
+            // before allowing the Resume transition to advance the epoch.
+            let mut guard = self
+                .record_intent(settings, &ingress, &command, current.as_ref())
+                .await?;
+            let (checkpoint, _) = self.register_pending_boundary(&ingress, &mut guard).await;
+            drop(submission);
+            drop(intake_admission);
+            return Ok(GoalControlAdmission::Queued {
+                response: GoalResponse::Queued(kind),
+                deferred: GoalDeferredControl {
+                    supervisor: self.clone(),
+                    driver,
+                    ingress,
+                    command: Some(command),
+                    guard,
+                    resource: Some(WaitResource::Predecessor { scope, checkpoint }),
+                    custody,
+                },
+            });
         }
 
         let mut guard = None;
@@ -267,7 +349,7 @@ impl GoalExecutionSupervisor {
             )?;
             if self.owns_scope(&scope).await {
                 guard = Some(
-                    self.record_intent(&settings, &ingress, &command, current.as_ref())
+                    self.record_intent(settings, &ingress, &command, current.as_ref())
                         .await?,
                 );
                 if let Some(ticket) = self.register_deferred_control(&scope).await? {
@@ -327,38 +409,33 @@ impl GoalExecutionSupervisor {
                     .map(|commit| GoalControlAdmission::Direct(commit.into_direct()));
             }
             let previous = self.scope_for_session(&ingress).await?;
+            self.validate_settings(settings, &ingress)?;
+            let mut launch_guard =
+                GoalLaunchGuard::new(self.launches.clone(), intake_admission, custody.take());
             let result = self
                 .engine
                 .runtime
-                .apply_submission(&settings, submission)
+                .apply_submission_with_launch_guard(settings, submission, Some(&mut launch_guard))
                 .await?;
             return Ok(GoalControlAdmission::Direct(self.execution_submission(
                 result,
                 previous,
                 driver,
                 ingress,
-                intake_admission,
+                launch_guard,
                 Some(boundary),
-                &mut custody,
+                settings,
             )));
         }
 
         let mut guard = match guard {
             Some(guard) => guard,
             None => {
-                self.record_intent(&settings, &ingress, &command, current.as_ref())
+                self.record_intent(settings, &ingress, &command, current.as_ref())
                     .await?
             }
         };
-        let checkpoint = GoalParentTurnCheckpoint::new();
-        let session = ingress.session_key().durable_id();
-        self.pending_boundaries
-            .lock()
-            .await
-            .entry(session.clone())
-            .or_default()
-            .push(checkpoint.clone());
-        guard.cleanup = Some((Arc::downgrade(self), session, checkpoint.generation()));
+        let (checkpoint, handoff) = self.register_pending_boundary(&ingress, &mut guard).await;
         drop(submission);
         Ok(GoalControlAdmission::Queued {
             response: GoalResponse::Queued(kind),
@@ -371,15 +448,94 @@ impl GoalExecutionSupervisor {
                 resource: Some(WaitResource::Boundary {
                     checkpoint,
                     settle_predecessor,
+                    handoff,
                 }),
                 custody,
             },
         })
     }
 
+    /// Register an ordinary-boundary wait and, when epoch-bound, a worker handoff.
+    async fn register_pending_boundary(
+        self: &Arc<Self>,
+        ingress: &GoalIngressContext,
+        guard: &mut IntentGuard,
+    ) -> (
+        GoalParentTurnCheckpoint,
+        Option<oneshot::Receiver<GoalDeferredControlTicket>>,
+    ) {
+        let checkpoint = GoalParentTurnCheckpoint::new();
+        let session = ingress.session_key().durable_id();
+        let (handoff, receiver) = match (
+            &guard.intent.kind,
+            &guard.intent.task_id,
+            guard.intent.expected_epoch,
+        ) {
+            (
+                GoalControlIntentKind::Pause | GoalControlIntentKind::SetBudget { .. },
+                Some(task_id),
+                Some(execution_epoch),
+            ) => {
+                let (sender, receiver) = oneshot::channel();
+                (
+                    Some(EpochHandoff {
+                        task_id: task_id.clone(),
+                        execution_epoch,
+                        sender,
+                    }),
+                    Some(receiver),
+                )
+            }
+            _ => (None, None),
+        };
+        self.pending_boundaries
+            .lock()
+            .await
+            .entry(session.clone())
+            .or_default()
+            .push(PendingBoundary {
+                checkpoint: checkpoint.clone(),
+                handoff,
+            });
+        guard.cleanup = Some((Arc::downgrade(self), session, checkpoint.generation()));
+        (checkpoint, receiver)
+    }
+
+    pub(super) async fn hand_off_pending_boundaries(
+        &self,
+        scope: &GoalExecutionScope,
+        worker: &GoalParentTurnCheckpoint,
+    ) {
+        let mut pending = self.pending_boundaries.lock().await;
+        let Some(entries) = pending.get_mut(scope.session_id()) else {
+            return;
+        };
+        let mut retained = Vec::with_capacity(entries.len());
+        for mut entry in std::mem::take(entries) {
+            let matches = entry.handoff.as_ref().is_some_and(|handoff| {
+                handoff.task_id == scope.task_id()
+                    && handoff.execution_epoch == scope.execution_epoch()
+            });
+            if matches && let Some(handoff) = entry.handoff.take() {
+                match worker.register_control() {
+                    Ok(ticket) => {
+                        let _ = handoff.sender.send(ticket);
+                    }
+                    Err(_) => entry.checkpoint.close(),
+                }
+            } else {
+                retained.push(entry);
+            }
+        }
+        *entries = retained;
+        if entries.is_empty() {
+            pending.remove(scope.session_id());
+        }
+    }
+
     async fn record_intent(
         &self,
-        settings: &GoalHostSettings,
+        settings: &GoalHostSettings<'_>,
         ingress: &GoalIngressContext,
         command: &GoalCommand,
         current: Option<&TaskRecord>,
@@ -431,14 +587,14 @@ impl GoalExecutionSupervisor {
         let mut pending = self.pending_boundaries.lock().await;
         if let Some(session) = session {
             if let Some(checkpoints) = pending.remove(session) {
-                for checkpoint in checkpoints {
-                    checkpoint.close();
+                for entry in checkpoints {
+                    entry.checkpoint.close();
                 }
             }
         } else {
             for (_, checkpoints) in pending.drain() {
-                for checkpoint in checkpoints {
-                    checkpoint.close();
+                for entry in checkpoints {
+                    entry.checkpoint.close();
                 }
             }
         }
@@ -447,7 +603,7 @@ impl GoalExecutionSupervisor {
     async fn remove_pending_boundary(&self, session: &str, generation: Uuid) {
         let mut pending = self.pending_boundaries.lock().await;
         if let Some(checkpoints) = pending.get_mut(session) {
-            checkpoints.retain(|checkpoint| checkpoint.generation() != generation);
+            checkpoints.retain(|entry| entry.checkpoint.generation() != generation);
             if checkpoints.is_empty() {
                 pending.remove(session);
             }
@@ -477,6 +633,7 @@ impl GoalDeferredControl {
     /// Wait without retaining command serialization across ordinary-turn waits.
     /// A Worker ticket holds the worker at its boundary; a Boundary waiter never
     /// waits on the command lock while owning the ordinary foreground permit.
+    /// A boundary waiter can transfer to a worker ticket when its epoch launches.
     pub async fn wait(mut self) -> std::result::Result<GoalDeferredReady, GoalDeferredClosed> {
         let result = self.wait_for_lease().await;
         match result {
@@ -486,22 +643,7 @@ impl GoalDeferredControl {
                 boundary,
             }),
             Err(error) => {
-                // A denied live bind must not reveal state through an obsolete
-                // ingress grant. Only a known checkpoint fence reloads state.
                 let closed = error.is::<GoalCheckpointClosed>();
-                let response = if closed {
-                    match self.current_response().await {
-                        Ok(response) => response,
-                        Err(cause) => {
-                            return Err(GoalDeferredClosed {
-                                response: GoalResponse::Stale,
-                                cause,
-                            });
-                        }
-                    }
-                } else {
-                    GoalResponse::Stale
-                };
                 let settlement = match (&self.resource, closed) {
                     (Some(WaitResource::Worker(_)), true) => {
                         GoalControlIntentSettlement::Superseded {
@@ -518,8 +660,11 @@ impl GoalDeferredControl {
                         cause,
                     });
                 }
+                // This error path has no fresh host settings. Do not expose
+                // a projection based on the settings from initial admission.
+                drop(self.resource.take());
                 Err(GoalDeferredClosed {
-                    response,
+                    response: GoalResponse::Stale,
                     cause: error,
                 })
             }
@@ -527,25 +672,18 @@ impl GoalDeferredControl {
     }
 
     async fn wait_for_lease(&mut self) -> Result<(GoalSessionLease, Option<GoalTurnBoundary>)> {
-        match self
+        let (checkpoint, mut handoff) = match self
             .resource
             .as_mut()
             .context("Goal deferred wait has no registration")?
         {
-            WaitResource::Worker(ticket) => {
-                ticket.wait_until_turn().await?;
-                let lease = tokio::select! {
-                    biased;
-                    () = ticket.wait_closed() => return Err(GoalCheckpointClosed.into()),
-                    lease = self.driver.bind(&self.ingress) => lease?,
-                };
-                self.validate_lease(&lease)?;
-                Ok((lease, None))
-            }
+            WaitResource::Worker(_) => return self.wait_for_worker().await,
             WaitResource::Boundary {
                 checkpoint,
                 settle_predecessor,
+                handoff,
             } => {
+                let checkpoint = checkpoint.clone();
                 if *settle_predecessor {
                     let session_id = self.ingress.session_key().durable_id();
                     tokio::select! {
@@ -554,38 +692,94 @@ impl GoalDeferredControl {
                         result = self.supervisor.settle_failed_predecessor(&session_id) => result?,
                     }
                 }
-                loop {
-                    let lease = tokio::select! {
-                        biased;
-                        () = checkpoint.wait_closed() => return Err(GoalCheckpointClosed.into()),
-                        lease = self.driver.bind(&self.ingress) => lease?,
-                    };
-                    if lease.binding().session_key() != self.ingress.session_key()
-                        || self.driver.session_key() != self.ingress.session_key()
-                    {
-                        bail!("Goal deferred binding does not match trusted ingress");
-                    }
-                    if let Some(boundary) = self.driver.try_turn_boundary(&self.ingress).await? {
-                        // Custody and both leases are still held. Finish this
-                        // registration now rather than scheduling its removal on
-                        // Drop, which would make an idle supervisor look busy.
-                        if let Some((_, session, generation)) = self.guard.cleanup.as_ref() {
-                            self.supervisor
-                                .remove_pending_boundary(session, *generation)
-                                .await;
-                        }
-                        self.guard.cleanup = None;
-                        return Ok((lease, Some(boundary)));
-                    }
-                    drop(lease);
-                    let boundary = self
-                        .driver
-                        .await_turn_boundary(&self.ingress, checkpoint)
-                        .await?;
-                    drop(boundary);
+                (checkpoint, handoff.take())
+            }
+            WaitResource::Predecessor { scope, checkpoint } => {
+                let scope = scope.clone();
+                let checkpoint = checkpoint.clone();
+                let drain = tokio::select! {
+                    biased;
+                    () = checkpoint.wait_closed() => return Err(GoalCheckpointClosed.into()),
+                    result = self.supervisor.drain_lifecycle_fence(&scope) => result?,
+                };
+                drain.deliver().await?;
+                (checkpoint, None)
+            }
+        };
+
+        loop {
+            enum Next<T> {
+                Handoff(Result<GoalDeferredControlTicket, oneshot::error::RecvError>),
+                Value(T),
+            }
+            let has_handoff = handoff.is_some();
+            let next = tokio::select! {
+                biased;
+                () = checkpoint.wait_closed() => return Err(GoalCheckpointClosed.into()),
+                ticket = async { match &mut handoff { Some(receiver) => receiver.await, None => std::future::pending().await } }, if has_handoff => Next::Handoff(ticket),
+                lease = self.driver.bind(&self.ingress) => Next::Value(lease?),
+            };
+            let lease = match next {
+                Next::Value(lease) => lease,
+                Next::Handoff(Ok(ticket)) => {
+                    self.resource = Some(WaitResource::Worker(ticket));
+                    self.guard.cleanup = None;
+                    return self.wait_for_worker().await;
                 }
+                Next::Handoff(Err(_)) => {
+                    handoff = None;
+                    continue;
+                }
+            };
+            self.validate_lease(&lease)?;
+            if let Some(boundary) = self.driver.try_turn_boundary(&self.ingress).await? {
+                // Custody and both leases are still held. Finish this
+                // registration now rather than scheduling its removal on
+                // Drop, which would make an idle supervisor look busy.
+                if let Some((_, session, generation)) = self.guard.cleanup.as_ref() {
+                    self.supervisor
+                        .remove_pending_boundary(session, *generation)
+                        .await;
+                }
+                self.guard.cleanup = None;
+                if let Some(mut receiver) = handoff.take() {
+                    receiver.close();
+                    drop(receiver.try_recv());
+                }
+                return Ok((lease, Some(boundary)));
+            }
+            drop(lease);
+            let has_handoff = handoff.is_some();
+            let next = tokio::select! {
+                biased;
+                () = checkpoint.wait_closed() => return Err(GoalCheckpointClosed.into()),
+                ticket = async { match &mut handoff { Some(receiver) => receiver.await, None => std::future::pending().await } }, if has_handoff => Next::Handoff(ticket),
+                boundary = self.driver.await_turn_boundary(&self.ingress, &checkpoint) => Next::Value(boundary?),
+            };
+            match next {
+                Next::Value(boundary) => drop(boundary),
+                Next::Handoff(Ok(ticket)) => {
+                    self.resource = Some(WaitResource::Worker(ticket));
+                    self.guard.cleanup = None;
+                    return self.wait_for_worker().await;
+                }
+                Next::Handoff(Err(_)) => handoff = None,
             }
         }
+    }
+
+    async fn wait_for_worker(&mut self) -> Result<(GoalSessionLease, Option<GoalTurnBoundary>)> {
+        let Some(WaitResource::Worker(ticket)) = self.resource.as_mut() else {
+            bail!("Goal worker ticket missing");
+        };
+        ticket.wait_until_turn().await?;
+        let lease = tokio::select! {
+            biased;
+            () = ticket.wait_closed() => return Err(GoalCheckpointClosed.into()),
+            lease = self.driver.bind(&self.ingress) => lease?,
+        };
+        self.validate_lease(&lease)?;
+        Ok((lease, None))
     }
 
     fn validate_lease(&self, lease: &GoalSessionLease) -> Result<()> {
@@ -606,7 +800,7 @@ impl GoalDeferredControl {
             .current(&self.ingress, &self.guard.intent.session_id)
             .await?;
         Ok(match (&self.guard.intent.kind, current) {
-            (GoalControlIntentKind::Start { .. }, None) => {
+            (GoalControlIntentKind::Start { .. }, Err(CurrentGoalFailure::Missing)) => {
                 self.guard.intent.predecessor_task_id.is_none()
                     && self
                         .supervisor
@@ -616,11 +810,11 @@ impl GoalDeferredControl {
                         .await?
                         .is_none()
             }
-            (GoalControlIntentKind::Start { .. }, Some(task)) => {
+            (GoalControlIntentKind::Start { .. }, Ok(task)) => {
                 task.status.is_terminal()
                     && self.guard.intent.predecessor_task_id.as_deref() == Some(task.id.as_str())
             }
-            (kind, Some(task)) => {
+            (kind, Ok(task)) => {
                 self.guard.intent.task_id.as_deref() == Some(task.id.as_str())
                     && self.guard.intent.expected_epoch == Some(task.execution_epoch)
                     && match kind {
@@ -634,12 +828,22 @@ impl GoalDeferredControl {
         })
     }
 
-    async fn current_response(&self) -> Result<GoalResponse> {
+    async fn current_response(&self, lease: &GoalSessionLease) -> Result<GoalResponse> {
+        self.validate_lease(lease)?;
         let controller = &self.supervisor.engine.runtime.controller;
-        let session = &self.guard.intent.session_id;
-        let Some(task) = controller.current(&self.ingress, session).await? else {
-            return Ok(GoalResponse::NoCurrentGoal);
+        let intent = &self.guard.intent;
+        let session = &intent.session_id;
+        let task = match controller.current(&self.ingress, session).await? {
+            Ok(task) => task,
+            Err(failure) => return Ok(failure.into_response()),
         };
+        let admitted_task = intent
+            .task_id
+            .as_deref()
+            .or(intent.predecessor_task_id.as_deref());
+        if admitted_task != Some(task.id.as_str()) {
+            return Ok(GoalResponse::Stale);
+        }
         if task.status.is_terminal() {
             controller
                 .projection_response_for_current(
@@ -677,17 +881,53 @@ impl GoalDeferredReady {
     /// predecessor drain, successor launch or rebind. If audit persistence fails
     /// after Start/Resume commits, terminalize the unlaunched epoch, release command
     /// and turn ownership, attempt its notice, and mark GoalLaunchFailureReported.
-    pub async fn commit(mut self, settings: GoalHostSettings) -> Result<GoalDeferredCommit> {
+    /// Build settings from the current canonical config after `wait` returns.
+    pub async fn commit(mut self, settings: &GoalHostSettings<'_>) -> Result<GoalDeferredCommit> {
         let control = &mut self.control;
         let command = control
             .command
             .take()
             .context("Goal deferred command missing")?;
+        control
+            .supervisor
+            .validate_settings(settings, &control.ingress)?;
+        if !control
+            .supervisor
+            .settings_scope_enabled(settings, &control.ingress)?
+        {
+            control
+                .guard
+                .settle(GoalControlIntentSettlement::Superseded {
+                    reason: "scope_disabled".into(),
+                })
+                .await?;
+            let runtime_submission = GoalRuntimeSubmission {
+                response: GoalResponse::Disabled,
+                execution: None,
+                lease: self.lease.take(),
+            };
+            let launch_guard = GoalLaunchGuard::new(
+                control.supervisor.launches.clone(),
+                None,
+                control.custody.take(),
+            );
+            let submission = control.supervisor.execution_submission(
+                runtime_submission,
+                None,
+                control.driver.clone(),
+                control.ingress.clone(),
+                launch_guard,
+                None,
+                settings,
+            );
+            return Ok(GoalDeferredCommit {
+                control: self.control,
+                submission,
+                boundary: self.boundary.take(),
+            });
+        }
         let admission = match &control.supervisor.restart_gate {
-            Some(gate) => match gate.admit(&command).await.and_then(|admission| {
-                gate.validate_policy_generation(&settings, &command)?;
-                Ok(admission)
-            }) {
+            Some(gate) => match gate.admit(&command).await {
                 Ok(admission) => admission,
                 Err(error) => {
                     control
@@ -701,6 +941,9 @@ impl GoalDeferredReady {
             },
             None => None,
         };
+        control
+            .supervisor
+            .validate_settings(settings, &control.ingress)?;
         let claim = control
             .supervisor
             .engine
@@ -715,6 +958,14 @@ impl GoalDeferredReady {
                 })
                 .await?;
             Some(GoalResponse::Stale)
+        } else if !settings.enabled() {
+            control
+                .guard
+                .settle(GoalControlIntentSettlement::Superseded {
+                    reason: "goal_disabled".into(),
+                })
+                .await?;
+            Some(GoalResponse::Disabled)
         } else if !control.binding_matches().await? {
             control
                 .guard
@@ -722,7 +973,11 @@ impl GoalDeferredReady {
                     reason: "binding_changed".into(),
                 })
                 .await?;
-            Some(control.current_response().await?)
+            let lease = self
+                .lease
+                .as_ref()
+                .context("Goal deferred command lease missing")?;
+            Some(control.current_response(lease).await?)
         } else {
             None
         };
@@ -734,7 +989,15 @@ impl GoalDeferredReady {
             .supervisor
             .scope_for_session(&control.ingress)
             .await?;
+        control
+            .supervisor
+            .validate_settings(settings, &control.ingress)?;
         let needs_audit = response.is_none();
+        let mut launch_guard = GoalLaunchGuard::new(
+            control.supervisor.launches.clone(),
+            admission,
+            control.custody.take(),
+        );
         let runtime_submission = if let Some(response) = response {
             GoalRuntimeSubmission {
                 response,
@@ -746,12 +1009,13 @@ impl GoalDeferredReady {
                 .supervisor
                 .engine
                 .runtime
-                .submit_bound(
-                    &settings,
+                .submit_bound_with_launch_guard(
+                    settings,
                     control.ingress.clone(),
                     control.driver.clone(),
                     command,
                     lease,
+                    &mut launch_guard,
                 )
                 .await?
         };
@@ -768,9 +1032,9 @@ impl GoalDeferredReady {
             previous,
             control.driver.clone(),
             control.ingress.clone(),
-            admission,
+            launch_guard,
             None,
-            &mut control.custody,
+            settings,
         );
         if needs_audit {
             let settlement = if applied {
@@ -781,41 +1045,65 @@ impl GoalDeferredReady {
                 }
             };
             if let Err(error) = control.guard.settle(settlement).await {
-                // A durable Start/Resume is not yet supervisor-owned. An
-                // audit error must not drop its only launch request and leave
-                // Running behind without an owner. Use the existing launch
-                // failure reconciliation; never admit model work on this path.
-                submission.launch_guard.failed();
-                let mut failure_reported = false;
-                if let Some(scope) = submission.launch_guard.scope() {
-                    let scope = scope.clone();
-                    let notice = control
-                        .supervisor
-                        .fail_unlaunched_execution(&scope)
-                        .await
-                        .context("reconcile unlaunched Goal after control audit failure")?;
-                    failure_reported = notice.is_some();
-                    // Release settled command/checkpoint/turn ownership before reacquisition.
-                    drop(submission._lease.take());
-                    drop(self.boundary.take());
-                    drop(control.resource.take());
-                    if let Some(notice) = notice {
-                        control
+                let error = error.context("persist Goal control transition audit");
+                if submission.launch_guard.scope().is_none() {
+                    return Err(error);
+                }
+                submission.launch_guard.retain_primary(error);
+                let cleanup = control
+                    .supervisor
+                    .fail_unlaunched_execution(&mut submission.launch_guard)
+                    .await;
+                // Release command/checkpoint/turn ownership before notice
+                // reacquisition, while the guard still owns the primary.
+                drop(submission._lease.take());
+                drop(self.boundary.take());
+                drop(control.resource.take());
+                let failure_reported = match cleanup {
+                    Ok(Some(notice)) => {
+                        if let Err(secondary) = control
                             .supervisor
                             .publish_unlaunched_failure_notice(
                                 notice,
                                 control.driver.as_ref(),
                                 &control.ingress,
                             )
-                            .await;
+                            .await
+                        {
+                            let primary = submission
+                                .launch_guard
+                                .take_primary()
+                                .context("Goal audit failure lost its original cause")?;
+                            // The marker means classified + attempted, not
+                            // confirmed publication. Keep the actual cause.
+                            return Err(anyhow::Error::new(GoalLifecycleSecondaryError {
+                                primary,
+                                secondary,
+                            })
+                            .context(GoalLaunchFailureReported));
+                        }
+                        true
                     }
-                }
-                submission.launch_guard.settled();
-                let error = error.context("persist Goal control transition audit");
+                    Ok(None) => false,
+                    Err(secondary) => {
+                        let primary = submission
+                            .launch_guard
+                            .take_primary()
+                            .context("Goal audit failure lost its original cause")?;
+                        return Err(anyhow::Error::new(GoalLifecycleSecondaryError {
+                            primary,
+                            secondary,
+                        }));
+                    }
+                };
+                let primary = submission
+                    .launch_guard
+                    .take_primary()
+                    .context("Goal audit failure lost its original cause")?;
                 return Err(if failure_reported {
-                    error.context(GoalLaunchFailureReported)
+                    primary.context(GoalLaunchFailureReported)
                 } else {
-                    error
+                    primary
                 });
             }
         }

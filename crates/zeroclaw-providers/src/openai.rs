@@ -1,7 +1,9 @@
 use crate::compatible::{MAX_MODELS_RESPONSE_BYTES, read_body_capped};
 use crate::openai_codex::{
     ResponsesStreamApiError, ResponsesStreamState, ResponsesToolSpec, append_utf8_stream_chunk,
-    build_responses_input, convert_tools, first_nonempty, parse_responses_usage, process_sse_chunk,
+    build_responses_input, convert_tools, deserialize_present_responses_status, first_nonempty,
+    observe_rejected_responses_json, parse_responses_usage, process_sse_chunk, responses_api_error,
+    responses_status_error,
 };
 use crate::opencode_session::OPENCODE_SESSION_HEADER;
 use crate::stream_guard::AbortOnDrop;
@@ -22,13 +24,14 @@ use zeroclaw_api::tool::ToolSpec;
 pub(crate) const BASE_URL: &str = "https://api.openai.com/v1";
 
 /// Default endpoint for the OpenAI Responses API.
-const RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
+pub(crate) const RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
 
 pub struct OpenAiModelProvider {
     /// `[providers.models.openai.<alias>]` config-key alias.
     alias: String,
     base_url: String,
     canonical_base_url: &'static str,
+    single_tool_rounds_supported: bool,
     credential: Option<String>,
     max_tokens: Option<u32>,
     timeout_secs: u64,
@@ -53,6 +56,14 @@ struct Message {
 #[derive(Debug, Deserialize)]
 struct ChatResponse {
     choices: Vec<Choice>,
+    #[serde(default)]
+    usage: Option<serde_json::Value>,
+}
+
+impl crate::dispatch::accounting::ObserveRejectedStringWire for ChatResponse {
+    fn observe_rejected_usage(wire: &serde_json::Value) {
+        crate::dispatch::accounting::observe_raw_string_usage(wire.get("usage"), true);
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,6 +105,8 @@ struct NativeChatRequest {
     tools: Option<Vec<NativeToolSpec>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
 }
@@ -239,11 +252,17 @@ pub struct OpenAiBuilder {
     credential: Option<String>,
     base_url: Option<String>,
     canonical_base_url: Option<&'static str>,
+    single_tool_rounds_supported: bool,
     max_tokens: Option<u32>,
     timeout_secs: Option<u64>,
 }
 
 impl OpenAiBuilder {
+    pub(crate) fn single_tool_rounds_supported(mut self, supported: bool) -> Self {
+        self.single_tool_rounds_supported = supported;
+        self
+    }
+
     /// Explicit API credential. Whitespace-only inputs collapse to
     /// `None`.
     pub fn credential(mut self, credential: Option<&str>) -> Self {
@@ -286,6 +305,7 @@ impl OpenAiBuilder {
             alias: self.alias,
             base_url: self.base_url.unwrap_or_else(|| BASE_URL.to_string()),
             canonical_base_url: self.canonical_base_url.unwrap_or(BASE_URL),
+            single_tool_rounds_supported: self.single_tool_rounds_supported,
             credential: self.credential,
             max_tokens: self.max_tokens,
             timeout_secs: self.timeout_secs.unwrap_or(120),
@@ -302,6 +322,7 @@ impl OpenAiModelProvider {
             credential: None,
             base_url: None,
             canonical_base_url: None,
+            single_tool_rounds_supported: false,
             max_tokens: None,
             timeout_secs: None,
         }
@@ -465,6 +486,10 @@ impl OpenAiModelProvider {
 
 #[async_trait]
 impl ModelProvider for OpenAiModelProvider {
+    fn supports_single_tool_rounds(&self, _model: &str) -> bool {
+        self.single_tool_rounds_supported
+    }
+
     // ── ModelProvider-family defaults ──
     fn default_base_url(&self) -> Option<&str> {
         Some(self.canonical_base_url)
@@ -521,10 +546,13 @@ impl ModelProvider for OpenAiModelProvider {
             .await?;
 
         if !response.status().is_success() {
-            return Err(super::api_error("OpenAI", response).await);
+            return Err(super::string_wire_api_error::<ChatResponse>("OpenAI", response).await);
         }
 
-        let chat_response: ChatResponse = response.json().await?;
+        let crate::dispatch::accounting::StringWireResponse(chat_response) = response
+            .json::<crate::dispatch::accounting::StringWireResponse<ChatResponse>>()
+            .await?;
+        crate::dispatch::accounting::observe_raw_string_usage(chat_response.usage.as_ref(), true);
 
         chat_response
             .choices
@@ -549,6 +577,22 @@ impl ModelProvider for OpenAiModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
+        self.chat_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+        .await
+    }
+
+    async fn chat_with_tool_round_policy(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> anyhow::Result<ProviderChatResponse> {
         let credential = self.credential.as_ref().ok_or_else(|| {
             ::zeroclaw_log::record!(
                 ERROR,
@@ -572,6 +616,10 @@ impl ModelProvider for OpenAiModelProvider {
             tool_choice: tools
                 .as_ref()
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
+            parallel_tool_calls: (tools_count > 0
+                && policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
+                && self.supports_single_tool_rounds(model))
+            .then_some(false),
             tools,
             max_tokens: self.max_tokens,
         };
@@ -676,6 +724,7 @@ impl ModelProvider for OpenAiModelProvider {
                 .as_ref()
                 .and_then(|t| (!t.is_empty()).then(|| "auto".to_string())),
             tools: native_tools,
+            parallel_tool_calls: None,
             max_tokens: self.max_tokens,
         };
 
@@ -789,6 +838,42 @@ struct ResponsesApiBody {
     output_text: Option<String>,
     #[serde(default)]
     usage: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_present_responses_status")]
+    status: Option<serde_json::Value>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+    #[serde(default)]
+    incomplete_details: Option<serde_json::Value>,
+}
+
+/// A valid terminal failure is a response outcome, not a JSON decode error.
+struct StringResponsesApiBody(Result<ResponsesApiBody, ResponsesStreamApiError>);
+
+impl<'de> Deserialize<'de> for StringResponsesApiBody {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if !crate::dispatch::accounting::string_usage_observation_enabled() {
+            return ResponsesApiBody::deserialize(deserializer).map(|body| Self(Ok(body)));
+        }
+        let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
+        match serde_json::from_str::<ResponsesApiBody>(raw.get()) {
+            Ok(body) => {
+                crate::dispatch::accounting::observe_responses_string_usage(body.usage.as_ref());
+                if let Some(error) = responses_status_error(
+                    body.status.as_ref(),
+                    body.error.as_ref(),
+                    body.incomplete_details.as_ref(),
+                ) {
+                    Ok(Self(Err(error)))
+                } else {
+                    Ok(Self(Ok(body)))
+                }
+            }
+            Err(decode_error) => match observe_rejected_responses_json(raw.get()) {
+                Some(terminal) => Ok(Self(Err(terminal))),
+                None => Err(serde::de::Error::custom(decode_error)),
+            },
+        }
+    }
 }
 
 fn extract_responses_api_text(body: &ResponsesApiBody) -> Option<String> {
@@ -911,11 +996,16 @@ pub(crate) async fn run_responses_sse(
             None => break,
         }
 
-        while let Some(idx) = chunk_buf.find("\n\n") {
-            let chunk_str = chunk_buf[..idx].to_string();
-            chunk_buf = chunk_buf[idx + 2..].to_string();
+        // Cursor-based SSE framing: scan all complete records in `chunk_buf`
+        // without shifting on each event, then compact once per read.
+        let mut cursor = 0;
+        let mut stop_stream = false;
+        while let Some(rel_idx) = chunk_buf[cursor..].find("\n\n") {
+            let end = cursor + rel_idx;
+            let chunk_str = &chunk_buf[cursor..end];
+            cursor = end + 2;
 
-            match process_sse_chunk(&chunk_str, &mut state) {
+            match process_sse_chunk(chunk_str, &mut state) {
                 Ok(events) => {
                     for event in events {
                         if let StreamEvent::TextDelta(ref chunk) = event {
@@ -934,7 +1024,8 @@ pub(crate) async fn run_responses_sse(
                         }
                     }
                     if state.saw_completion {
-                        break 'stream;
+                        stop_stream = true;
+                        break;
                     }
                 }
                 Err(err) => {
@@ -946,6 +1037,12 @@ pub(crate) async fn run_responses_sse(
                     }
                 }
             }
+        }
+        if cursor > 0 {
+            chunk_buf.drain(..cursor);
+        }
+        if stop_stream {
+            break 'stream;
         }
     }
 
@@ -980,6 +1077,7 @@ pub(crate) async fn run_responses_sse(
 pub struct OpenAiResponsesModelProvider {
     alias: String,
     responses_url: String,
+    single_tool_rounds_supported: bool,
     credential: Option<String>,
     max_tokens: Option<u32>,
     reasoning_effort: Option<String>,
@@ -1007,6 +1105,7 @@ pub struct OpenAiResponsesModelProvider {
 pub struct OpenAiResponsesBuilder {
     alias: String,
     api_url: Option<String>,
+    single_tool_rounds_supported: bool,
     credential: Option<String>,
     max_tokens: Option<u32>,
     reasoning_effort: Option<String>,
@@ -1015,6 +1114,11 @@ pub struct OpenAiResponsesBuilder {
 }
 
 impl OpenAiResponsesBuilder {
+    pub(crate) fn single_tool_rounds_supported(mut self, supported: bool) -> Self {
+        self.single_tool_rounds_supported = supported;
+        self
+    }
+
     /// Override the API endpoint. The `/responses` suffix is appended
     /// automatically if the input does not already end in it.
     pub fn api_url(mut self, api_url: &str) -> Self {
@@ -1079,6 +1183,7 @@ impl OpenAiResponsesBuilder {
         OpenAiResponsesModelProvider {
             alias: self.alias,
             responses_url,
+            single_tool_rounds_supported: self.single_tool_rounds_supported,
             credential: self.credential,
             max_tokens: self.max_tokens,
             reasoning_effort: self.reasoning_effort,
@@ -1095,6 +1200,7 @@ impl OpenAiResponsesModelProvider {
         OpenAiResponsesBuilder {
             alias: alias.to_string(),
             api_url: None,
+            single_tool_rounds_supported: false,
             credential: None,
             max_tokens: None,
             reasoning_effort: None,
@@ -1247,10 +1353,14 @@ impl OpenAiResponsesModelProvider {
 
 #[async_trait]
 impl ModelProvider for OpenAiResponsesModelProvider {
+    fn supports_single_tool_rounds(&self, _model: &str) -> bool {
+        self.single_tool_rounds_supported
+    }
+
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
             native_tool_calling: true,
-            vision: false,
+            vision: true,
             prompt_caching: false,
             extended_thinking: false,
         }
@@ -1321,12 +1431,8 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             messages.push(ChatMessage::system(sys));
         }
         messages.push(ChatMessage::user(message));
-        let (instructions, input) = build_responses_input(&messages);
-        let instructions = if instructions.is_empty() {
-            None
-        } else {
-            Some(instructions)
-        };
+        let (instructions, input) = build_responses_input(&messages, model);
+        let instructions = instructions.filter(|text| !text.is_empty());
         let req = self.build_request(instructions, input, None, model, temperature, false);
         let response = self
             .apply_opencode_session_header(
@@ -1338,9 +1444,12 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             .send()
             .await?;
         if !response.status().is_success() {
-            return Err(super::api_error("OpenAI", response).await);
+            return Err(responses_api_error("OpenAI", response).await);
         }
-        let body: ResponsesApiBody = response.json().await?;
+        let StringResponsesApiBody(body) = response.json().await?;
+        let body = body.inspect_err(|_| {
+            crate::dispatch::accounting::finish_current_string_attempt_after_completed_response();
+        })?;
         extract_responses_api_text(&body)
             .ok_or_else(|| anyhow::Error::msg("No response from OpenAI"))
     }
@@ -1351,18 +1460,36 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ProviderChatResponse> {
+        self.chat_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+        .await
+    }
+
+    async fn chat_with_tool_round_policy(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> anyhow::Result<ProviderChatResponse> {
         let credential = self.credential.as_ref().ok_or_else(|| {
             anyhow::Error::msg("OpenAI API key not set. Set OPENAI_API_KEY or edit config.toml.")
         })?;
-        let (instructions, input) = build_responses_input(request.messages);
-        let instructions = if instructions.is_empty() {
-            None
-        } else {
-            Some(instructions)
-        };
+        let (instructions, input) = build_responses_input(request.messages, model);
+        let instructions = instructions.filter(|text| !text.is_empty());
         let tools = convert_tools(request.tools);
         let tools_count = tools.as_ref().map_or(0, Vec::len);
-        let req = self.build_request(instructions, input, tools, model, temperature, false);
+        let mut req = self.build_request(instructions, input, tools, model, temperature, false);
+        if tools_count > 0
+            && policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
+            && self.supports_single_tool_rounds(model)
+        {
+            req.parallel_tool_calls = Some(false);
+        }
         if ::zeroclaw_log::debug_enabled() {
             ::zeroclaw_log::record!(
                 DEBUG,
@@ -1408,6 +1535,23 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        self.stream_chat_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            options,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+    }
+
+    fn stream_chat_with_tool_round_policy(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        options: StreamOptions,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
         if !options.enabled {
             return stream::once(async { Ok(StreamEvent::Final) }).boxed();
         }
@@ -1420,6 +1564,8 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             }
         };
 
+        let single_tool_rounds = policy == zeroclaw_api::model_provider::ToolRoundPolicy::Single
+            && self.supports_single_tool_rounds(model);
         let messages_owned = request.messages.to_vec();
         let tools_owned = request.tools.map(<[ToolSpec]>::to_vec);
         let model = model.to_string();
@@ -1436,12 +1582,8 @@ impl ModelProvider for OpenAiResponsesModelProvider {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
         let handle = ::zeroclaw_spawn::spawn!(async move {
-            let (instructions, input) = build_responses_input(&messages_owned);
-            let instructions = if instructions.is_empty() {
-                None
-            } else {
-                Some(instructions)
-            };
+            let (instructions, input) = build_responses_input(&messages_owned, &model);
+            let instructions = instructions.filter(|text| !text.is_empty());
             let tools = convert_tools(tools_owned.as_deref());
             let tools_count = tools.as_ref().map_or(0, Vec::len);
             let has_tools = has_responses_tools(tools.as_deref());
@@ -1457,7 +1599,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
                 stream: true,
                 tools,
                 tool_choice: has_tools.then(|| "auto".to_string()),
-                parallel_tool_calls: has_tools.then_some(true),
+                parallel_tool_calls: has_tools.then_some(!single_tool_rounds),
                 temperature,
                 max_output_tokens: max_tokens,
                 reasoning,
@@ -1514,8 +1656,860 @@ impl ::zeroclaw_api::attribution::Attributable for OpenAiResponsesModelProvider 
 }
 
 #[cfg(test)]
+mod tool_round_policy_tests {
+    use super::*;
+    use crate::ProviderDispatch;
+    use crate::traits::ToolRoundPolicy;
+    use axum::{Json, Router, routing::post};
+    use std::sync::{Arc, Mutex};
+
+    struct ModelPolicyCapture {
+        calls: Arc<Mutex<Vec<(String, ToolRoundPolicy)>>>,
+        fail_once: std::sync::atomic::AtomicBool,
+        streaming: bool,
+    }
+
+    impl zeroclaw_api::attribution::Attributable for ModelPolicyCapture {
+        fn role(&self) -> zeroclaw_api::attribution::Role {
+            zeroclaw_api::attribution::Role::Provider(
+                zeroclaw_api::attribution::ProviderKind::Model(
+                    zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+        fn alias(&self) -> &str {
+            "policy-capture"
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for ModelPolicyCapture {
+        fn supports_single_tool_rounds(&self, model: &str) -> bool {
+            model == "supported-model"
+        }
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+        fn supports_streaming(&self) -> bool {
+            self.streaming
+        }
+        fn supports_streaming_tool_events(&self) -> bool {
+            self.streaming
+        }
+        async fn chat_with_system(
+            &self,
+            _system: Option<&str>,
+            _message: &str,
+            _model: &str,
+            _temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            unreachable!()
+        }
+        async fn chat_with_tool_round_policy(
+            &self,
+            _request: ProviderChatRequest<'_>,
+            model: &str,
+            _temperature: Option<f64>,
+            policy: ToolRoundPolicy,
+        ) -> anyhow::Result<ProviderChatResponse> {
+            self.calls.lock().unwrap().push((model.into(), policy));
+            if self
+                .fail_once
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                anyhow::bail!("503 temporarily unavailable");
+            }
+            Ok(ProviderChatResponse {
+                text: Some("ok".into()),
+                tool_calls: vec![],
+                usage: None,
+                reasoning_content: None,
+            })
+        }
+        fn stream_chat_with_tool_round_policy(
+            &self,
+            _request: ProviderChatRequest<'_>,
+            model: &str,
+            _temperature: Option<f64>,
+            _options: StreamOptions,
+            policy: ToolRoundPolicy,
+        ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+            self.calls.lock().unwrap().push((model.into(), policy));
+            stream::iter([
+                Ok(StreamEvent::TextDelta(StreamChunk::delta("ok"))),
+                Ok(StreamEvent::Final),
+            ])
+            .boxed()
+        }
+    }
+
+    fn model_capture(
+        calls: &Arc<Mutex<Vec<(String, ToolRoundPolicy)>>>,
+        fail_once: bool,
+        streaming: bool,
+    ) -> Box<dyn ModelProvider> {
+        Box::new(ModelPolicyCapture {
+            calls: Arc::clone(calls),
+            fail_once: std::sync::atomic::AtomicBool::new(fail_once),
+            streaming,
+        })
+    }
+
+    #[tokio::test]
+    async fn model_routes_retries_and_reachable_fallbacks_preserve_tool_round_policy() {
+        use crate::reliable::{ReliableModelProvider, ReliableModelProviderEntry};
+        use crate::router::{Route, RouterModelProvider};
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let messages = [ChatMessage::user("go")];
+        let request = ProviderChatRequest {
+            messages: &messages,
+            tools: None,
+            thinking: None,
+        };
+        for (streaming, retries) in [(false, 0), (false, 1), (true, 0)] {
+            let reliable = ReliableModelProvider::new_with_entries(
+                "reliable",
+                vec![
+                    ReliableModelProviderEntry::new_pinned(
+                        "primary",
+                        "custom.primary",
+                        "primary",
+                        "supported-model",
+                        model_capture(&calls, false, streaming),
+                    ),
+                    ReliableModelProviderEntry::new_pinned(
+                        "fallback",
+                        "custom.fallback",
+                        "fallback",
+                        "unsupported-model",
+                        model_capture(&calls, false, streaming),
+                    ),
+                ],
+                0,
+                1,
+            );
+            assert!(!reliable.supports_single_tool_rounds("supported-model"));
+            let reliable = ReliableModelProvider::new(
+                "reliable",
+                vec![
+                    (
+                        "custom.primary".into(),
+                        model_capture(&calls, !streaming, streaming),
+                    ),
+                    (
+                        "custom.fallback".into(),
+                        model_capture(&calls, false, streaming),
+                    ),
+                ],
+                retries,
+                1,
+            );
+            assert!(reliable.supports_single_tool_rounds("supported-model"));
+            assert!(!reliable.supports_single_tool_rounds("unsupported-model"));
+            let router = RouterModelProvider::new(
+                "router",
+                vec![("custom.reliable".into(), Box::new(reliable))],
+                vec![(
+                    "single".into(),
+                    Route {
+                        provider_name: "custom.reliable".into(),
+                        model: "supported-model".into(),
+                    },
+                )],
+                "unsupported-model".into(),
+            );
+            assert!(!router.supports_single_tool_rounds("unsupported-model"));
+            assert!(router.supports_single_tool_rounds("hint:single"));
+            let dispatch = ProviderDispatch::from_ref(&router);
+            calls.lock().unwrap().clear();
+            if streaming {
+                let mut events = dispatch.stream_chat_with_tool_round_policy(
+                    request,
+                    "hint:single",
+                    None,
+                    StreamOptions::new(true),
+                    ToolRoundPolicy::Single,
+                );
+                while let Some(event) = events.next().await {
+                    event.unwrap();
+                }
+            } else {
+                dispatch
+                    .chat_with_tool_round_policy(
+                        request,
+                        "hint:single",
+                        None,
+                        ToolRoundPolicy::Single,
+                    )
+                    .await
+                    .unwrap();
+            }
+            let recorded = calls.lock().unwrap();
+            assert_eq!(recorded.len(), if streaming { 1 } else { 2 });
+            assert!(
+                recorded
+                    .iter()
+                    .all(|(model, policy)| model == "supported-model"
+                        && *policy == ToolRoundPolicy::Single)
+            );
+        }
+        let reliable = ReliableModelProvider::new(
+            "fallback",
+            vec![("custom.primary".into(), model_capture(&calls, false, false))],
+            0,
+            1,
+        )
+        .with_model_fallbacks(std::collections::HashMap::from([(
+            "supported-model".into(),
+            vec!["unsupported-model".into()],
+        )]));
+        assert!(!reliable.supports_single_tool_rounds("supported-model"));
+    }
+
+    async fn wire_body(
+        wire: u8,
+        streaming: bool,
+        policy: Option<ToolRoundPolicy>,
+        tool_shape: u8,
+    ) -> serde_json::Value {
+        // The proxy tests point the process-wide runtime proxy at a throwaway
+        // server for the OpenAI services; a client built while one of them
+        // runs would send this fixture's request there instead.
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let captured = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&captured);
+        let path = match wire {
+            0 => "/chat/completions",
+            1 => "/responses",
+            _ => "/v1/messages",
+        };
+        let app = Router::new().route(path, post(move |Json(body): Json<serde_json::Value>| {
+            let capture = Arc::clone(&capture);
+            async move {
+                *capture.lock().unwrap() = Some(body);
+                let response = match (wire, streaming) {
+                    (0, _) => r#"{"choices":[{"message":{"content":"ok"}}]}"#.to_string(),
+                    (1, false) => r#"{"output_text":"ok","output":[]}"#.to_string(),
+                    (1, true) => "data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"output_text\":\"ok\"}}\n\n".to_string(),
+                    (_, false) => r#"{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"}"#.to_string(),
+                    (_, true) => concat!(
+                        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n",
+                        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                    ).to_string(),
+                };
+                let content_type = if streaming && wire != 0 { "text/event-stream" } else { "application/json" };
+                ([("content-type", content_type)], response)
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        // The factory denies custom hosts. Opt in this local protocol fixture only.
+        let provider: Box<dyn ModelProvider> = match wire {
+            0 => Box::new(
+                OpenAiModelProvider::builder("fixture")
+                    .base_url(&url)
+                    .credential(Some("test-key"))
+                    .single_tool_rounds_supported(true)
+                    .build(),
+            ),
+            1 => Box::new(
+                OpenAiResponsesModelProvider::builder("fixture")
+                    .api_url(&url)
+                    .credential(Some("test-key"))
+                    .single_tool_rounds_supported(true)
+                    .build(),
+            ),
+            _ => Box::new(
+                crate::anthropic::AnthropicModelProvider::builder("fixture")
+                    .base_url(&url)
+                    .credential(Some("test-key"))
+                    .single_tool_rounds_supported(true)
+                    .build(),
+            ),
+        };
+        let provider = crate::model_pin::ModelPinnedProvider::builder("pinned")
+            .pinned_model("fixture-model")
+            .inner(provider)
+            .build();
+        let provider: Box<dyn ModelProvider> = Box::new(
+            crate::vision_override::VisionOverrideProvider::new(Box::new(provider), true),
+        );
+        let provider: Box<dyn ModelProvider> = if wire == 0 && streaming {
+            Box::new(crate::router::RouterModelProvider::new(
+                "synthetic",
+                vec![("openai.fixture".into(), provider)],
+                vec![],
+                "fixture-model".into(),
+            ))
+        } else {
+            provider
+        };
+        let provider: Arc<dyn ModelProvider> = Arc::from(provider);
+        assert!(provider.supports_single_tool_rounds("ignored"));
+        let dispatch = ProviderDispatch::new(Arc::clone(&provider));
+        let messages = [
+            ChatMessage::user("continue"),
+            ChatMessage::assistant(
+                r#"{"content":"working","tool_calls":[{"id":"call-one","name":"echo","arguments":"{}"}]}"#,
+            ),
+            ChatMessage::tool(
+                r#"{"tool_call_id":"call-one","tool_name":"echo","content":"result-one"}"#,
+            ),
+        ];
+        let tools = if tool_shape == 2 {
+            vec![ToolSpec::new(
+                "echo",
+                "Echo",
+                serde_json::json!({"type": "object"}),
+            )]
+        } else {
+            vec![]
+        };
+        let request = ProviderChatRequest {
+            messages: &messages,
+            tools: (tool_shape != 0).then_some(tools.as_slice()),
+            thinking: None,
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            if streaming {
+                let mut stream = match policy {
+                    Some(policy) => dispatch.stream_chat_with_tool_round_policy(
+                        request,
+                        "ignored",
+                        None,
+                        StreamOptions::new(true),
+                        policy,
+                    ),
+                    None => {
+                        dispatch.stream_chat(request, "ignored", None, StreamOptions::new(true))
+                    }
+                };
+                let mut final_seen = false;
+                while let Some(event) = stream.next().await {
+                    if matches!(event.unwrap(), StreamEvent::Final) {
+                        final_seen = true;
+                        break;
+                    }
+                }
+                assert!(final_seen);
+            } else {
+                match policy {
+                    Some(policy) => dispatch
+                        .chat_with_tool_round_policy(request, "ignored", None, policy)
+                        .await
+                        .unwrap(),
+                    None => dispatch.chat(request, "ignored", None).await.unwrap(),
+                };
+            }
+        })
+        .await
+        .unwrap();
+        server.abort();
+        let body = captured.lock().unwrap().take().unwrap();
+        assert_eq!(body["model"], "fixture-model");
+        body
+    }
+
+    #[tokio::test]
+    async fn goal_openai_string_raw_usage_is_optional_and_lossless() {
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::from(vec![
+            serde_json::json!({"choices":[{"message":{"content":"ok"}}]}),
+            serde_json::json!({"choices":[{"message":{"content":"ok"}}],"usage":null}),
+            serde_json::json!({"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":8}}),
+            serde_json::json!({"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":8,"completion_tokens":"bad"}}),
+            serde_json::json!({"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":8,"completion_tokens":3,"prompt_tokens_details":null}}),
+            serde_json::json!({"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":8,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":null}}}),
+            serde_json::json!({"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":null,"completion_tokens":3}}),
+            serde_json::json!({"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":null,"completion_tokens":null}}),
+            serde_json::json!({"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":8,"completion_tokens":null}}),
+            serde_json::json!({"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":0,"completion_tokens":0}}),
+            serde_json::json!({"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":8,"completion_tokens":"bad"}}),
+        ])));
+        let replies_for_route = Arc::clone(&replies);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(_body): Json<serde_json::Value>| {
+                let replies = Arc::clone(&replies_for_route);
+                async move { Json(replies.lock().unwrap().pop_front().unwrap()) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let provider = OpenAiModelProvider::builder("fixture")
+            .base_url(&url)
+            .credential(Some("test-key"))
+            .build();
+        let dispatch = ProviderDispatch::new(Arc::new(provider));
+        for case in 0..10 {
+            let scope = crate::dispatch::AccountedChatScope::new_with_string_usage();
+            assert_eq!(
+                scope
+                    .scope(dispatch.chat_with_system(None, "hello", "model", None))
+                    .await
+                    .unwrap(),
+                "ok"
+            );
+            let report = scope.take();
+            let outcome = report.attempts()[0].outcome();
+            assert!(match case {
+                0 | 1 => matches!(outcome, crate::dispatch::AttemptUsageOutcome::Missing),
+                2 => matches!(
+                    outcome,
+                    crate::dispatch::AttemptUsageOutcome::Invalid {
+                        reason: crate::dispatch::InvalidUsageReason::MissingOutput,
+                        ..
+                    }
+                ),
+                3 =>
+                    matches!(outcome, crate::dispatch::AttemptUsageOutcome::Invalid { reason: crate::dispatch::InvalidUsageReason::MalformedUsage, observed } if observed.input_tokens == Some(8)),
+                4 | 5 => matches!(outcome, crate::dispatch::AttemptUsageOutcome::Complete(usage)
+                    if usage.input_tokens == Some(8) && usage.output_tokens == Some(3)
+                        && usage.cached_input_tokens.is_none()),
+                6 => matches!(outcome, crate::dispatch::AttemptUsageOutcome::Invalid {
+                    reason: crate::dispatch::InvalidUsageReason::MissingInput, observed
+                } if observed.output_tokens == Some(3)),
+                7 => matches!(outcome, crate::dispatch::AttemptUsageOutcome::Missing),
+                8 => matches!(outcome, crate::dispatch::AttemptUsageOutcome::Invalid {
+                    reason: crate::dispatch::InvalidUsageReason::MissingOutput, observed
+                } if observed.input_tokens == Some(8)),
+                9 => matches!(outcome, crate::dispatch::AttemptUsageOutcome::Complete(usage)
+                    if usage.input_tokens == Some(0) && usage.output_tokens == Some(0)),
+                _ => false,
+            });
+        }
+        let ordinary = crate::dispatch::AccountedChatScope::new();
+        assert_eq!(
+            ordinary
+                .scope(dispatch.chat_with_system(None, "hello", "model", None))
+                .await
+                .unwrap(),
+            "ok"
+        );
+        assert!(matches!(
+            ordinary.take().attempts()[0].outcome(),
+            crate::dispatch::AttemptUsageOutcome::Missing
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn goal_openai_string_null_usage_matches_structured_dispatch() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, InvalidUsageReason};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn signature(
+            outcome: &AttemptUsageOutcome,
+        ) -> (
+            u8,
+            Option<InvalidUsageReason>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+        ) {
+            match outcome {
+                AttemptUsageOutcome::Missing => (0, None, None, None, None),
+                AttemptUsageOutcome::Complete(usage) => (
+                    1,
+                    None,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_input_tokens,
+                ),
+                AttemptUsageOutcome::Invalid { observed, reason } => (
+                    2,
+                    Some(*reason),
+                    observed.input_tokens,
+                    observed.output_tokens,
+                    observed.cached_input_tokens,
+                ),
+                AttemptUsageOutcome::OutcomeUnknown { .. } => panic!("unexpected unknown outcome"),
+            }
+        }
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let usages = [
+            (
+                serde_json::json!({"prompt_tokens":8,"completion_tokens":3,"prompt_tokens_details":null}),
+                (1, None, Some(8), Some(3), None),
+            ),
+            (
+                serde_json::json!({"prompt_tokens":8,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":null}}),
+                (1, None, Some(8), Some(3), None),
+            ),
+            (
+                serde_json::json!({"prompt_tokens":null,"completion_tokens":3}),
+                (
+                    2,
+                    Some(InvalidUsageReason::MissingInput),
+                    None,
+                    Some(3),
+                    None,
+                ),
+            ),
+            (
+                serde_json::json!({"prompt_tokens":null,"completion_tokens":null}),
+                (0, None, None, None, None),
+            ),
+            (serde_json::json!({}), (0, None, None, None, None)),
+            (
+                serde_json::json!({"prompt_tokens":8,"completion_tokens":null}),
+                (
+                    2,
+                    Some(InvalidUsageReason::MissingOutput),
+                    Some(8),
+                    None,
+                    None,
+                ),
+            ),
+            (
+                serde_json::json!({"prompt_tokens":0,"completion_tokens":0}),
+                (1, None, Some(0), Some(0), None),
+            ),
+        ];
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let replies_for_route = Arc::clone(&replies);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let requests_for_route = Arc::clone(&requests);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(_body): Json<serde_json::Value>| {
+                let replies = Arc::clone(&replies_for_route);
+                let requests = Arc::clone(&requests_for_route);
+                async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    Json(replies.lock().unwrap().pop_front().unwrap())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let _server = scopeguard::guard(server, |server| server.abort());
+        let provider = OpenAiModelProvider::builder("fixture")
+            .base_url(&url)
+            .credential(Some("test-key"))
+            .build();
+        let dispatch = ProviderDispatch::new(Arc::new(provider));
+        let messages = [ChatMessage::user("hello")];
+
+        for (case, (usage, expected)) in usages.into_iter().enumerate() {
+            let body = serde_json::json!({"choices":[{"message":{"content":"ok"}}],"usage":usage});
+            replies.lock().unwrap().extend([body.clone(), body]);
+            let string_scope = AccountedChatScope::new_with_string_usage();
+            assert_eq!(
+                string_scope
+                    .scope(dispatch.chat_with_system(None, "hello", "model", None))
+                    .await
+                    .unwrap(),
+                "ok"
+            );
+            let string_report = string_scope.take();
+            let structured_scope = AccountedChatScope::new();
+            structured_scope
+                .scope(dispatch.chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    "model",
+                    None,
+                ))
+                .await
+                .unwrap();
+            let structured_report = structured_scope.take();
+            assert_eq!(string_report.attempts().len(), 1);
+            assert_eq!(structured_report.attempts().len(), 1);
+            assert_eq!(signature(string_report.attempts()[0].outcome()), expected);
+            assert_eq!(
+                signature(string_report.attempts()[0].outcome()),
+                signature(structured_report.attempts()[0].outcome())
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 2 * (case + 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_string_usage_preserves_openai_and_anthropic_wires() {
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        for wire in 0..6 {
+            let captured = Arc::new(Mutex::new(None));
+            let capture = Arc::clone(&captured);
+            let path = match wire {
+                0 | 4 => "/chat/completions",
+                1 | 3 | 5 => "/responses",
+                _ => "/v1/messages",
+            };
+            let app = Router::new().route(path, post(move |Json(body): Json<serde_json::Value>| {
+                let capture = Arc::clone(&capture);
+                async move {
+                    *capture.lock().unwrap() = Some(body);
+                    Json(match wire {
+                        0 => serde_json::json!({"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":8,"completion_tokens":3}}),
+                        1 => serde_json::json!({"output_text":"ok","output":[],"usage":{"input_tokens":8,"output_tokens":3}}),
+                        3 => serde_json::json!({"output_text":"ok","output":[],"usage":{"input_tokens":8,"output_tokens":3,"input_tokens_details":{"cached_tokens":"bad"}}}),
+                        4 => serde_json::json!({"choices":null,"usage":{"prompt_tokens":8,"completion_tokens":3}}),
+                        5 => serde_json::json!({"output":null,"usage":{"input_tokens":8,"output_tokens":3}}),
+                        _ => serde_json::json!({"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":3}}),
+                    })
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = ::zeroclaw_spawn::spawn!(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let provider: Arc<dyn ModelProvider> = match wire {
+                0 | 4 => Arc::new(
+                    OpenAiModelProvider::builder("fixture")
+                        .base_url(&url)
+                        .credential(Some("test-key"))
+                        .build(),
+                ),
+                1 | 3 | 5 => Arc::new(
+                    OpenAiResponsesModelProvider::builder("fixture")
+                        .api_url(&url)
+                        .credential(Some("test-key"))
+                        .build(),
+                ),
+                _ => Arc::new(
+                    crate::anthropic::AnthropicModelProvider::builder("fixture")
+                        .base_url(&url)
+                        .credential(Some("test-key"))
+                        .build(),
+                ),
+            };
+            let dispatch = ProviderDispatch::new(provider);
+            let scope = crate::dispatch::AccountedChatScope::new_with_string_usage();
+            let text = scope
+                .scope(dispatch.chat_with_system(
+                    Some("system"),
+                    "hello",
+                    "fixture-model",
+                    Some(0.4),
+                ))
+                .await;
+            let report = scope.take();
+            server.abort();
+            if wire >= 4 {
+                assert!(text.is_err());
+                assert!(report.accepted_route().is_none());
+            } else {
+                assert_eq!(text.unwrap(), "ok");
+            }
+            match report.attempts()[0].outcome() {
+                crate::dispatch::AttemptUsageOutcome::Complete(usage) if wire < 3 => {
+                    assert_eq!(
+                        (usage.input_tokens, usage.output_tokens),
+                        (Some(8), Some(3))
+                    );
+                }
+                crate::dispatch::AttemptUsageOutcome::OutcomeUnknown {
+                    observed: Some(usage),
+                } if wire >= 4 => {
+                    assert_eq!(
+                        (usage.input_tokens, usage.output_tokens),
+                        (Some(8), Some(3))
+                    );
+                }
+                crate::dispatch::AttemptUsageOutcome::Invalid {
+                    observed,
+                    reason: crate::dispatch::InvalidUsageReason::MalformedUsage,
+                } if wire == 3 => {
+                    assert_eq!(
+                        (observed.input_tokens, observed.output_tokens),
+                        (Some(8), Some(3))
+                    );
+                    assert_eq!(observed.cached_input_tokens, None);
+                }
+                other => panic!("unexpected wire {wire} accounting: {other:?}"),
+            }
+            let body = captured.lock().unwrap().take().unwrap();
+            assert_eq!(body["model"], "fixture-model");
+            assert_eq!(body["temperature"], 0.4);
+            assert!(body.to_string().contains("system"));
+            assert!(body.to_string().contains("hello"));
+            if wire == 2 {
+                assert!(body.get("thinking").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_tool_round_flags_reach_stream_and_chat_wires_without_changing_defaults() {
+        for wire in 0..3 {
+            for streaming in [false, true] {
+                for tool_shape in 0..3 {
+                    let single =
+                        wire_body(wire, streaming, Some(ToolRoundPolicy::Single), tool_shape).await;
+                    let batch =
+                        wire_body(wire, streaming, Some(ToolRoundPolicy::Batch), tool_shape).await;
+                    let legacy = wire_body(wire, streaming, None, tool_shape).await;
+                    assert_eq!(batch, legacy, "legacy and explicit Batch wire must match");
+                    if tool_shape != 2 {
+                        assert_eq!(single, batch, "tool-less request shape must not change");
+                        assert!(single.get("parallel_tool_calls").is_none());
+                        assert!(single.get("tool_choice").is_none());
+                    } else if wire == 2 {
+                        assert_eq!(single["tool_choice"]["type"], "auto");
+                        assert_eq!(single["tool_choice"]["disable_parallel_tool_use"], true);
+                        assert!(batch.get("tool_choice").is_none());
+                    } else {
+                        assert_eq!(single["parallel_tool_calls"], false);
+                        if wire == 1 {
+                            assert_eq!(batch["parallel_tool_calls"], true);
+                        } else {
+                            assert!(batch.get("parallel_tool_calls").is_none());
+                        }
+                    }
+                    if wire == 2 {
+                        let messages = single["messages"].as_array().unwrap();
+                        assert_eq!(messages[1]["content"][1]["type"], "tool_use");
+                        assert_eq!(messages[1]["content"][1]["id"], "call-one");
+                        assert_eq!(messages[2]["content"][0]["type"], "tool_result");
+                        assert_eq!(messages[2]["content"][0]["tool_use_id"], "call-one");
+                    } else if wire == 0 {
+                        assert_eq!(single["messages"][1]["tool_calls"][0]["id"], "call-one");
+                        assert_eq!(single["messages"][2]["tool_call_id"], "call-one");
+                    } else {
+                        let input = single["input"].as_array().unwrap();
+                        let call = input
+                            .iter()
+                            .find(|item| item["type"] == "function_call")
+                            .unwrap();
+                        let result = input
+                            .iter()
+                            .find(|item| item["type"] == "function_call_output")
+                            .unwrap();
+                        assert_eq!(call["call_id"], "call-one");
+                        assert_eq!(result["call_id"], "call-one");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn goal_string_usage_rejects_unsuccessful_openai_responses_status() {
+        use crate::dispatch::{AccountedChatScope, AttemptUsageOutcome, ProviderDispatch};
+        use axum::{Json, Router, routing::post};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        use serde_json::json;
+
+        for (status, malformed_output, failure_reason) in [
+            (Some(json!("incomplete")), false, Some("output limit")),
+            (Some(json!("failed")), false, Some("provider failed")),
+            (Some(json!("failed")), true, Some("provider failed")),
+            (Some(json!("cancelled")), false, None),
+            (Some(json!("in_progress")), false, None),
+            (Some(json!({"unexpected": true})), false, None),
+            (Some(serde_json::Value::Null), false, None),
+            (Some(json!("completed")), false, None),
+            (None, false, None),
+        ] {
+            let successful = status
+                .as_ref()
+                .is_none_or(|status| status.as_str() == Some("completed"));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let app = Router::new().route("/responses", {
+                let requests = Arc::clone(&requests);
+                post(move || {
+                    let requests = Arc::clone(&requests);
+                    let status = status.clone();
+                    async move {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        let mut response = json!({
+                            "output_text": "response text",
+                            "output": if malformed_output { serde_json::Value::Null } else { json!([]) },
+                            "usage": {"input_tokens": 8, "output_tokens": 3}
+                        });
+                        if let Some(status) = status {
+                            if status == "incomplete" {
+                                response["incomplete_details"] = json!({"reason": failure_reason});
+                            } else if let Some(reason) = failure_reason {
+                                response["error"] = json!({"message": reason});
+                            }
+                            response["status"] = status;
+                        }
+                        Json(response)
+                    }
+                })
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = ::zeroclaw_spawn::spawn!(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let provider = OpenAiResponsesModelProvider::builder("fixture")
+                .api_url(&url)
+                .credential(Some("test-key"))
+                .build();
+            let dispatch = ProviderDispatch::from_ref(&provider);
+            let scope = AccountedChatScope::new_with_string_usage();
+            let result = scope
+                .scope(dispatch.chat_with_system(None, "hello", "fixture-model", None))
+                .await;
+            if successful {
+                assert_eq!(result.unwrap(), "response text");
+                scope.mark_logical_success();
+            } else {
+                let error = result.unwrap_err();
+                let terminal = error.downcast_ref::<ResponsesStreamApiError>().unwrap();
+                assert_eq!(
+                    terminal.0,
+                    failure_reason.unwrap_or("response did not complete")
+                );
+            }
+            let report = scope.take();
+            assert_eq!(report.accepted_route().is_some(), successful);
+            assert_eq!(report.rejected_attempts().len(), usize::from(!successful));
+            let [attempt] = report.attempts() else {
+                panic!("expected one physical attempt");
+            };
+            assert!(matches!(
+                attempt.outcome(),
+                AttemptUsageOutcome::Complete(usage)
+                    if (usage.input_tokens, usage.output_tokens) == (Some(8), Some(3))
+            ));
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            let ordinary = provider
+                .chat_with_system(None, "hello", "fixture-model", None)
+                .await;
+            if malformed_output {
+                assert!(
+                    ordinary
+                        .unwrap_err()
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(reqwest::Error::is_decode)
+                );
+            } else {
+                assert_eq!(ordinary.unwrap(), "response text");
+            }
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+            server.abort();
+        }
+    }
 
     #[tokio::test]
     async fn responses_model_listing_parses_normal_body() {
@@ -1768,6 +2762,184 @@ mod tests {
         }
         assert_eq!(text.as_deref(), Some("fallback"));
         assert!(saw_final, "response.completed must emit Final");
+    }
+
+    async fn capture_responses_bodies(
+        stream: bool,
+    ) -> (
+        std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        String,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::http::header;
+        use axum::response::IntoResponse;
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&captured);
+        let app = Router::new().route(
+            "/responses",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    sink.lock().unwrap().push(body);
+                    if stream {
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"output_text\":\"ok\"}}\n\n",
+                        )
+                            .into_response()
+                    } else {
+                        Json(serde_json::json!({"output_text": "ok", "output": []}))
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (captured, format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn responses_api_key_requests_use_developer_prompt_for_gpt62_only() {
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let messages = vec![
+            ChatMessage::system("PROMPT-UNIQUE"),
+            ChatMessage::user("hi"),
+        ];
+        let tools = vec![ToolSpec::new(
+            "shell",
+            "run",
+            serde_json::json!({"type": "object"}),
+        )];
+
+        for stream in [false, true] {
+            let (captured, url, server) = capture_responses_bodies(stream).await;
+            let provider = OpenAiResponsesModelProvider::builder("test")
+                .api_url(&url)
+                .credential(Some("test-key"))
+                .build();
+            for model in ["gpt-6.2-sol", "us.openai.gpt-6.2-astra", "gpt-6.1"] {
+                let request = ProviderChatRequest {
+                    messages: &messages,
+                    tools: Some(&tools),
+                    thinking: None,
+                };
+                if stream {
+                    let mut events =
+                        provider.stream_chat(request, model, None, StreamOptions::new(true));
+                    while let Some(event) = events.next().await {
+                        event.expect("stream event");
+                    }
+                } else {
+                    provider.chat(request, model, None).await.expect("chat");
+                }
+            }
+            server.abort();
+
+            let bodies = captured.lock().unwrap();
+            assert_eq!(bodies.len(), 3);
+            for body in &bodies[..2] {
+                assert!(
+                    body.get("instructions").is_none(),
+                    "stream={stream}: {body}"
+                );
+                let input = body["input"].as_array().unwrap();
+                assert_eq!(input[0]["type"], "message");
+                assert_eq!(input[0]["role"], "developer");
+                assert_eq!(input[0]["content"][0]["type"], "input_text");
+                assert_eq!(input[0]["content"][0]["text"], "PROMPT-UNIQUE");
+                assert_eq!(input[1]["role"], "user");
+                assert_eq!(body.to_string().matches("PROMPT-UNIQUE").count(), 1);
+                assert_eq!(body["tools"][0]["name"], "shell");
+            }
+            assert_eq!(bodies[1]["model"], "us.openai.gpt-6.2-astra");
+            let legacy = &bodies[2];
+            assert_eq!(legacy["instructions"], "PROMPT-UNIQUE");
+            assert_eq!(legacy["input"].as_array().unwrap().len(), 1);
+            assert_eq!(legacy["input"][0]["role"], "user");
+            assert_eq!(legacy["tools"][0]["name"], "shell");
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_api_key_empty_system_keeps_instructions_semantically_valid() {
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let (captured, url, server) = capture_responses_bodies(false).await;
+        let provider = OpenAiResponsesModelProvider::builder("test")
+            .api_url(&url)
+            .credential(Some("test-key"))
+            .build();
+        let messages = vec![ChatMessage::system(""), ChatMessage::user("hi")];
+        for model in ["gpt-6.2-sol", "gpt-6.1"] {
+            provider
+                .chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    model,
+                    None,
+                )
+                .await
+                .expect("chat");
+        }
+        server.abort();
+        let bodies = captured.lock().unwrap();
+        for body in bodies.iter() {
+            assert!(body.get("instructions").is_none(), "{body}");
+        }
+        // No empty developer placeholder for GPT-6.2; only the user turn remains.
+        assert_eq!(bodies[0]["input"].as_array().unwrap().len(), 1);
+        assert_eq!(bodies[0]["input"][0]["role"], "user");
+    }
+
+    #[tokio::test]
+    async fn responses_api_key_missing_system_preserves_default_prompt() {
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let (captured, url, server) = capture_responses_bodies(false).await;
+        let provider = OpenAiResponsesModelProvider::builder("test")
+            .api_url(&url)
+            .credential(Some("test-key"))
+            .build();
+        let messages = [ChatMessage::user("hi")];
+        for model in ["gpt-6.2-sol", "gpt-6.1"] {
+            provider
+                .chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    model,
+                    None,
+                )
+                .await
+                .expect("chat");
+        }
+        server.abort();
+
+        let bodies = captured.lock().unwrap();
+        let [modern, legacy] = bodies.as_slice() else {
+            panic!("expected two requests, got {}", bodies.len());
+        };
+        let fallback = "You are ZeroClaw, a concise and helpful coding assistant.";
+        let user = serde_json::json!({
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]
+        });
+        let developer = serde_json::json!({
+            "type": "message", "role": "developer",
+            "content": [{"type": "input_text", "text": fallback}]
+        });
+        assert!(modern.get("instructions").is_none(), "{modern}");
+        assert_eq!(modern["input"], serde_json::json!([developer, &user]));
+        assert_eq!(legacy["instructions"], fallback);
+        assert_eq!(legacy["input"], serde_json::json!([user]));
     }
 
     #[tokio::test]
@@ -3304,6 +4476,100 @@ mod tests {
         assert!(
             message.contains("raise timeout_secs above 300s"),
             "idle message must name the knob that raises the bound: {message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_completions_does_not_advertise_vision_while_responses_emits_input_image() {
+        use axum::{Json, Router, extract::State, routing::post};
+        use std::sync::{Arc, Mutex};
+
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                "/chat/completions",
+                post(
+                    |State(log): State<Arc<Mutex<Vec<serde_json::Value>>>>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        log.lock().unwrap().push(body);
+                        Json(serde_json::json!({
+                            "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/responses",
+                post(
+                    |State(log): State<Arc<Mutex<Vec<serde_json::Value>>>>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        log.lock().unwrap().push(body);
+                        Json(serde_json::json!({
+                            "output": [{
+                                "type": "message",
+                                "content": [{"type": "output_text", "text": "ok"}]
+                            }]
+                        }))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&captured));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let user_msg = ChatMessage::user("describe [IMAGE:data:image/png;base64,QUJD]");
+
+        // 1. Legacy Chat Completions provider: does NOT advertise vision and serializes content as string.
+        let chat_provider = OpenAiModelProvider::builder("openai.chat")
+            .credential(Some("sk-test"))
+            .base_url(&format!("http://{addr}"))
+            .build();
+        assert!(!chat_provider.capabilities().vision);
+        let _ = chat_provider
+            .chat_with_history(std::slice::from_ref(&user_msg), "gpt-4o", None)
+            .await
+            .unwrap();
+
+        // 2. Responses provider: advertises vision AND emits an `input_image` content part.
+        let responses_provider = OpenAiResponsesModelProvider::builder("openai.responses")
+            .credential(Some("sk-test"))
+            .api_url(&format!("http://{addr}/responses"))
+            .build();
+        assert!(responses_provider.capabilities().vision);
+        let req = crate::traits::ChatRequest {
+            messages: std::slice::from_ref(&user_msg),
+            tools: None,
+            thinking: None,
+        };
+        let _ = responses_provider.chat(req, "gpt-4o", None).await.unwrap();
+
+        server.abort();
+
+        let payloads = captured.lock().unwrap();
+        assert_eq!(payloads.len(), 2);
+
+        // Chat Completions sends user content as a plain string (not image_url parts).
+        let chat_user_content = &payloads[0]["messages"][0]["content"];
+        assert!(
+            chat_user_content.is_string(),
+            "Chat Completions payload should remain string content: {chat_user_content}"
+        );
+
+        // Responses wire emits an `input_image` block carrying the data URI.
+        let responses_content = payloads[1]["input"][0]["content"]
+            .as_array()
+            .expect("Responses input message content must be an array of parts");
+        assert!(
+            responses_content.iter().any(|part| {
+                part.get("type").and_then(|v| v.as_str()) == Some("input_image")
+                    && part.get("image_url").and_then(|v| v.as_str())
+                        == Some("data:image/png;base64,QUJD")
+            }),
+            "Responses payload must include an input_image part: {responses_content:?}"
         );
     }
 }
