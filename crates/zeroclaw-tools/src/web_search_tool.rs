@@ -3079,7 +3079,10 @@ mod tests {
             .execute(json!({"query":"synthetic"}))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("reload"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            get_required_tool_string("tool-web-search-tool-error-codex-reload")
+        );
         let rebuilt = build(&config);
         let after = rebuilt.with_codex_settings(|s| Ok(s.clone())).unwrap();
         assert_eq!(after.profile.as_deref(), Some("c"));

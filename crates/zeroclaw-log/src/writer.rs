@@ -679,31 +679,43 @@ pub fn record_event(event: LogEvent) {
 /// prepared before a handoff keeps its metadata, never its old-policy payload.
 /// Pin the destinations and enqueue persistence there; run no sink callbacks
 /// under the handoff lock (callbacks can themselves log or initiate reload).
-pub(crate) fn record_tool_event(mut event: LogEvent, payload: ToolLogPayload) {
-    let (value, observer, exporter, hook) = {
+pub(crate) fn record_tool_event(event: LogEvent, payload: ToolLogPayload) {
+    let Some(metadata) = serialize_event(&event) else {
+        return;
+    };
+    // Full capture is unbounded. Build both alternatives outside the common
+    // producer lock, including the broadcast copy; never clone, serialize or
+    // drop a superseded payload while another producer is waiting for admission.
+    let captured = payload.0.and_then(|prepared| {
+        let mut rich = event.clone();
+        rich.attributes
+            .as_object_mut()?
+            .extend(prepared.fields.clone());
+        let disk = serialize_event(&rich)?;
+        Some((prepared.writer.clone(), rich, disk.clone(), disk))
+    });
+    let metadata_frame = metadata.clone();
+    let (chosen, frame, observer, exporter, hook) = {
         let mut handoff = handoff_buffer().lock();
-        if handoff.is_none()
-            && let Some(prepared) = payload.0
-            && let Some(state) = current_state()
-            && prepared.writer.ptr_eq(&Arc::downgrade(&state))
-            && let Some(attrs) = event.attributes.as_object_mut()
-        {
-            attrs.extend(prepared.fields.clone());
-        }
-        let Some(value) = serialize_event(&event) else {
-            return;
+        let eligible = handoff.is_none()
+            && captured.as_ref().is_some_and(|(origin, ..)| {
+                current_state().is_some_and(|state| origin.ptr_eq(&Arc::downgrade(&state)))
+            });
+        let (chosen, frame, disk) = match captured {
+            Some((_, ref rich, ref frame, disk)) if eligible => (rich, frame, disk),
+            _ => (&event, &metadata_frame, metadata),
         };
         let observer = observer_bridge::current();
         let exporter = crate::export_bridge::current();
         let hook = current_broadcast_hook();
-        persist_or_buffer(&mut handoff, value.clone());
-        (value, observer, exporter, hook)
+        persist_or_buffer(&mut handoff, disk);
+        (chosen, frame, observer, exporter, hook)
     };
-    observer_bridge::forward_to(&event, observer);
+    observer_bridge::forward_to(chosen, observer);
     if let Some(exporter) = exporter {
-        exporter.emit(&event);
+        exporter.emit(chosen);
     }
-    broadcast_event(&event, &value, hook);
+    broadcast_event(chosen, frame, hook);
 }
 
 fn serialize_event(event: &LogEvent) -> Option<Value> {
@@ -1678,7 +1690,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let subscriber = tracing_subscriber::registry().with(crate::LogCaptureLayer);
         let _dispatch = tracing::subscriber::set_default(subscriber);
-        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        let (tx, mut rx) = tokio::sync::broadcast::channel(1024);
         crate::broadcast::set_broadcast_hook(tx);
         for (id, replacement) in [
             ("same", None),
@@ -1714,8 +1726,17 @@ mod tests {
             );
             flush_for_test().unwrap();
             let disk = fs::read_to_string(&cfg.log_persistence_path).unwrap();
-            let persisted: Value = serde_json::from_str(disk.trim()).unwrap();
-            let frame = rx.try_recv().unwrap();
+            let matches_call = |v: &Value| v["attributes"]["tool_call_id"] == id;
+            let mut persisted = disk
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(matches_call);
+            let persisted_record = persisted.next().expect("persisted tool event");
+            assert!(persisted.next().is_none());
+            let mut frames = std::iter::from_fn(|| rx.try_recv().ok()).filter(matches_call);
+            let frame = frames.next().expect("broadcast tool event");
+            assert!(frames.next().is_none());
+            let persisted = persisted_record;
             assert_eq!(frame["id"], persisted["id"]);
             for record in [&frame, &persisted] {
                 assert_eq!(record["attributes"]["tool_call_id"], id);
