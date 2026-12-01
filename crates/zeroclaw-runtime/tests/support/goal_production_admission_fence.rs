@@ -84,7 +84,6 @@ fn goal_config() -> Config {
                 model: Some("synthetic-goal-model".to_owned()),
                 ..Default::default()
             },
-            ..Default::default()
         },
     );
     config.validate_goal_config().unwrap();
