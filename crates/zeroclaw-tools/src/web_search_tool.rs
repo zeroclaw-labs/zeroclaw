@@ -260,7 +260,12 @@ pub struct WebSearchTool {
 }
 
 enum CodexConfig {
-    Live(zeroclaw_config::live::LiveConfigHandle),
+    Live {
+        handle: zeroclaw_config::live::LiveConfigHandle,
+        // Registration grants this particular tool permission to bill only this profile.
+        // The live config can revoke that permission; it cannot extend it to a new account.
+        registered_profile: Option<String>,
+    },
     Fixed(CodexSearchSettings),
 }
 
@@ -451,7 +456,10 @@ impl WebSearchTool {
                 self.config_path = std::path::absolute(&self.config_path).unwrap_or_default();
             }
             self.codex_config = Some(match live {
-                Some(handle) => CodexConfig::Live(handle),
+                Some(handle) => CodexConfig::Live {
+                    handle,
+                    registered_profile: config.codex_auth_profile.clone(),
+                },
                 None => CodexConfig::Fixed(config.into()),
             });
         }
@@ -464,7 +472,10 @@ impl WebSearchTool {
         apply: impl FnOnce(&CodexSearchSettings) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         match &self.codex_config {
-            Some(CodexConfig::Live(handle)) => {
+            Some(CodexConfig::Live {
+                handle,
+                registered_profile,
+            }) => {
                 let current = handle.read();
                 let config = &current.web_search;
                 anyhow::ensure!(
@@ -473,6 +484,11 @@ impl WebSearchTool {
                             == WebSearchProviderRoute::Codex,
                     "{}",
                     get_required_tool_string("tool-web-search-tool-error-codex-revoked")
+                );
+                anyhow::ensure!(
+                    &config.codex_auth_profile == registered_profile,
+                    "{}",
+                    get_required_tool_string("tool-web-search-tool-error-codex-reload")
                 );
                 apply(&config.into())
             }
@@ -566,7 +582,17 @@ impl WebSearchTool {
                 selection.timeout,
                 || self.admit_codex_dispatch(&selection, reservation),
             )
-            .await?;
+            .await
+            .map_err(|err| {
+                use zeroclaw_providers::openai_codex::search::SearchCredentialError as Reason;
+                let key = match err.downcast_ref::<Reason>() {
+                    Some(Reason::Expired) => "tool-web-search-tool-error-codex-expired",
+                    Some(Reason::Reauthenticate) => "tool-web-search-tool-error-codex-reauth",
+                    Some(Reason::External) => "tool-web-search-tool-error-codex-external",
+                    None => return err,
+                };
+                anyhow::Error::msg(get_required_tool_string(key))
+            })?;
         Ok(ToolResult::ok(serde_json::to_string(&result)?))
     }
 
@@ -3021,6 +3047,53 @@ mod tests {
         assert!(denied.error.unwrap().contains("Rate limit exceeded"));
     }
 
+    #[tokio::test]
+    async fn retained_codex_search_cannot_charge_either_profile_until_rebuilt() {
+        use zeroclaw_config::{live::LiveConfig, schema::Config};
+        let mut config = Config::default();
+        config.web_search.enabled = true;
+        config.web_search.search_provider = "codex".into();
+        config.web_search.codex_auth_profile = Some("b".into());
+        config.web_search.codex_model = Some("test".into());
+        let live = LiveConfig::new(config.clone());
+        let build = |cfg: &Config| {
+            WebSearchTool::new("codex".into(), None, None, 1, 1)
+                .with_codex_config(&cfg.web_search, Some(live.handle()))
+        };
+        let retained = build(&config);
+        let before = retained.with_codex_settings(|s| Ok(s.clone())).unwrap();
+        let budget = SecurityPolicy {
+            max_actions_per_hour: 1,
+            ..Default::default()
+        };
+        config.web_search.codex_auth_profile = Some("c".into());
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        // Already prepared B and a fresh lookup through the retained tool both fail locally.
+        assert!(
+            retained
+                .admit_codex_dispatch(&before, budget.reserve_action().unwrap())
+                .is_err()
+        );
+        let err = retained
+            .execute(json!({"query":"synthetic"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("reload"), "{err}");
+        let rebuilt = build(&config);
+        let after = rebuilt.with_codex_settings(|s| Ok(s.clone())).unwrap();
+        assert_eq!(after.profile.as_deref(), Some("c"));
+        assert!(
+            rebuilt
+                .admit_codex_dispatch(&before, budget.reserve_action().unwrap())
+                .is_err()
+        );
+        rebuilt
+            .admit_codex_dispatch(&after, budget.reserve_action().unwrap())
+            .unwrap();
+        assert!(budget.reserve_action().is_none());
+    }
+
     #[test]
     fn retained_codex_search_uses_published_selection_and_honors_revocation() {
         use zeroclaw_config::{live::LiveConfig, schema::Config};
@@ -3042,13 +3115,12 @@ mod tests {
         };
         let original = settings().unwrap();
         config.web_search.codex_model = Some("second".into());
-        config.web_search.codex_auth_profile = Some("two".into());
         live.publish(live.next_revision().unwrap(), config.clone())
             .unwrap();
         assert!(admit(&original).is_err());
         let rotated = settings().unwrap();
         assert_eq!(rotated.model.as_deref(), Some("second"));
-        assert_eq!(rotated.profile.as_deref(), Some("two"));
+        assert_eq!(rotated.profile.as_deref(), Some("one"));
 
         // Changing just the limits also invalidates an already prepared request.
         config.web_search.timeout_secs = 93;

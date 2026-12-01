@@ -249,6 +249,10 @@ tool-tool-search = Fetch full schema definitions for deferred MCP tools so they 
 tool-web-fetch = Fetch a web page and return its content as clean plain text. HTML pages are automatically converted to readable text. JSON and plain text responses are returned as-is. Only GET requests; follows redirects. Security: allowlist-only domains, no local/private hosts.
 
 tool-web-search-tool = Search the web for information. Returns search results, or a cited answer and source URLs with the Codex backend. Use this to find current information, news, or research topics.
+tool-web-search-tool-error-codex-reload = The Codex billing profile changed. Reload before searching; no request was sent.
+tool-web-search-tool-error-codex-external = Codex search cannot use a 1Password access-token reference. Select a profile with a locally stored OAuth access token.
+tool-web-search-tool-error-codex-expired = The research token expired. Run `zeroclaw auth refresh --model-provider openai-codex --profile PROFILE` with the configured profile. If refresh does not renew it, sign in again with `zeroclaw auth login --model-provider openai-codex --profile NAME`. For login use the short name without the `openai-codex:` prefix. Login activates that profile; restore your chat profile with `zeroclaw auth use` if needed.
+tool-web-search-tool-error-codex-reauth = The research access token expired before its stored expiry. Sign in again with `zeroclaw auth login --model-provider openai-codex --profile NAME`. Use the short name without the `openai-codex:` prefix. Login activates that profile; restore your chat profile with `zeroclaw auth use` if needed.
 tool-web-search-tool-error-codex-changed = Codex search settings changed before dispatch; no request was sent.
 tool-web-search-tool-error-codex-revoked = Codex search is no longer enabled
 tool-web-search-tool-error-codex-model = Codex search requires [web_search] codex_model
