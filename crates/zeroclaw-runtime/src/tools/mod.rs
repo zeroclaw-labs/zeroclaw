@@ -1922,7 +1922,7 @@ pub(crate) fn plugin_host_services_with_wake(
     host: Arc<zeroclaw_plugins::host::PluginHost>,
     config: Arc<Config>,
     live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
-    execution_capability: Option<AgentExecutionCapability>,
+    execution_capability: Option<crate::AgentExecutionCapability>,
 ) -> (
     zeroclaw_plugins::services::PluginHostServices,
     crate::composition::CapabilitySlot,
@@ -6319,28 +6319,18 @@ permissions = ["http_client"]
             Arc::from(zeroclaw_config::platform::create_runtime(&cfg.runtime).unwrap());
         assert!(!runtime.has_shell_access());
 
-        let tools = all_tools_with_runtime(
-            Arc::new(cfg.clone()),
-            &security,
+        cfg.browser = browser;
+        let registry_config = Arc::new(cfg);
+        let request = crate::composition::ToolRequest {
+            config: &registry_config,
+            agent_alias: "test-agent",
+            security: &security,
+            runtime: &runtime,
+            memory: &mem,
+        };
+        let tools = build_native_registry(
+            crate::composition::NativeRecipeInputs::new(&request, tmp.path()),
             &risk,
-            "test-agent",
-            runtime,
-            mem,
-            None,
-            None,
-            &browser,
-            &zeroclaw_config::schema::HttpRequestConfig::default(),
-            &zeroclaw_config::schema::WebFetchConfig::default(),
-            tmp.path(),
-            &HashMap::new(),
-            None,
-            &cfg,
-            None,
-            false,
-            None,
-            None,
-            None,
-            None,
         )
         .expect("tool registry builds without a shell")
         .tools;
@@ -6361,7 +6351,7 @@ permissions = ["http_client"]
 
         // The standalone default registry follows the same rule.
         let no_shell: Arc<dyn zeroclaw_config::platform::RuntimeAdapter> =
-            Arc::from(zeroclaw_config::platform::create_runtime(&cfg.runtime).unwrap());
+            Arc::from(zeroclaw_config::platform::create_runtime(&registry_config.runtime).unwrap());
         let defaults = default_tools_with_runtime(security.clone(), no_shell);
         let default_names: Vec<&str> = defaults.iter().map(|tool| tool.name()).collect();
         assert!(!default_names.contains(&"shell"), "{default_names:?}");

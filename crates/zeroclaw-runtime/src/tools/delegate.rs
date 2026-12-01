@@ -690,10 +690,12 @@ impl DelegateTool {
         let mut tool = Self::empty(security);
         tool.root_config = Some(config);
         tool.caller_alias = caller_alias.to_owned();
+        let exclude_memory = Self::registry_signals_memory_exclusion(&context.parent_tools);
         tool.parent_tools = OwnedParentTools {
             tools: context.parent_tools,
             origins: Default::default(),
             memory_policies: None,
+            exclude_memory,
         };
         tool.runtime = Some(context.runtime);
         tool.workspace_dir = context.workspace_dir;

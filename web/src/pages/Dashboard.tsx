@@ -308,7 +308,7 @@ function OpenRouterCreditsCard({
           {t("dashboard.openrouter_balance")}
           {credits.provider_alias && (
             <span className="block normal-case tracking-normal break-all">
-              openrouter.{credits.provider_alias}
+              {credits.provider_alias}
             </span>
           )}
         </span>

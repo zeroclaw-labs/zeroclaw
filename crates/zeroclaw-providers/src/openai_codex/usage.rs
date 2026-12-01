@@ -558,7 +558,7 @@ mod tests {
 
     fn config_with(alias: &str, base: ModelProviderConfig) -> Config {
         let mut config = Config::default();
-        zeroclaw_config::migration::admit_test_input(&config)
+        config
             .providers
             .models
             .openai
@@ -583,9 +583,9 @@ mod tests {
 
     #[test]
     fn route_resolves_exact_model_keys_independently_of_connection_names() {
-        let mut config = Config::default();
-        config.providers = toml::from_str(
-            r#"
+        let config = Config {
+            providers: toml::from_str(
+                r#"
 [connections."subscription.prod"]
 kind = "openai"
 auth = { mode = "codex" }
@@ -594,8 +594,10 @@ capability = "chat"
 provider = "subscription.prod"
 model = "gpt-5.4"
 "#,
-        )
-        .unwrap();
+            )
+            .unwrap(),
+            ..Config::default()
+        };
         assert!(codex_usage_provider_for_route(&config, "coding.team.eu").is_ok());
         assert!(codex_usage_provider_for_route(&config, "subscription.prod").is_err());
     }
