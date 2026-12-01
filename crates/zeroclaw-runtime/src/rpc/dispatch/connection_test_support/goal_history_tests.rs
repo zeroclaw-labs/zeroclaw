@@ -316,7 +316,7 @@ mod goal_issuer_tests {
     }
 
     #[tokio::test]
-    async fn fenced_closure_sends_its_projection_only_while_original_owner_is_current() {
+    async fn fenced_closure_sends_stale_only_while_original_owner_is_current() {
         for still_owned in [true, false] {
             let mut case = Case::new().await;
             let ordinary = case
@@ -377,10 +377,13 @@ mod goal_issuer_tests {
                 assert_eq!(frame["method"], "session/goal_update");
                 let update: SessionGoalUpdate =
                     serde_json::from_value(frame["params"].clone()).unwrap();
-                assert!(
-                    matches!(update, SessionGoalUpdate::Lifecycle {session_id, response:crate::rpc::types::GoalResponseWire::AlreadyPaused(status)}
-                    if session_id == REATTACH_SID && status.task_id == case.registry.current_goal_for_session(&case.key()).await.unwrap().unwrap().id)
-                );
+                assert!(matches!(
+                    update,
+                    SessionGoalUpdate::Lifecycle {
+                        session_id,
+                        response: crate::rpc::types::GoalResponseWire::Stale,
+                    } if session_id == REATTACH_SID
+                ));
             }
             assert!(case.peer.frames.try_recv().is_err());
             drop(fence);
