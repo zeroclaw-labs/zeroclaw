@@ -5294,6 +5294,75 @@ mod tests {
         );
     }
 
+    /// `image-webp` sizes its working planes from the header, and neither
+    /// `Limits` nor the `total_bytes` check sees them: a 3000x3000 lossless WebP
+    /// is a few KB on disk, its output buffer is 27 MB (inside the 256 MiB
+    /// budget), yet the gate projects 3000*3000*(3 output + 5 scratch) =
+    /// 72_000_000 bytes, over the 64 MiB per-image cap.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_refuses_a_webp_whose_decode_peak_is_over_the_per_image_cap() {
+        let webp = encoded_image(3000, 3000, image::ImageFormat::WebP);
+        assert!(
+            webp.len() < 1024 * 1024,
+            "fixture must stay small so the declared canvas is what is refused"
+        );
+
+        let error = render_image_preview(
+            &webp,
+            IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+            IMAGE_PREVIEW_MAX_ALLOC,
+        )
+        .expect_err("a WebP over the per-image cap gets no preview");
+        assert!(
+            error.contains("per-image limit"),
+            "refusal must come from the per-image cap: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_still_renders_a_webp_inside_the_per_image_cap() {
+        let webp = encoded_image(200, 200, image::ImageFormat::WebP);
+        let preview = render_image_preview(
+            &webp,
+            IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+            IMAGE_PREVIEW_MAX_ALLOC,
+        )
+        .expect("an in-cap WebP renders");
+        assert_eq!((preview.width, preview.height), (200, 200));
+        assert!(preview.jpeg.is_some(), "an inline preview is produced");
+    }
+
+    /// The gate is for WebP only. A 4096x4096 RGBA PNG decodes to exactly the
+    /// 64 MiB per-image cap, which the gate would refuse, but its decode is
+    /// fully described by `total_bytes` and sits inside this function's own
+    /// 256 MiB budget, so it keeps its preview.
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn image_preview_does_not_apply_the_webp_gate_to_other_formats() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4096, 4096, image::Rgba([200, 40, 60, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode test image");
+
+        let preview = render_image_preview(
+            &png.into_inner(),
+            IMAGE_PREVIEW_MAX_SOURCE_SIDE,
+            IMAGE_PREVIEW_MAX_ALLOC,
+        )
+        .expect("a PNG outside the WebP gate keeps its preview");
+        assert_eq!((preview.width, preview.height), (4096, 4096));
+    }
+
+    /// The send path treats `None` as "send the image without a preview".
+    #[tokio::test]
+    #[cfg(feature = "whatsapp-web")]
+    async fn image_preview_is_none_for_an_over_cap_webp() {
+        let webp = encoded_image(3000, 3000, image::ImageFormat::WebP);
+        assert!(image_preview(webp).await.is_none());
+    }
+
     #[test]
     #[cfg(feature = "whatsapp-web")]
     fn image_preview_fills_the_image_card_fields() {
