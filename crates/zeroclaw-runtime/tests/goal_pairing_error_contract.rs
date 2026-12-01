@@ -4,6 +4,10 @@ use std::sync::{
 };
 
 #[path = "support/goal_transition_fault.rs"]
+#[allow(
+    dead_code,
+    reason = "shared fault fixture serves several integration targets"
+)]
 mod goal_transition_fault;
 use goal_transition_fault::{
     FinishFaultRegistry, OriginalSettlementFailure, OriginalTransitionFailure,
@@ -15,10 +19,10 @@ use tokio::{
     time::{Duration, timeout},
 };
 use zeroclaw_api::{model_provider::ChatMessage, task::TaskStatus};
-use zeroclaw_commands::goal::{GoalBudgetLimits, GoalBudgetSelection, GoalCommand};
-use zeroclaw_config::{cost::CostTracker, schema::CostConfig};
+use zeroclaw_commands::goal::{GoalBudgetSelection, GoalCommand};
+use zeroclaw_config::{cost::CostTracker, live::LiveConfig, schema::CostConfig};
 use zeroclaw_goal::{
-    GoalExecutionNotice, GoalExecutionScope, GoalExecutionSupervisor, GoalHostSettings,
+    GoalExecutionNotice, GoalExecutionScope, GoalExecutionSupervisor, GoalHostSettingsSource,
     GoalIngressContext, GoalIngressPrincipal, GoalOperationScope, GoalParentTurn,
     GoalParentTurnCheckpoint, GoalParentTurnResult, GoalRuntime, GoalSessionBinding,
     GoalSessionDriver, GoalSessionExecutionLease, GoalSessionKey, GoalSessionLease,
@@ -112,7 +116,10 @@ impl GoalSessionExecutionLease for PairingLease {
         &self.key
     }
 
-    fn canonical_history(&self) -> anyhow::Result<Vec<ChatMessage>> {
+    async fn canonical_history(
+        &mut self,
+        _input: &zeroclaw_goal::control::GoalParentTurnInput,
+    ) -> anyhow::Result<Vec<ChatMessage>> {
         Ok(vec![])
     }
 
@@ -152,13 +159,18 @@ impl GoalSessionExecutionLease for PairingLease {
     }
 
     async fn publish_goal_core_error(&mut self, error: &anyhow::Error) -> anyhow::Result<()> {
-        assert!(error.downcast_ref::<OriginalSettlementFailure>().is_some());
-        assert!(error.downcast_ref::<OriginalTransitionFailure>().is_none());
         assert_eq!(self.acquisition, self.expected_error_lease);
-        assert_eq!(
-            error.to_string(),
-            "settle Goal tool batch after parent-turn pairing"
-        );
+        if self.parent_fails {
+            assert!(error.downcast_ref::<OriginalTransitionFailure>().is_some());
+            assert!(error.downcast_ref::<OriginalSettlementFailure>().is_none());
+        } else {
+            assert!(error.downcast_ref::<OriginalSettlementFailure>().is_some());
+            assert!(error.downcast_ref::<OriginalTransitionFailure>().is_none());
+            assert_eq!(
+                error.to_string(),
+                "settle Goal tool batch after parent-turn pairing"
+            );
+        }
         self.events.lock().unwrap().push("original_error");
         Ok(())
     }
@@ -216,15 +228,15 @@ async fn assert_pairing_failure_path(
         GoalSessionKey::Matrix { .. } => GoalIngressContext::trusted(
             key.clone(),
             "fixture-agent",
-            "matrix:fixture",
+            "matrix:fixture:!room:example.invalid",
             GoalIngressPrincipal::Matrix {
                 raw_mxid: "@fixture:example.invalid".into(),
             },
         ),
-        GoalSessionKey::ZeroCode { .. } => GoalIngressContext::trusted(
+        GoalSessionKey::ZeroCode { raw_session_id } => GoalIngressContext::trusted(
             key.clone(),
             "fixture-agent",
-            "zerocode:fixture",
+            format!("zerocode:{raw_session_id}"),
             GoalIngressPrincipal::ZeroCode {
                 tui_id: "fixture-owner".into(),
             },
@@ -275,16 +287,36 @@ async fn assert_pairing_failure_path(
         events: events.clone(),
         notice: notice.clone(),
     });
-    let settings = GoalHostSettings::new(
-        true,
-        GoalBudgetLimits {
-            token_limit: Some(100),
-            cost_limit_usd: Some(1.0),
+    let mut config = zeroclaw_config::schema::Config::default();
+    config.goal.enabled = true;
+    config.goal.default_token_limit = Some(100);
+    config.goal.default_cost_limit_usd = Some(1.0);
+    config.goal.verifier.model_provider = "openai.fixture".into();
+    config
+        .providers
+        .models
+        .ensure("openai", "fixture")
+        .unwrap()
+        .model = Some("fixture".into());
+    config.agents.insert(
+        "fixture-agent".into(),
+        zeroclaw_config::schema::AliasedAgentConfig {
+            channels: vec!["matrix.fixture".into()],
+            ..Default::default()
         },
-        42,
-        "fixture-boot",
-    )
-    .unwrap();
+    );
+    config.channels.matrix.insert(
+        "fixture".into(),
+        zeroclaw_config::schema::MatrixConfig {
+            enabled: true,
+            homeserver: "https://matrix.example.invalid".into(),
+            ..Default::default()
+        },
+    );
+    let live = LiveConfig::new(config);
+    let settings_source = GoalHostSettingsSource::new(live.handle(), 42, "fixture-boot").unwrap();
+    let snapshot = settings_source.snapshot();
+    let settings = snapshot.settings();
     let command = GoalCommand::Start {
         budget: GoalBudgetSelection::Defaults,
         objective: "finish bounded work".into(),
@@ -299,7 +331,7 @@ async fn assert_pairing_failure_path(
                 .1
                 .expect("start yields an admitted request");
             let error = engine
-                .run(&settings, request, GoalParentTurnCheckpoint::new())
+                .run(&settings_source, request, GoalParentTurnCheckpoint::new())
                 .await
                 .unwrap_err();
             // The public path must retain its existing causal chain, not just
@@ -318,7 +350,7 @@ async fn assert_pairing_failure_path(
         ExecutionPath::Supervised => {
             let supervisor = GoalExecutionSupervisor::new(engine);
             let mut started = supervisor
-                .submit(settings.clone(), ingress, driver, command)
+                .submit(&settings, ingress, driver, command)
                 .await
                 .unwrap();
             let task = store
@@ -329,7 +361,7 @@ async fn assert_pairing_failure_path(
             let scope =
                 GoalExecutionScope::new(&task.id, key.durable_id(), task.execution_epoch).unwrap();
             supervisor
-                .launch_after_response(settings, &mut started)
+                .launch_after_response(&settings_source, &mut started)
                 .await
                 .unwrap();
             timeout(Duration::from_secs(5), notice.notified())
@@ -344,17 +376,20 @@ async fn assert_pairing_failure_path(
     let pairing_error = match batch_exit {
         BatchExit::HeldOpen => "Goal parent turn returned with an unfinished tool batch",
         BatchExit::Abandoned => "Goal parent turn returned with an unpaired tool batch",
+        BatchExit::Paired if parent_fails => {
+            "Goal parent turn failed before returning its paired working transcript"
+        }
         BatchExit::Paired => {
             "settle Goal tool batch after parent-turn pairing: distinctive original Goal settlement failure"
         }
     };
     let expected = if fail_transition == Some(true) && parent_fails {
         format!(
-            "Goal parent operation failed; tool pairing also failed ({pairing_error}); terminal transition also failed (distinctive original Goal transition failure): distinctive original parent failure"
+            "Goal parent operation failed; tool pairing also failed ({pairing_error}); terminal settlement reported an error (distinctive original Goal transition failure): distinctive original parent failure"
         )
     } else if fail_transition == Some(true) {
         format!(
-            "Goal tool pairing failed and terminal transition also failed: distinctive original Goal transition failure: {pairing_error}"
+            "Goal tool pairing failed and terminal settlement reported an error: distinctive original Goal transition failure: {pairing_error}"
         )
     } else if parent_fails {
         format!(
@@ -397,7 +432,10 @@ async fn assert_pairing_failure_path(
         assert_eq!(fault.fault_counts().0, 0);
         assert_eq!(
             (fault.fault_counts().1, fault.fault_counts().2),
-            (1, usize::from(fail_transition == Some(true)))
+            (
+                usize::from(!parent_fails),
+                usize::from(fail_transition == Some(true))
+            )
         );
     }
     let expected_events = if path == ExecutionPath::PublicRun {
@@ -406,9 +444,9 @@ async fn assert_pairing_failure_path(
         } else {
             vec![]
         }
-    } else if fault.is_some() && parent_fails {
+    } else if fault.is_some() && parent_fails && fail_transition == Some(true) {
         vec!["host_error", "original_error", "failure_notice"]
-    } else if fault.is_some() {
+    } else if fault.is_some() && !parent_fails {
         vec!["original_error", "failure_notice"]
     } else if parent_fails {
         vec!["host_error", "failure_notice"]

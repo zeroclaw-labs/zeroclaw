@@ -2211,10 +2211,12 @@ impl GoalSessionExecutionLease for RecordingExecutionLease {
 
 struct UnpairedParentErrorExecutionDriver {
     binding: GoalSessionBinding,
+    settle_batch: bool,
 }
 
 struct UnpairedParentErrorExecutionLease {
     session_key: GoalSessionKey,
+    settle_batch: bool,
 }
 
 #[async_trait]
@@ -2239,9 +2241,14 @@ impl GoalSessionExecutionLease for UnpairedParentErrorExecutionLease {
         let _child_guard = zeroclaw_goal::child_fence::admit_goal_child()
             .await?
             .expect("the shared Goal executor must admit a foreground child");
-        let _batch = zeroclaw_goal::tool_pairing::admit_goal_tool_batch(1)
+        let batch = zeroclaw_goal::tool_pairing::admit_goal_tool_batch(1)
             .await?
             .expect("the shared Goal executor must install a durable tool marker");
+        if self.settle_batch {
+            batch.settle()?;
+        } else {
+            drop(batch);
+        }
         anyhow::bail!("synthetic provider failure: quota exhausted")
     }
 
@@ -2283,6 +2290,7 @@ impl GoalSessionDriver for UnpairedParentErrorExecutionDriver {
     ) -> anyhow::Result<Box<dyn GoalSessionExecutionLease>> {
         Ok(Box::new(UnpairedParentErrorExecutionLease {
             session_key: self.binding.session_key().clone(),
+            settle_batch: self.settle_batch,
         }))
     }
 }
@@ -4450,6 +4458,7 @@ enum ScriptedFault {
     VerifierOutcomeUnknown,
     CorruptLedgerAfterParent,
     CorruptGoalAfterParent,
+    PauseThenCorruptGoalAfterParent,
     CorruptGoalAfterVerifier,
     CorruptTaskAfterAppend,
     CorruptTaskAfterContinue,
@@ -5079,6 +5088,14 @@ impl GoalSessionExecutionLease for ScriptedLease {
                     .write_all(b"{\"partial\":")?;
             }
             Some(ScriptedFault::CorruptGoalAfterParent) => self.corrupt_goal_record(scope)?,
+            Some(ScriptedFault::PauseThenCorruptGoalAfterParent) => {
+                self.pause(scope).await;
+                let connection = rusqlite::Connection::open(&self.control_db)?;
+                connection.execute(
+                    "UPDATE goal_tasks SET blockers_json = 'not-json', pending_tool_batch_id = 'fixture-batch', pending_tool_epoch = ?2 WHERE task_id = ?1",
+                    rusqlite::params![scope.task_id(), scope.execution_epoch()],
+                )?;
+            }
             Some(ScriptedFault::AbandonWithBlockedLedger | ScriptedFault::DropSettlement) => {
                 let accounting = zeroclaw_goal::accounting::GOAL_OPERATION_ACCOUNTING
                     .try_with(Clone::clone)?
@@ -9323,6 +9340,36 @@ async fn engine_verifier_goal_record_read_failure_settles_epoch() {
 }
 
 #[tokio::test]
+async fn engine_goal_record_read_failure_preserves_later_pause_and_marker() {
+    let mut fixture = EngineFixture::new(
+        &["answer"],
+        &[],
+        Some(ScriptedFault::PauseThenCorruptGoalAfterParent),
+    )
+    .await;
+    let error = fixture.run().await.unwrap_err();
+    assert!(format!("{error:#}").contains("Goal failure lost its execution fence"));
+    let task = fixture.task().await;
+    assert_eq!(task.status, TaskStatus::Paused);
+    assert_eq!(task.execution_epoch, fixture.scope.execution_epoch() + 1);
+    let connection = rusqlite::Connection::open(&fixture.driver.control_db).unwrap();
+    let marker: (Option<String>, Option<i64>) = connection
+        .query_row(
+            "SELECT pending_tool_batch_id, pending_tool_epoch FROM goal_tasks WHERE task_id = ?1",
+            [fixture.scope.task_id()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        marker,
+        (
+            Some("fixture-batch".into()),
+            Some(fixture.scope.execution_epoch())
+        )
+    );
+}
+
+#[tokio::test]
 async fn engine_parent_unknown_outcome_preserves_error_and_accounting_reason() {
     let mut fixture = EngineFixture::new(&[], &[], Some(ScriptedFault::ParentOutcomeUnknown)).await;
     let error = fixture.run().await.unwrap_err();
@@ -12029,8 +12076,7 @@ async fn verifier_continue_preserves_the_process_local_parent_transcript() {
     );
 }
 
-#[tokio::test]
-async fn parent_core_error_remains_visible_when_tool_pairing_also_fails() {
+async fn assert_parent_error_preserves_unreturned_tool_effects(settle_batch: bool) {
     let store = Arc::new(SqliteTaskStore::new_in_memory().unwrap());
     let runtime = GoalRuntime::new(store.clone() as Arc<dyn GoalTaskRegistry>);
     let settings = GoalHostSettingsSource::new(
@@ -12043,6 +12089,7 @@ async fn parent_core_error_remains_visible_when_tool_pairing_also_fails() {
     let session_id = ingress.session_key().durable_id();
     let driver = Arc::new(UnpairedParentErrorExecutionDriver {
         binding: GoalSessionBinding::new(ingress.session_key().clone()),
+        settle_batch,
     });
     let request = runtime
         .submit(
@@ -12108,6 +12155,16 @@ async fn parent_core_error_remains_visible_when_tool_pairing_also_fails() {
             .as_deref(),
         Some("goal_tool_pairing_incomplete")
     );
+}
+
+#[tokio::test]
+async fn parent_core_error_remains_visible_when_tool_pairing_also_fails() {
+    assert_parent_error_preserves_unreturned_tool_effects(false).await;
+}
+
+#[tokio::test]
+async fn failed_parent_with_paired_tool_round_fails_instead_of_resuming() {
+    assert_parent_error_preserves_unreturned_tool_effects(true).await;
 }
 
 #[tokio::test]
