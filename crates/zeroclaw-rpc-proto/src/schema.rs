@@ -41,7 +41,7 @@ catalog! {
     // Sessions
     SessionIdParams, ChatMode, SessionNewResult, SessionCloseResult, SessionKillParams,
     SessionKillResult, SessionPromptParams, SessionPromptResult, SessionPromptAck,
-    SessionGoalParams, SessionGoalResult, SessionGoalUpdate, GoalResponseWire, GoalStatusWire,
+    SessionGoalParams, SessionGoalResult, SessionGoalUpdate, GoalResponseWire, GoalStatusWire, GoalUsageTotalsWire,
     GoalTaskStatusWire, GoalAccountingStateWire, GoalPauseReasonWire, GoalFailureReasonWire,
     GoalQueuedControlWire, GoalPendingActionWire,
     SessionConfigureParams,

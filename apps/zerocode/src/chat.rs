@@ -205,6 +205,9 @@ fn goal_projection_message(projection: &crate::wire::GoalStatusProjection) -> St
                 ("usage_note", &usage_note),
             ],
         ));
+    } else {
+        message.push('\n');
+        message.push_str(&crate::i18n::t("zc-goal-usage-totals-unavailable"));
     }
     message
 }
@@ -15796,6 +15799,9 @@ mod tests {
         assert!(token_offset < incomplete_offset);
         assert!(rendered.contains("USD 12.345600"));
         assert!(rendered.contains("cost may be incomplete"));
+        assert!(
+            rendered.contains("USD 12.345600 · usage may be incomplete · cost may be incomplete.")
+        );
         assert!(rendered.contains("token limit: 12,000"));
     }
 
@@ -15814,6 +15820,7 @@ mod tests {
         });
 
         assert!(goal_response_message(&response).contains("pause reason: none"));
+        assert!(goal_response_message(&response).contains("Accounting totals: unavailable."));
     }
 
     fn draw_todo_close(chat: &mut Chat) -> Rect {

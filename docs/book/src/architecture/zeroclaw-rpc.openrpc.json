@@ -1881,6 +1881,16 @@
               "integer",
               "null"
             ]
+          },
+          "usage_totals": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GoalUsageTotalsWire"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -1903,6 +1913,35 @@
           "timed_out"
         ],
         "type": "string"
+      },
+      "GoalUsageTotalsWire": {
+        "description": "Known totals from the canonical Goal usage ledger.",
+        "properties": {
+          "cost_usd": {
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "ledger_complete": {
+            "type": "boolean"
+          },
+          "pricing_available": {
+            "type": "boolean"
+          },
+          "total_tokens": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total_tokens",
+          "pricing_available",
+          "ledger_complete"
+        ],
+        "type": "object"
       },
       "GraphDiagnostic": {
         "description": "A validation finding anchored to a step. Errors block saving\n(`validate_sop_strict`); warnings render but do not block.",
