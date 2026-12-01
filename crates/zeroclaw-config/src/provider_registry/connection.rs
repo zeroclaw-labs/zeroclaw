@@ -166,6 +166,24 @@ strict_struct!(KiloExtra {
     endpoint: KiloEndpoint
 });
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenRouterExtra {
+    /// Account reporting credential, never used for inference.
+    #[cfg_attr(feature = "schema-export", schemars(extend("x-secret" = true)))]
+    pub management_api_key: Option<String>,
+    pub credit_balance_enabled: bool,
+}
+
+impl std::fmt::Debug for OpenRouterExtra {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenRouterExtra")
+            .field("credit_balance_enabled", &self.credit_balance_enabled)
+            .finish_non_exhaustive()
+    }
+}
+
 macro_rules! connection_struct {
     ($name:ident { $($(#[$attr:meta])* $field:ident: $type:ty),* $(,)? }) => {
         #[derive(Clone, Serialize, Deserialize)]
@@ -215,6 +233,11 @@ connection_struct!(AnthropicConnection {
 });
 connection_struct!(FixedChatConnection {
     auth: Option<ApiKeyAuth>,
+    api: ChatDecisionApi,
+});
+connection_struct!(OpenRouterConnection {
+    auth: Option<ApiKeyAuth>,
+    extra: OpenRouterExtra,
     api: ChatDecisionApi,
 });
 connection_struct!(QwenConnection {
@@ -463,7 +486,12 @@ macro_rules! provider_connections {
     };
 }
 
-const CONNECTION_SECRET_KEYS: &[&str] = &["api_key", "refresh_token", "client_secret"];
+const CONNECTION_SECRET_KEYS: &[&str] = &[
+    "api_key",
+    "refresh_token",
+    "client_secret",
+    "management_api_key",
+];
 
 fn is_connection_secret_key(key: &str) -> bool {
     CONNECTION_SECRET_KEYS.contains(&key)
@@ -673,7 +701,7 @@ provider_connections! {
     Hunyuan(HttpChatConnection) = "hunyuan" [Chat],
     Qianfan(HttpChatConnection) = "qianfan" [Chat],
     Baichuan(HttpChatConnection) = "baichuan" [Chat],
-    OpenRouter(FixedChatConnection) = "openrouter" [Chat, Embedding] decision [SystemOne],
+    OpenRouter(OpenRouterConnection) = "openrouter" [Chat, Embedding] decision [SystemOne],
     Ollama(HttpChatConnection) = "ollama" [Chat] decision [SystemOne],
     HailoOllama(HailoConnection) = "hailo_ollama" [Chat],
     Gemini(GeminiConnection) = "gemini" [Chat],
@@ -950,6 +978,51 @@ impl ConnectionSettings for HttpChatConnection {
     }
 }
 impl ConnectionSettings for FixedChatConnection {
+    fn api_key(&self) -> Option<&str> {
+        self.auth.as_ref().and_then(|auth| auth.api_key())
+    }
+    fn chat_defaults(&self) -> Option<(Option<&PresetId>, &ChatOptionsPatch)> {
+        self.api
+            .chat
+            .as_ref()
+            .map(|api| (api.preset.as_ref(), &api.options))
+    }
+    fn chat_api(&self) -> Option<&ChatApiConfig> {
+        self.api.chat.as_ref()
+    }
+    fn tts_defaults(&self) -> Option<(Option<&PresetId>, &TtsOptionsPatch)> {
+        self.api
+            .tts
+            .as_ref()
+            .map(|api| (api.preset.as_ref(), &api.options))
+    }
+    fn asr_defaults(&self) -> Option<(Option<&PresetId>, &AsrOptionsPatch)> {
+        self.api
+            .asr
+            .as_ref()
+            .map(|api| (api.preset.as_ref(), &api.options))
+    }
+    fn decision_api(&self) -> Option<&DecisionApiConfig> {
+        self.api.decision.as_ref()
+    }
+    fn configured_apis(&self) -> Vec<Capability> {
+        let mut out = Vec::new();
+        if self.api.chat.is_some() {
+            out.push(Capability::Chat);
+        }
+        if self.api.tts.is_some() {
+            out.push(Capability::Tts);
+        }
+        if self.api.asr.is_some() {
+            out.push(Capability::Asr);
+        }
+        if self.api.decision.is_some() {
+            out.push(Capability::Decision);
+        }
+        out
+    }
+}
+impl ConnectionSettings for OpenRouterConnection {
     fn api_key(&self) -> Option<&str> {
         self.auth.as_ref().and_then(|auth| auth.api_key())
     }

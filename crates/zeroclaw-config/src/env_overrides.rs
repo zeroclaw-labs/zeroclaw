@@ -241,7 +241,7 @@ pub fn apply_env_overrides(config: &mut Config) -> Result<AppliedOverrides> {
     if let Some(connection) = config
         .providers
         .connections
-        .get(&"legacy.asr.section.openai".into())
+        .get("legacy.asr.section.openai")
         && !paths.contains(migrated_openai)
         && !connection
             .api_key()

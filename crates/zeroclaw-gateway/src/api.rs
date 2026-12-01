@@ -45,6 +45,7 @@ struct OpenRouterCreditsData {
 }
 
 fn active_openrouter_management_key(config: &Config) -> Option<(String, String)> {
+    let registry = config.provider_registry().ok()?;
     let mut agents: Vec<_> = config.agents.iter().collect();
     agents.sort_by_key(|(left, _)| *left);
 
@@ -52,24 +53,28 @@ fn active_openrouter_management_key(config: &Config) -> Option<(String, String)>
         if !agent.enabled {
             return None;
         }
-        let (family, alias) = agent.model_provider.as_str().split_once('.')?;
-        if family != "openrouter" {
+        let model = registry
+            .resolve_chat(&agent.model_provider.as_str().into())
+            .ok()?;
+        let zeroclaw_config::provider_registry::ProviderConnection::OpenRouter(provider) =
+            model.selection.connection
+        else {
+            return None;
+        };
+        if !provider.extra.credit_balance_enabled {
             return None;
         }
-        let provider = config.providers.models.openrouter.get(alias)?;
-        if !provider.credit_balance_enabled {
-            return None;
-        }
-        provider
-            .base
-            .api_key
-            .as_deref()
+        model
+            .selection
+            .connection
+            .api_key()
             .filter(|key| !key.is_empty())?;
         provider
+            .extra
             .management_api_key
             .as_deref()
             .filter(|key| !key.is_empty())
-            .map(|key| (alias.to_owned(), key.to_owned()))
+            .map(|key| (model.selection.model.provider().to_string(), key.to_owned()))
     })
 }
 
@@ -2539,8 +2544,10 @@ pub(crate) mod tests {
         config.agents.insert("assistant".into(), agent);
 
         assert_eq!(
-            active_openrouter_management_key(&config),
-            Some(("primary".into(), "management-key".into()))
+            active_openrouter_management_key(&zeroclaw_config::migration::admit_test_input(
+                &config
+            )),
+            Some(("legacy.openrouter.primary".into(), "management-key".into()))
         );
 
         config
@@ -2550,7 +2557,12 @@ pub(crate) mod tests {
             .get_mut("primary")
             .unwrap()
             .credit_balance_enabled = false;
-        assert!(active_openrouter_management_key(&config).is_none());
+        assert!(
+            active_openrouter_management_key(&zeroclaw_config::migration::admit_test_input(
+                &config
+            ))
+            .is_none()
+        );
         // Disabling reporting retains both credentials and inference routing.
         let provider = config
             .providers
@@ -2564,10 +2576,20 @@ pub(crate) mod tests {
             Some("management-key")
         );
         provider.credit_balance_enabled = true;
-        assert!(active_openrouter_management_key(&config).is_some());
+        assert!(
+            active_openrouter_management_key(&zeroclaw_config::migration::admit_test_input(
+                &config
+            ))
+            .is_some()
+        );
 
         config.agents.get_mut("assistant").unwrap().enabled = false;
-        assert!(active_openrouter_management_key(&config).is_none());
+        assert!(
+            active_openrouter_management_key(&zeroclaw_config::migration::admit_test_input(
+                &config
+            ))
+            .is_none()
+        );
     }
 
     #[test]
@@ -2590,7 +2612,12 @@ pub(crate) mod tests {
         };
         config.agents.insert("assistant".into(), agent);
 
-        assert!(active_openrouter_management_key(&config).is_none());
+        assert!(
+            active_openrouter_management_key(&zeroclaw_config::migration::admit_test_input(
+                &config
+            ))
+            .is_none()
+        );
     }
 
     #[tokio::test]
@@ -2653,13 +2680,17 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(
-            active_openrouter_management_key(&config),
-            Some(("first".into(), "key-first".into()))
+            active_openrouter_management_key(&zeroclaw_config::migration::admit_test_input(
+                &config
+            )),
+            Some(("legacy.openrouter.first".into(), "key-first".into()))
         );
         config.agents.get_mut("a-agent").unwrap().enabled = false;
         assert_eq!(
-            active_openrouter_management_key(&config),
-            Some(("second".into(), "key-second".into()))
+            active_openrouter_management_key(&zeroclaw_config::migration::admit_test_input(
+                &config
+            )),
+            Some(("legacy.openrouter.second".into(), "key-second".into()))
         );
     }
 
@@ -2766,7 +2797,7 @@ pub(crate) mod tests {
         assert_eq!(
             response_json(response).await,
             serde_json::json!({
-                "provider_alias":"primary","total_credits":40.0,"total_usage":7.5,"remaining_credits":32.5
+                "provider_alias":"legacy.openrouter.primary","total_credits":40.0,"total_usage":7.5,"remaining_credits":32.5
             })
         );
     }

@@ -6176,73 +6176,62 @@ model = "effective-before"
     async fn openrouter_balance_settings_are_editable_without_reading_the_key() {
         let tmp = tempfile::tempdir().unwrap();
         let mut config = temp_config(&tmp);
-        config.providers.models.openrouter.insert(
-            "primary".into(),
-            zeroclaw_config::schema::OpenRouterModelProviderConfig {
-                management_api_key: Some("test-management-credential".into()),
-                ..Default::default()
-            },
-        );
+        config.providers = toml::from_str(
+            r#"
+[connections."router.prod"]
+kind = "openrouter"
+auth = { mode = "api_key", api_key = "test-inference-credential" }
+extra = { management_api_key = "test-management-credential", credit_balance_enabled = false }
+[models."chat.primary"]
+capability = "chat"
+provider = "router.prod"
+model = "openai/gpt-4o-mini"
+"#,
+        )
+        .unwrap();
+        config.save().await.unwrap();
         let state = test_state(config);
-        let (status, json) = response_json(
-            handle_list(
+        for enabled in [true, false] {
+            let (status, expected) =
+                response_json(handle_registry_get(State(state.clone())).await).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                expected["connections"]["router.prod"]["extra"]["management_api_key"],
+                zeroclaw_config::traits::MASKED_SECRET
+            );
+            assert!(!expected.to_string().contains("test-management-credential"));
+            let mut registry = expected.clone();
+            registry["connections"]["router.prod"]["extra"]["credit_balance_enabled"] =
+                enabled.into();
+            let response = handle_registry_put(
                 State(state.clone()),
-                Query(ListQuery {
-                    prefix: Some("providers.models.openrouter.primary".into()),
+                None,
+                Json(zeroclaw_config::provider_registry::editor::RegistryEdit {
+                    expected,
+                    registry,
                 }),
             )
-            .await,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let entries = json["entries"].as_array().unwrap();
-        let key = entries
-            .iter()
-            .find(|e| e["path"] == "providers.models.openrouter.primary.management_api_key")
-            .unwrap();
-        assert_eq!(key["is_secret"], true);
-        assert_eq!(key["populated"], true);
-        assert_eq!(key["tab"], "Connection");
-        assert!(key.get("value").is_none());
-        assert!(!json.to_string().contains("test-management-credential"));
-        let toggle = entries
-            .iter()
-            .find(|e| e["path"] == "providers.models.openrouter.primary.credit_balance_enabled")
-            .unwrap();
-        assert_eq!(toggle["kind"], "bool");
-        assert_eq!(toggle["value"], "false");
-        assert_eq!(toggle["tab"], "Connection");
-
-        for enabled in [true, false] {
-            let (status, _) = response_json(
-                handle_patch(
-                    State(state.clone()),
-                    None,
-                    HeaderMap::new(),
-                    Json(serde_json::json!([{
-                        "op": "replace",
-                        "path": "providers.models.openrouter.primary.credit_balance_enabled",
-                        "value": enabled
-                    }])),
-                )
-                .await,
-            )
             .await;
-            assert_eq!(status, StatusCode::OK);
+            assert_eq!(response.status(), StatusCode::OK);
             let saved = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+            assert!(!saved.contains("test-management-credential"));
             let saved: toml::Value = toml::from_str(&saved).unwrap();
-            let provider = &saved["providers"]["models"]["openrouter"]["primary"];
-            assert_eq!(provider["credit_balance_enabled"].as_bool(), Some(enabled));
-            assert_ne!(
-                provider["management_api_key"].as_str(),
-                Some("test-management-credential")
-            );
             assert_eq!(
-                state.config.read().providers.models.openrouter["primary"]
-                    .management_api_key
-                    .as_deref(),
+                saved["providers"]["connections"]["router.prod"]["extra"]["credit_balance_enabled"]
+                    .as_bool(),
+                Some(enabled)
+            );
+            let current = state.config.read();
+            let zeroclaw_config::provider_registry::ProviderConnection::OpenRouter(connection) =
+                &current.providers.connections["router.prod"]
+            else {
+                panic!("OpenRouter connection")
+            };
+            assert_eq!(
+                connection.extra.management_api_key.as_deref(),
                 Some("test-management-credential")
             );
+            assert_eq!(connection.extra.credit_balance_enabled, enabled);
         }
     }
 

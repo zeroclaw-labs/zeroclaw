@@ -456,34 +456,39 @@ Schema-mirror env overrides win at startup. They replace the in-memory credentia
 
 ### OpenRouter dashboard balance
 
-An OpenRouter alias may also carry a separate `management_api_key`. Enable
-`credit_balance_enabled` for that alias to opt in (the default is `false`). When an
-enabled agent uses that alias, the dashboard queries OpenRouter's credits API
+An OpenRouter connection may also carry a separate `extra.management_api_key`.
+Enable `extra.credit_balance_enabled` to opt in (the default is `false`). When an
+enabled agent uses a chat model on that connection, the dashboard queries OpenRouter's credits API
 through the authenticated ZeroClaw gateway and shows the remaining account
-balance. The card is omitted when the alias is inactive, either credential is
+balance. The card is omitted when the connection is inactive, either credential is
 missing, balance reporting is disabled, or the credits API cannot be reached.
 
-In the web dashboard, open **Config → Model providers → OpenRouter → your
-alias → Connection**. Set **Management API Key**, enable **Credit Balance
-Enabled**, and save. A stored key is represented by `********`; use **Change**
+Edit the connection in the canonical provider registry. Set
+`extra.management_api_key`, enable `extra.credit_balance_enabled`, and save.
+A stored key is represented by `********`; use **Change**
 to replace it. The saved key is never read back into the browser. Disabling
 the balance option retains the key and leaves inference enabled. Installations
 upgrading from automatic balance reporting must explicitly enable this option.
 
-The card identifies the selected alias as `openrouter.<alias>`. If more than one
+The credits response identifies the exact connection key. If more than one
 enabled agent qualifies, the first agent in alphabetical order selects the
-reported alias. Credit requests honor the proxy configured for
+reported connection. Credit requests honor the proxy configured for
 `model_provider.openrouter` and retain a five-second timeout.
 
 Create this credential as a Management API key in OpenRouter. It is distinct
-from the alias's inference `api_key`, is stored as a secret, and is never sent
+from the connection's inference `auth.api_key`, is stored as a secret, and is never sent
 to the browser. For example:
 
 ```toml
-[providers.models.openrouter.primary]
-api_key = "op://platform/openrouter/inference-key"
+[providers.connections."router.prod"]
+kind = "openrouter"
+auth = { mode = "api_key", api_key = "op://platform/openrouter/inference-key" }
+[providers.connections."router.prod".extra]
 management_api_key = "op://platform/openrouter/management-key"
 credit_balance_enabled = true
+[providers.models."chat.primary"]
+capability = "chat"
+provider = "router.prod"
 model = "openai/gpt-4o-mini"
 ```
 

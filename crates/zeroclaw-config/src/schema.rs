@@ -40735,6 +40735,7 @@ model = "primary-model"
                     )]),
                     ..Default::default()
                 },
+                ..Default::default()
             },
         );
         assert_eq!(
