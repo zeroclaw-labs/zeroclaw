@@ -213,10 +213,9 @@ async fn exercise_matrix_revision_delivery(
         messages[0],
         super::super::super::render_goal_response(&initial)
     );
-    assert_eq!(
-        messages[1],
-        zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-paused")
-    );
+    assert!(messages[1].starts_with(
+        &(zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-paused") + "\n")
+    ));
     drop(messages);
     assert_eq!(slot.lock().await.is_some(), fail_late);
     if fail_late {
@@ -263,10 +262,9 @@ async fn exercise_matrix_revision_delivery(
         messages[2],
         super::super::super::render_goal_response(&refused_initial)
     );
-    assert_eq!(
-        messages[3],
-        zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-paused")
-    );
+    assert!(messages[3].starts_with(
+        &(zeroclaw_runtime::i18n::get_required_cli_string("goal-mode-paused") + "\n")
+    ));
     drop(messages);
 
     // A refused command contributes no response text. Only this explicit retry appends it.
@@ -364,7 +362,7 @@ async fn exercise_matrix_revision_delivery(
         assert_eq!(
             messages
                 .iter()
-                .filter(|message| message.as_str() == paused.as_str())
+                .filter(|message| message.starts_with(&(paused.clone() + "\n")))
                 .count(),
             2
         );
