@@ -590,7 +590,6 @@ allowed_users = ["@user:example.com"]
 
 #[test]
 fn config_toplevel_cli_section_with_whatsapp_parses() {
-    // Exact config from
     let toml_str = r#"
 [cli]
 
