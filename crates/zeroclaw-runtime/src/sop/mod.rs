@@ -196,7 +196,7 @@ pub fn build_sop_engine_with_capability(
         Arc::new(store::InMemoryRunStore::new())
     });
     let (run_tx, _run_rx) = tokio::sync::broadcast::channel(256);
-    // EPIC G: the approval broker (membership + quorum) resolves policies/groups
+    // The approval broker (membership + quorum) resolves policies/groups
     // from the engine's live `[sop.approval]` at use-time. The route adapter
     // delivers approval request/escalation notices to a channel; the daemon injects
     // a real channel-delivering adapter, while CLI/standalone callers pass `None`
