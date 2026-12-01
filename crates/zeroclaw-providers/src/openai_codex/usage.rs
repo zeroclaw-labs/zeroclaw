@@ -18,7 +18,7 @@
 
 use super::OpenAiCodexModelProvider;
 use crate::auth::openai_oauth::extract_chatgpt_account_id_from_jwt;
-use crate::auth::profiles::OAuthAccessSnapshot;
+use crate::auth::profiles::{AccessTokenResolution, OAuthAccessSnapshot};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -60,6 +60,7 @@ pub enum CodexUsageError {
     ProfileNotFound { explicit_override: bool },
     ProfileNotOAuth,
     AccessTokenMissing,
+    ExternalAccessToken,
     TokenExpired,
     AccountIdMissing,
     AccountIdMismatch,
@@ -92,6 +93,7 @@ impl std::fmt::Display for CodexUsageError {
             ),
             Self::ProfileNotOAuth => f.write_str("the OpenAI Codex auth profile is not OAuth-based"),
             Self::AccessTokenMissing => f.write_str("the OpenAI Codex profile has no access token"),
+            Self::ExternalAccessToken => f.write_str("external access token resolution is disabled"),
             Self::TokenExpired => f.write_str(
                 "the OpenAI Codex access token is expired; usage lookup does not refresh tokens, \
                  so run a ZeroClaw command that uses this provider or `zeroclaw auth refresh --model-provider openai-codex` first",
@@ -306,7 +308,9 @@ impl OpenAiCodexModelProvider {
                 "custom endpoints are not supported",
             ));
         }
-        let credentials = self.read_subscription_credentials().await?;
+        let credentials = self
+            .read_subscription_credentials(AccessTokenResolution::AllowExternal)
+            .await?;
         let client = subscription_client(USAGE_TIMEOUT, USAGE_PROXY_SERVICE_KEY)?;
 
         let mut response = client
@@ -347,6 +351,7 @@ impl OpenAiCodexModelProvider {
     /// writes, or falls back to another profile/credential.
     pub(super) async fn read_subscription_credentials(
         &self,
+        resolution: AccessTokenResolution,
     ) -> Result<SubscriptionCredentials, CodexUsageError> {
         let explicit_override = self.auth_profile_override.is_some();
         let profile = self
@@ -354,12 +359,16 @@ impl OpenAiCodexModelProvider {
             .get_oauth_profile_access_only(
                 CODEX_AUTH_PROVIDER,
                 self.auth_profile_override.as_deref(),
+                resolution,
             )
             .await
             .map_err(|_| CodexUsageError::AuthStoreUnreadable)?
             .ok_or(CodexUsageError::ProfileNotFound { explicit_override })?;
 
         let (stored_account_id, tokens) = match profile {
+            OAuthAccessSnapshot::ExternalReference => {
+                return Err(CodexUsageError::ExternalAccessToken);
+            }
             OAuthAccessSnapshot::Access { account_id, tokens } => (account_id, tokens),
             OAuthAccessSnapshot::NotOAuth => return Err(CodexUsageError::ProfileNotOAuth),
             OAuthAccessSnapshot::MissingAccessToken => {
@@ -1203,6 +1212,11 @@ mod tests {
                 .encode(json!({"exp":1,"chatgpt_account_id":FAKE_OTHER_ACCOUNT}).to_string());
             p["access_token"] = json!(format!("fake.{claims}.fake"));
         });
+        store_profile(&dir, "external", FAKE_OTHER_ACCOUNT, false).await;
+        edit_store(&dir, |doc| {
+            doc["profiles"]["openai-codex:external"]["access_token"] =
+                json!("op://synthetic/item/field");
+        });
         let store = dir.path().join("auth-profiles.json");
         let before = std::fs::read(&store).unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
@@ -1219,14 +1233,9 @@ mod tests {
             zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await.unwrap() });
         for (name, expected) in [
             ("missing", "not found"),
-            (
-                "research",
-                "auth refresh --model-provider openai-codex --profile NAME",
-            ),
-            (
-                "jwt-expired",
-                "auth login --model-provider openai-codex --profile NAME",
-            ),
+            ("research", "selected token is expired"),
+            ("openai-codex:jwt-expired", "requires reauthentication"),
+            ("external", "cannot use an external access token"),
         ] {
             let err = provider_in(&dir, Some(name))
                 .search_web_at(
