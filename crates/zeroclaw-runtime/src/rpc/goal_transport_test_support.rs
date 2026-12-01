@@ -243,6 +243,14 @@ impl SessionBackend for AnswerAppendFailure {
     fn set_session_principal(&self, key: &str, principal: &str) -> std::io::Result<()> {
         self.backend.set_session_principal(key, principal)
     }
+
+    fn with_session_owner(
+        &self,
+        key: &str,
+        effect: &mut dyn FnMut(Option<&str>) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.backend.with_session_owner(key, effect)
+    }
 }
 
 struct GoalCapabilityStub;
@@ -460,8 +468,13 @@ impl ActiveGoalFixture {
         let mut agent_config = AliasedAgentConfig {
             enabled: true,
             model_provider: "openai.goal-test".into(),
+            risk_profile: "goal-transport-fixture".into(),
             ..Default::default()
         };
+        config.risk_profiles.insert(
+            "goal-transport-fixture".into(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
         if matches!(script, FixtureScript::RoutingControl) {
             agent_config.risk_profile = "routing-control".into();
             config.risk_profiles.insert(
@@ -961,9 +974,14 @@ pub(crate) async fn assert_answer_append_failure(
         .await;
     let resumed = transport.receive().await;
     assert_eq!(resumed["id"], 11);
+    assert!(resumed["error"].is_null(), "{resumed}");
     let response: SessionGoalResult = serde_json::from_value(resumed["result"].clone()).unwrap();
-    let GoalResponse::Resumed(projection) = response.response else {
-        panic!("expected answered resume acknowledgement: {response:?}");
+    let projection = match response.response {
+        GoalResponse::Resumed(projection) => projection,
+        GoalResponse::Queued(GoalQueuedControlWire::Resume) => {
+            assert_queued_resume_outcome(transport.receive().await, SESSION_ID)
+        }
+        other => panic!("expected answered resume acknowledgement: {other:?}"),
     };
     assert_eq!(projection.task_id, task_id);
     let mut ordinary_errors = Vec::new();
@@ -1089,6 +1107,7 @@ pub(crate) async fn assert_prefix_projection_failure(
     transport.send("session/goal", json!({"session_id":SESSION_ID,"command":format!("/goal start --unlimited {OBJECTIVE}")}), 10).await;
     let started = transport.receive().await;
     assert_eq!(started["id"], 10);
+    assert!(started["error"].is_null(), "{started}");
     let result: SessionGoalResult = serde_json::from_value(started["result"].clone()).unwrap();
     let GoalResponse::Started(projection) = result.response else {
         panic!("expected Goal start acknowledgement: {result:?}");
@@ -1590,6 +1609,28 @@ pub(crate) enum GoalTestTransport {
         tokio::net::unix::OwnedWriteHalf,
     ),
     Wss(Box<WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>>),
+}
+
+pub(crate) fn assert_queued_resume_outcome(
+    frame: Value,
+    expected_session: &str,
+) -> super::types::GoalStatusWire {
+    assert!(frame["id"].is_null(), "{frame}");
+    assert!(frame["error"].is_null(), "{frame}");
+    assert_eq!(
+        frame["method"], "session/goal_update",
+        "the resume outcome must precede new worker events: {frame}"
+    );
+    let update: SessionGoalUpdate = serde_json::from_value(frame["params"].clone()).unwrap();
+    let SessionGoalUpdate::Lifecycle {
+        session_id,
+        response: GoalResponse::Resumed(projection),
+    } = update
+    else {
+        panic!("expected final queued resume outcome: {update:?}");
+    };
+    assert_eq!(session_id, expected_session);
+    projection
 }
 
 impl GoalTestTransport {

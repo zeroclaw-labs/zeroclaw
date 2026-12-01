@@ -80,7 +80,7 @@ pub(super) async fn assert_diagnostics(
     transport.send("session/goal", json!({"session_id":SESSION_ID,"command":"/goal start --unlimited Complete the bounded diagnostic fixture."}), 2).await;
     let admitted = transport.receive().await;
     assert_eq!(admitted["id"], 2, "start notice precedes worker events");
-    assert!(admitted["error"].is_null());
+    assert!(admitted["error"].is_null(), "{admitted}");
     let result: SessionGoalResult = serde_json::from_value(admitted["result"].clone()).unwrap();
     let GoalResponse::Started(projection) = result.response else {
         panic!("expected started Goal");

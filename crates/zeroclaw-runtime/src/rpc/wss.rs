@@ -2243,7 +2243,7 @@ mod accept_error_tests {
         assert!(frame["error"].is_null(), "{frame}");
         let started: SessionGoalResult = serde_json::from_value(frame["result"].clone()).unwrap();
         let GoalResponse::Started(started) = started.response else {
-            panic!("ordinary limit fixture must start a Goal");
+            panic!("ordinary limit fixture must start a Goal: {started:?}");
         };
         let paused = fixture
             .assert_paused(&started.task_id, started.execution_epoch, 0)
@@ -2315,8 +2315,16 @@ mod accept_error_tests {
         let frame = read_response_with_id(&mut stream, 4).await;
         assert!(frame["error"].is_null(), "{frame}");
         let resumed: SessionGoalResult = serde_json::from_value(frame["result"].clone()).unwrap();
-        let GoalResponse::Resumed(resumed) = resumed.response else {
-            panic!("an ordinary-limit pause must remain explicitly resumable");
+        let resumed = match resumed.response {
+            GoalResponse::Resumed(projection) => projection,
+            GoalResponse::Queued(crate::rpc::types::GoalQueuedControlWire::Resume) => {
+                let message = stream.next().await.unwrap().unwrap();
+                crate::rpc::goal_transport_test_support::assert_queued_resume_outcome(
+                    serde_json::from_str(message.to_text().unwrap()).unwrap(),
+                    SESSION_ID,
+                )
+            }
+            other => panic!("an ordinary-limit pause must remain explicitly resumable: {other:?}"),
         };
         assert_eq!(resumed.task_id, started.task_id);
         assert!(resumed.execution_epoch > paused.execution_epoch);

@@ -2199,7 +2199,7 @@ mod tests {
             .unwrap();
         let (_, started): (_, SessionGoalResult) = read_result(&mut reader).await;
         let GoalResponse::Started(started) = started.response else {
-            panic!("ordinary limit fixture must start a Goal");
+            panic!("ordinary limit fixture must start a Goal: {started:?}");
         };
         let expected_parent_requests = usize::from(case == OrdinaryCostLimitGoalCase::Verifier);
         let paused = fixture
@@ -2275,8 +2275,19 @@ mod tests {
                 .await
                 .unwrap();
             let (_, resumed): (_, SessionGoalResult) = read_result(&mut reader).await;
-            let GoalResponse::Resumed(resumed) = resumed.response else {
-                panic!("an ordinary-limit pause must remain explicitly resumable");
+            let resumed = match resumed.response {
+                GoalResponse::Resumed(projection) => projection,
+                GoalResponse::Queued(crate::rpc::types::GoalQueuedControlWire::Resume) => {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                    crate::rpc::goal_transport_test_support::assert_queued_resume_outcome(
+                        serde_json::from_str(&line).unwrap(),
+                        SESSION_ID,
+                    )
+                }
+                other => {
+                    panic!("an ordinary-limit pause must remain explicitly resumable: {other:?}")
+                }
             };
             assert_eq!(resumed.task_id, started.task_id);
             assert!(resumed.execution_epoch > paused.execution_epoch);
