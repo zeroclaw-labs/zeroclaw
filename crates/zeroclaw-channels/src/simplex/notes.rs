@@ -6,37 +6,29 @@
 //! transport result. Policy remains in the parent: `authorize` is rechecked at
 //! the last await before either transfer command is admitted.
 //!
-//! Native codec handling is still outstanding. For now ffprobe bounds duration
-//! and ffmpeg packet-copies the first audio stream into a finalized M4A for
-//! outbound notes. That interim path depends on AAC input for the M4A remux; a
-//! native decoder/container inspector should replace the external tools.
-
 use anyhow::{Context, Result, ensure};
 use base64::Engine as _;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
+    fs,
     io::Read as _,
     path::{Path, PathBuf},
-    process::Stdio,
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::Command,
-};
+use tokio::io::AsyncWriteExt;
 
-use super::{cli::Cli, format::simplex_text_messages};
+use super::{
+    cli::Cli,
+    format::simplex_text_messages,
+    note_audio::{self, ProviderAudioFormat, VoiceNoteLimits},
+};
 
 pub(super) const MAX_AUDIO: usize = 5 * 1024 * 1024;
 const MAX_ARTIFACTS: usize = 16;
 const ARTIFACT_TTL: Duration = Duration::from_secs(5 * 60);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
-const REMUX_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_PROBE_OUTPUT: usize = 16 * 1024;
 const RECOVERY_CHATS: usize = 20;
 const RECOVERY_ITEMS: usize = 20;
 const RECOVERY_WINDOW: chrono::Duration = chrono::Duration::hours(1);
@@ -188,7 +180,7 @@ impl Notes {
 
     /// Send formatted text and one voice note in the same CLI batch.
     ///
-    /// Audio preparation, ffprobe, and the authorization/config-revision
+    /// Audio preparation and the authorization/config-revision
     /// recheck all finish before the `_send` admission. A rejected command may
     /// still have been accepted by the CLI, so the artifact is retained until a
     /// terminal upload event or expiry.
@@ -198,9 +190,11 @@ impl Notes {
         contact: &str,
         text: &str,
         audio: &[u8],
+        duration: u64,
         authorize: impl Fn() -> bool + Send,
     ) -> Result<()> {
-        let result = Self::prepare_and_send(state, cli, contact, text, audio, authorize).await;
+        let result =
+            Self::prepare_and_send(state, cli, contact, text, audio, duration, authorize).await;
         match result {
             Ok(()) => Ok(()),
             Err((admitted, error)) => {
@@ -225,6 +219,7 @@ impl Notes {
         contact: &str,
         text: &str,
         audio: &[u8],
+        duration: u64,
         authorize: impl Fn() -> bool + Send,
     ) -> std::result::Result<(), (bool, anyhow::Error)> {
         if !valid_contact(contact) {
@@ -235,27 +230,10 @@ impl Notes {
         }
         let mut artifact = Self::artifact(Direction::Send, contact.to_owned(), None, None)
             .map_err(|error| (false, error))?;
-        let input = artifact.dir.path().join("encoded.m4a");
         artifact.path = artifact.dir.path().join("reply.m4a");
-        write_private(&input, audio)
+        write_private(&artifact.path, audio)
             .await
             .map_err(|error| (false, error))?;
-        finalize_voice_container(&input, &artifact.path)
-            .await
-            .map_err(|error| (false, error))?;
-        tokio::fs::remove_file(&input)
-            .await
-            .map_err(|error| (false, error.into()))?;
-        let seconds = duration(&artifact.path)
-            .await
-            .map_err(|error| (false, error))?;
-        let output_size = tokio::fs::metadata(&artifact.path)
-            .await
-            .map_err(|error| (false, error.into()))?
-            .len();
-        if output_size == 0 || output_size > MAX_AUDIO as u64 {
-            return Err((false, anyhow::anyhow!("simplex_voice_size_limit")));
-        }
 
         artifact.started = Instant::now();
         artifact.deadline = artifact.started + ARTIFACT_TTL;
@@ -268,7 +246,7 @@ impl Notes {
             "msgContent": {
                 "type": "voice",
                 "text": "",
-                "duration": seconds.ceil() as u64,
+                "duration": duration,
             },
         }));
         let payload = serde_json::to_string(&messages).map_err(|error| (false, error.into()))?;
@@ -542,18 +520,26 @@ impl Notes {
                     .is_some_and(|max| audio.len() as u64 <= max),
             "simplex_voice_size_limit"
         );
-        let seconds = duration(&artifact.path).await?;
-        ensure!(
-            artifact
-                .max_duration
-                .is_some_and(|maximum| seconds <= maximum as f64),
-            "simplex_voice_duration_limit"
-        );
         let extension = artifact
             .path
             .extension()
-            .and_then(|extension| extension.to_str())
+            .and_then(|value| value.to_str())
             .context("simplex_voice_filename_missing")?;
+        let format = ProviderAudioFormat::from_output_format(extension)?;
+        let limits = VoiceNoteLimits {
+            max_input_bytes: artifact.max_bytes.context("simplex_voice_size_limit")? as usize,
+            max_duration: Duration::from_secs(
+                artifact
+                    .max_duration
+                    .context("simplex_voice_duration_limit")?,
+            ),
+            ..Default::default()
+        };
+        let (audio, seconds) = tokio::task::spawn_blocking(move || {
+            let info = note_audio::inspect_audio(&audio, format, limits)?;
+            Ok::<_, anyhow::Error>((audio, info.duration().as_secs_f64()))
+        })
+        .await??;
         Ok(json!({
             "type": "voice_note",
             "contact": artifact.contact,
@@ -688,146 +674,6 @@ async fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes).await?;
     file.flush().await?;
     Ok(())
-}
-
-fn create_private_file(path: &Path) -> Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    options.open(path)?.sync_all()?;
-    Ok(())
-}
-
-fn media_command(program: &str) -> Command {
-    let mut command = Command::new(program);
-    command
-        .env_clear()
-        .envs(std::env::vars_os().filter(|(key, _)| {
-            key.to_str().is_some_and(|key| {
-                matches!(
-                    key,
-                    "PATH" | "TMPDIR" | "TMP" | "TEMP" | "LANG" | "LANGUAGE"
-                ) || key.starts_with("LC_")
-            })
-        }))
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    command
-}
-
-async fn probe_duration(path: &Path) -> Result<f64> {
-    let mut command = media_command("ffprobe");
-    command
-        .args([
-            "-v",
-            "error",
-            "-threads",
-            "1",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-        ])
-        .arg(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = command.spawn().context("simplex_voice_probe_failed")?;
-    let stdout = child.stdout.take().context("simplex_voice_probe_failed")?;
-    let result = tokio::time::timeout(PROBE_TIMEOUT, async {
-        let read = async {
-            let mut bytes = Vec::new();
-            stdout
-                .take((MAX_PROBE_OUTPUT + 1) as u64)
-                .read_to_end(&mut bytes)
-                .await?;
-            Ok::<_, std::io::Error>(bytes)
-        };
-        let (status, bytes) = tokio::try_join!(child.wait(), read)?;
-        Ok::<_, std::io::Error>((status, bytes))
-    })
-    .await;
-    let (status, bytes) = match result {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(error).context("simplex_voice_probe_failed");
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            anyhow::bail!("simplex_voice_probe_timeout");
-        }
-    };
-    ensure!(status.success(), "simplex_voice_probe_failed");
-    ensure!(
-        bytes.len() <= MAX_PROBE_OUTPUT,
-        "simplex_voice_probe_output_limit"
-    );
-    let text = std::str::from_utf8(&bytes)
-        .context("simplex_voice_invalid_duration")?
-        .trim();
-    let seconds = text
-        .parse::<f64>()
-        .context("simplex_voice_invalid_duration")?;
-    ensure!(
-        seconds.is_finite() && seconds > 0.0,
-        "simplex_voice_invalid_duration"
-    );
-    Ok(seconds)
-}
-
-async fn duration(path: &Path) -> Result<f64> {
-    probe_duration(path).await
-}
-
-async fn finalize_voice_container(input: &Path, output: &Path) -> Result<()> {
-    create_private_file(output)?;
-    let mut command = media_command("ffmpeg");
-    command
-        .args([
-            "-v",
-            "error",
-            "-nostdin",
-            "-y",
-            "-threads",
-            "1",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-i",
-        ])
-        .arg(input)
-        .args([
-            "-map",
-            "0:a:0",
-            "-vn",
-            "-c:a",
-            "copy",
-            "-movflags",
-            "+faststart",
-            "-f",
-            "ipod",
-        ])
-        .arg(output)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let mut child = command.spawn().context("simplex_voice_remux_failed")?;
-    match tokio::time::timeout(REMUX_TIMEOUT, child.wait()).await {
-        Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(Ok(_)) => anyhow::bail!("simplex_voice_remux_failed"),
-        Ok(Err(error)) => Err(error).context("simplex_voice_remux_failed"),
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            anyhow::bail!("simplex_voice_remux_timeout")
-        }
-    }
 }
 
 async fn read_capability_bounded(dir: &Path, path: &Path) -> Result<Vec<u8>> {
@@ -1002,7 +848,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires SIMPLEX_CLI_PATH, ffmpeg, and access to SimpleX relays"]
+    #[ignore = "requires SIMPLEX_CLI_PATH and access to SimpleX relays"]
     async fn official_cli_round_trips_native_voice_note() {
         async fn start(
             root: &Path,
@@ -1015,7 +861,7 @@ mod tests {
                 .local_addr()
                 .unwrap()
                 .port();
-            let child = Command::new(binary)
+            let child = tokio::process::Command::new(binary)
                 .args(["-d"])
                 .arg(root.join(name))
                 .args([
@@ -1025,9 +871,9 @@ mod tests {
                     name,
                     "--mute",
                 ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .kill_on_drop(true)
                 .spawn()
                 .unwrap();
@@ -1079,28 +925,10 @@ mod tests {
                 .as_u64()
                 .unwrap()
                 .to_string();
-            let fixture = media_command("ffmpeg")
-                .args([
-                    "-v",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "anullsrc=r=16000:cl=mono",
-                    "-t",
-                    "0.4",
-                    "-c:a",
-                    "aac",
-                    "-movflags",
-                    "frag_keyframe+empty_moov",
-                    "-f",
-                    "mp4",
-                    "pipe:1",
-                ])
-                .output()
-                .await
-                .unwrap();
-            assert!(fixture.status.success());
+            let wav = crate::tts::speech::tests::silence_wav(6400);
+            let fixture =
+                note_audio::encode_voice_note(&[wav], ProviderAudioFormat::Wav, Default::default())
+                    .unwrap();
             let outgoing = Mutex::new(Notes::default());
             let incoming = Mutex::new(Notes::default());
             Notes::send(
@@ -1108,7 +936,8 @@ mod tests {
                 &mut a,
                 &recipient,
                 "**Rust** voice",
-                &fixture.stdout,
+                &fixture.m4a,
+                fixture.message_duration_secs(),
                 || true,
             )
             .await

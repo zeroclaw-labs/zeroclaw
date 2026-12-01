@@ -1663,7 +1663,7 @@ jobs:
           - name: SimpleX
             command: >-
               cargo nextest run --locked -p zeroclaw-channels
-              --no-default-features --features channel-simplex --lib
+              --no-default-features --features simplex-native-call --lib
               -E 'test(/^(simplex|transcription::live)::/)'
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2

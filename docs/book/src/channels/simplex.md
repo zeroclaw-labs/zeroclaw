@@ -7,18 +7,23 @@ separate Node.js/Chromium helper supplies virtual audio using SimpleX's
 unmodified WebRTC implementation. No phone number, registered account, physical
 microphone, or telephony provider is required.
 
-For direct messages without calls, omit `bridge_command` and leave
-`calls_enabled` off. ZeroClaw connects to the official SimpleX CLI directly
-from Rust for text, quotes, live replies, bot menu registration, and voice note
-transfers. Voice notes still require ffmpeg and ffprobe for audio processing.
-Encrypted calls still use the Node.js and Chromium helper described below.
+Omit `bridge_command` for the Rust transport. Text and voice notes only need
+the official SimpleX CLI. Enable the optional `simplex-native-call` build
+feature for encrypted audio calls, and supply the TURN username and password
+through the daemon environment as `SIMPLEX_TURN_USERNAME` and
+`SIMPLEX_TURN_PASSWORD`. The Rust media path uses the SimpleX relay at
+`turn.simplex.im:443` over TLS and offers no direct ICE route.
 
 ## Install
 
-Build ZeroClaw with `cargo build --release --features embedded-web,channel-simplex`.
-Install ffmpeg and ffprobe with AAC support if you use voice notes. For
-encrypted calls, also install Node.js 20 or newer and prepare the helper from
-the repository root:
+Build with `cargo build --release --features channel-simplex` for messages and
+voice notes, or build with `--features simplex-native-call` for calls. Add
+`embedded-web` if you also want the bundled dashboard. The Rust transport
+does not run Node, Chromium, ffmpeg, or ffprobe.
+
+During the draft migration, the existing bridge remains available for
+comparison and rollback. To run it, install Node.js 20 or newer and ffmpeg
+and ffprobe with AAC support, then run:
 
 ```sh
 cd contrib/simplex
@@ -93,8 +98,7 @@ commands are context only; to run a command, send it as your own message.
 [channels.simplex.personal]
 enabled = true
 websocket_url = "ws://127.0.0.1:5225"
-bridge_command = ["node", "/absolute/path/to/contrib/simplex/bridge.mjs"]
-calls_enabled = true
+calls_enabled = true # Requires the simplex-native-call build feature and TURN credentials.
 interrupt_on_new_message = false
 
 [peer_groups.simplex_owner]
@@ -282,7 +286,7 @@ no transcript migration or permanent-history store.
 ## Text formatting
 
 Approved outbound text is converted from standard Markdown to SimpleX's inline
-formatting at the helper's send boundary. This covers ordinary messages,
+formatting before sending through the CLI. This covers ordinary messages,
 intermediate narration and the text delivered alongside voice notes. Conversation
 history and speech synthesis retain their original text.
 
@@ -314,7 +318,7 @@ cargo test -p zeroclaw-channels --features channel-simplex --lib \
   simplex::notes::tests::official_cli_round_trips_native_voice_note -- --ignored
 ```
 
-This requires ffmpeg, ffprobe, and access to the public SimpleX relays.
+This requires access to the public SimpleX relays.
 
 Run the Node tests from `contrib/simplex`. `ffmpeg` and `ffprobe` are required
 for the voice-note tests:

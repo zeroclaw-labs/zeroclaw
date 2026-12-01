@@ -21,10 +21,15 @@ use tokio_util::sync::CancellationToken;
 use zeroclaw_api::channel::{Channel, ChannelControl, ChannelMessage, ProgressEvent, SendMessage};
 use zeroclaw_config::live::{ConfigRevision, LiveConfigHandle};
 
+#[cfg(feature = "simplex-native-call")]
+mod call_crypto;
 mod cli;
 mod format;
 mod ingress;
 mod live_text;
+#[cfg(feature = "simplex-native-call")]
+mod native_call;
+mod note_audio;
 mod notes;
 mod recovery;
 
@@ -79,6 +84,8 @@ struct Inner {
     pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
     drafts: Mutex<HashMap<String, VoiceDraft>>,
     native_live: Mutex<HashMap<String, Arc<tokio::sync::Mutex<live_text::LiveText>>>>,
+    #[cfg(feature = "simplex-native-call")]
+    native_call: Mutex<Option<Arc<native_call::Call>>>,
     native_notes: Mutex<notes::Notes>,
     native_note_uploads: tokio::sync::Semaphore,
     recognition: Mutex<HashMap<String, CallRecognition>>,
@@ -174,6 +181,8 @@ impl SimplexChannel {
                 pending: Mutex::new(HashMap::new()),
                 drafts: Mutex::new(HashMap::new()),
                 native_live: Mutex::new(HashMap::new()),
+                #[cfg(feature = "simplex-native-call")]
+                native_call: Mutex::default(),
                 native_notes: Mutex::default(),
                 native_note_uploads: tokio::sync::Semaphore::new(2),
                 recognition: Mutex::new(HashMap::new()),
@@ -384,6 +393,7 @@ impl SimplexChannel {
         contact: &str,
         text: &str,
         audio: &str,
+        duration: u64,
         revision: ConfigRevision,
     ) -> Result<()> {
         let _permit = self.inner.native_note_uploads.try_acquire().map_err(|_| {
@@ -401,6 +411,7 @@ impl SimplexChannel {
             contact,
             text,
             &bytes,
+            duration,
             || self.allowed(contact, false) && self.inner.config.revision() == revision,
         )
         .await
@@ -408,6 +419,17 @@ impl SimplexChannel {
 
     async fn request_reply(&self, mut value: Value) -> Result<Value> {
         if self.uses_native_text() {
+            #[cfg(feature = "simplex-native-call")]
+            if matches!(
+                value["type"].as_str(),
+                Some("audio" | "speech_start" | "stop_audio" | "hangup")
+            ) {
+                let call = self.inner.native_call.lock().clone();
+                let call = call
+                    .filter(|call| call.matches(value["contact"].as_str().unwrap_or_default()))
+                    .context("simplex_call_closed")?;
+                return call.request(value).await;
+            }
             if value["type"] == "receive_voice" {
                 self.native_receive_note(&value).await?;
                 return Ok(Value::Null);
@@ -729,8 +751,20 @@ impl SimplexChannel {
                     _ => self.start_note(recipient, force_voice)?,
                 };
                 let parts = note.job.finish(text).await?;
-                let audio = note.manager.concat_parts_to_m4a(&parts).await?;
-                ensure!(audio.len() <= 5 * 1024 * 1024, "simplex_voice_size_limit");
+                let (audio, duration) = if self.uses_native_text() {
+                    let format = note_audio::ProviderAudioFormat::from_output_format(
+                        note.manager.agent_output_format().unwrap_or("wav"),
+                    )?;
+                    let encoded = tokio::task::spawn_blocking(move || {
+                        note_audio::encode_voice_note(&parts, format, Default::default())
+                    })
+                    .await??;
+                    let duration = encoded.message_duration_secs();
+                    (encoded.m4a, duration)
+                } else {
+                    (note.manager.concat_parts_to_m4a(&parts).await?, 0)
+                };
+                ensure!(audio.len() <= notes::MAX_AUDIO, "simplex_voice_size_limit");
                 ensure!(
                     self.allowed(recipient, false),
                     "simplex_contact_not_authorized"
@@ -738,6 +772,7 @@ impl SimplexChannel {
                 Ok::<_, anyhow::Error>((
                     note.revision,
                     base64::engine::general_purpose::STANDARD.encode(audio),
+                    duration,
                 ))
             }
             .await;
@@ -770,13 +805,13 @@ impl SimplexChannel {
         }
         if self.uses_native_text() {
             let text = if text_committed { "" } else { text };
-            if let Some((revision, audio)) = voice
+            if let Some((revision, audio, duration)) = voice
                 && self.inner.config.revision() == revision
                 && self.allowed(recipient, false)
                 && self.wants_note(recipient, force_voice)
             {
                 match self
-                    .native_send_note(recipient, text, &audio, revision)
+                    .native_send_note(recipient, text, &audio, duration, revision)
                     .await
                 {
                     Ok(()) => return Ok(()),
@@ -804,7 +839,7 @@ impl SimplexChannel {
         }
         if text_committed {
             if self.allowed(recipient, false)
-                && let Some((revision, audio)) = voice
+                && let Some((revision, audio, _)) = voice
                 && self.wants_note(recipient, force_voice)
                 && revision == self.inner.config.revision()
                 && self
@@ -827,7 +862,7 @@ impl SimplexChannel {
             self.allowed(recipient, false),
             "simplex_contact_not_authorized"
         );
-        let voice = voice.and_then(|(revision, audio)| {
+        let voice = voice.and_then(|(revision, audio, _)| {
             (self.wants_note(recipient, force_voice) && revision == self.inner.config.revision())
                 .then_some(audio)
         });
@@ -1647,6 +1682,10 @@ impl Channel for SimplexChannel {
             .context("simplex_alias_missing")?;
         settings.validate(&self.inner.alias)?;
         if settings.bridge_command.is_empty() {
+            ensure!(
+                !settings.calls_enabled || cfg!(feature = "simplex-native-call"),
+                "simplex_native_calls_not_compiled"
+            );
             let mut cli = cli::Cli::connect(&settings, &self.inner.alias).await?;
             let cancel = self.inner.cancel.lock().clone();
             let mut ingress =
@@ -1666,6 +1705,8 @@ impl Channel for SimplexChannel {
             let mut menu_pending = true;
             let mut expiry = tokio::time::interval(Duration::from_secs(5));
             let mut note_tasks = JoinSet::new();
+            #[cfg(feature = "simplex-native-call")]
+            let mut call_tasks = JoinSet::new();
             loop {
                 tokio::select! {
                     () = cancel.cancelled() => return Ok(()),
@@ -1693,6 +1734,33 @@ impl Channel for SimplexChannel {
                     _ = note_tasks.join_next(), if !note_tasks.is_empty() => {}
                     frame = cli.next_event() => {
                         let frame = frame?;
+                        #[cfg(feature = "simplex-native-call")]
+                        {
+                            match frame["type"].as_str() {
+                                Some("callInvitation") if call_tasks.len() < 8 => {
+                                    let channel = self.clone();
+                                    let tx = ingress.tx.clone();
+                                    let invitation = frame.clone();
+                                    call_tasks.spawn(async move {
+                                        native_call::invitation(channel, invitation, tx).await
+                                    });
+                                }
+                                Some("callAnswer" | "callExtraInfo" | "callEnded") => {
+                                    let contact = frame["contact"]["contactId"].as_u64().map(|id| id.to_string());
+                                    if let Some(call) = self.inner.native_call.lock().as_ref().filter(|call| {
+                                        contact.as_deref().is_some_and(|contact| call.matches(contact))
+                                    }) {
+                                        call.signal(frame.clone());
+                                    }
+                                }
+                                _ => {}
+                            }
+                            while let Some(joined) = call_tasks.try_join_next() {
+                                if let Ok(Err(error)) = joined {
+                                    self.report_event_failure("", false, error).await;
+                                }
+                            }
+                        }
                         for event in ingress::text_events(&frame) {
                             ingress.submit(event)?;
                         }
@@ -1863,7 +1931,7 @@ impl Channel for SimplexChannel {
             self.allowed(&message.recipient, false),
             "simplex_contact_not_authorized"
         );
-        if self.uses_native_text() || message.thread_ts.is_none() {
+        if message.thread_ts.is_none() {
             if self.uses_native_text()
                 && (message.suppress_voice
                     || !self.wants_note(&message.recipient, message.force_voice))
@@ -2409,7 +2477,8 @@ impl VoiceDraft {
                     );
                     channel
                             .request(json!({"type": "audio", "contact": contact, "scope": scope,
-                        "audio": base64::engine::general_purpose::STANDARD.encode(audio), "text":segment}))
+                        "audio": base64::engine::general_purpose::STANDARD.encode(audio), "text":segment,
+                        "format":manager.agent_output_format().unwrap_or("wav")}))
                     .await?;
                     spoken.push(segment.clone());
                     continue;
