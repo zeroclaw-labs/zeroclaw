@@ -1727,7 +1727,8 @@ pub fn run_tool_call_loop(
 /// Scope the conversation's link provenance store over the loop, recording
 /// the turn's opening input first. A nested loop keeps the store its parent
 /// scoped. With `web_fetch.provenance` off no store is scoped, so nothing is
-/// recorded.
+/// recorded. The loop future is boxed so this wrapper does not add its full
+/// size to the caller's stack.
 async fn run_tool_call_loop_impl<'a>(
     p: ToolLoop<'a>,
     initial_ingress: Option<InitialIngressSubject<'a>>,
@@ -1738,12 +1739,12 @@ async fn run_tool_call_loop_impl<'a>(
         config.web_fetch.provenance == zeroclaw_config::schema::WebFetchProvenanceMode::Off
     });
     if provenance_off {
-        return run_tool_call_loop_scoped(
+        return Box::pin(run_tool_call_loop_scoped(
             p,
             initial_ingress,
             seed_reported_usage,
             repetition_guard,
-        )
+        ))
         .await;
     }
     let store = zeroclaw_api::link_provenance::LinkProvenance::current().unwrap_or_else(|| {
@@ -1769,7 +1770,12 @@ async fn run_tool_call_loop_impl<'a>(
     zeroclaw_api::TOOL_LOOP_LINK_PROVENANCE
         .scope(
             Some(store),
-            run_tool_call_loop_scoped(p, initial_ingress, seed_reported_usage, repetition_guard),
+            Box::pin(run_tool_call_loop_scoped(
+                p,
+                initial_ingress,
+                seed_reported_usage,
+                repetition_guard,
+            )),
         )
         .await
 }
