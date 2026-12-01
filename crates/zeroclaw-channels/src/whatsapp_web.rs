@@ -4943,6 +4943,19 @@ fn render_image_preview(
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("could not read image: {e}"))?;
+    // `WebPDecoder` neither enforces `Limits::max_alloc` nor reports its working
+    // planes through `total_bytes`, so the checks below cannot see what a WebP
+    // really asks for. Apply the header gate the inbound path uses: it projects
+    // the decode peak, scratch included, and refuses before anything is decoded.
+    // Other formats are fully described by `total_bytes`.
+    if reader.format() == Some(image::ImageFormat::WebP) {
+        zeroclaw_providers::multimodal::ensure_decode_within_per_image_cap(
+            "outgoing image preview",
+            "image/webp",
+            bytes,
+        )
+        .map_err(|e| format!("WebP refused before decoding: {e:#}"))?;
+    }
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(max_source_side);
     limits.max_image_height = Some(max_source_side);
@@ -5296,9 +5309,9 @@ mod tests {
 
     /// `image-webp` sizes its working planes from the header, and neither
     /// `Limits` nor the `total_bytes` check sees them: a 3000x3000 lossless WebP
-    /// is a few KB on disk, its output buffer is 27 MB (inside the 256 MiB
-    /// budget), yet the gate projects 3000*3000*(3 output + 5 scratch) =
-    /// 72_000_000 bytes, over the 64 MiB per-image cap.
+    /// is a few KB on disk and its output buffer fits this function's own
+    /// budget, but the gate also charges the decoder's working planes, which
+    /// puts the projected peak over the per-image cap.
     #[test]
     #[cfg(feature = "whatsapp-web")]
     fn image_preview_refuses_a_webp_whose_decode_peak_is_over_the_per_image_cap() {
@@ -5315,8 +5328,8 @@ mod tests {
         )
         .expect_err("a WebP over the per-image cap gets no preview");
         assert!(
-            error.contains("per-image limit"),
-            "refusal must come from the per-image cap: {error}"
+            error.contains("refused before decoding") && error.contains("per-image limit"),
+            "refusal must come from the per-image cap, before decoding: {error}"
         );
     }
 
@@ -5335,9 +5348,11 @@ mod tests {
     }
 
     /// The gate is for WebP only. A 4096x4096 RGBA PNG decodes to exactly the
-    /// 64 MiB per-image cap, which the gate would refuse, but its decode is
-    /// fully described by `total_bytes` and sits inside this function's own
-    /// 256 MiB budget, so it keeps its preview.
+    /// per-image cap, which the gate would refuse, but its decode is fully
+    /// described by `total_bytes` and sits inside this function's own budget,
+    /// so it keeps its preview. (A still PNG is charged its `total_bytes` and
+    /// no scratch, so a PNG the gate refuses decodes to at least the cap and
+    /// this fixture cannot be smaller.)
     #[test]
     #[cfg(feature = "whatsapp-web")]
     fn image_preview_does_not_apply_the_webp_gate_to_other_formats() {
