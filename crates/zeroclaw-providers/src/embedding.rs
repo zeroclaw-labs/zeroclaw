@@ -39,7 +39,7 @@ pub struct OpenAiEmbedding {
     model: String,
     dims: usize,
     request_timeout_secs: u64,
-    #[cfg(feature = "memory-turso")]
+    #[cfg(feature = "local-direct-embedding")]
     direct_client: Option<reqwest::Client>,
 }
 
@@ -57,7 +57,7 @@ impl OpenAiEmbedding {
             model: model.to_string(),
             dims,
             request_timeout_secs: EMBEDDING_REQUEST_TIMEOUT_SECS,
-            #[cfg(feature = "memory-turso")]
+            #[cfg(feature = "local-direct-embedding")]
             direct_client: None,
         }
     }
@@ -69,8 +69,8 @@ impl OpenAiEmbedding {
     }
 
     /// A local-only preview must not send document text through a proxy or follow redirects.
-    #[cfg(feature = "memory-turso")]
-    pub(crate) fn direct_local(base_url: &str, model: &str, dims: usize) -> anyhow::Result<Self> {
+    #[cfg(feature = "local-direct-embedding")]
+    pub fn direct_local(base_url: &str, model: &str, dims: usize) -> anyhow::Result<Self> {
         let mut provider = Self::new(base_url, "", model, dims);
         provider.direct_client = Some(
             reqwest::Client::builder()
@@ -88,7 +88,7 @@ impl OpenAiEmbedding {
     }
 
     fn http_client(&self) -> reqwest::Client {
-        #[cfg(feature = "memory-turso")]
+        #[cfg(feature = "local-direct-embedding")]
         if let Some(client) = &self.direct_client {
             return client.clone();
         }

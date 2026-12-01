@@ -33,7 +33,7 @@ turso = { version = "=0.9.0-pre.6", default-features = false, features = ["fts"]
 libc = "0.2"
 
 [features]
-memory-turso = ["dep:turso", "zeroclaw-config/memory-turso"]
+memory-turso = ["dep:turso", "zeroclaw-config/memory-turso", "zeroclaw-providers/local-direct-embedding"]
 memory-postgres = ["dep:postgres", "zeroclaw-config/memory-postgres", "tokio/rt"]
 
 [dev-dependencies]
