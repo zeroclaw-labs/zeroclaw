@@ -94,8 +94,8 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
   // there (top/bottom) instead of side-by-side; see the split container below.
   const effectiveLayout: WorkspaceLayout = layout;
 
-  // The two aliases shown in split. Default the second to the next open chat
-  // after the active one (or the active itself if it's the only chat).
+  // The panes shown in split. Keep the companion pane when the active chat
+  // changes to one that's currently hidden.
   const resolvedSplit = useMemo<[string, string | null]>(() => {
     const has = (k: string | null): boolean => !!k && tabs.some((tb) => tb.key === k);
     const left = has(splitKeys[0]) ? splitKeys[0] : (activeTab?.key ?? '');
@@ -103,8 +103,12 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
     if (!has(right) || right === left) {
       right = tabs.find((tb) => tb.key !== left)?.key ?? null;
     }
+    const active = activeTab?.key;
+    if (effectiveLayout === 'split' && active && active !== left && active !== right) {
+      return [active, right];
+    }
     return [left, right];
-  }, [splitKeys, tabs, activeTab]);
+  }, [splitKeys, tabs, activeTab, effectiveLayout]);
 
   // Keys of the panes currently visible (so background panes can be `hidden`).
   const visibleKeys = useMemo<Set<string>>(() => {
@@ -197,6 +201,12 @@ export default function ChatWorkspace({ initialAlias, allowedAliases }: ChatWork
   // Persist workspace shape on any structural change.
   useEffect(() => {
     if (!activeTab) return;
+    if (layout === 'split') {
+      // Focusing the companion should keep the pair currently on screen.
+      setSplitKeys((prev) =>
+        prev[0] === resolvedSplit[0] && prev[1] === resolvedSplit[1] ? prev : resolvedSplit,
+      );
+    }
     const snapshot: PersistedState = {
       version: 2,
       tabs,
