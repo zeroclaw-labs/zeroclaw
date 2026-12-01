@@ -4600,7 +4600,7 @@ async fn matrix_goal_and_rpc_pending_controls_are_revoked_by_one_live_disable() 
     config.data_dir = directory.path().to_path_buf();
     config.config_path = directory.path().join("config.toml");
     configure_matrix_fixture_verifier(&mut config);
-    // Keep the fixture's Matrix binding; only the workspace is test-owned.
+    // Keep the fixture's Matrix binding and configure a dispatchable test agent.
     let mut agent = config.agents["test-agent"].clone();
     agent.workspace.path = Some(directory.path().to_path_buf());
     agent.model_provider = "custom.fixture".into();
@@ -4745,6 +4745,7 @@ async fn matrix_goal_and_rpc_pending_controls_are_revoked_by_one_live_disable() 
             "protocol_version": 1,
             "tui_id": RPC_OWNER,
             "tui_sig": tui_sig,
+            "clientCapabilities": { "goalStreamOwnership": {} },
         }),
     )
     .await;
