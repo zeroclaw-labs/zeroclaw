@@ -359,9 +359,14 @@ impl GoalExecutionRestartGate {
         }
         // Never wait for the restart writer while a caller may hold a
         // session lease needed by an earlier admission.
-        let guard = Arc::clone(&self.barrier)
-            .try_read_owned()
-            .map_err(|_| anyhow::anyhow!("Goal execution is quiescing for daemon restart"))?;
+        let guard = Arc::clone(&self.barrier).try_read_owned().map_err(|_| {
+            zeroclaw_log::record!(
+                DEBUG,
+                zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note),
+                "Goal admission refused while daemon restart is quiescing"
+            );
+            anyhow::Error::msg("Goal execution is quiescing for daemon restart")
+        })?;
         if self.closed.load(Ordering::Acquire) {
             drop(guard);
             bail!("Goal execution is quiescing for daemon restart");
@@ -1407,8 +1412,16 @@ impl GoalExecutionSupervisor {
                                         Ok(GoalTransitionResult::Applied) => {}
                                         Ok(_) => {
                                             error.get_or_insert_with(|| {
-                                                anyhow::anyhow!(
-                                                    "restart could not fence exhausted Goal epoch"
+                                                zeroclaw_log::record!(
+                                                    ERROR,
+                                                    zeroclaw_log::Event::new(
+                                                        module_path!(),
+                                                        zeroclaw_log::Action::Note
+                                                    ),
+                                                    "Restart could not fence exhausted Goal epoch"
+                                                );
+                                                anyhow::Error::msg(
+                                                    "restart could not fence exhausted Goal epoch",
                                                 )
                                             });
                                         }
@@ -1418,8 +1431,16 @@ impl GoalExecutionSupervisor {
                                     }
                                 } else {
                                     error.get_or_insert_with(|| {
-                                        anyhow::anyhow!(
-                                            "restart could not fence running Goal epoch"
+                                        zeroclaw_log::record!(
+                                            ERROR,
+                                            zeroclaw_log::Event::new(
+                                                module_path!(),
+                                                zeroclaw_log::Action::Note
+                                            ),
+                                            "Restart could not fence running Goal epoch"
+                                        );
+                                        anyhow::Error::msg(
+                                            "restart could not fence running Goal epoch",
                                         )
                                     });
                                 }
