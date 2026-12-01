@@ -1888,6 +1888,7 @@ goal-mode-failure-other = The Goal failed for an unexpected execution reason.
 # Goal start requires explicit limits or configured defaults.
 goal-mode-budget-required = Set --tokens or --cost-usd, or configure goal.default_token_limit and goal.default_cost_limit_usd.
 
+rpc-goal-client-update-required = Goal Mode requires an updated client that supports Goal stream ownership. Ordinary chat is still available.
 goal-mode-child-foreground-only = Goal Mode permits only synchronous foreground child execution.
 goal-mode-child-route-unsupported = Goal Mode cannot start an agent through this tool. Use a supported foreground delegation tool instead.
 goal-mode-child-recursion-disallowed = A Goal child cannot create another child.
