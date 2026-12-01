@@ -572,6 +572,18 @@ pub fn flush_for_test() -> Result<()> {
     flush()
 }
 
+/// Build a log payload only when the installed writer's tool I/O policy
+/// permits it. Never invoke the renderer during writer handoff or when the
+/// tool is denied; payloads must be gated before `record!` fans out.
+pub fn with_tool_io_capture(tool: &str, render: impl FnOnce(&ResolvedPolicy)) {
+    if let Some(state) = current_state()
+        && state.policy.tool_io.captures_io()
+        && !state.policy.is_tool_denylisted(tool)
+    {
+        render(&state.policy);
+    }
+}
+
 /// Resolved LLM-request-payload capture policy + the truncate cap, for the
 /// turn engine's `announce_llm_request`. `None` when no writer is installed
 /// (the policy defaults to `off`, so callers treat "no writer" as "off").
