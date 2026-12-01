@@ -241,9 +241,15 @@ fn should_skip_entry(key: &str, content: &str) -> bool {
     if key.trim().to_ascii_lowercase().ends_with("_history") {
         return true;
     }
-    // Image-bearing notes duplicate images. Both fields are rendered into
-    // the user message, so either field could otherwise select a video.
-    if content.contains("[IMAGE:") || content.contains("[VIDEO:") || key.contains("[VIDEO:") {
+    // The renderer inserts ": " after the key, which can complete a marker
+    // prefix even when neither stored field contains the colon.
+    if key.ends_with("[IMAGE") || key.ends_with("[VIDEO") {
+        return true;
+    }
+    if [key, content]
+        .iter()
+        .any(|field| field.contains("[IMAGE:") || field.contains("[VIDEO:"))
+    {
         return true;
     }
     // Orphan tool_result blocks recalled into a fresh session present the
@@ -990,6 +996,10 @@ mod tests {
             ),
             entry("clip", "see [VIDEO:fixture]", MemoryCategory::Core, None),
             entry("[VIDEO:fixture]", "clip label", MemoryCategory::Core, None),
+            entry("split [VIDEO", "fixture]", MemoryCategory::Core, None),
+            entry("[IMAGE:fixture]", "photo label", MemoryCategory::Core, None),
+            entry("split [IMAGE", "fixture]", MemoryCategory::Core, None),
+            entry("format [VIDEO]", "plain text", MemoryCategory::Core, None),
             entry("keeper", "real knowledge", MemoryCategory::Core, None),
         ]);
         let observer = RecordingObserver::default();
@@ -1014,6 +1024,7 @@ mod tests {
         assert!(!context.contains("[IMAGE:"));
         assert!(!context.contains("[VIDEO:"));
         assert!(!context.contains("<tool_result"));
+        assert!(context.contains("format [VIDEO]: plain text"));
         assert!(context.contains("keeper: real knowledge"));
     }
 
