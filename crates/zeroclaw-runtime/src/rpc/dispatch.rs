@@ -60896,6 +60896,7 @@ mod tests {
             let config_path = config.config_path.clone();
             let (mut driver, sessions, backend, _acp) = make_persistence_test_dispatcher(config, &data_dir);
             driver.set_tui_id_for_test(Some("retained-policy-owner".into()));
+            driver.client_goal_stream_ownership = true;
             let (provider, mut started, release) = gated_provider();
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             install_state_test_session_at(&sessions, &backend, "retained-policy-goal",
@@ -61636,6 +61637,7 @@ mod tests {
             let data_dir = config.data_dir.clone();
             let (mut dispatcher, sessions, backend, _acp) = make_persistence_test_dispatcher(config, &data_dir);
             dispatcher.set_tui_id_for_test(Some("save-failure-owner".into()));
+            dispatcher.client_goal_stream_ownership = true;
             install_state_test_session_at(&sessions, &backend, "save-failure-new", DummyModelProvider,
                 Some("save-failure-owner"), &data_dir).await;
             let error = dispatcher.handle_config_set(&json!({"prop": "goal.enabled", "value": "false"})).await.unwrap_err();
@@ -61830,6 +61832,7 @@ mod tests {
             ).unwrap();
             let (mut dispatcher, sessions, backend, _acp) = make_persistence_test_dispatcher(config, &data_dir);
             dispatcher.set_tui_id_for_test(Some("storage-failure-owner".into()));
+            dispatcher.client_goal_stream_ownership = true;
             install_state_test_session_at(&sessions, &backend, "storage-failure-new", DummyModelProvider,
                 Some("storage-failure-owner"), &data_dir).await;
             let live_before = serde_json::to_value(&*dispatcher.ctx.config.read()).unwrap();
@@ -61991,6 +61994,7 @@ mod tests {
                 let (mut dispatcher, sessions, backend, _acp) =
                     make_persistence_test_dispatcher(config, &data_dir);
                 dispatcher.register_tui_for_test("policy-owner");
+                dispatcher.client_goal_stream_ownership = true;
                 let (outbound, frames) = tokio::sync::mpsc::channel(64);
                 dispatcher.rpc = Arc::new(RpcOutbound::new(outbound));
                 let (goal_provider, goal_entered, release_goal) = gated_provider();
