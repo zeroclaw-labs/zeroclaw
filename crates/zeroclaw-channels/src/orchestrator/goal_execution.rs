@@ -4573,7 +4573,16 @@ mod tests {
             .iter()
             .filter_map(|(_, content)| content["body"].as_str())
             .collect();
-        assert!(bodies.contains(&started_notice.as_str()));
+        let mut started_bodies = bodies
+            .iter()
+            .filter(|body| body.lines().next() == Some(started_notice.as_str()));
+        let started_body = started_bodies
+            .next()
+            .expect("the SDK must deliver the start acknowledgement");
+        assert!(
+            started_bodies.next().is_none(),
+            "duplicate start acknowledgement"
+        );
         assert!(bodies.contains(&candidate));
         assert!(bodies.contains(&paused_notice.as_str()));
         let draft = recorded
@@ -4594,7 +4603,7 @@ mod tests {
         let events = trace.0.lock().unwrap().clone();
         let position = |event: &str| events.iter().position(|item| item == event).unwrap();
         assert!(
-            position(&format!("matrix-send:{started_notice}")) < position("worker-call"),
+            position(&format!("matrix-send:{started_body}")) < position("worker-call"),
             "start acknowledgement must precede Goal worker activity: {events:?}"
         );
         assert!(
