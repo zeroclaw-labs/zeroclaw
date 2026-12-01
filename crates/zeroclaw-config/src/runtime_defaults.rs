@@ -5,7 +5,7 @@
 //! This module is the single definition of those values. `ResolvedRuntime`'s
 //! `Default`, the `Config::effective_*` resolvers, and the runtime's own
 //! fallbacks (the tool-loop iteration guard, delegation, the channel history
-//! cache, memory recall) reference these constants instead of repeating the
+//! fallback, memory recall) reference these constants instead of repeating the
 //! numbers, so changing a default is a one-line change here.
 //!
 //! The context-window stand-in for a model whose window is unknown lives
