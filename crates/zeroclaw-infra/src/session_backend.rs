@@ -3,6 +3,10 @@
 use chrono::{DateTime, Utc};
 use zeroclaw_api::model_provider::ChatMessage;
 
+use crate::session_disposition::{
+    SessionDispositionIdentity, SessionDispositionObservation, SessionDispositionWitness,
+};
+
 /// Metadata about a persisted session.
 #[derive(Debug, Clone)]
 pub struct SessionMetadata {
@@ -69,8 +73,63 @@ pub struct TimestampedMessage {
     pub created_at: Option<DateTime<Utc>>,
 }
 
-/// Trait for session persistence backends.
-/// Implementations must be `Send + Sync` for sharing across async tasks.
+/// A persisted chat row. The optional opaque ID identifies this assistant
+/// reply to a reconnecting native client; it is not part of the model message.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SessionTranscriptRow {
+    #[serde(flatten)]
+    pub message: ChatMessage,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_reply_occurrence"
+    )]
+    pub reply_occurrence: Option<String>,
+}
+
+impl SessionTranscriptRow {
+    pub(crate) fn from_json_line(line: &str) -> serde_json::Result<Self> {
+        // Older readers recognized the message independently of extension
+        // fields. An ambiguous (e.g. duplicate) marker or legacy positional
+        // encoding provides no identity, but cannot erase a valid message.
+        serde_json::from_str(line).or_else(|error| {
+            serde_json::from_str::<ChatMessage>(line)
+                .map(Into::into)
+                .map_err(|_| error)
+        })
+    }
+}
+
+impl From<ChatMessage> for SessionTranscriptRow {
+    fn from(message: ChatMessage) -> Self {
+        Self {
+            message,
+            reply_occurrence: None,
+        }
+    }
+}
+
+fn read_reply_occurrence<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    // An unrecognized marker is not proof of identity, but neither should it
+    // make an otherwise valid message disappear during compaction.
+    Ok(
+        match <serde_json::Value as serde::Deserialize>::deserialize(deserializer)? {
+            serde_json::Value::String(id) if !id.is_empty() => Some(id),
+            _ => None,
+        },
+    )
+}
+
+/// A caller-owned, synchronous authority hold. Storage knows no runtime policy.
+pub trait SessionEffectGuard {}
+impl<T> SessionEffectGuard for T {}
+
+pub type SessionEffectAuthorization<'a> =
+    dyn Fn(Option<&str>) -> std::io::Result<Box<dyn SessionEffectGuard + 'a>> + 'a;
+
+/// Trait for session persistence backends shared across async tasks.
 pub trait SessionBackend: Send + Sync {
     /// Load all messages for a session. Returns empty vec if session doesn't exist.
     fn load(&self, session_key: &str) -> Vec<ChatMessage>;
@@ -84,6 +143,24 @@ pub trait SessionBackend: Send + Sync {
     /// seeding a new-message-only cache over an existing transcript.
     fn try_load(&self, session_key: &str) -> std::io::Result<Vec<ChatMessage>> {
         Ok(self.load(session_key))
+    }
+
+    /// Like `load`, including any native reply identity actually persisted.
+    /// A backend without identity support supplies ordinary, unmarked rows.
+    fn load_transcript_rows(&self, session_key: &str) -> Vec<SessionTranscriptRow> {
+        self.load(session_key).into_iter().map(Into::into).collect()
+    }
+
+    /// Strict counterpart for seeding live history without hiding a read error.
+    fn try_load_transcript_rows(
+        &self,
+        session_key: &str,
+    ) -> std::io::Result<Vec<SessionTranscriptRow>> {
+        Ok(self
+            .try_load(session_key)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     /// Same as `load`, but each row carries its persisted `created_at`
@@ -101,6 +178,45 @@ pub trait SessionBackend: Send + Sync {
 
     /// Append a single message to a session.
     fn append(&self, session_key: &str, message: &ChatMessage) -> std::io::Result<()>;
+
+    /// Append the row and its presentation metadata together. Legacy stores
+    /// still persist the reply; their later reads cannot establish its identity.
+    fn append_transcript_row(
+        &self,
+        session_key: &str,
+        row: &SessionTranscriptRow,
+    ) -> std::io::Result<()> {
+        self.append(session_key, &row.message)
+    }
+
+    /// Append under the storage mutation boundary, resolving its current owner
+    /// there. Retain authorization through commit and the synchronous live-cache
+    /// effect. Unsupported stores fail closed; `committed` must not reenter storage.
+    fn append_authorized(
+        &self,
+        _session_key: &str,
+        _message: &ChatMessage,
+        _authorize: &SessionEffectAuthorization<'_>,
+        _committed: &mut dyn FnMut(),
+    ) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "guarded session append unsupported",
+        ))
+    }
+
+    /// Rename an existing row under its mutation lock and current owner lease.
+    fn set_session_name_authorized(
+        &self,
+        _session_key: &str,
+        _name: &str,
+        _authorize: &SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "guarded session rename unsupported",
+        ))
+    }
 
     /// Remove the last message from a session. Returns `true` if a message was removed.
     fn remove_last(&self, session_key: &str) -> std::io::Result<bool>;
@@ -313,6 +429,18 @@ pub trait SessionBackend: Send + Sync {
         Ok(true)
     }
 
+    /// Preserve the caller's exact surviving row identities and breadcrumb
+    /// under the ordinary delete-versus-replace boundary.
+    fn replace_transcript_rows_if_exists(
+        &self,
+        session_key: &str,
+        rows: &[SessionTranscriptRow],
+        breadcrumb_present: bool,
+    ) -> std::io::Result<bool> {
+        let messages: Vec<_> = rows.iter().map(|row| row.message.clone()).collect();
+        self.replace_conversation_state_if_exists(session_key, &messages, breadcrumb_present)
+    }
+
     fn set_session_context(
         &self,
         _session_key: &str,
@@ -357,11 +485,92 @@ pub trait SessionBackend: Send + Sync {
         ))
     }
 
-    /// Delete a session ONLY if `owner_principal_id` matches the stored
-    /// owner: the ownership check and the destruction of the ownership row
-    /// are one SQL statement (the RFC 7141 atomic storage predicate), so a
-    /// concurrent re-stamp cannot race them apart. Backends without
-    /// ownership support fail closed: `Ok(false)`, nothing deleted.
+    /// Invoke a disclosure effect under the backend's owner-read boundary.
+    fn with_session_owner(
+        &self,
+        _session_key: &str,
+        _effect: &mut dyn FnMut(Option<&str>) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "guarded session disclosure unsupported",
+        ))
+    }
+
+    /// Authorize after the backend serialization boundary, retaining the guard
+    /// through the exact-owner mutation. Unsupported stores fail closed.
+    fn delete_session_authorized(
+        &self,
+        _session_key: &str,
+        _expected_owner: Option<&str>,
+        _authorize: &SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<bool> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "guarded session deletion unsupported",
+        ))
+    }
+
+    /// Return the identity of a backend participating in witnessed Goal-bound
+    /// deletion. Unsupported stores retain ordinary non-Goal behavior.
+    fn session_disposition_identity(&self) -> std::io::Result<SessionDispositionIdentity> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "witnessed session deletion unsupported",
+        ))
+    }
+
+    /// Perform the existing authorized deletion and emit its witness at the
+    /// same commit point. An absent session must not produce a receipt.
+    fn delete_session_with_disposition(
+        &self,
+        _witness: &SessionDispositionWitness,
+        _expected_owner: Option<&str>,
+        _authorize: &SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<bool> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "witnessed session deletion unsupported",
+        ))
+    }
+
+    /// Inspect the exact operation without retrying the session effect.
+    fn observe_session_disposition(
+        &self,
+        _witness: &SessionDispositionWitness,
+    ) -> std::io::Result<SessionDispositionObservation> {
+        Ok(SessionDispositionObservation::Indeterminate)
+    }
+
+    /// Acknowledge only this operation after the canonical task store records
+    /// that it committed. A retry must not touch a reused session.
+    fn acknowledge_session_disposition(
+        &self,
+        _witness: &SessionDispositionWitness,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "witnessed session deletion unsupported",
+        ))
+    }
+
+    /// Backends with no state effect still admit against the caller's locked
+    /// live incarnation. Persisting implementations must resolve the stored owner
+    /// under their mutation lock instead of trusting this fallback identity.
+    fn set_session_state_authorized(
+        &self,
+        _session_key: &str,
+        _state: &str,
+        _turn_id: Option<&str>,
+        live_owner: Option<&str>,
+        authorize: &SessionEffectAuthorization<'_>,
+    ) -> std::io::Result<()> {
+        let _authority = authorize(live_owner)?;
+        Ok(())
+    }
+
+    /// Delete only a matching stored owner. Backends without ownership support
+    /// fail closed without deleting anything.
     fn delete_session_owned(
         &self,
         _session_key: &str,
@@ -411,6 +620,103 @@ pub struct SessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_native_row_lifecycle(kind: &str) {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = || crate::make_session_backend(tmp.path(), kind).unwrap();
+        let key = "equal-replies";
+        let reply = |id: &str| SessionTranscriptRow {
+            message: ChatMessage::assistant("same"),
+            reply_occurrence: Some(id.to_owned()),
+        };
+        let backend = open();
+        let original = [reply("first"), reply("second")];
+        assert!(
+            !backend
+                .replace_transcript_rows_if_exists(key, &original, true)
+                .unwrap()
+        );
+        for row in &original {
+            backend.append_transcript_row(key, row).unwrap();
+        }
+        backend
+            .append(key, &ChatMessage::assistant("same"))
+            .unwrap();
+        let mut rows = backend.try_load_transcript_rows(key).unwrap();
+        rows.push(reply("third"));
+        assert!(
+            backend
+                .replace_transcript_rows_if_exists(key, &rows, false)
+                .unwrap()
+        );
+        drop(backend);
+
+        let backend = open();
+        let mut retained = backend.try_load_transcript_rows(key).unwrap();
+        let ids = |rows: &[SessionTranscriptRow]| {
+            rows.iter()
+                .map(|r| r.reply_occurrence.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&retained),
+            [
+                Some("first".into()),
+                Some("second".into()),
+                None,
+                Some("third".into())
+            ]
+        );
+        retained.remove(0);
+        assert!(
+            backend
+                .replace_transcript_rows_if_exists(key, &retained, true)
+                .unwrap()
+        );
+        drop(backend);
+
+        let backend = open();
+        assert_eq!(
+            ids(&backend.load_transcript_rows(key)),
+            [Some("second".into()), None, Some("third".into())]
+        );
+        assert_eq!(
+            backend.get_session_trim_breadcrumb(key).unwrap(),
+            Some(true)
+        );
+        let plain = serde_json::json!({"role":"assistant","content":"same"});
+        assert_eq!(
+            serde_json::to_value(backend.try_load(key).unwrap()).unwrap(),
+            serde_json::json!([plain, plain, plain])
+        );
+        assert!(
+            backend
+                .update_last(key, &ChatMessage::assistant("same"))
+                .unwrap()
+        );
+        assert_eq!(
+            ids(&backend.try_load_transcript_rows(key).unwrap()),
+            [Some("second".into()), None, None]
+        );
+        assert!(backend.delete_session(key).unwrap());
+        assert!(
+            !backend
+                .replace_transcript_rows_if_exists(key, &retained, true)
+                .unwrap()
+        );
+        assert!(!backend.session_exists(key));
+        assert_eq!(backend.get_session_trim_breadcrumb(key).unwrap(), None);
+    }
+
+    #[test]
+    fn sqlite_native_rows_survive_only_their_own_rewrites() {
+        assert_native_row_lifecycle("sqlite");
+    }
+
+    #[test]
+    fn jsonl_native_rows_survive_only_their_own_rewrites() {
+        assert_native_row_lifecycle("jsonl");
+    }
 
     #[test]
     fn session_metadata_is_constructible() {

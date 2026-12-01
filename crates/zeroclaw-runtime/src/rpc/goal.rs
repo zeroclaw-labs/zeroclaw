@@ -5,42 +5,59 @@
 //! fenced execution epoch when an RPC lifecycle operation replaces or removes
 //! that session.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 use zeroclaw_api::{
-    jsonrpc::{JsonRpcNotification, RpcOutbound},
+    jsonrpc::JsonRpcNotification,
     model_provider::{ChatMessage, ChatRequest, TokenUsage},
 };
 
 use crate::{
-    agent::agent::{Agent, IsolatedTranscriptSource, build_session_model_provider},
-    agent::cost::build_model_provider_pricing,
-    control_plane::control_plane,
+    agent::agent::{
+        Agent, IsolatedTranscriptSource, PreparedIsolatedTurn, TurnEvent,
+        build_session_model_provider,
+    },
+    agent::cost::{
+        TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext, build_model_provider_pricing,
+    },
+    control_plane::{ControlPlaneHandle, control_plane},
     cost::CostTracker,
     goal_accounting::{
-        ModelProviderGoalUsagePricer, RuntimeGoalDiagnosticTextGuard,
+        GoalForegroundContext, ModelProviderGoalUsagePricer, RuntimeGoalDiagnosticTextGuard,
         RuntimeGoalOperationAccountingFactory,
     },
-    rpc::context::RpcContext,
+    rpc::{
+        context::RpcContext,
+        session::{
+            GoalFrameClass, GoalFrameDelivery, GoalRecipient, GoalSessionSnapshot, GoalWireFrame,
+        },
+    },
 };
 
-use zeroclaw_commands::goal::{GoalBudgetLimits, GoalCommand};
+use zeroclaw_commands::goal::GoalCommand;
 use zeroclaw_goal::accounting::{GoalUsagePrice, GoalUsagePricer};
 use zeroclaw_goal::control::{
     GoalControlAbandonReason, GoalControlAdmission, GoalExecutionNotice, GoalExecutionScope,
-    GoalExecutionSupervisor, GoalHostSettings, GoalIngressContext, GoalIngressPrincipal,
-    GoalLaunchFailureReported, GoalOperationScope, GoalParentTurn, GoalParentTurnKind,
-    GoalParentTurnResult, GoalResponse, GoalRuntime, GoalSessionBinding, GoalSessionDriver,
-    GoalSessionExecutionLease, GoalSessionKey, GoalSessionLease, GoalSupervisorRetired,
-    GoalSurface, GoalTurnBoundary, GoalVerifierAttribution, GoalVerifierResult, GoalVerifierTurn,
-    dispose_unowned_session_goal, goal_parent_turn_input,
+    GoalExecutionSupervisor, GoalHostSettingsSource, GoalIngressContext, GoalIngressPrincipal,
+    GoalLaunchFailureReported, GoalOperationScope, GoalParentTurn, GoalParentTurnInput,
+    GoalParentTurnKind, GoalParentTurnResult, GoalResponse, GoalRuntime, GoalSessionBinding,
+    GoalSessionDriver, GoalSessionExecutionLease, GoalSessionKey, GoalSessionLease,
+    GoalSessionQuiescence, GoalSupervisorRetired, GoalSurface, GoalTurnBoundary,
+    GoalVerifierAttribution, GoalVerifierResult, GoalVerifierTurn, goal_parent_turn_input,
 };
 use zeroclaw_goal::{GoalParentTurnCheckpoint, GoalPauseReason};
-
-const GOAL_UPDATE_METHOD: &str = "session/goal_update";
+#[cfg(test)]
+use zeroclaw_goal::{GoalTransitionResult, control::dispose_unowned_session_goal};
+use zeroclaw_rpc_proto::notification::SESSION_GOAL_UPDATE;
 
 /// Resolve each priced attempt from the ordinary ZeroCode pricing source.
 /// Retain live config rather than RpcContext so a resident supervisor neither
@@ -77,7 +94,16 @@ async fn acquire_zero_code_goal_session_guard(
 /// queued ahead of any ordinary parent-turn events.
 pub(super) struct RpcGoalCommandSubmission {
     response: GoalResponse,
+    issuer: GoalCommandIssuer,
     post_response: Option<RpcGoalPostResponse>,
+}
+
+/// A command belongs to its original connection, even if another connection
+/// later becomes the observer of the ongoing Goal execution.
+#[derive(Clone)]
+struct GoalCommandIssuer {
+    authorization: Arc<super::dispatch::GoalSessionAuthorization>,
+    generation: u64,
 }
 
 impl std::fmt::Debug for RpcGoalCommandSubmission {
@@ -91,50 +117,76 @@ impl std::fmt::Debug for RpcGoalCommandSubmission {
 
 struct RpcGoalPostResponse {
     runtime: Arc<RpcGoalRuntime>,
-    context: Arc<RpcContext>,
     session_id: String,
     supervisor: Arc<GoalExecutionSupervisor>,
-    settings: GoalHostSettings,
+    settings_source: GoalHostSettingsSource,
     admission: GoalControlAdmission,
-    outbound: Arc<RpcOutbound>,
+    issuer: GoalCommandIssuer,
 }
 
 async fn publish_goal_lifecycle(
-    outbound: &RpcOutbound,
+    issuer: &GoalCommandIssuer,
     session_id: &str,
     response: &GoalResponse,
 ) -> Result<()> {
     publish_goal_update(
-        outbound,
+        issuer,
         crate::rpc::types::SessionGoalUpdate::Lifecycle {
             session_id: session_id.to_owned(),
-            response: response.clone(),
+            response: crate::rpc::types::goal_response_wire(response),
         },
     )
     .await
 }
 
 async fn publish_goal_update(
-    outbound: &RpcOutbound,
+    issuer: &GoalCommandIssuer,
     update: crate::rpc::types::SessionGoalUpdate,
 ) -> Result<()> {
-    let params = serde_json::to_value(update)?;
-    let notification =
-        serde_json::to_string(&JsonRpcNotification::new(GOAL_UPDATE_METHOD, params))?;
+    let notification = encode_goal_update(update)?;
     ensure!(
-        outbound.send_raw(notification).await,
+        issuer
+            .authorization
+            .send_goal_command_notification(issuer.generation, notification)
+            .await,
         "ZeroCode Goal lifecycle response could not be queued"
     );
     Ok(())
 }
 
+fn encode_goal_update(update: crate::rpc::types::SessionGoalUpdate) -> Result<String> {
+    let params = serde_json::to_value(update)?;
+    Ok(serde_json::to_string(&JsonRpcNotification::new(
+        SESSION_GOAL_UPDATE,
+        params,
+    ))?)
+}
+
+pub(super) fn encode_goal_candidate_frame(
+    session_id: &str,
+    candidate: String,
+    reply_occurrence: Option<String>,
+) -> Result<GoalWireFrame> {
+    let encode = |candidate, reply_occurrence| {
+        encode_goal_update(crate::rpc::types::SessionGoalUpdate::VerifiedCandidate {
+            session_id: session_id.to_owned(),
+            candidate,
+            reply_occurrence,
+        })
+    };
+    let negotiated = reply_occurrence
+        .map(|id| encode(candidate.clone(), Some(id)))
+        .transpose()?;
+    Ok(GoalWireFrame::new(encode(candidate, None)?, negotiated))
+}
+
 async fn report_goal_command_failure(
-    outbound: &RpcOutbound,
+    issuer: &GoalCommandIssuer,
     session_id: &str,
     error: anyhow::Error,
 ) -> anyhow::Error {
     match publish_goal_update(
-        outbound,
+        issuer,
         crate::rpc::types::SessionGoalUpdate::CommandFailed {
             session_id: session_id.to_owned(),
         },
@@ -151,30 +203,82 @@ impl RpcGoalCommandSubmission {
         &self.response
     }
 
+    pub(super) async fn send_issuer_result(
+        &self,
+        id: serde_json::Value,
+        value: serde_json::Value,
+    ) -> bool {
+        self.issuer
+            .authorization
+            .send_goal_command_result(self.issuer.generation, &self.response, id, value)
+            .await
+    }
+
     /// Launch only after the response is in the shared outbound queue. The
     /// same queue preserves response-before-agent-event ordering for both
     /// local IPC and WSS.
     pub(super) async fn after_response(self) -> Result<()> {
-        let Some(post_response) = self.post_response else {
-            return Ok(());
+        self.finish(true).await
+    }
+
+    /// Without the first acknowledgement, an unseen Goal must not launch.
+    pub(super) async fn response_delivery_failed(self) -> Result<()> {
+        self.finish(false).await
+    }
+
+    async fn finish(self, acknowledged: bool) -> Result<()> {
+        if let Some(post_response) = self.post_response {
+            post_response.finish(acknowledged).await?;
+        }
+        Ok(())
+    }
+}
+
+impl RpcGoalPostResponse {
+    async fn finish(self, acknowledged: bool) -> Result<()> {
+        let runtime = Arc::clone(&self.runtime);
+        let supervisor = Arc::clone(&self.supervisor);
+        let session_id = self.session_id.clone();
+        let mut retain_supervisor = false;
+        let result = if acknowledged {
+            self.after_acknowledgement(&mut retain_supervisor).await
+        } else {
+            self.abandon_unacknowledged().await
         };
+        // No command custody remains here. Even read-only and refused
+        // controls can leave a registration that has never owned a worker.
+        if !retain_supervisor {
+            runtime
+                .retire_supervisor_if_idle(&session_id, &supervisor)
+                .await;
+        }
+        result
+    }
+
+    async fn after_acknowledgement(self, retain_supervisor: &mut bool) -> Result<()> {
+        #[cfg(test)]
+        let runtime = Arc::clone(&self.runtime);
         let RpcGoalPostResponse {
-            runtime,
-            context,
             session_id,
             supervisor,
-            mut settings,
+            settings_source,
             admission,
-            outbound,
-        } = post_response;
+            issuer,
+            ..
+        } = self;
         let (mut submission, publish_initial) = match admission {
             GoalControlAdmission::Direct(submission) => (submission, false),
             GoalControlAdmission::Queued { deferred, .. } => {
                 let ready = match deferred.wait().await {
                     Ok(ready) => ready,
                     Err(closed) => {
-                        publish_goal_lifecycle(&outbound, &session_id, closed.response()).await?;
-                        return Err(closed.into());
+                        let delivery =
+                            publish_goal_lifecycle(&issuer, &session_id, closed.response()).await;
+                        let error = anyhow::Error::from(closed);
+                        return Err(match delivery {
+                            Ok(()) => error,
+                            Err(delivery) => error.context(delivery),
+                        });
                     }
                 };
                 let ready = ready.with_abandon_reason(GoalControlAbandonReason::ControlDropped);
@@ -182,21 +286,13 @@ impl RpcGoalCommandSubmission {
                 runtime.wait_test_deferred_commit_pause(&session_id).await;
                 // Config is live authority; the queued command's earlier
                 // settings cannot authorize its eventual transition.
-                settings = match runtime.current_settings(&context) {
-                    Ok(settings) => settings,
-                    Err(error) => {
-                        return Err(
-                            report_goal_command_failure(&outbound, &session_id, error).await
-                        );
-                    }
-                };
-                let commit = match ready.commit(settings.clone()).await {
+                let snapshot = settings_source.snapshot();
+                let settings = snapshot.settings();
+                let commit = match ready.commit(&settings).await {
                     Ok(commit) => commit,
                     Err(error) if error.is::<GoalLaunchFailureReported>() => return Err(error),
                     Err(error) => {
-                        return Err(
-                            report_goal_command_failure(&outbound, &session_id, error).await
-                        );
+                        return Err(report_goal_command_failure(&issuer, &session_id, error).await);
                     }
                 };
                 let before_release = matches!(
@@ -205,7 +301,7 @@ impl RpcGoalCommandSubmission {
                 );
                 if before_release {
                     let delivery =
-                        publish_goal_lifecycle(&outbound, &session_id, commit.response()).await;
+                        publish_goal_lifecycle(&issuer, &session_id, commit.response()).await;
                     let mut submission = commit.release();
                     if let Err(error) = delivery {
                         supervisor
@@ -214,9 +310,6 @@ impl RpcGoalCommandSubmission {
                                 GoalPauseReason::ExternalDependency,
                             )
                             .await?;
-                        runtime
-                            .retire_supervisor_if_idle(&session_id, &supervisor)
-                            .await;
                         return Err(error);
                     }
                     (submission, false)
@@ -229,53 +322,47 @@ impl RpcGoalCommandSubmission {
         };
         let initial_response = submission.response().clone();
         let late_response = match supervisor
-            .launch_after_response(settings, &mut submission)
+            .launch_after_response(&settings_source, &mut submission)
             .await
         {
             Ok(response) => response,
             Err(error) if error.is::<GoalLaunchFailureReported>() => return Err(error),
             Err(error) => {
-                return Err(report_goal_command_failure(&outbound, &session_id, error).await);
+                return Err(report_goal_command_failure(&issuer, &session_id, error).await);
             }
         };
-        let lifecycle_delivery_result = async {
-            if let Some(response) = late_response
-                .as_ref()
-                .or_else(|| publish_initial.then_some(&initial_response))
+        if let Some(response) = late_response
+            .as_ref()
+            .or_else(|| publish_initial.then_some(&initial_response))
+        {
+            let delivery = publish_goal_lifecycle(&issuer, &session_id, response).await;
+            if delivery.is_err()
+                && matches!(
+                    &initial_response,
+                    GoalResponse::Started(_) | GoalResponse::Resumed(_)
+                )
+                && matches!(
+                    late_response.as_ref(),
+                    Some(
+                        GoalResponse::Paused(_)
+                            | GoalResponse::AlreadyPaused(_)
+                            | GoalResponse::Cancelled(_)
+                            | GoalResponse::AlreadyCancelled(_)
+                            | GoalResponse::Terminal(_)
+                    )
+                )
             {
-                publish_goal_lifecycle(&outbound, &session_id, response).await?;
+                // A late final outcome after Start/Resume authorizes retirement
+                // only once it has been delivered.
+                *retain_supervisor = true;
             }
-            Ok::<(), anyhow::Error>(())
+            delivery?;
         }
-        .await;
-        let initial_is_final = matches!(
-            &initial_response,
-            GoalResponse::Paused(_)
-                | GoalResponse::AlreadyPaused(_)
-                | GoalResponse::Cancelled(_)
-                | GoalResponse::AlreadyCancelled(_)
-                | GoalResponse::Terminal(_)
-        );
-        let pending_was_finalized = matches!(&initial_response, GoalResponse::TransitionPending(_))
-            && late_response.is_some();
-        if initial_is_final || pending_was_finalized {
-            runtime
-                .retire_supervisor_if_idle(&session_id, &supervisor)
-                .await;
-        }
-        lifecycle_delivery_result?;
         Ok(())
     }
 
-    /// If a start/resume acknowledgement cannot be queued, pause before any
-    /// parent model call so an unseen Goal cannot begin running.
-    /// Drain a resident predecessor and deliver its owed failure output just
-    /// as after a delivered acknowledgement.
-    pub(super) async fn response_delivery_failed(self) -> Result<()> {
-        let Some(post_response) = self.post_response else {
-            return Ok(());
-        };
-        match post_response.admission {
+    async fn abandon_unacknowledged(self) -> Result<()> {
+        match self.admission {
             GoalControlAdmission::Queued { deferred, .. } => {
                 deferred
                     .abandon(GoalControlAbandonReason::DeliveryFailed)
@@ -290,17 +377,9 @@ impl RpcGoalCommandSubmission {
                         | GoalResponse::TransitionPending(_)
                         | GoalResponse::Terminal(_)
                 ) {
-                    post_response
-                        .supervisor
+                    self.supervisor
                         .pause_before_launch(&mut submission, GoalPauseReason::ExternalDependency)
                         .await?;
-                    post_response
-                        .runtime
-                        .retire_supervisor_if_idle(
-                            &post_response.session_id,
-                            &post_response.supervisor,
-                        )
-                        .await;
                 }
             }
         }
@@ -311,25 +390,31 @@ impl RpcGoalCommandSubmission {
 /// The immutable, trusted ZeroCode binding for one Goal admission.
 pub struct ZeroCodeGoalSessionDriver {
     context: Arc<RpcContext>,
+    control_plane: Option<ControlPlaneHandle>,
     authorization: Arc<super::dispatch::GoalSessionAuthorization>,
-    outbound: Arc<RpcOutbound>,
-    // Held by the worker-owned driver so the RPC generation cannot finish
-    // draining while a Goal it admitted is still unwinding.
-    connection_activity: Option<crate::rpc::ConnectionActivity>,
+    // Held until launch transfers it into the worker future.
+    connection_activity: std::sync::Mutex<Option<crate::rpc::ConnectionActivity>>,
+    // Once launch has selected its presentation path, a later failure must never reattach the issuer.
+    launch_attach_reached: AtomicBool,
     session_key: GoalSessionKey,
     agent_alias: String,
     session_generation: u64,
+    recipient: Arc<GoalRecipient>,
     tui_id: String,
     command_lock: Arc<Mutex<()>>,
     // Query-only input from the admitted command, never execution authority.
     recall_query: String,
 }
 
+enum OwnerCheck {
+    Command,
+    Continuation,
+}
+
 impl ZeroCodeGoalSessionDriver {
     /// Capture the live session facts that command text cannot control.
     pub(super) async fn new(
         context: Arc<RpcContext>,
-        outbound: Arc<RpcOutbound>,
         connection_activity: Option<crate::rpc::ConnectionActivity>,
         session_id: String,
         tui_id: String,
@@ -354,14 +439,17 @@ impl ZeroCodeGoalSessionDriver {
             matches!(snapshot.chat_mode, crate::rpc::types::ChatMode::Chat),
             "Goal Mode is unavailable for ACP sessions"
         );
+        let control_plane = context.goal_runtime.current_control_plane();
         Ok(Self {
             context,
+            control_plane,
             authorization: Arc::new(authorization),
-            outbound,
-            connection_activity,
+            connection_activity: std::sync::Mutex::new(connection_activity),
+            launch_attach_reached: AtomicBool::new(false),
             session_key,
             agent_alias: snapshot.agent_alias,
             session_generation: snapshot.generation,
+            recipient: snapshot.goal_recipient,
             tui_id,
             command_lock: snapshot.goal_command,
             recall_query,
@@ -406,7 +494,7 @@ impl ZeroCodeGoalSessionDriver {
         }
     }
 
-    async fn revalidate_session(&self) -> Result<super::session::GoalSessionSnapshot> {
+    async fn revalidate_session(&self, owner_check: OwnerCheck) -> Result<GoalSessionSnapshot> {
         let snapshot = self
             .context
             .sessions
@@ -421,15 +509,67 @@ impl ZeroCodeGoalSessionDriver {
             snapshot.agent_alias == self.agent_alias,
             "ZeroCode Goal session agent changed"
         );
-        ensure!(
-            snapshot.owner_tui_id.as_deref() == Some(self.tui_id.as_str()),
-            "ZeroCode Goal caller no longer owns the session"
-        );
+        if matches!(owner_check, OwnerCheck::Command) {
+            ensure!(
+                snapshot.owner_tui_id.as_deref() == Some(self.tui_id.as_str()),
+                "ZeroCode Goal caller no longer owns the session"
+            );
+        }
         ensure!(
             matches!(snapshot.chat_mode, crate::rpc::types::ChatMode::Chat),
             "Goal Mode is unavailable for ACP sessions"
         );
         Ok(snapshot)
+    }
+
+    async fn bind_goal_session(
+        &self,
+        ingress: &GoalIngressContext,
+        pending_launch: bool,
+    ) -> Result<GoalSessionLease> {
+        self.assert_ingress(ingress)?;
+        self.revalidate_session(OwnerCheck::Command).await?;
+        let guard = self.command_lock.clone().lock_owned().await;
+        let snapshot = self.revalidate_session(OwnerCheck::Command).await?;
+        let grants = self.authorization.revalidate().await?;
+        self.authorization
+            .admit_execution(grants.as_ref(), &snapshot.reaction_channels)
+            .await?;
+        ensure!(
+            pending_launch
+                || self.authorization.is_read_only()
+                || !snapshot.goal_admission_is_fenced(),
+            "ZeroCode Goal session transition is pending"
+        );
+        ensure!(
+            super::session_disposition::reconcile_session(&self.context, self.raw_session_id())
+                .await?,
+            "ZeroCode Goal session disposition is pending"
+        );
+        self.revalidate_session(OwnerCheck::Command).await?;
+        #[cfg(test)]
+        self.context
+            .goal_runtime
+            .check_test_launch_bind_failure(&self.session_key)
+            .await?;
+        if pending_launch {
+            self.launch_attach_reached.store(true, Ordering::Release);
+            if self.authorization.issuing_connection_open() {
+                self.context
+                    .sessions
+                    .attach_goal_recipient(
+                        self.raw_session_id(),
+                        self.session_generation,
+                        &self.tui_id,
+                        self.authorization.frame_destination(),
+                    )
+                    .await;
+            }
+        }
+        Ok(GoalSessionLease::new(
+            GoalSessionBinding::new(self.session_key.clone()),
+            guard,
+        ))
     }
 }
 
@@ -439,28 +579,20 @@ impl GoalSessionDriver for ZeroCodeGoalSessionDriver {
         &self.session_key
     }
 
+    fn take_execution_liveness(&self) -> Option<Box<dyn Send>> {
+        self.connection_activity
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .map(|activity| Box::new(activity) as Box<dyn Send>)
+    }
+
     async fn bind(&self, ingress: &GoalIngressContext) -> Result<GoalSessionLease> {
-        // This is deliberately a liveness token rather than a cancellation
-        // signal. Ordinary EOF must retain the durable Goal, while reload must
-        // wait until the worker has released the driver.
-        let _connection_generation = self.connection_activity.as_ref();
-        self.assert_ingress(ingress)?;
-        self.revalidate_session().await?;
-        let guard = self.command_lock.clone().lock_owned().await;
-        let snapshot = self.revalidate_session().await?;
-        let grants = self.authorization.revalidate().await?;
-        self.authorization
-            .admit_execution(grants.as_ref(), &snapshot.reaction_channels)
-            .await?;
-        #[cfg(test)]
-        self.context
-            .goal_runtime
-            .check_test_launch_bind_failure(&self.session_key)
-            .await?;
-        Ok(GoalSessionLease::new(
-            GoalSessionBinding::new(self.session_key.clone()),
-            guard,
-        ))
+        self.bind_goal_session(ingress, false).await
+    }
+
+    async fn bind_for_launch(&self, ingress: &GoalIngressContext) -> Result<GoalSessionLease> {
+        self.bind_goal_session(ingress, true).await
     }
 
     async fn try_turn_boundary(
@@ -468,7 +600,7 @@ impl GoalSessionDriver for ZeroCodeGoalSessionDriver {
         ingress: &GoalIngressContext,
     ) -> Result<Option<GoalTurnBoundary>> {
         self.assert_ingress(ingress)?;
-        self.revalidate_session().await?;
+        self.revalidate_session(OwnerCheck::Command).await?;
         let guard = self
             .context
             .sessions
@@ -476,7 +608,7 @@ impl GoalSessionDriver for ZeroCodeGoalSessionDriver {
             .try_acquire(self.raw_session_id())
             .await
             .context("ZeroCode Goal turn boundary could not be admitted")?;
-        self.revalidate_session().await?;
+        self.revalidate_session(OwnerCheck::Command).await?;
         Ok(guard.map(GoalTurnBoundary::new))
     }
 
@@ -487,7 +619,7 @@ impl GoalSessionDriver for ZeroCodeGoalSessionDriver {
     ) -> Result<GoalTurnBoundary> {
         self.assert_ingress(ingress)?;
         loop {
-            self.revalidate_session().await?;
+            self.revalidate_session(OwnerCheck::Command).await?;
             let admission = tokio::select! {
                 biased;
                 () = checkpoint.wait_closed() => return Err(zeroclaw_goal::GoalCheckpointClosed.into()),
@@ -502,7 +634,7 @@ impl GoalSessionDriver for ZeroCodeGoalSessionDriver {
             };
             match result {
                 Ok(guard) => {
-                    self.revalidate_session().await?;
+                    self.revalidate_session(OwnerCheck::Command).await?;
                     return Ok(GoalTurnBoundary::new(guard));
                 }
                 Err(zeroclaw_infra::session_queue::SessionQueueError::Timeout { .. }) => {
@@ -531,19 +663,43 @@ impl GoalSessionDriver for ZeroCodeGoalSessionDriver {
             checkpoint,
         )
         .await?;
-        let agent = self.revalidate_session().await?.agent;
-        let canonical_history = agent.lock().await.isolated_canonical_prefix().await;
+        let snapshot = self.revalidate_session(OwnerCheck::Continuation).await?;
+        if snapshot.goal_admission_is_fenced()
+            && let Some(control_plane) = &self.control_plane
+            && control_plane
+                .goal_store()?
+                .current_goal_for_session(scope.session_id())
+                .await?
+                .is_some_and(|task| {
+                    task.id == scope.task_id()
+                        && task.execution_epoch == scope.execution_epoch()
+                        && task.status == zeroclaw_api::task::TaskStatus::Running
+                })
+        {
+            checkpoint.close();
+            return Err(zeroclaw_goal::GoalCheckpointClosed.into());
+        }
+        ensure!(
+            super::session_disposition::reconcile_session(&self.context, self.raw_session_id())
+                .await?,
+            "ZeroCode Goal session disposition is pending"
+        );
+        let agent = snapshot.agent;
         Ok(Box::new(ZeroCodeGoalExecutionLease {
             _queue_guard: queue_guard,
             agent,
+            prepared_parent: None,
+            unlaunched_issuer: (!self.launch_attach_reached.load(Ordering::Acquire))
+                .then(|| self.tui_id.clone()),
+            control_plane: self.control_plane.clone(),
             agent_alias: self.agent_alias.clone(),
-            canonical_history,
+            session_generation: self.session_generation,
             history_has_trim_breadcrumb: false,
-            outbound: Arc::clone(&self.outbound),
+            pending_parent_occurrence: None,
+            recipient: Arc::clone(&self.recipient),
             context: Arc::clone(&self.context),
             session_key: self.session_key.clone(),
             authorization: Arc::clone(&self.authorization),
-            epoch_admission: GoalEpochAdmission::Pending,
             recall_query: self.recall_query.clone(),
         }))
     }
@@ -552,41 +708,30 @@ impl GoalSessionDriver for ZeroCodeGoalSessionDriver {
 struct ZeroCodeGoalExecutionLease {
     _queue_guard: zeroclaw_infra::session_queue::SessionGuard,
     agent: Arc<Mutex<Agent>>,
+    // The Agent guard owns the exact preparation until Start/Resume consumes it.
+    prepared_parent: Option<PreparedIsolatedTurn>,
+    unlaunched_issuer: Option<String>,
+    control_plane: Option<ControlPlaneHandle>,
     agent_alias: String,
-    // Acquisition proves identity; projection failures belong to the engine's
-    // fenced publication path, not to the acquisition boundary.
-    canonical_history: Result<Vec<ChatMessage>>,
+    session_generation: u64,
     history_has_trim_breadcrumb: bool,
-    outbound: Arc<RpcOutbound>,
+    // The controller appends the successful parent result once on this lease.
+    pending_parent_occurrence: Option<String>,
+    recipient: Arc<GoalRecipient>,
     context: Arc<RpcContext>,
     session_key: GoalSessionKey,
     authorization: Arc<super::dispatch::GoalSessionAuthorization>,
-    epoch_admission: GoalEpochAdmission,
     recall_query: String,
 }
 
-enum GoalEpochAdmission {
-    Pending,
-    Admitted,
+impl Drop for ZeroCodeGoalExecutionLease {
+    fn drop(&mut self) {
+        // Clear before relinquishing the session permit to another Goal turn.
+        self.recipient.clear_unsaved_candidate();
+    }
 }
 
 impl ZeroCodeGoalExecutionLease {
-    /// Reuse the ordinary pre-call daily and monthly cost check and its live
-    /// pricing for Goal calls. Goal-scoped settlement only projects usage, so
-    /// the Goal accountant remains the sole ledger writer.
-    fn ordinary_cost_tracking_context(
-        &self,
-    ) -> Option<crate::agent::cost::ToolLoopCostTrackingContext> {
-        self.context.cost_tracker.as_ref().map(|tracker| {
-            let pricing = {
-                let config = self.context.config.read();
-                Arc::new(build_model_provider_pricing(&config))
-            };
-            crate::agent::cost::ToolLoopCostTrackingContext::new(Arc::clone(tracker), pricing)
-                .with_agent_alias(&self.agent_alias)
-        })
-    }
-
     fn raw_session_id(&self) -> Result<&str> {
         match &self.session_key {
             GoalSessionKey::ZeroCode { raw_session_id } => Ok(raw_session_id),
@@ -594,66 +739,138 @@ impl ZeroCodeGoalExecutionLease {
         }
     }
 
-    async fn admit_agent_effect(&mut self) -> Result<tokio::sync::OwnedMutexGuard<Agent>> {
-        let result = async {
-            let first_admission = matches!(self.epoch_admission, GoalEpochAdmission::Pending);
-            let grants = if first_admission {
-                let grants = self.authorization.revalidate().await?;
-                let snapshot = self
-                    .context
-                    .sessions
-                    .goal_session_snapshot(self.raw_session_id()?)
-                    .await
-                    .context("ZeroCode Goal session is absent")?;
-                self.authorization
-                    .admit_execution(grants.as_ref(), &snapshot.reaction_channels)
-                    .await?;
-                grants
-            } else {
-                None
-            };
-            let mut agent = Arc::clone(&self.agent).lock_owned().await;
-            self.authorization.ensure_turn_capability(&agent)?;
-            if first_admission {
-                self.authorization
-                    .apply_ceiling(grants.as_ref(), &mut agent);
-                self.epoch_admission = GoalEpochAdmission::Admitted;
-            }
-            Ok::<_, anyhow::Error>(agent)
+    async fn admit_agent_effect(&self) -> Result<tokio::sync::OwnedMutexGuard<Agent>> {
+        let mut agent = Arc::clone(&self.agent).lock_owned().await;
+        self.revalidate_agent_effect(&mut agent).await?;
+        Ok(agent)
+    }
+
+    async fn revalidate_agent_effect(&self, agent: &mut Agent) -> Result<()> {
+        let result: Result<()> = async {
+            // Epoch ownership does not confer continuing RPC authority.
+            // Recheck at each new effect after waiting for the Agent.
+            let grants = self.authorization.revalidate().await?;
+            let snapshot = self
+                .context
+                .sessions
+                .goal_session_snapshot(self.raw_session_id()?)
+                .await
+                .context("ZeroCode Goal session is absent")?;
+            ensure!(
+                snapshot.generation == self.session_generation
+                    && snapshot.agent_alias == self.agent_alias
+                    && matches!(snapshot.chat_mode, crate::rpc::types::ChatMode::Chat)
+                    && Arc::ptr_eq(&snapshot.agent, &self.agent),
+                "ZeroCode Goal session binding changed before Agent admission"
+            );
+            self.authorization
+                .admit_execution(grants.as_ref(), &snapshot.reaction_channels)
+                .await?;
+            self.authorization.ensure_turn_capability(agent)?;
+            self.authorization.apply_ceiling(grants.as_ref(), agent);
+            Ok(())
         }
         .await;
         if let Err(error) = &result
             && let Some(refusal) = error.downcast_ref::<super::dispatch::GoalRpcRefusal>()
         {
-            super::dispatch::forward_turn_completion(
-                &self.outbound,
-                self.raw_session_id()?,
-                crate::rpc::types::TurnCompletionOutcome::Failed,
-                format!("turn refused by daemon: {}", refusal.message),
-                None,
-                None,
-                super::dispatch::TurnCompleteExtras::default(),
-            )
-            .await;
+            let _ = self
+                .publish_turn_failure(format!("turn refused by daemon: {}", refusal.message))
+                .await;
         }
         result
     }
 
-    async fn publish_parent_turn_failure(&self, error: &anyhow::Error) {
-        let Ok(session_id) = self.raw_session_id() else {
-            return;
+    async fn publish_parent_turn_failure(&self, error: &anyhow::Error) -> Result<()> {
+        if error.is::<super::dispatch::GoalRpcRefusal>() {
+            return Ok(());
+        }
+        let owned_timeout = zeroclaw_api::turn_stop::turn_stop(error)
+            .is_some_and(|stop| stop.code == zeroclaw_api::turn_stop::TurnStopCode::TurnTimeout);
+        if crate::agent::loop_::is_tool_loop_cancelled(error) && !owned_timeout {
+            return Ok(());
+        }
+        let heading = crate::agent::terminal_completion_error_message(error, None)
+            .unwrap_or_else(|| "turn failed: Agent turn failed".to_owned());
+        let diagnostic = format!("{heading}: {}", zeroclaw_log::display_chain(error));
+        let diagnostic = zeroclaw_providers::scrub_secret_patterns(&diagnostic);
+        let diagnostic = {
+            let config = self.context.config.read();
+            crate::security::scrub_with_config(&diagnostic, &config.security.leak_detection)
         };
-        super::dispatch::forward_turn_completion(
-            &self.outbound,
+        let diagnostic = crate::agent::turn::scrub_credentials(&diagnostic);
+        self.publish_turn_failure(diagnostic).await
+    }
+
+    async fn publish_turn_failure(&self, diagnostic: String) -> Result<()> {
+        let session_id = self.raw_session_id()?;
+        let frame = super::dispatch::turn_completion_notification(
             session_id,
             crate::rpc::types::TurnCompletionOutcome::Failed,
-            crate::agent::terminal_completion_error_message(error, None)
-                .unwrap_or_else(|| format!("turn failed: Agent turn failed: {error}")),
+            diagnostic,
             None,
             None,
-            super::dispatch::TurnCompleteExtras::default(),
+            super::dispatch::TurnCompleteExtras::for_goal(),
         )
-        .await;
+        .context("render ZeroCode Goal turn failure")?;
+        ensure!(
+            self.publish_frame(session_id, frame, GoalFrameClass::Notice)
+                .await
+                == GoalFrameDelivery::Delivered,
+            "ZeroCode Goal turn failure could not be delivered"
+        );
+        Ok(())
+    }
+
+    async fn publish_frame(
+        &self,
+        session_id: &str,
+        frame: impl Into<GoalWireFrame>,
+        class: GoalFrameClass,
+    ) -> GoalFrameDelivery {
+        self.context
+            .sessions
+            .publish_goal_frame(session_id, &self.recipient, frame, class)
+            .await
+    }
+
+    async fn publish_parent_event(&self, session_id: &str, event: &TurnEvent) {
+        if let Some(before_negotiation) =
+            super::dispatch::notification_for_turn_event(session_id, event)
+        {
+            let negotiated = if matches!(event, TurnEvent::NativeReplyChunk { .. }) {
+                super::dispatch::notification_for_turn_event_with_occurrence(
+                    session_id, event, true,
+                )
+            } else {
+                None
+            };
+            let frame = GoalWireFrame::new(before_negotiation, negotiated);
+            self.publish_frame(session_id, frame, GoalFrameClass::ParentEvent)
+                .await;
+        }
+    }
+
+    fn cost_context(&self) -> Option<ToolLoopCostTrackingContext> {
+        self.context.cost_tracker.as_ref().map(|tracker| {
+            let config = self.context.config.read();
+            ToolLoopCostTrackingContext::new(
+                Arc::clone(tracker),
+                Arc::new(build_model_provider_pricing(&config)),
+            )
+            .with_agent_alias(&self.agent_alias)
+        })
+    }
+
+    fn foreground_root(&self, operation: &GoalOperationScope) -> Result<GoalForegroundContext> {
+        Ok(GoalForegroundContext::new_root(
+            operation.execution().clone(),
+            self.control_plane
+                .clone()
+                .context("Goal control plane is unavailable")?,
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        ))
     }
 }
 
@@ -670,36 +887,43 @@ fn verifier_attribution_from_attempts<'a>(
         .last()
 }
 
+/// Let Tokio move other work off this worker without detaching an admitted
+/// session write from the Goal lease. Current-thread runtimes run it inline.
+fn run_session_write<T>(write: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::current().runtime_flavor()
+        == tokio::runtime::RuntimeFlavor::MultiThread
+    {
+        tokio::task::block_in_place(write)
+    } else {
+        write()
+    }
+}
+
 #[async_trait]
 impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
     fn session_key(&self) -> &GoalSessionKey {
         &self.session_key
     }
 
-    fn canonical_history(&self) -> Result<Vec<ChatMessage>> {
-        match &self.canonical_history {
-            Ok(history) => Ok(history.clone()),
-            Err(error) => Err(anyhow::Error::msg(format!("{error:#}"))),
-        }
-    }
-
-    fn take_canonical_history(&mut self) -> Result<Vec<ChatMessage>> {
-        std::mem::replace(
-            &mut self.canonical_history,
-            Err(anyhow::Error::msg(
-                "ZeroCode Goal canonical projection was already taken",
-            )),
-        )
+    async fn canonical_history(&mut self, input: &GoalParentTurnInput) -> Result<Vec<ChatMessage>> {
+        let cost_context = self.cost_context();
+        TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(cost_context, async {
+                ensure!(
+                    self.prepared_parent.is_none(),
+                    "ZeroCode Goal parent was already prepared"
+                );
+                let agent = self.admit_agent_effect().await?;
+                let mut prepared = PreparedIsolatedTurn::new(agent, input.clone())?;
+                let history = prepared.canonical_prefix().await?;
+                self.prepared_parent = Some(prepared);
+                Ok(history)
+            })
+            .await
     }
 
     async fn publish_goal_core_error(&mut self, error: &anyhow::Error) -> Result<()> {
-        if error
-            .downcast_ref::<super::dispatch::GoalRpcRefusal>()
-            .is_none()
-        {
-            self.publish_parent_turn_failure(error).await;
-        }
-        Ok(())
+        self.publish_parent_turn_failure(error).await
     }
 
     async fn append_resume_response(&mut self, response: String) -> Result<()> {
@@ -714,113 +938,181 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
             .session_backend
             .as_ref()
             .context("cannot resume Goal response: ZeroCode session persistence is disabled")?;
-        backend
-            .append(&session_key, &message)
+        run_session_write(|| backend.append(&session_key, &message))
             .context("persist ZeroCode Goal resume response")?;
         agent.seed_history(std::slice::from_ref(&message));
-        // The epoch lease was acquired before the response was persisted.
-        // Its parent-turn projection must include that same canonical answer.
-        if let Ok(history) = &mut self.canonical_history {
-            history.push(message);
-        }
         Ok(())
     }
 
     async fn run_parent_turn(
         &mut self,
-        _operation: &GoalOperationScope,
+        operation: &GoalOperationScope,
         turn: GoalParentTurn,
     ) -> Result<GoalParentTurnResult> {
-        let mut agent = match self.admit_agent_effect().await {
-            Ok(agent) => agent,
-            Err(error) => {
-                if error
-                    .downcast_ref::<super::dispatch::GoalRpcRefusal>()
-                    .is_none()
-                {
-                    self.publish_parent_turn_failure(&error).await;
-                }
-                return Err(error);
-            }
-        };
-        let input = goal_parent_turn_input(&turn);
-        let source = match turn.kind {
-            GoalParentTurnKind::Start | GoalParentTurnKind::Resume => {
-                IsolatedTranscriptSource::Canonical {
-                    prefix: turn.working_history,
-                }
-            }
-            GoalParentTurnKind::Continue => IsolatedTranscriptSource::Continuation {
-                history: turn.working_history,
-                history_has_trim_breadcrumb: self.history_has_trim_breadcrumb,
-            },
-        };
-        let session_id = self.raw_session_id()?.to_owned();
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
-        let recall_query = self.recall_query.clone();
-        let cost_context = self.ordinary_cost_tracking_context();
-        let run =
-            crate::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(cost_context, async move {
-                agent
-                    .run_isolated_turn_with_events(source, &input, &recall_query, event_tx)
-                    .await
-            });
-        tokio::pin!(run);
-
-        let mut event_rx_open = true;
-        let result = loop {
-            tokio::select! {
-                outcome = &mut run => {
-                    while let Some(event) = event_rx.recv().await {
-                        super::dispatch::forward_turn_event(&self.outbound, &session_id, &event).await;
-                    }
-                    break outcome;
-                }
-                event = event_rx.recv(), if event_rx_open => {
-                    match event {
-                        Some(event) => {
-                            super::dispatch::forward_turn_event(&self.outbound, &session_id, &event).await;
+        self.recipient.clear_unsaved_candidate();
+        self.pending_parent_occurrence = None;
+        let occurrence = self.recipient.allocate_reply_occurrence();
+        let cost_context = self.cost_context();
+        let result = TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(cost_context, async {
+                let root = self.foreground_root(operation)?;
+                let work = async {
+                    let input = goal_parent_turn_input(&turn);
+                    let prepared = match turn.kind {
+                        GoalParentTurnKind::Start | GoalParentTurnKind::Resume => {
+                            let mut prepared = self
+                                .prepared_parent
+                                .take()
+                                .context("ZeroCode Goal parent has no captured preparation")?;
+                            ensure!(
+                                prepared.matches_input(&input),
+                                "ZeroCode Goal parent input changed after preparation"
+                            );
+                            // Capture is read-only and can precede the parent checkpoint.
+                            // Revalidate on the same held Agent after that admission wait.
+                            self.revalidate_agent_effect(prepared.agent_mut()).await?;
+                            prepared
                         }
-                        None => event_rx_open = false,
+                        GoalParentTurnKind::Continue => {
+                            ensure!(
+                                self.prepared_parent.is_none(),
+                                "ZeroCode Goal continuation has an unused preparation"
+                            );
+                            PreparedIsolatedTurn::new(self.admit_agent_effect().await?, input)?
+                        }
+                    };
+                    let source = match turn.kind {
+                        GoalParentTurnKind::Start | GoalParentTurnKind::Resume => {
+                            IsolatedTranscriptSource::Canonical {
+                                prefix: turn.working_history,
+                            }
+                        }
+                        GoalParentTurnKind::Continue => IsolatedTranscriptSource::Continuation {
+                            history: turn.working_history,
+                            history_has_trim_breadcrumb: self.history_has_trim_breadcrumb,
+                        },
+                    };
+                    let session_id = self.raw_session_id()?.to_owned();
+                    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+                    let recall_query = self.recall_query.clone();
+                    let run = prepared.run_with_presentation(
+                        source,
+                        &recall_query,
+                        event_tx,
+                        Some(occurrence),
+                    );
+                    tokio::pin!(run);
+
+                    let mut event_rx_open = true;
+                    let result = loop {
+                        tokio::select! {
+                            outcome = &mut run => {
+                                while let Some(event) = event_rx.recv().await {
+                                    self.publish_parent_event(&session_id, &event).await;
+                                }
+                                break outcome;
+                            }
+                            event = event_rx.recv(), if event_rx_open => {
+                                match event {
+                                    Some(event) => {
+                                        self.publish_parent_event(&session_id, &event).await;
+                                    }
+                                    None => event_rx_open = false,
+                                }
+                            }
+                        }
+                    };
+                    let (outcome, presentation, whole_reply) = result?;
+                    // A compound candidate must not appropriate any of its live fragments.
+                    let occurrence =
+                        whole_reply.unwrap_or_else(|| self.recipient.allocate_reply_occurrence());
+                    for delta in presentation {
+                        let frame = super::dispatch::goal_presentation_frame(
+                            &session_id,
+                            delta,
+                            &occurrence,
+                        )?;
+                        self.publish_frame(&session_id, frame, GoalFrameClass::ParentEvent)
+                            .await;
                     }
-                }
+                    self.history_has_trim_breadcrumb = outcome.history_has_trim_breadcrumb;
+                    #[cfg(test)]
+                    let outcome = {
+                        let mut outcome = outcome;
+                        if self
+                            .context
+                            .goal_runtime
+                            .take_test_parent_projection_failure(&session_id)
+                        {
+                            outcome.working_history.clear();
+                        }
+                        outcome
+                    };
+                    let result = GoalParentTurnResult::from_completed_agent_turn(
+                        outcome.response,
+                        outcome.working_history,
+                    )?;
+                    // This is presentation fallback, not verifier acceptance or durable append.
+                    let candidate = zeroclaw_providers::scrub_secret_patterns(result.candidate());
+                    let candidate = {
+                        let config = self.context.config.read();
+                        crate::security::scrub_with_config(
+                            &candidate,
+                            &config.security.leak_detection,
+                        )
+                    };
+                    let candidate = crate::agent::turn::scrub_credentials(&candidate);
+                    let notification = encode_goal_candidate_frame(
+                        &session_id,
+                        candidate,
+                        Some(occurrence.clone()),
+                    )?;
+                    // Losing the observer after admission must not turn successful work
+                    // into a parent failure or prevent the controller from saving it.
+                    self.publish_frame(&session_id, notification, GoalFrameClass::Candidate)
+                        .await;
+                    Ok((result, occurrence))
+                };
+                tokio::pin!(work);
+                root.scope(work).await
+            })
+            .await;
+        match result {
+            Ok((parent, occurrence)) => {
+                self.pending_parent_occurrence = Some(occurrence);
+                Ok(parent)
             }
-        };
-        let outcome = match result {
-            Ok(outcome) => outcome,
             Err(error) => {
-                if error
-                    .downcast_ref::<super::dispatch::GoalRpcRefusal>()
-                    .is_none()
-                {
-                    self.publish_parent_turn_failure(&error).await;
-                }
-                return Err(error);
+                let _ = self.publish_parent_turn_failure(&error).await;
+                Err(error)
             }
-        };
-        self.history_has_trim_breadcrumb = outcome.history_has_trim_breadcrumb;
-        GoalParentTurnResult::from_completed_agent_turn(outcome.response, outcome.working_history)
+        }
     }
 
     async fn run_verifier(
         &mut self,
-        _operation: &GoalOperationScope,
+        operation: &GoalOperationScope,
         turn: GoalVerifierTurn,
     ) -> Result<GoalVerifierResult> {
-        let cost_context = self.ordinary_cost_tracking_context();
-        let result: Result<GoalVerifierResult> =
-            crate::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT
-                .scope(cost_context, async {
-                    let (provider, model_selector, route_resolver) = {
-                        let config = self.context.config.read();
-                        let (provider, _provider_ref, model_selector, route_resolver) =
+        let cost_context = self.cost_context();
+        let result: Result<GoalVerifierResult> = TOOL_LOOP_COST_TRACKING_CONTEXT
+            .scope(cost_context, async {
+                let root = self.foreground_root(operation)?;
+                let work = async {
+                    let agent = self.admit_agent_effect().await?;
+                    drop(agent);
+                    let config = Arc::new(self.context.config.read().clone());
+                    // Alias-aware construction can synchronously refresh credentials.
+                    let (provider, _provider_ref, model_selector, route_resolver) =
+                        tokio::task::spawn_blocking(move || {
                             build_session_model_provider(
                                 &config,
                                 &config.goal.verifier.model_provider,
                                 config.goal.verifier.model.as_deref(),
-                            )?;
-                        (provider, model_selector, route_resolver)
-                    };
+                            )
+                        })
+                        .await
+                        .context("Goal verifier provider construction task failed")??;
                     let route = route_resolver.resolve(&model_selector);
                     let messages = turn.to_chat_messages();
                     let mut settled_attempts = Vec::new();
@@ -854,71 +1146,102 @@ impl GoalSessionExecutionLease for ZeroCodeGoalExecutionLease {
                         response,
                         attribution,
                     })
-                })
-                .await;
+                };
+                tokio::pin!(work);
+                root.scope(work).await
+            })
+            .await;
         if let Err(error) = &result {
-            self.publish_parent_turn_failure(error).await;
+            let _ = self.publish_parent_turn_failure(error).await;
         }
         result
     }
 
     async fn append_parent_candidate(&mut self, candidate: String) -> Result<()> {
-        let preparation = (|| {
-            let session_id = self.raw_session_id()?;
-            let backend = self.context.session_backend.as_ref().context(
-                "cannot publish Goal parent response: ZeroCode session persistence is disabled",
-            )?;
-            Ok::<_, anyhow::Error>((session_id, backend))
-        })();
-        let (session_id, backend) = match preparation {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.publish_parent_turn_failure(&error).await;
-                return Err(error);
-            }
+        let session_key = format!("rpc_{}", self.raw_session_id()?);
+        let row = zeroclaw_infra::session_backend::SessionTranscriptRow {
+            message: ChatMessage::assistant(&candidate),
+            reply_occurrence: self.pending_parent_occurrence.take(),
         };
-        let session_key = format!("rpc_{session_id}");
-        let message = ChatMessage::assistant(&candidate);
-        if let Err(error) = backend.append(&session_key, &message) {
-            let error = error.into();
-            self.publish_parent_turn_failure(&error).await;
-            return Err(error).context("persist ZeroCode Goal parent response");
-        }
-        self.agent.lock().await.seed_history(&[message]);
-        let update =
-            match serde_json::to_value(crate::rpc::types::SessionGoalUpdate::VerifiedCandidate {
-                session_id: session_id.to_owned(),
-                candidate,
-            }) {
-                Ok(update) => update,
-                Err(error) => {
-                    let error = error.into();
-                    self.publish_parent_turn_failure(&error).await;
-                    return Err(error);
-                }
-            };
-        self.outbound.notify(GOAL_UPDATE_METHOD, update).await;
+        let backend = self.context.session_backend.as_ref().context(
+            "cannot publish Goal parent response: ZeroCode session persistence is disabled",
+        );
+        let persisted = match backend {
+            Ok(backend) => {
+                #[cfg(test)]
+                self.context
+                    .sessions
+                    .wait_test_effect_pause("goal-before-candidate-save")
+                    .await;
+                run_session_write(|| backend.append_transcript_row(&session_key, &row))
+                    .context("persist ZeroCode Goal parent response")
+            }
+            Err(error) => Err(error),
+        };
+        self.recipient.clear_unsaved_candidate();
+        persisted?;
+        self.agent
+            .lock()
+            .await
+            .seed_native_transcript_rows_with_event(std::slice::from_ref(&row));
         Ok(())
     }
 
     async fn publish_goal_notice(&mut self, notice: GoalExecutionNotice) -> Result<()> {
-        let update = match notice {
-            GoalExecutionNotice::Completed => crate::rpc::types::SessionGoalUpdate::Completed {
-                session_id: self.raw_session_id()?.to_owned(),
-            },
-            GoalExecutionNotice::PausedForBlocker => {
+        // A failed launch can be reconciled before its first recipient is attached.
+        // Never replace a current or pending reader; delivery still checks live authority.
+        if matches!(notice, GoalExecutionNotice::Failed(_))
+            && let Some(issuer) = self.unlaunched_issuer.take()
+        {
+            self.context
+                .sessions
+                .attach_vacant_goal_recipient(
+                    self.raw_session_id()?,
+                    self.session_generation,
+                    &issuer,
+                    self.authorization.frame_destination(),
+                )
+                .await;
+        }
+        let session_id = self.raw_session_id()?;
+        let (kind, update) = match notice {
+            GoalExecutionNotice::Completed => (
+                "completed",
+                crate::rpc::types::SessionGoalUpdate::Completed {
+                    session_id: session_id.to_owned(),
+                },
+            ),
+            GoalExecutionNotice::PausedForBlocker => (
+                "paused_for_blocker",
                 crate::rpc::types::SessionGoalUpdate::PausedForBlocker {
-                    session_id: self.raw_session_id()?.to_owned(),
-                }
-            }
-            GoalExecutionNotice::Failed(reason) => crate::rpc::types::SessionGoalUpdate::Failed {
-                session_id: self.raw_session_id()?.to_owned(),
-                reason,
-            },
+                    session_id: session_id.to_owned(),
+                },
+            ),
+            GoalExecutionNotice::Failed(reason) => (
+                "failed",
+                crate::rpc::types::SessionGoalUpdate::Failed {
+                    session_id: session_id.to_owned(),
+                    reason: crate::rpc::types::goal_failure_reason_wire(reason),
+                },
+            ),
         };
-        self.outbound
-            .notify(GOAL_UPDATE_METHOD, serde_json::to_value(update)?)
-            .await;
+        let frame = encode_goal_update(update)?;
+        if self
+            .publish_frame(session_id, frame, GoalFrameClass::Notice)
+            .await
+            == GoalFrameDelivery::NotDelivered
+        {
+            zeroclaw_log::record!(
+                WARN,
+                zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Fail)
+                    .with_outcome(zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(serde_json::json!({
+                        "session_id": session_id,
+                        "notice_kind": kind,
+                    })),
+                "ZeroCode Goal lifecycle notice was not delivered"
+            );
+        }
         Ok(())
     }
 }
@@ -1024,15 +1347,31 @@ pub(super) struct GoalTestDeferredCommitPause {
 #[derive(Default)]
 pub struct RpcGoalRuntime {
     supervisors: Mutex<HashMap<String, Arc<GoalExecutionSupervisor>>>,
+    // Keep exact proof of an executor drained by RPC when a transient task
+    // write failure prevents pausing it. Durable state remains in the ledger.
+    interrupted_workers: Mutex<HashMap<String, GoalExecutionScope>>,
     #[cfg(test)]
     test_control_plane: std::sync::OnceLock<crate::control_plane::ControlPlaneHandle>,
     #[cfg(test)]
     test_launch_bind_failure: std::sync::Mutex<Option<GoalTestBindFailure>>,
     #[cfg(test)]
     pub(super) test_deferred_commit_pause: std::sync::Mutex<Option<GoalTestDeferredCommitPause>>,
+    #[cfg(test)]
+    pub(super) test_parent_projection_failure: std::sync::Mutex<Option<String>>,
 }
 
 impl RpcGoalRuntime {
+    #[cfg(test)]
+    fn take_test_parent_projection_failure(&self, session_id: &str) -> bool {
+        let mut pending = self.test_parent_projection_failure.lock().unwrap();
+        if pending.as_deref() == Some(session_id) {
+            pending.take();
+            true
+        } else {
+            false
+        }
+    }
+
     #[cfg(test)]
     async fn wait_test_deferred_commit_pause(&self, session_id: &str) {
         let pause = {
@@ -1109,7 +1448,12 @@ impl RpcGoalRuntime {
         assert!(self.test_control_plane.set(handle).is_ok());
     }
 
-    fn current_control_plane(&self) -> Option<crate::control_plane::ControlPlaneHandle> {
+    #[cfg(test)]
+    pub(super) fn ensure_test_control_plane(&self, handle: ControlPlaneHandle) {
+        self.test_control_plane.get_or_init(|| handle);
+    }
+
+    pub(super) fn current_control_plane(&self) -> Option<crate::control_plane::ControlPlaneHandle> {
         #[cfg(test)]
         if let Some(handle) = self.test_control_plane.get() {
             return Some(handle.clone());
@@ -1117,52 +1461,41 @@ impl RpcGoalRuntime {
         control_plane().cloned()
     }
 
-    fn settings_from_config(
-        config: &zeroclaw_config::schema::Config,
-        owner_boot_id: String,
-        policy_generation: u64,
-    ) -> Result<GoalHostSettings> {
-        let limits = config.goal.effective_limits().map_err(|error| {
-            anyhow::Error::msg(format!("invalid Goal default limits: {error:?}"))
-        })?;
-        GoalHostSettings::from_validated_limits(
-            config.goal.enabled,
-            GoalBudgetLimits {
-                token_limit: limits.token_limit,
-                cost_limit_usd: limits.cost_limit_usd,
-            },
-            std::process::id(),
-            owner_boot_id,
-        )
-        .map(|settings| settings.with_policy_generation(policy_generation))
-    }
-
-    fn current_settings(&self, context: &RpcContext) -> Result<GoalHostSettings> {
-        let control_plane = self
-            .current_control_plane()
-            .context("Goal control plane is unavailable")?;
-        let policy_generation = control_plane.goal_execution_restart().policy_generation();
-        let config = context.config.read();
-        Self::settings_from_config(&config, control_plane.boot_id, policy_generation)
-    }
-
-    /// Whether this session's Goal can be safely disposed without waiting for
-    /// a process-local worker. LRU eviction is nonblocking: resumable Goals
-    /// and sessions with a live resident worker stay attached rather than
-    /// being fenced while an actor permit is held. A completed worker may be
-    /// drained because it no longer owns the session execution lease.
-    pub async fn can_evict_session_goal(&self, session_id: &str) -> Result<bool> {
-        let durable_session_id = GoalSessionKey::zero_code(session_id)?.durable_id();
-        let supervisor = self.supervisor(session_id).await;
-        if let Some(supervisor) = supervisor.as_ref()
-            && !supervisor
-                .worker_completed_for_session(&durable_session_id)
-                .await
-        {
+    /// Opening another session must not dispose this session's Goal. The
+    /// optional sibling sweep retains both live and durable Goal owners,
+    /// including those that still expose a terminal result.
+    pub(super) async fn can_evict_session_goal(&self, session_id: &str) -> Result<bool> {
+        if self.supervisor(session_id).await.is_some() {
             return Ok(false);
         }
         let Some(control_plane) = self.current_control_plane() else {
-            return Ok(supervisor.is_none());
+            return Ok(true);
+        };
+        let durable_session_id = GoalSessionKey::zero_code(session_id)?.durable_id();
+        Ok(control_plane
+            .goal_store()?
+            .current_goal_for_session(&durable_session_id)
+            .await?
+            .is_none())
+    }
+
+    /// Orphan retirement only detaches a live entry; it never settles a pending
+    /// operation or deletes the durable Goal.
+    pub(super) async fn can_retire_session_goal(&self, session_id: &str) -> Result<bool> {
+        let durable_session_id = GoalSessionKey::zero_code(session_id)?.durable_id();
+        if let Some(supervisor) = self.supervisor(session_id).await {
+            if !supervisor
+                .try_retire_terminal_session(&durable_session_id)
+                .await?
+            {
+                return Ok(false);
+            }
+            self.remove_supervisor_if_current(session_id, &supervisor)
+                .await;
+            return Ok(true);
+        }
+        let Some(control_plane) = self.current_control_plane() else {
+            return Ok(true);
         };
         let registry = control_plane.goal_store()?;
         let Some(task) = registry
@@ -1172,57 +1505,166 @@ impl RpcGoalRuntime {
             return Ok(true);
         };
 
-        Ok(task.status.is_terminal())
+        if !task.status.is_terminal() {
+            return Ok(false);
+        }
+        let goal = registry
+            .get_goal_task(&task.id)
+            .await?
+            .context("Goal extension disappeared during session retirement")?;
+        Ok(goal.pending_call_id.is_none() && goal.pending_call_epoch.is_none())
     }
 
-    /// Apply the Goal lifecycle consequence of an externally cancelled RPC
-    /// session before the ordinary session cancellation token is signalled.
-    ///
-    /// A resident Goal owns the session queue while a model operation is in
-    /// flight.  Its durable pause and accounting settlement therefore finish
-    /// first; signalling the ordinary token beforehand would interrupt the
-    /// operation the Goal controller is required to account for.
-    /// Hand outstanding failure output to the connection after settlement;
-    /// the caller must deliver or explicitly withdraw it after signalling.
-    pub async fn pause_for_external_cancellation(
+    /// Capture only the exact resident execution duties while the caller owns
+    /// the session incarnation's Goal command lock. Capture is effect-free;
+    /// native authority must be checked again immediately before fencing.
+    pub(super) async fn capture_external_cancellation(
         &self,
         session_id: &str,
-    ) -> Result<(bool, Option<zeroclaw_goal::GoalFailureNoticeDelivery>)> {
+    ) -> Result<
+        Option<(
+            Arc<GoalExecutionSupervisor>,
+            zeroclaw_goal::GoalExternalCancellationTarget,
+        )>,
+    > {
         let Some(supervisor) = self.supervisor(session_id).await else {
-            return Ok((false, None));
+            return Ok(None);
         };
         let durable_session_id = GoalSessionKey::zero_code(session_id)?.durable_id();
-        let result = supervisor
-            .pause_for_external_cancellation(&durable_session_id)
-            .await?;
-        if matches!(
-            result.transition,
-            crate::control_plane::GoalTransitionResult::Applied
-        ) {
-            self.retire_supervisor_if_idle(session_id, &supervisor)
-                .await;
-            return Ok((true, result.failure_notice));
-        }
-        Ok((false, result.failure_notice))
+        Ok(supervisor
+            .capture_external_cancellation(&durable_session_id)
+            .await?
+            .map(|target| (supervisor, target)))
     }
 
-    /// Fence and dispose the current Goal before its RPC session disappears.
-    ///
-    /// This must run before the caller waits on `SessionActorQueue`: an active
-    /// Goal owns that queue until its admitted operation has settled.
-    pub async fn dispose_session(&self, session_id: &str) -> Result<()> {
-        if let Some(supervisor) = self.supervisor(session_id).await {
+    /// Withdraw new worker admission while preserving the still-bound Goal.
+    /// The caller owns the generation-local fence and a tracked future.
+    pub(super) async fn quiesce_for_session_transition(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<GoalSessionQuiescence>> {
+        let Ok(key) = GoalSessionKey::zero_code(session_id) else {
+            return Ok(None);
+        };
+        let durable_session_id = key.durable_id();
+        let quiescence = if let Some(supervisor) = self.supervisor(session_id).await {
             supervisor
-                .dispose_session(&GoalSessionKey::zero_code(session_id)?.durable_id())
+                .quiesce_session_worker(&durable_session_id)
+                .await?
+        } else {
+            None
+        };
+        if quiescence
+            .as_ref()
+            .is_some_and(|result| result.has_failure_notice() || result.has_error())
+        {
+            // The caller must let go of any actor reservation before the
+            // outstanding notice can acquire it; a drain error must also
+            // reach the caller before any session transition is committed.
+            return Ok(quiescence);
+        }
+        if let Some(quiescence) = &quiescence {
+            self.interrupted_workers
+                .lock()
+                .await
+                .insert(session_id.to_owned(), quiescence.scope().clone());
+        }
+
+        let Some(control_plane) = self.current_control_plane() else {
+            ensure!(
+                quiescence.is_none(),
+                "Goal control plane unavailable during drain"
+            );
+            return Ok(None);
+        };
+        let registry = control_plane.goal_store()?;
+        let exact_interruption = self
+            .interrupted_workers
+            .lock()
+            .await
+            .get(session_id)
+            .cloned();
+        if let Some(scope) = exact_interruption {
+            control_plane
+                .session_dispositions()?
+                .pause_running_goal_for_session_interruption(
+                    scope.task_id(),
+                    &durable_session_id,
+                    scope.execution_epoch(),
+                )
                 .await?;
-            self.remove_supervisor_if_current(session_id, &supervisor)
+            let current = registry
+                .current_goal_for_session(&durable_session_id)
+                .await?;
+            ensure!(
+                current
+                    .as_ref()
+                    .is_none_or(|task| task.status != zeroclaw_api::task::TaskStatus::Running),
+                "Goal executor could not be settled for the session transition"
+            );
+            let mut interrupted = self.interrupted_workers.lock().await;
+            if interrupted.get(session_id).is_some_and(|current| {
+                current.task_id() == scope.task_id()
+                    && current.execution_epoch() == scope.execution_epoch()
+            }) {
+                interrupted.remove(session_id);
+            }
+        } else {
+            ensure!(
+                registry
+                    .current_goal_for_session(&durable_session_id)
+                    .await?
+                    .is_none_or(|task| task.status != zeroclaw_api::task::TaskStatus::Running),
+                "Goal launch is still settling for this session"
+            );
+        }
+        Ok(quiescence)
+    }
+
+    /// Dispose fixture Goal state without applying a native session effect.
+    #[cfg(test)]
+    pub(super) async fn dispose_session(&self, session_id: &str) -> Result<()> {
+        let durable_session_id = GoalSessionKey::zero_code(session_id)?.durable_id();
+        if let Some(supervisor) = self.supervisor(session_id).await {
+            let result = supervisor.dispose_session(&durable_session_id).await?;
+            self.confirm_goal_disposed(&durable_session_id, result)
+                .await?;
+            self.retire_supervisor_if_idle(session_id, &supervisor)
                 .await;
         } else if let Some(control_plane) = self.current_control_plane() {
             let registry = control_plane.goal_store()?;
-            let durable_session_id = GoalSessionKey::zero_code(session_id)?.durable_id();
-            let _ = dispose_unowned_session_goal(registry.as_ref(), &durable_session_id).await?;
+            let result =
+                dispose_unowned_session_goal(registry.as_ref(), &durable_session_id).await?;
+            self.confirm_goal_disposed(&durable_session_id, result)
+                .await?;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    async fn confirm_goal_disposed(
+        &self,
+        durable_session_id: &str,
+        result: GoalTransitionResult,
+    ) -> Result<()> {
+        match result {
+            GoalTransitionResult::Applied => Ok(()),
+            GoalTransitionResult::Stale => anyhow::bail!("Goal changed during session disposal"),
+            GoalTransitionResult::Missing => {
+                let control_plane = self
+                    .current_control_plane()
+                    .context("Goal control plane unavailable during session disposal")?;
+                ensure!(
+                    control_plane
+                        .goal_store()?
+                        .current_goal_for_session(durable_session_id)
+                        .await?
+                        .is_none(),
+                    "Goal changed during session disposal"
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Submit one parsed Goal command through the current ZeroCode session.
@@ -1232,23 +1674,30 @@ impl RpcGoalRuntime {
         driver: Arc<ZeroCodeGoalSessionDriver>,
         command: GoalCommand,
     ) -> Result<RpcGoalCommandSubmission> {
-        let control_plane = self
-            .current_control_plane()
-            .context("Goal control plane is unavailable")?;
-        let restart_coordinator = control_plane.goal_execution_restart();
-        let policy_generation = restart_coordinator.policy_generation();
         let config = context.config.read().clone();
+        let issuer = GoalCommandIssuer {
+            authorization: Arc::clone(&driver.authorization),
+            generation: driver.session_generation,
+        };
         if !config.goal.enabled {
             return Ok(RpcGoalCommandSubmission {
                 response: GoalResponse::Disabled,
+                issuer,
                 post_response: None,
             });
         }
+        let control_plane = driver
+            .control_plane
+            .clone()
+            .context("Goal control plane is unavailable")?;
         let registry = control_plane.goal_store()?;
-        let settings =
-            Self::settings_from_config(&config, control_plane.boot_id, policy_generation)?;
+        let restart_coordinator = control_plane.goal_execution_restart();
+        let settings_source = GoalHostSettingsSource::new(
+            context.config.clone(),
+            std::process::id(),
+            control_plane.boot_id.clone(),
+        )?;
         let session_id = driver.raw_session_id().to_owned();
-        let outbound = Arc::clone(&driver.outbound);
         let ingress = GoalIngressContext::trusted(
             driver.session_key().clone(),
             driver.agent_alias().to_owned(),
@@ -1262,10 +1711,13 @@ impl RpcGoalRuntime {
                 Some(supervisor) => supervisor,
                 None => {
                     let runtime = GoalRuntime::new(Arc::clone(&registry));
-                    let tracker = CostTracker::get_or_init_global_required(
-                        config.cost.clone(),
-                        &config.data_dir,
-                    )?;
+                    let tracker = match context.cost_tracker.as_ref() {
+                        Some(tracker) => Arc::clone(tracker),
+                        None => CostTracker::get_or_init_global_required(
+                            config.cost.clone(),
+                            &config.data_dir,
+                        )?,
+                    };
                     let pricer = Arc::new(ZeroCodeGoalUsagePricer {
                         config: context.config.clone(),
                     });
@@ -1280,18 +1732,26 @@ impl RpcGoalRuntime {
                             .execution_engine(accounting)
                             .with_diagnostic_text_guard(Arc::new(RuntimeGoalDiagnosticTextGuard)),
                     );
-                    let candidate = restart_coordinator.new_supervisor(engine).await;
-                    self.install_supervisor_if_absent(session_id.clone(), candidate)
-                        .await
+                    // Register with restart only after winning the session's
+                    // slot. The coordinator retains a strong registration.
+                    let mut supervisors = self.supervisors.lock().await;
+                    match supervisors.entry(session_id.clone()) {
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            Arc::clone(entry.get())
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let supervisor = restart_coordinator
+                                .new_supervisor(engine, settings_source.clone())
+                                .await;
+                            Arc::clone(entry.insert(supervisor))
+                        }
+                    }
                 }
             };
+            let snapshot = settings_source.snapshot();
+            let settings = snapshot.settings();
             match supervisor
-                .admit_control(
-                    settings.clone(),
-                    ingress.clone(),
-                    driver.clone(),
-                    command.clone(),
-                )
+                .admit_control(&settings, ingress.clone(), driver.clone(), command.clone())
                 .await
             {
                 Ok(admission) => break (supervisor, admission),
@@ -1301,7 +1761,11 @@ impl RpcGoalRuntime {
                     self.remove_supervisor_if_current(&session_id, &supervisor)
                         .await;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.retire_supervisor_if_idle(&session_id, &supervisor)
+                        .await;
+                    return Err(error);
+                }
             }
         };
         let (response, admission) = match admission {
@@ -1320,14 +1784,14 @@ impl RpcGoalRuntime {
         };
         Ok(RpcGoalCommandSubmission {
             response,
+            issuer: issuer.clone(),
             post_response: Some(RpcGoalPostResponse {
                 runtime: Arc::clone(self),
-                context,
                 session_id,
                 supervisor,
-                settings,
+                settings_source,
                 admission,
-                outbound,
+                issuer,
             }),
         })
     }
@@ -1336,7 +1800,7 @@ impl RpcGoalRuntime {
         self.supervisors.lock().await.get(session_id).cloned()
     }
 
-    async fn retire_supervisor_if_idle(
+    pub(super) async fn retire_supervisor_if_idle(
         &self,
         session_id: &str,
         supervisor: &Arc<GoalExecutionSupervisor>,
@@ -1347,10 +1811,9 @@ impl RpcGoalRuntime {
         }
     }
 
-    /// Atomically retain one supervisor for a session and return the resident
-    /// instance. A concurrent candidate was never used to launch work, so it
-    /// safely drops after losing this insertion race.
-    pub async fn install_supervisor_if_absent(
+    /// Install a preconstructed supervisor for a test fixture.
+    #[cfg(test)]
+    pub(crate) async fn install_supervisor_if_absent(
         &self,
         session_id: String,
         supervisor: Arc<GoalExecutionSupervisor>,

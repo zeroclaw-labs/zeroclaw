@@ -2117,6 +2117,7 @@ async fn prepare_messages_inner(
 
     // Undo the newest-first traversal: callers require original order.
     normalized_messages.reverse();
+    note_text_only_followups(messages, &mut normalized_messages);
 
     // No post-normalization trim: both the age trim and the per-request cap
     // already ran above, before any decode. Normalization emits at most one
@@ -2179,8 +2180,15 @@ fn omit_provider_image_ids_from_content(content: &str, omitted: &[ProviderImageI
     if retained.len() == references.len() {
         return content.to_string();
     }
-    if retained.is_empty() && text.trim().is_empty() {
-        text = "[image removed from history]".to_string();
+    if retained.is_empty() {
+        // Leave a fixed trace of the removed images, so a captioned message
+        // still reads as an image message rather than a text-only follow-up.
+        let caption = text.trim();
+        text = if caption.is_empty() {
+            IMAGE_REMOVED_PLACEHOLDER.to_string()
+        } else {
+            format!("{caption}\n\n{IMAGE_REMOVED_PLACEHOLDER}")
+        };
     }
     compose_multimodal_message(&text, &retained)
 }
@@ -2266,7 +2274,7 @@ fn trim_images_by_age(messages: &[ChatMessage], max_turns: usize) -> Vec<ChatMes
                     return m.clone();
                 }
                 let text = if parsed.cleaned.trim().is_empty() {
-                    "[image removed from history]".to_string()
+                    IMAGE_REMOVED_PLACEHOLDER.to_string()
                 } else {
                     parsed.cleaned
                 };
@@ -2281,12 +2289,36 @@ fn trim_images_by_age(messages: &[ChatMessage], max_turns: usize) -> Vec<ChatMes
         .collect()
 }
 
-/// Strip image markers from older messages (oldest first) until the total image
-/// count is within `max_images`. Keeps the text content of each message.
+/// How many of `total` images survive the per-request cap of `max_images`.
 ///
-/// Eviction is per image, not per message: exactly `total - max_images` images
-/// are dropped, so a message holding more images than the budget allows keeps
-/// its newest ones instead of losing all of them.
+/// Under the cap every image survives. Past it, eviction drops to a low-water
+/// mark of `max_images - max_images / 2` (4 -> 2, 8 -> 4, 16 -> 8), then lets
+/// the count climb back to the cap before the next eviction. Evicting an image
+/// rewrites the message that held it, which invalidates a provider's cached
+/// prompt prefix from that message on; evicting in batches means a session
+/// past the cap pays that rewrite once every `max_images / 2 + 1` new images
+/// instead of on every one.
+///
+/// The result depends only on `total`, never on earlier requests: while the
+/// count stays within one batch, the same oldest images are evicted and the
+/// earlier messages of the request are unchanged.
+fn images_kept_under_cap(total: usize, max_images: usize) -> usize {
+    if total <= max_images {
+        return total;
+    }
+    let low_water = max_images - max_images / 2;
+    let batch = max_images / 2 + 1;
+    low_water + (total - max_images - 1) % batch
+}
+
+/// Strip image markers from older messages (oldest first) until the total
+/// image count is down to [`images_kept_under_cap`]. Keeps the text content of
+/// each message.
+///
+/// Eviction is per image, not per message: exactly the oldest
+/// `total - images_kept_under_cap(total, max_images)` images are dropped, so a
+/// message holding more images than remain to drop keeps its newest ones
+/// instead of losing all of them.
 fn trim_old_images(messages: &[ChatMessage], max_images: usize) -> Vec<ChatMessage> {
     let current_turn_tool_indices = current_turn_tool_result_indices(messages);
     // Find which messages (by index) contain images, oldest first.
@@ -2304,13 +2336,13 @@ fn trim_old_images(messages: &[ChatMessage], max_images: usize) -> Vec<ChatMessa
 
     // Determine how many images to drop (from the oldest messages).
     let total: usize = image_positions.iter().map(|(_, c)| c).sum();
-    let mut to_drop = total.saturating_sub(max_images);
+    let mut to_drop = total - images_kept_under_cap(total, max_images);
 
     // Record how many images to drop per message, oldest first. A message is
     // only partially trimmed when it holds more images than remain to drop:
     // marking the whole message would evict images the budget still allows and
-    // leave the request under `max_images` (a single message holding more than
-    // `max_images` would otherwise lose all of them).
+    // leave the request under the kept count (a single message holding more
+    // than `max_images` would otherwise lose all of them).
     let mut drop_counts = std::collections::HashMap::new();
     for &(idx, count) in &image_positions {
         if to_drop == 0 {
@@ -2370,7 +2402,7 @@ fn trim_image_markers(text: &str, drop_here: usize) -> String {
     let retained_spans = parsed.loadable_spans.get(drop_here..).unwrap_or(&[]);
     if retained_spans.is_empty() {
         if parsed.cleaned.trim().is_empty() {
-            "[image removed from history]".to_string()
+            IMAGE_REMOVED_PLACEHOLDER.to_string()
         } else {
             parsed.cleaned
         }
@@ -2579,6 +2611,62 @@ async fn normalize_image_references(
     }
 }
 
+/// Model-facing note appended to a text-only user message that follows an
+/// earlier user image (see `note_text_only_followups`). Provider context, not
+/// localized UI text.
+const EARLIER_IMAGES_NOTE: &str =
+    "Note: no new image is attached to this message; any images above were sent earlier.";
+
+/// Text left in place of a message's images once all of them are removed:
+/// the whole content of an image-only message, or the end of a captioned one.
+const IMAGE_REMOVED_PLACEHOLDER: &str = "[image removed from history]";
+
+/// Shared wording of the note for images that could not be loaded.
+const SKIPPED_IMAGE_NOTE_TAIL: &str = "attached image(s) could not be loaded";
+
+/// Whether `content` is what an earlier pass left of an image message: the
+/// removed-image placeholder, the rejected-marker note, or the could-not-load
+/// note, each in the form those passes write it. Such a message is not a
+/// text-only follow-up.
+fn shows_image_outcome(content: &str) -> bool {
+    let content = content.trim_end();
+    content.ends_with(IMAGE_REMOVED_PLACEHOLDER)
+        || content.contains(REJECTED_IMAGE_MARKER_NOTE)
+        || content
+            .strip_suffix('.')
+            .is_some_and(|rest| rest.ends_with(SKIPPED_IMAGE_NOTE_TAIL))
+}
+
+/// Earlier user images are re-sent on every turn (their path markers stay in
+/// history so a deferred image remains available), and nothing marks them as
+/// old, so a text-only user message after one gets a note saying no new image
+/// is attached. The decision reads only this request's input for that message
+/// and the ones before it, so the note never changes once written and the
+/// provider prompt-cache prefix stays stable. Providers prepare messages the
+/// runtime already prepared, so a message that already holds the note, or that
+/// an earlier pass reduced to an image outcome, is left unchanged.
+///
+/// A text-only user message is prepared verbatim, so `prepared[i]` still
+/// equals `input[i]` wherever the note is added.
+fn note_text_only_followups(input: &[ChatMessage], prepared: &mut [ChatMessage]) {
+    debug_assert_eq!(input.len(), prepared.len());
+    let mut earlier_image = false;
+    for (message, prepared) in input.iter().zip(prepared.iter_mut()) {
+        if message.role != "user" || is_tool_result_carrier(&message.role, &message.content) {
+            continue;
+        }
+        if message_image_marker_counts(message) != (0, 0) {
+            earlier_image = true;
+        } else if earlier_image
+            && !message.content.contains(EARLIER_IMAGES_NOTE)
+            && !shows_image_outcome(&message.content)
+        {
+            prepared.content.push_str("\n\n");
+            prepared.content.push_str(EARLIER_IMAGES_NOTE);
+        }
+    }
+}
+
 fn compose_multimodal_content(
     text: &str,
     data_uris: &[String],
@@ -2604,9 +2692,9 @@ fn append_skipped_image_note(text: &str, skipped_count: usize, total_refs: usize
 
     // This note is model-facing provider context, not direct localized UI text.
     let note = if skipped_count == total_refs {
-        format!("{skipped_count} attached image(s) could not be loaded")
+        format!("{skipped_count} {SKIPPED_IMAGE_NOTE_TAIL}")
     } else {
-        format!("{skipped_count} of {total_refs} attached image(s) could not be loaded")
+        format!("{skipped_count} of {total_refs} {SKIPPED_IMAGE_NOTE_TAIL}")
     };
 
     let trimmed = text.trim();
@@ -3016,20 +3104,60 @@ fn image_format_for_mime(source: &str, mime: &str) -> anyhow::Result<image::Imag
     }
 }
 
-/// Extra bytes per pixel a **still** WebP decode holds on top of its output
-/// buffer, covering the worst case across alpha and non-alpha shapes.
+/// Extra bytes per pixel a **still WebP without alpha, or a lossless still with
+/// alpha**, holds on top of its output buffer.
 ///
-/// - *Non-alpha* (`Rgb8`, 3 B/px output): lossless decode allocates a
-///   `width * height * 4` RGBA scratch and converts it to the 3 B/px output.
-///   Scratch = 4 B/px.
-/// - *Alpha* (`Rgba8`, 4 B/px output): `read_alpha_chunk` lossless branch
-///   allocates a `width * height * 4` RGBA buffer and a separate
-///   `width * height * 1` green plane, both live alongside the 4 B/px output.
-///   Scratch = 4 + 1 = 5 B/px.
-///
-/// 5 is used here so a single constant covers both shapes without needing to
-/// inspect `has_alpha` at projection time.
+/// Lossless decode allocates a `width * height * 4` RGBA scratch and converts
+/// it to the 3 B/px (`Rgb8`) output: scratch = 4 B/px. A lossless still with
+/// alpha decodes straight into its 4 B/px (`Rgba8`) output: measured at 4.0 B/px
+/// in total on 2364 to 2730 px files, so 5 is generous there. That is the
+/// decode alone: the PNG that `webp_to_png` then encodes is not in the charge,
+/// and for incompressible content the whole ingest was measured at up to
+/// 18 B/px (127 MiB at 2730 px per side). A lossy decode
+/// holds the VP8 planes instead, 1.5 B/px. 5 covers all of these with room to
+/// spare. A *lossy* still with alpha is charged
+/// [`WEBP_STILL_ALPHA_SCRATCH_BYTES_PER_PIXEL`].
 const WEBP_STILL_SCRATCH_BYTES_PER_PIXEL: u64 = 5;
+
+/// Extra bytes per pixel a **lossy still WebP with alpha** (`Rgba8`, 4 B/px
+/// output) holds on top of its output buffer. A lossless still with alpha is
+/// charged [`WEBP_STILL_SCRATCH_BYTES_PER_PIXEL`].
+///
+/// In the lossy-with-`ALPH` path the decoded VP8 frame stays alive while the
+/// output and the alpha are produced (`image-webp` 0.2.4 `src/decoder.rs`,
+/// `read_image`: `Vp8Decoder::decode_frame` .. `read_alpha_chunk`):
+///
+/// - the VP8 Y/U/V planes, 1.5 B/px (sized from the bitstream header, which
+///   `ensure_vp8_matches_enclosing_canvas` holds to the canvas);
+/// - `read_alpha_chunk`'s lossless branch, a 4 B/px RGBA buffer plus a 1 B/px
+///   green plane.
+///
+/// 1.5 + 4 + 1 = 6.5 for those buffers alone. The alpha plane may also carry
+/// lossless transforms (predictor, colour), whose data the buffers above do not
+/// include, and the planes are rounded up to whole macroblocks. Measured on
+/// real and crafted files (`tests/webp_alloc_budget.rs`): 10.5 B/px in total
+/// for a plain alpha plane and 11.02 B/px for one with predictor and colour
+/// transforms (2469 px per side). 8 leaves 12 B/px charged, about 9% above the
+/// worst measured. That is a measured margin, not a proven bound: the earlier 5
+/// was derived for the lossless branch alone (9 B/px in total) and 7 (11 in
+/// total) was exceeded by the transforms case.
+const WEBP_STILL_ALPHA_SCRATCH_BYTES_PER_PIXEL: u64 = 8;
+
+/// Bytes charged per byte of the largest `VP8 ` bitstream in the file, on top
+/// of the per-pixel charge.
+///
+/// `image-webp` 0.2.4 `vp8.rs` `init_partitions` reads the rest of the chunk
+/// into a `Vec` with `read_to_end` and then copies it into the buffer the
+/// bit reader owns, so a `VP8 ` chunk of any size, whatever the canvas, is held
+/// two to three times over while it decodes. A per-pixel charge cannot see
+/// that: a 2048x2048 file padded to 19 MB inside its `VP8 ` chunk was charged
+/// 33.5 MB and decoded at 71.4 MB. Measured over chunks from 100 KB to 19 MB,
+/// including sizes just above a power of two: 3.00 times the chunk at worst
+/// in the decode itself (`tests/webp_alloc_budget.rs`). The validator also
+/// holds an owned copy of the input while it decodes, as the JPEG branch
+/// below charges: 1 more, 4 in all. 5 leaves a quarter above that; it is a
+/// measured margin, not a proven bound.
+const WEBP_VP8_INPUT_BYTES_MULTIPLIER: u64 = 5;
 
 /// Extra bytes per pixel an **animated** WebP decode holds on top of its
 /// output buffer, covering the worst case across alpha and non-alpha shapes.
@@ -3100,11 +3228,13 @@ const GIF_ANIMATION_SCRATCH_BYTES_PER_PIXEL: u64 = 8;
 const APNG_SCRATCH_BYTES_PER_PIXEL: u64 = 12;
 
 /// JPEG coefficient samples are signed 16-bit values. `zune-jpeg` keeps a
-/// full padded coefficient plane for progressive images (and for baseline
-/// images whose scans do not contain every component), so the projection must
-/// account for those planes before admitting a decode. The row-sized buffers
-/// used by baseline upsampling are covered by the additional scratch factor in
-/// [`jpeg_auxiliary_allocation`].
+/// full padded coefficient plane for progressive images and for baseline
+/// images whose first scan does not contain every component, so the projection
+/// must account for those planes before admitting a decode. A baseline image
+/// whose first scan contains every component is decoded one MCU row at a time
+/// and never allocates them (`all_components_in_first_scan` in zune-jpeg
+/// 0.5.15 `src/mcu.rs`). The row-sized buffers both paths use are covered by
+/// the additional scratch factor in [`jpeg_auxiliary_allocation`].
 const JPEG_COEFFICIENT_BYTES_PER_SAMPLE: u64 = 2;
 // The largest upsampling ratio accepted by zune-jpeg is 4x4. Charging 32
 // copies of one padded coefficient row covers the row/row_up, upsample
@@ -3113,18 +3243,47 @@ const JPEG_SCRATCH_ROWS_MULTIPLIER: u64 = 32;
 
 #[derive(Debug, Clone, Copy)]
 struct JpegComponentSampling {
+    id: u8,
     horizontal: u8,
     vertical: u8,
 }
 
 /// Header information needed to conservatively project zune-jpeg's
-/// coefficient allocation. This parser only walks marker lengths and SOF;
-/// entropy-coded data is never touched.
+/// coefficient allocation. This parser only walks marker lengths, SOF, and the
+/// first SOS header; entropy-coded data is never touched.
 #[derive(Debug)]
 struct JpegFrameHeader {
     width: u32,
     height: u32,
     components: Vec<JpegComponentSampling>,
+    /// The frame is sequential (SOF0/SOF1) and its first scan names every
+    /// frame component, so zune-jpeg decodes MCU rows straight to pixels
+    /// without full-image coefficient planes. `false` whenever that cannot be
+    /// established, which keeps the coefficient charge.
+    first_scan_decodes_rows: bool,
+}
+
+/// What the projection finds between a frame header and the first scan.
+enum JpegFirstScan {
+    /// A well-formed first SOS that names every frame component.
+    CoversFrame,
+    /// A first SOS that omits a component, or anything the walk cannot
+    /// classify; the coefficient charge stays.
+    Unclassified,
+    /// Another frame header before the first scan. zune-jpeg rejects a second
+    /// frame header, and the projection does not classify a frame whose header
+    /// is ambiguous.
+    AnotherFrame,
+}
+
+/// Bytes zune-jpeg 0.5.15 reads past a segment's declared end. Its APP0 parser
+/// reads a 5-byte probe whenever the length exceeds 5 and then skips the
+/// saturating remainder, so a declared length of exactly 6 consumes one byte
+/// more than declared. Every other segment it accepts consumes exactly the
+/// declared length. `jpeg_projection_matches_locked_decoder_version` guards
+/// the decoder version modeled by these walks.
+fn zune_jpeg_segment_overread(marker: u8, declared: usize) -> usize {
+    usize::from(marker == 0xe0 && declared == 6)
 }
 
 fn jpeg_frame_header(bytes: &[u8]) -> Option<JpegFrameHeader> {
@@ -3187,26 +3346,204 @@ fn jpeg_frame_header(bytes: &[u8]) -> Option<JpegFrameHeader> {
                     return None;
                 }
                 components.push(JpegComponentSampling {
+                    id: component[0],
                     horizontal,
                     vertical,
                 });
             }
 
+            let first_scan_decodes_rows = match jpeg_first_scan(bytes, payload_end, &components) {
+                Some(JpegFirstScan::AnotherFrame) => return None,
+                Some(JpegFirstScan::CoversFrame) => marker != 0xc2,
+                Some(JpegFirstScan::Unclassified) | None => false,
+            };
+
             return Some(JpegFrameHeader {
                 width: u32::from_be_bytes([0, 0, payload[3], payload[4]]),
                 height: u32::from_be_bytes([0, 0, payload[1], payload[2]]),
                 components,
+                first_scan_decodes_rows,
             });
         }
 
-        offset = payload_end;
+        offset = payload_end + zune_jpeg_segment_overread(marker, segment_len);
     }
 
     None
 }
 
+/// Walk from the end of the frame header to the first SOS with the same
+/// marker rules as [`jpeg_frame_header`]. `None` means the stream ended or a
+/// segment was truncated before a first scan was found.
+fn jpeg_first_scan(
+    bytes: &[u8],
+    mut offset: usize,
+    components: &[JpegComponentSampling],
+) -> Option<JpegFirstScan> {
+    loop {
+        if bytes.get(offset) != Some(&0xff) {
+            return Some(JpegFirstScan::Unclassified);
+        }
+        while bytes.get(offset) == Some(&0xff) {
+            offset += 1;
+        }
+        let marker = *bytes.get(offset)?;
+        offset += 1;
+
+        if marker == 0 {
+            continue;
+        }
+        if marker == 0xd8 || marker == 0xd9 || (0xd0..=0xd7).contains(&marker) || marker == 0x01 {
+            return Some(JpegFirstScan::Unclassified);
+        }
+        if matches!(marker, 0xc0..=0xc2) {
+            return Some(JpegFirstScan::AnotherFrame);
+        }
+
+        let length_bytes = bytes.get(offset..offset + 2)?;
+        let segment_len = usize::from(u16::from_be_bytes([length_bytes[0], length_bytes[1]]));
+        if segment_len < 2 {
+            return Some(JpegFirstScan::Unclassified);
+        }
+        let payload_start = offset + 2;
+        let payload_end = payload_start.checked_add(segment_len - 2)?;
+        let payload = bytes.get(payload_start..payload_end)?;
+
+        if marker == 0xda {
+            // zune-jpeg's `parse_sos` accepts 1..=4 selectors, an SOS length
+            // of exactly 6 + 2 * Ns, and only distinct IDs present in the
+            // frame. It then decodes rows directly when Ns equals the frame's
+            // component count.
+            let Some((&count, selectors)) = payload.split_first() else {
+                return Some(JpegFirstScan::Unclassified);
+            };
+            let count = usize::from(count);
+            if !(1..=4).contains(&count) || payload.len() != 4 + 2 * count {
+                return Some(JpegFirstScan::Unclassified);
+            }
+            let mut seen = Vec::with_capacity(count);
+            for selector in selectors[..2 * count].as_chunks::<2>().0 {
+                let id = selector[0];
+                if seen.contains(&id) || !components.iter().any(|c| c.id == id) {
+                    return Some(JpegFirstScan::Unclassified);
+                }
+                seen.push(id);
+            }
+            return Some(if count == components.len() {
+                JpegFirstScan::CoversFrame
+            } else {
+                JpegFirstScan::Unclassified
+            });
+        }
+
+        offset = payload_end + zune_jpeg_segment_overread(marker, segment_len);
+    }
+}
+
+/// Allowance per metadata segment for the record zune-jpeg keeps for it, such
+/// as an `ExtendedXmpSegment` (56 bytes plus a 32-byte GUID allocation) or an
+/// `ICCChunk` (32 bytes), in a `Vec` whose capacity may have doubled.
+const JPEG_METADATA_SEGMENT_OVERHEAD_BYTES: u64 = 192;
+
+/// The marker context [`jpeg_retained_metadata_allocation`] is in, following
+/// zune-jpeg 0.5.15. Which markers carry a length differs between them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JpegWalkContext {
+    /// Before the first SOS (`decode_headers_internal`): every marker other
+    /// than SOS and EOI is read with its length, including RST, SOI, and TEM,
+    /// which reach the length-skipping default arm of `parse_marker_inner`.
+    Headers,
+    /// Entropy-coded data after an SOS, where restart markers carry no length.
+    Scan,
+    /// Markers after a scan. Baseline frames read every marker other than SOS
+    /// and EOI with its length (`advance_to_next_sos`); progressive frames
+    /// handle RST without one and the rest through `parse_marker_inner`.
+    BetweenScans,
+}
+
+/// Upper bound on the metadata zune-jpeg 0.5.15 copies out of the stream and
+/// keeps for the whole decode: EXIF, XMP, extended XMP, IPTC, ICC, MPF, and
+/// gain-map payloads, all carried in APPn segments, wherever they appear
+/// (zune-jpeg also parses markers between and after scans). Twice each payload
+/// covers the retained copy and the buffer extended XMP is reassembled into
+/// while its chunks are still held.
+///
+/// The walk follows zune-jpeg's marker handling in each [`JpegWalkContext`],
+/// skipping each segment by the length zune-jpeg consumes: the declared length,
+/// plus [`zune_jpeg_segment_overread`]. Stuffed zeros and fill bytes are never markers, and
+/// nothing after EOI is parsed. Where zune-jpeg stops early, on an error or a
+/// marker that ends a baseline decode, the walk carries on, which can only
+/// over-count.
+fn jpeg_retained_metadata_allocation(bytes: &[u8]) -> u64 {
+    let mut total = 0u64;
+    let mut offset = 2usize;
+    let mut context = JpegWalkContext::Headers;
+    let mut progressive = false;
+    while let Some(found) = bytes
+        .get(offset..)
+        .and_then(|rest| rest.iter().position(|&byte| byte == 0xff))
+    {
+        let at = offset + found;
+        let Some(&marker) = bytes.get(at + 1) else {
+            break;
+        };
+        match marker {
+            // A fill byte: any marker follows the last 0xFF.
+            0xff => {
+                offset = at + 1;
+                continue;
+            }
+            // A stuffed zero is data in every context.
+            0x00 => {
+                offset = at + 2;
+                continue;
+            }
+            // zune-jpeg stops at EOI after a scan and rejects one before it.
+            0xd9 => break,
+            _ => {}
+        }
+        let restart = (0xd0..=0xd7).contains(&marker);
+        let lengthless = restart
+            && match context {
+                JpegWalkContext::Headers => false,
+                JpegWalkContext::Scan => true,
+                JpegWalkContext::BetweenScans => progressive,
+            };
+        if lengthless {
+            offset = at + 2;
+            continue;
+        }
+        let Some(length) = bytes.get(at + 2..at + 4) else {
+            break;
+        };
+        let declared = usize::from(u16::from_be_bytes([length[0], length[1]]));
+        if matches!(marker, 0xe0..=0xef | 0xfe) {
+            let available = bytes.len().saturating_sub(at + 4);
+            let payload = declared.saturating_sub(2).min(available) as u64;
+            total = total
+                .saturating_add(payload.saturating_mul(2))
+                .saturating_add(JPEG_METADATA_SEGMENT_OVERHEAD_BYTES);
+        }
+        if context == JpegWalkContext::Headers && marker == 0xc2 {
+            progressive = true;
+        }
+        // zune-jpeg skips `declared - 2` bytes after the length field, plus
+        // its APP0 over-read. A length below 2 is rejected in headers and read
+        // without a skip between baseline scans.
+        offset = at + 4 + declared.saturating_sub(2) + zune_jpeg_segment_overread(marker, declared);
+        context = match (marker, context) {
+            (0xda, _) => JpegWalkContext::Scan,
+            (_, JpegWalkContext::Headers) => JpegWalkContext::Headers,
+            _ => JpegWalkContext::BetweenScans,
+        };
+    }
+    total
+}
+
 /// Conservative JPEG auxiliary allocation (coefficients plus row scratch),
-/// derived from the SOF dimensions and sampling factors. Returns `None` for a
+/// derived from the SOF dimensions and sampling factors. The coefficient planes
+/// are left out only when [`JpegFrameHeader::first_scan_decodes_rows`] shows
+/// zune-jpeg will not allocate them. Returns `None` for a
 /// malformed/unprojectable header; callers then use a worst-case fallback so
 /// malformed input is refused rather than admitted cheaply.
 fn jpeg_auxiliary_allocation(bytes: &[u8], width: u32, height: u32) -> Option<u64> {
@@ -3248,7 +3585,11 @@ fn jpeg_auxiliary_allocation(bytes: &[u8], width: u32, height: u32) -> Option<u6
         row_bytes = row_bytes.checked_add(row)?;
     }
 
-    coefficient_bytes.checked_add(row_bytes.checked_mul(JPEG_SCRATCH_ROWS_MULTIPLIER)?)
+    let row_scratch = row_bytes.checked_mul(JPEG_SCRATCH_ROWS_MULTIPLIER)?;
+    if header.first_scan_decodes_rows {
+        return Some(row_scratch);
+    }
+    coefficient_bytes.checked_add(row_scratch)
 }
 
 /// How each format's animation scratch splits between state the decoder keeps
@@ -3325,8 +3666,11 @@ const WEBP_ANIMATED_SCRATCH_MODEL: AnimationScratchModel = AnimationScratchModel
 ///   (`Rgb8`). `ImageDecoder::total_bytes` is exactly that allocation, so it is
 ///   used directly rather than re-derived.
 /// - **Temporaries.** WebP decoding holds scratch buffers alongside the output;
-///   see [`WEBP_STILL_SCRATCH_BYTES_PER_PIXEL`] and
-///   [`WEBP_ANIMATED_SCRATCH_BYTES_PER_PIXEL`] for the per-shape derivation.
+///   see [`WEBP_STILL_SCRATCH_BYTES_PER_PIXEL`],
+///   [`WEBP_STILL_ALPHA_SCRATCH_BYTES_PER_PIXEL`] and
+///   [`WEBP_ANIMATED_SCRATCH_BYTES_PER_PIXEL`] for the per-shape derivation,
+///   and [`WEBP_VP8_INPUT_BYTES_MULTIPLIER`] for the term in the size of a
+///   lossy bitstream, which no pixel count bounds.
 ///   No other supported format allocates a full-canvas temporary beyond the
 ///   buffer `total_bytes` already describes.
 ///
@@ -3334,6 +3678,9 @@ const WEBP_ANIMATED_SCRATCH_MODEL: AnimationScratchModel = AnimationScratchModel
 /// charged against the budget; the same payload would fail the decode anyway.
 fn projected_allocation(source: &str, mime: &str, bytes: &[u8]) -> anyhow::Result<u64> {
     let format = image_format_for_mime(source, mime)?;
+    if format == image::ImageFormat::WebP {
+        ensure_vp8_matches_enclosing_canvas(source, mime, bytes)?;
+    }
 
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DECODED_IMAGE_DIMENSION);
@@ -3369,11 +3716,17 @@ fn projected_allocation(source: &str, mime: &str, bytes: &[u8]) -> anyhow::Resul
             let animated = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes))
                 .map(|decoder| decoder.has_animation())
                 .unwrap_or(true);
-            pixels.saturating_mul(if animated {
+            let (has_lossy_chunk, largest_vp8_chunk) = webp_vp8_chunks(bytes);
+            let scratch_per_pixel = if animated {
                 WEBP_ANIMATED_SCRATCH_BYTES_PER_PIXEL
+            } else if image::ImageDecoder::color_type(&decoder).has_alpha() && has_lossy_chunk {
+                WEBP_STILL_ALPHA_SCRATCH_BYTES_PER_PIXEL
             } else {
                 WEBP_STILL_SCRATCH_BYTES_PER_PIXEL
-            })
+            };
+            pixels
+                .saturating_mul(scratch_per_pixel)
+                .saturating_add(largest_vp8_chunk.saturating_mul(WEBP_VP8_INPUT_BYTES_MULTIPLIER))
         }
         image::ImageFormat::Gif => {
             // Every GIF is validated through the animation path, where the
@@ -3419,12 +3772,19 @@ fn projected_allocation(source: &str, mime: &str, bytes: &[u8]) -> anyhow::Resul
             // back to a deliberately expensive estimate when a malformed
             // header cannot be projected. The latter is only reached for
             // input that will fail full decode anyway, and ensures it cannot
-            // sneak past the pre-decode per-image cap.
-            jpeg_auxiliary_allocation(bytes, width, height).unwrap_or_else(|| {
-                pixels
-                    .saturating_mul(8)
-                    .saturating_add(u64::from(width).saturating_mul(64).saturating_mul(8))
-            })
+            // sneak past the pre-decode per-image cap. On every path two copies
+            // of the encoded input are live for the decode: the owned buffer
+            // `validate_image_content_with_projection` moves into the blocking
+            // task, and the `Vec` `image`'s JPEG adapter reads that buffer into.
+            // The decoder's retained metadata is live alongside them.
+            jpeg_auxiliary_allocation(bytes, width, height)
+                .unwrap_or_else(|| {
+                    pixels
+                        .saturating_mul(8)
+                        .saturating_add(u64::from(width).saturating_mul(64).saturating_mul(8))
+                })
+                .saturating_add((bytes.len() as u64).saturating_mul(2))
+                .saturating_add(jpeg_retained_metadata_allocation(bytes))
         }
         _ => 0,
     };
@@ -3587,6 +3947,211 @@ fn per_image_cap_refusal(
         consumed_allocation: 0,
         kind: ImageValidationFailureKind::RefusedBeforeDecode,
     })
+}
+
+/// Reads a little-endian 24-bit integer, the width of a `VP8X`/`ANMF` dimension.
+fn le_u24(bytes: &[u8]) -> u32 {
+    u32::from(bytes[0]) | (u32::from(bytes[1]) << 8) | (u32::from(bytes[2]) << 16)
+}
+
+/// Splits RIFF-style chunk data into `(fourcc, payload, declared_size)` triples.
+///
+/// A payload that runs past the end of `data` is returned truncated, and a
+/// trailing fragment too short for a chunk header ends the walk. Sizes are
+/// stepped over rounded up to even, as `image-webp`'s chunk scan does; the
+/// declared (unrounded) size is returned so a caller can see odd ones.
+fn riff_chunks(data: &[u8]) -> impl Iterator<Item = ([u8; 4], &[u8], usize)> {
+    let mut offset = 0usize;
+    std::iter::from_fn(move || {
+        let header = data.get(offset..offset.checked_add(8)?)?;
+        let fourcc = [header[0], header[1], header[2], header[3]];
+        let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        let start = offset + 8;
+        let end = start.saturating_add(size).min(data.len());
+        offset = start.saturating_add(size).saturating_add(size & 1);
+        Some((fourcc, &data[start..end], size))
+    })
+}
+
+/// Refuses a lossy `VP8` bitstream whose own header declares dimensions other
+/// than the `VP8X` canvas or `ANMF` frame rectangle that encloses it.
+///
+/// [`projected_allocation`] charges the canvas the container declares, but
+/// `image-webp` 0.2.4 sizes the VP8 frame planes from the bitstream header
+/// (`vp8.rs`, `read_frame_header`: `ybuf`/`ubuf`/`vbuf`) and compares that
+/// header with the canvas only after decoding the frame, or not at all for the
+/// frame that follows an `ALPH` sub-chunk (`decoder.rs`, `read_image` and
+/// `read_frame`). Those are the three places the crate calls
+/// `Vp8Decoder::decode_frame`; this walk covers each. A small canvas around a
+/// 16383x16383 header therefore passes the projection and still asks the
+/// decoder for roughly 384 MiB of planes. This rejects such a file before any
+/// decoder is constructed.
+///
+/// `VP8L` needs no such check: `LosslessDecoder::decode_frame` compares its
+/// header with the expected size before it allocates anything of its own. A
+/// bare `VP8` or `VP8L` file has no enclosing canvas to disagree with, and any
+/// other first chunk is rejected by the decoder before it allocates.
+///
+/// Every `VP8` chunk this walk reaches is checked, not only the one the decoder
+/// would use, and an `ANMF` chunk of odd size is refused (see the comment at
+/// that check). The walk is a superset of what the decoder reads: it ignores
+/// the RIFF size and follows the padded chunk sizes the decoder also uses. A
+/// structure it cannot read, such as a canvas chunk too short to hold its
+/// dimensions, is refused rather than admitted.
+fn ensure_vp8_matches_enclosing_canvas(
+    source: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
+    let refuse = |reason: String| -> anyhow::Result<()> {
+        Err(MultimodalError::CorruptImage {
+            input: source.to_string(),
+            mime: mime.to_string(),
+            reason,
+        }
+        .into())
+    };
+    // `VP8` payload: 3-byte frame tag, 3-byte start code, then 14-bit width
+    // and height each in the low bits of a little-endian u16.
+    let vp8_dimensions = |payload: &[u8]| -> Option<(u32, u32)> {
+        let header = payload.get(6..10)?;
+        Some((
+            u32::from(u16::from_le_bytes([header[0], header[1]]) & 0x3FFF),
+            u32::from(u16::from_le_bytes([header[2], header[3]]) & 0x3FFF),
+        ))
+    };
+    let check = |what: &str, payload: &[u8], expected: (u32, u32)| -> anyhow::Result<()> {
+        match vp8_dimensions(payload) {
+            Some(actual) if actual == expected => Ok(()),
+            Some((width, height)) => refuse(format!(
+                "VP8 bitstream declares {width}x{height} inside a {}x{} {what}",
+                expected.0, expected.1
+            )),
+            None => refuse(format!("VP8 bitstream header is truncated inside a {what}")),
+        }
+    };
+
+    let Some(body) = bytes
+        .get(12..)
+        .filter(|_| bytes.starts_with(b"RIFF") && bytes[8..12] == *b"WEBP")
+    else {
+        return refuse("not a RIFF/WEBP container".to_string());
+    };
+    let mut chunks = riff_chunks(body).peekable();
+    let Some((b"VP8X", vp8x)) = chunks.peek().map(|(fourcc, payload, _)| (fourcc, *payload)) else {
+        return Ok(());
+    };
+    let Some(canvas) = vp8x.get(4..10) else {
+        return refuse("VP8X chunk is too short to hold the canvas size".to_string());
+    };
+    let canvas = (le_u24(&canvas[..3]) + 1, le_u24(&canvas[3..]) + 1);
+
+    for (fourcc, payload, declared_size) in chunks {
+        match &fourcc {
+            b"VP8 " => check("VP8X canvas", payload, canvas)?,
+            b"ANMF" => {
+                // `read_frame` advances to the next frame by the unrounded
+                // `ANMF` size (`next_frame_start += anmf_size + 8`) while
+                // `read_data` and this walk step over the padding byte. With an
+                // odd size the decoder's next frame starts one byte before the
+                // chunk this walk sees next, so a frame could be read from
+                // bytes this walk files under another chunk. A well-formed
+                // `ANMF` is always even, because its sub-chunks are padded.
+                if declared_size % 2 == 1 {
+                    return refuse("ANMF chunk has an odd size".to_string());
+                }
+                let Some(rect) = payload.get(6..12) else {
+                    return refuse("ANMF chunk is too short to hold the frame size".to_string());
+                };
+                let frame = (le_u24(&rect[..3]) + 1, le_u24(&rect[3..]) + 1);
+                // `read_frame` VP8-decodes the first sub-chunk when it is named
+                // `VP8 ` and, when it is `ALPH`, the sub-chunk after it
+                // whatever that one is called (`decoder.rs`, the `VP8` and
+                // `ALPH` arms). Check both, so a differently named chunk after
+                // an `ALPH` cannot carry a VP8 header past the walk.
+                let mut after_alpha = false;
+                for (sub_fourcc, sub_payload, _) in
+                    riff_chunks(payload.get(16..).unwrap_or_default())
+                {
+                    if after_alpha || &sub_fourcc == b"VP8 " {
+                        check("ANMF frame", sub_payload, frame)?;
+                    }
+                    after_alpha = &sub_fourcc == b"ALPH";
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// What the projection needs to know about the `VP8 ` bitstreams in a WebP:
+/// whether a top-level `VP8 ` chunk exists (a lossy still; a lossless one has
+/// `VP8L`), and the size of the largest `VP8 ` payload the decoder could be
+/// handed, which is the top-level ones and the sub-chunks of an `ANMF` that
+/// `read_frame` decodes as VP8 (named `VP8 `, or following an `ALPH` whatever
+/// its name).
+///
+/// It walks the same chunks as [`ensure_vp8_matches_enclosing_canvas`], and
+/// that walk is a superset of what the decoder reads. Both answers therefore
+/// err towards the larger charge: a `VP8 ` chunk the decoder would never reach
+/// still counts. The payload is what is present in the file, not the declared
+/// size, because that is what the decoder can read.
+fn webp_vp8_chunks(bytes: &[u8]) -> (bool, u64) {
+    let Some(body) = bytes.get(12..) else {
+        return (false, 0);
+    };
+    let (mut has_lossy_chunk, mut largest) = (false, 0usize);
+    for (fourcc, payload, _) in riff_chunks(body) {
+        match &fourcc {
+            b"VP8 " => {
+                has_lossy_chunk = true;
+                largest = largest.max(payload.len());
+            }
+            b"ANMF" => {
+                let mut after_alpha = false;
+                for (sub_fourcc, sub_payload, _) in
+                    riff_chunks(payload.get(16..).unwrap_or_default())
+                {
+                    if after_alpha || &sub_fourcc == b"VP8 " {
+                        largest = largest.max(sub_payload.len());
+                    }
+                    after_alpha = &sub_fourcc == b"ALPH";
+                }
+            }
+            _ => {}
+        }
+    }
+    (has_lossy_chunk, largest as u64)
+}
+
+/// Header-only per-image gate for callers that decode untrusted image bytes
+/// outside [`prepare_messages_for_provider`], such as channel ingestion.
+///
+/// Runs the same `projected_allocation` and `per_image_cap_refusal` pair the
+/// validator applies to the encoded bytes before it constructs a decoder, so
+/// an image gets the same verdict whether it is decoded here or reaches the
+/// validator unconverted. The projection is the decode peak (output plus the
+/// decoder's scratch). A caller that re-encodes the result hands the validator
+/// a different image, judged on its own smaller cost, so this can refuse an
+/// image whose re-encoding the validator would admit.
+///
+/// `image::Limits` is not a substitute: `WebPDecoder` (image 0.25.10) does not
+/// enforce `max_alloc`, and neither `Limits` nor `ImageReader::decode` sees the
+/// decoder's scratch buffers. Nothing is decoded and no pixel buffer is allocated.
+///
+/// `mime` must be one of the supported image MIME types. A header that cannot
+/// be read is an error, as is a projection at or above the per-image cap.
+pub fn ensure_decode_within_per_image_cap(
+    source: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> anyhow::Result<()> {
+    let projected = projected_allocation(source, mime, bytes)?;
+    match per_image_cap_refusal(source, mime, projected) {
+        Some(failure) => Err(failure.error),
+        None => Ok(()),
+    }
 }
 
 fn image_error_failure(
@@ -4215,6 +4780,37 @@ fn normalize_content_type(content_type: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn jpeg_projection_matches_locked_decoder_version() {
+        let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let contents = match std::fs::read_to_string(&lock_path) {
+            Ok(contents) => contents,
+            // The published crate is tested outside the repository's workspace.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("could not read {}: {error}", lock_path.display()),
+        };
+        let lock: toml::Table = contents.parse().expect("valid workspace Cargo.lock");
+        let versions: Vec<_> = lock["package"]
+            .as_array()
+            .expect("Cargo.lock package array")
+            .iter()
+            .filter(|package| package["name"].as_str() == Some("zune-jpeg"))
+            .map(|package| {
+                package["version"]
+                    .as_str()
+                    .expect("Cargo.lock package version")
+            })
+            .collect();
+        assert_eq!(
+            versions,
+            ["0.5.15"],
+            "Recheck jpeg_frame_header, jpeg_first_scan, jpeg_retained_metadata_allocation, and \
+             zune_jpeg_segment_overread against the locked decoder before updating this test. \
+             See https://github.com/zeroclaw-labs/zeroclaw/pull/11637 for the measurement harness \
+             and decoder source references."
+        );
+    }
+
     /// A real 1x1 PNG. Tests that need a *loadable* image must use this: a
     /// bare 8-byte PNG signature passes header sniffing but is not decodable,
     /// which is exactly what `validate_image_content` now rejects.
@@ -4274,6 +4870,52 @@ mod tests {
         for (index, &(horizontal, vertical)) in sampling.iter().enumerate() {
             bytes.extend_from_slice(&[(index + 1) as u8, (horizontal << 4) | vertical, 0]);
         }
+        bytes
+    }
+
+    /// A 17x9 frame header of type `sof_marker` followed by a first SOS that
+    /// selects `scan_ids`. Component IDs are 1-based, as in [`jpeg_sof_header`].
+    fn jpeg_frame_and_first_scan(
+        sof_marker: u8,
+        sampling: &[(u8, u8)],
+        scan_ids: &[u8],
+    ) -> Vec<u8> {
+        let mut bytes = jpeg_sof_header(17, 9, sampling);
+        bytes[3] = sof_marker;
+        bytes.extend_from_slice(&[
+            0xff,
+            0xda,
+            0x00,
+            (6 + 2 * scan_ids.len()) as u8,
+            scan_ids.len() as u8,
+        ]);
+        for &id in scan_ids {
+            bytes.extend_from_slice(&[id, 0x00]);
+        }
+        bytes.extend_from_slice(&[0x00, 0x3f, 0x00]);
+        bytes
+    }
+
+    /// An ordinary encoded photo: `image`'s encoder writes a sequential
+    /// single-scan JPEG.
+    fn encoded_jpeg(width: u32, height: u32) -> Vec<u8> {
+        let photo = image::RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8])
+        });
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(photo)
+            .write_to(&mut buf, image::ImageFormat::Jpeg)
+            .expect("test JPEG encodes");
+        buf.into_inner()
+    }
+
+    /// `bytes` with its sequential frame header relabelled as progressive.
+    fn relabelled_progressive(mut bytes: Vec<u8>) -> Vec<u8> {
+        let sof = bytes
+            .windows(2)
+            .position(|marker| marker == [0xff, 0xc0])
+            .expect("encoded test JPEG has a baseline frame header");
+        bytes[sof + 1] = 0xc2;
         bytes
     }
 
@@ -5766,6 +6408,415 @@ mod tests {
         assert!(per_image_cap_refusal("large.jpg", "image/jpeg", projected).is_some());
     }
 
+    // Same 17x9 4:2:0 shape as the padded-sampling test above.
+    const SMALL_420_COEFFICIENTS: u64 = (8 + 2 + 2) * 64 * JPEG_COEFFICIENT_BYTES_PER_SAMPLE;
+    const SMALL_420_ROW_SCRATCH: u64 =
+        (4 + 2 + 2) * 64 * JPEG_COEFFICIENT_BYTES_PER_SAMPLE * JPEG_SCRATCH_ROWS_MULTIPLIER;
+    const SAMPLING_420: [(u8, u8); 3] = [(2, 2), (1, 1), (1, 1)];
+
+    #[test]
+    fn sequential_first_scan_with_every_component_charges_row_scratch_only() {
+        for sof in [0xc0, 0xc1] {
+            let bytes = jpeg_frame_and_first_scan(sof, &SAMPLING_420, &[1, 2, 3]);
+            assert_eq!(
+                jpeg_auxiliary_allocation(&bytes, 17, 9),
+                Some(SMALL_420_ROW_SCRATCH),
+                "SOF{:x} decodes rows directly, without coefficient planes",
+                sof - 0xc0
+            );
+        }
+        // Scan order does not matter, only coverage.
+        let bytes = jpeg_frame_and_first_scan(0xc0, &SAMPLING_420, &[3, 1, 2]);
+        assert_eq!(
+            jpeg_auxiliary_allocation(&bytes, 17, 9),
+            Some(SMALL_420_ROW_SCRATCH)
+        );
+    }
+
+    #[test]
+    fn progressive_or_split_first_scan_keeps_coefficient_planes() {
+        let full = Some(SMALL_420_COEFFICIENTS + SMALL_420_ROW_SCRATCH);
+        for (sof, scan) in [
+            (0xc2, &[1, 2, 3][..]),
+            (0xc2, &[1][..]),
+            (0xc0, &[1][..]),
+            (0xc0, &[1, 2][..]),
+            (0xc1, &[2, 3][..]),
+        ] {
+            let bytes = jpeg_frame_and_first_scan(sof, &SAMPLING_420, scan);
+            assert_eq!(
+                jpeg_auxiliary_allocation(&bytes, 17, 9),
+                full,
+                "SOF{:x} with first scan {scan:?} must keep the coefficient charge",
+                sof - 0xc0
+            );
+        }
+    }
+
+    #[test]
+    fn unclassifiable_first_scan_keeps_coefficient_planes() {
+        let full = Some(SMALL_420_COEFFICIENTS + SMALL_420_ROW_SCRATCH);
+        let cases: [(&str, Vec<u8>); 6] = [
+            ("no scan header", jpeg_sof_header(17, 9, &SAMPLING_420)),
+            (
+                "unknown component ID",
+                jpeg_frame_and_first_scan(0xc0, &SAMPLING_420, &[1, 2, 9]),
+            ),
+            (
+                "duplicate component ID",
+                jpeg_frame_and_first_scan(0xc0, &SAMPLING_420, &[1, 1, 2]),
+            ),
+            ("wrong SOS length", {
+                let mut bytes = jpeg_frame_and_first_scan(0xc0, &SAMPLING_420, &[1, 2, 3]);
+                // Low byte of the SOS length, right after the 21-byte SOI + SOF.
+                bytes[24] -= 2;
+                bytes
+            }),
+            ("truncated SOS", {
+                let mut bytes = jpeg_frame_and_first_scan(0xc0, &SAMPLING_420, &[1, 2, 3]);
+                bytes.truncate(bytes.len() - 4);
+                bytes
+            }),
+            ("standalone marker before the scan", {
+                let mut bytes = jpeg_sof_header(17, 9, &SAMPLING_420);
+                bytes.extend_from_slice(&[0xff, 0x01]);
+                bytes.extend_from_slice(
+                    &jpeg_frame_and_first_scan(0xc0, &SAMPLING_420, &[1, 2, 3])[21..],
+                );
+                bytes
+            }),
+        ];
+        for (case, bytes) in cases {
+            assert_eq!(
+                jpeg_auxiliary_allocation(&bytes, 17, 9),
+                full,
+                "{case} must keep the coefficient charge"
+            );
+        }
+    }
+
+    #[test]
+    fn jpeg_projection_charges_both_input_copies() {
+        // The validator's owned buffer and `image`'s adapter copy of it are
+        // both live for the whole decode.
+        let bytes = valid_jpeg();
+        let auxiliary = jpeg_auxiliary_allocation(&bytes, 1, 1).unwrap();
+        assert_eq!(
+            projected_allocation("pixel.jpg", "image/jpeg", &bytes).unwrap(),
+            3 + auxiliary + 2 * bytes.len() as u64 + jpeg_retained_metadata_allocation(&bytes)
+        );
+    }
+
+    #[tokio::test]
+    async fn near_limit_baseline_jpeg_is_refused_once_both_input_copies_count() {
+        // A 4000x4000 single-scan baseline frame with 10 MiB of encoded input:
+        // output, row scratch, and one input copy fit under the cap, but the
+        // second live copy does not.
+        let mut bytes = jpeg_with_declared_dimensions(4000, 4000);
+        bytes.resize(10 * 1024 * 1024, 0);
+        let header = jpeg_frame_header(&bytes).expect("encoded JPEG has a frame header");
+        assert!(header.first_scan_decodes_rows);
+
+        let row_scratch = jpeg_auxiliary_allocation(&bytes, 4000, 4000).unwrap();
+        let input = bytes.len() as u64;
+        let with_one_copy =
+            4000u64 * 4000 * 3 + row_scratch + input + jpeg_retained_metadata_allocation(&bytes);
+        assert!(with_one_copy <= MAX_DECODED_IMAGE_ALLOC_BYTES);
+        assert_eq!(
+            projected_allocation("near-limit.jpg", "image/jpeg", &bytes).unwrap(),
+            with_one_copy + input
+        );
+
+        let mut budget = AGGREGATE_DECODE_BUDGET_BYTES;
+        let (error, decodes) = counting_decodes(async {
+            validate_within_budget("near-limit.jpg", "image/jpeg", &bytes, &mut budget)
+                .await
+                .expect_err("both input copies push the frame over the per-image cap")
+        })
+        .await;
+        assert!(matches!(
+            multimodal_error_kind(&error),
+            "image_too_large" | "corrupt_image"
+        ));
+        assert_eq!(decodes, 0);
+    }
+
+    /// Largest ICC payload one APP2 chunk carries.
+    const ICC_CHUNK_BYTES: usize = 65_535 - 2 - 14;
+
+    /// `bytes` with `total` bytes of ICC profile inserted after SOI as APP2
+    /// chunks of at most [`ICC_CHUNK_BYTES`] each.
+    fn with_icc_profile(bytes: &[u8], total: usize) -> Vec<u8> {
+        const CHUNK: usize = ICC_CHUNK_BYTES;
+        let chunks = total.div_ceil(CHUNK);
+        assert!(chunks <= 255, "an ICC profile has at most 255 chunks");
+        let mut out = bytes[..2].to_vec();
+        for index in 0..chunks {
+            let len = CHUNK.min(total - index * CHUNK);
+            out.extend_from_slice(&[0xff, 0xe2]);
+            out.extend_from_slice(&((2 + 14 + len) as u16).to_be_bytes());
+            out.extend_from_slice(b"ICC_PROFILE\0");
+            out.extend_from_slice(&[(index + 1) as u8, chunks as u8]);
+            out.resize(out.len() + len, 0x5a);
+        }
+        out.extend_from_slice(&bytes[2..]);
+        out
+    }
+
+    #[test]
+    fn jpeg_metadata_charge_follows_zune_jpegs_marker_contexts() {
+        let per_segment = JPEG_METADATA_SEGMENT_OVERHEAD_BYTES;
+        let mut bytes = vec![0xff, 0xd8];
+        // APP1 before the frame: 100-byte payload whose own bytes look like an
+        // APP2 marker. The payload is skipped, so that pattern is not counted.
+        bytes.extend_from_slice(&[0xff, 0xe1, 0x00, 102, 0xff, 0xe2, 0x00, 0x40]);
+        bytes.resize(bytes.len() + 96, 0);
+        // A DQT segment is skipped by its declared length too (14-byte payload).
+        bytes.extend_from_slice(&[0xff, 0xdb, 0x00, 16, 0xff, 0xef, 0x00, 10]);
+        bytes.resize(bytes.len() + 10, 0);
+        // A one-component SOS header, then entropy-coded bytes: a stuffed
+        // zero, a restart marker, and fill bytes are not metadata.
+        bytes.extend_from_slice(&[0xff, 0xda, 0x00, 8, 1, 1, 0, 0, 0x3f, 0]);
+        bytes.extend_from_slice(&[0x12, 0xff, 0x00, 0x34, 0xff, 0xd0, 0x56, 0xff, 0xff]);
+        // APP2 after the scan: 50-byte payload.
+        bytes.extend_from_slice(&[0xff, 0xe2, 0x00, 52]);
+        bytes.resize(bytes.len() + 50, 0);
+        // Between baseline scans a restart marker carries a length.
+        bytes.extend_from_slice(&[0xff, 0xd0, 0x00, 4, 0xaa, 0xbb]);
+        // COM: 10-byte payload.
+        bytes.extend_from_slice(&[0xff, 0xfe, 0x00, 12]);
+        bytes.resize(bytes.len() + 10, 0);
+        bytes.extend_from_slice(&[0xff, 0xd9]);
+        // Nothing after EOI is parsed.
+        bytes.extend_from_slice(&[0xff, 0xe1, 0x00, 102]);
+        bytes.resize(bytes.len() + 100, 0);
+        assert_eq!(
+            jpeg_retained_metadata_allocation(&bytes),
+            2 * (100 + 50 + 10) + 3 * per_segment
+        );
+
+        // A declared length past the end of the input is charged only for the
+        // bytes that are actually there.
+        let truncated = [0xff, 0xd8, 0xff, 0xe2, 0x10, 0x00, 1, 2, 3, 4, 5];
+        assert_eq!(
+            jpeg_retained_metadata_allocation(&truncated),
+            2 * 5 + per_segment
+        );
+    }
+
+    #[test]
+    fn header_markers_zune_jpeg_reads_with_a_length_cannot_hide_metadata() {
+        // zune-jpeg reads RST, SOI, and TEM before the first scan with a length
+        // and skips it, so an EOI or APP pattern inside one must neither end
+        // the walk nor make it jump over the profile that follows.
+        let mut icc = vec![0xff, 0xe2, 0x03, 0xea];
+        icc.resize(icc.len() + 1000, 0x5a);
+        for prefix in [
+            &[0xff, 0xd8, 0x00, 0x04, 0xff, 0xd9][..],
+            &[0xff, 0xd0, 0x00, 0x04, 0xff, 0xd9][..],
+            &[0xff, 0x01, 0x00, 0x04, 0xff, 0xd9][..],
+            &[0xff, 0xd0, 0x00, 0x06, 0xff, 0xe1, 0xff, 0xff][..],
+        ] {
+            let mut bytes = vec![0xff, 0xd8];
+            bytes.extend_from_slice(prefix);
+            bytes.extend_from_slice(&icc);
+            assert_eq!(
+                jpeg_retained_metadata_allocation(&bytes),
+                2 * 1000 + JPEG_METADATA_SEGMENT_OVERHEAD_BYTES,
+                "prefix {prefix:02x?}"
+            );
+        }
+    }
+
+    /// One 65,516-byte block that walks reading a length-6 APP0 as 6 bytes
+    /// see as a DQT, while zune-jpeg, which reads it as 7, parses the ICC chunk
+    /// inside: `FF E0 00 06 'ABCD'`, `FF DB`, then `FF E2 FF E0` and an ICC
+    /// chunk header followed by 65,488 bytes of profile.
+    fn app0_overread_icc_block(seq: u8, count: u8) -> Vec<u8> {
+        let mut block = vec![0xff, 0xe0, 0x00, 0x06, b'A', b'B', b'C', b'D', 0xff, 0xdb];
+        block.extend_from_slice(&[0xff, 0xe2, 0xff, 0xe0]);
+        block.extend_from_slice(b"ICC_PROFILE\0");
+        block.extend_from_slice(&[seq, count]);
+        block.resize(65_516, 0x5a);
+        block
+    }
+
+    #[test]
+    fn app0_with_length_six_is_read_one_byte_past_its_end() {
+        let per_segment = JPEG_METADATA_SEGMENT_OVERHEAD_BYTES;
+        // zune-jpeg consumes the FF of `FF D9` as the APP0's fifth probe byte,
+        // so that EOI is not a marker and the APP2 after it is parsed.
+        let mut bytes = vec![
+            0xff, 0xd8, 0xff, 0xe0, 0x00, 0x06, b'A', b'B', b'C', b'D', 0xff, 0xd9,
+        ];
+        bytes.extend_from_slice(&[0xff, 0xe2, 0x03, 0xea]);
+        bytes.resize(bytes.len() + 1000, 0x5a);
+        assert_eq!(
+            jpeg_retained_metadata_allocation(&bytes),
+            2 * (4 + 1000) + 2 * per_segment
+        );
+
+        // The same over-read means a frame header placed right after such an
+        // APP0 is not one zune-jpeg sees; the projection must not trust it.
+        let mut hidden = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x06, b'A', b'B', b'C', b'D'];
+        hidden.extend_from_slice(&jpeg_frame_and_first_scan(0xc0, &[(1, 1)], &[1])[2..]);
+        assert!(jpeg_frame_header(&hidden).is_none());
+
+        let block = app0_overread_icc_block(1, 1);
+        assert_eq!(
+            jpeg_retained_metadata_allocation(&[&[0xff, 0xd8][..], &block].concat()),
+            2 * (4 + 65_502) + 2 * per_segment
+        );
+    }
+
+    #[tokio::test]
+    async fn app0_overread_cannot_hide_a_profile_from_admission() {
+        // The ordinary 3840x2160 photo behind 255 such blocks: ~15.9 MiB of
+        // profile that zune-jpeg keeps for the whole decode. Walks reading the
+        // APP0 as 6 bytes saw only DQTs and charged the photo as ordinary,
+        // under the cap. Aligned with zune-jpeg, the metadata walk charges the
+        // profile, and the frame walk meets the byte zune-jpeg treats as junk
+        // and takes the malformed-header fallback.
+        let photo = encoded_jpeg(3840, 2160);
+        let mut bytes = photo[..2].to_vec();
+        for seq in 1..=255u8 {
+            bytes.extend_from_slice(&app0_overread_icc_block(seq, 255));
+        }
+        bytes.extend_from_slice(&photo[2..]);
+
+        assert!(jpeg_retained_metadata_allocation(&bytes) >= 2 * 255 * 65_488);
+        assert!(jpeg_frame_header(&bytes).is_none());
+        let projected = projected_allocation("app0.jpg", "image/jpeg", &bytes).unwrap();
+        assert!(projected > MAX_DECODED_IMAGE_ALLOC_BYTES);
+
+        let mut budget = AGGREGATE_DECODE_BUDGET_BYTES;
+        let (error, decodes) = counting_decodes(async {
+            validate_within_budget("app0.jpg", "image/jpeg", &bytes, &mut budget)
+                .await
+                .expect_err("the hidden profile takes the frame over the per-image cap")
+        })
+        .await;
+        assert!(matches!(
+            multimodal_error_kind(&error),
+            "image_too_large" | "corrupt_image"
+        ));
+        assert_eq!(decodes, 0);
+    }
+
+    #[test]
+    fn restart_markers_between_scans_follow_the_frame_type() {
+        // After a scan, an APP2 (30-byte payload), then a restart marker whose
+        // next bytes look like an APP1 header with a 20-byte payload. zune-jpeg's
+        // progressive marker loop handles that RST without a length and would
+        // parse the APP1; its baseline loop reads FF E1 as the RST's length and
+        // skips it. This checks the walk's model of each loop; the synthetic
+        // scan data is not decodable.
+        let stream = |sof: u8| {
+            let mut bytes = jpeg_sof_header(16, 16, &[(1, 1)]);
+            bytes[3] = sof;
+            bytes.extend_from_slice(&[0xff, 0xda, 0x00, 8, 1, 1, 0, 0, 0x3f, 0, 0x12, 0x34]);
+            bytes.extend_from_slice(&[0xff, 0xe2, 0x00, 32]);
+            bytes.resize(bytes.len() + 30, 0);
+            bytes.extend_from_slice(&[0xff, 0xd0, 0xff, 0xe1, 0x00, 22]);
+            bytes.resize(bytes.len() + 20, 0);
+            bytes.extend_from_slice(&[0xff, 0xd9]);
+            bytes
+        };
+        let per_segment = JPEG_METADATA_SEGMENT_OVERHEAD_BYTES;
+        assert_eq!(
+            jpeg_retained_metadata_allocation(&stream(0xc2)),
+            2 * (30 + 20) + 2 * per_segment
+        );
+        assert_eq!(
+            jpeg_retained_metadata_allocation(&stream(0xc0)),
+            2 * 30 + per_segment
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_heavy_baseline_photo_is_refused_before_decode() {
+        // The ordinary 3840x2160 photo with the largest ICC profile JPEG can
+        // carry (255 full chunks, ~15.9 MiB). Output plus both input copies
+        // fit under the cap, but the decoder also keeps the profile for the
+        // whole decode, which takes the real peak over it.
+        const ICC_BYTES: usize = 255 * ICC_CHUNK_BYTES;
+        let photo = encoded_jpeg(3840, 2160);
+        let bytes = with_icc_profile(&photo, ICC_BYTES);
+        let header = jpeg_frame_header(&bytes).expect("encoded JPEG has a frame header");
+        assert!(header.first_scan_decodes_rows);
+
+        let metadata = jpeg_retained_metadata_allocation(&bytes);
+        assert!(metadata >= 2 * ICC_BYTES as u64);
+        let projected = projected_allocation("icc.jpg", "image/jpeg", &bytes).unwrap();
+        assert!(projected - metadata < MAX_DECODED_IMAGE_ALLOC_BYTES);
+        assert!(projected > MAX_DECODED_IMAGE_ALLOC_BYTES);
+
+        let mut budget = AGGREGATE_DECODE_BUDGET_BYTES;
+        let (error, decodes) = counting_decodes(async {
+            validate_within_budget("icc.jpg", "image/jpeg", &bytes, &mut budget)
+                .await
+                .expect_err("retained metadata takes the frame over the per-image cap")
+        })
+        .await;
+        assert!(matches!(
+            multimodal_error_kind(&error),
+            "image_too_large" | "corrupt_image"
+        ));
+        assert_eq!(decodes, 0);
+    }
+
+    #[test]
+    fn second_frame_header_before_first_scan_uses_the_malformed_fallback() {
+        // A progressive SOF after a baseline one leaves the frame type
+        // ambiguous; zune-jpeg rejects the stream, and the projection does not
+        // classify it.
+        let mut bytes = jpeg_sof_header(17, 9, &SAMPLING_420);
+        bytes.extend_from_slice(&jpeg_frame_and_first_scan(0xc2, &SAMPLING_420, &[1, 2, 3])[2..]);
+        assert!(jpeg_frame_header(&bytes).is_none());
+        assert!(jpeg_auxiliary_allocation(&bytes, 17, 9).is_none());
+    }
+
+    #[tokio::test]
+    async fn ordinary_baseline_photo_passes_the_production_validator() {
+        // A 3840x2160 4:4:4 photo projects to ~74 MiB when its coefficient
+        // planes are charged, which used to refuse it, but a single-scan
+        // baseline decode peaks at ~25 MiB.
+        let bytes = encoded_jpeg(3840, 2160);
+        let header = jpeg_frame_header(&bytes).expect("encoded JPEG has a frame header");
+        assert!(header.first_scan_decodes_rows);
+
+        let projected = projected_allocation("photo.jpg", "image/jpeg", &bytes).unwrap();
+        assert!(projected <= MAX_DECODED_IMAGE_ALLOC_BYTES, "{projected}");
+        let output = 3840u64 * 2160 * 3;
+        let progressive = relabelled_progressive(bytes.clone());
+        let with_coefficients =
+            output + jpeg_auxiliary_allocation(&progressive, 3840, 2160).unwrap();
+        assert!(with_coefficients > MAX_DECODED_IMAGE_ALLOC_BYTES);
+
+        let mut budget = AGGREGATE_DECODE_BUDGET_BYTES;
+        let (result, decodes) = counting_decodes(async {
+            validate_within_budget("photo.jpg", "image/jpeg", &bytes, &mut budget).await
+        })
+        .await;
+        result.expect("an ordinary baseline photo must be admitted");
+        assert_eq!(decodes, 1);
+
+        // The same frame relabelled progressive keeps the coefficient charge
+        // and is refused before any pixel decoding.
+        let mut budget = AGGREGATE_DECODE_BUDGET_BYTES;
+        let (error, decodes) = counting_decodes(async {
+            validate_within_budget("photo.jpg", "image/jpeg", &progressive, &mut budget)
+                .await
+                .expect_err("a progressive frame must keep its coefficient charge")
+        })
+        .await;
+        assert!(matches!(
+            multimodal_error_kind(&error),
+            "image_too_large" | "corrupt_image"
+        ));
+        assert_eq!(decodes, 0);
+    }
+
     #[tokio::test]
     async fn unprefixed_jpeg_frame_header_cannot_undercharge_admission() {
         let ordinary = valid_jpeg();
@@ -5850,7 +6901,11 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_jpeg_sof_marker_cannot_undercharge_admission() {
-        let mut bytes = jpeg_with_declared_dimensions(3000, 3000);
+        // The encoded first scan covers every component, so the real frame is
+        // charged row scratch rather than coefficient planes. What this pins is
+        // that the projection reads the real three-component frame; refusal at
+        // 5000x5000 follows from the output buffer alone.
+        let mut bytes = jpeg_with_declared_dimensions(5000, 5000);
         // zune-jpeg 0.5.15 treats C3 as an unknown length-bearing marker and
         // continues to the real three-component frame header. The projection
         // must do the same instead of trusting this smaller fake header.
@@ -5863,8 +6918,8 @@ mod tests {
 
         let header = jpeg_frame_header(&bytes).expect("the real frame header must be found");
         assert_eq!(header.components.len(), 3);
-        let projected = 3000u64 * 3000 * 3
-            + jpeg_auxiliary_allocation(&bytes, 3000, 3000)
+        let projected = 5000u64 * 5000 * 3
+            + jpeg_auxiliary_allocation(&bytes, 5000, 5000)
                 .expect("the real frame must have a conservative projection");
         assert!(projected > MAX_DECODED_IMAGE_ALLOC_BYTES);
 
@@ -7973,6 +9028,737 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ensure_decode_within_per_image_cap_flips_where_the_validator_does() {
+        // A still WebP projects to output + scratch per pixel: 3 + 5 without
+        // alpha (cap crossed between 2896 and 2897 px per side), 4 + 5 for a
+        // lossless still with the VP8X alpha flag (between 2730 and 2731) and
+        // 4 + 8 for a lossy one (between 2364 and 2365). The lossy fixtures
+        // also carry a 10-byte `VP8 ` chunk, charged 5 B per byte, which moves
+        // none of these boundaries. The sanity asserts tie those sides to the
+        // constants, so a change to either fails here rather than silently
+        // moving the boundary under the cases below.
+        #[derive(Clone, Copy, Debug)]
+        enum Kind {
+            LosslessPlain,
+            LossyPlain,
+            LosslessAlpha,
+            LossyAlpha,
+        }
+        let projected = |side: u32, per_pixel: u64| {
+            u64::from(side) * u64::from(side) * per_pixel + 10 * WEBP_VP8_INPUT_BYTES_MULTIPLIER
+        };
+        let plain = 3 + WEBP_STILL_SCRATCH_BYTES_PER_PIXEL;
+        let lossless_alpha = 4 + WEBP_STILL_SCRATCH_BYTES_PER_PIXEL;
+        let lossy_alpha = 4 + WEBP_STILL_ALPHA_SCRATCH_BYTES_PER_PIXEL;
+        assert!(projected(2896, plain) < MAX_DECODED_IMAGE_ALLOC_BYTES);
+        assert!(projected(2897, plain) >= MAX_DECODED_IMAGE_ALLOC_BYTES);
+        assert!(projected(2730, lossless_alpha) < MAX_DECODED_IMAGE_ALLOC_BYTES);
+        assert!(projected(2731, lossless_alpha) >= MAX_DECODED_IMAGE_ALLOC_BYTES);
+        assert!(projected(2364, lossy_alpha) < MAX_DECODED_IMAGE_ALLOC_BYTES);
+        assert!(projected(2365, lossy_alpha) >= MAX_DECODED_IMAGE_ALLOC_BYTES);
+
+        let cases = [
+            (1000, Kind::LosslessPlain, false),
+            (2896, Kind::LosslessPlain, false),
+            (2897, Kind::LosslessPlain, true),
+            (4000, Kind::LosslessPlain, true),
+            (2896, Kind::LossyPlain, false),
+            (2897, Kind::LossyPlain, true),
+            (2730, Kind::LosslessAlpha, false),
+            (2731, Kind::LosslessAlpha, true),
+            (2364, Kind::LossyAlpha, false),
+            (2365, Kind::LossyAlpha, true),
+            (2730, Kind::LossyAlpha, true),
+        ];
+        for (side, kind, over_cap) in cases {
+            let alpha = matches!(kind, Kind::LosslessAlpha | Kind::LossyAlpha);
+            let mut webp = match kind {
+                Kind::LosslessPlain | Kind::LosslessAlpha => webp_with_canvas(side, false),
+                Kind::LossyPlain | Kind::LossyAlpha => {
+                    still_lossy_webp((side, side), (side as u16, side as u16))
+                }
+            };
+            if alpha {
+                // The VP8X flags byte follows the 12-byte RIFF header and the
+                // 8-byte chunk header; bit 4 is the alpha flag.
+                webp[20] |= 0x10;
+            }
+
+            let gate = ensure_decode_within_per_image_cap("canvas.webp", "image/webp", &webp);
+            let validator =
+                validate_image_content("canvas.webp", "image/webp", &webp, u64::MAX).await;
+            let validator_refused_on_cap = validator
+                .as_ref()
+                .err()
+                .is_some_and(|error| error.to_string().contains("per-image limit"));
+
+            assert_eq!(
+                gate.is_err(),
+                over_cap,
+                "gate at {side}px alpha={alpha}: {gate:?}"
+            );
+            assert_eq!(
+                validator_refused_on_cap, over_cap,
+                "validator at {side}px alpha={alpha}: {validator:?}"
+            );
+            if over_cap {
+                let error = gate.expect_err("checked above");
+                assert!(
+                    error.to_string().contains("per-image limit"),
+                    "refusal must name the per-image cap: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_decode_within_per_image_cap_refuses_unreadable_input() {
+        let readable = webp_with_canvas(1000, false);
+        ensure_decode_within_per_image_cap("junk.webp", "image/webp", b"RIFF\0\0\0\0WEBPjunk")
+            .expect_err("an unreadable header is refused, not admitted");
+        ensure_decode_within_per_image_cap("x.bin", "application/pdf", &readable)
+            .expect_err("an unsupported MIME is refused");
+    }
+
+    /// A `VP8` chunk payload carrying only the frame header the decoder reads
+    /// before it allocates: the 3-byte tag (bit 0 clear = key frame), the
+    /// start code `9d 01 2a`, then 14-bit width and height as little-endian
+    /// u16s. Layout taken from `image-webp` 0.2.4 `vp8.rs` `read_frame_header`
+    /// (which reads exactly these bytes and sizes `ybuf`/`ubuf`/`vbuf` from
+    /// them) and `decoder.rs` `read_data` (the same offsets for the still path).
+    fn vp8_header_payload(width: u16, height: u16) -> Vec<u8> {
+        let mut payload = vec![0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a];
+        payload.extend_from_slice(&width.to_le_bytes());
+        payload.extend_from_slice(&height.to_le_bytes());
+        payload
+    }
+
+    fn riff_webp(body: Vec<u8>) -> Vec<u8> {
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend_from_slice(&body);
+        bytes
+    }
+
+    fn vp8x_payload(animated: bool, canvas: (u32, u32)) -> Vec<u8> {
+        let mut payload = vec![if animated { 0x02 } else { 0x00 }, 0, 0, 0];
+        payload.extend_from_slice(&(canvas.0 - 1).to_le_bytes()[..3]);
+        payload.extend_from_slice(&(canvas.1 - 1).to_le_bytes()[..3]);
+        payload
+    }
+
+    /// A still lossy WebP: `VP8X` canvas around a `VP8` chunk whose own
+    /// header declares `vp8`.
+    fn still_lossy_webp(canvas: (u32, u32), vp8: (u16, u16)) -> Vec<u8> {
+        let mut body = Vec::new();
+        append_webp_chunk(&mut body, b"VP8X", &vp8x_payload(false, canvas));
+        append_webp_chunk(&mut body, b"VP8 ", &vp8_header_payload(vp8.0, vp8.1));
+        riff_webp(body)
+    }
+
+    /// An animated WebP with one `ANMF` frame of `rect` size holding a `VP8`
+    /// chunk whose own header declares `vp8`; `with_alpha` puts an `ALPH`
+    /// chunk before it, the order the decoder's lossy-with-alpha frame uses.
+    fn animated_lossy_webp(
+        canvas: (u32, u32),
+        rect: (u32, u32),
+        vp8: (u16, u16),
+        with_alpha: bool,
+    ) -> Vec<u8> {
+        let name = if with_alpha { Some(b"VP8 ") } else { None };
+        animated_webp_with_frame_chunk(canvas, rect, vp8, name)
+    }
+
+    /// As [`animated_lossy_webp`], but with `alpha_then` = `Some(name)` the
+    /// frame is an `ALPH` chunk followed by a chunk called `name` that holds
+    /// the VP8 header. `read_frame` decodes whatever follows an `ALPH` as VP8
+    /// without looking at its name (`decoder.rs`, the `ALPH` arm).
+    fn animated_webp_with_frame_chunk(
+        canvas: (u32, u32),
+        rect: (u32, u32),
+        vp8: (u16, u16),
+        alpha_then: Option<&[u8; 4]>,
+    ) -> Vec<u8> {
+        let with_alpha = alpha_then.is_some();
+        let mut frame = vec![0u8; 16];
+        frame[6..9].copy_from_slice(&(rect.0 - 1).to_le_bytes()[..3]);
+        frame[9..12].copy_from_slice(&(rect.1 - 1).to_le_bytes()[..3]);
+        if with_alpha {
+            // Header byte 0 (uncompressed, unfiltered) plus one byte per
+            // pixel: `read_alpha_chunk` reads exactly that, so the decoder
+            // gets past the alpha and on to the VP8 chunk.
+            let mut alpha = vec![0u8];
+            alpha.resize(1 + (rect.0 * rect.1) as usize, 0);
+            append_webp_chunk(&mut frame, b"ALPH", &alpha);
+        }
+        append_webp_chunk(
+            &mut frame,
+            alpha_then.unwrap_or(b"VP8 "),
+            &vp8_header_payload(vp8.0, vp8.1),
+        );
+
+        let mut body = Vec::new();
+        append_webp_chunk(&mut body, b"VP8X", &vp8x_payload(true, canvas));
+        append_webp_chunk(&mut body, b"ANIM", &[0, 0, 0, 0, 0, 0]);
+        append_webp_chunk(&mut body, b"ANMF", &frame);
+        riff_webp(body)
+    }
+
+    #[tokio::test]
+    async fn vp8_header_larger_than_the_enclosing_canvas_is_refused_before_decode() {
+        // 16383x16383 is the largest size the 14-bit VP8 header can declare:
+        // 1024 x 1024 macroblocks, 16384 * 16384 * 1.5 = 402_653_184 bytes of
+        // frame planes, allocated by `read_frame_header` before the decoder
+        // compares the header with the canvas. The canvas here is 16x16, so
+        // the projection alone charges almost nothing.
+        let fixtures = [
+            ("still", still_lossy_webp((16, 16), (16383, 16383))),
+            (
+                "animated",
+                animated_lossy_webp((16, 16), (16, 16), (16383, 16383), false),
+            ),
+            (
+                "animated with ALPH",
+                animated_lossy_webp((16, 16), (16, 16), (16383, 16383), true),
+            ),
+            // `read_frame` VP8-decodes whatever follows an `ALPH`, whatever its
+            // name, and never compares that frame with the rectangle.
+            (
+                "animated, ALPH then a differently named chunk",
+                animated_webp_with_frame_chunk((16, 16), (16, 16), (16383, 16383), Some(b"JUNK")),
+            ),
+            // Smaller than the canvas is a mismatch too: the decoder compares the
+            // header with the canvas only after decoding the frame, and not at
+            // all for the frame after an `ALPH`, so refusing it early costs
+            // nothing.
+            (
+                "still, smaller header",
+                still_lossy_webp((64, 64), (16, 16)),
+            ),
+        ];
+        for (name, webp) in fixtures {
+            let gate = ensure_decode_within_per_image_cap("vp8.webp", "image/webp", &webp)
+                .expect_err(name);
+            assert!(
+                gate.to_string().contains("VP8 bitstream declares"),
+                "{name}: the refusal must come from the dimension check: {gate}"
+            );
+
+            let validator = validate_image_content("vp8.webp", "image/webp", &webp, u64::MAX).await;
+            let error = validator.expect_err(name);
+            assert!(
+                error.to_string().contains("VP8 bitstream declares"),
+                "{name}: the validator must refuse it before decoding: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn vp8_header_matching_the_enclosing_canvas_is_admitted_by_the_gate() {
+        // Same shapes as the refused fixtures with consistent sizes: the new
+        // check must not turn a well-formed lossy layout into a refusal.
+        let fixtures = [
+            ("still", still_lossy_webp((16, 16), (16, 16))),
+            (
+                "animated",
+                animated_lossy_webp((16, 16), (16, 16), (16, 16), false),
+            ),
+            (
+                "animated with ALPH",
+                animated_lossy_webp((16, 16), (16, 16), (16, 16), true),
+            ),
+            (
+                "animated, ALPH then a differently named chunk",
+                animated_webp_with_frame_chunk((16, 16), (16, 16), (16, 16), Some(b"JUNK")),
+            ),
+            // A frame smaller than the canvas is legal: the rectangle, not the
+            // canvas, is what the frame's VP8 header must equal.
+            (
+                "animated sub-rectangle",
+                animated_lossy_webp((64, 64), (16, 16), (16, 16), false),
+            ),
+        ];
+        for (name, webp) in fixtures {
+            ensure_decode_within_per_image_cap("vp8.webp", "image/webp", &webp)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+    }
+
+    /// The payload of a lossless 16x16 `VP8L` chunk, taken from what the
+    /// `image` crate's own WebP encoder writes, so the decoder accepts it as a
+    /// complete first frame.
+    fn lossless_16x16_payload() -> Vec<u8> {
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::ImageBuffer::from_pixel(
+            16,
+            16,
+            image::Rgb([200, 30, 30]),
+        ))
+        .write_to(&mut encoded, image::ImageFormat::WebP)
+        .expect("test lossless WebP encodes");
+        let encoded = encoded.into_inner();
+        riff_chunks(&encoded[12..])
+            .find(|(fourcc, _, _)| fourcc == b"VP8L")
+            .map(|(_, payload, _)| payload.to_vec())
+            .expect("the encoder writes a VP8L chunk")
+    }
+
+    /// A two-frame animation in which `read_frame` and the chunk scan disagree
+    /// about where the second frame starts.
+    ///
+    /// Frame one is an `ANMF` of odd size holding a valid lossless 16x16 frame
+    /// plus one trailing byte. `read_frame` finds frame two at
+    /// `start + anmf_size + 8` (`decoder.rs`, `next_frame_start += anmf_size +
+    /// 8`), the pad byte; the chunk scan steps over that byte. The pad byte is
+    /// `A`, so the decoder reads `ANMF` there, with a size whose low byte is
+    /// `0` and whose second byte is 0x21. The scan, one byte later, reads an
+    /// unknown chunk `NMF0` of size 0x21 and steps over the whole hidden frame,
+    /// so it never sees the `VP8 ` chunk declaring 64x64 inside it (a size the
+    /// header could inflate to 16383x16383 at no cost to the file). A
+    /// genuine `ANMF` after it keeps the frame count at two.
+    fn animation_hiding_a_frame_behind_an_odd_anmf() -> Vec<u8> {
+        let mut frame_one = vec![0u8; 16];
+        frame_one[6..9].copy_from_slice(&[15, 0, 0]);
+        frame_one[9..12].copy_from_slice(&[15, 0, 0]);
+        append_webp_chunk(&mut frame_one, b"VP8L", &lossless_16x16_payload());
+        frame_one.push(0);
+        assert_eq!(frame_one.len() % 2, 1, "the first frame must be odd-sized");
+
+        let mut body = Vec::new();
+        append_webp_chunk(&mut body, b"VP8X", &vp8x_payload(true, (16, 16)));
+        append_webp_chunk(&mut body, b"ANIM", &[0, 0, 0, 0, 0, 0]);
+        body.extend_from_slice(b"ANMF");
+        body.extend_from_slice(&(frame_one.len() as u32).to_le_bytes());
+        body.extend_from_slice(&frame_one);
+        // The pad byte the decoder reads as the start of frame two.
+        body.push(b'A');
+        body.extend_from_slice(b"NMF");
+        body.extend_from_slice(&[0x30, 0x21, 0, 0]);
+        // Frame two: a 16-byte frame header for a 16x16 rectangle, then a `VP8 `
+        // chunk declaring 64x64, which differs from the 16x16 rectangle. A larger
+        // size would make the decode in the test reserve the planes the gate
+        // exists to avoid (384 MiB at 16383x16383). Its first byte also closes
+        // the size the scan reads for `NMF0`, so it must be zero.
+        body.extend_from_slice(&[0, 0, 0, 0, 0, 0, 15, 0, 0, 15, 0, 0, 0, 0, 0, 0]);
+        append_webp_chunk(&mut body, b"VP8 ", &vp8_header_payload(64, 64));
+        // The pad byte the scan steps over after `NMF0`.
+        body.push(0);
+        // A genuine `ANMF` so the scan counts two frames. The scan rejects an
+        // `ANMF` under 24 bytes, so it carries an empty sub-chunk header.
+        let mut genuine = vec![0u8; 16];
+        genuine[6..9].copy_from_slice(&[15, 0, 0]);
+        genuine[9..12].copy_from_slice(&[15, 0, 0]);
+        append_webp_chunk(&mut genuine, b"VP8L", &[]);
+        append_webp_chunk(&mut body, b"ANMF", &genuine);
+        riff_webp(body)
+    }
+
+    #[test]
+    fn odd_sized_anmf_chunk_is_refused_and_the_frame_it_hides_is_reachable() {
+        let hostile = animation_hiding_a_frame_behind_an_odd_anmf();
+
+        // What makes the refusal necessary: the decoder gets to frame two, which
+        // the chunk scan files under an unknown chunk. Frame two has no pixel
+        // data, so it ends in an error, but a bitstream error: the decoder read
+        // the `VP8 ` header it was not meant to see, which is where it sizes
+        // the planes.
+        let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(&hostile))
+            .expect("the container parses");
+        assert!(decoder.has_animation());
+        let frames: Vec<_> = image::AnimationDecoder::into_frames(decoder).collect();
+        assert_eq!(frames.len(), 2, "the scan counts two frames");
+        frames[0]
+            .as_ref()
+            .expect("frame one is a valid lossless frame");
+        let second = frames[1]
+            .as_ref()
+            .err()
+            .expect("frame two has no pixel data");
+        assert!(
+            format!("{second:?}").contains("BitStreamError"),
+            "frame two must fail inside its VP8 bitstream, not on a chunk header: {second:?}"
+        );
+
+        // The plain odd-sized shape, without the hiding trick.
+        let mut plain = Vec::new();
+        append_webp_chunk(&mut plain, b"VP8X", &vp8x_payload(true, (16, 16)));
+        append_webp_chunk(&mut plain, b"ANIM", &[0, 0, 0, 0, 0, 0]);
+        let mut frame = vec![0u8; 16];
+        frame[6..9].copy_from_slice(&[15, 0, 0]);
+        frame[9..12].copy_from_slice(&[15, 0, 0]);
+        append_webp_chunk(&mut frame, b"VP8L", &lossless_16x16_payload());
+        frame.push(0);
+        plain.extend_from_slice(b"ANMF");
+        plain.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        plain.extend_from_slice(&frame);
+        plain.push(0);
+        let plain = riff_webp(plain);
+
+        for (name, webp) in [("hiding a frame", hostile), ("plain odd size", plain)] {
+            let error = ensure_decode_within_per_image_cap("odd.webp", "image/webp", &webp)
+                .expect_err(name);
+            assert!(
+                error.to_string().contains("ANMF chunk has an odd size"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    /// A canvas-sized `VP8 ` chunk of `chunk_len` payload bytes: the VP8X canvas
+    /// and the bitstream header agree on `side` x `side`, and the rest of the
+    /// payload is zeros the gate never reads.
+    fn lossy_still_with_chunk_of(side: u16, chunk_len: usize) -> Vec<u8> {
+        let mut payload = vp8_header_payload(side, side);
+        payload.resize(chunk_len, 0);
+        let mut body = Vec::new();
+        append_webp_chunk(
+            &mut body,
+            b"VP8X",
+            &vp8x_payload(false, (side.into(), side.into())),
+        );
+        append_webp_chunk(&mut body, b"VP8 ", &payload);
+        riff_webp(body)
+    }
+
+    #[test]
+    fn the_size_of_a_vp8_chunk_is_charged_whatever_the_canvas() {
+        // The decoder holds a `VP8 ` chunk several times over while it decodes
+        // (see `WEBP_VP8_INPUT_BYTES_MULTIPLIER`), so the projection adds that
+        // term to the per-pixel charge. A 2048x2048 still is charged 8 B/px,
+        // 33,554,432 B; the term brings it to the cap at the smallest chunk
+        // whose charge reaches it, and the two sizes either side must flip.
+        let side = 2048u16;
+        let per_pixel = 3 + WEBP_STILL_SCRATCH_BYTES_PER_PIXEL;
+        let base = u64::from(side) * u64::from(side) * per_pixel;
+        let boundary =
+            (MAX_DECODED_IMAGE_ALLOC_BYTES - base).div_ceil(WEBP_VP8_INPUT_BYTES_MULTIPLIER);
+        assert!(
+            base + (boundary - 1) * WEBP_VP8_INPUT_BYTES_MULTIPLIER < MAX_DECODED_IMAGE_ALLOC_BYTES
+        );
+        assert!(base + boundary * WEBP_VP8_INPUT_BYTES_MULTIPLIER >= MAX_DECODED_IMAGE_ALLOC_BYTES);
+
+        // The boundary above follows the constant, so it holds for any value.
+        // This pins the value itself: 3.00 B held per chunk byte measured, plus
+        // one for the validator's copy of the input, plus one of margin.
+        let small = u64::from(64u16) * u64::from(64u16) * per_pixel;
+        assert_eq!(
+            projected_allocation(
+                "pin.webp",
+                "image/webp",
+                &lossy_still_with_chunk_of(64, 1_000_000)
+            )
+            .expect("the header parses"),
+            small + 5_000_000,
+            "one million bytes of VP8 chunk are charged 5 B each"
+        );
+
+        let admitted = lossy_still_with_chunk_of(side, boundary as usize - 1);
+        ensure_decode_within_per_image_cap("pad.webp", "image/webp", &admitted)
+            .expect("one byte under the boundary is admitted");
+
+        let refused = lossy_still_with_chunk_of(side, boundary as usize);
+        let error = ensure_decode_within_per_image_cap("pad.webp", "image/webp", &refused)
+            .expect_err("the boundary itself is refused");
+        assert!(error.to_string().contains("per-image limit"), "{error}");
+
+        // The same bitstream behind an `ALPH`, in an animation frame: the
+        // sub-chunk after an `ALPH` is decoded as VP8 whatever it is called.
+        let mut frame = vec![0u8; 16];
+        frame[6..9].copy_from_slice(&(u32::from(side) - 1).to_le_bytes()[..3]);
+        frame[9..12].copy_from_slice(&(u32::from(side) - 1).to_le_bytes()[..3]);
+        append_webp_chunk(&mut frame, b"ALPH", &[0, 0]);
+        let mut payload = vp8_header_payload(side, side);
+        payload.resize(2_000_000, 0);
+        append_webp_chunk(&mut frame, b"JUNK", &payload);
+        let mut body = Vec::new();
+        append_webp_chunk(
+            &mut body,
+            b"VP8X",
+            &vp8x_payload(true, (side.into(), side.into())),
+        );
+        append_webp_chunk(&mut body, b"ANIM", &[0, 0, 0, 0, 0, 0]);
+        append_webp_chunk(&mut body, b"ANMF", &frame);
+        let animated = riff_webp(body);
+        // 2048² animated is already over the cap on its own, so the check is
+        // the charge itself, not the verdict. The VP8X alpha flag is unset, so
+        // the output is `Rgb8`, 3 B/px.
+        let charged =
+            projected_allocation("anim.webp", "image/webp", &animated).expect("the header parses");
+        let without_term =
+            u64::from(side) * u64::from(side) * (3 + WEBP_ANIMATED_SCRATCH_BYTES_PER_PIXEL);
+        assert_eq!(
+            charged,
+            without_term + 2_000_000 * WEBP_VP8_INPUT_BYTES_MULTIPLIER,
+            "the chunk after an ALPH counts as a VP8 bitstream whatever its name"
+        );
+    }
+
+    #[test]
+    fn vp8_header_off_by_one_pixel_is_refused() {
+        // The comparison is exact: one pixel either way is a mismatch, in the
+        // still path and in the animated frame rectangle.
+        let fixtures = [
+            ("still, 17 wide", still_lossy_webp((16, 16), (17, 16))),
+            ("still, 17 tall", still_lossy_webp((16, 16), (16, 17))),
+            ("still, 15 wide", still_lossy_webp((16, 16), (15, 16))),
+            (
+                "animated, 17 tall",
+                animated_lossy_webp((16, 16), (16, 16), (16, 17), false),
+            ),
+        ];
+        for (name, webp) in fixtures {
+            let error =
+                ensure_decode_within_per_image_cap("px.webp", "image/webp", &webp).expect_err(name);
+            assert!(
+                error.to_string().contains("VP8 bitstream declares"),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn vp8_scale_bits_do_not_count_towards_the_declared_size() {
+        // The top two bits of each 16-bit dimension are an upscaling hint, not
+        // part of the size (`image-webp` `vp8.rs`, `read_frame_header` masks
+        // with 0x3FFF). A header `16 | 0x4000` by `16 | 0x8000` declares 16x16.
+        let scaled = still_lossy_webp((16, 16), (16 | 0x4000, 16 | 0x8000));
+        ensure_decode_within_per_image_cap("scale.webp", "image/webp", &scaled)
+            .expect("scale bits must be masked off before the comparison");
+
+        // And the mask is not a way to hide a large size: the low 14 bits are
+        // still compared.
+        let large = still_lossy_webp((16, 16), (16383 | 0x4000, 16383 | 0x8000));
+        let error = ensure_decode_within_per_image_cap("scale.webp", "image/webp", &large)
+            .expect_err("a 16383x16383 header is refused whatever its scale bits");
+        assert!(
+            error.to_string().contains("declares 16383x16383"),
+            "{error}"
+        );
+    }
+
+    // Real lossy WebPs, 2x2 pixels, encoded by libwebp through Pillow 10.4.0
+    // (`quality=50, method=6`): a bare `VP8` still, a `VP8X` still with an
+    // `ALPH` chunk, and a two-frame animation. Unlike the header-only fixtures
+    // above, the decoder can decode these, so they pin that the canvas check
+    // does not refuse files the decoder accepts.
+    const LOSSY_STILL: &[u8] = include_bytes!("testdata/lossy_still_2x2.webp");
+    const LOSSY_ALPHA: &[u8] = include_bytes!("testdata/lossy_alpha_2x2.webp");
+    const LOSSY_ANIMATION: &[u8] = include_bytes!("testdata/lossy_anim_2x2.webp");
+
+    #[tokio::test]
+    async fn real_lossy_webps_pass_the_canvas_check_and_decode() {
+        for (name, webp, frames) in [
+            ("still", LOSSY_STILL, 1),
+            ("still with alpha", LOSSY_ALPHA, 1),
+            ("animation", LOSSY_ANIMATION, 2),
+        ] {
+            ensure_decode_within_per_image_cap("real.webp", "image/webp", webp)
+                .unwrap_or_else(|error| panic!("{name}: the gate refused it: {error}"));
+            if let Err(failure) =
+                validate_image_content("real.webp", "image/webp", webp, u64::MAX).await
+            {
+                panic!("{name}: the validator refused it: {failure}");
+            }
+            if frames == 1 {
+                let image = image::load_from_memory_with_format(webp, image::ImageFormat::WebP)
+                    .unwrap_or_else(|error| panic!("{name}: does not decode: {error}"));
+                assert_eq!((image.width(), image.height()), (2, 2), "{name}");
+            } else {
+                let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(webp))
+                    .expect("the animation parses");
+                let decoded: Vec<_> = image::AnimationDecoder::into_frames(decoder).collect();
+                assert_eq!(decoded.len(), frames, "{name}");
+                for frame in decoded {
+                    frame.unwrap_or_else(|error| panic!("{name}: frame fails: {error}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn real_lossy_webp_with_an_enlarged_bitstream_header_is_refused() {
+        // The same real files with only the VP8 header's width and height
+        // rewritten to 16383. With a `VP8X` canvas of 2x2 around it the header
+        // contradicts the canvas; a bare `VP8` file has no canvas, so its
+        // header is the size and the per-image cap refuses it instead.
+        for (name, webp, message) in [
+            ("still", LOSSY_STILL, "exceeds per-image limit"),
+            ("still with alpha", LOSSY_ALPHA, "declares 16383x16383"),
+            ("animation", LOSSY_ANIMATION, "declares 16383x16383"),
+        ] {
+            let start_code = webp
+                .windows(3)
+                .position(|window| window == [0x9d, 0x01, 0x2a])
+                .expect("the file holds a VP8 start code");
+            let mut tampered = webp.to_vec();
+            tampered[start_code + 3..start_code + 7].copy_from_slice(&[0xff, 0x3f, 0xff, 0x3f]);
+            let error = ensure_decode_within_per_image_cap("real.webp", "image/webp", &tampered)
+                .expect_err(name);
+            assert!(error.to_string().contains(message), "{name}: {error}");
+        }
+    }
+
+    /// The payload of one `ANMF` frame: a 16-byte frame header for a `rect`
+    /// rectangle followed by a `VP8 ` chunk whose own header declares `vp8`.
+    fn anmf_frame_payload(rect: (u32, u32), vp8: (u16, u16)) -> Vec<u8> {
+        let mut frame = vec![0u8; 16];
+        frame[6..9].copy_from_slice(&(rect.0 - 1).to_le_bytes()[..3]);
+        frame[9..12].copy_from_slice(&(rect.1 - 1).to_le_bytes()[..3]);
+        append_webp_chunk(&mut frame, b"VP8 ", &vp8_header_payload(vp8.0, vp8.1));
+        frame
+    }
+
+    fn animated_webp_of_frames(canvas: (u32, u32), frames: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        append_webp_chunk(&mut body, b"VP8X", &vp8x_payload(true, canvas));
+        append_webp_chunk(&mut body, b"ANIM", &[0, 0, 0, 0, 0, 0]);
+        for frame in frames {
+            append_webp_chunk(&mut body, b"ANMF", frame);
+        }
+        riff_webp(body)
+    }
+
+    #[test]
+    fn every_frame_of_an_animation_is_checked_not_only_the_first() {
+        let ok = || anmf_frame_payload((16, 16), (16, 16));
+        let big = || anmf_frame_payload((16, 16), (16383, 16383));
+        for (name, frames) in [
+            ("second frame", vec![ok(), big()]),
+            ("third frame", vec![ok(), ok(), big()]),
+        ] {
+            let webp = animated_webp_of_frames((16, 16), &frames);
+            let error = ensure_decode_within_per_image_cap("anim.webp", "image/webp", &webp)
+                .expect_err(name);
+            assert!(
+                error.to_string().contains("ANMF frame"),
+                "{name}: the refusal must name the frame check: {error}"
+            );
+        }
+        let all_matching = animated_webp_of_frames((16, 16), &[ok(), ok(), ok()]);
+        ensure_decode_within_per_image_cap("anim.webp", "image/webp", &all_matching)
+            .expect("three matching frames are admitted");
+    }
+
+    #[test]
+    fn an_alph_with_nothing_after_it_is_admitted() {
+        // `ALPH` is the last sub-chunk of the frame: there is no VP8 header
+        // after it to check, and the walk must not read past the frame for one.
+        let mut frame = vec![0u8; 16];
+        frame[6..9].copy_from_slice(&[15, 0, 0]);
+        frame[9..12].copy_from_slice(&[15, 0, 0]);
+        append_webp_chunk(&mut frame, b"ALPH", &[0u8; 1 + 16 * 16]);
+        let webp = animated_webp_of_frames((16, 16), &[frame]);
+        ensure_decode_within_per_image_cap("alph.webp", "image/webp", &webp)
+            .expect("an ALPH with no following chunk has nothing to check");
+    }
+
+    #[test]
+    fn metadata_chunks_before_the_vp8_chunk_do_not_hide_it() {
+        // `ICCP` of 4 bytes and `EXIF` of 5 (odd, so followed by a pad byte)
+        // sit between `VP8X` and `VP8 `: the walk has to step over both, pad
+        // included, to land on the `VP8 ` header.
+        let still = |vp8: (u16, u16)| {
+            let mut body = Vec::new();
+            append_webp_chunk(&mut body, b"VP8X", &vp8x_payload(false, (16, 16)));
+            append_webp_chunk(&mut body, b"ICCP", &[1, 2, 3, 4]);
+            append_webp_chunk(&mut body, b"EXIF", &[1, 2, 3, 4, 5]);
+            append_webp_chunk(&mut body, b"VP8 ", &vp8_header_payload(vp8.0, vp8.1));
+            riff_webp(body)
+        };
+        ensure_decode_within_per_image_cap("meta.webp", "image/webp", &still((16, 16)))
+            .expect("matching header behind metadata chunks is admitted");
+        let error =
+            ensure_decode_within_per_image_cap("meta.webp", "image/webp", &still((16383, 16383)))
+                .expect_err("a large header behind metadata chunks is still found");
+        assert!(
+            error.to_string().contains("declares 16383x16383"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_repeated_vp8_chunk_is_checked_in_full() {
+        // The decoder uses the first `VP8 ` chunk and ignores later ones; the
+        // walk checks every one it meets, so it refuses a file whose second
+        // `VP8 ` disagrees with the canvas even though the decoder would not
+        // read it. That is deliberate: a superset is safe, a subset is not.
+        let mut body = Vec::new();
+        append_webp_chunk(&mut body, b"VP8X", &vp8x_payload(false, (16, 16)));
+        append_webp_chunk(&mut body, b"VP8 ", &vp8_header_payload(16, 16));
+        append_webp_chunk(&mut body, b"VP8 ", &vp8_header_payload(16383, 16383));
+        let error =
+            ensure_decode_within_per_image_cap("twice.webp", "image/webp", &riff_webp(body))
+                .expect_err("the second VP8 chunk disagrees with the canvas");
+        assert!(
+            error.to_string().contains("declares 16383x16383"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn files_without_a_canvas_or_with_lossless_frames_are_left_to_the_other_checks() {
+        // A bare `VP8` or `VP8L` has no enclosing canvas to contradict (its own
+        // header is the size, which the projection charges), and a `VP8L`
+        // inside an `ANMF` is compared by the decoder before it allocates
+        // (`lossless.rs`), so the walk ignores it whatever it holds.
+        let mut bare_vp8 = Vec::new();
+        append_webp_chunk(&mut bare_vp8, b"VP8 ", &vp8_header_payload(16383, 16383));
+        let mut bare_vp8l = Vec::new();
+        append_webp_chunk(&mut bare_vp8l, b"VP8L", &[0xff; 10]);
+        let mut lossless_frame = vec![0u8; 16];
+        lossless_frame[6..9].copy_from_slice(&[15, 0, 0]);
+        lossless_frame[9..12].copy_from_slice(&[15, 0, 0]);
+        append_webp_chunk(&mut lossless_frame, b"VP8L", &[0xff; 10]);
+        for (name, webp) in [
+            ("bare VP8", riff_webp(bare_vp8)),
+            ("bare VP8L", riff_webp(bare_vp8l)),
+            (
+                "VP8L inside ANMF",
+                animated_webp_of_frames((16, 16), &[lossless_frame]),
+            ),
+        ] {
+            ensure_vp8_matches_enclosing_canvas("x.webp", "image/webp", &webp)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+    }
+
+    #[test]
+    fn vp8_dimension_check_refuses_structures_it_cannot_read() {
+        // Calls the helper directly: `projected_allocation` would stop at these
+        // files for its own reasons, and this pins the helper's own messages.
+        let mut short_vp8x = Vec::new();
+        append_webp_chunk(&mut short_vp8x, b"VP8X", &[0; 6]);
+        let mut short_vp8 = Vec::new();
+        append_webp_chunk(&mut short_vp8, b"VP8X", &vp8x_payload(false, (16, 16)));
+        append_webp_chunk(&mut short_vp8, b"VP8 ", &[0x10, 0, 0, 0x9d, 0x01]);
+        let mut short_anmf = Vec::new();
+        append_webp_chunk(&mut short_anmf, b"VP8X", &vp8x_payload(true, (16, 16)));
+        append_webp_chunk(&mut short_anmf, b"ANMF", &[0; 8]);
+        for (name, webp, message) in [
+            (
+                "VP8X too short for the canvas",
+                riff_webp(short_vp8x),
+                "too short to hold the canvas size",
+            ),
+            (
+                "VP8 too short for its header",
+                riff_webp(short_vp8),
+                "VP8 bitstream header is truncated",
+            ),
+            (
+                "ANMF too short for the frame size",
+                riff_webp(short_anmf),
+                "too short to hold the frame size",
+            ),
+        ] {
+            let error =
+                ensure_vp8_matches_enclosing_canvas("x.webp", "image/webp", &webp).expect_err(name);
+            assert!(error.to_string().contains(message), "{name}: {error}");
+        }
+    }
+
+    #[tokio::test]
     async fn high_bit_depth_png_is_refused_when_output_exceeds_cap() {
         // A valid 3400x3400 RGB16 PNG has a decoded output of 3400*3400*6 =
         // 69_360_000 bytes, which exceeds MAX_DECODED_IMAGE_ALLOC_BYTES
@@ -8083,18 +9869,20 @@ mod tests {
 
     #[tokio::test]
     async fn still_alpha_webp_is_refused_before_allocation_when_peak_exceeds_cap() {
-        // A valid 2800x2800 lossless alpha WebP illustrates the undercount the
-        // prior scratch model had: color_type() returns Rgba8 (4 B/px), so
-        // total_bytes() = 2800²×4 = 31,360,000. The old scratch addend (4 B/px)
-        // gave a projection of 62,720,000, below MAX_DECODED_IMAGE_ALLOC_BYTES
-        // (67,108,864). But read_alpha_chunk's lossless branch allocates another
-        // 2800²×4 RGBA buffer and a 2800²×1 green plane alongside the output, so
-        // the real peak is 2800²×(4+4+1) = 70,560,000. The corrected scratch
-        // (5 B/px) projects 2800²×(4+5) = 70,560,000, now above the cap.
+        // A valid 2800x2800 lossless alpha WebP: color_type() returns Rgba8
+        // (4 B/px), so total_bytes() = 2800²×4 = 31,360,000. The old scratch
+        // addend (4 B/px) gave a projection of 62,720,000, below
+        // MAX_DECODED_IMAGE_ALLOC_BYTES (67,108,864). The scratch for a
+        // lossless still is 5 B/px, which projects 2800²×(4+5) = 70,560,000,
+        // above the cap. That is a generous charge for this file: its real
+        // decode holds about 4 B/px (measured at 2500 px in
+        // `tests/webp_alloc_budget.rs`), so this test pins the projection's
+        // verdict, not the decoder's peak. The lossy-with-ALPH case that really
+        // needs more is covered by the real files in that binary.
         //
-        // The fixture is built from a real encoder so the VP8X alpha flag, ALPH
-        // chunk, and VP8 opaque layer are all consistent with what the decoder
-        // checks — a mismatched fixture would fail in a different place.
+        // The fixture is built from a real encoder so the VP8X alpha flag and
+        // the lossless bitstream are consistent with what the decoder checks —
+        // a mismatched fixture would fail in a different place.
         let alpha_webp = {
             let mut buf = std::io::Cursor::new(Vec::new());
             image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
@@ -8956,7 +10744,7 @@ mod tests {
         for index in 0..5 {
             let image_path = temp.path().join(format!("shot-{index}.png"));
             // A real decodable PNG: content validation rejects bytes that
-            // only carry the magic signature, so the retained four must
+            // only carry the magic signature, so the retained images must
             // actually load for the assertions below to hold.
             std::fs::write(&image_path, valid_png()).unwrap();
             marker_paths.push(image_path.display().to_string());
@@ -9011,7 +10799,7 @@ mod tests {
         let refs = carrier_image_targets(&prepared.messages[0].content);
         assert_eq!(
             refs.len(),
-            config.max_images,
+            images_kept_under_cap(5, config.max_images),
             "exactly the budgeted images are retained, in the attachments array"
         );
         assert!(
@@ -10016,11 +11804,18 @@ mod tests {
                 probed_for_predicate.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 false
             });
-        // Both local markers name files that do not exist anywhere: a
-        // rejected path must count 0 without the file ever needing to exist.
+        // Both local markers name files that are never created: a rejected
+        // path must count 0 without the file ever needing to exist. They sit
+        // under a temp dir so they are absolute on every platform; a rooted
+        // path such as `/definitely/...` has no drive on Windows and would be
+        // refused as relative before the predicate ran.
+        let temp = tempfile::tempdir().unwrap();
+        let left = temp.path().join("left.png");
+        let right = temp.path().join("right.png");
         let messages = vec![ChatMessage::user(format!(
             "compare [IMAGE: {}] with [IMAGE: {}]",
-            "/definitely/not/a/real/left.png", "/definitely/not/a/real/right.png"
+            left.display(),
+            right.display()
         ))];
         assert_eq!(
             count_latest_user_resolvable_image_markers(&messages, false, path_allowed.clone())
@@ -10037,7 +11832,8 @@ mod tests {
         let data_uri = format!("data:image/png;base64,{CANONICAL_PNG_B64}");
         let with_data_uri = vec![ChatMessage::user(format!(
             "compare [IMAGE: {}] with [IMAGE: {}]",
-            data_uri, "/definitely/not/a/real/right.png"
+            data_uri,
+            right.display()
         ))];
         assert_eq!(
             count_latest_user_resolvable_image_markers(&with_data_uri, false, path_allowed).await,
@@ -10221,7 +12017,8 @@ mod tests {
     #[tokio::test]
     async fn prepare_messages_trims_excess_images_from_older_messages() {
         // 3 messages, each with 1 image — max is 2.
-        // The oldest message's image should be stripped.
+        // Past the cap the count drops to the low-water mark of 1, so the two
+        // oldest images are stripped.
         let messages = vec![
             ChatMessage::user("[IMAGE:/tmp/old.png]\nOld caption".to_string()),
             ChatMessage::user("[IMAGE:/tmp/mid.png]\nMid caption".to_string()),
@@ -10229,9 +12026,9 @@ mod tests {
         ];
 
         // Should not error — instead trims oldest. (Will error on
-        // normalize_image_reference for the surviving images since
-        // /tmp/mid.png and /tmp/new.png don't exist, but the trimming
-        // itself should succeed.)
+        // normalize_image_reference for the surviving image since
+        // /tmp/new.png doesn't exist, but the trimming itself should
+        // succeed.)
         let trimmed = trim_old_images(&messages, 2);
         assert_eq!(trimmed.len(), 3);
 
@@ -10240,9 +12037,10 @@ mod tests {
         assert!(refs0.is_empty(), "oldest image should be stripped");
         assert!(trimmed[0].content.contains("Old caption"));
 
-        // Newer messages keep their images
+        // The middle image goes in the same batch; only the newest survives.
         let (_, refs1) = parse_image_markers(&trimmed[1].content);
-        assert_eq!(refs1.len(), 1);
+        assert!(refs1.is_empty(), "middle image should be stripped");
+        assert!(trimmed[1].content.contains("Mid caption"));
         let (_, refs2) = parse_image_markers(&trimmed[2].content);
         assert_eq!(refs2.len(), 1);
     }
@@ -10284,42 +12082,66 @@ mod tests {
     }
 
     #[test]
-    fn trim_old_images_drops_exactly_the_overflow() {
-        // The invariant the cap exists to enforce: whatever the per-message
-        // distribution, the survivors equal the budget rather than undershoot.
+    fn images_kept_under_cap_evicts_in_batches_down_to_the_low_water_mark() {
+        // Under or at the cap nothing is evicted.
+        for total in 0..=4 {
+            assert_eq!(images_kept_under_cap(total, 4), total);
+        }
+        // Past a cap of 4 the count drops to 2, climbs back to 4, and drops
+        // again: one eviction per three new images.
+        let kept: Vec<usize> = (5..=11).map(|t| images_kept_under_cap(t, 4)).collect();
+        assert_eq!(kept, vec![2, 3, 4, 2, 3, 4, 2]);
+        // A cap of 1 has no room for a batch: every new image evicts one.
+        for total in 1..=6 {
+            assert_eq!(images_kept_under_cap(total, 1), 1);
+        }
+        // The largest cap the config allows: 17 -> 8, back up to 16 at 25.
+        assert_eq!(images_kept_under_cap(17, 16), 8);
+        assert_eq!(images_kept_under_cap(25, 16), 16);
+        assert_eq!(images_kept_under_cap(26, 16), 8);
+        // Odd caps round the mark up: 3 -> 2, 5 -> 3.
+        assert_eq!(images_kept_under_cap(4, 3), 2);
+        assert_eq!(images_kept_under_cap(6, 5), 3);
+    }
+
+    #[test]
+    fn trim_old_images_keeps_exactly_the_low_water_count() {
+        // Whatever the per-message distribution, the survivors equal
+        // `images_kept_under_cap`: the trim neither overshoots nor undershoots
+        // the batch rule.
         let messages = vec![
             ChatMessage::user("[IMAGE:/tmp/a.png]\n[IMAGE:/tmp/b.png]\nPair".to_string()),
             ChatMessage::user("[IMAGE:/tmp/c.png]\nSingle".to_string()),
             ChatMessage::user("[IMAGE:/tmp/d.png]\n[IMAGE:/tmp/e.png]\nAnother pair".to_string()),
         ];
 
-        for max_images in 1..=5 {
+        for (max_images, expected) in [(1, 1), (2, 1), (3, 3), (4, 2), (5, 5)] {
             let trimmed = trim_old_images(&messages, max_images);
             assert_eq!(
                 count_image_markers(&trimmed),
-                max_images,
-                "max_images={max_images} must keep exactly that many images"
+                expected,
+                "max_images={max_images} over five images must keep {expected}"
             );
         }
     }
 
     #[test]
     fn trim_old_images_keeps_the_newest_images_across_messages() {
+        // Four images against a cap of 3 drop to the mark of 2: the two oldest
+        // go, one of them partway through the first message.
         let messages = vec![
-            ChatMessage::user("[IMAGE:/tmp/a.png]\n[IMAGE:/tmp/b.png]\nOld".to_string()),
-            ChatMessage::user("[IMAGE:/tmp/c.png]\n[IMAGE:/tmp/d.png]\nNew".to_string()),
+            ChatMessage::user(
+                "[IMAGE:/tmp/a.png]\n[IMAGE:/tmp/b.png]\n[IMAGE:/tmp/c.png]\nOld".to_string(),
+            ),
+            ChatMessage::user("[IMAGE:/tmp/d.png]\nNew".to_string()),
         ];
 
         let trimmed = trim_old_images(&messages, 3);
 
-        // Oldest single image evicted; everything newer survives.
         let (_, refs0) = parse_image_markers(&trimmed[0].content);
-        assert_eq!(refs0, vec!["/tmp/b.png".to_string()]);
+        assert_eq!(refs0, vec!["/tmp/c.png".to_string()]);
         let (_, refs1) = parse_image_markers(&trimmed[1].content);
-        assert_eq!(
-            refs1,
-            vec!["/tmp/c.png".to_string(), "/tmp/d.png".to_string()]
-        );
+        assert_eq!(refs1, vec!["/tmp/d.png".to_string()]);
     }
 
     #[test]
@@ -10423,16 +12245,18 @@ mod tests {
 
         let trimmed = trim_old_images(&messages, 2);
         assert_eq!(trimmed.len(), 5);
-        // Oldest user image stripped
+        // Three images against a cap of 2 drop to the mark of 1: both older
+        // user images stripped, their text kept.
         let (_, refs0) = parse_image_markers(&trimmed[0].content);
         assert!(refs0.is_empty());
         assert!(trimmed[0].content.contains("Look at this"));
+        let (_, refs2) = parse_image_markers(&trimmed[2].content);
+        assert!(refs2.is_empty());
+        assert!(trimmed[2].content.contains("What about this?"));
         // Assistant messages untouched
         assert_eq!(trimmed[1].content, "I see a photo.");
         assert_eq!(trimmed[3].content, "That's a chart.");
-        // Two newest user images kept
-        let (_, refs2) = parse_image_markers(&trimmed[2].content);
-        assert_eq!(refs2.len(), 1);
+        // Newest user image kept
         let (_, refs4) = parse_image_markers(&trimmed[4].content);
         assert_eq!(refs4.len(), 1);
     }
@@ -10458,8 +12282,8 @@ mod tests {
 
     #[tokio::test]
     async fn prepare_messages_trims_then_normalizes_surviving_images() {
-        // End-to-end: 3 images, max 2. After trimming the oldest, the two
-        // surviving images should be normalized (base64-encoded) successfully.
+        // End-to-end: 3 images, max 2. The cap drops to the low-water mark of
+        // 1, and the surviving newest image is normalized (base64-encoded).
         let temp = tempfile::tempdir().unwrap();
         let mut paths = Vec::new();
         for name in ["old.png", "mid.png", "new.png"] {
@@ -10490,8 +12314,9 @@ mod tests {
         // First message should have image stripped, text preserved
         assert!(!result.messages[0].content.contains("data:image"));
         assert!(result.messages[0].content.contains("Old"));
-        // Second and third should have base64-encoded images
-        assert!(result.messages[1].content.contains("data:image"));
+        // Second goes in the same batch; only the third is base64-encoded
+        assert!(!result.messages[1].content.contains("data:image"));
+        assert!(result.messages[1].content.contains("Mid"));
         assert!(result.messages[2].content.contains("data:image"));
     }
 
@@ -10523,26 +12348,27 @@ mod tests {
             .await
             .expect("should succeed");
 
-        // Output is capped to exactly max_images...
+        // Nine images against a cap of 4: the batch rule keeps
+        // 2 + (9 - 5) % 3 = 3.
         let surviving = result
             .messages
             .iter()
             .filter(|m| m.content.contains("data:image"))
             .count();
-        assert_eq!(surviving, 4, "output should keep exactly max_images");
+        assert_eq!(surviving, 3, "output should keep the batch-rule count");
         assert_eq!(
             result.submitted_image_ids,
             provider_image_ids(&result.messages)
         );
-        assert_eq!(result.submitted_image_ids.len(), 4);
+        assert_eq!(result.submitted_image_ids.len(), 3);
         assert_eq!(
             result.newest_user_image_ids,
             provider_image_ids_in_message(&result.messages[8])
         );
 
-        // ...and it is the newest four that survive; the oldest five are stripped.
+        // ...and it is the newest three that survive; the oldest six are stripped.
         for (i, m) in result.messages.iter().enumerate() {
-            if i < 5 {
+            if i < 6 {
                 assert!(
                     !m.content.contains("data:image"),
                     "oldest message {i} should be capped out"
@@ -10557,14 +12383,17 @@ mod tests {
         }
     }
 
-    /// At the cap, one new image rewrites exactly the oldest image-bearing
-    /// message; an image-free follow-up produces a byte-identical provider
-    /// view; the next new image evicts the next-oldest image. This pins the
-    /// bounded, deterministic eviction the cap events report, for persistent
-    /// user images with age trimming disabled and no tool-result images.
-    /// Outside that scope, a current-turn tool image going stale undoes its
-    /// eviction of a user image on the next turn, and `max_image_turns` can
-    /// age out an image on an image-free turn.
+    /// Past the cap, a new image evicts down to the low-water mark in one
+    /// bounded mutation of the oldest image-bearing messages; an image-free
+    /// follow-up produces a byte-identical provider view; the next two new
+    /// images change no earlier message; the one after that evicts the next
+    /// batch. With `max_images = 4` that is one cache rewrite per three new
+    /// images. This pins the deterministic eviction the cap events report, for
+    /// persistent user images with age trimming disabled and no tool-result
+    /// images. Outside that scope, a current-turn tool image going stale
+    /// lowers the count on the next turn and can restore an evicted user
+    /// image, and `max_image_turns` can age out an image on an image-free
+    /// turn.
     #[tokio::test]
     async fn image_cap_eviction_is_bounded_and_prefix_stable() {
         let temp = tempfile::tempdir().unwrap();
@@ -10597,8 +12426,9 @@ mod tests {
             .await
             .unwrap();
 
-        // Fifth image arrives: only the oldest image message is rewritten, and
-        // it keeps its caption while losing the image.
+        // Fifth image arrives: the count drops to the mark of two in one
+        // mutation of the three oldest image messages. Captioned ones keep
+        // their caption; the image-only one becomes the removal placeholder.
         history.push(ChatMessage::user(format!(
             "[IMAGE:{}]\ncaption 4",
             img(4).display()
@@ -10616,7 +12446,7 @@ mod tests {
                 .count()
         };
         assert_eq!(inlined(&p0), 4, "all four fixtures inline before the cap");
-        assert_eq!(inlined(&p1), 4, "the cap keeps exactly four inlined images");
+        assert_eq!(inlined(&p1), 2, "the cap evicts down to the mark of two");
         let changed1: Vec<usize> = p0
             .messages
             .iter()
@@ -10627,11 +12457,14 @@ mod tests {
             .collect();
         assert_eq!(
             changed1,
-            vec![1],
-            "fifth image mutates only the oldest image message"
+            vec![1, 3, 5],
+            "fifth image mutates only the three oldest image messages"
         );
         assert!(p1.messages[1].content.contains("caption 0"));
         assert!(!p1.messages[1].content.contains("data:image"));
+        assert_eq!(p1.messages[3].content, "[image removed from history]");
+        assert!(p1.messages[5].content.contains("caption 2"));
+        assert!(!p1.messages[5].content.contains("data:image"));
 
         // Following image-free request: the provider view is byte-stable.
         history.push(ChatMessage::assistant("saw 4"));
@@ -10646,8 +12479,8 @@ mod tests {
             .all(|(x, y)| x.role == y.role && x.content == y.content);
         assert!(prefix_equal, "image-free follow-up must be byte-stable");
 
-        // Sixth image: the next mutation lands on the second-oldest image
-        // message, the image-only one, which becomes the removal placeholder.
+        // Sixth and seventh images fit under the cap again: neither changes
+        // an earlier message.
         history.push(ChatMessage::assistant("ok"));
         history.push(ChatMessage::user(format!(
             "[IMAGE:{}]\ncaption 5",
@@ -10656,13 +12489,43 @@ mod tests {
         let p3 = prepare_messages_for_provider(&history, &config)
             .await
             .unwrap();
-        let d3 = trimmed_span(&p2.messages, &p3.messages);
+        assert_eq!(inlined(&p3), 3);
         assert_eq!(
-            d3,
-            Some((3, 3)),
-            "sixth image mutates the second-oldest image message"
+            trimmed_span(&p2.messages, &p3.messages),
+            None,
+            "sixth image changes no earlier message"
         );
-        assert_eq!(p3.messages[3].content, "[image removed from history]");
+        history.push(ChatMessage::assistant("saw 5"));
+        history.push(ChatMessage::user(format!(
+            "[IMAGE:{}]\ncaption 6",
+            img(6).display()
+        )));
+        let p4 = prepare_messages_for_provider(&history, &config)
+            .await
+            .unwrap();
+        assert_eq!(inlined(&p4), 4);
+        assert_eq!(
+            trimmed_span(&p3.messages, &p4.messages),
+            None,
+            "seventh image changes no earlier message"
+        );
+
+        // Eighth image takes the count past the cap again: the next batch,
+        // images 3, 4 and 5, is evicted in one mutation.
+        history.push(ChatMessage::assistant("saw 6"));
+        history.push(ChatMessage::user(format!(
+            "[IMAGE:{}]\ncaption 7",
+            img(7).display()
+        )));
+        let p5 = prepare_messages_for_provider(&history, &config)
+            .await
+            .unwrap();
+        assert_eq!(inlined(&p5), 2);
+        assert_eq!(
+            trimmed_span(&p4.messages, &p5.messages),
+            Some((7, 13)),
+            "eighth image evicts the next batch, from image 3 to image 5"
+        );
     }
 
     #[tokio::test]
@@ -10740,9 +12603,11 @@ mod tests {
             }
         }
         let frame = found.expect("cap WARN frame with max_images 3 and images_before_cap 4");
+        // Four images against a cap of 3 drop to the mark of 2: the two oldest
+        // image messages are rewritten.
         assert_eq!(frame["attributes"]["first_trimmed_index"], 1);
-        assert_eq!(frame["attributes"]["last_trimmed_index"], 1);
-        assert_eq!(frame["attributes"]["images_evicted"], 1);
+        assert_eq!(frame["attributes"]["last_trimmed_index"], 3);
+        assert_eq!(frame["attributes"]["images_evicted"], 2);
 
         // Scenario 2: five images against `max_images: 2` evicts several
         // images in one trim; the pair (2, 5) is likewise unique to this
@@ -10775,10 +12640,11 @@ mod tests {
         }
         let frame = found.expect("cap WARN frame with max_images 2 and images_before_cap 5");
         // The span covers every message the trim rewrote: first is the
-        // oldest image message, last the newest evicted one.
+        // oldest image message, last the newest evicted one. Five images
+        // against a cap of 2 keep 1 + (5 - 3) % 2 = 1, so four go.
         assert_eq!(frame["attributes"]["first_trimmed_index"], 1);
-        assert_eq!(frame["attributes"]["last_trimmed_index"], 5);
-        assert_eq!(frame["attributes"]["images_evicted"], 3);
+        assert_eq!(frame["attributes"]["last_trimmed_index"], 7);
+        assert_eq!(frame["attributes"]["images_evicted"], 4);
     }
 
     #[tokio::test]
@@ -11568,5 +13434,385 @@ mod tests {
             zeroclaw_api::media::MarkerKind::Image
         );
         assert!(parsed.attachments[0].target.starts_with("data:image/"));
+    }
+
+    fn write_png(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, valid_png()).unwrap();
+        path
+    }
+
+    fn contents(prepared: &PreparedMessages) -> Vec<&str> {
+        prepared
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect()
+    }
+
+    fn image_turn_history(dir: &std::path::Path) -> Vec<ChatMessage> {
+        let path = write_png(dir, "photo.png");
+        vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user(format!("[IMAGE:{}]\nwhat is this?", path.display())),
+            ChatMessage::assistant("a cat"),
+        ]
+    }
+
+    /// The follow-up keeps its text byte-for-byte, leading indentation
+    /// included, with the note appended after it.
+    #[tokio::test]
+    async fn text_only_followup_after_an_image_is_told_no_new_image_is_attached() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut history = image_turn_history(temp.path());
+        history.push(ChatMessage::user("    and this one?"));
+
+        let prepared = prepare_messages_for_provider(&history, &MultimodalConfig::default())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            prepared.messages[3].content,
+            format!("    and this one?\n\n{EARLIER_IMAGES_NOTE}")
+        );
+        // The earlier image is still sent, for deferred access, and carries no note.
+        assert!(prepared.messages[1].content.contains("data:image"));
+        assert!(!prepared.messages[1].content.contains(EARLIER_IMAGES_NOTE));
+        assert_eq!(prepared.messages[0].content, "sys");
+        assert_eq!(prepared.messages[2].content, "a cat");
+        assert!(prepared.contains_images);
+        assert!(prepared.newest_user_image_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn text_before_the_first_image_gets_no_note() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = write_png(temp.path(), "photo.png");
+        let history = vec![
+            ChatMessage::user("hello"),
+            ChatMessage::assistant("hi"),
+            ChatMessage::user(format!("[IMAGE:{}] look", path.display())),
+        ];
+
+        let prepared = prepare_messages_for_provider(&history, &MultimodalConfig::default())
+            .await
+            .unwrap();
+
+        assert_eq!(prepared.messages[0].content, "hello");
+        assert!(!prepared.messages[2].content.contains(EARLIER_IMAGES_NOTE));
+    }
+
+    /// The note depends only on a message and the ones before it, so a later
+    /// request leaves every earlier message byte-identical: the prompt-cache
+    /// contract the image-cap eviction test above pins as well.
+    #[tokio::test]
+    async fn earlier_images_note_is_stable_across_requests() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = MultimodalConfig::default();
+        let mut history = image_turn_history(temp.path());
+        history.push(ChatMessage::user("and this one?"));
+        let first = prepare_messages_for_provider(&history, &config)
+            .await
+            .unwrap();
+
+        history.push(ChatMessage::assistant("there is no new image"));
+        history.push(ChatMessage::user("how many photos did I send?"));
+        let second = prepare_messages_for_provider(&history, &config)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            contents(&first)[..],
+            contents(&second)[..first.messages.len()],
+            "earlier messages must stay byte-identical"
+        );
+        assert_eq!(
+            second.messages[5].content,
+            format!("how many photos did I send?\n\n{EARLIER_IMAGES_NOTE}")
+        );
+    }
+
+    /// The note is decided from the input, not from what the cap leaves: a
+    /// follow-up keeps its note after the image it followed is evicted.
+    #[tokio::test]
+    async fn earlier_images_note_survives_eviction_of_the_earlier_image() {
+        let temp = tempfile::tempdir().unwrap();
+        let [a, b] = ["a.png", "b.png"].map(|name| write_png(temp.path(), name));
+        let config = MultimodalConfig {
+            max_images: 1,
+            ..Default::default()
+        };
+        let mut history = vec![
+            ChatMessage::user(format!("[IMAGE:{}]", a.display())),
+            ChatMessage::assistant("one"),
+            ChatMessage::user("follow-up"),
+        ];
+        let first = prepare_messages_for_provider(&history, &config)
+            .await
+            .unwrap();
+
+        history.push(ChatMessage::assistant("two"));
+        history.push(ChatMessage::user(format!("[IMAGE:{}]", b.display())));
+        let second = prepare_messages_for_provider(&history, &config)
+            .await
+            .unwrap();
+
+        assert_eq!(second.messages[0].content, IMAGE_REMOVED_PLACEHOLDER);
+        assert_eq!(
+            first.messages[2].content,
+            format!("follow-up\n\n{EARLIER_IMAGES_NOTE}")
+        );
+        assert_eq!(first.messages[2].content, second.messages[2].content);
+    }
+
+    /// The same holds when the age limit strips the earlier image.
+    #[tokio::test]
+    async fn earlier_images_note_survives_the_age_trim_of_the_earlier_image() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = MultimodalConfig {
+            max_image_turns: 2,
+            ..Default::default()
+        };
+        let mut history = image_turn_history(temp.path());
+        history.push(ChatMessage::user("follow-up"));
+        let first = prepare_messages_for_provider(&history, &config)
+            .await
+            .unwrap();
+
+        history.push(ChatMessage::assistant("two"));
+        history.push(ChatMessage::user("one more"));
+        let second = prepare_messages_for_provider(&history, &config)
+            .await
+            .unwrap();
+
+        assert!(first.messages[1].content.contains("data:image"));
+        assert!(!second.messages[1].content.contains("data:image"));
+        assert_eq!(
+            first.messages[3].content,
+            format!("follow-up\n\n{EARLIER_IMAGES_NOTE}")
+        );
+        assert_eq!(first.messages[3].content, second.messages[3].content);
+    }
+
+    /// Quarantine and recovery drop images from prepared messages, which a
+    /// provider then prepares again; a message that lost its images there is
+    /// an image message, not a text-only follow-up.
+    #[tokio::test]
+    async fn a_message_whose_images_were_omitted_is_not_noted_on_a_second_pass() {
+        let temp = tempfile::tempdir().unwrap();
+        // Image identity is the encoded payload, so each image needs its own
+        // bytes for the omission below to pick out only the later two.
+        let [a, b, c] = [1, 2, 3].map(|size| {
+            let path = temp.path().join(format!("{size}.png"));
+            std::fs::write(&path, real_png(size, size)).unwrap();
+            path
+        });
+        let history = vec![
+            ChatMessage::user(format!("[IMAGE:{}] first", a.display())),
+            ChatMessage::assistant("one"),
+            ChatMessage::user(format!("[IMAGE:{}] what about this?", b.display())),
+            ChatMessage::assistant("two"),
+            ChatMessage::user(format!("[IMAGE:{}]", c.display())),
+            ChatMessage::assistant("three"),
+            ChatMessage::user("next"),
+        ];
+        let config = MultimodalConfig::default();
+
+        let prepared = prepare_messages_for_provider(&history, &config)
+            .await
+            .unwrap();
+        let omitted =
+            omit_provider_image_ids(&prepared.messages, &prepared.submitted_image_ids[1..]);
+        let again = prepare_messages_for_provider(&omitted, &config)
+            .await
+            .unwrap();
+
+        assert!(again.messages[0].content.contains("data:image"));
+        assert_eq!(
+            again.messages[2].content.trim_end(),
+            format!("what about this?\n\n{IMAGE_REMOVED_PLACEHOLDER}")
+        );
+        assert_eq!(
+            again.messages[4].content.trim_end(),
+            IMAGE_REMOVED_PLACEHOLDER
+        );
+        assert_eq!(
+            again.messages[6]
+                .content
+                .matches(EARLIER_IMAGES_NOTE)
+                .count(),
+            1
+        );
+    }
+
+    /// A message whose marker was refused keeps the fixed refusal note; a
+    /// second pass must not mistake it for a text-only follow-up.
+    #[tokio::test]
+    async fn a_refused_marker_after_an_earlier_image_is_not_noted_on_a_second_pass() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = write_png(temp.path(), "photo.png");
+        let oversized = "A".repeat(MAX_IMAGE_MARKER_BYTES + 1);
+        let history = vec![
+            ChatMessage::user(format!("[IMAGE:{}]", path.display())),
+            ChatMessage::assistant("one"),
+            ChatMessage::user(format!("caption [IMAGE:data:image/png;base64,{oversized}]")),
+            ChatMessage::assistant("two"),
+            ChatMessage::user("and this one?"),
+        ];
+        let config = MultimodalConfig::default();
+
+        let once = prepare_messages_for_provider(&history, &config)
+            .await
+            .unwrap();
+        let twice = prepare_messages_for_provider(&once.messages, &config)
+            .await
+            .unwrap();
+
+        assert!(
+            once.messages[2]
+                .content
+                .contains(REJECTED_IMAGE_MARKER_NOTE)
+        );
+        assert!(!twice.messages[2].content.contains(EARLIER_IMAGES_NOTE));
+        assert_eq!(contents(&once), contents(&twice));
+    }
+
+    /// Tool-result carriers are neither noted nor counted as earlier user
+    /// images: only an image the user sent makes a later message a follow-up.
+    #[tokio::test]
+    async fn tool_result_carriers_neither_get_nor_trigger_the_note() {
+        let temp = tempfile::tempdir().unwrap();
+        let [tool_image, user_image] =
+            ["tool.png", "user.png"].map(|name| write_png(temp.path(), name));
+        let history = vec![
+            ChatMessage::user("look this up"),
+            ChatMessage::assistant("calling"),
+            ChatMessage::user(prompt_carrier(
+                "Generated",
+                &[tool_image.display().to_string()],
+            )),
+            ChatMessage::assistant("done"),
+            ChatMessage::user("thanks"),
+            ChatMessage::assistant("ok"),
+            ChatMessage::user(format!("[IMAGE:{}] and this", user_image.display())),
+            ChatMessage::assistant("calling"),
+            ChatMessage::user(prompt_carrier("tool output", &[])),
+        ];
+
+        let prepared = prepare_messages_for_provider(&history, &MultimodalConfig::default())
+            .await
+            .unwrap();
+
+        assert_eq!(prepared.messages[4].content, "thanks");
+        assert!(!prepared.messages[8].content.contains(EARLIER_IMAGES_NOTE));
+    }
+
+    /// Quoting the could-not-load wording mid-sentence is still a text-only
+    /// follow-up; only the note as preparation writes it marks a failed image.
+    #[tokio::test]
+    async fn quoting_the_could_not_load_wording_does_not_suppress_the_note() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut history = image_turn_history(temp.path());
+        let question = format!("why did it say 2 {SKIPPED_IMAGE_NOTE_TAIL}?");
+        history.push(ChatMessage::user(question.clone()));
+
+        let prepared = prepare_messages_for_provider(&history, &MultimodalConfig::default())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            prepared.messages[3].content,
+            format!("{question}\n\n{EARLIER_IMAGES_NOTE}")
+        );
+    }
+
+    /// Providers prepare messages the runtime already prepared, so a second
+    /// pass must leave the request unchanged: no repeated note, and no note on
+    /// a message whose image the first pass removed.
+    #[tokio::test]
+    async fn preparing_prepared_messages_again_changes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let [a, b, c] = ["a.png", "b.png", "c.png"].map(|name| write_png(temp.path(), name));
+        let history = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user(format!("[IMAGE:{}]", a.display())),
+            ChatMessage::assistant("one"),
+            ChatMessage::user(format!("[IMAGE:{}]\ncaption", b.display())),
+            ChatMessage::assistant("two"),
+            ChatMessage::user(format!("[IMAGE:{}]", c.display())),
+            ChatMessage::assistant("three"),
+            ChatMessage::user("and this one?"),
+        ];
+        let config = MultimodalConfig {
+            max_images: 2,
+            ..Default::default()
+        };
+
+        let once = prepare_messages_for_provider(&history, &config)
+            .await
+            .unwrap();
+        let twice = prepare_messages_for_provider(&once.messages, &config)
+            .await
+            .unwrap();
+
+        assert_eq!(contents(&once), contents(&twice));
+        assert_eq!(once.messages[1].content, IMAGE_REMOVED_PLACEHOLDER);
+        assert_eq!(once.messages[3].content, "caption");
+        assert_eq!(
+            once.messages[7].content,
+            format!("and this one?\n\n{EARLIER_IMAGES_NOTE}")
+        );
+    }
+
+    /// A message whose image failed to load keeps only text and the
+    /// could-not-load note; a second pass must not mistake it for a text-only
+    /// follow-up.
+    #[tokio::test]
+    async fn a_failed_image_after_an_earlier_one_is_not_noted_on_a_second_pass() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = write_png(temp.path(), "photo.png");
+        let missing = temp.path().join("missing.png");
+        let history = vec![
+            ChatMessage::user(format!("[IMAGE:{}]", path.display())),
+            ChatMessage::assistant("one"),
+            ChatMessage::user(format!("[IMAGE:{}]\ncaption", missing.display())),
+            ChatMessage::assistant("two"),
+            ChatMessage::user("and this one?"),
+        ];
+        let config = MultimodalConfig::default();
+
+        let once = prepare_messages_for_provider(&history, &config)
+            .await
+            .unwrap();
+        let twice = prepare_messages_for_provider(&once.messages, &config)
+            .await
+            .unwrap();
+
+        assert!(once.messages[2].content.contains(SKIPPED_IMAGE_NOTE_TAIL));
+        assert!(!once.messages[2].content.contains(EARLIER_IMAGES_NOTE));
+        assert_eq!(contents(&once), contents(&twice));
+    }
+
+    /// Prose that merely contains the marker prefix is not an earlier image. A
+    /// later real image keeps preparation off the no-image fast path, so the
+    /// text-only message in between is actually checked.
+    #[tokio::test]
+    async fn prose_that_only_contains_the_marker_prefix_is_not_an_earlier_image() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = write_png(temp.path(), "photo.png");
+        let history = vec![
+            ChatMessage::user("attach files with [IMAGE:<path>] markers"),
+            ChatMessage::assistant("noted"),
+            ChatMessage::user("thanks"),
+            ChatMessage::assistant("sure"),
+            ChatMessage::user(format!("[IMAGE:{}] look", path.display())),
+        ];
+
+        let prepared = prepare_messages_for_provider(&history, &MultimodalConfig::default())
+            .await
+            .unwrap();
+
+        assert_eq!(prepared.messages[2].content, "thanks");
+        assert!(prepared.messages[4].content.contains("data:image"));
     }
 }

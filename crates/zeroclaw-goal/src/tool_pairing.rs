@@ -282,6 +282,16 @@ mod tests {
 
     #[async_trait::async_trait]
     impl GoalTaskRegistry for SettlementRegistry {
+        async fn begin_operation_dispatch(
+            &self,
+            _: &str,
+            _: &str,
+            _: i64,
+            _: &str,
+        ) -> Result<Option<crate::task::GoalDispatchStart>> {
+            panic!("unexpected model operation dispatch")
+        }
+
         async fn latest_active_goal_for_agent(&self, _: &str) -> Result<Option<TaskRecord>> {
             panic!("unexpected registry lookup")
         }
