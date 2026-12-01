@@ -686,14 +686,21 @@ pub(crate) fn record_tool_event(event: LogEvent, payload: ToolLogPayload) {
     // Full capture is unbounded. Build both alternatives outside the common
     // producer lock, including the broadcast copy; never clone, serialize or
     // drop a superseded payload while another producer is waiting for admission.
-    let captured = payload.0.and_then(|prepared| {
-        let mut rich = event.clone();
-        rich.attributes
-            .as_object_mut()?
-            .extend(prepared.fields.clone());
-        let disk = serialize_event(&rich)?;
-        Some((prepared.writer.clone(), rich, disk.clone(), disk))
-    });
+    // Reject a stale capture before copying its fields. This is only a fast path;
+    // admission below still fences a reload during preparation.
+    let captured = payload
+        .0
+        .filter(|prepared| {
+            current_state().is_some_and(|state| prepared.writer.ptr_eq(&Arc::downgrade(&state)))
+        })
+        .and_then(|prepared| {
+            let mut rich = event.clone();
+            rich.attributes
+                .as_object_mut()?
+                .extend(prepared.fields.clone());
+            let disk = serialize_event(&rich)?;
+            Some((prepared.writer.clone(), rich, disk.clone(), disk))
+        });
     let metadata_frame = metadata.clone();
     let (chosen, frame, observer, exporter, hook) = {
         let mut handoff = handoff_buffer().lock();
