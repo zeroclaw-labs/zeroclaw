@@ -357,7 +357,11 @@ impl GoalExecutionRestartGate {
         if self.closed.load(Ordering::Acquire) {
             bail!("Goal execution is quiescing for daemon restart");
         }
-        let guard = Arc::clone(&self.barrier).read_owned().await;
+        // Never wait for the restart writer while a caller may hold a
+        // session lease needed by an earlier admission.
+        let guard = Arc::clone(&self.barrier)
+            .try_read_owned()
+            .map_err(|_| anyhow::anyhow!("Goal execution is quiescing for daemon restart"))?;
         if self.closed.load(Ordering::Acquire) {
             drop(guard);
             bail!("Goal execution is quiescing for daemon restart");
