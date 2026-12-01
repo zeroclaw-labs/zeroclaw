@@ -204,6 +204,10 @@ transcript and `/goal status` remain available. Over WSS, the client that alread
 owns the session can resume it while its Goal runs; the resume is checked
 against the same current credentials, policy, ownership, environment and
 channel rules, and approvals move to it between turns.
+This approval route is independent of Goal stream ownership: an authorized
+older client that resumes the same session can receive approval requests even
+though it cannot receive the Goal stream. An older client without form
+capability may not be able to handle form-based user input.
 
 During initialization a native client can send
 `"clientCapabilities": {"replyOccurrence": {}}`. This opts in only that
