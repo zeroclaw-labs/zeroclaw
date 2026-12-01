@@ -1054,7 +1054,10 @@ pub(crate) async fn assert_answer_append_failure(
     );
     assert_eq!(
         ordinary_errors,
-        ["turn failed: Agent turn failed: persist ZeroCode Goal resume response"],
+        [concat!(
+            "turn failed: Agent turn failed: persist ZeroCode Goal resume response: ",
+            "fixture resume persistence unavailable"
+        )],
         "the original persistence error must precede the Goal notice exactly once"
     );
 }
