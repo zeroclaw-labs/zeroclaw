@@ -46416,17 +46416,18 @@ mod tests {
             let closed = error
                 .downcast_ref::<zeroclaw_goal::control::GoalDeferredClosed>()
                 .unwrap();
-            assert!(matches!(closed.response(), GoalResponse::AlreadyPaused(_)));
+            assert_eq!(closed.response(), &GoalResponse::Stale);
             let frame: Value = serde_json::from_str(&receiver.try_recv().unwrap()).unwrap();
-            assert_eq!(
-                frame["params"]["lifecycle"]["session_id"],
-                GoalAdmissionFixture::SESSION
-            );
-            assert_eq!(
-                frame["params"]["lifecycle"]["response"],
-                serde_json::to_value(crate::rpc::types::goal_response_wire(closed.response()))
-                    .unwrap()
-            );
+            assert_eq!(frame["method"], "session/goal_update");
+            let update: SessionGoalUpdate =
+                serde_json::from_value(frame["params"].clone()).unwrap();
+            assert!(matches!(
+                update,
+                SessionGoalUpdate::Lifecycle {
+                    session_id,
+                    response: crate::rpc::types::GoalResponseWire::Stale,
+                } if session_id == GoalAdmissionFixture::SESSION
+            ));
             assert!(
                 receiver.try_recv().is_err(),
                 "closed control publishes once"
