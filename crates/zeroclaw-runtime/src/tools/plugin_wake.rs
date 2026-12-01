@@ -4142,17 +4142,19 @@ mod tests {
         let mut updated = authority.live_handle().read().clone();
         updated.cost.enabled = true;
         updated.cost.track_per_agent = true;
-        updated
+        let zeroclaw_config::provider_registry::ModelDefinition::Chat(model) = updated
             .providers
             .models
-            .ollama
-            .get_mut("default")
+            .canonical_model_mut(&"ollama.default".into())
             .expect("ollama default")
-            .base
-            .pricing = HashMap::from([
-            ("mock-model.input".to_string(), 6.0),
-            ("mock-model.output".to_string(), 30.0),
-        ]);
+        else {
+            panic!("ollama chat model");
+        };
+        model.metadata.pricing = Some(zeroclaw_config::schema::ModelCostRates {
+            input_per_mtok: Some(6.0),
+            output_per_mtok: Some(30.0),
+            ..Default::default()
+        });
         authority.publish_for_test(updated.clone());
 
         release.notify_one();
