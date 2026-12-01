@@ -2542,8 +2542,8 @@ mod accept_error_tests {
     }
 
     #[tokio::test]
-    async fn goal_ack_failure_delete_withdraws_notice_wss() {
-        exercise_failed_predecessor_wss(Some(AckFailureCase::Delete), None).await;
+    async fn goal_ack_failure_delete_retries_after_notice_wss() {
+        exercise_failed_predecessor_wss(Some(AckFailureCase::DeleteAfterNotice), None).await;
     }
 
     #[tokio::test]
@@ -2680,7 +2680,7 @@ mod accept_error_tests {
             tui_id: Some(OWNER.into()),
             tui_sig: Some(ctx.tui_registry.sign(OWNER).unwrap()),
             env: Default::default(),
-            client_capabilities: None,
+            client_capabilities: Some(serde_json::json!({ "goalStreamOwnership": {} })),
             auth_token: Some("synthetic-fixture-token".into()),
             auth_provider: None,
         };
@@ -2938,7 +2938,7 @@ mod accept_error_tests {
             tui_id: Some(OWNER.into()),
             tui_sig: Some(ctx.tui_registry.sign(OWNER).unwrap()),
             env: Default::default(),
-            client_capabilities: None,
+            client_capabilities: Some(serde_json::json!({ "goalStreamOwnership": {} })),
             auth_token: Some("synthetic-fixture-token".into()),
             auth_provider: None,
         };
@@ -3170,7 +3170,7 @@ mod accept_error_tests {
                 tui_id: Some(OWNER.into()),
                 tui_sig: Some(ctx.tui_registry.sign(OWNER).unwrap()),
                 env: Default::default(),
-                client_capabilities: None,
+                client_capabilities: Some(serde_json::json!({ "goalStreamOwnership": {} })),
                 auth_token: Some("synthetic-fixture-token".into()),
                 auth_provider: None,
             };

@@ -20128,8 +20128,8 @@ pub(crate) mod connection_test_support {
     pub(crate) enum AckFailureCase {
         /// Publication waits behind ordinary work without retaining authority.
         Delivery,
-        /// Disposal withdraws publication before removing the session.
-        Delete,
+        /// Deletion must wait for the live failure notice before retrying.
+        DeleteAfterNotice,
     }
 
     /// A notification has no acknowledgement to deliver. Its predecessor must
@@ -20211,7 +20211,7 @@ pub(crate) mod connection_test_support {
         })
         .await
         .expect("notification must fence the held parent before release");
-        if matches!(case, AckFailureCase::Delete) {
+        if matches!(case, AckFailureCase::DeleteAfterNotice) {
             send(serde_json::json!({
                 "jsonrpc": "2.0", "method": "session/delete", "id": 41,
                 "params": {"session_id": session_id},
@@ -20226,18 +20226,51 @@ pub(crate) mod connection_test_support {
             .expect("delete must reserve FIFO while the parent is held");
             parent.turn.release.notify_one();
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let (mut busy, mut notice, mut retried) = (false, false, false);
+                let (mut host_errors, mut parked_errors) = (0, 0);
                 loop {
                     let frame = receive().await;
-                    assert!(frame["error"].is_null(), "{frame}");
-                    assert_ne!(frame["method"], "session/goal_update", "{frame}");
+                    if frame["id"] == 41 {
+                        assert!(!busy);
+                        assert_eq!(frame["error"]["code"], zeroclaw_api::jsonrpc::error_codes::SESSION_BUSY, "{frame}");
+                        busy = true;
+                    } else {
+                        assert!(frame["error"].is_null(), "{frame}");
+                    }
                     if frame["params"]["type"] == "turn_complete"
                         && frame["params"]["outcome"] == "failed"
                     {
-                        assert_provider_error_host_original(
-                            frame["params"]["content"].as_str().unwrap(),
-                        );
+                        assert!(!notice, "original error must precede the notice");
+                        let content = frame["params"]["content"].as_str().unwrap();
+                        if content.contains("Goal failure lost its execution fence") {
+                            assert!(content.contains("scripted failed predecessor"));
+                            parked_errors += 1;
+                        } else {
+                            assert_provider_error_host_original(content);
+                            host_errors += 1;
+                        }
                     }
-                    if frame["id"] == 41 {
+                    if frame["method"] == "session/goal_update" {
+                        assert!(!notice);
+                        let update: SessionGoalUpdate = serde_json::from_value(frame["params"].clone()).unwrap();
+                        assert!(matches!(update, SessionGoalUpdate::Failed {
+                            session_id: ref id, reason: GoalFailureReasonWire::OperationOutcomeUnknown,
+                        } if id == session_id), "{update:?}");
+                        assert_eq!((host_errors, parked_errors), (1, 1));
+                        notice = true;
+                    }
+                    if busy && notice && !retried {
+                        assert!(ctx.sessions.get_agent(session_id).await.is_some());
+                        let failed = registry.current_goal_for_session(&key).await.unwrap().unwrap();
+                        assert_eq!(failed.status, zeroclaw_api::task::TaskStatus::Failed);
+                        send(serde_json::json!({
+                            "jsonrpc": "2.0", "method": "session/delete", "id": 44,
+                            "params": {"session_id": session_id},
+                        })).await;
+                        retried = true;
+                    }
+                    if frame["id"] == 44 {
+                        assert!(retried);
                         let result: crate::rpc::types::SessionDeleteResult =
                             serde_json::from_value(frame["result"].clone()).unwrap();
                         assert_eq!(result.session_id, session_id);
@@ -20247,7 +20280,7 @@ pub(crate) mod connection_test_support {
                 }
             })
             .await
-            .expect("delete must complete after the held parent settles");
+            .expect("delete must report busy and the authorized retry must succeed after the notice");
             assert!(ctx.sessions.get_agent(session_id).await.is_none());
             assert!(ctx.goal_runtime.supervisor(session_id).await.is_none());
             assert!(
@@ -20257,8 +20290,8 @@ pub(crate) mod connection_test_support {
                     .unwrap()
                     .is_none()
             );
-            // A later response also drains preceding outbound frames: no Goal
-            // publication may have escaped disposal into the removed session.
+            // The status reply drains preceding frames; disposal must not
+            // replay the already delivered originals or the failure notice.
             send(request("/goal status", 42)).await;
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 loop {
