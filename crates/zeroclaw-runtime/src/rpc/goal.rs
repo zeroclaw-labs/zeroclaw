@@ -1674,6 +1674,15 @@ impl RpcGoalRuntime {
         driver: Arc<ZeroCodeGoalSessionDriver>,
         command: GoalCommand,
     ) -> Result<RpcGoalCommandSubmission> {
+        let is_help = matches!(&command, GoalCommand::Help);
+        if is_help {
+            // Like Matrix, grammar-only Help requires an available plane,
+            // without opening its store or binding an execution worker.
+            ensure!(
+                driver.control_plane.is_some(),
+                "Goal control plane is unavailable"
+            );
+        }
         let config = context.config.read().clone();
         let issuer = GoalCommandIssuer {
             authorization: Arc::clone(&driver.authorization),
@@ -1686,7 +1695,7 @@ impl RpcGoalRuntime {
                 post_response: None,
             });
         }
-        if matches!(command, GoalCommand::Help) {
+        if is_help {
             return Ok(RpcGoalCommandSubmission {
                 response: GoalResponse::Help,
                 issuer,
@@ -1858,7 +1867,6 @@ mod tests {
     use std::sync::Arc;
 
     use tokio::sync::mpsc;
-    use zeroclaw_api::jsonrpc::RpcOutbound;
     use zeroclaw_config::schema::Config;
     use zeroclaw_infra::session_queue::SessionActorQueue;
 
@@ -1893,22 +1901,24 @@ mod tests {
         let (outbound_tx, _outbound_rx) = mpsc::channel(1);
         let dispatcher = super::super::dispatch::RpcDispatcher::new(
             Arc::clone(&context),
-            outbound_tx.clone(),
+            outbound_tx,
             "goal-help-test".to_owned(),
         );
         let driver = Arc::new(ZeroCodeGoalSessionDriver {
             context: Arc::clone(&context),
+            control_plane: None,
             authorization: Arc::new(super::super::dispatch::GoalSessionAuthorization::new(
                 dispatcher,
                 super::super::dispatch::GoalCommandPurpose::Control,
                 "disabled-goal-help".to_owned(),
                 None,
             )),
-            outbound: Arc::new(RpcOutbound::new(outbound_tx)),
-            connection_activity: None,
+            connection_activity: std::sync::Mutex::new(None),
+            launch_attach_reached: AtomicBool::new(false),
             session_key: GoalSessionKey::zero_code("disabled-goal-help").unwrap(),
             agent_alias: "test-agent".to_owned(),
             session_generation: 0,
+            recipient: Arc::default(),
             tui_id: "test-tui".to_owned(),
             command_lock: Arc::new(Mutex::new(())),
             recall_query: "/goal help".to_owned(),
@@ -1924,26 +1934,31 @@ mod tests {
         assert_eq!(error.to_string(), "Goal control plane is unavailable");
     }
 
-    fn policy_help_driver(context: &Arc<RpcContext>) -> Arc<ZeroCodeGoalSessionDriver> {
+    fn policy_help_driver(
+        context: &Arc<RpcContext>,
+        runtime: &RpcGoalRuntime,
+    ) -> Arc<ZeroCodeGoalSessionDriver> {
         let (outbound_tx, _outbound_rx) = mpsc::channel(1);
         let dispatcher = super::super::dispatch::RpcDispatcher::new(
             Arc::clone(context),
-            outbound_tx.clone(),
+            outbound_tx,
             "goal-help-policy-test".to_owned(),
         );
         Arc::new(ZeroCodeGoalSessionDriver {
             context: Arc::clone(context),
+            control_plane: runtime.current_control_plane(),
             authorization: Arc::new(super::super::dispatch::GoalSessionAuthorization::new(
                 dispatcher,
                 super::super::dispatch::GoalCommandPurpose::Control,
                 "goal-help-policy".to_owned(),
                 None,
             )),
-            outbound: Arc::new(RpcOutbound::new(outbound_tx)),
-            connection_activity: None,
+            connection_activity: std::sync::Mutex::new(None),
+            launch_attach_reached: AtomicBool::new(false),
             session_key: GoalSessionKey::zero_code("goal-help-policy").unwrap(),
             agent_alias: "test-agent".to_owned(),
             session_generation: 0,
+            recipient: Arc::default(),
             tui_id: "test-tui".to_owned(),
             command_lock: Arc::new(Mutex::new(())),
             recall_query: "/goal help".to_owned(),
@@ -1965,7 +1980,7 @@ mod tests {
                 Arc::new(SessionActorQueue::new(1, 1, 1)),
             ));
             let context = RpcContext::minimal(config, sessions);
-            let driver = policy_help_driver(&context);
+            let driver = policy_help_driver(&context, &runtime);
 
             let response = runtime
                 .submit(context, driver, GoalCommand::Help)

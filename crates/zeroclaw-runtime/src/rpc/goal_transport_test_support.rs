@@ -16,13 +16,17 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::method};
 use zeroclaw_api::{model_provider::ChatMessage, task::TaskStatus};
 use zeroclaw_config::schema::{AliasedAgentConfig, Config};
-use zeroclaw_goal::{GoalAccountingState, GoalPauseReason, control::GoalResponse};
+use zeroclaw_goal::GoalPauseReason;
 use zeroclaw_infra::{session_backend::SessionBackend, session_sqlite::SqliteSessionBackend};
 
 use super::{
     context::RpcContext,
     session::{RpcSession, SessionStore},
-    types::{ChatMode, SessionGoalResult, SessionGoalUpdate, SessionUpdateEvent},
+    types::{
+        ChatMode, GoalAccountingStateWire, GoalFailureReasonWire, GoalPauseReasonWire,
+        GoalQueuedControlWire, GoalResponseWire as GoalResponse, GoalTaskStatusWire,
+        SessionGoalResult, SessionGoalUpdate, SessionUpdateEvent,
+    },
 };
 
 pub(crate) const SESSION_ID: &str = "goal-active-transport";
@@ -989,10 +993,7 @@ pub(crate) async fn assert_answer_append_failure(
                     panic!("only the failure notice may follow resume: {update:?}");
                 };
                 assert_eq!(session_id, SESSION_ID);
-                assert_eq!(
-                    reason,
-                    zeroclaw_goal::control::GoalFailureReason::ExecutorFailed
-                );
+                assert_eq!(reason, GoalFailureReasonWire::ExecutorFailed);
                 break;
             }
             other => panic!("unexpected resume-failure frame: {other:?}: {frame}"),
@@ -1046,6 +1047,8 @@ pub(crate) async fn assert_prefix_projection_failure(
     transport: &mut GoalTestTransport,
     remote: bool,
 ) {
+    use zeroclaw_goal::control::{GoalParentTurn, GoalParentTurnKind, goal_parent_turn_input};
+
     let signature = fixture.context.tui_registry.sign(TUI_ID).unwrap();
     transport.send("initialize", json!({"protocol_version":1,"tui_id":TUI_ID,"tui_sig":signature,"auth_token":remote.then_some("zc_goal_test")}), 1).await;
     let initialized = transport.receive().await;
@@ -1059,7 +1062,7 @@ pub(crate) async fn assert_prefix_projection_failure(
         .await
         .unwrap();
     let original = {
-        let mut agent = agent.lock().await;
+        let mut agent = Arc::clone(&agent).lock_owned().await;
         agent.set_multimodal_config(zeroclaw_config::schema::MultimodalConfig {
             vision_model_provider: Some("unknown-fixture-provider".into()),
             ..Default::default()
@@ -1067,7 +1070,14 @@ pub(crate) async fn assert_prefix_projection_failure(
         let message = ChatMessage::user("inspect [IMAGE:data:image/png;base64,fixture]");
         fixture.backend.append(&key.durable_id(), &message).unwrap();
         agent.seed_history(&[message]);
-        agent.isolated_canonical_prefix().await.unwrap_err()
+        let input = goal_parent_turn_input(&GoalParentTurn {
+            kind: GoalParentTurnKind::Start,
+            objective: OBJECTIVE.into(),
+            working_history: Vec::new(),
+        });
+        let mut prepared = crate::agent::agent::PreparedIsolatedTurn::new(agent, input)
+            .expect("prepare the same Goal start input sent below");
+        prepared.canonical_prefix().await.unwrap_err()
     };
     assert!(
         original
@@ -1151,10 +1161,7 @@ pub(crate) async fn assert_prefix_projection_failure(
                     panic!("expected projection failure notice: {update:?}");
                 };
                 assert_eq!(session_id, SESSION_ID);
-                assert_eq!(
-                    reason,
-                    zeroclaw_goal::control::GoalFailureReason::ExecutorFailed
-                );
+                assert_eq!(reason, GoalFailureReasonWire::ExecutorFailed);
                 events.push("failure_notice");
             }
             other => panic!("unexpected projection-failure frame: {other:?}: {frame}"),
@@ -1428,8 +1435,8 @@ async fn assert_admitted_goal_refusal(
     assert_eq!(acknowledged["id"], 2);
     let result: SessionGoalResult = serde_json::from_value(acknowledged["result"].clone()).unwrap();
     let expected_intent = match scenario {
-        GoalRefusalScenario::Start => zeroclaw_goal::control::GoalQueuedControl::Start,
-        GoalRefusalScenario::AnsweredResume => zeroclaw_goal::control::GoalQueuedControl::Resume,
+        GoalRefusalScenario::Start => GoalQueuedControlWire::Start,
+        GoalRefusalScenario::AnsweredResume => GoalQueuedControlWire::Resume,
     };
     assert_eq!(result.response, GoalResponse::Queued(expected_intent));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1532,13 +1539,12 @@ async fn assert_admitted_goal_refusal(
     assert_eq!(session_id, SESSION_ID);
     let (expected_reason, terminal_reason) = match scenario {
         GoalRefusalScenario::Start => (
-            zeroclaw_goal::control::GoalFailureReason::AgentOperationFailed,
+            GoalFailureReasonWire::AgentOperationFailed,
             "parent_operation_failed",
         ),
-        GoalRefusalScenario::AnsweredResume => (
-            zeroclaw_goal::control::GoalFailureReason::ExecutorFailed,
-            "executor_failed",
-        ),
+        GoalRefusalScenario::AnsweredResume => {
+            (GoalFailureReasonWire::ExecutorFailed, "executor_failed")
+        }
     };
     assert_eq!(reason, expected_reason);
     let task = registry
@@ -1587,7 +1593,10 @@ pub(crate) enum GoalTestTransport {
 }
 
 impl GoalTestTransport {
-    async fn send(&mut self, method: &str, params: Value, id: u64) {
+    async fn send(&mut self, method: &str, mut params: Value, id: u64) {
+        if method == "initialize" {
+            params["clientCapabilities"]["goalStreamOwnership"] = json!({});
+        }
         let request = json!({"jsonrpc":"2.0","method":method,"params":params,"id":id}).to_string();
         match self {
             #[cfg(unix)]
@@ -1688,6 +1697,7 @@ pub(crate) async fn assert_active_goal_scenario_with_objective(
             .await;
     }
     let mut task_id = None;
+    let mut paused_epoch = None;
     let mut turns = vec![(
         format!("/goal start --unlimited {objective}"),
         QUESTION,
@@ -1716,8 +1726,31 @@ pub(crate) async fn assert_active_goal_scenario_with_objective(
         let projection = match result.response {
             GoalResponse::Started(projection) if turn_index == 0 => projection,
             GoalResponse::Resumed(projection) if turn_index > 0 => projection,
+            GoalResponse::Queued(GoalQueuedControlWire::Resume) if turn_index > 0 => {
+                // The prior worker can still own the turn after publishing its
+                // pause. The queued acknowledgement is not execution admission.
+                let frame = transport.receive().await;
+                assert!(frame["id"].is_null(), "{frame}");
+                assert!(frame["error"].is_null(), "{frame}");
+                assert_eq!(frame["method"], "session/goal_update", "{frame}");
+                let update: SessionGoalUpdate =
+                    serde_json::from_value(frame["params"].clone()).unwrap();
+                let SessionGoalUpdate::Lifecycle {
+                    session_id,
+                    response: GoalResponse::Resumed(projection),
+                } = update
+                else {
+                    panic!("expected queued resume admission before output: {update:?}");
+                };
+                assert_eq!(session_id, SESSION_ID);
+                projection
+            }
             other => panic!("unexpected Goal admission: {other:?}"),
         };
+        assert_eq!(projection.status, GoalTaskStatusWire::Running);
+        if let Some(epoch) = paused_epoch {
+            assert_eq!(projection.execution_epoch, epoch + 1);
+        }
         if let Some(task_id) = task_id.as_ref() {
             assert_eq!(&projection.task_id, task_id);
         } else {
@@ -1777,10 +1810,15 @@ pub(crate) async fn assert_active_goal_scenario_with_objective(
             let GoalResponse::Status(paused) = result.response else {
                 panic!("blocked Goal must remain queryable: {result:?}")
             };
-            assert_eq!(paused.status, TaskStatus::Paused);
-            assert_eq!(paused.pause_reason, Some(GoalPauseReason::NeedsUserInput));
-            assert_eq!(paused.accounting_state, GoalAccountingState::Complete);
+            assert_eq!(paused.status, GoalTaskStatusWire::Paused);
+            assert_eq!(
+                paused.pause_reason,
+                Some(GoalPauseReasonWire::NeedsUserInput)
+            );
+            assert_eq!(paused.accounting_state, GoalAccountingStateWire::Complete);
             assert!(paused.resumable);
+            assert_eq!(Some(&paused.task_id), task_id.as_ref());
+            paused_epoch = Some(paused.execution_epoch);
             assert_eq!(
                 paused.usage_totals.unwrap().total_tokens,
                 24 * (turn_index as u64 + 1)
@@ -1809,9 +1847,12 @@ pub(crate) async fn assert_active_goal_scenario_with_objective(
     let GoalResponse::Terminal(projection) = result.response else {
         panic!("completion must be terminal: {result:?}")
     };
-    assert_eq!(projection.status, TaskStatus::Completed);
+    assert_eq!(projection.status, GoalTaskStatusWire::Completed);
     assert_eq!(projection.task_id, task_id.unwrap());
-    assert_eq!(projection.accounting_state, GoalAccountingState::Complete);
+    assert_eq!(
+        projection.accounting_state,
+        GoalAccountingStateWire::Complete
+    );
     let expected_tokens = if scenario == ResumeScenario::PlainThenAnswered {
         72
     } else {
