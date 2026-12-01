@@ -220,8 +220,7 @@ pub struct WebSearchTool {
     /// ModelProvider selector as configured by user. Routed via model_provider aliases at runtime.
     model_provider: String,
     codex_budget: Option<Arc<SecurityPolicy>>,
-    codex_model: Option<String>,
-    codex_auth_profile: Option<String>,
+    codex_config: Option<CodexConfig>,
     /// Boot-time key snapshot (may be `None` if not yet configured at startup).
     boot_brave_api_key: Option<String>,
     /// Boot-time Tavily key snapshot.
@@ -260,6 +259,14 @@ pub struct WebSearchTool {
     firecrawl_api_key_override: Option<Option<String>>,
 }
 
+enum CodexConfig {
+    Live(zeroclaw_config::live::LiveConfigHandle),
+    Fixed {
+        model: Option<String>,
+        profile: Option<String>,
+    },
+}
+
 impl WebSearchTool {
     pub fn new(
         model_provider: String,
@@ -271,8 +278,7 @@ impl WebSearchTool {
         Self {
             model_provider: model_provider.trim().to_lowercase(),
             codex_budget: None,
-            codex_model: None,
-            codex_auth_profile: None,
+            codex_config: None,
             boot_brave_api_key: brave_api_key,
             boot_tavily_api_key: None,
             boot_jina_api_key: jina_api_key,
@@ -345,8 +351,7 @@ impl WebSearchTool {
         Self {
             model_provider: model_provider.trim().to_lowercase(),
             codex_budget: None,
-            codex_model: None,
-            codex_auth_profile: None,
+            codex_config: None,
             boot_brave_api_key: brave_api_key,
             boot_tavily_api_key: tavily_api_key,
             boot_jina_api_key: jina_api_key,
@@ -417,10 +422,49 @@ impl WebSearchTool {
         self
     }
 
-    pub fn with_codex_config(mut self, config: &zeroclaw_config::schema::WebSearchConfig) -> Self {
-        self.codex_model = config.codex_model.clone();
-        self.codex_auth_profile = config.codex_auth_profile.clone();
+    pub fn with_codex_config(
+        mut self,
+        config: &zeroclaw_config::schema::WebSearchConfig,
+        live: Option<zeroclaw_config::live::LiveConfigHandle>,
+    ) -> Self {
+        if resolve_web_search_provider(&self.model_provider).route == WebSearchProviderRoute::Codex
+        {
+            // Resolve relative config paths just once at registration, like loading the config.
+            // An absent path or unavailable cwd must never fall back to the default store.
+            if !self.config_path.as_os_str().is_empty() {
+                self.config_path = std::path::absolute(&self.config_path).unwrap_or_default();
+            }
+            self.codex_config = Some(match live {
+                Some(handle) => CodexConfig::Live(handle),
+                None => CodexConfig::Fixed {
+                    model: config.codex_model.clone(),
+                    profile: config.codex_auth_profile.clone(),
+                },
+            });
+        }
         self
+    }
+
+    fn codex_selection(&self) -> anyhow::Result<(Option<String>, Option<String>)> {
+        match &self.codex_config {
+            Some(CodexConfig::Live(handle)) => {
+                let current = handle.read();
+                let config = &current.web_search;
+                anyhow::ensure!(
+                    config.enabled
+                        && resolve_web_search_provider(&config.search_provider).route
+                            == WebSearchProviderRoute::Codex,
+                    "{}",
+                    get_required_tool_string("tool-web-search-tool-error-codex-revoked")
+                );
+                Ok((
+                    config.codex_model.clone(),
+                    config.codex_auth_profile.clone(),
+                ))
+            }
+            Some(CodexConfig::Fixed { model, profile }) => Ok((model.clone(), profile.clone())),
+            None => Ok((None, None)),
+        }
     }
 
     /// All backends use the caller's action budget. Only subscription search commits
@@ -435,28 +479,34 @@ impl WebSearchTool {
         }
     }
 
-    async fn search_codex(&self, query: &str) -> anyhow::Result<String> {
+    async fn search_codex(&self, query: &str) -> anyhow::Result<ToolResult> {
         use zeroclaw_providers::{
             ModelProviderRuntimeOptions, openai_codex::OpenAiCodexModelProvider,
         };
-        let model = self
-            .codex_model
+        let (model, profile) = self.codex_selection()?;
+        let model = model
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty())
-            .ok_or_else(|| anyhow::Error::msg("Codex search requires [web_search] codex_model"))?;
-        let profile = self
-            .codex_auth_profile
+            .ok_or_else(|| {
+                anyhow::Error::msg(get_required_tool_string(
+                    "tool-web-search-tool-error-codex-model",
+                ))
+            })?;
+        let profile = profile
             .as_deref()
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .ok_or_else(|| {
-                anyhow::Error::msg("Codex search requires [web_search] codex_auth_profile")
+                anyhow::Error::msg(get_required_tool_string(
+                    "tool-web-search-tool-error-codex-profile",
+                ))
             })?;
-        let dir = self
-            .config_path
-            .parent()
-            .ok_or_else(|| anyhow::Error::msg("Codex search requires the configured auth store"))?;
+        let dir = self.config_path.parent().ok_or_else(|| {
+            anyhow::Error::msg(get_required_tool_string(
+                "tool-web-search-tool-error-codex-store",
+            ))
+        })?;
         let options = ModelProviderRuntimeOptions {
             auth_profile_override: Some(profile.to_owned()),
             zeroclaw_dir: Some(dir.to_owned()),
@@ -464,13 +514,16 @@ impl WebSearchTool {
             ..Default::default()
         };
         let provider = OpenAiCodexModelProvider::new("web_search", &options, None)?;
-        let budget = self
-            .codex_budget
-            .as_ref()
-            .ok_or_else(|| anyhow::Error::msg("Codex search requires an action budget"))?;
-        let reservation = budget.reserve_action().ok_or_else(|| {
-            anyhow::Error::msg("Rate limit exceeded: too many actions in the last hour")
+        let budget = self.codex_budget.as_ref().ok_or_else(|| {
+            anyhow::Error::msg(get_required_tool_string(
+                "tool-web-search-tool-error-codex-budget",
+            ))
         })?;
+        let Some(reservation) = budget.reserve_action() else {
+            return Ok(ToolResult::err(get_required_tool_string(
+                "tool-web-search-tool-error-codex-rate-limited",
+            )));
+        };
         let result = provider
             .search_web(
                 model,
@@ -480,7 +533,7 @@ impl WebSearchTool {
                 || reservation.commit(),
             )
             .await?;
-        Ok(serde_json::to_string(&result)?)
+        Ok(ToolResult::ok(serde_json::to_string(&result)?))
     }
 
     /// Resolve the Brave API key, preferring the boot-time value but falling
@@ -2810,12 +2863,6 @@ impl Tool for WebSearchTool {
             anyhow::bail!("Search query cannot be empty");
         }
 
-        ::zeroclaw_log::record!(
-            INFO,
-            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
-            &format!("Searching web for: {}", query)
-        );
-
         let resolution = resolve_web_search_provider(&self.model_provider);
         if resolution.used_fallback {
             ::zeroclaw_log::record!(
@@ -2831,16 +2878,18 @@ impl Tool for WebSearchTool {
 
         let result = match resolution.route {
             WebSearchProviderRoute::DuckDuckGo => self.search_duckduckgo(query).await?,
-            WebSearchProviderRoute::Codex => self.search_codex(query).await.inspect_err(|_| {
-                // Record the failure once without exposing the query, profile, or upstream body.
-                ::zeroclaw_log::record!(
-                    WARN,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"search_provider": "codex"})),
-                    "web_search: Codex lookup failed"
-                );
-            })?,
+            WebSearchProviderRoute::Codex => {
+                return self.search_codex(query).await.inspect_err(|_| {
+                    // Record the failure once without exposing the query, profile, or upstream body.
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"search_provider": "codex"})),
+                        "web_search: Codex lookup failed"
+                    );
+                });
+            }
             WebSearchProviderRoute::Brave => self.search_brave(query).await?,
             WebSearchProviderRoute::Tavily => self.search_tavily(query).await?,
             WebSearchProviderRoute::SearXNG => self.search_searxng(query).await?,
@@ -2880,7 +2929,7 @@ mod tests {
             codex_model: Some("model".into()),
             ..Default::default()
         };
-        let tool = tool.with_codex_config(&config);
+        let tool = tool.with_codex_config(&config, None);
         assert!(
             tool.execute(q.clone())
                 .await
@@ -2889,7 +2938,7 @@ mod tests {
                 .contains("codex_auth_profile")
         );
         config.codex_auth_profile = Some("research".into());
-        let tool = tool.with_codex_config(&config);
+        let tool = tool.with_codex_config(&config, None);
         assert!(
             tool.execute(q)
                 .await
@@ -2917,15 +2966,46 @@ mod tests {
             max_actions_per_hour: 1,
             ..Default::default()
         });
-        let tool = tool.with_codex_config(&config).rate_limited(budget.clone());
+        let tool = tool.with_codex_config(&config, None);
+        assert!(tool.config_path.is_absolute());
+        let tool = tool.rate_limited(budget.clone());
         let error = tool.execute(json!({"query":"query"})).await.unwrap_err();
         assert!(error.to_string().contains("not found"), "{error}");
         budget
             .reserve_action()
             .expect("local rejection must not consume budget")
             .commit();
-        let error = tool.execute(json!({"query":"query"})).await.unwrap_err();
-        assert!(error.to_string().contains("Rate limit exceeded"), "{error}");
+        let denied = tool.execute(json!({"query":"query"})).await.unwrap();
+        assert!(!denied.success);
+        assert!(denied.error.unwrap().contains("Rate limit exceeded"));
+    }
+
+    #[test]
+    fn retained_codex_search_uses_published_selection_and_honors_revocation() {
+        use zeroclaw_config::{live::LiveConfig, schema::Config};
+        let mut config = Config::default();
+        config.web_search.search_provider = "codex".into();
+        config.web_search.enabled = true;
+        config.web_search.codex_model = Some("first".into());
+        config.web_search.codex_auth_profile = Some("one".into());
+        let live = LiveConfig::new(config.clone());
+        let tool = WebSearchTool::new("codex".into(), None, None, 1, 1)
+            .with_codex_config(&config.web_search, Some(live.handle()));
+        config.web_search.codex_model = Some("second".into());
+        config.web_search.codex_auth_profile = Some("two".into());
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        assert_eq!(
+            tool.codex_selection().unwrap(),
+            (Some("second".into()), Some("two".into()))
+        );
+        config.web_search.codex_auth_profile = None;
+        live.publish(live.next_revision().unwrap(), config.clone())
+            .unwrap();
+        assert_eq!(tool.codex_selection().unwrap().1, None);
+        config.web_search.search_provider = "searxng".into();
+        live.publish(live.next_revision().unwrap(), config).unwrap();
+        assert!(tool.codex_selection().is_err());
     }
 
     #[test]
@@ -3702,8 +3782,7 @@ mod tests {
         let tool = WebSearchTool {
             model_provider: "searxng".into(),
             codex_budget: None,
-            codex_model: None,
-            codex_auth_profile: None,
+            codex_config: None,
             boot_brave_api_key: None,
             boot_tavily_api_key: None,
             boot_jina_api_key: None,

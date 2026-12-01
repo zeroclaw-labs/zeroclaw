@@ -2742,7 +2742,7 @@ fn all_tools_with_runtime_on_thread(
                 root_config.config_path.clone(),
                 root_config.secrets.encrypt,
             )
-            .with_codex_config(&root_config.web_search)
+            .with_codex_config(&root_config.web_search, live_config.clone())
             .with_serply_api_key_override(serply_api_key_override(root_config))
             // The loader applies `ZEROCLAW_web_search__keenable_api_key` in
             // memory only. Without handing it over, the tool would reread

@@ -245,6 +245,12 @@ tool-tool-search = Fetch full schema definitions for deferred MCP tools so they 
 tool-web-fetch = Fetch a web page and return its content as clean plain text. HTML pages are automatically converted to readable text. JSON and plain text responses are returned as-is. Only GET requests; follows redirects. Security: allowlist-only domains, no local/private hosts.
 
 tool-web-search-tool = Search the web for information. Returns search results, or a cited answer and source URLs with the Codex backend. Use this to find current information, news, or research topics.
+tool-web-search-tool-error-codex-revoked = Codex search is no longer enabled
+tool-web-search-tool-error-codex-model = Codex search requires [web_search] codex_model
+tool-web-search-tool-error-codex-profile = Codex search requires [web_search] codex_auth_profile
+tool-web-search-tool-error-codex-store = Codex search requires the configured auth store
+tool-web-search-tool-error-codex-budget = Codex search requires an action budget
+tool-web-search-tool-error-codex-rate-limited = Rate limit exceeded: too many actions in the last hour
 tool-web-search-tool-error-duckduckgo-blocked = DuckDuckGo is rate-limiting this machine. Do not retry or rephrase the search; wait a few minutes, fetch known URLs directly with web_fetch, or configure SearXNG, Brave, or Tavily as the web_search provider.
 tool-web-search-tool-error-searxng-not-configured = SearXNG instance URL not configured. Set [web_search] searxng_instance_url in config.toml, or override it with the ZEROCLAW_web_search__searxng_instance_url environment variable.
 tool-web-search-tool-note-truncated-results = (further results omitted)

@@ -1310,7 +1310,10 @@ mod tests {
                 {"type":"web_search_call","status":"completed"},
                 {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Example answer","annotations":[{"type":"url_citation","url":"https://example.org/source"}]}]}
             ]}});
-            format!("data: {response}\n\n")
+            // A terminal record is sufficient: the transport deliberately never reaches EOF.
+            use futures_util::{stream, StreamExt};
+            let bytes = axum::body::Bytes::from(format!("data: {response}\n\n"));
+            axum::body::Body::from_stream(stream::iter([Ok::<_, std::convert::Infallible>(bytes)]).chain(stream::pending()))
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/responses", listener.local_addr().unwrap());
