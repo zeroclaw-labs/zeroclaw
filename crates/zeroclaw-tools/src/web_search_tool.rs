@@ -10,10 +10,11 @@ use async_trait::async_trait;
 use regex::Regex;
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use zeroclaw_api::tool::{Tool, ToolResult};
+use zeroclaw_config::policy::SecurityPolicy;
 
 // AnySearch skill protocol identifier. Keep this synchronized with the
 // upstream anysearch-ai/anysearch-skill CLIENT_HEADER value.
@@ -218,6 +219,7 @@ impl SerplyConfigParseFailure {
 pub struct WebSearchTool {
     /// ModelProvider selector as configured by user. Routed via model_provider aliases at runtime.
     model_provider: String,
+    codex_budget: Option<Arc<SecurityPolicy>>,
     codex_model: Option<String>,
     codex_auth_profile: Option<String>,
     /// Boot-time key snapshot (may be `None` if not yet configured at startup).
@@ -268,6 +270,7 @@ impl WebSearchTool {
     ) -> Self {
         Self {
             model_provider: model_provider.trim().to_lowercase(),
+            codex_budget: None,
             codex_model: None,
             codex_auth_profile: None,
             boot_brave_api_key: brave_api_key,
@@ -341,6 +344,7 @@ impl WebSearchTool {
     ) -> Self {
         Self {
             model_provider: model_provider.trim().to_lowercase(),
+            codex_budget: None,
             codex_model: None,
             codex_auth_profile: None,
             boot_brave_api_key: brave_api_key,
@@ -419,6 +423,18 @@ impl WebSearchTool {
         self
     }
 
+    /// All backends use the caller's action budget. Only subscription search commits
+    /// at dispatch rather than on a successful result; don't wrap that route twice.
+    pub fn rate_limited(mut self, security: Arc<SecurityPolicy>) -> Arc<dyn Tool> {
+        if resolve_web_search_provider(&self.model_provider).route == WebSearchProviderRoute::Codex
+        {
+            self.codex_budget = Some(security);
+            Arc::new(self)
+        } else {
+            Arc::new(crate::wrappers::RateLimitedTool::new(self, security))
+        }
+    }
+
     async fn search_codex(&self, query: &str) -> anyhow::Result<String> {
         use zeroclaw_providers::{
             ModelProviderRuntimeOptions, openai_codex::OpenAiCodexModelProvider,
@@ -440,7 +456,6 @@ impl WebSearchTool {
         let dir = self
             .config_path
             .parent()
-            .filter(|p| p.is_absolute())
             .ok_or_else(|| anyhow::Error::msg("Codex search requires the configured auth store"))?;
         let options = ModelProviderRuntimeOptions {
             auth_profile_override: Some(profile.to_owned()),
@@ -449,12 +464,20 @@ impl WebSearchTool {
             ..Default::default()
         };
         let provider = OpenAiCodexModelProvider::new("web_search", &options, None)?;
+        let budget = self
+            .codex_budget
+            .as_ref()
+            .ok_or_else(|| anyhow::Error::msg("Codex search requires an action budget"))?;
+        let reservation = budget.reserve_action().ok_or_else(|| {
+            anyhow::Error::msg("Rate limit exceeded: too many actions in the last hour")
+        })?;
         let result = provider
             .search_web(
                 model,
                 query,
                 self.max_results,
                 Duration::from_secs(self.timeout_secs),
+                || reservation.commit(),
             )
             .await?;
         Ok(serde_json::to_string(&result)?)
@@ -2876,6 +2899,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn codex_search_relative_config_and_missing_profile_leave_action_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let relative = std::path::Path::new(".")
+            .join("synthetic-missing-store")
+            .join("config.toml");
+        let mut tool = WebSearchTool::new("codex".into(), None, None, 1, 1);
+        tool.config_path = relative;
+        let config = zeroclaw_config::schema::WebSearchConfig {
+            codex_model: Some("test-model".into()),
+            codex_auth_profile: Some("synthetic-missing".into()),
+            ..Default::default()
+        };
+        let budget = Arc::new(SecurityPolicy {
+            workspace_dir: dir.path().into(),
+            max_actions_per_hour: 1,
+            ..Default::default()
+        });
+        let tool = tool.with_codex_config(&config).rate_limited(budget.clone());
+        let error = tool.execute(json!({"query":"query"})).await.unwrap_err();
+        assert!(error.to_string().contains("not found"), "{error}");
+        budget
+            .reserve_action()
+            .expect("local rejection must not consume budget")
+            .commit();
+        let error = tool.execute(json!({"query":"query"})).await.unwrap_err();
+        assert!(error.to_string().contains("Rate limit exceeded"), "{error}");
+    }
+
     #[test]
     fn test_tool_name() {
         let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
@@ -3649,6 +3701,7 @@ mod tests {
     fn test_resolve_searxng_instance_url_from_boot() {
         let tool = WebSearchTool {
             model_provider: "searxng".into(),
+            codex_budget: None,
             codex_model: None,
             codex_auth_profile: None,
             boot_brave_api_key: None,
