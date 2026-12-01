@@ -1,8 +1,11 @@
 //! Deferred controls retain command intent, never a snapshot of live authority.
+//! Matching boundary waiters are handed to a newly launched worker's checkpoint
+//! so that queued controls precede its first operation.
 
 use std::{fmt, sync::Weak};
 
 use chrono::Utc;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::super::{CurrentGoalFailure, GoalControlClass, classify_goal_control};
@@ -38,9 +41,23 @@ impl GoalControlAbandonReason {
     }
 }
 
+pub(super) struct PendingBoundary {
+    checkpoint: GoalParentTurnCheckpoint,
+    handoff: Option<EpochHandoff>,
+}
+
+struct EpochHandoff {
+    task_id: String,
+    execution_epoch: i64,
+    sender: oneshot::Sender<GoalDeferredControlTicket>,
+}
+
 enum WaitResource {
     Worker(GoalDeferredControlTicket),
-    Boundary(GoalParentTurnCheckpoint),
+    Boundary {
+        checkpoint: GoalParentTurnCheckpoint,
+        handoff: Option<oneshot::Receiver<GoalDeferredControlTicket>>,
+    },
     Predecessor {
         scope: GoalExecutionScope,
         checkpoint: GoalParentTurnCheckpoint,
@@ -267,7 +284,7 @@ impl GoalExecutionSupervisor {
             let mut guard = self
                 .record_intent(settings, &ingress, &command, current.as_ref())
                 .await?;
-            let checkpoint = self.register_pending_boundary(&ingress, &mut guard).await;
+            let (checkpoint, _) = self.register_pending_boundary(&ingress, &mut guard).await;
             drop(submission);
             drop(intake_admission);
             return Ok(GoalControlAdmission::Queued {
@@ -372,7 +389,7 @@ impl GoalExecutionSupervisor {
                     .await?
             }
         };
-        let checkpoint = self.register_pending_boundary(&ingress, &mut guard).await;
+        let (checkpoint, handoff) = self.register_pending_boundary(&ingress, &mut guard).await;
         drop(submission);
         Ok(GoalControlAdmission::Queued {
             response: GoalResponse::Queued(kind),
@@ -382,27 +399,91 @@ impl GoalExecutionSupervisor {
                 ingress,
                 command: Some(command),
                 guard,
-                resource: Some(WaitResource::Boundary(checkpoint)),
+                resource: Some(WaitResource::Boundary {
+                    checkpoint,
+                    handoff,
+                }),
                 custody,
             },
         })
     }
 
+    /// Register an ordinary-boundary wait and, when epoch-bound, a worker handoff.
     async fn register_pending_boundary(
         self: &Arc<Self>,
         ingress: &GoalIngressContext,
         guard: &mut IntentGuard,
-    ) -> GoalParentTurnCheckpoint {
+    ) -> (
+        GoalParentTurnCheckpoint,
+        Option<oneshot::Receiver<GoalDeferredControlTicket>>,
+    ) {
         let checkpoint = GoalParentTurnCheckpoint::new();
         let session = ingress.session_key().durable_id();
+        let (handoff, receiver) = match (
+            &guard.intent.kind,
+            &guard.intent.task_id,
+            guard.intent.expected_epoch,
+        ) {
+            (
+                GoalControlIntentKind::Pause | GoalControlIntentKind::SetBudget { .. },
+                Some(task_id),
+                Some(execution_epoch),
+            ) => {
+                let (sender, receiver) = oneshot::channel();
+                (
+                    Some(EpochHandoff {
+                        task_id: task_id.clone(),
+                        execution_epoch,
+                        sender,
+                    }),
+                    Some(receiver),
+                )
+            }
+            _ => (None, None),
+        };
         self.pending_boundaries
             .lock()
             .await
             .entry(session.clone())
             .or_default()
-            .push(checkpoint.clone());
+            .push(PendingBoundary {
+                checkpoint: checkpoint.clone(),
+                handoff,
+            });
         guard.cleanup = Some((Arc::downgrade(self), session, checkpoint.generation()));
-        checkpoint
+        (checkpoint, receiver)
+    }
+
+    pub(super) async fn hand_off_pending_boundaries(
+        &self,
+        scope: &GoalExecutionScope,
+        worker: &GoalParentTurnCheckpoint,
+    ) {
+        let mut pending = self.pending_boundaries.lock().await;
+        let Some(entries) = pending.get_mut(scope.session_id()) else {
+            return;
+        };
+        let mut retained = Vec::with_capacity(entries.len());
+        for mut entry in std::mem::take(entries) {
+            let matches = entry.handoff.as_ref().is_some_and(|handoff| {
+                handoff.task_id == scope.task_id()
+                    && handoff.execution_epoch == scope.execution_epoch()
+            });
+            if matches && let Some(handoff) = entry.handoff.take() {
+                match worker.register_control() {
+                    Ok(ticket) => {
+                        let _ = handoff.sender.send(ticket);
+                    }
+                    Err(_) => entry.checkpoint.close(),
+                }
+            } else {
+                retained.push(entry);
+            }
+        }
+        *entries = retained;
+        if entries.is_empty() {
+            pending.remove(scope.session_id());
+        }
     }
 
     async fn record_intent(
@@ -459,14 +540,14 @@ impl GoalExecutionSupervisor {
         let mut pending = self.pending_boundaries.lock().await;
         if let Some(session) = session {
             if let Some(checkpoints) = pending.remove(session) {
-                for checkpoint in checkpoints {
-                    checkpoint.close();
+                for entry in checkpoints {
+                    entry.checkpoint.close();
                 }
             }
         } else {
             for (_, checkpoints) in pending.drain() {
-                for checkpoint in checkpoints {
-                    checkpoint.close();
+                for entry in checkpoints {
+                    entry.checkpoint.close();
                 }
             }
         }
@@ -475,7 +556,7 @@ impl GoalExecutionSupervisor {
     async fn remove_pending_boundary(&self, session: &str, generation: Uuid) {
         let mut pending = self.pending_boundaries.lock().await;
         if let Some(checkpoints) = pending.get_mut(session) {
-            checkpoints.retain(|checkpoint| checkpoint.generation() != generation);
+            checkpoints.retain(|entry| entry.checkpoint.generation() != generation);
             if checkpoints.is_empty() {
                 pending.remove(session);
             }
@@ -505,6 +586,7 @@ impl GoalDeferredControl {
     /// Wait without retaining command serialization across ordinary-turn waits.
     /// A Worker ticket holds the worker at its boundary; a Boundary waiter never
     /// waits on the command lock while owning the ordinary foreground permit.
+    /// A boundary waiter can transfer to a worker ticket when its epoch launches.
     pub async fn wait(mut self) -> std::result::Result<GoalDeferredReady, GoalDeferredClosed> {
         let result = self.wait_for_lease().await;
         match result {
@@ -543,22 +625,16 @@ impl GoalDeferredControl {
     }
 
     async fn wait_for_lease(&mut self) -> Result<(GoalSessionLease, Option<GoalTurnBoundary>)> {
-        let checkpoint = match self
+        let (checkpoint, mut handoff) = match self
             .resource
             .as_mut()
             .context("Goal deferred wait has no registration")?
         {
-            WaitResource::Worker(ticket) => {
-                ticket.wait_until_turn().await?;
-                let lease = tokio::select! {
-                    biased;
-                    () = ticket.wait_closed() => return Err(GoalCheckpointClosed.into()),
-                    lease = self.driver.bind(&self.ingress) => lease?,
-                };
-                self.validate_lease(&lease)?;
-                return Ok((lease, None));
-            }
-            WaitResource::Boundary(checkpoint) => checkpoint.clone(),
+            WaitResource::Worker(_) => return self.wait_for_worker().await,
+            WaitResource::Boundary {
+                checkpoint,
+                handoff,
+            } => (checkpoint.clone(), handoff.take()),
             WaitResource::Predecessor { scope, checkpoint } => {
                 let scope = scope.clone();
                 let checkpoint = checkpoint.clone();
@@ -567,15 +643,33 @@ impl GoalDeferredControl {
                     () = checkpoint.wait_closed() => return Err(GoalCheckpointClosed.into()),
                     result = self.supervisor.drain_lifecycle_fence(&scope) => { result?; }
                 }
-                checkpoint
+                (checkpoint, None)
             }
         };
 
         loop {
-            let lease = tokio::select! {
+            enum Next<T> {
+                Handoff(Result<GoalDeferredControlTicket, oneshot::error::RecvError>),
+                Value(T),
+            }
+            let has_handoff = handoff.is_some();
+            let next = tokio::select! {
                 biased;
                 () = checkpoint.wait_closed() => return Err(GoalCheckpointClosed.into()),
-                lease = self.driver.bind(&self.ingress) => lease?,
+                ticket = async { match &mut handoff { Some(receiver) => receiver.await, None => std::future::pending().await } }, if has_handoff => Next::Handoff(ticket),
+                lease = self.driver.bind(&self.ingress) => Next::Value(lease?),
+            };
+            let lease = match next {
+                Next::Value(lease) => lease,
+                Next::Handoff(Ok(ticket)) => {
+                    self.resource = Some(WaitResource::Worker(ticket));
+                    self.guard.cleanup = None;
+                    return self.wait_for_worker().await;
+                }
+                Next::Handoff(Err(_)) => {
+                    handoff = None;
+                    continue;
+                }
             };
             self.validate_lease(&lease)?;
             if let Some(boundary) = self.driver.try_turn_boundary(&self.ingress).await? {
@@ -588,15 +682,44 @@ impl GoalDeferredControl {
                         .await;
                 }
                 self.guard.cleanup = None;
+                if let Some(mut receiver) = handoff.take() {
+                    receiver.close();
+                    drop(receiver.try_recv());
+                }
                 return Ok((lease, Some(boundary)));
             }
             drop(lease);
-            let boundary = self
-                .driver
-                .await_turn_boundary(&self.ingress, &checkpoint)
-                .await?;
-            drop(boundary);
+            let has_handoff = handoff.is_some();
+            let next = tokio::select! {
+                biased;
+                () = checkpoint.wait_closed() => return Err(GoalCheckpointClosed.into()),
+                ticket = async { match &mut handoff { Some(receiver) => receiver.await, None => std::future::pending().await } }, if has_handoff => Next::Handoff(ticket),
+                boundary = self.driver.await_turn_boundary(&self.ingress, &checkpoint) => Next::Value(boundary?),
+            };
+            match next {
+                Next::Value(boundary) => drop(boundary),
+                Next::Handoff(Ok(ticket)) => {
+                    self.resource = Some(WaitResource::Worker(ticket));
+                    self.guard.cleanup = None;
+                    return self.wait_for_worker().await;
+                }
+                Next::Handoff(Err(_)) => handoff = None,
+            }
         }
+    }
+
+    async fn wait_for_worker(&mut self) -> Result<(GoalSessionLease, Option<GoalTurnBoundary>)> {
+        let Some(WaitResource::Worker(ticket)) = self.resource.as_mut() else {
+            bail!("Goal worker ticket missing");
+        };
+        ticket.wait_until_turn().await?;
+        let lease = tokio::select! {
+            biased;
+            () = ticket.wait_closed() => return Err(GoalCheckpointClosed.into()),
+            lease = self.driver.bind(&self.ingress) => lease?,
+        };
+        self.validate_lease(&lease)?;
+        Ok((lease, None))
     }
 
     fn validate_lease(&self, lease: &GoalSessionLease) -> Result<()> {
