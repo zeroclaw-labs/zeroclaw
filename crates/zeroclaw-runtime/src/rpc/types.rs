@@ -85,6 +85,15 @@ fn goal_status_wire(status: &zeroclaw_goal::control::GoalStatusProjection) -> Go
             GoalPauseReason::DaemonRestart => GoalPauseReasonWire::DaemonRestart,
         }),
         resumable: status.resumable,
+        usage_totals: status
+            .usage_totals
+            .as_ref()
+            .map(|totals| GoalUsageTotalsWire {
+                total_tokens: totals.total_tokens,
+                cost_usd: totals.cost_usd,
+                pricing_available: totals.pricing_available,
+                ledger_complete: totals.ledger_complete,
+            }),
     }
 }
 
@@ -348,6 +357,43 @@ rpc_type! {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn goal_status_wire_preserves_known_totals_and_incomplete_qualification() {
+        use zeroclaw_api::task::TaskStatus;
+        use zeroclaw_goal::{accounting::GoalUsageTotals, task::GoalAccountingState};
+
+        let projection = zeroclaw_goal::control::GoalStatusProjection {
+            task_id: "goal-fixture".into(),
+            status: TaskStatus::Failed,
+            execution_epoch: 2,
+            token_limit: None,
+            cost_limit_usd: None,
+            accounting_state: GoalAccountingState::Missing,
+            pause_reason: None,
+            resumable: false,
+            usage_totals: Some(GoalUsageTotals {
+                total_tokens: 123_456,
+                cost_usd: Some(1.25),
+                pricing_available: false,
+                ledger_complete: false,
+            }),
+        };
+        let wire = goal_status_wire(&projection);
+        let value = serde_json::to_value(&wire).unwrap();
+        assert_eq!(value["usage_totals"]["total_tokens"], 123_456);
+        assert_eq!(value["usage_totals"]["cost_usd"], 1.25);
+        assert_eq!(value["usage_totals"]["pricing_available"], false);
+        assert_eq!(value["usage_totals"]["ledger_complete"], false);
+        let mut older = value;
+        older.as_object_mut().unwrap().remove("usage_totals");
+        assert!(
+            serde_json::from_value::<GoalStatusWire>(older)
+                .unwrap()
+                .usage_totals
+                .is_none()
+        );
+    }
 
     #[test]
     fn session_goal_failure_serializes_stable_client_payload() {

@@ -4304,6 +4304,7 @@ pub(crate) mod tests {
         accountant
             .settle(GoalOperationSettlement {
                 accounting_state: GoalAccountingState::Invalid,
+                issues: Vec::new(),
                 events: vec![GoalUsageEvent {
                     provider_ref: "fallback".to_owned(),
                     model: "model".to_owned(),
