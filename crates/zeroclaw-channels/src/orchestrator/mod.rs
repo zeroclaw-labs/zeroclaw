@@ -1637,6 +1637,7 @@ async fn route_inbound_slot(
         });
         return;
     }
+    let mut matrix_goal_disposal = None;
     if is_matrix_channel_name(&turn.msg.channel)
         && !turn.msg.passive_context
         && matches!(
@@ -1659,7 +1660,7 @@ async fn route_inbound_slot(
             .await;
         let (completed, completion) = tokio::sync::oneshot::channel();
         let disposal_context = Arc::clone(&ctx);
-        busy_notice_tasks.spawn(async move {
+        matrix_goal_disposal = Some(async move {
             let result = dispose_matrix_goal_with_command_lease(
                 disposal_context.as_ref(),
                 &history_key,
@@ -1708,7 +1709,13 @@ async fn route_inbound_slot(
     // append could commit this turn into a lane behind the very successor
     // that waits on its completion.
     match lanes.enqueue(&routed_key, turn) {
-        LaneAdmission::Enqueued => {}
+        LaneAdmission::Enqueued => {
+            // A refused or withdrawn reset must not dispose the Goal. An
+            // admitted reset can fence it without waiting for lane execution.
+            if let Some(disposal) = matrix_goal_disposal {
+                busy_notice_tasks.spawn(disposal);
+            }
+        }
         LaneAdmission::Refused(refused) => {
             send_conversation_busy(
                 &refused.ctx,

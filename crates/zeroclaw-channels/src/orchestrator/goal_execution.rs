@@ -37,7 +37,7 @@ use zeroclaw_runtime::{
         LoopKnobs, ProgressEvent, StreamDelta, ToolLoop, run_tool_call_loop, scope_session_key,
         scope_thread_id,
     },
-    control_plane::control_plane,
+    control_plane::{GoalTransitionResult, control_plane},
     cost::CostTracker,
     goal_accounting::{
         ModelProviderGoalUsagePricer, RuntimeGoalDiagnosticTextGuard,
@@ -550,19 +550,39 @@ pub(super) async fn dispose_matrix_goal_with_command_lease(
     // End the slot guard before disposal awaits or exact-pointer removal
     // reacquires it; an if-let scrutinee would retain it through the body.
     let resident = slot.lock().await.as_ref().cloned();
+    let control_plane = matrix_goal_control_plane(context, history_key);
     if let Some(supervisor) = resident {
-        supervisor.dispose_session(history_key).await?;
+        let registry = control_plane
+            .context("Matrix Goal supervisor has no control plane for disposal")?
+            .goal_store()?;
+        let result = supervisor.dispose_session(history_key).await?;
+        ensure!(
+            result != GoalTransitionResult::Stale
+                && registry
+                    .current_goal_for_session(history_key)
+                    .await?
+                    .is_none(),
+            "Matrix Goal disposal did not clear the session binding"
+        );
         clear_supervisor_slot_if_current(&slot, &supervisor).await;
         return Ok(());
     }
 
-    let Some(control_plane) = matrix_goal_control_plane(context, history_key) else {
+    let Some(control_plane) = control_plane else {
         // Without the canonical control plane no Goal could have been
         // admitted, so ordinary Matrix `/new` keeps its historical behavior.
         return Ok(());
     };
     let registry = control_plane.goal_store()?;
-    let _ = dispose_unowned_session_goal(registry.as_ref(), history_key).await?;
+    let result = dispose_unowned_session_goal(registry.as_ref(), history_key).await?;
+    ensure!(
+        result != GoalTransitionResult::Stale
+            && registry
+                .current_goal_for_session(history_key)
+                .await?
+                .is_none(),
+        "Matrix Goal disposal did not clear the session binding"
+    );
     Ok(())
 }
 

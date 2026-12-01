@@ -533,22 +533,7 @@ impl GoalDeferredControl {
                 boundary,
             }),
             Err(error) => {
-                // A denied live bind must not reveal state through an obsolete
-                // ingress grant. Only a known checkpoint fence reloads state.
                 let closed = error.is::<GoalCheckpointClosed>();
-                let response = if closed {
-                    match self.current_response().await {
-                        Ok(response) => response,
-                        Err(cause) => {
-                            return Err(GoalDeferredClosed {
-                                response: GoalResponse::Stale,
-                                cause,
-                            });
-                        }
-                    }
-                } else {
-                    GoalResponse::Stale
-                };
                 let settlement = match (&self.resource, closed) {
                     (Some(WaitResource::Worker(_)), true) => {
                         GoalControlIntentSettlement::Superseded {
@@ -565,8 +550,11 @@ impl GoalDeferredControl {
                         cause,
                     });
                 }
+                // This error path has no fresh host settings. Do not expose
+                // a projection based on the settings from initial admission.
+                drop(self.resource.take());
                 Err(GoalDeferredClosed {
-                    response,
+                    response: GoalResponse::Stale,
                     cause: error,
                 })
             }
@@ -691,13 +679,22 @@ impl GoalDeferredControl {
         })
     }
 
-    async fn current_response(&self) -> Result<GoalResponse> {
+    async fn current_response(&self, lease: &GoalSessionLease) -> Result<GoalResponse> {
+        self.validate_lease(lease)?;
         let controller = &self.supervisor.engine.runtime.controller;
-        let session = &self.guard.intent.session_id;
+        let intent = &self.guard.intent;
+        let session = &intent.session_id;
         let task = match controller.current(&self.ingress, session).await? {
             Ok(task) => task,
             Err(failure) => return Ok(failure.into_response()),
         };
+        let admitted_task = intent
+            .task_id
+            .as_deref()
+            .or(intent.predecessor_task_id.as_deref());
+        if admitted_task != Some(task.id.as_str()) {
+            return Ok(GoalResponse::Stale);
+        }
         if task.status.is_terminal() {
             controller
                 .projection_response_for_current(
@@ -771,6 +768,14 @@ impl GoalDeferredReady {
                 })
                 .await?;
             Some(GoalResponse::Stale)
+        } else if !settings.enabled() {
+            control
+                .guard
+                .settle(GoalControlIntentSettlement::Superseded {
+                    reason: "goal_disabled".into(),
+                })
+                .await?;
+            Some(GoalResponse::Disabled)
         } else if !control.binding_matches().await? {
             control
                 .guard
@@ -778,7 +783,11 @@ impl GoalDeferredReady {
                     reason: "binding_changed".into(),
                 })
                 .await?;
-            Some(control.current_response().await?)
+            let lease = self
+                .lease
+                .as_ref()
+                .context("Goal deferred command lease missing")?;
+            Some(control.current_response(lease).await?)
         } else {
             None
         };
