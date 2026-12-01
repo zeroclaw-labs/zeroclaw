@@ -46480,14 +46480,14 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn session_goal_external_cancel_retains_queued_control_custody() {
-        assert_external_cancel_supervisor_custody(true).await;
+    #[test]
+    fn session_goal_external_cancel_retains_queued_control_custody() {
+        run_on_a_large_stack(|| assert_external_cancel_supervisor_custody(true));
     }
 
-    #[tokio::test]
-    async fn session_goal_external_cancel_retires_idle_supervisor() {
-        assert_external_cancel_supervisor_custody(false).await;
+    #[test]
+    fn session_goal_external_cancel_retires_idle_supervisor() {
+        run_on_a_large_stack(|| assert_external_cancel_supervisor_custody(false));
     }
 
     #[tokio::test]
