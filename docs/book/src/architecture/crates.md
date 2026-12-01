@@ -22,8 +22,9 @@ Notable submodules:
 ### `zeroclaw-goal`
 
 Transport-neutral Goal Mode control, execution, and accounting contracts. It
-depends on `zeroclaw-api`, `zeroclaw-commands`, and `zeroclaw-config`, not on
-the runtime. Runtime hosts provide the durable store and pricing integration.
+depends on `zeroclaw-api`, `zeroclaw-commands`, `zeroclaw-config`,
+`zeroclaw-log`, and `zeroclaw-spawn`, not on the runtime. Runtime hosts provide
+the durable store and pricing integration.
 
 ### `zeroclaw-config`
 
