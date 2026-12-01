@@ -3226,10 +3226,14 @@ fn map_key_for_section_arg<'a>(section_path: &str, section_arg: &'a str) -> Opti
 fn alias_target_for_path<'a>(
     path: &'a str,
     split: impl Fn(&str, &'a str) -> Option<&'a str>,
+    include_keyed_lists: bool,
 ) -> Option<(&'static str, &'a str)> {
     Config::map_key_sections()
         .into_iter()
-        .filter(|section| section.kind == zeroclaw_config::traits::MapKeyKind::Map)
+        .filter(|section| {
+            section.kind == zeroclaw_config::traits::MapKeyKind::Map
+                || (include_keyed_lists && section.natural_key.is_some())
+        })
         .filter(|section| !section.resource_key)
         .filter_map(|section| split(section.path, path).map(|key| (section.path, key)))
         .max_by_key(|(section_path, _)| section_path.len())
@@ -3243,7 +3247,8 @@ fn alias_target_for_path<'a>(
 /// alias is an error, not a silent no-op.
 #[cfg(any(feature = "agent-runtime", test))]
 fn init_map_alias(config: &mut Config, section_arg: &str) -> Result<Option<String>> {
-    let Some((section_path, alias)) = alias_target_for_path(section_arg, map_key_for_section_arg)
+    let Some((section_path, alias)) =
+        alias_target_for_path(section_arg, map_key_for_section_arg, false)
     else {
         return Ok(None);
     };
@@ -3276,7 +3281,8 @@ fn mark_new_map_alias_dirty(config: &mut Config, alias_path: &str) {
 
 #[cfg(any(feature = "agent-runtime", test))]
 fn ensure_map_key_for_prop_path(config: &mut Config, prop_path: &str) -> Result<bool> {
-    let Some((section_path, key)) = alias_target_for_path(prop_path, map_key_for_prop_path) else {
+    let Some((section_path, key)) = alias_target_for_path(prop_path, map_key_for_prop_path, true)
+    else {
         return Ok(false);
     };
 
@@ -13180,7 +13186,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 #[cfg(feature = "agent-runtime")]
                 let _offline_ownership = if let Some(("agents", alias)) = section
                     .as_deref()
-                    .and_then(|arg| alias_target_for_path(arg, map_key_for_section_arg))
+                    .and_then(|arg| alias_target_for_path(arg, map_key_for_section_arg, false))
                 {
                     match crate::alias_cli::route_agent_mutation(
                         &mut config,
