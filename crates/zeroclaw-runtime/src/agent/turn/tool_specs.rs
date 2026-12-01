@@ -8,12 +8,35 @@ use zeroclaw_providers::ModelProvider;
 
 /// Tool specs assembled for one loop iteration.
 pub(crate) struct IterationToolSpecs {
+    // Complete admitted schemas serve parsing and argument recovery, even
+    // when a built-in schema is hidden from the provider request.
     pub(crate) tool_specs: Vec<ToolSpec>,
+    pub(crate) exposed_tool_specs: Option<Vec<ToolSpec>>,
     pub(crate) known_tool_names: HashSet<String>,
     pub(crate) use_native_tools: bool,
 }
 
 impl IterationToolSpecs {
+    /// Count before known-tool filtering or execution preparation can hide a batch.
+    pub(crate) fn exceeds_single_tool_round(
+        &self,
+        response: &zeroclaw_providers::ChatResponse,
+        strict_tool_parsing: bool,
+    ) -> bool {
+        exceeds_single_tool_round(
+            response.text_or_empty(),
+            response.tool_calls.len(),
+            !self.tool_specs.is_empty(),
+            strict_tool_parsing,
+        )
+    }
+
+    pub(crate) fn request_tool_specs(&self) -> &[ToolSpec] {
+        self.exposed_tool_specs
+            .as_deref()
+            .unwrap_or(&self.tool_specs)
+    }
+
     pub(crate) fn refresh_native_tool_mode(
         &mut self,
         model_provider: &dyn ModelProvider,
@@ -22,8 +45,26 @@ impl IterationToolSpecs {
         self.use_native_tools = model_provider
             .capabilities_for_model(model)
             .native_tool_calling
-            && !self.tool_specs.is_empty();
+            && !self.request_tool_specs().is_empty();
     }
+}
+
+pub(super) fn exceeds_single_tool_round(
+    text: &str,
+    native_calls: usize,
+    has_tools: bool,
+    strict_tool_parsing: bool,
+) -> bool {
+    if native_calls > 0 {
+        return native_calls > 1;
+    }
+    if !has_tools || strict_tool_parsing {
+        return false;
+    }
+    let text = zeroclaw_tool_call_parser::strip_think_tags(text);
+    let text = zeroclaw_tool_call_parser::strip_trailing_terminal_markers(&text);
+    !zeroclaw_tool_call_parser::looks_like_tool_protocol_example(&text)
+        && zeroclaw_tool_call_parser::parse_tool_calls(&text).1.len() > 1
 }
 
 pub(crate) fn build_iteration_tool_specs(
@@ -34,13 +75,17 @@ pub(crate) fn build_iteration_tool_specs(
     activated_tools: Option<&Arc<Mutex<ActivatedToolSet>>>,
 ) -> Result<IterationToolSpecs> {
     // Rebuild tool_specs each iteration so newly activated deferred tools appear.
+    // Advertisement uses the SAME exclusion predicate as execution and
+    // elicitation (trimmed, case-insensitive): a name the executor would
+    // refuse must never be advertised to the provider either.
     let mut tool_specs: Vec<crate::tools::ToolSpec> = tools_registry
         .iter()
-        .filter(|tool| !excluded_tools.iter().any(|ex| ex == tool.name()))
+        .filter(|tool| !crate::agent::tool_execution::is_excluded_tool(tool.name(), excluded_tools))
         .map(|tool| tool.spec())
         .collect();
+    let mut hidden_builtin_names = HashSet::new();
     if let Some(at) = activated_tools {
-        let activated_tools = match at.lock() {
+        let mut activated_tools = match at.lock() {
             Ok(guard) => guard,
             Err(poisoned) => {
                 ::zeroclaw_log::record!(
@@ -53,8 +98,15 @@ pub(crate) fn build_iteration_tool_specs(
                 poisoned.into_inner()
             }
         };
+        // A spec can follow live config, so the deferred copies that
+        // tool_search serves are refreshed from the live tools each iteration.
+        activated_tools.sync_deferred_builtin_specs(&tool_specs);
+        // Turn exclusions can remove search without mutating the scoped registry.
+        if tool_specs.iter().any(|spec| spec.name == "tool_search") {
+            hidden_builtin_names = activated_tools.hidden_builtin_names();
+        }
         for spec in activated_tools.tool_specs() {
-            if !excluded_tools.iter().any(|ex| ex == &spec.name) {
+            if !crate::agent::tool_execution::is_excluded_tool(&spec.name, excluded_tools) {
                 tool_specs.push(spec);
             }
         }
@@ -71,13 +123,24 @@ pub(crate) fn build_iteration_tool_specs(
         .iter()
         .map(|tool| tool.name.to_ascii_lowercase())
         .collect();
+    let exposed_tool_specs = (!hidden_builtin_names.is_empty()).then(|| {
+        tool_specs
+            .iter()
+            .filter(|spec| !hidden_builtin_names.contains(&spec.name))
+            .cloned()
+            .collect::<Vec<_>>()
+    });
     let use_native_tools = model_provider
         .capabilities_for_model(model)
         .native_tool_calling
-        && !tool_specs.is_empty();
+        && !exposed_tool_specs
+            .as_deref()
+            .unwrap_or(&tool_specs)
+            .is_empty();
 
     Ok(IterationToolSpecs {
         tool_specs,
+        exposed_tool_specs,
         known_tool_names,
         use_native_tools,
     })
@@ -215,6 +278,164 @@ mod tests {
     }
 
     #[test]
+    fn deferred_builtin_request_projection_preserves_callable_names_and_exclusions() {
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let calendar = Box::new(CountingTool::new("calendar", Arc::clone(&invocations)));
+        let blocked = Box::new(CountingTool::new("blocked", Arc::clone(&invocations)));
+        let search = Box::new(CountingTool::new("tool_search", invocations));
+        let mut activated = ActivatedToolSet::new();
+        activated.set_deferred_builtin_specs(vec![calendar.spec(), blocked.spec()]);
+        let activated = Arc::new(Mutex::new(activated));
+        let registry: Vec<Box<dyn Tool>> = vec![calendar, blocked, search];
+        let specs = build_iteration_tool_specs(
+            &NativeToolsProvider,
+            "test-model",
+            &registry,
+            &["blocked".into()],
+            Some(&activated),
+        )
+        .unwrap();
+
+        assert_eq!(
+            specs
+                .request_tool_specs()
+                .iter()
+                .map(|spec| spec.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tool_search"]
+        );
+        assert_eq!(
+            specs
+                .tool_specs
+                .iter()
+                .map(|spec| spec.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["calendar", "tool_search"]
+        );
+        assert!(specs.known_tool_names.contains("calendar"));
+        assert!(!specs.known_tool_names.contains("blocked"));
+
+        let eager = build_iteration_tool_specs(
+            &NativeToolsProvider,
+            "test-model",
+            &registry,
+            &["blocked".into(), "tool_search".into()],
+            Some(&activated),
+        )
+        .unwrap();
+        assert_eq!(
+            eager
+                .request_tool_specs()
+                .iter()
+                .map(|spec| spec.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["calendar"]
+        );
+        assert!(eager.known_tool_names.contains("calendar"));
+        assert!(!eager.known_tool_names.contains("blocked"));
+        assert!(!eager.known_tool_names.contains("tool_search"));
+        assert!(
+            activated
+                .lock()
+                .unwrap()
+                .hidden_builtin_names()
+                .contains("calendar")
+        );
+    }
+
+    struct LiveSchemaTool {
+        limit: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Tool for LiveSchemaTool {
+        fn name(&self) -> &str {
+            "live_schema"
+        }
+
+        fn description(&self) -> &str {
+            "Advertises a limit read from live state"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "maxItems": self.limit.load(Ordering::SeqCst)
+                    }
+                }
+            })
+        }
+
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+        ) -> anyhow::Result<crate::tools::ToolResult> {
+            unreachable!("schema test should not execute the tool")
+        }
+    }
+
+    impl zeroclaw_api::attribution::Attributable for LiveSchemaTool {
+        fn role(&self) -> Role {
+            Role::Tool(zeroclaw_api::attribution::ToolKind::Plugin)
+        }
+
+        fn alias(&self) -> &str {
+            self.name()
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_builtin_schema_served_by_tool_search_follows_the_live_tool() {
+        let limit = Arc::new(AtomicUsize::new(3));
+        let live = Box::new(LiveSchemaTool {
+            limit: Arc::clone(&limit),
+        });
+        let search = Box::new(CountingTool::new(
+            "tool_search",
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let mut activated = ActivatedToolSet::new();
+        activated.set_deferred_builtin_specs(vec![live.spec()]);
+        let activated = Arc::new(Mutex::new(activated));
+        let registry: Vec<Box<dyn Tool>> = vec![live, search];
+
+        limit.store(7, Ordering::SeqCst);
+        build_iteration_tool_specs(
+            &NativeToolsProvider,
+            "test-model",
+            &registry,
+            &[],
+            Some(&activated),
+        )
+        .unwrap();
+
+        let result = crate::tools::ToolSearchTool::for_builtin_schemas(Arc::clone(&activated))
+            .execute(serde_json::json!({"query": "select:live_schema"}))
+            .await
+            .unwrap();
+        let schema: serde_json::Value = result
+            .output
+            .lines()
+            .find_map(|line| line.strip_prefix("<function>")?.strip_suffix("</function>"))
+            .map(|schema| serde_json::from_str(schema).unwrap())
+            .expect("tool_search should return the selected schema");
+        assert_eq!(
+            schema["parameters"]["properties"]["items"]["maxItems"],
+            serde_json::json!(7),
+            "tool_search must serve the live schema, not the one captured at assembly"
+        );
+        assert!(
+            activated
+                .lock()
+                .unwrap()
+                .is_builtin_schema_exposed("live_schema")
+        );
+    }
+
+    #[test]
     fn build_iteration_tool_specs_recovers_poisoned_activated_tool_lock() {
         let activated = Arc::new(Mutex::new(ActivatedToolSet::new()));
         let invocations = Arc::new(AtomicUsize::new(0));
@@ -247,6 +468,49 @@ mod tests {
                 .iter()
                 .any(|spec| spec.name == "docker-mcp__extract_text"),
             "recovered poisoned lock should still expose activated tool specs"
+        );
+    }
+
+    #[test]
+    fn advertisement_uses_execution_exclusion_normalization() {
+        // Advertisement, execution, and elicitation share one exclusion
+        // predicate: a case- or whitespace-variant exclusion must suppress
+        // the provider-facing spec for static and activated tools alike.
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let static_tool = Box::new(CountingTool::new("send_via", Arc::clone(&invocations)));
+        let activated = Arc::new(Mutex::new(ActivatedToolSet::new()));
+        let activated_tool: Arc<dyn Tool> = Arc::new(CountingTool::new(
+            "docker-mcp__extract_text",
+            Arc::clone(&invocations),
+        ));
+        activated
+            .lock()
+            .unwrap()
+            .activate("docker-mcp__extract_text".into(), activated_tool);
+
+        let excluded = vec![
+            " SEND_VIA ".to_string(),
+            "DOCKER-MCP__EXTRACT_TEXT".to_string(),
+        ];
+        let specs = build_iteration_tool_specs(
+            &NativeToolsProvider,
+            "test-model",
+            &[static_tool],
+            &excluded,
+            Some(&activated),
+        )
+        .expect("specs should build");
+        assert!(
+            !specs
+                .tool_specs
+                .iter()
+                .any(|spec| spec.name == "send_via" || spec.name == "docker-mcp__extract_text"),
+            "normalized exclusions must suppress advertisement: {:?}",
+            specs
+                .tool_specs
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
         );
     }
 

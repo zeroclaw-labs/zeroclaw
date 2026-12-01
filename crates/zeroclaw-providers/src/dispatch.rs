@@ -14,6 +14,12 @@ use zeroclaw_api::model_provider::{
 
 pub(crate) mod accounting;
 
+/// Display label for usage whose serving model could not be established.
+///
+/// The label alone does not determine priceability: a real model may have the
+/// same name. Use the attempt's `is_model_attributed()` method instead.
+pub const UNATTRIBUTED_MODEL: &str = "(unattributed)";
+
 /// Why a provider supplied usage observation cannot be billed as complete.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidUsageReason {
@@ -21,6 +27,8 @@ pub enum InvalidUsageReason {
     MissingOutput,
     CachedInputExceedsInput,
     TotalOverflow,
+    /// An optional legacy String response usage field was malformed.
+    MalformedUsage,
 }
 
 /// Completeness of one physical provider attempt's usage observation.
@@ -37,7 +45,7 @@ pub enum AttemptUsageOutcome {
     },
 }
 
-/// Derived completeness of all physical leaves in one call report.
+/// Derived completeness of all reported model attempts in one call report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallAccountingState {
     Complete,
@@ -56,19 +64,27 @@ impl AttemptUsageOutcome {
     }
 }
 
-/// One actual physical provider leaf, in first-poll order.
+/// One provider/model attempt, in dispatch order. A provider may report more
+/// than one attempt within a single physical request.
 #[derive(Debug, Clone)]
 pub struct AccountedAttempt {
     provider_ref: String,
     model: String,
+    model_attributed: bool,
     outcome: AttemptUsageOutcome,
 }
 
 impl AccountedAttempt {
-    pub(crate) fn new(provider_ref: String, model: String, outcome: AttemptUsageOutcome) -> Self {
+    pub(crate) fn new(
+        provider_ref: String,
+        model: String,
+        model_attributed: bool,
+        outcome: AttemptUsageOutcome,
+    ) -> Self {
         Self {
             provider_ref,
             model,
+            model_attributed,
             outcome,
         }
     }
@@ -78,9 +94,16 @@ impl AccountedAttempt {
         &self.provider_ref
     }
 
+    /// Serving model, or [`UNATTRIBUTED_MODEL`] when it was not established.
     #[must_use]
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// Whether `model()` identifies the model that performed this attempt.
+    #[must_use]
+    pub fn is_model_attributed(&self) -> bool {
+        self.model_attributed
     }
 
     #[must_use]
@@ -97,6 +120,7 @@ impl AccountedAttempt {
 pub struct RejectedAttempt {
     provider_ref: String,
     model: String,
+    model_attributed: bool,
     usage: crate::traits::TokenUsage,
 }
 
@@ -104,11 +128,13 @@ impl RejectedAttempt {
     pub(crate) fn new(
         provider_ref: String,
         model: String,
+        model_attributed: bool,
         usage: crate::traits::TokenUsage,
     ) -> Self {
         Self {
             provider_ref,
             model,
+            model_attributed,
             usage,
         }
     }
@@ -120,13 +146,19 @@ impl RejectedAttempt {
     }
 
     #[must_use]
-    /// Served model used for rejected-cost attribution.
+    /// Served model, or [`UNATTRIBUTED_MODEL`] if it was not established.
     pub fn model(&self) -> &str {
         &self.model
     }
 
+    /// Whether `model()` identifies the model that performed this attempt.
     #[must_use]
-    /// Final cumulative usage snapshot for this one physical attempt.
+    pub fn is_model_attributed(&self) -> bool {
+        self.model_attributed
+    }
+
+    #[must_use]
+    /// Final cumulative usage snapshot for this rejected model attempt.
     pub fn usage(&self) -> &crate::traits::TokenUsage {
         &self.usage
     }
@@ -142,7 +174,9 @@ impl RejectedAttempt {
     }
 }
 
-/// Immutable actual route of a transport-successful Reliable completion.
+/// Immutable selected dispatch route of a transport-successful completion.
+/// A provider's server-side fallback can report a different serving model in
+/// the accounted attempts without changing this route's selected model.
 #[derive(Debug, Clone)]
 pub struct AcceptedRoute {
     provider_ref: String,
@@ -170,7 +204,8 @@ impl AcceptedRoute {
     }
 
     #[must_use]
-    /// Served model that produced the accepted candidate.
+    /// Model selected for the accepted dispatch route. It need not be the
+    /// model reported by a provider's server-side fallback.
     pub fn model(&self) -> &str {
         &self.model
     }
@@ -242,6 +277,7 @@ impl AccountedCallReport {
                 } => Some(RejectedAttempt::new(
                     attempt.provider_ref().to_string(),
                     attempt.model().to_string(),
+                    attempt.is_model_attributed(),
                     usage.clone(),
                 )),
                 _ => None,
@@ -251,7 +287,7 @@ impl AccountedCallReport {
         self
     }
 
-    /// Actual physical provider leaves, in first-poll order.
+    /// Reported provider/model attempts, in dispatch order.
     #[must_use]
     pub fn attempts(&self) -> &[AccountedAttempt] {
         &self.attempts
@@ -358,14 +394,24 @@ pub struct AccountedChatScope {
 }
 
 impl AccountedChatScope {
-    /// Start the only lifecycle scope allowed by the providers/runtime
-    /// accounting contract. `Default` is intentionally not implemented: it
-    /// would add an unaudited second public construction capability.
+    /// Start an ordinary accounting scope without legacy String capture.
+    /// `Default` is intentionally not implemented; callers select the
+    /// appropriate scope explicitly.
     #[allow(clippy::new_without_default)]
     #[must_use]
     pub fn new() -> Self {
         Self {
             collector: accounting::CallAccountingCollector::default(),
+            inner: crate::reliable::ReliableCallAccountingScope::default(),
+        }
+    }
+
+    /// Start an accounting scope that captures usage observed by eligible
+    /// legacy String response leaves. Ordinary scopes do not capture it.
+    #[must_use]
+    pub fn new_with_string_usage() -> Self {
+        Self {
+            collector: accounting::CallAccountingCollector::with_string_usage(),
             inner: crate::reliable::ReliableCallAccountingScope::default(),
         }
     }
@@ -540,13 +586,13 @@ where
     })
 }
 
-fn accounted_string_call<'a, F>(
+pub(crate) fn accounted_string_call<'a, T, F>(
     provider: &'a dyn ModelProvider,
     model: &'a str,
     future: F,
-) -> impl Future<Output = anyhow::Result<String>> + 'a
+) -> impl Future<Output = anyhow::Result<T>> + 'a
 where
-    F: Future<Output = anyhow::Result<String>> + 'a,
+    F: Future<Output = anyhow::Result<T>> + 'a,
 {
     let provider_ref = provider_reference(provider);
     let model = model.to_string();
@@ -554,6 +600,9 @@ where
     let mut attempt = accounting::AttemptState::unstarted(provider_ref, model);
     futures_util::future::poll_fn(move |cx| {
         attempt.start();
+        if let Some(lease) = attempt.lease() {
+            lease.enable_string_usage();
+        }
         let mut poll = || Pin::as_mut(&mut future).poll(cx);
         let result = match attempt.lease() {
             Some(lease) => lease.poll_scope(poll),
@@ -563,7 +612,7 @@ where
             && let Some(lease) = attempt.lease()
         {
             match result {
-                Ok(_) => lease.finish_missing_response(),
+                Ok(_) => lease.finish_string_response(),
                 Err(error) => {
                     lease.finish_error_with_usage(crate::reliable::terminal_error_usage(error))
                 }
@@ -597,12 +646,28 @@ impl ProviderDispatch {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ChatResponse> {
+        self.chat_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+        .await
+    }
+
+    pub async fn chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> anyhow::Result<ChatResponse> {
         use zeroclaw_log::Instrument;
         let span = zeroclaw_log::attribution_span!(&*self.inner);
         accounted_chat_call(&*self.inner, model, async move {
             zeroclaw_log::scope!(
                 model: model,
-                => self.inner.chat(request, model, temperature)
+                => self.inner.chat_with_tool_round_policy(request, model, temperature, policy)
             )
             .await
         })
@@ -640,9 +705,27 @@ impl ProviderDispatch {
         temperature: Option<f64>,
         refusal: crate::AnthropicRefusalError,
     ) -> anyhow::Result<ChatResponse> {
+        self.chat_after_stream_refusal_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            refusal,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+        .await
+    }
+
+    pub async fn chat_after_stream_refusal_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        refusal: crate::AnthropicRefusalError,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> anyhow::Result<ChatResponse> {
         crate::reliable::scope_stream_refusal_recovery(
             refusal,
-            self.chat(request, model, temperature),
+            self.chat_with_tool_round_policy(request, model, temperature, policy),
         )
         .await
     }
@@ -654,11 +737,28 @@ impl ProviderDispatch {
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        self.stream_chat_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            options,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+    }
+
+    pub fn stream_chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        options: StreamOptions,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
         let attribution = zeroclaw_log::attribution_span!(&*self.inner);
-        // Enter the attribution span synchronously so the model_scope
-        // info_span! constructs with attribution as its parent. Drop
-        // the guard before returning; the attribution span lives on
-        // via model_scope's parent pointer.
+        // Enter attribution synchronously so model_scope uses it as parent.
+        // Enter model_scope while constructing the inner stream as well as while
+        // polling it: providers may eagerly spawn parser tasks here, and those
+        // tasks must inherit the effective model attribution.
         let _attribution_enter = attribution.enter();
         let model_scope = zeroclaw_log::info_span!(
             target: "zeroclaw_log_internal_scope",
@@ -667,7 +767,16 @@ impl ProviderDispatch {
         );
         let provider_ref = provider_reference(&*self.inner);
         let model_name = model.to_string();
-        let inner_stream = self.inner.stream_chat(request, model, temperature, options);
+        let inner_stream = {
+            let _model_enter = model_scope.enter();
+            self.inner.stream_chat_with_tool_round_policy(
+                request,
+                model,
+                temperature,
+                options,
+                policy,
+            )
+        };
         drop(_attribution_enter);
         let mut inner_stream = inner_stream;
         let mut attempt = accounting::AttemptState::unstarted(provider_ref, model_name);
@@ -901,12 +1010,28 @@ impl<'a> ProviderDispatchRef<'a> {
         model: &str,
         temperature: Option<f64>,
     ) -> anyhow::Result<ChatResponse> {
+        self.chat_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+        .await
+    }
+
+    pub async fn chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> anyhow::Result<ChatResponse> {
         use zeroclaw_log::Instrument;
         let span = zeroclaw_log::attribution_span!(self.inner);
         accounted_chat_call(self.inner, model, async move {
             zeroclaw_log::scope!(
                 model: model,
-                => self.inner.chat(request, model, temperature)
+                => self.inner.chat_with_tool_round_policy(request, model, temperature, policy)
             )
             .await
         })
@@ -967,9 +1092,27 @@ impl<'a> ProviderDispatchRef<'a> {
         temperature: Option<f64>,
         refusal: crate::AnthropicRefusalError,
     ) -> anyhow::Result<ChatResponse> {
+        self.chat_after_stream_refusal_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            refusal,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+        .await
+    }
+
+    pub async fn chat_after_stream_refusal_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        refusal: crate::AnthropicRefusalError,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> anyhow::Result<ChatResponse> {
         crate::reliable::scope_stream_refusal_recovery(
             refusal,
-            self.chat(request, model, temperature),
+            self.chat_with_tool_round_policy(request, model, temperature, policy),
         )
         .await
     }
@@ -981,6 +1124,23 @@ impl<'a> ProviderDispatchRef<'a> {
         temperature: Option<f64>,
         options: StreamOptions,
     ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
+        self.stream_chat_with_tool_round_policy(
+            request,
+            model,
+            temperature,
+            options,
+            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
+        )
+    }
+
+    pub fn stream_chat_with_tool_round_policy(
+        &self,
+        request: ChatRequest<'_>,
+        model: &str,
+        temperature: Option<f64>,
+        options: StreamOptions,
+        policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
         let attribution = zeroclaw_log::attribution_span!(self.inner);
         let _attribution_enter = attribution.enter();
         let model_scope = zeroclaw_log::info_span!(
@@ -990,7 +1150,16 @@ impl<'a> ProviderDispatchRef<'a> {
         );
         let provider_ref = provider_reference(self.inner);
         let model_name = model.to_string();
-        let inner_stream = self.inner.stream_chat(request, model, temperature, options);
+        let inner_stream = {
+            let _model_enter = model_scope.enter();
+            self.inner.stream_chat_with_tool_round_policy(
+                request,
+                model,
+                temperature,
+                options,
+                policy,
+            )
+        };
         drop(_attribution_enter);
         let mut inner_stream = inner_stream;
         let mut attempt = accounting::AttemptState::unstarted(provider_ref, model_name);
@@ -1228,7 +1397,7 @@ mod tests {
     use zeroclaw_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
     use zeroclaw_api::model_provider::{
         ChatRequest, ChatResponse, ModelProvider, StreamChunk, StreamEvent, StreamOptions,
-        StreamResult,
+        StreamResult, ToolRoundPolicy,
     };
 
     struct FakeAnthropic {
@@ -1624,6 +1793,7 @@ mod tests {
 
     struct StreamingFake {
         alias: String,
+        expected_policy: ToolRoundPolicy,
     }
 
     impl Attributable for StreamingFake {
@@ -1647,6 +1817,18 @@ mod tests {
             anyhow::bail!("not used in stream test")
         }
 
+        fn stream_chat_with_tool_round_policy(
+            &self,
+            request: ChatRequest<'_>,
+            model: &str,
+            temperature: Option<f64>,
+            options: StreamOptions,
+            policy: ToolRoundPolicy,
+        ) -> futures_util::stream::BoxStream<'static, StreamResult<StreamEvent>> {
+            assert_eq!(policy, self.expected_policy);
+            self.stream_chat(request, model, temperature, options)
+        }
+
         fn stream_chat(
             &self,
             _request: ChatRequest<'_>,
@@ -1654,6 +1836,11 @@ mod tests {
             _temperature: Option<f64>,
             _options: StreamOptions,
         ) -> futures_util::stream::BoxStream<'static, StreamResult<StreamEvent>> {
+            zeroclaw_log::record!(
+                INFO,
+                zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note),
+                "streaming-fake stream created"
+            );
             futures_util::stream::unfold(0u8, |state| async move {
                 match state {
                     0 => {
@@ -1810,7 +1997,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_stream_chunk_records_carry_attribution() {
+    async fn dispatch_stream_creation_and_chunk_records_carry_attribution() {
+        for policy in [ToolRoundPolicy::Batch, ToolRoundPolicy::Single] {
+            assert_stream_creation_and_chunk_records_carry_attribution(false, policy).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_ref_stream_creation_and_chunk_records_carry_attribution() {
+        for policy in [ToolRoundPolicy::Batch, ToolRoundPolicy::Single] {
+            assert_stream_creation_and_chunk_records_carry_attribution(true, policy).await;
+        }
+    }
+
+    async fn assert_stream_creation_and_chunk_records_carry_attribution(
+        borrowed: bool,
+        policy: ToolRoundPolicy,
+    ) {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
         let _hook_guard = zeroclaw_log::__private_test_hook_lock();
         zeroclaw_log::try_install_capture_subscriber();
@@ -1819,35 +2022,50 @@ mod tests {
 
         let fake: Arc<dyn ModelProvider> = Arc::new(StreamingFake {
             alias: "stream-alias".into(),
+            expected_policy: policy,
         });
-        let dispatch = ProviderDispatch::new(fake);
         let request = ChatRequest {
             messages: &[],
             tools: None,
             thinking: None,
         };
-        let mut stream =
-            dispatch.stream_chat(request, "claude-sonnet-4-6", None, StreamOptions::default());
+        let mut stream = if borrowed {
+            ProviderDispatch::from_ref(fake.as_ref()).stream_chat_with_tool_round_policy(
+                request,
+                "claude-sonnet-4-6",
+                None,
+                StreamOptions::default(),
+                policy,
+            )
+        } else {
+            ProviderDispatch::new(fake).stream_chat_with_tool_round_policy(
+                request,
+                "claude-sonnet-4-6",
+                None,
+                StreamOptions::default(),
+                policy,
+            )
+        };
         while stream.next().await.is_some() {}
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let mut found = false;
-        while !found && std::time::Instant::now() < deadline {
+        let mut found_creation = false;
+        let mut found_chunk = false;
+        while !(found_creation && found_chunk) && std::time::Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let step = remaining.min(std::time::Duration::from_millis(50));
             match tokio::time::timeout(step, rx.recv()).await {
                 Ok(Ok(value)) => {
-                    if value
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.contains("streaming-fake chunk"))
-                        .unwrap_or(false)
-                    {
+                    let message = value.get("message").and_then(|value| value.as_str());
+                    if matches!(
+                        message,
+                        Some("streaming-fake stream created" | "streaming-fake chunk")
+                    ) {
                         let zc = value.get("zeroclaw").expect("zeroclaw block present");
                         assert_eq!(
                             zc.get("model_provider_alias").and_then(|v| v.as_str()),
                             Some("stream-alias"),
-                            "stream chunk record not attributed; zc: {zc:?}",
+                            "stream record not attributed; zc: {zc:?}",
                         );
                         assert_eq!(
                             zc.get("model_provider_type").and_then(|v| v.as_str()),
@@ -1857,7 +2075,8 @@ mod tests {
                             zc.get("model").and_then(|v| v.as_str()),
                             Some("claude-sonnet-4-6"),
                         );
-                        found = true;
+                        found_creation |= message == Some("streaming-fake stream created");
+                        found_chunk |= message == Some("streaming-fake chunk");
                     }
                 }
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
@@ -1865,7 +2084,11 @@ mod tests {
                 Err(_elapsed) => {}
             }
         }
-        assert!(found, "stream chunk record was not attributed");
+        assert!(
+            found_creation,
+            "stream creation record was not attributed with provider/model"
+        );
+        assert!(found_chunk, "stream chunk record was not attributed");
         zeroclaw_log::clear_broadcast_hook();
     }
 

@@ -23,10 +23,8 @@ pub(in crate::orchestrator) async fn deliver_matrix_goal_command(
     let MatrixGoalCommandSubmission::Deferred {
         supervisor,
         supervisor_slot,
-        mut settings,
-        context,
+        settings_source,
         submission,
-        history_key,
     } = command
     else {
         return;
@@ -54,16 +52,11 @@ pub(in crate::orchestrator) async fn deliver_matrix_goal_command(
                     return;
                 }
             };
-            settings = match matrix_goal_settings(context.as_ref(), &history_key) {
-                Ok(settings) => settings,
-                Err(error) => {
-                    drop(ready);
-                    log_delivery_error("Goal deferred settings could not be resolved", &error);
-                    send_command_failed(channel.as_ref(), &message).await;
-                    return;
-                }
-            };
-            let commit = match ready.commit(settings.clone()).await {
+            // Resolve the paired Config/revision from this host generation's
+            // captured canonical source after waiting, never an ambient store.
+            let snapshot = settings_source.snapshot();
+            let settings = snapshot.settings();
+            let commit = match ready.commit(&settings).await {
                 Ok(commit) => commit,
                 Err(error) => {
                     log_delivery_error("Goal deferred command could not commit", &error);
@@ -87,10 +80,8 @@ pub(in crate::orchestrator) async fn deliver_matrix_goal_command(
             let command = MatrixGoalCommandSubmission::Deferred {
                 supervisor,
                 supervisor_slot,
-                settings,
-                context,
+                settings_source,
                 submission: Box::new(GoalControlAdmission::Direct(commit.release())),
-                history_key,
             };
             if let Err(error) = delivery {
                 log_delivery_error(
@@ -109,10 +100,8 @@ pub(in crate::orchestrator) async fn deliver_matrix_goal_command(
     let command = MatrixGoalCommandSubmission::Deferred {
         supervisor,
         supervisor_slot,
-        settings,
-        context,
+        settings_source,
         submission: Box::new(submission),
-        history_key,
     };
     finish_after_response(command, channel.as_ref(), &message, false).await;
 }

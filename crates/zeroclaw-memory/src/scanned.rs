@@ -621,6 +621,23 @@ impl<M: Memory> Memory for ScannedMemory<M> {
             .await
     }
 
+    async fn store_with_options_and_agent(
+        &self,
+        key: &str,
+        content: &str,
+        category: MemoryCategory,
+        session_id: Option<&str>,
+        options: StoreOptions,
+        agent_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let content = self.process_content(key, content, options.namespace.as_deref())?;
+        self.enforce_policy(key, options.namespace.as_deref(), &category)
+            .await?;
+        self.inner
+            .store_with_options_and_agent(key, &content, category, session_id, options, agent_id)
+            .await
+    }
+
     async fn store_with_agent(
         &self,
         key: &str,
@@ -717,6 +734,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn typed_agent_write_preserves_metadata_and_enforces_policy() {
+        use zeroclaw_api::memory_traits::MemoryKind;
+
+        let tmp = TempDir::new().unwrap();
+        let mem = scanned(
+            &tmp,
+            &MemoryPolicyConfig {
+                redact_on_write: true,
+                read_only_namespaces: vec!["archive".into()],
+                ..Default::default()
+            },
+        );
+        let agent_id = mem.ensure_agent_uuid("web").await.unwrap();
+        let write = |key, content, namespace: Option<&str>| {
+            mem.store_with_options_and_agent(
+                key,
+                content,
+                MemoryCategory::Daily,
+                None,
+                StoreOptions {
+                    kind: Some(MemoryKind::Episodic),
+                    namespace: namespace.map(str::to_owned),
+                    ..Default::default()
+                },
+                Some(&agent_id),
+            )
+        };
+
+        write("clean", INLINE_API_KEY, None).await.unwrap();
+        let entry = mem.inner.get("clean").await.unwrap().unwrap();
+        assert_eq!(entry.kind, Some(MemoryKind::Episodic));
+        assert_eq!(entry.agent_id.as_deref(), Some(agent_id.as_str()));
+        assert_eq!(entry.content, "[REDACTED:api_key]");
+
+        let scan_error = write("flagged", FLAGGED, None).await.unwrap_err();
+        assert!(scan_error.to_string().contains("content scan"));
+        assert!(
+            write("blocked", "clean text", Some("archive"))
+                .await
+                .is_err()
+        );
+        assert_eq!(mem.inner.count().await.unwrap(), 1);
+    }
+
+    #[tokio::test]
     async fn block_on_read_persists_but_withholds_at_read() {
         let tmp = TempDir::new().unwrap();
         let mem = scanned(&tmp, &policy("on", "block-on-read"));
@@ -797,6 +859,32 @@ mod tests {
 
         let entry = mem.get("contact").await.unwrap().unwrap();
         assert_eq!(entry.content, "email [REDACTED:email]");
+    }
+
+    #[tokio::test]
+    async fn redaction_persists_all_matches_without_changing_unicode_context() {
+        let tmp = TempDir::new().unwrap();
+        let policy = MemoryPolicyConfig {
+            redact_on_write: true,
+            ..MemoryPolicyConfig::default()
+        };
+        // Multibyte prefixes, intervening text, and suffixes make byte offsets
+        // differ from character counts for both matches.
+        let content = format!("前言🦀 {INLINE_API_KEY}\n中间 e\u{301} {INLINE_API_KEY} 结束🌍");
+        let expected = "前言🦀 [REDACTED:api_key]\n中间 e\u{301} [REDACTED:api_key] 结束🌍";
+        {
+            let mem = scanned(&tmp, &policy);
+            mem.store("unicode", &content, MemoryCategory::Core, None)
+                .await
+                .unwrap();
+        }
+
+        // Reopen the raw backend so read-time scanning cannot hide a secret
+        // that was accidentally persisted by the write decorator.
+        let raw = SqliteMemory::new("sqlite", tmp.path()).unwrap();
+        let entry = raw.get("unicode").await.unwrap().unwrap();
+        assert_eq!(entry.content, expected);
+        assert_eq!(raw.count().await.unwrap(), 1);
     }
 
     #[tokio::test]
