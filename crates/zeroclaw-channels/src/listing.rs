@@ -84,16 +84,6 @@ const CHANNEL_COMPILE_SPECS: &[ChannelCompileSpec] = &[
         compiled: cfg!(feature = "channel-email"),
     },
     ChannelCompileSpec {
-        schema_name: Some("IRC"),
-        type_keys: &["irc"],
-        compiled: cfg!(feature = "channel-irc"),
-    },
-    ChannelCompileSpec {
-        schema_name: Some("Twitch"),
-        type_keys: &["twitch"],
-        compiled: cfg!(feature = "channel-twitch"),
-    },
-    ChannelCompileSpec {
         schema_name: Some("Lark"),
         type_keys: &["lark", "feishu"],
         compiled: cfg!(feature = "channel-lark"),
@@ -294,6 +284,11 @@ mod tests {
     use super::{CHANNEL_COMPILE_SPECS, ChannelsConfig};
     use super::{compiled_channels, configured_uncompiled_channels, is_channel_type_compiled};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn empty_qr_pairing_channel_is_not_supported() {
+        assert!(super::qr_pairing_channel("").is_none());
+    }
 
     #[cfg(feature = "default-channels")]
     #[test]

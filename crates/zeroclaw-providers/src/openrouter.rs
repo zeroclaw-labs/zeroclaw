@@ -14,7 +14,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
+use zeroclaw_api::media::{MarkerKind, RenderedMarker};
 use zeroclaw_api::tool::ToolSpec;
+use zeroclaw_api::tool_carrier::classify;
+use zeroclaw_config::schema::ToolResultImagePolicy;
+
+const TOOL_RESULT_IMAGE_OMITTED_NOTICE: &str = "[tool-result image omitted by provider policy]";
 
 pub struct OpenRouterModelProvider {
     /// `[providers.models.<family>.<alias>]` config-key alias.
@@ -23,8 +28,9 @@ pub struct OpenRouterModelProvider {
     timeout_secs: u64,
     max_tokens: Option<u32>,
     extra_body: Option<serde_json::Value>,
+    tool_result_image_policy: ToolResultImagePolicy,
     #[cfg(test)]
-    streaming_base_url: Option<String>,
+    test_base_url: Option<String>,
 }
 
 /// OpenRouter's public aggregator endpoint.
@@ -87,6 +93,14 @@ struct ImageUrlPart {
 #[derive(Debug, Deserialize)]
 struct ApiChatResponse {
     choices: Vec<Choice>,
+    #[serde(default)]
+    usage: Option<serde_json::Value>,
+}
+
+impl crate::dispatch::accounting::ObserveRejectedStringWire for ApiChatResponse {
+    fn observe_rejected_usage(wire: &serde_json::Value) {
+        crate::dispatch::accounting::observe_raw_string_usage(wire.get("usage"), true);
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -215,8 +229,9 @@ pub struct OpenRouterBuilder {
     timeout_secs: Option<u64>,
     max_tokens: Option<u32>,
     extra_body: Option<serde_json::Value>,
+    tool_result_image_policy: ToolResultImagePolicy,
     #[cfg(test)]
-    streaming_base_url: Option<String>,
+    test_base_url: Option<String>,
 }
 
 impl OpenRouterBuilder {
@@ -253,9 +268,15 @@ impl OpenRouterBuilder {
         self
     }
 
+    /// Set how images declared on native `role = "tool"` results are delivered.
+    pub fn tool_result_image_policy(mut self, policy: ToolResultImagePolicy) -> Self {
+        self.tool_result_image_policy = policy;
+        self
+    }
+
     #[cfg(test)]
-    fn streaming_base_url(mut self, base_url: &str) -> Self {
-        self.streaming_base_url = Some(base_url.trim_end_matches('/').to_string());
+    fn test_base_url(mut self, base_url: &str) -> Self {
+        self.test_base_url = Some(base_url.trim_end_matches('/').to_string());
         self
     }
 
@@ -268,8 +289,9 @@ impl OpenRouterBuilder {
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS),
             max_tokens: self.max_tokens,
             extra_body: self.extra_body,
+            tool_result_image_policy: self.tool_result_image_policy,
             #[cfg(test)]
-            streaming_base_url: self.streaming_base_url,
+            test_base_url: self.test_base_url,
         }
     }
 }
@@ -284,8 +306,9 @@ impl OpenRouterModelProvider {
             timeout_secs: None,
             max_tokens: None,
             extra_body: None,
+            tool_result_image_policy: ToolResultImagePolicy::default(),
             #[cfg(test)]
-            streaming_base_url: None,
+            test_base_url: None,
         }
     }
     fn convert_tools(tools: Option<&[ToolSpec]>) -> Option<Vec<NativeToolSpec>> {
@@ -308,8 +331,16 @@ impl OpenRouterModelProvider {
         if valid.is_empty() { None } else { Some(valid) }
     }
 
+    #[cfg(test)]
     fn convert_messages(messages: &[ChatMessage]) -> Vec<NativeMessage> {
-        messages
+        Self::convert_messages_with_policy(messages, ToolResultImagePolicy::default())
+    }
+
+    fn convert_messages_with_policy(
+        messages: &[ChatMessage],
+        tool_result_image_policy: ToolResultImagePolicy,
+    ) -> Vec<NativeMessage> {
+        let native: Vec<NativeMessage> = messages
             .iter()
             .map(|m| {
                 if m.role == "assistant"
@@ -357,11 +388,21 @@ impl OpenRouterModelProvider {
                         .get("tool_call_id")
                         .and_then(serde_json::Value::as_str)
                         .map(ToString::to_string);
-                    let content = value
+                    // Declared attachments on the native tool-result envelope are
+                    // the sole image source; the body text is never scanned.
+                    let attachments = classify("tool", &m.content)
+                        .filter(|parts| parts.declared)
+                        .map(|parts| parts.attachments)
+                        .unwrap_or_default();
+                    let body = value
                         .get("content")
                         .and_then(serde_json::Value::as_str)
-                        .map(|value| MessageContent::Text(value.to_string()))
-                        .or_else(|| Some(MessageContent::Text(m.content.clone())));
+                        .unwrap_or(m.content.as_str());
+                    let content = Some(Self::tool_carrier_content(
+                        body,
+                        &attachments,
+                        tool_result_image_policy,
+                    ));
                     return NativeMessage {
                         role: "tool".to_string(),
                         content,
@@ -379,7 +420,161 @@ impl OpenRouterModelProvider {
                     reasoning_content: None,
                 }
             })
-            .collect()
+            .collect();
+
+        // Relocate `image_url` parts out of `role:"tool"` messages into a
+        // following `role:"user"` message so upstream providers behind
+        // OpenRouter that only accept images on user turns deliver them cleanly.
+        if tool_result_image_policy == ToolResultImagePolicy::Relocate {
+            Self::relocate_tool_result_images(native)
+        } else {
+            native
+        }
+    }
+
+    fn tool_carrier_content(
+        body: &str,
+        attachments: &[RenderedMarker],
+        policy: ToolResultImagePolicy,
+    ) -> MessageContent {
+        let image_refs: Vec<&str> = attachments
+            .iter()
+            .filter(|marker| marker.kind == MarkerKind::Image)
+            .map(|marker| marker.target.as_str())
+            .collect();
+        if image_refs.is_empty() {
+            return MessageContent::Text(body.to_string());
+        }
+        if policy == ToolResultImagePolicy::Omit {
+            let mut text = body.to_string();
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(TOOL_RESULT_IMAGE_OMITTED_NOTICE);
+            return MessageContent::Text(text);
+        }
+        let mut parts = Vec::with_capacity(image_refs.len() + 1);
+        let trimmed_body = body.trim();
+        if !trimmed_body.is_empty() {
+            parts.push(MessagePart::Text {
+                text: trimmed_body.to_string(),
+                cache_control: None,
+            });
+        }
+        for image_ref in image_refs {
+            parts.push(MessagePart::ImageUrl {
+                image_url: ImageUrlPart {
+                    url: image_ref.to_string(),
+                },
+            });
+        }
+        MessageContent::Parts(parts)
+    }
+
+    fn relocate_tool_result_images(messages: Vec<NativeMessage>) -> Vec<NativeMessage> {
+        let needs_relocation = messages
+            .iter()
+            .any(|m| m.role == "tool" && matches!(m.content, Some(MessageContent::Parts(_))));
+        if !needs_relocation {
+            return messages;
+        }
+
+        let mut out = Vec::with_capacity(messages.len() + 1);
+        let mut pending_groups: Vec<(usize, Vec<MessagePart>)> = Vec::new();
+        let mut image_ordinal = 0usize;
+        for mut message in messages {
+            let is_image_tool =
+                message.role == "tool" && matches!(message.content, Some(MessageContent::Parts(_)));
+            if is_image_tool {
+                if let Some(MessageContent::Parts(parts)) = message.content.take() {
+                    let mut texts: Vec<String> = Vec::new();
+                    let mut images: Vec<MessagePart> = Vec::new();
+                    for part in parts {
+                        match part {
+                            MessagePart::ImageUrl { .. } => images.push(part),
+                            MessagePart::Text { text, .. } => texts.push(text),
+                        }
+                    }
+                    let mut text = texts.join("\n");
+                    if images.is_empty() {
+                        if text.is_empty() {
+                            text = "[image]".to_string();
+                        }
+                    } else {
+                        image_ordinal += 1;
+                        let marker = format!(
+                            "[external tool output - image from tool result {image_ordinal} relocated to a following user message]"
+                        );
+                        text = if text.is_empty() {
+                            marker
+                        } else {
+                            format!("{text}\n{marker}")
+                        };
+                        pending_groups.push((image_ordinal, images));
+                    }
+                    message.content = Some(MessageContent::Text(text));
+                }
+                out.push(message);
+                continue;
+            }
+
+            if message.role != "tool" && !pending_groups.is_empty() {
+                let groups = std::mem::take(&mut pending_groups);
+                if message.role == "user" {
+                    Self::merge_image_groups_into_user(&mut message, groups);
+                } else {
+                    out.push(Self::user_image_message(groups));
+                }
+            }
+            out.push(message);
+        }
+        if !pending_groups.is_empty() {
+            out.push(Self::user_image_message(pending_groups));
+        }
+        out
+    }
+
+    fn image_group_parts(groups: Vec<(usize, Vec<MessagePart>)>) -> Vec<MessagePart> {
+        let mut parts: Vec<MessagePart> = Vec::new();
+        for (ordinal, images) in groups {
+            if images.is_empty() {
+                continue;
+            }
+            parts.push(MessagePart::Text {
+                text: format!("[external tool output - image from tool result {ordinal}]"),
+                cache_control: None,
+            });
+            parts.extend(images);
+        }
+        parts
+    }
+
+    fn merge_image_groups_into_user(
+        message: &mut NativeMessage,
+        groups: Vec<(usize, Vec<MessagePart>)>,
+    ) {
+        let mut parts: Vec<MessagePart> = match message.content.take() {
+            Some(MessageContent::Parts(existing)) => existing,
+            Some(MessageContent::Text(text)) if !text.is_empty() => {
+                vec![MessagePart::Text {
+                    text,
+                    cache_control: None,
+                }]
+            }
+            _ => Vec::new(),
+        };
+        parts.extend(Self::image_group_parts(groups));
+        message.content = Some(MessageContent::Parts(parts));
+    }
+
+    fn user_image_message(groups: Vec<(usize, Vec<MessagePart>)>) -> NativeMessage {
+        NativeMessage {
+            role: "user".to_string(),
+            content: Some(MessageContent::Parts(Self::image_group_parts(groups))),
+            tool_call_id: None,
+            tool_calls: None,
+            reasoning_content: None,
+        }
     }
 
     fn build_chat_with_system_request(
@@ -573,13 +768,13 @@ impl OpenRouterModelProvider {
         )
     }
 
-    fn streaming_endpoint_url(&self, path: &str) -> String {
+    fn chat_completions_url(&self) -> String {
         #[cfg(test)]
-        if let Some(base_url) = self.streaming_base_url.as_deref() {
-            return format!("{base_url}/{}", path.trim_start_matches('/'));
+        if let Some(base_url) = self.test_base_url.as_deref() {
+            return format!("{base_url}/chat/completions");
         }
 
-        endpoint_url(path)
+        endpoint_url("chat/completions")
     }
 }
 
@@ -673,7 +868,7 @@ impl ModelProvider for OpenRouterModelProvider {
         let body = self.merge_extra_body(&request)?;
         let response = self
             .http_client()
-            .post(endpoint_url("chat/completions"))
+            .post(self.chat_completions_url())
             .header("Authorization", format!("Bearer {credential}"))
             .header("HTTP-Referer", "https://github.com/zeroclaw-labs/zeroclaw")
             .header("X-Title", "ZeroClaw")
@@ -683,15 +878,17 @@ impl ModelProvider for OpenRouterModelProvider {
             .await?;
 
         if !response.status().is_success() {
-            return Err(super::api_error("OpenRouter", response).await);
+            return Err(
+                super::string_wire_api_error::<ApiChatResponse>("OpenRouter", response).await,
+            );
         }
 
         let resp_body = Self::read_response_body("OpenRouter", response).await?;
-        let chat_response = Self::parse_response_body::<ApiChatResponse>(
-            "OpenRouter",
-            &resp_body,
-            "chat-completions",
-        )?;
+        let crate::dispatch::accounting::StringWireResponse(chat_response) =
+            Self::parse_response_body::<
+                crate::dispatch::accounting::StringWireResponse<ApiChatResponse>,
+            >("OpenRouter", &resp_body, "chat-completions")?;
+        crate::dispatch::accounting::observe_raw_string_usage(chat_response.usage.as_ref(), true);
 
         chat_response
             .choices
@@ -728,25 +925,20 @@ impl ModelProvider for OpenRouterModelProvider {
             )
         })?;
 
-        let api_messages: Vec<Message> = messages
-            .iter()
-            .map(|m| Message {
-                role: m.role.clone(),
-                content: Self::to_message_content(&m.role, &m.content),
-            })
-            .collect();
-
-        let request = ChatRequest {
+        let request = NativeChatRequest {
             model: model.to_string(),
-            messages: api_messages,
+            messages: Self::convert_messages_with_policy(messages, self.tool_result_image_policy),
             temperature,
+            tools: None,
+            tool_choice: None,
             max_tokens: self.max_tokens,
+            stream: None,
         };
 
         let body = self.merge_extra_body(&request)?;
         let response = self
             .http_client()
-            .post(endpoint_url("chat/completions"))
+            .post(self.chat_completions_url())
             .header("Authorization", format!("Bearer {credential}"))
             .header("HTTP-Referer", "https://github.com/zeroclaw-labs/zeroclaw")
             .header("X-Title", "ZeroClaw")
@@ -804,7 +996,10 @@ impl ModelProvider for OpenRouterModelProvider {
         let tools = Self::convert_tools(request.tools);
         let native_request = NativeChatRequest {
             model: model.to_string(),
-            messages: Self::convert_messages(request.messages),
+            messages: Self::convert_messages_with_policy(
+                request.messages,
+                self.tool_result_image_policy,
+            ),
             temperature,
             tool_choice: tools
                 .as_ref()
@@ -817,7 +1012,7 @@ impl ModelProvider for OpenRouterModelProvider {
         let body = self.merge_extra_body(&native_request)?;
         let response = self
             .http_client()
-            .post(endpoint_url("chat/completions"))
+            .post(self.chat_completions_url())
             .header("Authorization", format!("Bearer {credential}"))
             .header("HTTP-Referer", "https://github.com/zeroclaw-labs/zeroclaw")
             .header("X-Title", "ZeroClaw")
@@ -904,7 +1099,10 @@ impl ModelProvider for OpenRouterModelProvider {
         let tools = Self::convert_tools(request.tools);
         let native_request = NativeChatRequest {
             model: model.to_string(),
-            messages: Self::convert_messages(request.messages),
+            messages: Self::convert_messages_with_policy(
+                request.messages,
+                self.tool_result_image_policy,
+            ),
             temperature,
             tool_choice: tools
                 .as_ref()
@@ -926,7 +1124,7 @@ impl ModelProvider for OpenRouterModelProvider {
         };
 
         let client = self.streaming_http_client();
-        let endpoint_url = self.streaming_endpoint_url("chat/completions");
+        let endpoint_url = self.chat_completions_url();
         let count_tokens = options.count_tokens;
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
@@ -1037,7 +1235,8 @@ impl ModelProvider for OpenRouterModelProvider {
 
         // Convert ChatMessage to NativeMessage, preserving structured assistant/tool entries
         // when history contains native tool-call metadata.
-        let native_messages = Self::convert_messages(messages);
+        let native_messages =
+            Self::convert_messages_with_policy(messages, self.tool_result_image_policy);
 
         let native_request = NativeChatRequest {
             model: model.to_string(),
@@ -1054,7 +1253,7 @@ impl ModelProvider for OpenRouterModelProvider {
         let body = self.merge_extra_body(&native_request)?;
         let response = self
             .http_client()
-            .post(endpoint_url("chat/completions"))
+            .post(self.chat_completions_url())
             .header("Authorization", format!("Bearer {credential}"))
             .header("HTTP-Referer", "https://github.com/zeroclaw-labs/zeroclaw")
             .header("X-Title", "ZeroClaw")
@@ -1130,6 +1329,749 @@ impl ::zeroclaw_api::attribution::Attributable for OpenRouterModelProvider {
 mod tests {
     use super::*;
     use crate::traits::{ChatMessage, ModelProvider};
+
+    #[tokio::test]
+    async fn goal_openrouter_string_null_usage_matches_structured_dispatch() {
+        use crate::dispatch::{
+            AccountedChatScope, AttemptUsageOutcome, InvalidUsageReason, ProviderDispatch,
+        };
+        use axum::{Json, Router, routing::post};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        fn signature(
+            outcome: &AttemptUsageOutcome,
+        ) -> (
+            u8,
+            Option<InvalidUsageReason>,
+            Option<u64>,
+            Option<u64>,
+            Option<u64>,
+        ) {
+            match outcome {
+                AttemptUsageOutcome::Missing => (0, None, None, None, None),
+                AttemptUsageOutcome::Complete(usage) => (
+                    1,
+                    None,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.cached_input_tokens,
+                ),
+                AttemptUsageOutcome::Invalid { observed, reason } => (
+                    2,
+                    Some(*reason),
+                    observed.input_tokens,
+                    observed.output_tokens,
+                    observed.cached_input_tokens,
+                ),
+                AttemptUsageOutcome::OutcomeUnknown { .. } => panic!("unexpected unknown outcome"),
+            }
+        }
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let usages = [
+            (
+                serde_json::json!({"prompt_tokens":8,"completion_tokens":3,"prompt_tokens_details":null}),
+                (1, None, Some(8), Some(3), None),
+            ),
+            (
+                serde_json::json!({"prompt_tokens":8,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":null}}),
+                (1, None, Some(8), Some(3), None),
+            ),
+            (
+                serde_json::json!({"prompt_tokens":null,"completion_tokens":3}),
+                (
+                    2,
+                    Some(InvalidUsageReason::MissingInput),
+                    None,
+                    Some(3),
+                    None,
+                ),
+            ),
+            (
+                serde_json::json!({"prompt_tokens":null,"completion_tokens":null}),
+                (0, None, None, None, None),
+            ),
+            (serde_json::json!({}), (0, None, None, None, None)),
+            (
+                serde_json::json!({"prompt_tokens":8,"completion_tokens":null}),
+                (
+                    2,
+                    Some(InvalidUsageReason::MissingOutput),
+                    Some(8),
+                    None,
+                    None,
+                ),
+            ),
+            (
+                serde_json::json!({"prompt_tokens":0,"completion_tokens":0}),
+                (1, None, Some(0), Some(0), None),
+            ),
+        ];
+        let replies = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/api/v1/chat/completions",
+            post({
+                let replies = Arc::clone(&replies);
+                let requests = Arc::clone(&requests);
+                move |Json(_body): Json<serde_json::Value>| {
+                    let replies = Arc::clone(&replies);
+                    let requests = Arc::clone(&requests);
+                    async move {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        Json(replies.lock().unwrap().pop_front().unwrap())
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/v1", listener.local_addr().unwrap());
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let _server = scopeguard::guard(server, |server| server.abort());
+        let provider = OpenRouterModelProvider::builder("fixture")
+            .credential(Some("synthetic-key"))
+            .streaming_base_url(&url)
+            .build();
+        let dispatch = ProviderDispatch::new(Arc::new(provider));
+        let messages = [ChatMessage::user("hello")];
+
+        for (case, (usage, expected)) in usages.into_iter().enumerate() {
+            let body = serde_json::json!({"choices":[{"message":{"content":"ok"}}],"usage":usage});
+            replies.lock().unwrap().extend([body.clone(), body]);
+            let string_scope = AccountedChatScope::new_with_string_usage();
+            assert_eq!(
+                string_scope
+                    .scope(dispatch.chat_with_system(None, "hello", "model", None))
+                    .await
+                    .unwrap(),
+                "ok"
+            );
+            let string_report = string_scope.take();
+            let structured_scope = AccountedChatScope::new();
+            structured_scope
+                .scope(dispatch.chat(
+                    ProviderChatRequest {
+                        messages: &messages,
+                        tools: None,
+                        thinking: None,
+                    },
+                    "model",
+                    None,
+                ))
+                .await
+                .unwrap();
+            let structured_report = structured_scope.take();
+            assert_eq!(string_report.attempts().len(), 1);
+            assert_eq!(structured_report.attempts().len(), 1);
+            assert_eq!(signature(string_report.attempts()[0].outcome()), expected);
+            assert_eq!(
+                signature(string_report.attempts()[0].outcome()),
+                signature(structured_report.attempts()[0].outcome())
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 2 * (case + 1));
+        }
+    }
+
+    // Loopback proves request construction and response handling, not live TLS,
+    // vendor authentication, model availability, or billing behavior.
+    #[tokio::test]
+    async fn goal_string_usage_openrouter_actual_dispatch() {
+        use crate::dispatch::{
+            AccountedChatScope, AttemptUsageOutcome, InvalidUsageReason, ProviderDispatch,
+        };
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, Method, StatusCode, Uri},
+            routing::post,
+        };
+        use serde_json::{Value, json};
+        use std::{
+            collections::VecDeque,
+            sync::{Arc, Mutex},
+        };
+        use tokio::sync::{Notify, mpsc};
+
+        struct Script {
+            status: StatusCode,
+            body: Value,
+            hold: bool,
+        }
+        struct Capture {
+            method: Method,
+            uri: Uri,
+            headers: HeaderMap,
+            body: Value,
+        }
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let scripts = Arc::new(Mutex::new(VecDeque::<Script>::new()));
+        let (capture_tx, mut capture_rx) = mpsc::unbounded_channel();
+        let (finished_tx, mut finished_rx) = mpsc::unbounded_channel();
+        let release = Arc::new(Notify::new());
+        let app = Router::new().route(
+            "/api/v1/chat/completions",
+            post({
+                let scripts = Arc::clone(&scripts);
+                let release = Arc::clone(&release);
+                move |method: Method, uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
+                    let scripts = Arc::clone(&scripts);
+                    let capture_tx = capture_tx.clone();
+                    let finished_tx = finished_tx.clone();
+                    let release = Arc::clone(&release);
+                    async move {
+                        let script = scripts
+                            .lock()
+                            .unwrap()
+                            .pop_front()
+                            .expect("unexpected request");
+                        capture_tx
+                            .send(Capture {
+                                method,
+                                uri,
+                                headers,
+                                body,
+                            })
+                            .unwrap();
+                        if script.hold {
+                            let _finished = scopeguard::guard(finished_tx, |tx| {
+                                let _ = tx.send(());
+                            });
+                            release.notified().await;
+                        }
+                        (script.status, Json(script.body))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = ::zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut server = scopeguard::guard(server, |server| server.abort());
+        let _release_on_unwind =
+            scopeguard::guard(Arc::clone(&release), |release| release.notify_one());
+        let provider = OpenRouterModelProvider::builder("goal-router")
+            .credential(Some("synthetic-key"))
+            .max_tokens(Some(123))
+            .test_base_url(&format!("http://{addr}/api/v1"))
+            .build();
+        assert_eq!(
+            endpoint_url("chat/completions"),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
+        let canonical = OpenRouterModelProvider::builder("canonical").build();
+        assert_eq!(
+            canonical.chat_completions_url(),
+            endpoint_url("chat/completions")
+        );
+        let dispatch = ProviderDispatch::from_ref(&provider);
+        let valid = json!({"choices":[{"message":{"content":"  answer\n"}}],"usage":{"prompt_tokens":8,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":2}}});
+        let enqueue = |body: Value, status: StatusCode, hold: bool| {
+            scripts
+                .lock()
+                .unwrap()
+                .push_back(Script { status, body, hold });
+        };
+        let check_capture = |capture: Capture,
+                             temperature: Option<f64>,
+                             max_tokens: Option<u32>| {
+            assert_eq!(capture.method, Method::POST);
+            assert_eq!(
+                capture.uri.path_and_query().unwrap().as_str(),
+                "/api/v1/chat/completions"
+            );
+            assert_eq!(capture.headers["authorization"], "Bearer synthetic-key");
+            assert_eq!(capture.headers["content-type"], "application/json");
+            assert_eq!(
+                capture.headers["http-referer"],
+                "https://github.com/zeroclaw-labs/zeroclaw"
+            );
+            assert_eq!(capture.headers["x-title"], "ZeroClaw");
+            assert_eq!(
+                capture.headers["x-openrouter-categories"],
+                "personal-agent,cli-agent"
+            );
+            assert_eq!(capture.body["model"], "fixture/model");
+            assert_eq!(
+                capture.body["messages"],
+                json!([
+                    {"role":"system","content":[{"type":"text","text":"system\nbytes","cache_control":{"type":"ephemeral"}}]},
+                    {"role":"user","content":"user\nbytes"}
+                ])
+            );
+            match temperature {
+                Some(t) => assert_eq!(capture.body["temperature"], json!(t)),
+                None => assert!(capture.body.get("temperature").is_none()),
+            }
+            match max_tokens {
+                Some(n) => assert_eq!(capture.body["max_tokens"], json!(n)),
+                None => assert!(capture.body.get("max_tokens").is_none()),
+            }
+        };
+        async fn receive(rx: &mut mpsc::UnboundedReceiver<Capture>) -> Capture {
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        // Direct and ordinary collectors must preserve text/request while not capturing String usage.
+        enqueue(valid.clone(), StatusCode::OK, false);
+        assert_eq!(
+            dispatch
+                .chat_with_system(
+                    Some("system\nbytes"),
+                    "user\nbytes",
+                    "fixture/model",
+                    Some(0.25)
+                )
+                .await
+                .unwrap(),
+            "  answer\n"
+        );
+        check_capture(receive(&mut capture_rx).await, Some(0.25), Some(123));
+        enqueue(valid.clone(), StatusCode::OK, false);
+        let ordinary = AccountedChatScope::new();
+        assert_eq!(
+            ordinary
+                .scope(dispatch.chat_with_system(
+                    Some("system\nbytes"),
+                    "user\nbytes",
+                    "fixture/model",
+                    Some(0.25)
+                ))
+                .await
+                .unwrap(),
+            "  answer\n"
+        );
+        ordinary.mark_logical_success();
+        let report = ordinary.take();
+        assert_eq!(report.attempts().len(), 1);
+        assert!(matches!(
+            report.attempts()[0].outcome(),
+            AttemptUsageOutcome::Missing
+        ));
+        check_capture(receive(&mut capture_rx).await, Some(0.25), Some(123));
+
+        // Each entry is sent through the real String method; numeric siblings are
+        // checked even when another recognized field is malformed.
+        enum Expected {
+            Missing,
+            Complete(Option<u64>, Option<u64>, Option<u64>),
+            Invalid(InvalidUsageReason, Option<u64>, Option<u64>, Option<u64>),
+        }
+        let cases = vec![
+            (None, Expected::Missing),
+            (Some(Value::Null), Expected::Missing),
+            (Some(json!({})), Expected::Missing),
+            (
+                Some(json!({"prompt_tokens":null,"completion_tokens":null})),
+                Expected::Missing,
+            ),
+            (
+                Some(json!({"prompt_tokens":null,"completion_tokens":3})),
+                Expected::Invalid(InvalidUsageReason::MissingInput, None, Some(3), None),
+            ),
+            (
+                Some(json!({"prompt_tokens":8,"completion_tokens":null})),
+                Expected::Invalid(InvalidUsageReason::MissingOutput, Some(8), None, None),
+            ),
+            (
+                Some(json!({"prompt_tokens":8,"completion_tokens":3,"prompt_tokens_details":null})),
+                Expected::Complete(Some(8), Some(3), None),
+            ),
+            (
+                Some(
+                    json!({"prompt_tokens":8,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":null}}),
+                ),
+                Expected::Complete(Some(8), Some(3), None),
+            ),
+            (
+                Some(json!({"prompt_tokens":8})),
+                Expected::Invalid(InvalidUsageReason::MissingOutput, Some(8), None, None),
+            ),
+            (
+                Some(json!({"completion_tokens":3})),
+                Expected::Invalid(InvalidUsageReason::MissingInput, None, Some(3), None),
+            ),
+            (
+                Some(json!(17)),
+                Expected::Invalid(InvalidUsageReason::MalformedUsage, None, None, None),
+            ),
+            (
+                Some(json!({"prompt_tokens":"8","completion_tokens":3})),
+                Expected::Invalid(InvalidUsageReason::MalformedUsage, None, Some(3), None),
+            ),
+            (
+                Some(json!({"prompt_tokens":-1,"completion_tokens":3})),
+                Expected::Invalid(InvalidUsageReason::MalformedUsage, None, Some(3), None),
+            ),
+            (
+                Some(json!({"prompt_tokens":1.8446744073709552e19,"completion_tokens":3})),
+                Expected::Invalid(InvalidUsageReason::MalformedUsage, None, Some(3), None),
+            ),
+            (
+                Some(
+                    json!({"prompt_tokens":8,"completion_tokens":{},"prompt_tokens_details":{"cached_tokens":2}}),
+                ),
+                Expected::Invalid(InvalidUsageReason::MalformedUsage, Some(8), None, Some(2)),
+            ),
+            (
+                Some(
+                    json!({"prompt_tokens":8,"completion_tokens":3,"prompt_tokens_details":"bad"}),
+                ),
+                Expected::Invalid(InvalidUsageReason::MalformedUsage, Some(8), Some(3), None),
+            ),
+            (
+                Some(
+                    json!({"prompt_tokens":8,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":-1}}),
+                ),
+                Expected::Invalid(InvalidUsageReason::MalformedUsage, Some(8), Some(3), None),
+            ),
+            (
+                Some(
+                    json!({"prompt_tokens":8,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":9}}),
+                ),
+                Expected::Invalid(
+                    InvalidUsageReason::CachedInputExceedsInput,
+                    Some(8),
+                    Some(3),
+                    Some(9),
+                ),
+            ),
+            (
+                Some(json!({"prompt_tokens":u64::MAX,"completion_tokens":1})),
+                Expected::Invalid(
+                    InvalidUsageReason::TotalOverflow,
+                    Some(u64::MAX),
+                    Some(1),
+                    None,
+                ),
+            ),
+            (
+                Some(
+                    json!({"prompt_tokens":0,"completion_tokens":0,"prompt_tokens_details":{"cached_tokens":0}}),
+                ),
+                Expected::Complete(Some(0), Some(0), Some(0)),
+            ),
+            (
+                Some(
+                    json!({"prompt_tokens":8,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":2,"extension":true},"extension":{"future":true}}),
+                ),
+                Expected::Complete(Some(8), Some(3), Some(2)),
+            ),
+        ];
+        for (usage, expected) in cases {
+            let structured = usage
+                .as_ref()
+                .filter(|value| !value.is_null())
+                .and_then(|value| serde_json::from_value::<UsageInfo>(value.clone()).ok())
+                .map(|usage| {
+                    (
+                        usage.prompt_tokens,
+                        usage.completion_tokens,
+                        usage
+                            .prompt_tokens_details
+                            .and_then(|details| details.cached_tokens),
+                    )
+                });
+            let mut body = json!({"choices":[{"message":{"content":"  answer\n"}}]});
+            if let Some(usage) = usage {
+                body["usage"] = usage;
+            }
+            enqueue(body, StatusCode::OK, false);
+            let scope = AccountedChatScope::new_with_string_usage();
+            assert_eq!(
+                scope
+                    .scope(dispatch.chat_with_system(
+                        Some("system\nbytes"),
+                        "user\nbytes",
+                        "fixture/model",
+                        Some(0.25)
+                    ))
+                    .await
+                    .unwrap(),
+                "  answer\n"
+            );
+            scope.mark_logical_success();
+            let report = scope.take();
+            assert_eq!(report.attempts().len(), 1);
+            let attempt = &report.attempts()[0];
+            assert_eq!(attempt.provider_ref(), "goal-router");
+            assert_eq!(attempt.model(), "fixture/model");
+            let route = report.accepted_route().unwrap();
+            assert_eq!(route.provider_ref(), "goal-router");
+            assert_eq!(route.model(), "fixture/model");
+            let dimensions = |u: &crate::traits::TokenUsage| {
+                (u.input_tokens, u.output_tokens, u.cached_input_tokens)
+            };
+            match (expected, attempt.outcome()) {
+                (Expected::Missing, AttemptUsageOutcome::Missing) => (),
+                (Expected::Complete(i, o, c), AttemptUsageOutcome::Complete(u)) => {
+                    assert_eq!(dimensions(u), (i, o, c))
+                }
+                (
+                    Expected::Invalid(reason, i, o, c),
+                    AttemptUsageOutcome::Invalid {
+                        observed,
+                        reason: actual,
+                    },
+                ) => {
+                    assert_eq!(*actual, reason);
+                    assert_eq!(dimensions(observed), (i, o, c));
+                }
+                (_, actual) => panic!("unexpected outcome: {actual:?}"),
+            }
+            if let Some(structured) = structured {
+                match attempt.outcome() {
+                    AttemptUsageOutcome::Complete(usage)
+                    | AttemptUsageOutcome::Invalid {
+                        observed: usage, ..
+                    } => {
+                        assert_eq!(dimensions(usage), structured);
+                    }
+                    AttemptUsageOutcome::Missing => assert_eq!(structured, (None, None, None)),
+                    other => panic!("unexpected structured parity outcome: {other:?}"),
+                }
+            }
+            check_capture(receive(&mut capture_rx).await, Some(0.25), Some(123));
+        }
+
+        enqueue(
+            json!({"choices":null,"usage":{"prompt_tokens":8,"completion_tokens":3}}),
+            StatusCode::OK,
+            false,
+        );
+        let scope = AccountedChatScope::new_with_string_usage();
+        assert!(
+            scope
+                .scope(dispatch.chat_with_system(
+                    Some("system\nbytes"),
+                    "user\nbytes",
+                    "fixture/model",
+                    Some(0.25),
+                ))
+                .await
+                .is_err()
+        );
+        let report = scope.take();
+        assert!(report.accepted_route().is_none());
+        assert!(matches!(
+            report.attempts()[0].outcome(),
+            AttemptUsageOutcome::OutcomeUnknown { observed: Some(usage) }
+                if usage.input_tokens == Some(8) && usage.output_tokens == Some(3)
+        ));
+        check_capture(receive(&mut capture_rx).await, Some(0.25), Some(123));
+
+        // None omission and extra-body precedence are separate original request policies.
+        let no_options = OpenRouterModelProvider::builder("none")
+            .credential(Some("synthetic-key"))
+            .test_base_url(&format!("http://{addr}/api/v1"))
+            .build();
+        enqueue(valid.clone(), StatusCode::OK, false);
+        let scope = AccountedChatScope::new_with_string_usage();
+        let text = scope
+            .scope(ProviderDispatch::from_ref(&no_options).chat_with_system(
+                Some("system\nbytes"),
+                "user\nbytes",
+                "fixture/model",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(text, "  answer\n");
+        scope.mark_logical_success();
+        assert!(matches!(
+            scope.take().attempts()[0].outcome(),
+            AttemptUsageOutcome::Complete(_)
+        ));
+        check_capture(receive(&mut capture_rx).await, None, None);
+        let merged = OpenRouterModelProvider::builder("merged")
+            .credential(Some("synthetic-key"))
+            .max_tokens(Some(123))
+            .extra_body(json!({"temperature":0.75,"max_tokens":77,"extension":"kept"}))
+            .test_base_url(&format!("http://{addr}/api/v1"))
+            .build();
+        enqueue(valid.clone(), StatusCode::OK, false);
+        let scope = AccountedChatScope::new_with_string_usage();
+        assert_eq!(
+            scope
+                .scope(ProviderDispatch::from_ref(&merged).chat_with_system(
+                    Some("system\nbytes"),
+                    "user\nbytes",
+                    "fixture/model",
+                    Some(0.25)
+                ))
+                .await
+                .unwrap(),
+            "  answer\n"
+        );
+        scope.mark_logical_success();
+        assert!(matches!(
+            scope.take().attempts()[0].outcome(),
+            AttemptUsageOutcome::Complete(_)
+        ));
+        let capture = receive(&mut capture_rx).await;
+        assert_eq!(capture.body["extension"], "kept");
+        check_capture(capture, Some(0.75), Some(77));
+
+        let mut opt_in_http_error = None;
+        for (body, status, empty_choices, expected_usage) in [
+            (
+                json!({"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":2}}}),
+                StatusCode::OK,
+                true,
+                Some((Some(8), Some(3), Some(2))),
+            ),
+            (
+                json!({"error":{"message":"fixture rejection"}}),
+                StatusCode::BAD_REQUEST,
+                false,
+                None,
+            ),
+            (
+                json!({"error":{"message":"fixture rejection"},"usage":{"prompt_tokens":8,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":2}}}),
+                StatusCode::TOO_MANY_REQUESTS,
+                false,
+                Some((Some(8), Some(3), Some(2))),
+            ),
+            (
+                json!({"choices":"invalid","usage":{"prompt_tokens":8,"completion_tokens":3}}),
+                StatusCode::OK,
+                false,
+                Some((Some(8), Some(3), None)),
+            ),
+        ] {
+            enqueue(body, status, false);
+            let scope = AccountedChatScope::new_with_string_usage();
+            let error = scope
+                .scope(dispatch.chat_with_system(
+                    Some("system\nbytes"),
+                    "user\nbytes",
+                    "fixture/model",
+                    Some(0.25),
+                ))
+                .await
+                .unwrap_err();
+            if empty_choices {
+                assert!(error.to_string().contains("No response from OpenRouter"));
+            } else {
+                assert!(error.to_string().contains("OpenRouter"));
+            }
+            if status == StatusCode::BAD_REQUEST {
+                opt_in_http_error = Some(error.to_string());
+            }
+            let report = scope.take();
+            assert_eq!(report.attempts().len(), 1);
+            assert!(report.accepted_route().is_none());
+            match report.attempts()[0].outcome() {
+                AttemptUsageOutcome::Complete(u) if status == StatusCode::TOO_MANY_REQUESTS => {
+                    assert_eq!(
+                        Some((u.input_tokens, u.output_tokens, u.cached_input_tokens)),
+                        expected_usage
+                    );
+                    assert_eq!(report.rejected_attempts().len(), 1);
+                }
+                AttemptUsageOutcome::Missing if status == StatusCode::BAD_REQUEST => {
+                    assert_eq!(expected_usage, None);
+                }
+                AttemptUsageOutcome::OutcomeUnknown { observed: Some(u) } => {
+                    assert_eq!(
+                        Some((u.input_tokens, u.output_tokens, u.cached_input_tokens)),
+                        expected_usage
+                    )
+                }
+                AttemptUsageOutcome::OutcomeUnknown { observed: None } => {
+                    assert_eq!(expected_usage, None)
+                }
+                other => panic!("unexpected error outcome: {other:?}"),
+            }
+            check_capture(receive(&mut capture_rx).await, Some(0.25), Some(123));
+        }
+
+        // Error behavior is unchanged for direct calls and ordinary collectors.
+        let error_body = json!({"error":{"message":"fixture rejection"}});
+        enqueue(error_body.clone(), StatusCode::BAD_REQUEST, false);
+        let direct_error = dispatch
+            .chat_with_system(
+                Some("system\nbytes"),
+                "user\nbytes",
+                "fixture/model",
+                Some(0.25),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        check_capture(receive(&mut capture_rx).await, Some(0.25), Some(123));
+        enqueue(error_body, StatusCode::BAD_REQUEST, false);
+        let ordinary = AccountedChatScope::new();
+        let ordinary_error = ordinary
+            .scope(dispatch.chat_with_system(
+                Some("system\nbytes"),
+                "user\nbytes",
+                "fixture/model",
+                Some(0.25),
+            ))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(direct_error, ordinary_error);
+        assert_eq!(opt_in_http_error.as_deref(), Some(direct_error.as_str()));
+        let report = ordinary.take();
+        assert_eq!(report.attempts().len(), 1);
+        assert!(matches!(
+            report.attempts()[0].outcome(),
+            AttemptUsageOutcome::OutcomeUnknown { observed: None }
+        ));
+        check_capture(receive(&mut capture_rx).await, Some(0.25), Some(123));
+
+        let scope = AccountedChatScope::new_with_string_usage();
+        let unpolled = scope.scope(dispatch.chat_with_system(
+            Some("system\nbytes"),
+            "user\nbytes",
+            "fixture/model",
+            Some(0.25),
+        ));
+        drop(unpolled);
+        assert!(scope.take().attempts().is_empty());
+        assert!(capture_rx.try_recv().is_err());
+
+        enqueue(valid, StatusCode::OK, true);
+        let scope = AccountedChatScope::new_with_string_usage();
+        {
+            let future = scope.scope(dispatch.chat_with_system(
+                Some("system\nbytes"),
+                "user\nbytes",
+                "fixture/model",
+                Some(0.25),
+            ));
+            tokio::pin!(future);
+            tokio::select! {
+                capture = receive(&mut capture_rx) => check_capture(capture, Some(0.25), Some(123)),
+                result = &mut future => panic!("held request completed early: {result:?}"),
+            }
+        }
+        let report = scope.take();
+        assert_eq!(report.attempts().len(), 1);
+        assert!(matches!(
+            report.attempts()[0].outcome(),
+            AttemptUsageOutcome::OutcomeUnknown { observed: None }
+        ));
+        release.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), finished_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(scripts.lock().unwrap().is_empty());
+        assert!(capture_rx.try_recv().is_err());
+        server.abort();
+        let _ = (&mut *server).await;
+    }
 
     #[test]
     fn capabilities_report_vision_support() {
@@ -1284,7 +2226,7 @@ data: [DONE]
         let provider = OpenRouterModelProvider::builder("test")
             .credential(Some("test-key"))
             .timeout_secs(1)
-            .streaming_base_url(&format!("http://{addr}"))
+            .test_base_url(&format!("http://{addr}"))
             .build();
         let messages = vec![ChatMessage {
             role: "user".into(),
@@ -1573,36 +2515,123 @@ data: [DONE]
         assert_eq!(json["temperature"], 0.5);
     }
 
-    #[test]
-    fn chat_request_serializes_history_messages() {
-        let messages = [
-            ChatMessage {
-                role: "assistant".into(),
-                content: "Previous answer".into(),
-            },
-            ChatMessage {
-                role: "user".into(),
-                content: "Follow-up".into(),
-            },
+    #[tokio::test]
+    async fn chat_with_history_sends_declared_images_according_to_policy() -> anyhow::Result<()> {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+
+        let _proxy_guard = crate::RuntimeProxyTestGuard::acquire().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().route(
+            "/chat/completions",
+            post(|Json(body): Json<Value>| async move {
+                Json(json!({"choices": [{"message": {"content": body.to_string()}}]}))
+            }),
+        );
+        let server = zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await });
+        let image = "data:image/png;base64,QUJD";
+        let history = [
+            ChatMessage::user("preview"),
+            ChatMessage::assistant(
+                json!({"tool_calls": [
+                    {"id": "c1", "name": "preview", "arguments": "{}"},
+                    {"id": "c2", "name": "status", "arguments": "{}"}
+                ]})
+                .to_string(),
+            ),
+            ChatMessage::tool(
+                json!({"tool_call_id": "c1", "content": "ready",
+                       "attachments": [{"kind": "image", "target": image}]})
+                .to_string(),
+            ),
+            ChatMessage::tool(
+                json!({"tool_call_id": "c2", "content": "queued", "attachments": []}).to_string(),
+            ),
+            ChatMessage::user("continue"),
         ];
 
-        let request = ChatRequest {
-            model: "google/gemini-2.5-pro".into(),
-            messages: messages
-                .iter()
-                .map(|msg| Message {
-                    role: msg.role.clone(),
-                    content: MessageContent::Text(msg.content.clone()),
-                })
-                .collect(),
-            temperature: Some(0.0),
-            max_tokens: None,
-        };
-
-        let json = serde_json::to_string(&request).unwrap();
-        assert!(json.contains("\"role\":\"assistant\""));
-        assert!(json.contains("\"role\":\"user\""));
-        assert!(json.contains("google/gemini-2.5-pro"));
+        for policy in [
+            ToolResultImagePolicy::Omit,
+            ToolResultImagePolicy::Relocate,
+            ToolResultImagePolicy::ImageUrl,
+        ] {
+            let provider = OpenRouterModelProvider::builder("test")
+                .test_base_url(&base)
+                .credential(Some("test-key"))
+                .tool_result_image_policy(policy)
+                .max_tokens(Some(64))
+                .build();
+            let echoed = provider
+                .chat_with_history(&history, "test/model", Some(0.0))
+                .await?;
+            let body: Value = serde_json::from_str(&echoed)?;
+            let native = provider
+                .chat(
+                    ProviderChatRequest {
+                        messages: &history,
+                        tools: None,
+                        thinking: None,
+                    },
+                    "test/model",
+                    Some(0.0),
+                )
+                .await?;
+            let native_body: Value = serde_json::from_str(native.text.as_deref().expect("echo"))?;
+            assert_eq!(
+                native_body, body,
+                "history and native chat must agree on the wire"
+            );
+            assert_eq!(body["model"], "test/model");
+            assert_eq!(body["max_tokens"], 64);
+            assert_eq!(body["temperature"], 0.0);
+            for field in ["tools", "tool_choice", "stream"] {
+                assert!(body.get(field).is_none());
+            }
+            let messages = body["messages"].as_array().expect("wire messages");
+            assert_eq!(messages[0], json!({"role": "user", "content": "preview"}));
+            assert_eq!(messages[1]["tool_calls"][0]["id"], "c1");
+            assert_eq!(messages[2]["role"], "tool");
+            assert_eq!(messages[2]["tool_call_id"], "c1");
+            assert_eq!(
+                messages.len(),
+                5,
+                "keep both results together before the follow-up"
+            );
+            assert_eq!(
+                messages[3],
+                json!({"role": "tool", "tool_call_id": "c2", "content": "queued"})
+            );
+            assert_eq!(messages[4]["role"], "user");
+            let content = &messages[2]["content"];
+            match policy {
+                ToolResultImagePolicy::Omit => {
+                    assert_eq!(messages[4]["content"], "continue");
+                    assert_eq!(
+                        content,
+                        &json!(format!("ready\n\n{TOOL_RESULT_IMAGE_OMITTED_NOTICE}"))
+                    );
+                    assert!(!echoed.contains(image));
+                }
+                ToolResultImagePolicy::Relocate => {
+                    assert!(content.as_str().expect("tool text").contains("ready"));
+                    let follow_up = messages[4]["content"].as_array().expect("user parts");
+                    assert_eq!(follow_up.len(), 3);
+                    assert_eq!(follow_up[0]["text"], "continue");
+                    assert_eq!(follow_up[2]["image_url"]["url"], image);
+                    assert_eq!(echoed.matches(image).count(), 1);
+                }
+                ToolResultImagePolicy::ImageUrl => {
+                    assert_eq!(messages[4]["content"], "continue");
+                    assert_eq!(content[0]["text"], "ready");
+                    assert_eq!(content[1]["type"], "image_url");
+                    assert_eq!(content[1]["image_url"]["url"], image);
+                    assert_eq!(echoed.matches(image).count(), 1);
+                }
+            }
+        }
+        server.abort();
+        Ok(())
     }
 
     #[test]
@@ -2544,5 +3573,101 @@ data: [DONE]
             !finished.load(Ordering::SeqCst),
             "cancelled task must not have run its completion side effect"
         );
+    }
+
+    #[test]
+    fn convert_messages_relocates_tool_result_image_attachments_by_default() {
+        let data_uri = "data:image/png;base64,iVBORw0KGgo=";
+        let messages = vec![
+            ChatMessage::user("take a screenshot"),
+            ChatMessage::assistant(
+                r#"{"content":null,"tool_calls":[{"id":"call_shot","name":"computer_use","arguments":"{\"action\":\"screenshot\"}"}]}"#,
+            ),
+            ChatMessage::tool(
+                serde_json::json!({
+                    "tool_call_id": "call_shot",
+                    "content": r#"{"action":"screenshot","width":1280,"height":800}"#,
+                    "attachments": [{"kind": "image", "target": data_uri}],
+                })
+                .to_string(),
+            ),
+        ];
+
+        let converted = OpenRouterModelProvider::convert_messages(&messages);
+        assert_eq!(converted.len(), 4);
+        assert_eq!(converted[2].role, "tool");
+        assert_eq!(converted[2].tool_call_id.as_deref(), Some("call_shot"));
+        let tool_text = serde_json::to_value(converted[2].content.as_ref().unwrap()).unwrap();
+        assert!(
+            tool_text
+                .as_str()
+                .expect("relocated tool content stays a string")
+                .contains("relocated to a following user message")
+        );
+
+        assert_eq!(converted[3].role, "user");
+        let user_parts = serde_json::to_value(converted[3].content.as_ref().unwrap()).unwrap();
+        let parts = user_parts.as_array().expect("relocated user parts");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], data_uri);
+    }
+
+    #[test]
+    fn convert_messages_honors_image_url_and_omit_tool_result_policies() {
+        let data_uri = "data:image/png;base64,iVBORw0KGgo=";
+        let messages = vec![ChatMessage::tool(
+            serde_json::json!({
+                "tool_call_id": "call_shot",
+                "content": "screenshot captured",
+                "attachments": [{"kind": "image", "target": data_uri}],
+            })
+            .to_string(),
+        )];
+
+        let inline = OpenRouterModelProvider::convert_messages_with_policy(
+            &messages,
+            ToolResultImagePolicy::ImageUrl,
+        );
+        assert_eq!(inline.len(), 1);
+        assert_eq!(inline[0].role, "tool");
+        let parts = serde_json::to_value(inline[0].content.as_ref().unwrap()).unwrap();
+        let parts = parts.as_array().expect("inline tool image parts");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[1]["image_url"]["url"], data_uri);
+
+        let omitted = OpenRouterModelProvider::convert_messages_with_policy(
+            &messages,
+            ToolResultImagePolicy::Omit,
+        );
+        assert_eq!(omitted.len(), 1);
+        assert_eq!(omitted[0].role, "tool");
+        let text = serde_json::to_value(omitted[0].content.as_ref().unwrap()).unwrap();
+        assert!(
+            text.as_str()
+                .expect("omitted tool content is text")
+                .contains(TOOL_RESULT_IMAGE_OMITTED_NOTICE)
+        );
+    }
+
+    #[test]
+    fn convert_messages_never_promotes_body_markers_on_tool_result() {
+        let body = "file mentions [IMAGE:data:image/png;base64,QUJD] in prose";
+        let messages = vec![ChatMessage::tool(
+            serde_json::json!({
+                "tool_call_id": "call_read",
+                "content": body,
+                "attachments": [],
+            })
+            .to_string(),
+        )];
+
+        let converted = OpenRouterModelProvider::convert_messages(&messages);
+        assert_eq!(converted.len(), 1);
+        assert_eq!(converted[0].role, "tool");
+        let value = serde_json::to_value(converted[0].content.as_ref().unwrap()).unwrap();
+        assert_eq!(value.as_str(), Some(body));
     }
 }

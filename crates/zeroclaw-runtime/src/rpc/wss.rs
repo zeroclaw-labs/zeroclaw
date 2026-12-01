@@ -1993,7 +1993,7 @@ mod accept_error_tests {
         }
     }
 
-    fn test_client_connector(
+    pub(super) fn test_client_connector(
         client_cert_pem: &str,
         client_key_pem: &str,
     ) -> tokio_tungstenite::Connector {
@@ -2024,9 +2024,9 @@ mod accept_error_tests {
         use crate::rpc::context::RpcContext;
         use crate::rpc::dispatch::connection_test_support::insert_immediate_session_with_owner;
         use crate::rpc::session::SessionStore;
+        use crate::rpc::types::GoalResponseWire as GoalResponse;
         use crate::rpc::types::SessionGoalResult;
         use zeroclaw_config::schema::Config;
-        use zeroclaw_goal::control::GoalResponse;
         use zeroclaw_infra::session_queue::SessionActorQueue;
 
         const SESSION_ID: &str = "goal-wss-transport";
@@ -2511,6 +2511,18 @@ mod accept_error_tests {
     }
 
     #[tokio::test]
+    async fn registered_goal_rechecks_publication_over_wss() {
+        use crate::rpc::dispatch::connection_test_support::{
+            GoalParentAdmissionCase, GoalParentEnding,
+        };
+        exercise_goal_parent_control_ending_over_wss(
+            GoalParentAdmissionCase::QueuedResumeWithIntervening,
+            GoalParentEnding::ContinueAfterPublication,
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn goal_budget_fence_drains_actual_parent_wss() {
         use crate::rpc::dispatch::connection_test_support::GoalParentAdmissionCase;
         for case in [
@@ -2550,6 +2562,18 @@ mod accept_error_tests {
         ] {
             exercise_goal_parent_control_ending_over_wss(case, GoalParentEnding::Restart).await;
         }
+    }
+
+    #[tokio::test]
+    async fn goal_client_eof_preserves_actual_parent_wss() {
+        use crate::rpc::dispatch::connection_test_support::{
+            GoalParentAdmissionCase, GoalParentEnding,
+        };
+        exercise_goal_parent_control_ending_over_wss(
+            GoalParentAdmissionCase::DirectResume,
+            GoalParentEnding::ClientEof,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -2817,6 +2841,7 @@ mod accept_error_tests {
         use crate::rpc::context::RpcContext;
         use crate::rpc::dispatch::connection_test_support::{
             exercise_failed_predecessor_transport, prepare_failed_predecessor_fixture,
+            prepare_provider_error_predecessor_fixture,
         };
         use crate::rpc::session::SessionStore;
         use zeroclaw_config::schema::Config;
@@ -2840,8 +2865,11 @@ mod accept_error_tests {
         std::fs::write(tmp.path().join(".secret_key"), "42".repeat(32)).unwrap();
         Arc::get_mut(&mut ctx).unwrap().tui_registry =
             Arc::new(crate::rpc::tui_identity::TuiRegistry::new(tmp.path()));
-        let (registry, parent, ordinary, successor) =
-            prepare_failed_predecessor_fixture(&mut ctx, tmp.path(), SID, OWNER).await;
+        let (registry, parent, ordinary, successor) = if terminal.is_some() {
+            prepare_failed_predecessor_fixture(&mut ctx, tmp.path(), SID, OWNER).await
+        } else {
+            prepare_provider_error_predecessor_fixture(&mut ctx, tmp.path(), SID, OWNER).await
+        };
         let gate = if terminal.is_some() {
             Some(
                 crate::rpc::dispatch::connection_test_support::gate_failed_predecessor_publication(
@@ -2988,6 +3016,11 @@ mod accept_error_tests {
     }
 
     #[tokio::test]
+    async fn goal_external_cancel_notification_settles_without_ack_wss() {
+        exercise_external_cancel_delivery_wss(ExternalCancelScenario::Notification).await;
+    }
+
+    #[tokio::test]
     async fn goal_external_cancel_outcome_unknown_delivery_wss() {
         exercise_external_cancel_delivery_wss(ExternalCancelScenario::OutcomeUnknown).await;
     }
@@ -3002,6 +3035,65 @@ mod accept_error_tests {
         exercise_external_cancel_delivery_wss(ExternalCancelScenario::Moved).await;
     }
 
+    #[tokio::test]
+    async fn goal_external_cancel_pre_fence_removal_leaves_goal_untouched_wss() {
+        exercise_external_cancel_delivery_wss(ExternalCancelScenario::PreFenceRemoved).await;
+    }
+
+    #[tokio::test]
+    async fn goal_external_cancel_pre_fence_reowner_leaves_goal_untouched_wss() {
+        exercise_external_cancel_delivery_wss(ExternalCancelScenario::PreFenceReowned).await;
+    }
+
+    #[tokio::test]
+    async fn goal_external_cancel_pre_fence_replacement_preserves_successor_wss() {
+        exercise_external_cancel_delivery_wss(ExternalCancelScenario::PreFenceReplaced).await;
+    }
+
+    #[tokio::test]
+    async fn goal_external_cancel_pre_fence_client_rebind_leaves_goal_untouched_wss() {
+        exercise_external_cancel_delivery_wss(ExternalCancelScenario::PreFenceClientRebound).await;
+    }
+
+    #[tokio::test]
+    async fn goal_external_abort_pre_fence_client_rebind_leaves_goal_untouched_wss() {
+        exercise_external_cancel_delivery_wss(ExternalCancelScenario::AbortPreFenceClientRebound)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn goal_external_cancel_pre_fence_revoked_credential_leaves_goal_untouched_wss() {
+        exercise_external_cancel_delivery_wss(ExternalCancelScenario::PreFenceCredentialRevoked)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn goal_external_cancel_post_pause_reowner_preserves_ordinary_turn_wss() {
+        exercise_external_cancel_delivery_wss(ExternalCancelScenario::PostPauseReowned).await;
+    }
+
+    #[tokio::test]
+    async fn goal_external_cancel_post_pause_client_rebind_preserves_ordinary_turn_wss() {
+        exercise_external_cancel_delivery_wss(ExternalCancelScenario::PostPauseClientRebound).await;
+    }
+
+    #[tokio::test]
+    async fn goal_external_abort_post_pause_client_rebind_preserves_ordinary_turn_wss() {
+        exercise_external_cancel_delivery_wss(ExternalCancelScenario::AbortPostPauseClientRebound)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn goal_external_cancel_post_pause_revoked_credential_preserves_ordinary_turn_wss() {
+        exercise_external_cancel_delivery_wss(ExternalCancelScenario::PostPauseCredentialRevoked)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn goal_external_cancel_start_queues_behind_failure_delivery_wss() {
+        exercise_external_cancel_delivery_wss(ExternalCancelScenario::Start).await;
+    }
+
     #[allow(clippy::await_holding_lock)]
     async fn exercise_external_cancel_delivery_wss(scenario: ExternalCancelScenario) {
         let _writer_guard = zeroclaw_log::__private_test_writer_lock();
@@ -3013,7 +3105,7 @@ mod accept_error_tests {
         use crate::rpc::dispatch::connection_test_support::{
             exercise_external_cancel_moved_transport,
             exercise_goal_external_cancel_failure_transport, gate_external_cancel_failure,
-            prepare_failed_predecessor_fixture, prepare_unsettled_predecessor_fixture,
+            prepare_provider_error_predecessor_fixture, prepare_unsettled_predecessor_fixture,
             refuse_external_cancel_settlement,
         };
         use crate::rpc::session::SessionStore;
@@ -3040,11 +3132,12 @@ mod accept_error_tests {
         std::fs::write(tmp.path().join(".secret_key"), "42".repeat(32)).unwrap();
         Arc::get_mut(&mut ctx).unwrap().tui_registry =
             Arc::new(crate::rpc::tui_identity::TuiRegistry::new(tmp.path()));
-        let (registry, parent, ordinary, successor) = if outcome_unknown {
-            prepare_unsettled_predecessor_fixture(&mut ctx, tmp.path(), SID, OWNER).await
-        } else {
-            prepare_failed_predecessor_fixture(&mut ctx, tmp.path(), SID, OWNER).await
-        };
+        let (registry, parent, ordinary, successor) =
+            if outcome_unknown || scenario.authority_change() {
+                prepare_unsettled_predecessor_fixture(&mut ctx, tmp.path(), SID, OWNER).await
+            } else {
+                prepare_provider_error_predecessor_fixture(&mut ctx, tmp.path(), SID, OWNER).await
+            };
         let gate = gate_external_cancel_failure(&ctx, tmp.path(), SID, &registry, &parent).await;
         if outcome_unknown {
             refuse_external_cancel_settlement(tmp.path()).await;
@@ -3193,6 +3286,207 @@ mod accept_error_tests {
         }
     }
 
+    #[tokio::test]
+    async fn goal_native_llm_task_failure_transparency_wss() {
+        run_goal_native_llm_task_transparency_wss(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn goal_native_sop_cancellation_matches_delegate_wss() {
+        run_goal_native_llm_task_transparency_wss(true).await;
+    }
+
+    async fn run_goal_native_llm_task_transparency_wss(cancellation_only: bool) {
+        use crate::rpc::context::RpcContext;
+        use crate::rpc::dispatch::connection_test_support::{
+            GoalParentAdmissionCase, NativeLlmTaskScenario, exercise_native_llm_task_failure,
+            prepare_held_goal_parent_fixture, prepare_native_llm_task_failure,
+        };
+        use crate::rpc::session::SessionStore;
+        use zeroclaw_config::schema::Config;
+        use zeroclaw_infra::session_queue::SessionActorQueue;
+
+        const SID: &str = "goal-native-llm-wss";
+        const OWNER: &str = "goal-native-llm-owner";
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cases = if cancellation_only {
+            vec![
+                (false, false, true, false, false, false, false, true),
+                (false, true, false, false, false, false, false, true),
+            ]
+        } else {
+            vec![
+                (false, false, false, false, false, false, false, false),
+                (true, false, false, false, false, false, false, false),
+                (false, true, false, false, false, false, false, false),
+                (true, true, false, false, false, false, false, false),
+                (false, false, true, false, false, false, false, false),
+                (false, false, true, true, false, false, false, false),
+                (false, false, false, false, true, false, false, false),
+                (false, true, false, false, false, true, false, false),
+                (true, false, false, false, false, false, true, false),
+                (true, false, true, false, false, false, true, false),
+            ]
+        };
+        let mut cancellation_presentation = None;
+        for (
+            provider_error,
+            delegate,
+            sop,
+            sop_success,
+            tool_success,
+            delegate_timeout,
+            ordinary,
+            cancel_inflight,
+        ) in cases
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = Config {
+                data_dir: tmp.path().to_path_buf(),
+                config_path: tmp.path().join("config.toml"),
+                ..Default::default()
+            };
+            config.gateway.paired_tokens = vec!["synthetic-fixture-token".into()];
+            let sessions = Arc::new(SessionStore::new(
+                64,
+                Arc::new(SessionActorQueue::new(4, 30, 60)),
+            ));
+            let mut ctx = RpcContext::minimal(config, sessions);
+            std::fs::write(tmp.path().join(".secret_key"), "42".repeat(32)).unwrap();
+            Arc::get_mut(&mut ctx).unwrap().tui_registry =
+                Arc::new(crate::rpc::tui_identity::TuiRegistry::new(tmp.path()));
+            let (registry, _parent) = prepare_held_goal_parent_fixture(
+                &mut ctx,
+                tmp.path(),
+                SID,
+                OWNER,
+                GoalParentAdmissionCase::DirectResume,
+            )
+            .await;
+            let scenario = NativeLlmTaskScenario {
+                provider_error,
+                delegate,
+                sop,
+                sop_success,
+                tool_success,
+                delegate_timeout,
+                ordinary,
+                cancel_inflight,
+            };
+            let fixture = prepare_native_llm_task_failure(&ctx, tmp.path(), SID, scenario).await;
+            let materials = zeroclaw_tls::ensure_server_materials(tmp.path(), &[]).unwrap();
+            let ca_pem = std::fs::read_to_string(&materials.ca_cert_path).unwrap();
+            let ca_key = std::fs::read_to_string(&materials.ca_key_path).unwrap();
+            let client = zeroclaw_tls::issue_client_cert(&ca_pem, &ca_key, "goal-fixture").unwrap();
+            let acceptor = super::build_tls_acceptor(
+                materials.server_cert_path.to_str().unwrap(),
+                materials.server_key_path.to_str().unwrap(),
+                materials.ca_cert_path.to_str().unwrap(),
+                &[],
+                "",
+            )
+            .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cancel = CancellationToken::new();
+            let server_cancel = cancel.clone();
+            let server_ctx = Arc::clone(&ctx);
+            let server = zeroclaw_spawn::spawn!(super::serve_wss_listener(
+                server_ctx,
+                server_cancel,
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                acceptor,
+                listener,
+                super::WssLimits::default(),
+            ));
+            let connector = test_client_connector(&client.cert_pem, &client.key_pem);
+            let (websocket, _) = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio_tungstenite::connect_async_tls_with_config(
+                    &format!("wss://{addr}/"),
+                    None,
+                    false,
+                    Some(connector),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let (mut sink, mut stream) = websocket.split();
+            let init = InitializeParams {
+                protocol_version: 1,
+                tui_id: Some(OWNER.into()),
+                tui_sig: Some(ctx.tui_registry.sign(OWNER).unwrap()),
+                env: Default::default(),
+                client_capabilities: None,
+                auth_token: Some("synthetic-fixture-token".into()),
+                auth_provider: None,
+            };
+            sink.send(Message::Text(
+                rpc_request(Method::Initialize, &init, 1).into(),
+            ))
+            .await
+            .unwrap();
+            let initialized = read_response_with_id(&mut stream, 1).await;
+            assert!(initialized["error"].is_null(), "{initialized}");
+            let presentation = exercise_native_llm_task_failure(
+                registry.as_ref(),
+                SID,
+                &fixture,
+                scenario,
+                async |frame| {
+                    sink.send(Message::Text(serde_json::to_string(&frame).unwrap().into()))
+                        .await
+                        .unwrap();
+                },
+                async || loop {
+                    let message = stream.next().await.unwrap().unwrap();
+                    if let Ok(text) = message.to_text() {
+                        break serde_json::from_str(text).unwrap();
+                    }
+                },
+            )
+            .await;
+            if let Some(presentation) = presentation {
+                if let Some(previous) = &cancellation_presentation {
+                    assert_eq!(
+                        previous, &presentation,
+                        "SOP and delegate cancellation must have the same WSS presentation"
+                    );
+                } else {
+                    cancellation_presentation = Some(presentation);
+                }
+            }
+            cancel.cancel();
+            drop(sink);
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(cancellation_presentation.is_some(), cancellation_only);
+    }
+
+    #[tokio::test]
+    async fn goal_native_event_pressure_and_owned_child_wss() {
+        use crate::rpc::dispatch::connection_test_support::{
+            GoalParentAdmissionCase, GoalParentEnding,
+        };
+        for ending in [
+            GoalParentEnding::EventBurstSuccess,
+            GoalParentEnding::EventBurstFailure,
+            GoalParentEnding::EventBurstProjectionFailure,
+            GoalParentEnding::PreparationFailure,
+        ] {
+            exercise_goal_parent_control_ending_over_wss(
+                GoalParentAdmissionCase::DirectResume,
+                ending,
+            )
+            .await;
+        }
+    }
+
     async fn exercise_goal_parent_control_ending_over_wss(
         case: crate::rpc::dispatch::connection_test_support::GoalParentAdmissionCase,
         ending: crate::rpc::dispatch::connection_test_support::GoalParentEnding,
@@ -3204,8 +3498,13 @@ mod accept_error_tests {
         };
         use crate::rpc::session::SessionStore;
         use crate::rpc::types::SessionGoalResult;
+        use crate::rpc::types::{
+            GoalAccountingStateWire, GoalPauseReasonWire, GoalPendingActionWire,
+            GoalQueuedControlWire as GoalQueuedControl, GoalResponseWire as GoalResponse,
+            GoalTaskStatusWire,
+        };
         use zeroclaw_config::schema::Config;
-        use zeroclaw_goal::control::{GoalQueuedControl, GoalResponse, GoalSessionKey};
+        use zeroclaw_goal::control::GoalSessionKey;
         use zeroclaw_goal::{GoalAccountingState, GoalPauseReason};
         use zeroclaw_infra::session_queue::SessionActorQueue;
 
@@ -3243,6 +3542,35 @@ mod accept_error_tests {
         }
         let (registry, parent) =
             prepare_held_goal_parent_fixture(&mut ctx, tmp.path(), SID, OWNER, case).await;
+        let burst = if matches!(
+            ending,
+            GoalParentEnding::EventBurstSuccess
+                | GoalParentEnding::EventBurstFailure
+                | GoalParentEnding::EventBurstProjectionFailure
+        ) {
+            Some(
+                crate::rpc::dispatch::connection_test_support::prepare_native_burst_fixture(
+                    &ctx,
+                    tmp.path(),
+                    SID,
+                    &parent,
+                    ending == GoalParentEnding::EventBurstFailure,
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        if ending == GoalParentEnding::EventBurstProjectionFailure {
+            *ctx.goal_runtime
+                .test_parent_projection_failure
+                .lock()
+                .unwrap() = Some(SID.into());
+        }
+        if ending == GoalParentEnding::PreparationFailure {
+            crate::rpc::dispatch::connection_test_support::prepare_native_prefix_failure(&ctx, SID)
+                .await;
+        }
         let verifier_server = if budget_fence {
             Some(prepare_goal_budget_verifier(&ctx).await)
         } else {
@@ -3254,7 +3582,10 @@ mod accept_error_tests {
             None
         };
         let turn = &parent.turn;
-        let held_verifier = if verifier_pause || replacement {
+        let held_verifier = if verifier_pause
+            || replacement
+            || ending == GoalParentEnding::ContinueAfterPublication
+        {
             Some(
                 crate::rpc::dispatch::connection_test_support::prepare_held_goal_verifier(&ctx)
                     .await,
@@ -3263,6 +3594,12 @@ mod accept_error_tests {
             None
         };
         let key = GoalSessionKey::zero_code(SID).unwrap().durable_id();
+        let disposition_store = ctx
+            .goal_runtime
+            .current_control_plane()
+            .unwrap()
+            .session_dispositions()
+            .unwrap();
         let response = case.response();
         let predecessor = case.predecessor(registry.as_ref(), &key).await;
         #[cfg(unix)]
@@ -3440,6 +3777,19 @@ mod accept_error_tests {
                 .await
                 .expect("ordinary model call must be in flight before Goal control");
         }
+        let commit_pause = if ending == GoalParentEnding::ContinueAfterPublication {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            *ctx.goal_runtime.test_deferred_commit_pause.lock().unwrap() =
+                Some(crate::rpc::goal::GoalTestDeferredCommitPause {
+                    session_id: SID.into(),
+                    entered: entered.clone(),
+                    release: release.clone(),
+                });
+            Some((entered, release))
+        } else {
+            None
+        };
         sink.send(Message::Text(
             rpc_request(
                 Method::SessionGoal,
@@ -3450,10 +3800,20 @@ mod accept_error_tests {
         ))
         .await
         .unwrap();
-        let frame = tokio::time::timeout(
-            Duration::from_secs(2),
-            read_response_with_id(&mut stream, 5),
-        )
+        let frame = tokio::time::timeout(Duration::from_secs(2), async {
+            if burst.is_some() || ending == GoalParentEnding::PreparationFailure {
+                let message = stream.next().await.unwrap().unwrap();
+                let frame: serde_json::Value =
+                    serde_json::from_str(message.to_text().unwrap()).unwrap();
+                assert_eq!(
+                    frame["id"], 5,
+                    "no Goal parent event can overtake its response"
+                );
+                frame
+            } else {
+                read_response_with_id(&mut stream, 5).await
+            }
+        })
         .await
         .expect("resume must respond before starting Goal work");
         assert!(frame["error"].is_null(), "{frame}");
@@ -3553,6 +3913,29 @@ mod accept_error_tests {
                 return;
             }
             ordinary.release.notify_one();
+            if let Some((entered, release)) = commit_pause {
+                tokio::time::timeout(Duration::from_secs(2), entered.notified())
+                    .await
+                    .expect("deferred control must hold its session boundary");
+                sink.send(Message::Text(
+                    rpc_request(
+                        Method::SessionPrompt,
+                        &serde_json::json!({"session_id": SID, "prompt": "intervening work"}),
+                        6,
+                    )
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while ctx.sessions.session_queue.queue_depth(SID).await < 2 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the real ordinary prompt must queue after the control");
+                release.notify_one();
+            }
             let mut ordinary_text = String::new();
             let mut ordinary_ack = false;
             let mut ordinary_completed = false;
@@ -3583,14 +3966,278 @@ mod accept_error_tests {
                     .completed
                     .load(std::sync::atomic::Ordering::Acquire)
             );
+            if let Some(intervening) = &parent.intervening {
+                tokio::time::timeout(Duration::from_secs(2), intervening.started.notified())
+                    .await
+                    .expect("the queued ordinary prompt must acquire the session");
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while ctx.sessions.session_queue.queue_depth(SID).await < 2 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("registered Goal must wait for the session");
+                let captured = ctx.config.revision();
+                let mut config = ctx.config.snapshot();
+                config.goal.include_channel_turn_context =
+                    !config.goal.include_channel_turn_context;
+                config.validate().unwrap();
+                ctx.config_authority.publish_for_test(config);
+                assert!(ctx.config.revision().succeeds_within_epoch(&captured));
+                intervening.release.notify_one();
+            }
         } else {
             assert!(matches!(resumed.response, GoalResponse::Resumed(_)));
             events.announced = true;
+        }
+        if ending == GoalParentEnding::PreparationFailure {
+            let mut failure=crate::rpc::dispatch::connection_test_support::NativePreparationFailureEvents::default();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let message = stream.next().await.unwrap().unwrap();
+                    let Ok(text) = message.to_text() else {
+                        continue;
+                    };
+                    let frame: serde_json::Value = serde_json::from_str(text).unwrap();
+                    if failure.observe(&frame) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("original preparation error must reach the real WSS boundary");
+            assert_eq!(turn.calls.load(std::sync::atomic::Ordering::Acquire), 0);
+            assert_eq!(
+                registry
+                    .current_goal_for_session(&key)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                zeroclaw_api::task::TaskStatus::Failed
+            );
+            ctx.goal_runtime.dispose_session(SID).await.unwrap();
+            cancel.cancel();
+            drop(sink);
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            return;
         }
         tokio::time::timeout(Duration::from_secs(2), turn.started.notified())
             .await
             .expect("start/resume must launch the actual Goal parent call");
         parent.assert_resume_input(response);
+        if ending == GoalParentEnding::ContinueAfterPublication {
+            let verifier = held_verifier.unwrap();
+            turn.release.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), verifier.turn.started.notified())
+                .await
+                .expect("the continued Goal must reach its verifier");
+            verifier.turn.release.notify_one();
+            let mut intervening_text = String::new();
+            let mut intervening_ack = false;
+            let mut intervening_done = false;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let message = stream.next().await.unwrap().unwrap();
+                    let Ok(text) = message.to_text() else {
+                        continue;
+                    };
+                    let frame: serde_json::Value = serde_json::from_str(text).unwrap();
+                    assert!(frame["error"].is_null(), "{frame}");
+                    if frame["id"] == 6 {
+                        crate::rpc::dispatch::connection_test_support::assert_ordinary_prompt_acknowledgement(&frame, SID);
+                        intervening_ack = true;
+                    } else if frame["method"] == "session/update" && !intervening_done {
+                        intervening_done |= crate::rpc::dispatch::connection_test_support::observe_ordinary_turn_update(&frame, SID, &mut intervening_text);
+                    }
+                    if frame["method"] == "session/goal_update" {
+                        let update: crate::rpc::types::SessionGoalUpdate =
+                            serde_json::from_value(frame["params"].clone()).unwrap();
+                        match update {
+                            crate::rpc::types::SessionGoalUpdate::Completed { session_id } => {
+                                assert_eq!(session_id, SID);
+                                break;
+                            }
+                            crate::rpc::types::SessionGoalUpdate::VerifiedCandidate { .. } => {}
+                            other => panic!("unexpected Goal disposition: {other:?}"),
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the continued Goal must complete");
+            assert!(intervening_ack && intervening_done);
+            assert_eq!(intervening_text, "ordinary answer");
+            let task = registry
+                .current_goal_for_session(&key)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(task.id, predecessor.as_ref().unwrap().id);
+            assert_eq!(task.status, zeroclaw_api::task::TaskStatus::Completed);
+            crate::rpc::dispatch::connection_test_support::assert_held_parent_and_verifier_usage(
+                tmp.path(),
+                &task.id,
+            )
+            .await;
+            let backend = Arc::clone(ctx.session_backend.as_ref().unwrap());
+            let history = tokio::task::spawn_blocking(move || backend.load(&format!("rpc_{SID}")))
+                .await
+                .unwrap();
+            crate::rpc::dispatch::connection_test_support::assert_resume_history(&history, case);
+            assert_eq!(ctx.sessions.get_generation(SID).await, Some(generation));
+            verifier.finish().await;
+            ctx.goal_runtime.dispose_session(SID).await.unwrap();
+            cancel.cancel();
+            drop(sink);
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            return;
+        }
+        if ending == GoalParentEnding::ClientEof {
+            let before = registry
+                .current_goal_for_session(&key)
+                .await
+                .unwrap()
+                .unwrap();
+            let extension = registry.get_goal_task(&before.id).await.unwrap().unwrap();
+            assert_eq!(before.status, zeroclaw_api::task::TaskStatus::Running);
+            drop(sink);
+            drop(stream);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while ctx
+                    .tui_registry
+                    .list()
+                    .iter()
+                    .any(|entry| entry.tui_id == OWNER)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect(
+                "actual WSS EOF must finish connection teardown without draining the Goal parent",
+            );
+            assert_eq!(
+                serde_json::to_value(
+                    registry
+                        .current_goal_for_session(&key)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                )
+                .unwrap(),
+                serde_json::to_value(&before).unwrap(),
+            );
+            assert_eq!(
+                registry.get_goal_task(&before.id).await.unwrap().unwrap(),
+                extension
+            );
+            assert!(!turn.exited.load(std::sync::atomic::Ordering::Acquire));
+            assert_eq!(ctx.sessions.get_generation(SID).await, Some(generation));
+            assert_eq!(turn.calls.load(std::sync::atomic::Ordering::Acquire), 1);
+            // EOF itself leaves the task untouched. A distinct authorized
+            // restart supplies the test's explicit accounting cleanup.
+            let quiesce = parent.begin_restart(registry.as_ref(), &before).await;
+            turn.release.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), quiesce)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let settled = registry.get_goal_task(&before.id).await.unwrap().unwrap();
+            assert_eq!(settled.pause_reason, Some(GoalPauseReason::DaemonRestart));
+            assert_eq!(settled.accounting_state, GoalAccountingState::Complete);
+            assert!(settled.pending_call_id.is_none() && settled.pending_call_epoch.is_none());
+            crate::rpc::dispatch::connection_test_support::assert_held_goal_usage(
+                tmp.path(),
+                &before.id,
+            )
+            .await;
+            assert_eq!(turn.calls.load(std::sync::atomic::Ordering::Acquire), 1);
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            return;
+        }
+        if let Some(burst) = burst {
+            let mut typed =
+                crate::rpc::dispatch::connection_test_support::NativeBurstEvents::default();
+            if ending == GoalParentEnding::EventBurstSuccess {
+                sink.send(Message::Text(
+                    rpc_request(
+                        Method::SessionGoal,
+                        &serde_json::json!({"session_id":SID,"command":"/goal pause"}),
+                        40,
+                    )
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let frame = stream.next().await.unwrap().unwrap();
+                        let Ok(text) = frame.to_text() else {
+                            continue;
+                        };
+                        let frame: serde_json::Value = serde_json::from_str(text).unwrap();
+                        if frame["id"] == 40 {
+                            let queued: SessionGoalResult =
+                                serde_json::from_value(frame["result"].clone()).unwrap();
+                            assert_eq!(
+                                queued.response,
+                                GoalResponse::Queued(GoalQueuedControl::Pause)
+                            );
+                            break;
+                        }
+                        assert!(!typed.observe(&frame, SID, ending));
+                    }
+                })
+                .await
+                .expect("typed event pressure must drain while the parent is held");
+            }
+            turn.release.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let frame = stream.next().await.unwrap().unwrap();
+                    let Ok(text) = frame.to_text() else {
+                        continue;
+                    };
+                    let frame: serde_json::Value = serde_json::from_str(text).unwrap();
+                    if typed.observe(&frame, SID, ending) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("buffered tail and native terminal outcome must drain");
+            typed.assert_complete(ending);
+            let task = registry
+                .current_goal_for_session(&key)
+                .await
+                .unwrap()
+                .unwrap();
+            burst.assert_child_and_ledger(tmp.path(), &task.id).await;
+            ctx.goal_runtime.dispose_session(SID).await.unwrap();
+            cancel.cancel();
+            drop(sink);
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            return;
+        }
         if case.queued().is_some() {
             case.assert_intent(
                 tmp.path(),
@@ -3711,7 +4358,15 @@ mod accept_error_tests {
             ))
             .await
             .unwrap();
-            assert_running_goal_replacement_fence(registry.as_ref(), &key, &before, &parent).await;
+            assert_running_goal_replacement_fence(
+                &ctx,
+                registry.as_ref(),
+                SID,
+                generation,
+                &before,
+                &parent,
+            )
+            .await;
             assert_eq!(ctx.sessions.get_generation(SID).await, Some(generation));
             turn.release.notify_one();
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -3739,6 +4394,13 @@ mod accept_error_tests {
                 &parent,
             )
             .await;
+            assert!(
+                disposition_store
+                    .session_disposition(&key)
+                    .unwrap()
+                    .is_none(),
+                "successful replacement must clear its disposition row"
+            );
             let verifier = held_verifier.unwrap();
             assert_eq!(
                 verifier
@@ -3836,16 +4498,17 @@ mod accept_error_tests {
                 panic!("restart status must be directly observable");
             };
             assert_eq!(status.task_id, before.id);
-            assert_eq!(status.status, zeroclaw_api::task::TaskStatus::Paused);
-            assert_eq!(status.pause_reason, Some(GoalPauseReason::DaemonRestart));
+            assert_eq!(status.status, GoalTaskStatusWire::Paused);
+            assert_eq!(
+                status.pause_reason,
+                Some(GoalPauseReasonWire::DaemonRestart)
+            );
             assert!(!status.resumable);
         } else {
             assert_eq!(
                 queued.response,
                 if immediate {
-                    GoalResponse::TransitionPending(
-                        zeroclaw_goal::control::GoalPendingAction::Pause,
-                    )
+                    GoalResponse::TransitionPending(GoalPendingActionWire::Pause)
                 } else {
                     GoalResponse::Queued(if budget_fence {
                         GoalQueuedControl::Budget
@@ -4096,10 +4759,13 @@ mod accept_error_tests {
                 panic!("paused budget change must return BudgetUpdated");
             };
             assert_eq!(raised.task_id, before.id);
-            assert_eq!(raised.status, zeroclaw_api::task::TaskStatus::Paused);
+            assert_eq!(raised.status, GoalTaskStatusWire::Paused);
             assert_eq!(raised.execution_epoch, paused.execution_epoch);
             assert_eq!(raised.token_limit, Some(10));
-            assert_eq!(raised.pause_reason, Some(GoalPauseReason::BudgetExhausted));
+            assert_eq!(
+                raised.pause_reason,
+                Some(GoalPauseReasonWire::BudgetExhausted)
+            );
             assert!(raised.resumable);
             assert_eq!(turn.calls.load(std::sync::atomic::Ordering::Acquire), 1);
             sink.send(Message::Text(
@@ -4130,7 +4796,7 @@ mod accept_error_tests {
                 panic!("budget recovery must explicitly resume the existing Goal");
             };
             assert_eq!(resumed.task_id, before.id);
-            assert_eq!(resumed.status, zeroclaw_api::task::TaskStatus::Running);
+            assert_eq!(resumed.status, GoalTaskStatusWire::Running);
             assert_eq!(resumed.execution_epoch, paused.execution_epoch + 1);
             tokio::time::timeout(Duration::from_secs(2), turn.started.notified())
                 .await
@@ -4191,7 +4857,7 @@ mod accept_error_tests {
             .expect("cancel must fence without waiting for the held parent");
             assert_eq!(
                 pending.response,
-                GoalResponse::TransitionPending(zeroclaw_goal::control::GoalPendingAction::Cancel,)
+                GoalResponse::TransitionPending(GoalPendingActionWire::Cancel,)
             );
             let fenced = registry
                 .current_goal_for_session(&key)
@@ -4217,6 +4883,7 @@ mod accept_error_tests {
                             crate::rpc::types::SessionGoalUpdate::VerifiedCandidate {
                                 session_id,
                                 candidate,
+                                ..
                             } => {
                                 assert_eq!(session_id, SID);
                                 assert_eq!(candidate, "ordinary answer");
@@ -4243,8 +4910,11 @@ mod accept_error_tests {
             .await
             .expect("cancelled recovery must settle the held operation and drain");
             assert_eq!(cancelled.task_id, before.id);
-            assert_eq!(cancelled.status, zeroclaw_api::task::TaskStatus::Cancelled);
-            assert_eq!(cancelled.accounting_state, GoalAccountingState::Complete);
+            assert_eq!(cancelled.status, GoalTaskStatusWire::Cancelled);
+            assert_eq!(
+                cancelled.accounting_state,
+                GoalAccountingStateWire::Complete
+            );
             crate::rpc::dispatch::connection_test_support::assert_held_goal_usage_attempts(
                 tmp.path(),
                 &before.id,
@@ -4360,8 +5030,8 @@ mod accept_error_tests {
             let budget = events.applied_budget.as_ref().unwrap();
             assert_eq!(budget.task_id, before.id);
             assert_eq!(budget.execution_epoch, before.execution_epoch);
-            assert_eq!(budget.status, zeroclaw_api::task::TaskStatus::Running);
-            assert_eq!(budget.accounting_state, GoalAccountingState::Complete);
+            assert_eq!(budget.status, GoalTaskStatusWire::Running);
+            assert_eq!(budget.accounting_state, GoalAccountingStateWire::Complete);
             assert_eq!(paused.token_limit, Some(7));
             crate::rpc::dispatch::connection_test_support::assert_budget_then_pause_intents(
                 tmp.path(),
@@ -4388,7 +5058,10 @@ mod accept_error_tests {
             assert_eq!(status.task_id, before.id);
             assert_eq!(status.execution_epoch, before.execution_epoch + 1);
             assert_eq!(status.token_limit, Some(10));
-            assert_eq!(status.pause_reason, Some(GoalPauseReason::OperatorPaused));
+            assert_eq!(
+                status.pause_reason,
+                Some(GoalPauseReasonWire::OperatorPaused)
+            );
             crate::rpc::dispatch::connection_test_support::assert_budget_intent_state(
                 tmp.path(),
                 &key,
@@ -4401,14 +5074,14 @@ mod accept_error_tests {
         assert_eq!(
             paused.pause_reason,
             Some(if restart {
-                GoalPauseReason::DaemonRestart
+                GoalPauseReasonWire::DaemonRestart
             } else {
-                GoalPauseReason::OperatorPaused
+                GoalPauseReasonWire::OperatorPaused
             })
         );
         assert_eq!(paused.task_id, before.id);
         assert_eq!(paused.execution_epoch, before.execution_epoch + 1);
-        assert_eq!(paused.accounting_state, GoalAccountingState::Complete);
+        assert_eq!(paused.accounting_state, GoalAccountingStateWire::Complete);
         assert!(paused.resumable);
         let goal = registry.get_goal_task(&before.id).await.unwrap().unwrap();
         assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
@@ -4543,7 +5216,7 @@ mod accept_error_tests {
             };
             assert_eq!(resumed.task_id, before.id);
             assert_eq!(resumed.execution_epoch, paused.execution_epoch + 1);
-            assert_eq!(resumed.status, zeroclaw_api::task::TaskStatus::Running);
+            assert_eq!(resumed.status, GoalTaskStatusWire::Running);
             tokio::time::timeout(Duration::from_secs(2), turn.started.notified())
                 .await
                 .expect("authorized recovery must admit the second parent");
@@ -4588,7 +5261,7 @@ mod accept_error_tests {
             .unwrap();
             assert_eq!(
                 pending.response,
-                GoalResponse::TransitionPending(zeroclaw_goal::control::GoalPendingAction::Pause)
+                GoalResponse::TransitionPending(GoalPendingActionWire::Pause)
             );
             let fenced = registry
                 .current_goal_for_session(&key)
@@ -4617,9 +5290,12 @@ mod accept_error_tests {
             assert_eq!(final_pause.execution_epoch, resumed.execution_epoch + 1);
             assert_eq!(
                 final_pause.pause_reason,
-                Some(GoalPauseReason::OperatorPaused)
+                Some(GoalPauseReasonWire::OperatorPaused)
             );
-            assert_eq!(final_pause.accounting_state, GoalAccountingState::Complete);
+            assert_eq!(
+                final_pause.accounting_state,
+                GoalAccountingStateWire::Complete
+            );
             assert!(final_pause.resumable);
             assert!(!supervisor.owns_scope(&resumed_scope).await);
             crate::rpc::dispatch::connection_test_support::assert_held_goal_usage_attempts(
@@ -4661,10 +5337,18 @@ mod accept_error_tests {
     #[tokio::test]
     async fn goal_deferred_settings_failure_reports_once_wss() {
         exercise_goal_boundary_completion_over_wss(
-            "/goal budget set --tokens 100",
+            "/goal resume",
             crate::rpc::dispatch::connection_test_support::GoalBoundaryCompletion::SettingsFailure,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn goal_deferred_explicit_budget_preserves_malformed_unused_defaults_wss() {
+        exercise_goal_boundary_completion_over_wss(
+            "/goal budget set --tokens 100",
+            crate::rpc::dispatch::connection_test_support::GoalBoundaryCompletion::ApplyBudgetWithInvalidUnusedDefault,
+        ).await;
     }
 
     #[tokio::test]
@@ -4705,8 +5389,9 @@ mod accept_error_tests {
         };
         use crate::rpc::session::SessionStore;
         use crate::rpc::types::SessionGoalResult;
+        use crate::rpc::types::{GoalQueuedControlWire, GoalResponseWire as GoalResponse};
         use zeroclaw_config::schema::Config;
-        use zeroclaw_goal::control::{GoalResponse, GoalSessionKey};
+        use zeroclaw_goal::control::GoalSessionKey;
         use zeroclaw_infra::session_queue::SessionActorQueue;
 
         const SID: &str = "goal-wss-boundary";
@@ -4727,17 +5412,33 @@ mod accept_error_tests {
         std::fs::write(tmp.path().join(".secret_key"), "42".repeat(32)).unwrap();
         Arc::get_mut(&mut ctx).unwrap().tui_registry =
             Arc::new(crate::rpc::tui_identity::TuiRegistry::new(tmp.path()));
-        if matches!(completion, GoalBoundaryCompletion::Replace) {
+        let replacing = matches!(completion, GoalBoundaryCompletion::Replace);
+        let disposing = replacing || matches!(completion, GoalBoundaryCompletion::Dispose(_));
+        if replacing {
             crate::rpc::dispatch::connection_test_support::prepare_goal_replacement_fixture(
                 &mut ctx,
                 tmp.path(),
             );
         }
-        let held_turn = if matches!(completion, GoalBoundaryCompletion::FinishOrdinaryTurn) {
-            Some(insert_held_session_with_owner(&ctx, tmp.path(), SID, OWNER).await)
+        let (held_turn, goal_provider_probe) = if matches!(
+            completion,
+            GoalBoundaryCompletion::FinishOrdinaryTurn
+                | GoalBoundaryCompletion::ApplyBudgetWithInvalidUnusedDefault
+        ) {
+            (
+                Some(insert_held_session_with_owner(&ctx, tmp.path(), SID, OWNER).await),
+                None,
+            )
+        } else if disposing {
+            // No prompt is submitted in these cases. Any call means the
+            // withdrawn control dispatched through the old session.
+            (
+                None,
+                Some(insert_held_session_with_owner(&ctx, tmp.path(), SID, OWNER).await),
+            )
         } else {
             insert_immediate_session_with_owner(&ctx, tmp.path(), SID, OWNER).await;
-            None
+            (None, None)
         };
         let original_generation = ctx.sessions.get_generation(SID).await.unwrap();
         let (registry, control, audit_gate) = if matches!(
@@ -4758,6 +5459,12 @@ mod accept_error_tests {
             (registry, control, None)
         };
         let key = GoalSessionKey::zero_code(SID).unwrap().durable_id();
+        let disposition_store = ctx
+            .goal_runtime
+            .current_control_plane()
+            .unwrap()
+            .session_dispositions()
+            .unwrap();
         let before = registry
             .current_goal_for_session(&key)
             .await
@@ -4875,7 +5582,7 @@ mod accept_error_tests {
             serde_json::to_value(&before).unwrap(),
             "queued controls must leave their canonical predecessor unchanged"
         );
-        if control == zeroclaw_goal::control::GoalQueuedControl::Budget {
+        if control == GoalQueuedControlWire::Budget {
             crate::rpc::dispatch::connection_test_support::assert_budget_intent_state(
                 tmp.path(),
                 &key,
@@ -4937,11 +5644,20 @@ mod accept_error_tests {
             assert_eq!(ctx.sessions.session_queue.queue_depth(SID).await, 0);
             return;
         }
-        if matches!(completion, GoalBoundaryCompletion::SettingsFailure) {
+        if matches!(
+            completion,
+            GoalBoundaryCompletion::SettingsFailure
+                | GoalBoundaryCompletion::ApplyBudgetWithInvalidUnusedDefault
+        ) {
             let mut config = ctx.config.snapshot();
-            config.goal.default_cost_limit_usd = -1.0;
+            config.goal.default_cost_limit_usd = Some(-1.0);
             ctx.config_authority.publish_for_test(config);
         }
+        let private_config_before = matches!(
+            completion,
+            GoalBoundaryCompletion::ApplyBudgetWithInvalidUnusedDefault
+        )
+        .then(|| serde_json::to_value(ctx.config.snapshot()).unwrap());
         if matches!(completion, GoalBoundaryCompletion::LaunchFailure) {
             ctx.goal_runtime
                 .fail_test_launch_bind(key.clone(), before.execution_epoch + 1);
@@ -5010,7 +5726,7 @@ mod accept_error_tests {
             .await
             .unwrap();
             sink.send(Message::Text(rpc_request(Method::SessionGoal,
-                &serde_json::json!({"session_id": SID, "command": "/goal start competing fixture objective"}), 6,
+                &serde_json::json!({"session_id": SID, "command": "/goal start --tokens 100 competing fixture objective"}), 6,
             ).into())).await.unwrap();
             let acknowledgement = tokio::time::timeout(Duration::from_secs(2), stream.next())
                 .await
@@ -5025,7 +5741,7 @@ mod accept_error_tests {
                 serde_json::from_value(acknowledgement["result"].clone()).unwrap();
             assert_eq!(
                 response.response,
-                GoalResponse::Queued(zeroclaw_goal::control::GoalQueuedControl::Start)
+                GoalResponse::Queued(GoalQueuedControlWire::Start)
             );
             crate::rpc::dispatch::connection_test_support::assert_goal_launch_failure_state(
                 &ctx,
@@ -5305,7 +6021,7 @@ mod accept_error_tests {
             // The fault has settled; restore valid settings for the read-only
             // response barrier that detects any duplicate final notification.
             let mut config = ctx.config.snapshot();
-            config.goal.default_cost_limit_usd = 0.0;
+            config.goal.default_cost_limit_usd = Some(0.0);
             ctx.config_authority.publish_for_test(config);
             sink.send(Message::Text(
                 rpc_request(
@@ -5349,25 +6065,45 @@ mod accept_error_tests {
         if disposing {
             match response {
                 GoalResponse::AlreadyPaused(status) | GoalResponse::Terminal(status) => {
+                    assert_eq!(status.task_id, before.id);
+                    assert_eq!(status.execution_epoch, before.execution_epoch);
                     assert_eq!(status.token_limit, Some(10));
                 }
-                GoalResponse::NoCurrentGoal | GoalResponse::Stale => {}
-                other => panic!("disposed control must not apply its transition: {other:?}"),
+                GoalResponse::Stale => {}
+                other => panic!("closed control must not apply its transition: {other:?}"),
             }
             tokio::time::timeout(Duration::from_secs(2), async {
-                while registry
-                    .current_goal_for_session(&key)
-                    .await
-                    .unwrap()
-                    .is_some()
-                {
+                loop {
+                    let original = ctx.sessions.goal_session_snapshot(SID).await.unwrap();
+                    assert_eq!(original.generation, original_generation);
+                    if original.goal_admission_is_fenced()
+                        && ctx.sessions.session_queue.queue_depth(SID).await == 2
+                    {
+                        break;
+                    }
                     tokio::task::yield_now().await;
                 }
             })
             .await
-            .expect("Goal disposal must finish before the ordinary turn releases");
-            assert_eq!(ctx.sessions.session_queue.queue_depth(SID).await, 2);
-            assert!(ctx.sessions.get_generation(SID).await.is_some());
+            .expect("the original generation must be fenced while removal waits for the actor");
+            let retained = registry
+                .current_goal_for_session(&key)
+                .await
+                .unwrap()
+                .expect("control closure cannot remove the Goal before session commit");
+            assert_eq!(
+                serde_json::to_value(&retained).unwrap(),
+                serde_json::to_value(&before).unwrap()
+            );
+            assert_eq!(
+                registry
+                    .get_goal_task(&before.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .effective_token_limit,
+                Some(10),
+            );
             drop(ordinary.take());
             let frame = tokio::time::timeout(
                 Duration::from_secs(2),
@@ -5376,6 +6112,26 @@ mod accept_error_tests {
             .await
             .expect("session removal must finish after the ordinary permit releases");
             assert!(frame["error"].is_null(), "{frame}");
+            let result = &frame["result"];
+            assert_eq!(result["session_id"], SID);
+            assert!(
+                registry
+                    .current_goal_for_session(&key)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "the successful session commit must clear the retired Goal binding"
+            );
+            assert!(registry.get_goal_task(&before.id).await.unwrap().is_none());
+            assert_eq!(
+                goal_provider_probe
+                    .as_ref()
+                    .unwrap()
+                    .calls
+                    .load(std::sync::atomic::Ordering::Acquire),
+                0,
+                "the withdrawn control must not dispatch a successor"
+            );
             if replacing {
                 assert_ne!(
                     ctx.sessions.get_generation(SID).await,
@@ -5386,7 +6142,21 @@ mod accept_error_tests {
                     Some(crate::rpc::types::ChatMode::Acp)
                 );
             } else {
+                let effect = match completion {
+                    GoalBoundaryCompletion::Dispose(Method::SessionClose) => "closed",
+                    GoalBoundaryCompletion::Dispose(Method::SessionDelete) => "deleted",
+                    GoalBoundaryCompletion::Dispose(Method::SessionKill) => "killed",
+                    _ => unreachable!("only native removal operations reach this branch"),
+                };
+                assert_eq!(result[effect], true, "{result}");
                 assert!(ctx.sessions.get_generation(SID).await.is_none());
+                assert!(
+                    disposition_store
+                        .session_disposition(&key)
+                        .unwrap()
+                        .is_none(),
+                    "successful session deletion must clear its disposition row"
+                );
             }
             assert_eq!(ctx.sessions.session_queue.queue_depth(SID).await, 0);
         } else {
@@ -5394,6 +6164,22 @@ mod accept_error_tests {
                 panic!("expected the committed budget lifecycle response");
             };
             assert_eq!(status.token_limit, Some(100));
+            if private_config_before.is_some() {
+                assert_eq!(status.task_id, before.id);
+                assert_eq!(status.execution_epoch, before.execution_epoch);
+                assert_eq!(
+                    serde_json::to_value(
+                        registry
+                            .current_goal_for_session(&key)
+                            .await
+                            .unwrap()
+                            .unwrap()
+                    )
+                    .unwrap(),
+                    serde_json::to_value(&before).unwrap(),
+                    "explicit budget edit preserves the exact durable owner"
+                );
+            }
             crate::rpc::dispatch::connection_test_support::assert_budget_intent_state(
                 tmp.path(),
                 &key,
@@ -5429,6 +6215,40 @@ mod accept_error_tests {
                 Some(original_generation)
             );
             assert_eq!(ctx.sessions.session_queue.queue_depth(SID).await, 0);
+        }
+        if let Some(private_config) = private_config_before {
+            assert_eq!(
+                serde_json::to_value(ctx.config.snapshot()).unwrap(),
+                private_config,
+                "successful explicit budget edit leaves malformed unused defaults untouched"
+            );
+            sink.send(Message::Text(
+                rpc_request(
+                    Method::SessionGoal,
+                    &serde_json::json!({"session_id":SID,"command":"/goal status"}),
+                    5,
+                )
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let message = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let frame: serde_json::Value =
+                serde_json::from_str(message.to_text().unwrap()).unwrap();
+            assert_eq!(
+                frame["id"], 5,
+                "no error or duplicate lifecycle frame before the status barrier"
+            );
+            assert!(frame["error"].is_null(), "{frame}");
+            let status: SessionGoalResult =
+                serde_json::from_value(frame["result"].clone()).unwrap();
+            assert!(
+                matches!(status.response,GoalResponse::Status(status) if status.task_id == before.id && status.token_limit == Some(100))
+            );
         }
         cancel.cancel();
         drop(sink);
@@ -6115,7 +6935,10 @@ mod accept_error_tests {
             // connection leaves its turn task unwinding. Gate on the daemon's
             // own reload drain, which is what production waits on.
             assert_eq!(
-                crate::daemon::await_rpc_connection_drain(&count1_for_gen2).await,
+                crate::daemon::await_rpc_connection_drain_with(
+                    || count1_for_gen2.load(std::sync::atomic::Ordering::Relaxed)
+                )
+                .await,
                 crate::daemon::RpcDrain::Complete,
                 "the retiring generation must finish draining within the reload budget"
             );
@@ -6410,6 +7233,280 @@ mod accept_error_tests {
         assert!(!is_recoverable_accept_error(&Error::from(
             ErrorKind::InvalidInput
         )));
+    }
+}
+
+#[cfg(test)]
+mod goal_approval_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc::dispatch::{
+        Method,
+        connection_test_support::{
+            GoalReattachFixture, GoalReattachPeer, NativeBurstMode, NativeBurstRoute,
+            REATTACH_OWNER, REATTACH_SID,
+        },
+    };
+    use crate::rpc::session::SessionStore;
+    use zeroclaw_api::jsonrpc::JsonRpcRequest;
+    use zeroclaw_infra::session_queue::SessionActorQueue;
+
+    impl GoalReattachPeer for WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>> {
+        async fn write_request(&mut self, method: Method, params: &serde_json::Value, id: u64) {
+            let req = JsonRpcRequest::new(method.wire_name(), params.clone(), id.into());
+            self.send(Message::Text(serde_json::to_string(&req).unwrap().into()))
+                .await
+                .unwrap();
+        }
+
+        async fn read_frame(&mut self) -> serde_json::Value {
+            loop {
+                match self.next().await.expect("WSS peer closed").unwrap() {
+                    Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+                    Message::Ping(_) | Message::Pong(_) => {}
+                    frame => panic!("unexpected Goal WSS frame: {frame:?}"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_reply_occurrences_survive_rewrite_wss() {
+        use crate::rpc::dispatch::connection_test_support::{
+            assert_ordinary_reply_occurrences, prepare_ordinary_occurrence,
+        };
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        const TOKEN: &str = "ordinary-occurrence-fixture-token";
+        for negotiated in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut config = zeroclaw_config::schema::Config {
+                data_dir: tmp.path().to_owned(),
+                config_path: tmp.path().join("config.toml"),
+                ..Default::default()
+            };
+            config.gateway.paired_tokens = vec![TOKEN.into()];
+            let sessions = Arc::new(SessionStore::new(
+                64,
+                Arc::new(SessionActorQueue::new(4, 30, 60)),
+            ));
+            let mut ctx = RpcContext::minimal(config, sessions);
+            std::fs::write(tmp.path().join(".secret_key"), "42".repeat(32)).unwrap();
+            Arc::get_mut(&mut ctx).unwrap().tui_registry =
+                Arc::new(crate::rpc::tui_identity::TuiRegistry::new(tmp.path()));
+            let store =
+                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap();
+            let held = prepare_ordinary_occurrence(&mut ctx, tmp.path(), Arc::new(store)).await;
+            let materials = zeroclaw_tls::ensure_server_materials(tmp.path(), &[]).unwrap();
+            let client = zeroclaw_tls::issue_client_cert(
+                &std::fs::read_to_string(&materials.ca_cert_path).unwrap(),
+                &std::fs::read_to_string(&materials.ca_key_path).unwrap(),
+                "ordinary-occurrence-test",
+            )
+            .unwrap();
+            let acceptor = build_tls_acceptor(
+                materials.server_cert_path.to_str().unwrap(),
+                materials.server_key_path.to_str().unwrap(),
+                materials.ca_cert_path.to_str().unwrap(),
+                &[],
+                "",
+            )
+            .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("wss://{}/", listener.local_addr().unwrap());
+            let cancel = CancellationToken::new();
+            let server_ctx = Arc::clone(&ctx);
+            let server_cancel = cancel.clone();
+            let server = zeroclaw_spawn::spawn!(serve_wss_listener(
+                server_ctx,
+                server_cancel,
+                Arc::new(AtomicUsize::new(0)),
+                acceptor,
+                listener,
+                WssLimits::default(),
+            ));
+            let connector =
+                super::accept_error_tests::test_client_connector(&client.cert_pem, &client.key_pem);
+            let (mut peer, _) = tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio_tungstenite::connect_async_tls_with_config(
+                    &url,
+                    None,
+                    false,
+                    Some(connector),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_ordinary_reply_occurrences(&ctx, &mut peer, Some(TOKEN), negotiated, &held)
+                .await;
+            cancel.cancel();
+            drop(peer);
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_reattach_native_burst_wss() {
+        exercise_goal_reattach_native_burst(NativeBurstRoute::Primary).await;
+    }
+
+    #[tokio::test]
+    async fn goal_reattach_native_burst_streaming_fallback_wss() {
+        exercise_goal_reattach_native_burst(NativeBurstRoute::StreamingFallback).await;
+    }
+
+    async fn exercise_goal_reattach_native_burst(route: NativeBurstRoute) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().to_owned(),
+            config_path: tmp.path().join("config.toml"),
+            ..Default::default()
+        };
+        const TOKEN: &str = "synthetic-fixture-token";
+        config.gateway.paired_tokens = vec![TOKEN.into()];
+        let sessions = Arc::new(SessionStore::new(
+            64,
+            Arc::new(SessionActorQueue::new(4, 30, 60)),
+        ));
+        let mut ctx = RpcContext::minimal(config, sessions);
+        std::fs::write(tmp.path().join(".secret_key"), "42".repeat(32)).unwrap();
+        Arc::get_mut(&mut ctx).unwrap().tui_registry =
+            Arc::new(crate::rpc::tui_identity::TuiRegistry::new(tmp.path()));
+        let fixture =
+            GoalReattachFixture::with_route(&mut ctx, tmp.path(), NativeBurstMode::Reattach, route)
+                .await;
+        let materials = zeroclaw_tls::ensure_server_materials(tmp.path(), &[]).unwrap();
+        let client = zeroclaw_tls::issue_client_cert(
+            &std::fs::read_to_string(&materials.ca_cert_path).unwrap(),
+            &std::fs::read_to_string(&materials.ca_key_path).unwrap(),
+            "goal-reattach",
+        )
+        .unwrap();
+        let acceptor = build_tls_acceptor(
+            materials.server_cert_path.to_str().unwrap(),
+            materials.server_key_path.to_str().unwrap(),
+            materials.ca_cert_path.to_str().unwrap(),
+            &[],
+            "",
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://{}/", listener.local_addr().unwrap());
+        let count = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        let server_ctx = Arc::clone(&ctx);
+        let server_cancel = cancel.clone();
+        let server_count = Arc::clone(&count);
+        let server = zeroclaw_spawn::spawn!(serve_wss_listener(
+            server_ctx,
+            server_cancel,
+            server_count,
+            acceptor,
+            listener,
+            WssLimits::default()
+        ));
+        let connect = || async {
+            let connector =
+                super::accept_error_tests::test_client_connector(&client.cert_pem, &client.key_pem);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio_tungstenite::connect_async_tls_with_config(
+                    &url,
+                    None,
+                    false,
+                    Some(connector),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+        };
+        let mut a = connect().await;
+        a.initialize(&ctx, REATTACH_OWNER, Some(TOKEN)).await;
+        fixture.start(&mut a).await;
+        a.close(None).await.unwrap();
+        drop(a);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ctx.tui_registry.departure(REATTACH_OWNER).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("original WSS transport must detach while parent held");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while count.load(std::sync::atomic::Ordering::Acquire) != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("departed WSS issuer must remain counted while held");
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "the held worker still accounts for its departed connection"
+        );
+        let mut b = connect().await;
+        b.initialize(&ctx, REATTACH_OWNER, Some(TOKEN)).await;
+        fixture
+            .finish(&ctx, tmp.path(), &mut b, || {
+                // This fixture admits only B after departure. Subtract its live
+                // connection to observe the held issuer's count.
+                assert_eq!(
+                    count
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        .checked_sub(1),
+                    Some(1)
+                );
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while count.load(std::sync::atomic::Ordering::Acquire) != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("only the live successor must be counted after the worker settles");
+        b.close(None).await.unwrap();
+        drop(b);
+        ctx.goal_runtime
+            .dispose_session(REATTACH_SID)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while count.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("settled issuer and closed WSS successor must drain before cancel");
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 0);
+        let weak_context = Arc::downgrade(&ctx);
+        let weak_sessions = Arc::downgrade(&ctx.sessions);
+        drop(ctx);
+        assert!(
+            weak_context.upgrade().is_none(),
+            "listener generation must be released"
+        );
+        assert!(
+            weak_sessions.upgrade().is_none(),
+            "listener session store must be released"
+        );
     }
 }
 
