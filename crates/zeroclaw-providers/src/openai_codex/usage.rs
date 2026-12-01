@@ -60,7 +60,6 @@ pub enum CodexUsageError {
     ProfileNotFound { explicit_override: bool },
     ProfileNotOAuth,
     AccessTokenMissing,
-    ExternalAccessToken,
     TokenExpired,
     AccountIdMissing,
     AccountIdMismatch,
@@ -93,7 +92,6 @@ impl std::fmt::Display for CodexUsageError {
             ),
             Self::ProfileNotOAuth => f.write_str("the OpenAI Codex auth profile is not OAuth-based"),
             Self::AccessTokenMissing => f.write_str("the OpenAI Codex profile has no access token"),
-            Self::ExternalAccessToken => f.write_str("external access token resolution is disabled"),
             Self::TokenExpired => f.write_str(
                 "the OpenAI Codex access token is expired; usage lookup does not refresh tokens, \
                  so run a ZeroClaw command that uses this provider or `zeroclaw auth refresh --model-provider openai-codex` first",
@@ -308,9 +306,10 @@ impl OpenAiCodexModelProvider {
                 "custom endpoints are not supported",
             ));
         }
-        let credentials = self
-            .read_subscription_credentials(AccessTokenResolution::AllowExternal)
+        let snapshot = self
+            .read_subscription_profile(AccessTokenResolution::AllowExternal)
             .await?;
+        let credentials = SubscriptionCredentials::from_snapshot(snapshot)?;
         let client = subscription_client(USAGE_TIMEOUT, USAGE_PROXY_SERVICE_KEY)?;
 
         let mut response = client
@@ -349,13 +348,12 @@ impl OpenAiCodexModelProvider {
 
     /// One read-only snapshot of the selected OAuth profile. Never refreshes,
     /// writes, or falls back to another profile/credential.
-    pub(super) async fn read_subscription_credentials(
+    pub(super) async fn read_subscription_profile(
         &self,
         resolution: AccessTokenResolution,
-    ) -> Result<SubscriptionCredentials, CodexUsageError> {
+    ) -> Result<OAuthAccessSnapshot, CodexUsageError> {
         let explicit_override = self.auth_profile_override.is_some();
-        let profile = self
-            .auth
+        self.auth
             .get_oauth_profile_access_only(
                 CODEX_AUTH_PROVIDER,
                 self.auth_profile_override.as_deref(),
@@ -363,11 +361,15 @@ impl OpenAiCodexModelProvider {
             )
             .await
             .map_err(|_| CodexUsageError::AuthStoreUnreadable)?
-            .ok_or(CodexUsageError::ProfileNotFound { explicit_override })?;
+            .ok_or(CodexUsageError::ProfileNotFound { explicit_override })
+    }
+}
 
+impl SubscriptionCredentials {
+    pub(super) fn from_snapshot(profile: OAuthAccessSnapshot) -> Result<Self, CodexUsageError> {
         let (stored_account_id, tokens) = match profile {
             OAuthAccessSnapshot::ExternalReference => {
-                return Err(CodexUsageError::ExternalAccessToken);
+                return Err(CodexUsageError::AuthStoreUnreadable);
             }
             OAuthAccessSnapshot::Access { account_id, tokens } => (account_id, tokens),
             OAuthAccessSnapshot::NotOAuth => return Err(CodexUsageError::ProfileNotOAuth),
