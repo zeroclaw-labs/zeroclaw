@@ -297,8 +297,10 @@ esac
 doas zfs create -o mountpoint=/jails/zeroclaw zroot/jails/zeroclaw   # adjust pool
 
 # Extract a base matching the HOST's release into it.
+# Download directories omit the installed patch level (e.g. -p1).
+release=$(freebsd-version -u | sed 's/-p[0-9]*$//')
 doas fetch -o /tmp/base.txz \
-    "https://download.freebsd.org/releases/$(uname -m)/$(freebsd-version -u)/base.txz"
+    "https://download.freebsd.org/releases/$(uname -m)/${release}/base.txz"
 doas tar -xpf /tmp/base.txz -C /jails/zeroclaw
 doas cp /etc/resolv.conf /jails/zeroclaw/etc/
 ```
