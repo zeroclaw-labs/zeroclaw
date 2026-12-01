@@ -2,7 +2,7 @@
 use super::{
     DEFAULT_CODEX_RESPONSES_URL, OpenAiCodexModelProvider, normalize_model_id,
     response_message_item,
-    usage::{CodexUsageError, subscription_client},
+    usage::{CodexUsageError, SubscriptionCredentials, subscription_client},
     uses_developer_prompt_input,
 };
 use anyhow::{Error, Result, bail, ensure};
@@ -103,12 +103,17 @@ impl OpenAiCodexModelProvider {
             !normalize_model_id(model).trim().is_empty(),
             "Codex search requires a model"
         );
-        let credentials = self
-            .read_subscription_credentials(crate::auth::profiles::AccessTokenResolution::LocalOnly)
+        use crate::auth::profiles::{AccessTokenResolution, OAuthAccessSnapshot};
+        let profile = self
+            .read_subscription_profile(AccessTokenResolution::LocalOnly)
             .await
-            .map_err(|err| match err {
+            .map_err(|err| Error::msg(format!("Codex search: {err}")))?;
+        if matches!(profile, OAuthAccessSnapshot::ExternalReference) {
+            return Err(Error::new(SearchCredentialError::External));
+        }
+        let credentials =
+            SubscriptionCredentials::from_snapshot(profile).map_err(|err| match err {
                 CodexUsageError::TokenExpired => Error::new(SearchCredentialError::Expired),
-                CodexUsageError::ExternalAccessToken => Error::new(SearchCredentialError::External),
                 other => Error::msg(format!("Codex search: {other}")),
             })?;
         if crate::auth::openai_oauth::extract_expiry_from_jwt(&credentials.access_token)
