@@ -63,6 +63,7 @@ pub struct OpenAiCompatibleModelProvider {
     /// Operator `[multimodal]` policy for this provider's image-marker
     /// expansion pass. Resolved once at build time.
     multimodal: zeroclaw_config::schema::MultimodalConfig,
+    nat64_prefixes: Vec<String>,
     user_agent: Option<String>,
     /// When true, collect all `system` messages and prepend their content
     /// to the first `user` message, then drop the system messages.
@@ -524,6 +525,7 @@ pub struct OpenAiCompatibleBuilder {
     supports_vision: bool,
     tool_result_image_policy: ToolResultImagePolicy,
     multimodal: zeroclaw_config::schema::MultimodalConfig,
+    nat64_prefixes: Vec<String>,
     user_agent: Option<String>,
     /// Set via [`OpenAiCompatibleBuilder::merge_system_into_user`] — the
     /// combined "merge + drop native tool calling" preset. Distinct from
@@ -579,6 +581,10 @@ impl OpenAiCompatibleBuilder {
     /// runtime already applied.
     pub fn multimodal(mut self, config: zeroclaw_config::schema::MultimodalConfig) -> Self {
         self.multimodal = config;
+        self
+    }
+    pub(crate) fn nat64_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        self.nat64_prefixes = prefixes;
         self
     }
 
@@ -876,6 +882,7 @@ impl OpenAiCompatibleBuilder {
             supports_vision: self.supports_vision,
             tool_result_image_policy: self.tool_result_image_policy,
             multimodal: self.multimodal,
+            nat64_prefixes: self.nat64_prefixes,
             user_agent: self.user_agent,
             native_tool_calling,
             merge_system_into_user,
@@ -919,6 +926,7 @@ impl OpenAiCompatibleModelProvider {
             supports_vision: false,
             tool_result_image_policy: ToolResultImagePolicy::default(),
             multimodal: zeroclaw_config::schema::MultimodalConfig::default(),
+            nat64_prefixes: Vec::new(),
             user_agent: None,
             merge_system_into_user: false,
             merge_system_into_user_preserve_native: false,
@@ -3378,8 +3386,11 @@ impl OpenAiCompatibleModelProvider {
         } else {
             messages
         };
-        let prepared =
-            multimodal::prepare_messages_for_provider(messages, &self.multimodal).await?;
+        let prepared = multimodal::prepare_messages_for_provider(
+            messages,
+            multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
+        )
+        .await?;
         Ok(prepared.messages)
     }
 

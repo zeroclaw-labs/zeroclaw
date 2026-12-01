@@ -584,7 +584,9 @@ export function UpgradeDialog({
 
         {/* ── Footer ── */}
         <div className="flex items-center justify-end gap-2 px-6 py-4 border-t border-pc-border">
-          {view === 'info' && info?.release_url && (
+          {view === 'info' &&
+            info?.release_url &&
+            /^https?:\/\//i.test(info.release_url) && (
             <a
               href={info.release_url}
               target="_blank"
