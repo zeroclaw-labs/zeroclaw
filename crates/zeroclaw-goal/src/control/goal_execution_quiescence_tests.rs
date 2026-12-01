@@ -10,6 +10,30 @@ use std::sync::Mutex;
 
 type Events = Arc<Mutex<Vec<&'static str>>>;
 
+#[tokio::test]
+async fn restart_writer_cannot_deadlock_a_new_admission_holding_a_session_lease() {
+    let gate = GoalExecutionRestartGate::new();
+    let existing = gate.barrier.clone().read_owned().await;
+    let barrier = gate.barrier.clone();
+    let writer = zeroclaw_spawn::spawn!(async move { barrier.write_owned().await });
+    tokio::task::yield_now().await;
+    assert!(
+        gate.barrier.clone().try_read_owned().is_err(),
+        "writer must already be queued"
+    );
+    let admission = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        gate.admit(&GoalCommand::Resume { response: None }),
+    )
+    .await;
+    drop(existing);
+    drop(writer.await.unwrap());
+    assert!(
+        matches!(admission, Ok(Err(_))),
+        "admission must refuse without waiting for the writer"
+    );
+}
+
 struct RecordingAccountant(Events, Option<GoalAccountingFailure>);
 
 #[async_trait::async_trait]
