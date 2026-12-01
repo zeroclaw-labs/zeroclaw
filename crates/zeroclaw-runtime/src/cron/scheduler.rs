@@ -1007,9 +1007,10 @@ async fn run_job_attempts(
 
 /// Put a job the emergency stop refused back to be claimed again, quietly:
 /// no run, no result event, no log line, because the same refusal would
-/// repeat on every poll for as long as the stop lasts. Failing to release the
-/// in-flight lock is different from that refusal, and is logged: the job
-/// stays claimed until `clear_stale_locks` at the next startup.
+/// repeat on every poll for as long as the stop lasts. A failure to release
+/// the claim here is logged, apart from that quiet deferral: the job stays
+/// claimed until `clear_stale_locks` at the next startup. (The release calls
+/// for other refusals, such as a missing owner, keep their own behavior.)
 fn defer_job(config: &Config, job: &CronJob) {
     if let Err(e) = release_job(config, &job.id) {
         ::zeroclaw_log::record!(
@@ -1308,7 +1309,14 @@ pub fn run_agent_job_with_capabilities<'a>(
     agent_alias: &'a str,
     job: &'a CronJob,
 ) -> impl std::future::Future<Output = (bool, String)> + 'a {
-    run_agent_job_inner(config, Some(capabilities), security, agent_alias, job, None)
+    async move {
+        // A public entry point that runs a model turn asks the stop itself:
+        // it does not go through the attempt loop that asks for the scheduler.
+        if let Err(denied) = stop_refusal(job) {
+            return (false, denied.to_string());
+        }
+        run_agent_job_inner(config, Some(capabilities), security, agent_alias, job, None).await
+    }
 }
 
 async fn run_agent_job_inner(
