@@ -364,11 +364,12 @@ mod tests {
         let tmp = tempfile::tempdir().expect("create temp dir");
         let firmware_dir = tmp.path();
 
-        // Write a tiny file (less than 8 bytes)
-        std::fs::write(firmware_dir.join("zeroclaw-pico.uf2"), b"tiny").unwrap();
+        // A correct header isolates the size check from the magic check.
+        std::fs::write(firmware_dir.join("zeroclaw-pico.uf2"), UF2_MAGIC1).unwrap();
 
         let mount = tempfile::tempdir().expect("create mount dir");
         let result = flash_uf2(mount.path(), firmware_dir).await;
         assert!(result.is_err(), "flash_uf2 should reject too-small UF2");
+        assert!(!mount.path().join("firmware.uf2").exists());
     }
 }
