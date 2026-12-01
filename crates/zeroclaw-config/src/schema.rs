@@ -16981,6 +16981,22 @@ pub enum ModelFallbackNotice {
     Detailed,
 }
 
+/// Where the provider fallback notice goes when a reply was served by a different
+/// provider than the one requested.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
+)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderFallbackFooter {
+    /// Append the notice to the reply itself (default).
+    #[default]
+    Inline,
+    /// Deliver the reply bare, then the notice as its own message right after it, so the
+    /// reply can be forwarded or copied without the notice.
+    Separate,
+}
+
 /// Top-level channel configurations (`[channels]` section).
 ///
 /// each channel type is a keyed table of named instances (aliases).
@@ -17173,6 +17189,14 @@ pub struct ChannelsConfig {
     /// channel audience. Cross-family and safeguard notices are unchanged.
     #[serde(default)]
     pub model_fallback_notice: ModelFallbackNotice,
+    /// Where the notice goes when a channel reply was served by a different provider than
+    /// the one requested: `inline` (default: appended to the reply) or `separate` (the reply
+    /// is delivered bare and the notice follows as its own message). The notice is always
+    /// sent. Channel delivery only: agent turns (gateway, cron, TUI) are unchanged.
+    /// Read from live config at outbound delivery. Safeguard notices and
+    /// `model_fallback_notice` are separate settings and are not affected.
+    #[serde(default)]
+    pub provider_fallback_footer: ProviderFallbackFooter,
     /// Persist channel conversation history to JSONL files so sessions survive
     /// daemon restarts. Files are stored in `{workspace}/sessions/`. Default: `true`.
     #[serde(default = "default_true")]
@@ -17632,6 +17656,7 @@ impl Default for ChannelsConfig {
             ack_reactions: true,
             show_tool_calls: false,
             model_fallback_notice: ModelFallbackNotice::default(),
+            provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
@@ -36448,6 +36473,7 @@ auto_save = true
                 ack_reactions: true,
                 show_tool_calls: true,
                 model_fallback_notice: ModelFallbackNotice::default(),
+                provider_fallback_footer: ProviderFallbackFooter::default(),
                 session_persistence: true,
                 session_backend: default_session_backend(),
                 session_ttl_hours: 0,
@@ -38927,6 +38953,7 @@ access_token = "tok"
             ack_reactions: true,
             show_tool_calls: true,
             model_fallback_notice: ModelFallbackNotice::default(),
+            provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
             session_ttl_hours: 0,
@@ -38947,6 +38974,55 @@ access_token = "tok"
         let c = ChannelsConfig::default();
         assert!(c.imessage.is_empty());
         assert!(c.matrix.is_empty());
+    }
+
+    #[test]
+    async fn provider_fallback_footer_defaults_inline_and_round_trips() {
+        let parsed: Config = toml::from_str("[channels]").unwrap();
+        assert_eq!(
+            parsed.channels.provider_fallback_footer,
+            ProviderFallbackFooter::Inline
+        );
+        assert_eq!(
+            ChannelsConfig::default().provider_fallback_footer,
+            ProviderFallbackFooter::Inline
+        );
+
+        let mut config = Config::default();
+        for (value, mode) in [
+            ("inline", ProviderFallbackFooter::Inline),
+            ("separate", ProviderFallbackFooter::Separate),
+        ] {
+            config
+                .set_prop("channels.provider_fallback_footer", value)
+                .unwrap();
+            assert_eq!(config.channels.provider_fallback_footer, mode);
+            assert_eq!(
+                config
+                    .get_prop("channels.provider_fallback_footer")
+                    .unwrap(),
+                value
+            );
+
+            let serialized = toml::to_string(&config.channels).unwrap();
+            assert!(serialized.contains(&format!("provider_fallback_footer = \"{value}\"")));
+            let round_trip: ChannelsConfig = toml::from_str(&serialized).unwrap();
+            assert_eq!(round_trip.provider_fallback_footer, mode);
+        }
+
+        // Anything else is refused and leaves the last good value.
+        for bad in ["maybe", "off", "false"] {
+            assert!(
+                config
+                    .set_prop("channels.provider_fallback_footer", bad)
+                    .is_err()
+            );
+        }
+        assert!(toml::from_str::<ChannelsConfig>("provider_fallback_footer = false").is_err());
+        assert_eq!(
+            config.channels.provider_fallback_footer,
+            ProviderFallbackFooter::Separate
+        );
     }
 
     #[test]
@@ -39546,6 +39622,7 @@ allowed_numbers = ["+1", "+2"]
             ack_reactions: true,
             show_tool_calls: true,
             model_fallback_notice: ModelFallbackNotice::default(),
+            provider_fallback_footer: ProviderFallbackFooter::default(),
             session_persistence: true,
             session_backend: default_session_backend(),
             session_ttl_hours: 0,

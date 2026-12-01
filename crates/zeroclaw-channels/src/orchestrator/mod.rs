@@ -394,15 +394,24 @@ fn channel_runtime_cli_string_with_args(key: &str, args: &[(&str, &str)]) -> Str
     zeroclaw_runtime::i18n::get_required_cli_string_with_args(key, args)
 }
 
-fn append_provider_fallback_footer(
-    mut response: String,
+/// Whether the requested and the served provider belong to one family, so the swap is a model
+/// change inside it rather than a different provider taking over.
+fn fallback_providers_share_family(fallback: &ProviderFallbackInfo) -> bool {
+    let requested_family = fallback.requested_provider.split(':').next().unwrap_or("");
+    let actual_family = fallback.actual_provider.split(':').next().unwrap_or("");
+    requested_family == actual_family
+        || requested_family.starts_with(actual_family)
+        || actual_family.starts_with(requested_family)
+}
+
+/// The provider-level fallback notice for a reply, as bare text: the cross-family footer, or the
+/// model-naming leg that sits beside a server-side safeguard notice. `None` when the reply was
+/// served as requested, or by a same-family model (`channels.model_fallback_notice` owns that case).
+/// One source for both ways of delivering it (`channels.provider_fallback_footer`).
+fn provider_fallback_notice(
     fallback: Option<&ProviderFallbackInfo>,
     safeguard: Option<&SafeguardFallbackNotice>,
-    model_notice: zeroclaw_config::schema::ModelFallbackNotice,
-) -> String {
-    // The ordinary recovery leg comes first so the footers read in route
-    // order: the provider fallback, then the safeguard switch the accepted
-    // attempt itself went through.
+) -> Option<String> {
     match (
         zeroclaw_providers::visible_provider_fallback(fallback, safeguard),
         safeguard,
@@ -417,8 +426,7 @@ fn append_provider_fallback_footer(
             if fallback.requested_provider != fallback.actual_provider
                 || fallback.requested_model != fallback.actual_model =>
         {
-            response.push_str("\n\n---\n");
-            response.push_str(&channel_runtime_cli_string_with_args(
+            Some(channel_runtime_cli_string_with_args(
                 "turn-model-fallback-notice",
                 &[
                     ("requested_model", fallback.requested_model.as_str()),
@@ -426,48 +434,81 @@ fn append_provider_fallback_footer(
                     ("actual_model", fallback.actual_model.as_str()),
                     ("actual_provider", fallback.actual_provider.as_str()),
                 ],
-            ));
+            ))
         }
-        (Some(fallback), None) => {
-            let requested_family = fallback.requested_provider.split(':').next().unwrap_or("");
-            let actual_family = fallback.actual_provider.split(':').next().unwrap_or("");
-            let same_family = requested_family == actual_family
-                || requested_family.starts_with(actual_family)
-                || actual_family.starts_with(requested_family);
-            if !same_family {
-                response.push_str("\n\n---\n");
-                response.push_str(&channel_runtime_cli_string_with_args(
-                    "channel-runtime-fallback-footer",
-                    &[
-                        ("requested", fallback.requested_provider.as_str()),
-                        ("actual", fallback.actual_provider.as_str()),
-                        ("model", fallback.actual_model.as_str()),
-                    ],
-                ));
-            } else if fallback.requested_model != fallback.actual_model {
-                use zeroclaw_config::schema::ModelFallbackNotice;
-                let notice = match model_notice {
-                    ModelFallbackNotice::Off => None,
-                    ModelFallbackNotice::Redacted => Some(channel_runtime_cli_string(
-                        "channel-runtime-model-fallback-redacted",
-                    )),
-                    ModelFallbackNotice::Detailed => Some(channel_runtime_cli_string_with_args(
-                        "turn-model-fallback-notice",
-                        &[
-                            ("requested_model", fallback.requested_model.as_str()),
-                            ("requested_provider", fallback.requested_provider.as_str()),
-                            ("actual_model", fallback.actual_model.as_str()),
-                            ("actual_provider", fallback.actual_provider.as_str()),
-                        ],
-                    )),
-                };
-                if let Some(notice) = notice {
-                    response.push_str("\n\n---\n");
-                    response.push_str(&notice);
-                }
-            }
+        (Some(fallback), None) if !fallback_providers_share_family(fallback) => {
+            Some(channel_runtime_cli_string_with_args(
+                "channel-runtime-fallback-footer",
+                &[
+                    ("requested", fallback.requested_provider.as_str()),
+                    ("actual", fallback.actual_provider.as_str()),
+                    ("model", fallback.actual_model.as_str()),
+                ],
+            ))
         }
-        _ => {}
+        _ => None,
+    }
+}
+
+/// The provider fallback notice as a message of its own, for `provider_fallback_footer =
+/// "separate"`; `None` for every other mode, or when there is nothing to say.
+fn separate_provider_fallback_notice(
+    fallback: Option<&ProviderFallbackInfo>,
+    safeguard: Option<&SafeguardFallbackNotice>,
+    provider_footer: zeroclaw_config::schema::ProviderFallbackFooter,
+) -> Option<String> {
+    (provider_footer == zeroclaw_config::schema::ProviderFallbackFooter::Separate)
+        .then(|| provider_fallback_notice(fallback, safeguard))
+        .flatten()
+}
+
+fn append_provider_fallback_footer(
+    mut response: String,
+    fallback: Option<&ProviderFallbackInfo>,
+    safeguard: Option<&SafeguardFallbackNotice>,
+    model_notice: zeroclaw_config::schema::ModelFallbackNotice,
+    provider_footer: zeroclaw_config::schema::ProviderFallbackFooter,
+) -> String {
+    // The ordinary recovery leg comes first so the footers read in route
+    // order: the provider fallback, then the safeguard switch the accepted
+    // attempt itself went through.
+    //
+    // `provider_footer` (`channels.provider_fallback_footer`) decides where the
+    // provider-level notice goes: `inline` appends it here, `separate` delivers it as its
+    // own message after the reply. Same-family notices stay with `model_notice`, and the
+    // safeguard footers further down are a separate feature.
+    if provider_footer == zeroclaw_config::schema::ProviderFallbackFooter::Inline
+        && let Some(notice) = provider_fallback_notice(fallback, safeguard)
+    {
+        response.push_str("\n\n---\n");
+        response.push_str(&notice);
+    }
+    if let (Some(fallback), None) = (
+        zeroclaw_providers::visible_provider_fallback(fallback, safeguard),
+        safeguard,
+    ) && fallback_providers_share_family(fallback)
+        && fallback.requested_model != fallback.actual_model
+    {
+        use zeroclaw_config::schema::ModelFallbackNotice;
+        let notice = match model_notice {
+            ModelFallbackNotice::Off => None,
+            ModelFallbackNotice::Redacted => Some(channel_runtime_cli_string(
+                "channel-runtime-model-fallback-redacted",
+            )),
+            ModelFallbackNotice::Detailed => Some(channel_runtime_cli_string_with_args(
+                "turn-model-fallback-notice",
+                &[
+                    ("requested_model", fallback.requested_model.as_str()),
+                    ("requested_provider", fallback.requested_provider.as_str()),
+                    ("actual_model", fallback.actual_model.as_str()),
+                    ("actual_provider", fallback.actual_provider.as_str()),
+                ],
+            )),
+        };
+        if let Some(notice) = notice {
+            response.push_str("\n\n---\n");
+            response.push_str(&notice);
+        }
     }
     if let Some(notice) = safeguard {
         let key = match notice.kind {
@@ -11061,12 +11102,25 @@ async fn process_channel_message_body(
             // The runtime commits this candidate only after semantic acceptance.
             // This renderer must therefore receive only the final accepted route.
             let history_response = delivered_response.clone();
-            let model_notice = ctx.live_config.read().channels.model_fallback_notice;
+            let (model_notice, provider_footer) = {
+                let live = ctx.live_config.read();
+                (
+                    live.channels.model_fallback_notice,
+                    live.channels.provider_fallback_footer,
+                )
+            };
             delivered_response = append_provider_fallback_footer(
                 delivered_response,
                 fallback_info.as_ref(),
                 safeguard_notice.as_ref(),
                 model_notice,
+                provider_footer,
+            );
+            // `separate`: the reply above goes out bare and this follows it as its own message.
+            let separate_fallback_notice = separate_provider_fallback_notice(
+                fallback_info.as_ref(),
+                safeguard_notice.as_ref(),
+                provider_footer,
             );
 
             // Persist intermediate tool-call/result messages from this turn
@@ -11419,6 +11473,29 @@ async fn process_channel_message_body(
                     hooks
                         .fire_message_sent(&msg.channel, &msg.reply_target, &delivered_response)
                         .await;
+                }
+                // `channels.provider_fallback_footer = "separate"`: the provider fallback notice as
+                // its own message right behind the reply, so the reply itself can be forwarded or
+                // copied bare. Only after a delivered reply (a notice for a reply nobody got would
+                // be noise), in the same thread, never voiced. A dropped send leaves a log signal
+                // and does not fail the turn.
+                if reply_delivered
+                    && let Some(notice) = separate_fallback_notice.as_deref()
+                    && let Err(e) = channel
+                        .send(
+                            &SendMessage::new(notice, &delivery_recipient)
+                                .in_thread(msg.thread_ts.clone())
+                                .suppress_voice(),
+                        )
+                        .await
+                {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({"error": format!("{}", e)})),
+                        "failed to send the provider fallback notice"
+                    );
                 }
                 // Send tool receipts as a separate message in the same thread.
                 // The block is the operator-facing audit surface for the feature,
@@ -20903,6 +20980,7 @@ pub(crate) mod tests {
             Some(&fallback),
             None,
             zeroclaw_config::schema::ModelFallbackNotice::Off,
+            zeroclaw_config::schema::ProviderFallbackFooter::Inline,
         );
         assert!(delivered.starts_with("final response\n\n---\n"));
         assert!(delivered.contains("openai.primary"));
@@ -20913,7 +20991,8 @@ pub(crate) mod tests {
                 "primary final".to_string(),
                 None,
                 None,
-                zeroclaw_config::schema::ModelFallbackNotice::Off
+                zeroclaw_config::schema::ModelFallbackNotice::Off,
+                zeroclaw_config::schema::ProviderFallbackFooter::Inline
             ),
             "primary final"
         );
@@ -20932,17 +21011,33 @@ pub(crate) mod tests {
         for requested_provider in ["custom.private", "custom"] {
             fallback.requested_provider = requested_provider.into();
             assert_eq!(
-                append_provider_fallback_footer("answer".into(), Some(&fallback), None, Off),
+                append_provider_fallback_footer(
+                    "answer".into(),
+                    Some(&fallback),
+                    None,
+                    Off,
+                    zeroclaw_config::schema::ProviderFallbackFooter::Inline
+                ),
                 "answer"
             );
-            let redacted =
-                append_provider_fallback_footer("answer".into(), Some(&fallback), None, Redacted);
+            let redacted = append_provider_fallback_footer(
+                "answer".into(),
+                Some(&fallback),
+                None,
+                Redacted,
+                zeroclaw_config::schema::ProviderFallbackFooter::Inline,
+            );
             assert!(redacted.contains("fallback model"));
             for identifier in [requested_provider, "custom.private", "model-a", "model-b"] {
                 assert!(!redacted.contains(identifier));
             }
-            let detailed =
-                append_provider_fallback_footer("answer".into(), Some(&fallback), None, Detailed);
+            let detailed = append_provider_fallback_footer(
+                "answer".into(),
+                Some(&fallback),
+                None,
+                Detailed,
+                zeroclaw_config::schema::ProviderFallbackFooter::Inline,
+            );
             assert!(detailed.contains("model-a"));
             assert!(detailed.contains("model-b"));
             assert!(detailed.contains("custom.private"));
@@ -20951,20 +21046,44 @@ pub(crate) mod tests {
         fallback.requested_model = "model-b".into();
         for mode in [Off, Redacted, Detailed] {
             assert_eq!(
-                append_provider_fallback_footer("answer".into(), Some(&fallback), None, mode),
+                append_provider_fallback_footer(
+                    "answer".into(),
+                    Some(&fallback),
+                    None,
+                    mode,
+                    zeroclaw_config::schema::ProviderFallbackFooter::Inline
+                ),
                 "answer",
                 "same-model retry must stay silent"
             );
             assert_eq!(
-                append_provider_fallback_footer("answer".into(), None, None, mode),
+                append_provider_fallback_footer(
+                    "answer".into(),
+                    None,
+                    None,
+                    mode,
+                    zeroclaw_config::schema::ProviderFallbackFooter::Inline
+                ),
                 "answer"
             );
         }
         fallback.actual_provider = "anthropic.backup".into();
-        let existing = append_provider_fallback_footer("answer".into(), Some(&fallback), None, Off);
+        let existing = append_provider_fallback_footer(
+            "answer".into(),
+            Some(&fallback),
+            None,
+            Off,
+            zeroclaw_config::schema::ProviderFallbackFooter::Inline,
+        );
         for mode in [Redacted, Detailed] {
             assert_eq!(
-                append_provider_fallback_footer("answer".into(), Some(&fallback), None, mode),
+                append_provider_fallback_footer(
+                    "answer".into(),
+                    Some(&fallback),
+                    None,
+                    mode,
+                    zeroclaw_config::schema::ProviderFallbackFooter::Inline
+                ),
                 existing,
                 "cross-family notices are independent of the new opt-in"
             );
@@ -20991,6 +21110,7 @@ pub(crate) mod tests {
             Some(&fallback),
             Some(&safeguard),
             zeroclaw_config::schema::ModelFallbackNotice::Off,
+            zeroclaw_config::schema::ProviderFallbackFooter::Inline,
         );
 
         assert_eq!(delivered.matches("---").count(), 1);
@@ -21024,6 +21144,7 @@ pub(crate) mod tests {
             Some(&fallback),
             Some(&safeguard),
             zeroclaw_config::schema::ModelFallbackNotice::Off,
+            zeroclaw_config::schema::ProviderFallbackFooter::Inline,
         );
 
         assert!(delivered.starts_with("accepted response\n\n---\n"));
@@ -21055,7 +21176,8 @@ pub(crate) mod tests {
                 "accepted response".to_string(),
                 Some(&fallback),
                 None,
-                zeroclaw_config::schema::ModelFallbackNotice::Off
+                zeroclaw_config::schema::ModelFallbackNotice::Off,
+                zeroclaw_config::schema::ProviderFallbackFooter::Inline
             ),
             "accepted response"
         );
@@ -21072,9 +21194,137 @@ pub(crate) mod tests {
             Some(&retry),
             Some(&safeguard),
             zeroclaw_config::schema::ModelFallbackNotice::Off,
+            zeroclaw_config::schema::ProviderFallbackFooter::Inline,
         );
         assert_eq!(delivered.matches("---").count(), 1, "{delivered}");
         assert_eq!(delivered.matches("🛡️").count(), 1);
+    }
+
+    #[test]
+    fn provider_fallback_footer_modes_place_the_cross_family_notice() {
+        use zeroclaw_config::schema::ModelFallbackNotice::{Detailed, Off, Redacted};
+        use zeroclaw_config::schema::ProviderFallbackFooter::{Inline, Separate};
+
+        // The requested provider is unavailable and another family serves.
+        let cross = ProviderFallbackInfo {
+            requested_provider: "custom.primary".to_string(),
+            requested_model: "model-a".to_string(),
+            actual_provider: "anthropic.api".to_string(),
+            actual_model: "claude-sonnet-5-5".to_string(),
+        };
+        // Inline (the default) is the existing footer, naming the served model.
+        let inline =
+            append_provider_fallback_footer("answer".to_string(), Some(&cross), None, Off, Inline);
+        assert!(inline.starts_with("answer\n\n---\n"));
+        assert!(inline.contains("claude-sonnet-5-5"));
+        assert_eq!(inline.matches("---").count(), 1);
+        assert_eq!(
+            separate_provider_fallback_notice(Some(&cross), None, Inline),
+            None
+        );
+
+        // Separate delivers the reply bare in every same-family notice mode, and hands out the very
+        // same notice text (no separator) for the message that follows it.
+        let notice = separate_provider_fallback_notice(Some(&cross), None, Separate)
+            .expect("a cross-family fallback has a notice");
+        assert!(notice.contains("claude-sonnet-5-5"), "{notice}");
+        assert!(!notice.contains("---"), "{notice}");
+        assert_eq!(inline, format!("answer\n\n---\n{notice}"));
+        for mode in [Off, Redacted, Detailed] {
+            assert_eq!(
+                append_provider_fallback_footer(
+                    "answer".to_string(),
+                    Some(&cross),
+                    None,
+                    mode,
+                    Separate
+                ),
+                "answer"
+            );
+        }
+
+        // A reply served as requested has nothing to say in any mode.
+        for mode in [Inline, Separate] {
+            assert_eq!(
+                append_provider_fallback_footer("answer".to_string(), None, None, Off, mode),
+                "answer"
+            );
+            assert_eq!(separate_provider_fallback_notice(None, None, mode), None);
+        }
+
+        // Same-family notices belong to `model_fallback_notice`, not this setting.
+        let same_family = ProviderFallbackInfo {
+            requested_provider: "custom.private".to_string(),
+            requested_model: "model-a".to_string(),
+            actual_provider: "custom.private".to_string(),
+            actual_model: "model-b".to_string(),
+        };
+        let detailed = append_provider_fallback_footer(
+            "answer".to_string(),
+            Some(&same_family),
+            None,
+            Detailed,
+            Inline,
+        );
+        assert!(detailed.contains("model-b"));
+        assert_eq!(
+            append_provider_fallback_footer(
+                "answer".to_string(),
+                Some(&same_family),
+                None,
+                Detailed,
+                Separate
+            ),
+            detailed
+        );
+        assert_eq!(
+            separate_provider_fallback_notice(Some(&same_family), None, Separate),
+            None
+        );
+    }
+
+    #[test]
+    fn provider_fallback_footer_modes_keep_the_safeguard_footer() {
+        use zeroclaw_config::schema::ProviderFallbackFooter::{Inline, Separate};
+
+        // The model-naming leg is a provider notice and goes with this setting; the
+        // safeguard footer is a separate feature and must still ride on the reply.
+        let fallback = ProviderFallbackInfo {
+            requested_provider: "anthropic".to_string(),
+            requested_model: "model-a".to_string(),
+            actual_provider: "anthropic".to_string(),
+            actual_model: "model-b".to_string(),
+        };
+        let safeguard = SafeguardFallbackNotice {
+            kind: SafeguardFallbackKind::ServerSide,
+            requested_model: "model-b".to_string(),
+            served_model: "model-c".to_string(),
+            category: None,
+        };
+        let deliver = |mode| {
+            append_provider_fallback_footer(
+                "accepted response".to_string(),
+                Some(&fallback),
+                Some(&safeguard),
+                zeroclaw_config::schema::ModelFallbackNotice::Off,
+                mode,
+            )
+        };
+
+        let inline = deliver(Inline);
+        assert!(inline.contains("model-a"), "{inline}");
+        assert_eq!(inline.matches("---").count(), 2, "{inline}");
+        assert_eq!(inline.matches("🛡️").count(), 1, "{inline}");
+
+        let delivered = deliver(Separate);
+        assert!(!delivered.contains("model-a"), "{delivered}");
+        assert_eq!(delivered.matches("---").count(), 1, "{delivered}");
+        assert_eq!(delivered.matches("🛡️").count(), 1, "{delivered}");
+        assert!(delivered.contains("model-c"), "{delivered}");
+        let leg = separate_provider_fallback_notice(Some(&fallback), Some(&safeguard), Separate)
+            .expect("the model-naming leg is a provider notice");
+        assert!(leg.contains("model-a"), "{leg}");
+        assert!(!leg.contains("🛡️"), "{leg}");
     }
 
     #[test]
@@ -29413,6 +29663,135 @@ BTC is currently around $65,000 based on latest tool output."#
                     .filter(|m| m.role == "assistant")
                     .all(|m| m.content == "accepted answer")
             );
+        });
+    }
+
+    #[test]
+    fn process_channel_message_provider_fallback_footer_modes_are_live_and_delivery_only() {
+        run_channel_dispatch_test(|| async {
+            use zeroclaw_config::schema::ProviderFallbackFooter::{Inline, Separate};
+
+            // The primary (`model-a`) is down, so the turn is served by the other provider family.
+            #[derive(Default)]
+            struct PrimaryDownProvider;
+
+            #[async_trait::async_trait]
+            impl ModelProvider for PrimaryDownProvider {
+                async fn chat_with_system(
+                    &self,
+                    _system_prompt: Option<&str>,
+                    _message: &str,
+                    model: &str,
+                    _temperature: Option<f64>,
+                ) -> anyhow::Result<String> {
+                    if model == "model-a" {
+                        anyhow::bail!("primary model unavailable");
+                    }
+                    Ok("accepted answer".into())
+                }
+
+                async fn chat_with_history(
+                    &self,
+                    _messages: &[ChatMessage],
+                    model: &str,
+                    temperature: Option<f64>,
+                ) -> anyhow::Result<String> {
+                    self.chat_with_system(None, "", model, temperature).await
+                }
+            }
+            impl zeroclaw_api::attribution::Attributable for PrimaryDownProvider {
+                fn role(&self) -> zeroclaw_api::attribution::Role {
+                    zeroclaw_api::attribution::Role::Provider(
+                        zeroclaw_api::attribution::ProviderKind::Model(
+                            zeroclaw_api::attribution::ModelProviderKind::Custom,
+                        ),
+                    )
+                }
+
+                fn alias(&self) -> &str {
+                    "primary"
+                }
+            }
+
+            let inner = Arc::new(PrimaryDownProvider);
+            let reliable = zeroclaw_providers::reliable::ReliableModelProvider::new_pinned_for_test(
+                "custom.primary",
+                vec![
+                    ("custom.primary", "primary", "model-a", inner.clone()),
+                    ("anthropic.api", "api", "claude-sonnet-5-5", inner.clone()),
+                ],
+                0,
+                1,
+            );
+            let temp = tempfile::tempdir().unwrap();
+            let backend: Arc<dyn SessionBackend> =
+                Arc::new(zeroclaw_infra::session_store::SessionStore::new(temp.path()).unwrap());
+            let channel = Arc::new(RecordingChannel::default());
+            let mut ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+                channel.clone(),
+                Arc::new(reliable),
+                Config::default(),
+                Default::default(),
+                "custom.primary",
+                None,
+            );
+            Arc::make_mut(&mut ctx).session_store = Some(backend.clone());
+            Arc::make_mut(&mut ctx).workspace_dir = Arc::new(temp.path().to_path_buf());
+            Arc::make_mut(&mut ctx).model = Arc::new("model-a".into());
+            let live_config = zeroclaw_config::live::LiveConfig::new(ctx.live_config.snapshot());
+            Arc::make_mut(&mut ctx).live_config = live_config.handle();
+
+            // Inline and Separate twice over: the setting is read live, per delivery.
+            for (index, mode) in [Inline, Separate, Inline, Separate].into_iter().enumerate() {
+                let mut config = live_config.snapshot();
+                config.channels.provider_fallback_footer = mode;
+                let revision = live_config.next_revision().unwrap();
+                live_config.publish(revision, config).unwrap();
+
+                let before = channel.sent_messages.lock().await.len();
+                let finals_before = channel.final_send_calls.load(Ordering::SeqCst);
+                let msg = ChannelMessage {
+                    id: format!("footer-{index}"),
+                    sender: "test-sender".into(),
+                    reply_target: "test-room".into(),
+                    content: "hello".into(),
+                    channel: "test-channel".into(),
+                    explicitly_addressed: true,
+                    ..Default::default()
+                };
+                let history_key = runtime_conversation_history_key(ctx.as_ref(), &msg);
+                process_channel_message(ctx.clone(), msg, CancellationToken::new()).await;
+                let sent: Vec<String> = channel.sent_messages.lock().await[before..].to_vec();
+                // One reply per turn, whatever the mode; the notice is never a second reply.
+                assert_eq!(
+                    channel.final_send_calls.load(Ordering::SeqCst) - finals_before,
+                    1
+                );
+                match mode {
+                    Inline => {
+                        assert_eq!(sent.len(), 1, "{sent:?}");
+                        assert!(
+                            sent[0].starts_with("test-room:accepted answer\n\n---\n"),
+                            "{sent:?}"
+                        );
+                        assert!(sent[0].contains("claude-sonnet-5-5"), "{sent:?}");
+                    }
+                    Separate => {
+                        // The reply is bare, and the notice follows it as its own message.
+                        assert_eq!(sent.len(), 2, "{sent:?}");
+                        assert_eq!(sent[0], "test-room:accepted answer");
+                        assert!(sent[1].starts_with("test-room:"), "{sent:?}");
+                        assert!(sent[1].contains("claude-sonnet-5-5"), "{sent:?}");
+                        assert!(!sent[1].contains("accepted answer"), "{sent:?}");
+                        assert!(!sent[1].contains("---"), "{sent:?}");
+                    }
+                }
+                // The notice is delivery-only: history keeps the bare answer.
+                let stored = backend.load(&history_key);
+                let assistant: Vec<_> = stored.iter().filter(|m| m.role == "assistant").collect();
+                assert_eq!(assistant.len(), index + 1, "{stored:?}");
+                assert!(assistant.iter().all(|m| m.content == "accepted answer"));
+            }
         });
     }
 
