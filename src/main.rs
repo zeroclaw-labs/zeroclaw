@@ -946,8 +946,6 @@ mod agent;
 #[cfg(feature = "agent-runtime")]
 mod alias_cli;
 #[cfg(feature = "agent-runtime")]
-mod approval;
-#[cfg(feature = "agent-runtime")]
 mod auth;
 #[cfg(feature = "agent-runtime")]
 mod channels;
@@ -974,10 +972,6 @@ mod gateway;
 #[cfg(feature = "agent-runtime")]
 mod hardware;
 #[cfg(feature = "agent-runtime")]
-mod health;
-#[cfg(feature = "agent-runtime")]
-mod heartbeat;
-#[cfg(feature = "agent-runtime")]
 mod hooks;
 #[cfg(feature = "agent-runtime")]
 mod i18n;
@@ -990,13 +984,9 @@ mod memory;
 #[cfg(feature = "agent-runtime")]
 mod migration;
 #[cfg(feature = "agent-runtime")]
-mod multimodal;
-#[cfg(feature = "agent-runtime")]
 mod observability;
 #[cfg(feature = "agent-runtime")]
 mod peripherals;
-#[cfg(feature = "agent-runtime")]
-mod platform;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_catalog;
 #[cfg(feature = "plugins-wasm")]
@@ -1026,8 +1016,6 @@ mod trust;
 mod tunnel;
 #[cfg(feature = "agent-runtime")]
 mod util;
-#[cfg(feature = "agent-runtime")]
-mod verifiable_intent;
 
 use config::Config;
 
@@ -1388,19 +1376,20 @@ Examples:
         relay_command: RelayCommands,
     },
 
+    /// Emergency stop (not enforced: every form of this command refuses to run)
     Estop {
         #[command(subcommand)]
         estop_command: Option<EstopSubcommands>,
 
-        /// Level used when engaging estop from `zeroclaw estop`.
+        /// Level (not enforced: every form of this command refuses to run).
         #[arg(long, value_enum)]
         level: Option<EstopLevelArg>,
 
-        /// Domain pattern(s) for `domain-block` (repeatable).
+        /// Domain pattern(s). Accepted but ignored: the command is not enforced.
         #[arg(long = "domain")]
         domains: Vec<String>,
 
-        /// Tool name(s) for `tool-freeze` (repeatable).
+        /// Tool name(s). Accepted but ignored: the command is not enforced.
         #[arg(long = "tool")]
         tools: Vec<String>,
     },
@@ -7841,7 +7830,8 @@ mod wss_client_auth_tests {
                 "relay.example.test".to_string(),
             ]
         );
-        assert!(wss_server_sans(&zeroclaw_config::schema::WssConfig::default(), &[]).is_empty());
+        let sans = wss_server_sans(&zeroclaw_config::schema::WssConfig::default(), &[]);
+        assert!(sans.is_empty(), "{sans:?}");
     }
 
     #[test]
@@ -8192,17 +8182,15 @@ mod wss_client_auth_tests {
         .unwrap();
         assert_eq!(sans, vec!["localhost", "127.0.0.1", "zero.tail1234.ts.net"]);
         // Default config, nothing known: empty keeps the default leaf path.
-        assert!(
-            effective_server_sans(
-                dir.path(),
-                &wss_with_sans(&[]),
-                TailnetSans::Unavailable {
-                    hostname_override: None
-                },
-            )
-            .unwrap()
-            .is_empty()
-        );
+        let sans = effective_server_sans(
+            dir.path(),
+            &wss_with_sans(&[]),
+            TailnetSans::Unavailable {
+                hostname_override: None,
+            },
+        )
+        .unwrap();
+        assert!(sans.is_empty(), "{sans:?}");
     }
 
     #[test]
@@ -8638,20 +8626,20 @@ fn list_wss_client_certs(config: &Config, json: bool) -> Result<()> {
 
 #[derive(Subcommand, Debug)]
 enum EstopSubcommands {
-    /// Print current estop status.
+    /// Not enforced: refuses to run.
     Status,
-    /// Resume from an engaged estop level.
+    /// Not enforced: refuses to run.
     Resume {
-        /// Resume only network kill.
+        /// Accepted but ignored: the command is not enforced.
         #[arg(long)]
         network: bool,
-        /// Resume one or more blocked domain patterns.
+        /// Accepted but ignored: the command is not enforced.
         #[arg(long = "domain")]
         domains: Vec<String>,
-        /// Resume one or more frozen tools.
+        /// Accepted but ignored: the command is not enforced.
         #[arg(long = "tool")]
         tools: Vec<String>,
-        /// OTP code. If omitted and OTP is required, a prompt is shown.
+        /// Accepted but ignored: the command is not enforced.
         #[arg(long)]
         otp: Option<String>,
     },
@@ -8742,6 +8730,15 @@ enum AuthCommands {
     List,
     /// Show auth status with active profile and token expiry info
     Status,
+    /// Show ChatGPT/Codex subscription usage (5-hour and weekly) for an `openai.<alias>` route
+    Usage {
+        /// Configured native Codex route, e.g. `openai.codex`
+        #[arg(long)]
+        model_provider: String,
+        /// Emit normalized JSON instead of plain text
+        #[arg(long)]
+        json: bool,
+    },
     /// Authenticate an email channel via OAuth2 device-code flow
     EmailLogin {
         /// Email channel alias from [channels.email.<alias>] (e.g. 'hotmail')
@@ -10058,6 +10055,15 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
         };
         return handle_oidc_command(oidc_command, &config).await;
     }
+    // After normal config loading, usage does not write auth or OTP state.
+    // Skip OTP enrollment so its URI cannot pollute --json stdout.
+    #[cfg(feature = "agent-runtime")]
+    if let Commands::Auth {
+        auth_command: auth_command @ AuthCommands::Usage { .. },
+    } = cli.command
+    {
+        return handle_auth_command(auth_command, &config).await;
+    }
     #[cfg(feature = "agent-runtime")]
     if config.security.otp.enabled {
         let config_dir = config
@@ -10561,6 +10567,11 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                 )
                             );
                             println!("     zeroclaw gateway start"); // i18n-exempt: literal command/identifier example
+                            // Surface the fetch failure to the process exit status so
+                            // scripts/automation can tell that no code was obtained.
+                            // Exit here (instead of `return Err(e)`) so anyhow does not
+                            // reprint the same error after the human-readable guidance.
+                            std::process::exit(1);
                         }
                     }
                     Ok(())
@@ -11827,7 +11838,6 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     "🌐 Web UI:        not included in this build (CLI-only)"
                 )
             );
-            let effective_memory_backend = config.resolve_active_storage().kind();
             let heartbeat_value = if config.heartbeat.enabled {
                 let interval_minutes = config.heartbeat.interval_minutes.to_string();
                 let heartbeat_every_fallback = format!("every {}min", interval_minutes);
@@ -11848,7 +11858,11 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     &heartbeat_fallback
                 )
             );
-            let memory_backend = effective_memory_backend.to_string();
+            let runtime_agent = config
+                .resolved_runtime_agent_alias()
+                .filter(|alias| config.agents.get(*alias).is_some_and(|agent| agent.enabled))
+                .or_else(|| agent_aliases.first().map(|alias| alias.as_str()));
+            let memory_backend = zeroclaw_memory::configured_memory_backend(&config, runtime_agent);
             let memory_auto_save = if config.memory.auto_save {
                 t("cli-status-word-on", "on")
             } else {
@@ -12086,7 +12100,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 ta(
                     "cli-status-estop",
                     &[("v", &config.security.estop.enabled.to_string())],
-                    "E-stop enabled"
+                    "E-stop enabled: (not enforced)"
                 )
             );
             println!();
@@ -12238,12 +12252,7 @@ Add pricing to the active provider profile or supply a catalog entry."
             }
         },
 
-        Commands::Estop {
-            estop_command,
-            level,
-            domains,
-            tools,
-        } => handle_estop_command(&config, estop_command, level, domains, tools),
+        Commands::Estop { .. } => handle_estop_command(),
 
         Commands::Cron { cron_command } => cron::handle_command(cron_command, &config),
 
@@ -12952,6 +12961,12 @@ Add pricing to the active provider profile or supply a catalog entry."
                     !no_interactive && plugin_setting_is_plain(&config, &path);
                 #[cfg(not(feature = "plugins-wasm"))]
                 let plain_plugin_setting = false;
+                let value_prompt = || {
+                    i18n::get_required_cli_string_with_args(
+                        "cli-config-value-prompt",
+                        &[("path", &path)],
+                    )
+                };
                 let selected_value = if no_interactive {
                     value.ok_or_else(|| {
                         ::zeroclaw_log::record!(
@@ -12971,9 +12986,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                             "  \u{26a0} {path} is an encrypted secret \u{2014} using masked input."
                         );
                     }
-                    let secret_value = secret_prompt(&format!("Enter value for {path}"), false)?
-                        .trim()
-                        .to_string();
+                    let secret_value = secret_prompt(&value_prompt(), false)?.trim().to_string();
                     if !secret_value.is_empty() {
                         eprintln!("{}", ta("cli-secret-received", &[], "  ✓ Secret received"));
                     }
@@ -12985,7 +12998,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                     val
                 } else if plain_plugin_setting {
                     dialoguer::Input::<String>::new()
-                        .with_prompt(format!("Enter value for {path}"))
+                        .with_prompt(value_prompt())
                         .interact_text()?
                 } else if let Some(provider_type) = model_path_provider_type(&path) {
                     use dialoguer::{FuzzySelect, Input};
@@ -13274,9 +13287,21 @@ Add pricing to the active provider profile or supply a catalog entry."
                 Ok(())
             }
             ConfigCommands::Migrate { json } => {
+                // Load-time notices that do not change the file (retired
+                // ZEROCLAW_* env overrides) are skipped by the startup
+                // `reports_own_migration` gate. Surface them here so
+                // `config migrate` is the one place an operator sees them.
+                let env_notices: Vec<_> = config
+                    .migration_notices
+                    .iter()
+                    .filter(|notice| !notice.changes_file())
+                    .cloned()
+                    .collect();
                 match crate::config::migration::migrate_file_in_place(&config.config_path)? {
                     Some(report) => {
                         let to = report.to_version;
+                        let mut notices = report.notices;
+                        notices.extend(env_notices.iter().cloned());
                         if json {
                             let envelope = serde_json::json!({
                                 "migrated": true,
@@ -13286,7 +13311,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                                     .as_ref()
                                     .map(|path| path.display().to_string()),
                                 "schema_version": to,
-                                "notices": report.notices,
+                                "notices": notices,
                             });
                             println!("{}", serde_json::to_string_pretty(&envelope)?);
                         } else {
@@ -13315,7 +13340,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 config.config_path.display()
                             );
                             let path = config.config_path.display().to_string();
-                            for notice in &report.notices {
+                            for notice in &notices {
                                 eprintln!("{}", migration_notice_text(notice, &path));
                             }
                         }
@@ -13334,6 +13359,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                                 "schema_version": crate::config::migration::CURRENT_SCHEMA_VERSION,
                                 "valid": strict_error.is_none(),
                                 "error": strict_error,
+                                "notices": env_notices,
                             });
                             println!("{}", serde_json::to_string_pretty(&envelope)?);
                             if strict_error.is_some() {
@@ -13347,6 +13373,10 @@ Add pricing to the active provider profile or supply a catalog entry."
                                     "Config already at current schema version."
                                 )
                             );
+                            let path = config.config_path.display().to_string();
+                            for notice in &env_notices {
+                                eprintln!("{}", migration_notice_text(notice, &path));
+                            }
                             if let Some(error) = strict_error {
                                 anyhow::bail!(
                                     "config at {} does not deserialize strictly; the resilient \
@@ -14222,206 +14252,15 @@ Add pricing to the active provider profile or supply a catalog entry."
 }
 
 #[cfg(feature = "agent-runtime")]
-fn handle_estop_command(
-    config: &Config,
-    estop_command: Option<EstopSubcommands>,
-    level: Option<EstopLevelArg>,
-    domains: Vec<String>,
-    tools: Vec<String>,
-) -> Result<()> {
-    if !config.security.estop.enabled {
-        bail!("Emergency stop is disabled. Enable [security.estop].enabled = true in config.toml");
-    }
-
-    let config_dir = config
-        .config_path
-        .parent()
-        .context("Config path must have a parent directory")?;
-    let mut manager = security::EstopManager::load(&config.security.estop, config_dir)?;
-
-    match estop_command {
-        Some(EstopSubcommands::Status) => {
-            print_estop_status(&manager.status());
-            Ok(())
-        }
-        Some(EstopSubcommands::Resume {
-            network,
-            domains,
-            tools,
-            otp,
-        }) => {
-            let selector = build_resume_selector(network, domains, tools)?;
-            let mut otp_code = otp;
-            let otp_validator = if config.security.estop.require_otp_to_resume {
-                if !config.security.otp.enabled {
-                    bail!(
-                        "security.estop.require_otp_to_resume=true but security.otp.enabled=false"
-                    );
-                }
-                if otp_code.is_none() {
-                    let entered = secret_prompt("Enter OTP code", false)?;
-                    if !entered.is_empty() {
-                        eprintln!("{}", ta("cli-otp-received", &[], "  ✓ OTP received"));
-                    }
-                    otp_code = Some(entered);
-                }
-
-                let store = security::SecretStore::new(config_dir, config.secrets.encrypt);
-                let (validator, enrollment_uri) =
-                    security::OtpValidator::from_config(&config.security.otp, config_dir, &store)?;
-                if let Some(uri) = enrollment_uri {
-                    println!(
-                        "{}",
-                        t(
-                            "cli-otp-initialized",
-                            "Initialized OTP secret for ZeroClaw."
-                        )
-                    );
-                    println!(
-                        "{}",
-                        ta("cli-otp-enrollment-uri", &[("uri", &uri)], "Enrollment URI")
-                    );
-                }
-                Some(validator)
-            } else {
-                None
-            };
-
-            manager.resume(selector, otp_code.as_deref(), otp_validator.as_ref())?;
-            println!("{}", t("cli-estop-resume-done", "Estop resume completed."));
-            print_estop_status(&manager.status());
-            Ok(())
-        }
-        None => {
-            let engage_level = build_engage_level(level, domains, tools)?;
-            manager.engage(engage_level)?;
-            println!("{}", t("cli-estop-engaged", "Estop engaged."));
-            print_estop_status(&manager.status());
-            Ok(())
-        }
-    }
-}
-
-#[cfg(feature = "agent-runtime")]
-fn build_engage_level(
-    level: Option<EstopLevelArg>,
-    domains: Vec<String>,
-    tools: Vec<String>,
-) -> Result<security::EstopLevel> {
-    let requested = level.unwrap_or(EstopLevelArg::KillAll);
-    match requested {
-        EstopLevelArg::KillAll => {
-            if !domains.is_empty() || !tools.is_empty() {
-                bail!("--domain/--tool are only valid with --level domain-block/tool-freeze");
-            }
-            Ok(security::EstopLevel::KillAll)
-        }
-        EstopLevelArg::NetworkKill => {
-            if !domains.is_empty() || !tools.is_empty() {
-                bail!("--domain/--tool are not valid with --level network-kill");
-            }
-            Ok(security::EstopLevel::NetworkKill)
-        }
-        EstopLevelArg::DomainBlock => {
-            if domains.is_empty() {
-                bail!("--level domain-block requires at least one --domain");
-            }
-            if !tools.is_empty() {
-                bail!("--tool is not valid with --level domain-block");
-            }
-            Ok(security::EstopLevel::DomainBlock(domains))
-        }
-        EstopLevelArg::ToolFreeze => {
-            if tools.is_empty() {
-                bail!("--level tool-freeze requires at least one --tool");
-            }
-            if !domains.is_empty() {
-                bail!("--domain is not valid with --level tool-freeze");
-            }
-            Ok(security::EstopLevel::ToolFreeze(tools))
-        }
-    }
-}
-
-#[cfg(feature = "agent-runtime")]
-fn build_resume_selector(
-    network: bool,
-    domains: Vec<String>,
-    tools: Vec<String>,
-) -> Result<security::ResumeSelector> {
-    let selected =
-        usize::from(network) + usize::from(!domains.is_empty()) + usize::from(!tools.is_empty());
-    if selected > 1 {
-        bail!("Use only one of --network, --domain, or --tool for estop resume");
-    }
-    if network {
-        return Ok(security::ResumeSelector::Network);
-    }
-    if !domains.is_empty() {
-        return Ok(security::ResumeSelector::Domains(domains));
-    }
-    if !tools.is_empty() {
-        return Ok(security::ResumeSelector::Tools(tools));
-    }
-    Ok(security::ResumeSelector::KillAll)
-}
-
-#[cfg(feature = "agent-runtime")]
-fn print_estop_status(state: &security::EstopState) {
-    println!("{}", t("cli-estop-status", "Estop status:"));
-    println!(
-        "  engaged:        {}",
-        if state.is_engaged() { "yes" } else { "no" }
-    );
-    println!(
-        "  kill_all:       {}",
-        if state.kill_all { "active" } else { "inactive" }
-    );
-    println!(
-        "  network_kill:   {}",
-        if state.network_kill {
-            "active"
-        } else {
-            "inactive"
-        }
-    );
-    if state.blocked_domains.is_empty() {
-        println!(
-            "{}",
-            t("cli-estop-domains-none", "  domain_blocks:  (none)")
-        );
-    } else {
-        println!(
-            "{}",
-            ta(
-                "cli-estop-domains",
-                &[("v", &state.blocked_domains.join(", "))],
-                "domain_blocks"
-            )
-        );
-    }
-    if state.frozen_tools.is_empty() {
-        println!("{}", t("cli-estop-tools-none", "  tool_freeze:    (none)"));
-    } else {
-        println!(
-            "{}",
-            ta(
-                "cli-estop-tools",
-                &[("v", &state.frozen_tools.join(", "))],
-                "tool_freeze"
-            )
-        );
-    }
-    if let Some(updated_at) = &state.updated_at {
-        println!(
-            "{}",
-            ta(
-                "cli-estop-updated-at",
-                &[("v", &updated_at.to_string())],
-                "updated_at"
-            )
-        );
-    }
+fn handle_estop_command() -> Result<()> {
+    // No runtime path reads the estop state file, so engaging it would stop
+    // nothing. Refuse every form of the command before looking at its
+    // arguments, so the operator learns at once that nothing was stopped.
+    bail!(ta(
+        "cli-estop-not-enforced",
+        &[],
+        "`zeroclaw estop` is not enforced: no running agent, daemon, or tool reads the estop state file, so engaging it would not stop anything. The estop state was not changed. To halt the agent now, stop the ZeroClaw process itself."
+    ))
 }
 
 fn write_shell_completion<W: Write>(shell: CompletionShell, writer: &mut W) -> Result<()> {
@@ -15145,6 +14984,90 @@ fn read_plain_input(prompt: &str) -> Result<String> {
 }
 
 #[cfg(feature = "agent-runtime")]
+fn codex_usage_error_text(
+    err: &zeroclaw_providers::openai_codex::usage::CodexUsageError,
+) -> String {
+    use zeroclaw_providers::openai_codex::usage::CodexUsageError as E;
+    let key = match err {
+        E::UnsupportedRoute(_) => "cli-auth-usage-err-unsupported-route",
+        E::AuthStoreUnreadable => "cli-auth-usage-err-auth-store",
+        E::ProfileNotFound {
+            explicit_override: true,
+        } => "cli-auth-usage-err-profile-not-found",
+        E::ProfileNotFound {
+            explicit_override: false,
+        } => "cli-auth-usage-err-no-profile",
+        E::ProfileNotOAuth => "cli-auth-usage-err-not-oauth",
+        E::AccessTokenMissing => "cli-auth-usage-err-access-token-missing",
+        E::TokenExpired => "cli-auth-usage-err-token-expired",
+        E::AccountIdMissing => "cli-auth-usage-err-account-missing",
+        E::AccountIdMismatch => "cli-auth-usage-err-account-mismatch",
+        E::ResponseAccountMismatch => "cli-auth-usage-err-response-account",
+        E::ClientUnavailable => "cli-auth-usage-err-client",
+        E::Transport => "cli-auth-usage-err-transport",
+        E::HttpStatus(_) => "cli-auth-usage-err-http-status",
+        E::BodyTooLarge => "cli-auth-usage-err-body-too-large",
+        E::MalformedResponse => "cli-auth-usage-err-malformed",
+        E::AmbiguousWindows => "cli-auth-usage-err-ambiguous",
+        E::NoRecognizedWindows => "cli-auth-usage-err-no-windows",
+    };
+    let status = match err {
+        E::HttpStatus(status) => status.to_string(),
+        _ => String::new(),
+    };
+    zeroclaw_runtime::i18n::get_required_cli_string_with_args(key, &[("status", &status)])
+}
+
+/// Percentage with at most one decimal, trailing `.0` dropped (`12`, `12.5`).
+#[cfg(feature = "agent-runtime")]
+fn format_usage_percent(percent: f64) -> String {
+    let rounded = format!("{percent:.1}");
+    rounded.strip_suffix(".0").unwrap_or(&rounded).to_string()
+}
+
+#[cfg(feature = "agent-runtime")]
+fn render_codex_usage(
+    usage: &zeroclaw_providers::openai_codex::usage::CodexUsage,
+    json: bool,
+) -> Result<String> {
+    use zeroclaw_runtime::i18n::{
+        get_required_cli_string as get, get_required_cli_string_with_args as geta,
+    };
+    if json {
+        return Ok(serde_json::to_string_pretty(usage)?);
+    }
+    let mut lines = vec![get("cli-auth-usage-heading")];
+    for (label_key, window) in [
+        ("cli-auth-usage-window-five-hour", &usage.five_hour),
+        ("cli-auth-usage-window-weekly", &usage.weekly),
+    ] {
+        let label = get(label_key);
+        let line = match window {
+            None => geta("cli-auth-usage-window-not-reported", &[("window", &label)]),
+            Some(window) => {
+                let used = match window.used_percent {
+                    Some(percent) => geta(
+                        "cli-auth-usage-percent",
+                        &[("percent", &format_usage_percent(percent))],
+                    ),
+                    None => get("cli-auth-usage-unknown"),
+                };
+                let reset = match window.resets_at {
+                    Some(at) => at.format("%Y-%m-%d %H:%M UTC").to_string(),
+                    None => get("cli-auth-usage-unknown"),
+                };
+                geta(
+                    "cli-auth-usage-window",
+                    &[("window", &label), ("used", &used), ("reset", &reset)],
+                )
+            }
+        };
+        lines.push(line);
+    }
+    Ok(lines.join("\n"))
+}
+
+#[cfg(feature = "agent-runtime")]
 fn format_expiry(profile: &auth::profiles::AuthProfile) -> String {
     match profile
         .token_set
@@ -15826,6 +15749,23 @@ async fn handle_auth_command(auth_command: AuthCommands, config: &Config) -> Res
                 println!("  {model_provider}: {profile_id}");
             }
 
+            Ok(())
+        }
+
+        AuthCommands::Usage {
+            model_provider,
+            json,
+        } => {
+            let provider = zeroclaw_providers::openai_codex::usage::codex_usage_provider_for_route(
+                config,
+                &model_provider,
+            )
+            .map_err(|err| anyhow::Error::msg(codex_usage_error_text(&err)))?;
+            let usage = provider
+                .fetch_usage()
+                .await
+                .map_err(|err| anyhow::Error::msg(codex_usage_error_text(&err)))?;
+            println!("{}", render_codex_usage(&usage, json)?);
             Ok(())
         }
 
@@ -18557,6 +18497,90 @@ mod tests {
     }
 
     #[test]
+    fn auth_usage_cli_parses_route_and_json_flag() {
+        let cli = Cli::try_parse_from([
+            "zeroclaw",
+            "auth",
+            "usage",
+            "--model-provider",
+            "openai.codex",
+            "--json",
+        ])
+        .expect("auth usage should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Auth {
+                auth_command: AuthCommands::Usage { model_provider, json: true }
+            } if model_provider == "openai.codex"
+        ));
+        let cli =
+            Cli::try_parse_from(["zeroclaw", "auth", "usage", "--model-provider", "openai.x"])
+                .expect("auth usage without --json should parse");
+        assert!(matches!(
+            cli.command,
+            Commands::Auth {
+                auth_command: AuthCommands::Usage { json: false, .. }
+            }
+        ));
+        // The route is mandatory, and there is no endpoint/profile/url override flag.
+        assert!(Cli::try_parse_from(["zeroclaw", "auth", "usage"]).is_err());
+        for flag in ["--url", "--endpoint", "--profile"] {
+            assert!(
+                Cli::try_parse_from([
+                    "zeroclaw",
+                    "auth",
+                    "usage",
+                    "--model-provider",
+                    "openai.x",
+                    flag,
+                    "v",
+                ])
+                .is_err(),
+                "{flag} must not exist"
+            );
+        }
+    }
+
+    #[cfg(feature = "agent-runtime")]
+    #[test]
+    fn codex_usage_renders_plain_and_json_without_inventing_values() {
+        use zeroclaw_providers::openai_codex::usage::{CodexUsage, CodexUsageWindow};
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let usage = CodexUsage {
+            five_hour: Some(CodexUsageWindow {
+                used_percent: Some(0.0),
+                resets_at: Some(at),
+            }),
+            weekly: Some(CodexUsageWindow {
+                used_percent: None,
+                resets_at: None,
+            }),
+        };
+        let text = render_codex_usage(&usage, false).unwrap();
+        assert!(text.contains("UTC"), "{text}");
+        assert!(text.contains("0%"), "real zero is shown as 0%: {text}");
+        assert!(text.contains("2027-01-15 08:00 UTC"), "{text}");
+        assert!(text.to_lowercase().contains("unknown"), "{text}");
+
+        let json: serde_json::Value =
+            serde_json::from_str(&render_codex_usage(&usage, true).unwrap()).unwrap();
+        assert_eq!(json["five_hour"]["used_percent"], 0.0);
+        assert_eq!(json["weekly"]["used_percent"], serde_json::Value::Null);
+        assert_eq!(json["weekly"]["resets_at"], serde_json::Value::Null);
+        assert_eq!(json.as_object().unwrap().len(), 2);
+
+        let weekly_only = CodexUsage {
+            five_hour: None,
+            weekly: usage.weekly.clone(),
+        };
+        let json: serde_json::Value =
+            serde_json::from_str(&render_codex_usage(&weekly_only, true).unwrap()).unwrap();
+        assert_eq!(json["five_hour"], serde_json::Value::Null);
+        assert_eq!(format_usage_percent(12.0), "12");
+        assert_eq!(format_usage_percent(12.34), "12.3");
+    }
+
+    #[test]
     fn sop_logs_cli_parses_run_limit_and_json_output() {
         let cli = Cli::try_parse_from([
             "zeroclaw",
@@ -19959,7 +19983,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "agent-runtime")]
-    fn cli_parses_estop_default_engage() {
+    fn cli_parses_estop_without_subcommand() {
         let cli = Cli::try_parse_from(["zeroclaw", "estop"]).expect("estop command should parse");
 
         match cli.command {
@@ -19971,8 +19995,8 @@ mod tests {
             } => {
                 assert!(estop_command.is_none());
                 assert!(level.is_none());
-                assert!(domains.is_empty());
-                assert!(tools.is_empty());
+                assert!(domains.is_empty(), "{domains:?}");
+                assert!(tools.is_empty(), "{tools:?}");
             }
             other => panic!("expected estop command, got {other:?}"),
         }
@@ -19990,6 +20014,50 @@ mod tests {
                 ..
             } => assert_eq!(domains, vec!["*.chase.com".to_string()]),
             other => panic!("expected estop resume command, got {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "agent-runtime")]
+    fn run_estop_from_argv(argv: &[&str]) -> Result<()> {
+        let mut full = vec!["zeroclaw", "estop"];
+        full.extend_from_slice(argv);
+        let cli = Cli::try_parse_from(full).expect("estop command should parse");
+        match cli.command {
+            Commands::Estop { .. } => handle_estop_command(),
+            other => panic!("expected estop command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "agent-runtime")]
+    fn estop_refuses_every_form_instead_of_reporting_a_stop() {
+        let expected = ta("cli-estop-not-enforced", &[], "");
+        assert!(
+            expected.contains("zeroclaw estop"),
+            "the catalog must define cli-estop-not-enforced, got {expected:?}"
+        );
+
+        let invocations: &[&[&str]] = &[
+            &[],
+            &["--level", "kill-all"],
+            &["--level", "network-kill"],
+            &["--level", "domain-block", "--domain", "*.example.com"],
+            &["--level", "tool-freeze", "--tool", "shell"],
+            &["status"],
+            &["resume"],
+            &["resume", "--network"],
+            &["resume", "--domain", "*.example.com"],
+            &["resume", "--tool", "shell"],
+            &["resume", "--otp", "123456"],
+            &["resume", "--network", "--otp", "123456"],
+            &["--level", "domain-block"],
+            &["--level", "kill-all", "--domain", "*.example.com"],
+            &["resume", "--network", "--tool", "shell"],
+        ];
+        for argv in invocations {
+            let err = run_estop_from_argv(argv)
+                .expect_err("estop must not report success while nothing enforces it");
+            assert_eq!(err.to_string(), expected, "argv: {argv:?}");
         }
     }
 
@@ -20832,7 +20900,11 @@ mod tests {
             assert_eq!(supervisor.drivers.lock().unwrap().len(), 1);
             let teardown = supervisor.shutdown().await;
             assert!(teardown.still_running.is_empty());
-            assert!(teardown.unsettled_runs.is_empty());
+            assert!(
+                teardown.unsettled_runs.is_empty(),
+                "{:?}",
+                teardown.unsettled_runs
+            );
             assert_eq!(store.claim_counts(name).unwrap().0, 1);
 
             let reopened =
@@ -22179,7 +22251,11 @@ mod tests {
 
         // Clean posture: no gate, no nag.
         let clean = Config::default();
-        assert!(clean.degraded_security.is_empty());
+        assert!(
+            clean.degraded_security.is_empty(),
+            "{:?}",
+            clean.degraded_security
+        );
         let handle = gate_security_posture(&clean, false).expect("clean posture must pass");
         assert!(handle.is_none(), "clean posture must not spawn a nag");
 
@@ -23525,6 +23601,7 @@ type = "string"
             egress_hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -23644,6 +23721,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
 
         let lines = egress_grant_gap_lines(&config, &manifest).expect("gap lines must build");
@@ -24040,6 +24118,7 @@ type = "string"
             egress_hosts: vec![" api.example.com ".to_string(), String::new()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
         assert!(
             !runtime_accepts_row(&config, &instance_key),
@@ -24067,11 +24146,8 @@ type = "string"
             runtime_accepts_row(&config, &instance_key),
             "the repaired row must be one the runtime's own constructor accepts"
         );
-        assert!(
-            egress_grant_gap_lines(&config, &manifest)
-                .expect("gap lines must build")
-                .is_empty()
-        );
+        let gap_lines = egress_grant_gap_lines(&config, &manifest).expect("gap lines must build");
+        assert!(gap_lines.is_empty(), "{gap_lines:?}");
     }
 
     /// REGRESSION (deployment-wide refusal blamed on a row): the row is valid
@@ -24102,6 +24178,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string(), "10.0.0.5".to_string()],
             egress_allow_private: vec!["10.0.0.5".to_string()],
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
 
         let install = existing_egress_grant_lines(&config, "weather-tool", &instance_key, &[]);
@@ -24135,10 +24212,11 @@ type = "string"
         // A row that grants nothing has nothing to inherit or keep.
         config.plugins.entries[0].egress_hosts.clear();
         config.plugins.entries[0].egress_allow_private.clear();
-        assert!(
-            existing_egress_grant_lines(&config, "weather-tool", &instance_key, &[]).is_empty()
-        );
-        assert!(removed_plugin_kept_grant_lines(&config, "weather-tool", &rows).is_empty());
+        let existing_lines =
+            existing_egress_grant_lines(&config, "weather-tool", &instance_key, &[]);
+        assert!(existing_lines.is_empty(), "{existing_lines:?}");
+        let kept_lines = removed_plugin_kept_grant_lines(&config, "weather-tool", &rows);
+        assert!(kept_lines.is_empty(), "{kept_lines:?}");
     }
 
     #[test]
@@ -24158,6 +24236,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
         config.security.nat64_prefixes = vec!["2001:db8::/97".to_string()];
         assert!(
@@ -24227,6 +24306,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: vec!["other.example.com".to_string()],
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
         assert!(
             !runtime_accepts_row(&config, &instance_key),
@@ -24281,6 +24361,7 @@ type = "string"
             egress_hosts: vec!["*.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
         assert!(
             !runtime_accepts_row(&config, &instance_key),
@@ -24503,7 +24584,8 @@ type = "string"
         let mut config = crate::config::schema::Config::default();
         bind_channel_alias(&mut config, "elsewhere", "other-bridge", true);
 
-        assert!(bound_channel_aliases(&config, "chat-bridge").is_empty());
+        let bound_aliases = bound_channel_aliases(&config, "chat-bridge");
+        assert!(bound_aliases.is_empty(), "{bound_aliases:?}");
         let rows = instance_rows(&config, &manifest).expect("rows must derive");
         assert!(rows.is_empty(), "no binding, no instance, no row: {rows:?}");
     }
@@ -24576,6 +24658,7 @@ type = "string"
             P::MemoryWrite,
             P::StateRead,
             P::StateWrite,
+            P::AgentDispatch,
         ] {
             let uses_declaration = match permission {
                 P::HttpClient | P::WebSocketClient | P::SocketClient => true,
@@ -24585,7 +24668,8 @@ type = "string"
                 | P::MemoryRead
                 | P::MemoryWrite
                 | P::StateRead
-                | P::StateWrite => false,
+                | P::StateWrite
+                | P::AgentDispatch => false,
             };
             let name = serde_json::to_value(permission).expect("a permission serializes");
             let (manifest, rows) = rows_for(&[name.as_str().expect("a permission is a string")]);
@@ -24931,6 +25015,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         };
         // The tool row and the `operations` row keep a grant; `support` has no
         // row at all.
@@ -25510,6 +25595,7 @@ hosts = ["irc.example.net"]
                     client_certificate_secret: None,
                     client_private_key_secret: None,
                 }],
+                ..Default::default()
             });
         config.mark_dirty(&format!("plugins.entries.{operations_key}"));
         // `support`: a binding with no row.
@@ -25605,6 +25691,7 @@ hosts = ["irc.example.net"]
                 egress_hosts: Vec::new(),
                 egress_allow_private: Vec::new(),
                 tls_profiles: Vec::new(),
+                ..Default::default()
             });
         config.mark_dirty(&format!("plugins.entries.{key}"));
         Box::pin(config.save_dirty())
@@ -25625,7 +25712,8 @@ hosts = ["irc.example.net"]
             config.plugins.entry_egress(&key).0.is_empty(),
             "the existing grant stays empty"
         );
-        assert!(granted_on_disk(&config.config_path, &key).is_empty());
+        let granted = granted_on_disk(&config.config_path, &key);
+        assert!(granted.is_empty(), "{granted:?}");
         let name = "chat-bridge (plugin.operations)";
         for expected in [
             format!(
@@ -25859,6 +25947,7 @@ hosts = ["irc.example.net"]
             egress_hosts: hosts.iter().map(|host| (*host).to_string()).collect(),
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         };
         config.plugins.entries = vec![
             row(&tool_key, &["tool.example.net"]),
@@ -26743,7 +26832,7 @@ maxLength = 1
         )
         .expect("staging must succeed");
         assert_eq!(staged.granted, canonical);
-        assert!(staged.withheld.is_empty());
+        assert!(staged.withheld.is_empty(), "{:?}", staged.withheld);
         let ceremony = egress_grant_ceremony_lines(
             egress_command_config_dir(&config),
             "weather-tool",
@@ -27443,6 +27532,7 @@ hosts = ["api.example.com", "api2.example.com"]
             egress_hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         };
 
         let dir_a = tempfile::tempdir().expect("profile a");
@@ -27683,7 +27773,7 @@ hosts = ["api.example.com", "api2.example.com"]
         .await
         .expect("existing row needs no persistence")
         .expect("rows");
-        assert!(rows.created.is_empty());
+        assert!(rows.created.is_empty(), "{:?}", rows.created);
         assert_eq!(rows.existing.len(), first_entries.len());
         assert_eq!(config.dirty_paths, before.dirty_paths);
         assert_eq!(
@@ -28249,6 +28339,7 @@ hosts = ["api.example.com", "api2.example.com"]
             egress_hosts: Vec::new(),
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
 
         let channel_rows = updated_channel_rows(&config, "chat-bridge", &manifest);
@@ -28418,7 +28509,8 @@ type = "integer"
         config.plugins.entries[0]
             .config
             .insert("retries".to_string(), "3".to_string());
-        assert!(plugin_config_rejections(&config, &manifest).is_empty());
+        let rejections = plugin_config_rejections(&config, &manifest);
+        assert!(rejections.is_empty(), "{rejections:?}");
     }
 
     /// An update to a lower version says so instead of reading as a normal
@@ -29595,6 +29687,7 @@ type = "integer"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
 
         let rows = instance_rows(&config, manifest).expect("the package's rows still derive");

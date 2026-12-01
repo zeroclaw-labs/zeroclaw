@@ -165,6 +165,7 @@ enum GoalUpdate<'a> {
     VerifiedCandidate {
         session_id: &'a str,
         candidate: &'a str,
+        reply_occurrence: Option<&'a str>,
     },
     Completed {
         session_id: &'a str,
@@ -192,10 +193,18 @@ fn parse_goal_update(params: &serde_json::Value) -> Option<GoalUpdate<'_>> {
     let session_id = payload.get("session_id")?.as_str()?;
     match kind.as_str() {
         "command_failed" if payload.len() == 1 => Some(GoalUpdate::CommandFailed { session_id }),
-        "verified_candidate" if payload.len() == 2 => Some(GoalUpdate::VerifiedCandidate {
-            session_id,
-            candidate: payload.get("candidate")?.as_str()?,
-        }),
+        "verified_candidate" => {
+            let reply_occurrence = match payload.len() {
+                2 => None,
+                3 => Some(payload.get("reply_occurrence")?.as_str()?),
+                _ => return None,
+            };
+            Some(GoalUpdate::VerifiedCandidate {
+                session_id,
+                candidate: payload.get("candidate")?.as_str()?,
+                reply_occurrence,
+            })
+        }
         "completed" if payload.len() == 1 => Some(GoalUpdate::Completed { session_id }),
         "paused_for_blocker" if payload.len() == 1 => {
             Some(GoalUpdate::PausedForBlocker { session_id })
@@ -682,6 +691,10 @@ pub(crate) struct Chat {
     session_resync_tx: mpsc::Sender<SessionResyncResult>,
     session_resync_rx: mpsc::Receiver<SessionResyncResult>,
     session_resync_in_flight: HashMap<String, ResyncInFlight>,
+    /// One explicit read, independent of recovery and its dispatch gate.
+    session_refresh_tx: mpsc::Sender<Result<SessionResyncSnapshot, SessionRefreshError>>,
+    session_refresh_rx: mpsc::Receiver<Result<SessionResyncSnapshot, SessionRefreshError>>,
+    session_refresh: Option<SessionRefreshAttempt>,
     /// Request-form `session/prompt` completions. Terminal notifications remain
     /// transcript authority; this channel only prevents a lost terminal frame
     /// from leaving the matching local turn stuck in flight.
@@ -790,7 +803,19 @@ struct SessionReattachResult {
 /// Completion of a durable transcript reload after notification loss.
 struct SessionResyncResult {
     session_id: String,
+    ticket: Arc<()>,
     result: Result<SessionResyncSnapshot, String>,
+}
+
+struct SessionRefreshAttempt {
+    session_id: String,
+    turn_generation: u64,
+    invalidated: bool,
+}
+
+enum SessionRefreshError {
+    Busy,
+    Failed(String),
 }
 
 /// How a resync reconciles with the daemon before reloading the transcript.
@@ -827,10 +852,25 @@ enum SessionResyncMode {
 /// turn generation when it had a `session/prompt` outstanding as the
 /// resync began; `None` for a pane that was idle and for every mode but
 /// `Reattach`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 struct ResyncInFlight {
     mode: SessionResyncMode,
     owned_turn: Option<u64>,
+    ticket: Arc<()>,
+    pane: Option<Arc<()>>,
+    held: VecDeque<RpcNotification>,
+}
+
+impl ResyncInFlight {
+    fn new(mode: SessionResyncMode, owned_turn: Option<u64>) -> Self {
+        Self {
+            mode,
+            owned_turn,
+            ticket: Arc::new(()),
+            pane: None,
+            held: VecDeque::new(),
+        }
+    }
 }
 
 /// What a lagged own turn still owes once it ends: the wholesale reload
@@ -849,6 +889,121 @@ struct LagReattach {
     prompt_error: Option<String>,
 }
 
+/// Only the native running-turn window: a second lag or cancellation can
+/// supersede the turn's recovery ticket without erasing rows the user saw.
+#[derive(Debug, Default)]
+struct ReattachJournal {
+    notices: Vec<Arc<str>>,
+    stream: Vec<ReplySpan>,
+    flushed: VecDeque<(Arc<str>, Vec<ReplySpan>)>,
+    captured: Option<Vec<(ChatEntry, Vec<ReplySpan>)>>,
+}
+
+#[derive(Debug)]
+struct ReplySpan {
+    bytes: std::ops::Range<usize>,
+    occurrence: String,
+}
+
+impl ReattachJournal {
+    fn mark(&mut self, bytes: std::ops::Range<usize>, occurrence: Option<&str>) {
+        let Some(id) = occurrence.filter(|id| !id.is_empty()) else {
+            return;
+        };
+        if bytes.is_empty() || self.captured.is_some() {
+            return;
+        }
+        if let Some(previous) = self.stream.last_mut()
+            && previous.occurrence == id
+            && previous.bytes.end == bytes.start
+        {
+            previous.bytes.end = bytes.end;
+        } else {
+            self.stream.push(ReplySpan {
+                bytes,
+                occurrence: id.to_owned(),
+            });
+        }
+    }
+
+    fn capture(&mut self, entries: &[ChatEntry], text: &str, thought: &str) {
+        if self.captured.is_some() {
+            return;
+        }
+        let Some(boundary) = self.notices.first() else {
+            return;
+        };
+        let Some(start) = entries.iter().position(
+            |row| matches!(row, ChatEntry::SystemMessage(value) if Arc::ptr_eq(value, boundary)),
+        ) else {
+            return;
+        };
+        let mut rows = Vec::new();
+        for row in &entries[start + 1..] {
+            let spans = match row {
+                ChatEntry::UserMessage { .. } => continue,
+                ChatEntry::SystemMessage(value)
+                    if self
+                        .notices
+                        .iter()
+                        .skip(1)
+                        .any(|notice| Arc::ptr_eq(notice, value)) =>
+                {
+                    continue;
+                }
+                ChatEntry::AgentMessage(value)
+                    if self
+                        .flushed
+                        .front()
+                        .is_some_and(|(marked, _)| Arc::ptr_eq(value, marked)) =>
+                {
+                    self.flushed
+                        .pop_front()
+                        .map_or_else(Vec::new, |(_, spans)| spans)
+                }
+                _ => Vec::new(),
+            };
+            rows.push((row.clone(), spans));
+        }
+        // Snapshot the buffers without settling the turn or executing any
+        // of the live notifications again.
+        if !text.is_empty() {
+            rows.push((
+                ChatEntry::AgentMessage(text.into()),
+                std::mem::take(&mut self.stream),
+            ));
+        }
+        if !thought.is_empty() {
+            rows.push((ChatEntry::AgentThought(thought.into()), Vec::new()));
+        }
+        self.captured = Some(rows);
+    }
+
+    fn restore(self, entries: &mut Vec<ChatEntry>, installed: &HashSet<String>) {
+        for (row, spans) in self.captured.into_iter().flatten() {
+            let mut omit = spans
+                .into_iter()
+                .filter(|s| installed.contains(&s.occurrence))
+                .peekable();
+            if let ChatEntry::AgentMessage(text) = &row
+                && omit.peek().is_some()
+            {
+                let mut visible = String::new();
+                let mut from = 0;
+                for span in omit {
+                    visible.push_str(&text[from..span.bytes.start]);
+                    from = span.bytes.end;
+                }
+                visible.push_str(&text[from..]);
+                if !visible.is_empty() {
+                    entries.push(ChatEntry::AgentMessage(visible.into()));
+                }
+            } else {
+                entries.push(row);
+            }
+        }
+    }
+}
 /// Which resync notice a reloaded transcript opens with. Decided in
 /// `apply_session_resync_result` from the resync mode; the in-flight map
 /// (`session_resync_in_flight`, keyed by session id) is the single source of
@@ -1056,6 +1211,7 @@ impl Chat {
         let (session_reattach_tx, session_reattach_rx) =
             mpsc::channel(MAX_TRACKED_SESSIONS_PER_PANE);
         let (session_resync_tx, session_resync_rx) = mpsc::channel(MAX_TRACKED_SESSIONS_PER_PANE);
+        let (session_refresh_tx, session_refresh_rx) = mpsc::channel(1);
         let (prompt_completion_tx, prompt_completion_rx) =
             mpsc::channel(MAX_TRACKED_SESSIONS_PER_PANE);
         let (goal_completion_tx, goal_completion_rx) = mpsc::channel(MAX_TRACKED_SESSIONS_PER_PANE);
@@ -1074,6 +1230,9 @@ impl Chat {
             session_resync_tx,
             session_resync_rx,
             session_resync_in_flight: HashMap::new(),
+            session_refresh_tx,
+            session_refresh_rx,
+            session_refresh: None,
             prompt_completion_tx,
             prompt_completion_rx,
             goal_completion_tx,
@@ -1428,6 +1587,9 @@ impl Chat {
             return false;
         };
         let incoming = self.background.remove(idx);
+        if let Some(attempt) = self.session_refresh.as_mut() {
+            attempt.invalidated = true;
+        }
         // Swap with the focused session; a non-Active phase (picker, error)
         // is simply replaced — clicking a session row leaves those flows.
         match std::mem::replace(&mut self.phase, ChatPhase::Active(Box::new(incoming))) {
@@ -1553,6 +1715,9 @@ impl Chat {
             return false;
         }
         let mut cleanup_report = CleanupReport::default();
+        self.session_resync_in_flight.remove(session_id);
+        self.deferred_goal_notifications.remove(session_id);
+        self.goal_launch_pending.remove(session_id);
         if let Some(state) = self.state_for_session_mut(session_id) {
             cleanup_report.merge(state.cleanup_active_turn_attachments());
             cleanup_report.merge(state.clear_queue());
@@ -2558,6 +2723,7 @@ impl Chat {
                     };
                     state.message_count = msgs.total;
                     state.load_history(msgs.messages, self.pane_kind == PaneKind::Acp);
+                    state.goal_join_state = GoalJoinState::for_resume(self.pane_kind);
                 }
                 // The carried entry remains canonical until both session/new
                 // and durable-history replay succeed.
@@ -2762,6 +2928,7 @@ impl Chat {
         };
         state.message_count = msgs.total;
         state.load_history(msgs.messages, self.pane_kind == PaneKind::Acp);
+        state.goal_join_state = GoalJoinState::for_resume(self.pane_kind);
         Ok(state)
     }
 
@@ -2924,12 +3091,18 @@ impl Chat {
                         .or_default()
                         .push_back(notif);
                 }
+                Ok(notif) if self.hold_session_notification_for_resync(&notif) => {}
                 Ok(notif) if notif.method == "session/update" => {
                     if let Some(update) = parse_session_update(&notif.params) {
                         // Route by session id: background sessions receive
                         // their stream too, so transcripts and status dots
                         // stay current while unfocused.
                         let sid = update.session_id().to_string();
+                        if let Some(attempt) = self.session_refresh.as_mut()
+                            && attempt.session_id == sid
+                        {
+                            attempt.invalidated = true;
+                        }
                         let mut terminal_reconcile = false;
                         if !self.session_resync_in_flight.contains_key(&sid)
                             && let Some(state) = self.state_for_session_mut(&sid)
@@ -2957,10 +3130,11 @@ impl Chat {
                                 // outcome and its text are carried across that
                                 // reload by `lag_reattach` and re-applied in
                                 // `replace_history_after_notification_resync`.
-                                state.intercept_terminal_frame_for_reload(update);
+                                let represented = state.reply_already_installed(&notif.params);
+                                state.intercept_terminal_frame_for_reload(update, represented);
                                 terminal_reconcile = true;
                             } else {
-                                state.apply_update(update);
+                                state.apply_notification_update(update, &notif.params, true);
                                 applied = true;
                             }
                         }
@@ -3013,10 +3187,17 @@ impl Chat {
                     ))));
                 state.mark_dirty_append();
             }
-            GoalUpdate::VerifiedCandidate { candidate, .. } => {
-                // Ordinary session/update chunks are authoritative when present;
-                // the full candidate is a fallback for clients that missed them.
-                state.finish_goal_output(candidate);
+            GoalUpdate::VerifiedCandidate {
+                candidate,
+                reply_occurrence,
+                ..
+            } => {
+                // Recover the full response and its marked tail only while
+                // this reattached pane has not committed any live text.
+                let represented = reply_occurrence
+                    .is_some_and(|id| state.installed_reply_occurrences.contains(id));
+                state
+                    .finish_goal_output(if represented { "" } else { candidate }, reply_occurrence);
             }
             GoalUpdate::Completed { .. } => {
                 state
@@ -3051,6 +3232,15 @@ impl Chat {
                 state.mark_dirty_append();
             }
         }
+        self.invalidate_refresh_for_goal_event(session_id);
+    }
+
+    fn invalidate_refresh_for_goal_event(&mut self, session_id: &str) {
+        if let Some(attempt) = self.session_refresh.as_mut()
+            && attempt.session_id == session_id
+        {
+            attempt.invalidated = true;
+        }
     }
 
     /// Whether a `session/update` is this session's live terminal frame (the
@@ -3066,7 +3256,52 @@ impl Chat {
         }
     }
 
+    fn hold_session_notification_for_resync(&mut self, notif: &RpcNotification) -> bool {
+        if self.pane_kind != PaneKind::Chat || self.session_resync_in_flight.is_empty() {
+            return false;
+        }
+        let Some(session_id) = notification_session_id(notif) else {
+            return false;
+        };
+        if self.discard_replaced_resync(&session_id) {
+            return false;
+        }
+        let Some(resync) = self.session_resync_in_flight.get_mut(&session_id) else {
+            return false;
+        };
+        resync.held.push_back(notif.clone());
+        true
+    }
+
+    fn discard_replaced_resync(&mut self, session_id: &str) -> bool {
+        let pane = self
+            .session_resync_in_flight
+            .get(session_id)
+            .and_then(|gate| gate.pane.clone());
+        if let Some(pane) = pane
+            && !self
+                .state_for_session_mut(session_id)
+                .is_some_and(|state| Arc::ptr_eq(&pane, &state.resync_incarnation))
+        {
+            self.session_resync_in_flight.remove(session_id);
+            true
+        } else {
+            false
+        }
+    }
+
     fn apply_session_notification(&mut self, notif: RpcNotification) -> bool {
+        if self.hold_session_notification_for_resync(&notif) {
+            return false;
+        }
+        self.apply_released_session_notification(notif, false)
+    }
+
+    fn apply_released_session_notification(
+        &mut self,
+        notif: RpcNotification,
+        failed_resync: bool,
+    ) -> bool {
         match notif.method.as_str() {
             "session/update" => {
                 let Some(update) = parse_session_update(&notif.params) else {
@@ -3079,18 +3314,20 @@ impl Chat {
                 let mut terminal_reconcile = false;
                 if !self.session_resync_in_flight.contains_key(&session_id)
                     && let Some(state) = self.state_for_session_mut(&session_id)
-                    && state.last_error != Some(SessionError::ResyncFailed)
+                    && (failed_resync || state.last_error != Some(SessionError::ResyncFailed))
                 {
-                    if state
-                        .lag_reattach
-                        .as_ref()
-                        .is_some_and(|lag| lag.generation == state.turn_generation)
+                    if !failed_resync
+                        && state
+                            .lag_reattach
+                            .as_ref()
+                            .is_some_and(|lag| lag.generation == state.turn_generation)
                         && Self::turn_complete_matches_generation(&update, state.turn_generation)
                     {
-                        state.intercept_terminal_frame_for_reload(update);
+                        let represented = state.reply_already_installed(&notif.params);
+                        state.intercept_terminal_frame_for_reload(update, represented);
                         terminal_reconcile = true;
                     } else {
-                        state.apply_update(update);
+                        state.apply_notification_update(update, &notif.params, !failed_resync);
                         applied = true;
                     }
                 }
@@ -3141,7 +3378,7 @@ impl Chat {
             let in_flight = self
                 .session_resync_in_flight
                 .get(&completion.session_id)
-                .copied();
+                .map(|resync| (resync.mode, resync.owned_turn));
             let Some(state) = self.state_for_session_mut(&completion.session_id) else {
                 continue;
             };
@@ -3184,6 +3421,7 @@ impl Chat {
             } else {
                 QueuePauseReason::MissingCompletion
             };
+            state.capture_reattached_presentation();
             state.settle_turn_from_prompt_response(pause_reason);
             let prompt_error = completion.error.clone();
             if let Some(error) = completion.error {
@@ -3217,10 +3455,7 @@ impl Chat {
                 }
                 lag_reloads.push(completion.session_id.clone());
             } else if prompt_error.is_some()
-                && let Some(ResyncInFlight {
-                    mode: SessionResyncMode::Reattach,
-                    owned_turn: Some(generation),
-                }) = in_flight
+                && let Some((SessionResyncMode::Reattach, Some(generation))) = in_flight
                 && generation == completion.turn_generation
             {
                 state.lag_reattach = Some(LagReattach {
@@ -3251,6 +3486,7 @@ impl Chat {
                     .entries
                     .push(ChatEntry::SystemMessage(Arc::<str>::from(message)));
                 state.mark_dirty_append();
+                self.invalidate_refresh_for_goal_event(&completion.session_id);
             }
 
             let release_notifications = if completion.releases_launch_barrier {
@@ -3284,6 +3520,11 @@ impl Chat {
     }
 
     fn begin_session_resync(&mut self, session_id: String, mode: SessionResyncMode) {
+        if let Some(attempt) = self.session_refresh.as_mut()
+            && attempt.session_id == session_id
+        {
+            attempt.invalidated = true;
+        }
         // Ownership evidence exists only for `Reattach`, and only while the
         // pane's own prompt is still outstanding: read it before the prepare
         // below mutates the state.
@@ -3297,12 +3538,20 @@ impl Chat {
         // running for this session) returns without touching the stored
         // value, so a second lag during a terminal follow-up cannot relabel
         // it as a plain reload.
-        match self.session_resync_in_flight.entry(session_id.clone()) {
+        let pane = self
+            .state_for_session_mut(&session_id)
+            .map(|state| Arc::clone(&state.resync_incarnation));
+        self.discard_replaced_resync(&session_id);
+        let ticket = match self.session_resync_in_flight.entry(session_id.clone()) {
             std::collections::hash_map::Entry::Occupied(_) => return,
             std::collections::hash_map::Entry::Vacant(vacant) => {
-                vacant.insert(ResyncInFlight { mode, owned_turn });
+                let mut resync = ResyncInFlight::new(mode, owned_turn);
+                resync.pane = pane;
+                let ticket = Arc::clone(&resync.ticket);
+                vacant.insert(resync);
+                ticket
             }
-        }
+        };
         if self.entry_retry_preparing {
             return;
         }
@@ -3310,6 +3559,7 @@ impl Chat {
         let rpc = self.rpc.clone();
         let tx = self.session_resync_tx.clone();
         if let Some(state) = self.state_for_session_mut(&session_id) {
+            state.installed_reply_occurrences.clear();
             let approval = state.pending_approval.take();
             match mode {
                 // Cancel is on its way to the daemon: the visible turn is
@@ -3333,7 +3583,13 @@ impl Chat {
 
         tokio::spawn(async move {
             let result = Self::confirm_and_reload_with_retry(&rpc, &session_id, mode).await;
-            let _ = tx.send(SessionResyncResult { session_id, result }).await;
+            let _ = tx
+                .send(SessionResyncResult {
+                    session_id,
+                    ticket,
+                    result,
+                })
+                .await;
         });
     }
 
@@ -3457,13 +3713,22 @@ impl Chat {
     }
 
     fn apply_session_resync_result(&mut self, update: SessionResyncResult) {
+        let Some(gate) = self.session_resync_in_flight.get(&update.session_id) else {
+            return;
+        };
+        if !Arc::ptr_eq(&gate.ticket, &update.ticket) {
+            return;
+        }
+        if self.discard_replaced_resync(&update.session_id) {
+            return;
+        }
         // Read the in-flight record before taking the state borrow
         // (`state_for_session_mut` holds `&mut self`).
         let in_flight = self
             .session_resync_in_flight
             .get(&update.session_id)
-            .copied();
-        let mode = in_flight.map(|entry| entry.mode);
+            .map(|resync| (resync.mode, resync.owned_turn));
+        let mode = in_flight.map(|(mode, _)| mode);
         match update.result {
             Ok(snapshot) => {
                 let strip_runtime_enrichment = self.pane_kind == PaneKind::Acp;
@@ -3478,10 +3743,8 @@ impl Chat {
                         return;
                     };
                     if snapshot.turn_running
-                        && in_flight.is_some_and(|entry| {
-                            entry
-                                .owned_turn
-                                .is_some_and(|generation| generation == state.turn_generation)
+                        && in_flight.is_some_and(|(_, owned_turn)| {
+                            owned_turn.is_some_and(|generation| generation == state.turn_generation)
                         })
                         && state.turn_in_flight
                     {
@@ -3492,12 +3755,12 @@ impl Chat {
                         // terminal signal — its `session/prompt` response or
                         // its terminal frame — fires the wholesale reload it
                         // owes.
-                        state.reattach_to_running_turn();
+                        state.reattach_to_running_turn(!strip_runtime_enrichment);
                         if let Some(plan) = snapshot.plan {
                             state.todo_tracker.set_plan(plan);
                         }
                     } else if snapshot.turn_running
-                        && in_flight.is_some_and(|entry| entry.owned_turn.is_some())
+                        && in_flight.is_some_and(|(_, owned_turn)| owned_turn.is_some())
                     {
                         // The pane's own turn ended while the reload ran; its
                         // prompt response settled it during the gate, and the
@@ -3527,6 +3790,7 @@ impl Chat {
                         // hold a prompt error recorded while it was gated),
                         // and a stale carrier must not survive into the
                         // next turn.
+                        state.capture_reattached_presentation();
                         let lag = state.lag_reattach.take();
                         let carried = if terminal_followup {
                             lag.as_ref().and_then(|l| l.carried.clone())
@@ -3557,18 +3821,28 @@ impl Chat {
                     }
                 }
                 if own_turn_ended {
-                    self.session_resync_in_flight.remove(&update.session_id);
+                    let prior = self.session_resync_in_flight.remove(&update.session_id);
                     self.begin_session_resync(
                         update.session_id.clone(),
                         SessionResyncMode::ReattachTerminal,
                     );
+                    if let (Some(prior), Some(next)) = (
+                        prior,
+                        self.session_resync_in_flight.get_mut(&update.session_id),
+                    ) {
+                        next.held = prior.held;
+                    }
                     self.pump_all_queues();
                     return;
                 }
                 // Dropping the gate re-enables live `session/update` frames for
                 // this session; a kept-running turn streams onto the kept
                 // transcript from here.
-                self.session_resync_in_flight.remove(&update.session_id);
+                if let Some(resync) = self.session_resync_in_flight.remove(&update.session_id) {
+                    for notification in resync.held {
+                        self.apply_session_notification(notification);
+                    }
+                }
                 self.pump_all_queues();
             }
             Err(error) => {
@@ -3576,14 +3850,14 @@ impl Chat {
                     self.session_resync_in_flight.remove(&update.session_id);
                     return;
                 };
+                state.reattach_journal = None;
                 if matches!(
                     mode,
                     Some(SessionResyncMode::Reattach | SessionResyncMode::ReattachTerminal)
                 ) {
                     // Reattach kept the turn displayed as live while the
-                    // reload ran. Its fate is now unknown and the gate below
-                    // drops its frames, so commit the visible partial and
-                    // settle instead of leaving the pane in flight forever.
+                    // reload ran. Its fate is now unknown, so commit the
+                    // visible partial and settle before replaying held frames.
                     state.settle_turn_after_failed_reattach();
                 }
                 if mode == Some(SessionResyncMode::ReattachTerminal) {
@@ -3603,7 +3877,16 @@ impl Chat {
                 // Release the operation slot but keep dispatch fail-closed via
                 // `last_error`; focusing this session or enqueueing again starts
                 // one fresh bounded reconciliation attempt.
-                self.session_resync_in_flight.remove(&update.session_id);
+                if let Some(resync) = self.session_resync_in_flight.remove(&update.session_id) {
+                    for notification in resync.held {
+                        // Preserve the frames already received without
+                        // reopening dispatch or starting another reload.
+                        self.apply_released_session_notification(notification, true);
+                    }
+                    if let Some(state) = self.state_for_session_mut(&update.session_id) {
+                        state.last_error = Some(SessionError::ResyncFailed);
+                    }
+                }
             }
         }
     }
@@ -3611,6 +3894,128 @@ impl Chat {
     fn drain_session_resync_results(&mut self) {
         while let Ok(update) = self.session_resync_rx.try_recv() {
             self.apply_session_resync_result(update);
+        }
+    }
+
+    fn begin_session_refresh(&mut self) {
+        if self.session_refresh.is_some() {
+            return;
+        }
+        let ChatPhase::Active(state) = &mut self.phase else {
+            return;
+        };
+        if state.last_error == Some(SessionError::ResyncFailed) {
+            state.set_info_notice(crate::i18n::t("zc-chat-refresh-recovery-required"));
+            return;
+        }
+        if state.refresh_is_busy()
+            || self
+                .session_resync_in_flight
+                .contains_key(&state.session_id)
+            || self.session_reattach_in_flight.contains(&state.session_id)
+        {
+            state.set_info_notice(crate::i18n::t("zc-chat-refresh-busy"));
+            return;
+        }
+        let session_id = state.session_id.clone();
+        self.session_refresh = Some(SessionRefreshAttempt {
+            session_id: session_id.clone(),
+            turn_generation: state.turn_generation,
+            invalidated: false,
+        });
+        state.set_info_notice(crate::i18n::t("zc-chat-refresh-started"));
+        let rpc = self.rpc.clone();
+        let tx = self.session_refresh_tx.clone();
+        tokio::spawn(async move {
+            let result = tokio::time::timeout(Duration::from_secs(20), async {
+                let before = rpc
+                    .session_state(&session_id)
+                    .await
+                    .map_err(|e| SessionRefreshError::Failed(e.to_string()))?;
+                if before.state != "idle" {
+                    return Err(SessionRefreshError::Busy);
+                }
+                let messages = rpc
+                    .session_messages(&session_id)
+                    .await
+                    .map_err(|e| SessionRefreshError::Failed(e.to_string()))?;
+                if messages.start != 0 || messages.total != messages.messages.len() {
+                    return Err(SessionRefreshError::Failed(crate::i18n::t(
+                        "zc-chat-refresh-incomplete",
+                    )));
+                }
+                let after = rpc
+                    .session_state(&session_id)
+                    .await
+                    .map_err(|e| SessionRefreshError::Failed(e.to_string()))?;
+                if after.state != "idle" {
+                    return Err(SessionRefreshError::Busy);
+                }
+                Ok(SessionResyncSnapshot {
+                    messages: messages.messages,
+                    message_count: messages.total,
+                    plan: after.plan,
+                    turn_running: false,
+                })
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(SessionRefreshError::Failed(crate::i18n::t(
+                    "zc-chat-refresh-timeout",
+                )))
+            });
+            let _ = tx.send(result).await;
+        });
+    }
+
+    fn drain_session_refresh_results(&mut self) {
+        while let Ok(result) = self.session_refresh_rx.try_recv() {
+            let Some(attempt) = self.session_refresh.take() else {
+                continue;
+            };
+            let ChatPhase::Active(state) = &mut self.phase else {
+                continue;
+            };
+            if state.session_id != attempt.session_id {
+                continue;
+            }
+            if attempt.invalidated
+                || state.turn_generation != attempt.turn_generation
+                || state.refresh_is_busy()
+            {
+                state.set_info_notice(crate::i18n::t("zc-chat-refresh-stale"));
+                continue;
+            }
+            let notice = match result {
+                Ok(snapshot) => match state
+                    .refresh_history(snapshot.messages, self.pane_kind == PaneKind::Acp)
+                {
+                    Ok(()) => {
+                        state.message_count = snapshot.message_count;
+                        if let Some(plan) = snapshot.plan {
+                            let visible = state.todo_tracker.is_visible();
+                            state.todo_tracker.set_plan(plan);
+                            // Refresh updates the plan without changing the reading layout.
+                            // Installing it consumes the one-time auto-pop as usual.
+                            if state.todo_tracker.is_visible() != visible {
+                                state.todo_tracker.toggle();
+                            }
+                        }
+                        crate::widgets::InfoMessage::note(crate::i18n::t("zc-chat-refreshed"))
+                    }
+                    Err(error) => crate::widgets::InfoMessage::error(crate::i18n::t_args(
+                        "zc-chat-refresh-failed",
+                        &[("error", &error)],
+                    )),
+                },
+                Err(SessionRefreshError::Busy) => {
+                    crate::widgets::InfoMessage::note(crate::i18n::t("zc-chat-refresh-busy"))
+                }
+                Err(SessionRefreshError::Failed(error)) => crate::widgets::InfoMessage::error(
+                    crate::i18n::t_args("zc-chat-refresh-failed", &[("error", &error)]),
+                ),
+            };
+            state.info_message = Some(notice);
         }
     }
 
@@ -3792,15 +4197,15 @@ impl Chat {
                 let ChatPhase::Active(ref mut state) = self.phase else {
                     return;
                 };
-                if !state.copy_text_and_clear_selection(&target.text) {
+                let Some(outcome) = state.copy_text_and_clear_selection(&target.text) else {
                     return;
-                }
+                };
                 match target.kind {
                     CopyHitKind::Code => {
-                        state.set_copy_feedback(CopyFeedbackTarget::Code(target.group));
+                        state.set_copy_feedback(CopyFeedbackTarget::Code(target.group), outcome);
                     }
                     CopyHitKind::Message | CopyHitKind::Transcript => {
-                        state.set_overlay_copy_feedback(target.rect);
+                        state.set_overlay_copy_feedback(target.rect, outcome);
                     }
                 }
             }
@@ -3816,9 +4221,8 @@ impl Chat {
                 }
             }
             ChatContextMenuRequest::CopyUrl(url) => {
-                crate::mouse::copy_osc52(&url);
                 if let ChatPhase::Active(ref mut state) = self.phase {
-                    state.set_info_notice(crate::i18n::t("zc-chat-copied-clipboard"));
+                    let _ = state.copy_text(&url);
                 }
             }
             ChatContextMenuRequest::Queue { id, action } => match action {
@@ -3840,8 +4244,7 @@ impl Chat {
                     let Some(text) = state.queued_text(id).filter(|text| !text.is_empty()) else {
                         return;
                     };
-                    crate::mouse::copy_osc52(&text);
-                    state.set_info_notice(crate::i18n::t("zc-chat-copied-clipboard"));
+                    let _ = state.copy_text(&text);
                 }
                 ChatContextMenuAction::AddToChat => {}
                 ChatContextMenuAction::Edit => {
@@ -4181,6 +4584,7 @@ impl Chat {
         self.drain_notifications();
         self.drain_session_resync_results();
         self.drain_prompt_completions();
+        self.drain_session_refresh_results();
         self.settle_stuck_cancel();
         self.drain_git_branch_results();
         self.drain_model_fetch_results();
@@ -4234,6 +4638,7 @@ impl Chat {
             || !self.prompt_completion_rx.is_empty()
             || !self.session_resync_rx.is_empty()
             || !self.session_reattach_rx.is_empty()
+            || !self.session_refresh_rx.is_empty()
     }
 
     #[cfg(test)]
@@ -4729,10 +5134,29 @@ impl Chat {
             return false;
         }
 
+        // Refresh preserves transcript selection, but yields to modal overlays,
+        // ordinary typing, and the focused composer's live input bindings.
+        let refresh_yields_to_composer = state.composer_owns_text_input()
+            && (crate::keymap::InputBarAction::from_chord(&key).is_some()
+                || !crate::keymap::action_bypasses_text_input(
+                    crate::keymap::ChatTabAction::RefreshSession,
+                    &key,
+                ));
+        if crate::keymap::ChatTabAction::from_chord(&key)
+            == Some(crate::keymap::ChatTabAction::RefreshSession)
+            && !refresh_yields_to_composer
+        {
+            self.begin_session_refresh();
+            return false;
+        }
+
         // The focused composer owns its editing chords before queue shortcuts
         // or transcript copy. Modals and browse mode retain first refusal.
         if state.composer_owns_text_input() && state.input_bar.claims_edit_key(&key) {
-            state.input_bar.handle_key(key);
+            if let InputBarAction::StatusMessage(message) = state.input_bar.handle_key(key) {
+                let cleanup_notice = state.input_bar.take_cleanup_report().notice();
+                state.set_info_notice(append_cleanup_notice(message, cleanup_notice));
+            }
             return false;
         }
 
@@ -4840,6 +5264,7 @@ impl Chat {
         let chat_action = ChatTabAction::from_chord(&key);
         let chat_action_bypasses_text_input = chat_action.is_some_and(|action| {
             !matches!(action, ChatTabAction::ApprovalApprove)
+                && !(action == ChatTabAction::RefreshSession && refresh_yields_to_composer)
                 && crate::keymap::action_bypasses_text_input(action, &key)
         });
 
@@ -6065,12 +6490,16 @@ impl Chat {
                                     ChatContextMenuRequest::AddToChat(region),
                                 )
                                 .await;
-                            } else if state.copy_text_and_clear_selection(&region.text) {
+                            } else if let Some(outcome) =
+                                state.copy_text_and_clear_selection(&region.text)
+                            {
                                 match region.kind {
-                                    CopyHitKind::Code => state
-                                        .set_copy_feedback(CopyFeedbackTarget::Code(region.group)),
+                                    CopyHitKind::Code => state.set_copy_feedback(
+                                        CopyFeedbackTarget::Code(region.group),
+                                        outcome,
+                                    ),
                                     CopyHitKind::Transcript => {
-                                        state.set_overlay_copy_feedback(region.rect);
+                                        state.set_overlay_copy_feedback(region.rect, outcome);
                                     }
                                     CopyHitKind::Message => {}
                                 }
@@ -6138,16 +6567,19 @@ impl Chat {
                         .find(|r| mouse::in_rect(col, row, r.rect))
                         .cloned()
                     {
-                        if state.copy_text_and_clear_selection(&region.text) {
+                        if let Some(outcome) = state.copy_text_and_clear_selection(&region.text) {
                             match region.kind {
                                 CopyHitKind::Code => {
-                                    state.set_copy_feedback(CopyFeedbackTarget::Code(region.group));
+                                    state.set_copy_feedback(
+                                        CopyFeedbackTarget::Code(region.group),
+                                        outcome,
+                                    );
                                 }
                                 CopyHitKind::Message => {
-                                    state.set_overlay_copy_feedback(region.rect);
+                                    state.set_overlay_copy_feedback(region.rect, outcome);
                                 }
                                 CopyHitKind::Transcript => {
-                                    state.set_overlay_copy_feedback(region.rect);
+                                    state.set_overlay_copy_feedback(region.rect, outcome);
                                 }
                             }
                         }
@@ -6350,13 +6782,24 @@ impl Chat {
 
     /// Copy is local even when normal pane dispatch is disabled after a
     /// disconnect. Do not call the general handler: other keys can send RPCs.
-    pub(crate) fn copy_composer_selection(&self, key: &KeyEvent) -> bool {
-        matches!(&self.phase, ChatPhase::Active(state)
-            if state.composer_owns_text_input()
-                && state.input_bar.has_selection()
-                && crate::keymap::InputBarAction::from_chord(key)
-                    == Some(crate::keymap::InputBarAction::CopySelection)
-                && state.input_bar.copy_selection())
+    pub(crate) fn copy_composer_selection(&mut self, key: &KeyEvent) -> bool {
+        let ChatPhase::Active(state) = &mut self.phase else {
+            return false;
+        };
+        if !state.composer_owns_text_input()
+            || crate::keymap::InputBarAction::from_chord(key)
+                != Some(crate::keymap::InputBarAction::CopySelection)
+        {
+            return false;
+        }
+        let Some(result) = state.input_bar.copy_selection() else {
+            return false;
+        };
+        state.set_info_notice(match result {
+            Ok(outcome) => outcome.notice(),
+            Err(error) => crate::clipboard::copy_failure_notice(&error),
+        });
+        true
     }
 
     pub(crate) fn wants_quit_chord(&self, key: &KeyEvent) -> bool {
@@ -6665,6 +7108,10 @@ impl crate::widgets::HelpContext for Chat {
                     E::key(
                         chord_label(ChatTabAction::SwitchSession),
                         crate::i18n::t("zc-chat-help-switch-session"),
+                    ),
+                    E::key(
+                        chord_label(ChatTabAction::RefreshSession),
+                        crate::i18n::t("zc-chat-help-refresh-session"),
                     ),
                     E::spacer(),
                     E::key(
@@ -8078,10 +8525,6 @@ fn message_copy_label() -> String {
     crate::i18n::t("zc-chat-copy-message")
 }
 
-fn message_copied_label() -> String {
-    crate::i18n::t("zc-chat-copy-message-copied")
-}
-
 #[cfg(test)]
 fn context_menu_copy_selection_label() -> String {
     crate::i18n::t("zc-chat-context-menu-copy-selection")
@@ -8924,7 +9367,7 @@ fn render_copy_feedback(f: &mut Frame, state: &ChatState) {
 
     match feedback.target {
         CopyFeedbackTarget::Code(group) => {
-            let label = message_copied_label();
+            let label = feedback.outcome.label();
             for region in state
                 .copy_hit_regions
                 .iter()
@@ -8936,7 +9379,7 @@ fn render_copy_feedback(f: &mut Frame, state: &ChatState) {
             }
         }
         CopyFeedbackTarget::Overlay(rect) => {
-            render_copied_label(f, &message_copied_label(), rect);
+            render_copied_label(f, &feedback.outcome.label(), rect);
         }
     }
 }
@@ -10233,7 +10676,7 @@ impl PendingElicitation {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ChatEntry {
     AgentMessage(Arc<str>),
     /// A response committed after the prompt RPC returned but before its
@@ -10259,6 +10702,98 @@ pub enum ChatEntry {
         /// `Some(Arc<str>)` once the result arrives.
         result: Option<Arc<str>>,
     },
+}
+
+impl ChatEntry {
+    fn refresh_matches(&self, canonical: &Self, strip_runtime_enrichment: bool) -> bool {
+        if let (
+            Self::UserMessage { text, attachments },
+            Self::UserMessage {
+                text: Some(stored), ..
+            },
+        ) = (self, canonical)
+            && !attachments.is_empty()
+        {
+            let stored = if strip_runtime_enrichment {
+                strip_refresh_enrichment_prefix(stored)
+            } else {
+                stored.as_ref()
+            };
+            let original = text.as_deref().unwrap_or("");
+            // Only remove the daemon suffix when this local row owns attachments.
+            // Never normalize marker-like text in an ordinary user message.
+            let suffix = if original.is_empty() {
+                Some(stored)
+            } else {
+                stored
+                    .strip_prefix(original)
+                    .and_then(|rest| rest.strip_prefix('\n'))
+            };
+            if let Some(suffix) = suffix {
+                let mut markers = suffix.lines();
+                let matched = attachments.iter().all(|_| {
+                    let Some(marker) = markers.next() else {
+                        return false;
+                    };
+                    if let Some(path) = marker
+                        .strip_prefix("[IMAGE:")
+                        .and_then(|m| m.strip_suffix(']'))
+                    {
+                        !path.is_empty()
+                    } else {
+                        // Content-addressed reuse may retain an earlier filename.
+                        marker
+                            .strip_prefix("[Document: ")
+                            .and_then(|rest| rest.split_once("] "))
+                            .is_some_and(|(name, path)| !name.is_empty() && !path.is_empty())
+                    }
+                });
+                if matched && markers.next().is_none() {
+                    return true;
+                }
+            }
+        }
+        match (self, canonical) {
+            (Self::SystemMessage(old), Self::SystemMessage(new)) if strip_runtime_enrichment => {
+                old == new
+            }
+            (Self::SystemMessage(_) | Self::AgentThought(_), _) => false,
+            (Self::UserMessage { text: old, .. }, Self::UserMessage { text: new, .. }) => {
+                if strip_runtime_enrichment {
+                    old.as_deref().map(strip_refresh_enrichment_prefix)
+                        == new.as_deref().map(strip_refresh_enrichment_prefix)
+                } else {
+                    old == new
+                }
+            }
+            (Self::AgentMessageContinuation(old), Self::AgentMessage(new)) => {
+                old.as_str() == new.as_ref()
+            }
+            _ => self == canonical,
+        }
+    }
+
+    fn refresh_identity(&self, strip_runtime_enrichment: bool) -> Option<Self> {
+        match self {
+            // Only ACP history can supply durable system notices to match.
+            Self::SystemMessage(_) if strip_runtime_enrichment => Some(self.clone()),
+            Self::SystemMessage(_) | Self::AgentThought(_) => None,
+            Self::UserMessage { text, .. } => Some(Self::UserMessage {
+                text: text.as_deref().map(|text| {
+                    Arc::from(if strip_runtime_enrichment {
+                        strip_refresh_enrichment_prefix(text)
+                    } else {
+                        text
+                    })
+                }),
+                attachments: Vec::new(),
+            }),
+            Self::AgentMessageContinuation(text) => {
+                Some(Self::AgentMessage(Arc::from(text.as_str())))
+            }
+            _ => Some(self.clone()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -10406,12 +10941,44 @@ enum CopyFeedbackTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CopyFeedback {
     target: CopyFeedbackTarget,
+    outcome: crate::clipboard::CopyOutcome,
     shown_at: Instant,
+}
+
+#[derive(Debug, Default)]
+enum GoalJoinState {
+    #[default]
+    Inactive,
+    Joined {
+        presentation_from: Option<usize>,
+    },
+    // A tool inside one provider response can have committed a fragment.
+    // Keep that visible fragment and the remainder instead of repeating it.
+    TextCommitted,
+}
+
+impl GoalJoinState {
+    fn for_resume(pane_kind: PaneKind) -> Self {
+        match pane_kind {
+            PaneKind::Chat => Self::Joined {
+                presentation_from: None,
+            },
+            PaneKind::Acp => Self::Inactive,
+        }
+    }
+
+    fn record_text_commit(&mut self) {
+        if matches!(self, Self::Joined { .. }) {
+            *self = Self::TextCommitted;
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct ChatState {
     pub session_id: String,
+    resync_incarnation: Arc<()>,
+    installed_reply_occurrences: HashSet<String>,
     pub agent_alias: String,
     /// Durable projected conversation-entry count, not visible bubbles.
     pub message_count: usize,
@@ -10467,6 +11034,8 @@ pub struct ChatState {
     /// Used by `commit_turn` to decide whether `full_text` is a fallback
     /// (no streaming happened) or a duplicate (streaming already committed).
     turn_had_streaming_text: bool,
+    /// The first Goal turn after reattaching can already be in progress.
+    goal_join_state: GoalJoinState,
     /// Agent-message entry committed by prompt-response fallback while its
     /// terminal notification may still be in flight. Continuation chunks for
     /// the same local generation extend this entry instead of creating a
@@ -10492,6 +11061,7 @@ pub struct ChatState {
     /// reload finishes (success or failure) and when a fresh `Reattach` or
     /// `Cancel` resync supersedes it.
     lag_reattach: Option<LagReattach>,
+    reattach_journal: Option<ReattachJournal>,
     show_thoughts: bool,
     /// Browse mode cursor (most-recently moved position).
     browse_cursor: Option<usize>,
@@ -10533,7 +11103,7 @@ pub struct ChatState {
     context_copy_regions: Vec<CopyHitRegion>,
     /// Active transcript or queue context menu.
     context_menu: Option<ChatContextMenu>,
-    /// Temporary `[Copied]` overlay for copy labels.
+    /// Temporary overlay for the actual clipboard delivery outcome.
     copy_feedback: Option<CopyFeedback>,
     /// Clickable provider/model title spans from the last draw.
     title_hit_rects: Vec<TitleHitRect>,
@@ -10606,6 +11176,8 @@ impl ChatState {
     ) -> Self {
         Self {
             session_id,
+            resync_incarnation: Arc::new(()),
+            installed_reply_occurrences: HashSet::new(),
             agent_alias,
             message_count: 0,
             session_name: None,
@@ -10629,11 +11201,13 @@ impl ChatState {
             turn_generation: 0,
             optimistic_user_message: None,
             turn_had_streaming_text: false,
+            goal_join_state: GoalJoinState::Inactive,
             prompt_settled_stream_entry: None,
             turn_had_tool_calls: false,
             turn_status: TurnStatus::Idle,
             turn_started_at: Instant::now(),
             lag_reattach: None,
+            reattach_journal: None,
             show_thoughts: true,
             browse_cursor: None,
             browse_anchor: None,
@@ -10764,8 +11338,15 @@ impl ChatState {
             .context_menu
             .take()
             .filter(|menu| matches!(menu.target, ChatContextMenuTarget::Queue(_)));
+        // Copy has already cleared its selection. A redraw may only be moving
+        // the viewport for the new info notice; validate feedback against the
+        // next snapshot rather than discarding it before that comparison.
+        let feedback = self
+            .copy_feedback
+            .filter(|_| self.transcript_selection.is_none());
         self.clear_transcript_selection();
         self.context_menu = queue_menu;
+        self.copy_feedback = feedback;
     }
 
     fn begin_transcript_drag(&mut self, column: u16, row: u16) -> bool {
@@ -10949,7 +11530,40 @@ impl ChatState {
             .as_ref()
             .is_some_and(|current| current != &snapshot)
         {
+            let feedback = self.copy_feedback.and_then(|mut feedback| {
+                let current = self.transcript_snapshot.as_ref()?;
+                // Compare transcript-global rows, not their screen positions.
+                // Width or content changes invalidate the original copy target.
+                if current.area.width != snapshot.area.width
+                    || current.total_rows != snapshot.total_rows
+                    || !current
+                        .cells
+                        .keys()
+                        .any(|row| snapshot.cells.contains_key(row))
+                    || current.cells.iter().any(|(row, cells)| {
+                        snapshot.cells.get(row).is_some_and(|next| next != cells)
+                    })
+                {
+                    return None;
+                }
+                if let CopyFeedbackTarget::Overlay(mut rect) = feedback.target {
+                    let x =
+                        i32::from(rect.x) + i32::from(snapshot.area.x) - i32::from(current.area.x);
+                    let y = i32::from(rect.y) + i32::from(snapshot.area.y)
+                        - i32::from(current.area.y)
+                        + i32::from(current.scroll)
+                        - i32::from(snapshot.scroll);
+                    rect.x = u16::try_from(x).ok()?;
+                    rect.y = u16::try_from(y).ok()?;
+                    if rect.intersection(snapshot.area) != rect {
+                        return None;
+                    }
+                    feedback.target = CopyFeedbackTarget::Overlay(rect);
+                }
+                Some(feedback)
+            });
             self.clear_transcript_selection_for_render_change();
+            self.copy_feedback = feedback;
         }
         self.transcript_snapshot = Some(snapshot);
     }
@@ -11081,24 +11695,43 @@ impl ChatState {
                     .as_ref()?
                     .selection_anchor_rect(self.transcript_selection?)
             });
-        if !self.copy_text_and_clear_selection(&text) {
-            return false;
-        }
-        if let Some(anchor) = feedback_anchor {
-            self.set_overlay_copy_feedback(anchor);
-        }
-        true
-    }
-
-    fn copy_text_and_clear_selection(&mut self, text: &str) -> bool {
         if text.is_empty() {
             return false;
         }
-        crate::mouse::copy_osc52(text);
+        if let Some(outcome) = self.copy_text_and_clear_selection(&text)
+            && let Some(anchor) = feedback_anchor
+        {
+            self.set_overlay_copy_feedback(anchor, outcome);
+        }
+        // A failed copy still owns the key and leaves the selection available.
+        true
+    }
+
+    fn copy_text(&mut self, text: &str) -> Option<crate::clipboard::CopyOutcome> {
+        if text.is_empty() {
+            return None;
+        }
+        self.copy_feedback = None;
+        match crate::clipboard::copy_text(text) {
+            Ok(outcome) => {
+                self.set_info_notice(outcome.notice());
+                Some(outcome)
+            }
+            Err(error) => {
+                self.set_info_notice(crate::clipboard::copy_failure_notice(&error));
+                None
+            }
+        }
+    }
+
+    fn copy_text_and_clear_selection(
+        &mut self,
+        text: &str,
+    ) -> Option<crate::clipboard::CopyOutcome> {
+        let outcome = self.copy_text(text)?;
         self.clear_mouse_highlight();
         self.clear_browse_selection();
-        self.set_info_notice(crate::i18n::t("zc-chat-copied-clipboard"));
-        true
+        Some(outcome)
     }
 
     fn current_selection_text(&self) -> String {
@@ -12148,8 +12781,17 @@ impl ChatState {
     fn flush_streaming_text(&mut self) -> bool {
         let text = std::mem::take(&mut self.streaming_text);
         if !text.is_empty() {
-            self.entries
-                .push(ChatEntry::AgentMessage(Arc::<str>::from(text)));
+            let text: Arc<str> = text.into();
+            if let Some(journal) = self.reattach_journal.as_mut()
+                && !journal.stream.is_empty()
+                && journal.captured.is_none()
+            {
+                journal
+                    .flushed
+                    .push_back((Arc::clone(&text), std::mem::take(&mut journal.stream)));
+            }
+            self.entries.push(ChatEntry::AgentMessage(text));
+            self.goal_join_state.record_text_commit();
             self.mark_dirty_append();
             true
         } else {
@@ -12187,7 +12829,40 @@ impl ChatState {
         }
     }
 
-    pub fn apply_update(&mut self, update: SessionUpdate) {
+    fn reply_already_installed(&self, params: &serde_json::Value) -> bool {
+        params
+            .get("reply_occurrence")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| self.installed_reply_occurrences.contains(id))
+    }
+
+    fn apply_notification_update(
+        &mut self,
+        update: SessionUpdate,
+        params: &serde_json::Value,
+        may_suppress: bool,
+    ) {
+        let represented = may_suppress && self.reply_already_installed(params);
+        self.apply_update_with_reply_membership(
+            update,
+            represented,
+            params
+                .get("reply_occurrence")
+                .and_then(serde_json::Value::as_str),
+        );
+    }
+
+    #[cfg(test)]
+    fn apply_update(&mut self, update: SessionUpdate) {
+        self.apply_update_with_reply_membership(update, false, None);
+    }
+
+    fn apply_update_with_reply_membership(
+        &mut self,
+        update: SessionUpdate,
+        represented: bool,
+        occurrence: Option<&str>,
+    ) {
         // Ignore notifications that belong to a different session.
         let update_sid = match &update {
             SessionUpdate::AgentMessageChunk { session_id, .. }
@@ -12206,7 +12881,14 @@ impl ChatState {
         }
 
         match update {
-            SessionUpdate::AgentMessageChunk { text, .. } => {
+            SessionUpdate::AgentMessageChunk {
+                text,
+                presentation_only,
+                ..
+            } => {
+                if represented && !presentation_only {
+                    return;
+                }
                 self.invalidate_url_interactions();
                 if !self.turn_in_flight && self.append_to_prompt_settled_stream(&text) {
                     return;
@@ -12216,7 +12898,16 @@ impl ChatState {
                 if self.streaming_text.is_empty() {
                     self.flush_streaming_thought();
                 }
+                if presentation_only
+                    && let GoalJoinState::Joined { presentation_from } = &mut self.goal_join_state
+                {
+                    presentation_from.get_or_insert(self.streaming_text.len());
+                }
                 self.streaming_text.push_str(&text);
+                if !presentation_only && let Some(journal) = &mut self.reattach_journal {
+                    let end = self.streaming_text.len();
+                    journal.mark(end - text.len()..end, occurrence);
+                }
                 // Guard: don't mutate turn_status after commit_turn has already
                 // set us back to Idle. Late-arriving notifications (broadcast
                 // channel lag) can otherwise flip the input bar back to the
@@ -12487,11 +13178,14 @@ impl ChatState {
                 ..
             } => {
                 if goal_owned {
-                    self.finish_goal_output(if outcome == TurnEndOutcome::Completed {
-                        &content
-                    } else {
-                        ""
-                    });
+                    self.finish_goal_output(
+                        if outcome == TurnEndOutcome::Completed && !represented {
+                            &content
+                        } else {
+                            ""
+                        },
+                        occurrence,
+                    );
                     if outcome != TurnEndOutcome::Completed {
                         self.present_turn_error(&content);
                     }
@@ -12518,7 +13212,12 @@ impl ChatState {
                 match outcome {
                     TurnEndOutcome::Completed => {
                         self.last_error = None;
-                        self.commit_turn(content, true);
+                        self.commit_turn_with_reply_membership(
+                            content,
+                            true,
+                            represented,
+                            occurrence,
+                        );
                     }
                     TurnEndOutcome::Cancelled | TurnEndOutcome::Failed => {
                         if outcome == TurnEndOutcome::Failed {
@@ -12549,19 +13248,73 @@ impl ChatState {
     // Goal and ordinary parent streams are ordered by the session permit.
     // Finishing the Goal's presentation cannot settle an ordinary prompt
     // that the UI has submitted but the daemon has not yet admitted.
-    fn finish_goal_output(&mut self, fallback: &str) {
+    fn finish_goal_output(&mut self, fallback: &str, occurrence: Option<&str>) {
+        if let GoalJoinState::Joined { presentation_from } =
+            std::mem::take(&mut self.goal_join_state)
+            && !fallback.is_empty()
+        {
+            let tail = presentation_from.map_or(Some(""), |start| self.streaming_text.get(start..));
+            debug_assert!(
+                tail.is_some(),
+                "Goal presentation offset must bound the current text"
+            );
+            if let Some(tail) = tail {
+                if !self.streaming_text.is_empty() {
+                    if let Some(journal) = self.reattach_journal.as_mut() {
+                        // The replacement supplies all answer bytes; the remaining
+                        // presentation-only tail must never inherit their identity.
+                        journal.stream.clear();
+                        journal.mark(0..fallback.len(), occurrence);
+                    }
+                    if tail.is_empty() {
+                        fallback.clone_into(&mut self.streaming_text);
+                    } else {
+                        let mut recovered = String::with_capacity(fallback.len() + tail.len());
+                        recovered.push_str(fallback);
+                        recovered.push_str(tail);
+                        self.streaming_text = recovered;
+                    }
+                }
+                self.turn_had_streaming_text = false;
+            }
+        }
         let streamed = self.flush_streaming_text() || self.turn_had_streaming_text;
         self.flush_streaming_thought();
         if !streamed && !fallback.is_empty() {
-            self.entries
-                .push(ChatEntry::AgentMessage(Arc::<str>::from(fallback)));
-            self.mark_dirty_append();
+            self.push_reply_fallback(fallback.into(), occurrence);
         }
         self.turn_had_streaming_text = false;
         self.turn_had_tool_calls = false;
     }
 
     pub fn commit_turn(&mut self, full_text: String, clean: bool) {
+        self.commit_turn_with_reply_membership(full_text, clean, false, None);
+    }
+
+    fn push_reply_fallback(&mut self, text: Arc<str>, occurrence: Option<&str>) {
+        if let Some(journal) = self.reattach_journal.as_mut()
+            && journal.captured.is_none()
+            && let Some(id) = occurrence.filter(|id| !id.is_empty())
+        {
+            journal.flushed.push_back((
+                Arc::clone(&text),
+                vec![ReplySpan {
+                    bytes: 0..text.len(),
+                    occurrence: id.to_owned(),
+                }],
+            ));
+        }
+        self.entries.push(ChatEntry::AgentMessage(text));
+        self.mark_dirty_append();
+    }
+
+    fn commit_turn_with_reply_membership(
+        &mut self,
+        full_text: String,
+        clean: bool,
+        represented: bool,
+        occurrence: Option<&str>,
+    ) {
         self.freeze_prompt_settled_stream();
         if self.flush_streaming_text() {
             self.turn_had_streaming_text = true;
@@ -12570,11 +13323,10 @@ impl ChatState {
         // If no streaming text was accumulated during this turn, use the
         // daemon-provided final text as a fallback so the turn is never
         // invisible to the user.
-        if !self.turn_had_streaming_text && !full_text.is_empty() {
-            self.entries
-                .push(ChatEntry::AgentMessage(Arc::<str>::from(full_text)));
-            self.mark_dirty_append();
-        } else if clean
+        if !represented && !self.turn_had_streaming_text && !full_text.is_empty() {
+            self.push_reply_fallback(full_text.into(), occurrence);
+        } else if !represented
+            && clean
             && !self.turn_had_streaming_text
             && !self.turn_had_tool_calls
             && full_text.is_empty()
@@ -12603,6 +13355,7 @@ impl ChatState {
             self.turn_had_streaming_text = true;
             let entry_index = self.entries.len();
             self.entries.push(ChatEntry::AgentMessageContinuation(text));
+            self.goal_join_state.record_text_commit();
             self.prompt_settled_stream_entry = Some((self.turn_generation, entry_index));
             self.mark_dirty_append();
         }
@@ -12683,6 +13436,7 @@ impl ChatState {
 
     pub fn push_user_message(&mut self, text: Option<String>, attachments: Vec<String>) {
         self.freeze_prompt_settled_stream();
+        self.reattach_journal = None;
         // A new prompt supersedes the previous failure: the red dot clears
         // until the daemon reports otherwise.
         self.last_error = None;
@@ -12899,15 +13653,20 @@ impl ChatState {
         }
     }
 
-    fn set_overlay_copy_feedback(&mut self, anchor: Rect) {
-        if let Some(rect) = centered_copy_feedback_rect(&message_copied_label(), anchor) {
-            self.set_copy_feedback(CopyFeedbackTarget::Overlay(rect));
+    fn set_overlay_copy_feedback(&mut self, anchor: Rect, outcome: crate::clipboard::CopyOutcome) {
+        if let Some(rect) = centered_copy_feedback_rect(&outcome.label(), anchor) {
+            self.set_copy_feedback(CopyFeedbackTarget::Overlay(rect), outcome);
         }
     }
 
-    fn set_copy_feedback(&mut self, target: CopyFeedbackTarget) {
+    fn set_copy_feedback(
+        &mut self,
+        target: CopyFeedbackTarget,
+        outcome: crate::clipboard::CopyOutcome,
+    ) {
         self.copy_feedback = Some(CopyFeedback {
             target,
+            outcome,
             shown_at: Instant::now(),
         });
     }
@@ -13089,6 +13848,17 @@ impl ChatState {
     /// Cancel-mode resync: the cancel is already on its way, so abandon the
     /// displayed turn immediately and announce the reload.
     fn prepare_for_notification_resync(&mut self) {
+        // Cancel abandons the live buffers now. Keep their displayed values
+        // in the journal's window until the replace, including any subsequent
+        // withdrawal notices from cancelling outstanding elicitations.
+        if self
+            .reattach_journal
+            .as_ref()
+            .is_some_and(|journal| journal.captured.is_none())
+        {
+            self.flush_streaming_text();
+            self.flush_streaming_thought();
+        }
         self.reset_turn_for_resync_reload();
         // A fresh cancel supersedes any reload a kept turn still owed; the
         // new snapshot decides the outcome instead.
@@ -13125,6 +13895,9 @@ impl ChatState {
         // timeout. Withdraw it so it is answered.
         self.withdraw_pending_elicitation(true);
         self.streaming_text.clear();
+        if let GoalJoinState::Joined { presentation_from } = &mut self.goal_join_state {
+            *presentation_from = None;
+        }
         self.streaming_thought.clear();
         self.turn_in_flight = false;
         self.optimistic_user_message = None;
@@ -13146,15 +13919,20 @@ impl ChatState {
     /// Entries the pane missed are reconciled by the terminal follow-up
     /// reload (`lag_reattach`). Append-only: caches and the reading
     /// position survive.
-    fn reattach_to_running_turn(&mut self) {
+    fn reattach_to_running_turn(&mut self, native_chat: bool) {
         if self.flush_streaming_text() {
             self.turn_had_streaming_text = true;
         }
         self.flush_streaming_thought();
+        let boundary: Arc<str> = crate::i18n::t("zc-chat-resynced-turn-running").into();
         self.entries
-            .push(ChatEntry::SystemMessage(Arc::<str>::from(crate::i18n::t(
-                "zc-chat-resynced-turn-running",
-            ))));
+            .push(ChatEntry::SystemMessage(boundary.clone()));
+        if native_chat {
+            self.reattach_journal
+                .get_or_insert_with(Default::default)
+                .notices
+                .push(boundary);
+        }
         self.info_message = None;
         self.lag_reattach = Some(LagReattach {
             generation: self.turn_generation,
@@ -13162,6 +13940,14 @@ impl ChatState {
             prompt_error: None,
         });
         self.mark_dirty_append();
+    }
+
+    /// Carry rendered values, not notifications: replaying a tool event
+    /// here could execute its lifecycle twice.
+    fn capture_reattached_presentation(&mut self) {
+        if let Some(journal) = &mut self.reattach_journal {
+            journal.capture(&self.entries, &self.streaming_text, &self.streaming_thought);
+        }
     }
 
     /// The pane's own re-attached turn ended (`lag_reattach` is set for its
@@ -13173,14 +13959,15 @@ impl ChatState {
     /// otherwise be lost from the transcript view. A completed frame
     /// carries nothing — the reload transcript is the whole story for a
     /// clean turn.
-    fn intercept_terminal_frame_for_reload(&mut self, update: SessionUpdate) {
+    fn intercept_terminal_frame_for_reload(&mut self, update: SessionUpdate, represented: bool) {
+        self.capture_reattached_presentation();
         let terminal = match &update {
             SessionUpdate::TurnComplete {
                 outcome, content, ..
             } => Some((*outcome, content.clone())),
             _ => None,
         };
-        self.apply_update(update);
+        self.apply_update_with_reply_membership(update, represented, None);
         if let Some((outcome, content)) = terminal
             && outcome != crate::client::TurnEndOutcome::Completed
             && let Some(lag) = self.lag_reattach.as_mut()
@@ -13214,6 +14001,25 @@ impl ChatState {
         self.first_message = None;
         self.transcript_layout.reset();
         self.clear_transcript_selection();
+        // Chat history projects these assistant rows directly; tools and
+        // unknown/non-display rows do not establish reply membership.
+        self.installed_reply_occurrences = if strip_runtime_enrichment {
+            HashSet::new()
+        } else {
+            messages
+                .iter()
+                .filter(|row| {
+                    row.role() == crate::client::MessageRole::Assistant
+                        && row.kind == crate::client::MessageEntryKind::Message
+                        && !row.content.is_empty()
+                })
+                // A malformed peer may repeat an empty marker on the live
+                // frame. It proves no more than a missing marker.
+                .filter_map(|row| row.reply_occurrence.as_ref())
+                .filter(|id| !id.is_empty())
+                .cloned()
+                .collect()
+        };
         self.load_history(messages, strip_runtime_enrichment);
         let notice_text = match notice {
             ResyncNotice::TurnFinished => crate::i18n::t("zc-chat-resynced-turn-finished"),
@@ -13221,6 +14027,9 @@ impl ChatState {
         };
         self.entries
             .push(ChatEntry::SystemMessage(Arc::<str>::from(notice_text)));
+        if let Some(journal) = self.reattach_journal.take() {
+            journal.restore(&mut self.entries, &self.installed_reply_occurrences);
+        }
         self.info_message = None;
         // The reload clears the connection-class errors: a stale
         // `ResyncFailed` from this very resync must not stick once the
@@ -13263,7 +14072,289 @@ impl ChatState {
         self.mark_dirty_full();
     }
 
-    fn load_history(&mut self, messages: Vec<crate::client::MessageEntry>, acp_history: bool) {
+    fn load_history(
+        &mut self,
+        messages: Vec<crate::client::MessageEntry>,
+        strip_runtime_enrichment: bool,
+    ) {
+        let mut entries = std::mem::take(&mut self.entries);
+        Self::append_history(&mut entries, messages, strip_runtime_enrichment);
+        self.seed_first_message(&entries, strip_runtime_enrichment);
+        self.entries = entries;
+        self.mark_dirty_full();
+    }
+
+    fn refresh_is_busy(&self) -> bool {
+        self.turn_in_flight
+            || self.pending_approval.is_some()
+            || self.pending_elicitation.is_some()
+            || !self.streaming_text.is_empty()
+            || !self.streaming_thought.is_empty()
+            || self.last_error == Some(SessionError::ResyncFailed)
+    }
+
+    /// Replace only transcript-derived state. Entry identities are ordered,
+    /// because identical messages in different turns are legitimate.
+    fn refresh_history(
+        &mut self,
+        messages: Vec<crate::client::MessageEntry>,
+        strip_runtime_enrichment: bool,
+    ) -> Result<(), String> {
+        let anchor_error = || crate::i18n::t("zc-chat-refresh-anchor");
+        let mut entries = Self::history_entries(messages, strip_runtime_enrichment);
+        let append_only = entries.len() >= self.entries.len()
+            && self
+                .entries
+                .iter()
+                .zip(&entries)
+                .all(|(old, new)| old.refresh_matches(new, strip_runtime_enrichment));
+        let mut mapped = vec![None; self.entries.len()];
+        if append_only {
+            for (index, old) in self.entries.iter().enumerate() {
+                mapped[index] = Some(index);
+                if matches!(old, ChatEntry::UserMessage { .. }) {
+                    entries[index] = old.clone();
+                }
+            }
+        } else {
+            let mut by_identity: HashMap<ChatEntry, VecDeque<usize>> = HashMap::new();
+            for (index, entry) in entries.iter().enumerate() {
+                if let Some(identity) = entry.refresh_identity(strip_runtime_enrichment) {
+                    by_identity.entry(identity).or_default().push_back(index);
+                }
+            }
+            let mut next = 0;
+            for (old_index, old) in self.entries.iter().enumerate() {
+                let Some(identity) = old.refresh_identity(strip_runtime_enrichment) else {
+                    continue;
+                };
+                let exact = by_identity.get_mut(&identity).and_then(|indices| {
+                    while indices.front().is_some_and(|index| *index < next) {
+                        indices.pop_front();
+                    }
+                    indices.front().copied()
+                });
+                let attachment_match = if matches!(old, ChatEntry::UserMessage { attachments, .. } if !attachments.is_empty())
+                {
+                    entries[next..]
+                        .iter()
+                        .position(|entry| old.refresh_matches(entry, strip_runtime_enrichment))
+                        .map(|index| next + index)
+                } else {
+                    None
+                };
+                if let Some(index) = exact.into_iter().chain(attachment_match).min() {
+                    mapped[old_index] = Some(index);
+                    next = index + 1;
+                    // Keep the already-rendered form of this unchanged user row.
+                    if matches!(old, ChatEntry::UserMessage { .. }) {
+                        entries[index] = old.clone();
+                    }
+                }
+            }
+        }
+        let map_index = |index: usize| {
+            mapped
+                .get(index)
+                .copied()
+                .flatten()
+                .ok_or_else(anchor_error)
+        };
+        let cursor = self.browse_cursor.map(map_index).transpose()?;
+        let browse_anchor = self.browse_anchor.map(map_index).transpose()?;
+        let validate_range = |a: usize, h: usize| -> Result<(), String> {
+            let lo = a.min(h);
+            let first = map_index(lo)?;
+            for index in lo..=a.max(h) {
+                if map_index(index)? != first + index - lo {
+                    return Err(anchor_error());
+                }
+            }
+            Ok(())
+        };
+        if let Some((lo, hi)) = self.browse_range() {
+            validate_range(lo, hi)?;
+        }
+        let browse_multi = self
+            .browse_multi
+            .iter()
+            .copied()
+            .map(map_index)
+            .collect::<Result<_, _>>()?;
+        let mouse_down_entry = self.mouse_down_entry.map(map_index).transpose()?;
+        let row_anchor = |row: u16| {
+            self.transcript_layout
+                .view()
+                .cached_screen_ranges
+                .iter()
+                .find(|(_, lo, hi, _)| *lo <= row && row < *hi)
+                .map(|(index, lo, _, _)| (*index, row.saturating_sub(*lo)))
+        };
+        let scroll_anchor = if self.pinned_to_bottom {
+            None
+        } else {
+            row_anchor(self.scroll_offset)
+                .map(|(index, row)| map_index(index).map(|i| (i, row)))
+                .transpose()?
+        };
+        let selection_anchors = self
+            .transcript_selection
+            .map(|selection| -> Result<_, String> {
+                let (a, a_row) = row_anchor(selection.anchor.row).ok_or_else(anchor_error)?;
+                let (h, h_row) = row_anchor(selection.head.row).ok_or_else(anchor_error)?;
+                // Do not silently select different text when a middle row changed.
+                validate_range(a, h)?;
+                Ok((map_index(a)?, a_row, map_index(h)?, h_row))
+            })
+            .transpose()?;
+        let natural_start = entries.len().saturating_sub(MAX_RENDERED_ENTRIES);
+        let mut start =
+            if self.pinned_to_bottom || self.transcript_layout.view().cached_render_width == 0 {
+                natural_start
+            } else {
+                mapped
+                    .get(self.transcript_layout.view().cached_render_start)
+                    .copied()
+                    .flatten()
+                    .or(scroll_anchor.map(|(index, _)| index))
+                    .unwrap_or(0)
+                    .min(natural_start)
+            };
+        if let Some(cursor) = cursor {
+            if cursor < start {
+                start = cursor;
+            } else if cursor >= start.saturating_add(MAX_RENDERED_ENTRIES) {
+                start = cursor
+                    .saturating_add(1)
+                    .saturating_sub(MAX_RENDERED_ENTRIES);
+            }
+        }
+        start = start.min(natural_start);
+        let end = start
+            .saturating_add(MAX_RENDERED_ENTRIES)
+            .min(entries.len());
+        if selection_anchors
+            .is_some_and(|(a, _, h, _)| a < start || h < start || a >= end || h >= end)
+            || scroll_anchor.is_some_and(|(index, _)| index < start || index >= end)
+        {
+            return Err(anchor_error());
+        }
+
+        // All fallible anchor checks precede the replacement.
+        let old_ranges = self.transcript_layout.view().cached_screen_ranges.clone();
+        let retain_prefix_cache =
+            append_only && start == self.transcript_layout.view().cached_render_start;
+        self.entries = entries;
+        self.installed_reply_occurrences.clear();
+        self.first_message = None;
+        let entries = std::mem::take(&mut self.entries);
+        self.seed_first_message(&entries, strip_runtime_enrichment);
+        self.entries = entries;
+        self.browse_cursor = cursor;
+        self.browse_anchor = browse_anchor;
+        self.browse_multi = browse_multi;
+        self.mouse_down_entry = mouse_down_entry;
+        if start != self.transcript_layout.view().cached_render_start {
+            self.transcript_layout.set_render_start(start);
+        }
+        self.prompt_settled_stream_entry = None;
+        self.context_menu = self
+            .context_menu
+            .take()
+            .filter(|menu| matches!(menu.target, ChatContextMenuTarget::Queue(_)));
+        self.copy_feedback = None;
+        self.entry_rects.clear();
+        self.tool_header_rects.clear();
+        self.tool_footer_rects.clear();
+        self.copy_hit_regions.clear();
+        self.context_copy_regions.clear();
+        if retain_prefix_cache {
+            self.mark_dirty_append();
+        } else {
+            self.mark_dirty_full();
+        }
+        if self.transcript_layout.view().cached_render_width != 0 {
+            self.rebuild_lines(self.transcript_layout.view().cached_render_width);
+            self.last_total_rows = self.transcript_layout.view().cached_total_rows;
+            let ranges = &self.transcript_layout.view().cached_screen_ranges;
+            let new_row = |index: usize, intra: u16| {
+                ranges
+                    .binary_search_by_key(&index, |(i, _, _, _)| *i)
+                    .ok()
+                    .map(|position| &ranges[position])
+                    .map(|(_, lo, _, _)| lo.saturating_add(intra))
+            };
+            if let Some((index, intra)) = scroll_anchor {
+                self.scroll_offset = new_row(index, intra).unwrap_or(self.scroll_offset);
+            }
+            if let (Some(selection), Some((a, a_row, h, h_row))) =
+                (&mut self.transcript_selection, selection_anchors)
+                && let (Some(anchor), Some(head)) = (new_row(a, a_row), new_row(h, h_row))
+            {
+                selection.anchor.row = anchor;
+                selection.head.row = head;
+            }
+            if let Some(snapshot) = self.transcript_snapshot.as_mut() {
+                let remap_row = |row: u16| {
+                    let position = old_ranges.partition_point(|(_, _, hi, _)| *hi <= row);
+                    let (index, lo, hi, _) = old_ranges.get(position)?;
+                    if row < *lo || row >= *hi {
+                        return None;
+                    }
+                    new_row(
+                        mapped.get(*index).copied().flatten()?,
+                        row.saturating_sub(*lo),
+                    )
+                };
+                snapshot.cells = std::mem::take(&mut snapshot.cells)
+                    .into_iter()
+                    .filter_map(|(row, cells)| Some((remap_row(row)?, cells)))
+                    .collect();
+                snapshot.row_breaks = std::mem::take(&mut snapshot.row_breaks)
+                    .into_iter()
+                    .filter_map(|(row, kind)| Some((remap_row(row)?, kind)))
+                    .collect();
+                snapshot.total_rows = self.transcript_layout.view().cached_total_rows;
+                snapshot.scroll = self.scroll_offset;
+            }
+        }
+        Ok(())
+    }
+
+    fn seed_first_message(&mut self, entries: &[ChatEntry], strip_runtime_enrichment: bool) {
+        if self.first_message.is_some() {
+            return;
+        }
+        self.first_message = entries.iter().find_map(|entry| {
+            let ChatEntry::UserMessage {
+                text: Some(text), ..
+            } = entry
+            else {
+                return None;
+            };
+            let display = if strip_runtime_enrichment {
+                strip_enrichment_prefix(text)
+            } else {
+                text.as_ref()
+            };
+            (!display.trim().is_empty()).then(|| display.to_string())
+        });
+    }
+
+    fn history_entries(
+        messages: Vec<crate::client::MessageEntry>,
+        acp_history: bool,
+    ) -> Vec<ChatEntry> {
+        let mut entries = Vec::new();
+        Self::append_history(&mut entries, messages, acp_history);
+        entries
+    }
+
+    fn append_history(
+        entries: &mut Vec<ChatEntry>,
+        messages: Vec<crate::client::MessageEntry>,
+        acp_history: bool,
+    ) {
         for m in messages {
             match m.kind {
                 crate::client::MessageEntryKind::ToolCall => {
@@ -13272,7 +14363,7 @@ impl ChatState {
                         .as_ref()
                         .and_then(|value| serde_json::to_string(value).ok())
                         .unwrap_or_else(|| "null".to_string());
-                    self.entries.push(ChatEntry::Tool {
+                    entries.push(ChatEntry::Tool {
                         tool_call_id: Arc::<str>::from(m.tool_call_id.unwrap_or_default()),
                         name: Arc::<str>::from(
                             m.tool_name.unwrap_or_else(|| "unknown".to_string()),
@@ -13286,7 +14377,7 @@ impl ChatState {
                     let tool_call_id = m.tool_call_id.unwrap_or_default();
                     let output = bounded_tool_output(m.tool_output.unwrap_or(m.content));
                     if let Some(ChatEntry::Tool { result, .. }) =
-                        self.entries.iter_mut().rev().find(|entry| {
+                        entries.iter_mut().rev().find(|entry| {
                             matches!(
                                 entry,
                                 ChatEntry::Tool {
@@ -13299,7 +14390,7 @@ impl ChatState {
                     {
                         *result = Some(Arc::<str>::from(output));
                     } else {
-                        self.entries.push(ChatEntry::Tool {
+                        entries.push(ChatEntry::Tool {
                             tool_call_id: Arc::<str>::from(tool_call_id),
                             name: Arc::<str>::from(
                                 m.tool_name.unwrap_or_else(|| "unknown".to_string()),
@@ -13315,34 +14406,23 @@ impl ChatState {
             }
             match m.role() {
                 crate::client::MessageRole::User => {
-                    let display = if acp_history {
-                        strip_enrichment_prefix(&m.content)
-                    } else {
-                        &m.content
-                    };
-                    if self.first_message.is_none() && !display.trim().is_empty() {
-                        self.first_message = Some(display.to_string());
-                    }
-                    self.entries.push(ChatEntry::UserMessage {
+                    entries.push(ChatEntry::UserMessage {
                         text: Some(Arc::<str>::from(m.content)),
                         attachments: vec![],
                     });
                 }
                 crate::client::MessageRole::Assistant => {
-                    self.entries
-                        .push(ChatEntry::AgentMessage(Arc::<str>::from(m.content)));
+                    entries.push(ChatEntry::AgentMessage(Arc::<str>::from(m.content)));
                 }
                 crate::client::MessageRole::System if acp_history => {
                     // ACP history excludes real system prompts in the store.
                     // Its system rows are persisted recovery notices, not
                     // provider instructions. Ordinary Chat has no such contract.
-                    self.entries
-                        .push(ChatEntry::SystemMessage(Arc::<str>::from(m.content)));
+                    entries.push(ChatEntry::SystemMessage(Arc::<str>::from(m.content)));
                 }
                 crate::client::MessageRole::System | crate::client::MessageRole::Other => {}
             }
         }
-        self.mark_dirty_full();
     }
     /// Reset conversational state for a new or switched session.
     /// Re-materialize this pane's state for a newly-entered session.
@@ -13357,6 +14437,9 @@ impl ChatState {
         todo_settings: crate::todo_tracker::TodoTrackerSettings,
     ) {
         self.session_id = session_id;
+        self.resync_incarnation = Arc::new(());
+        self.reattach_journal = None;
+        self.installed_reply_occurrences.clear();
         self.session_name = name;
         self.model_provider_ref = None;
         self.model = None;
@@ -13365,6 +14448,8 @@ impl ChatState {
         self.entries.clear();
         self.streaming_text.clear();
         self.streaming_thought.clear();
+        // Reusing this pane for a different session is not a reconnect.
+        self.goal_join_state = GoalJoinState::Inactive;
         self.transcript_layout.reset();
         self.entry_rects.clear();
         self.tool_header_rects.clear();
@@ -13436,6 +14521,20 @@ fn strip_enrichment_prefix(content: &str) -> &str {
         return content;
     };
     rest[bracket_end + 1..].trim_start()
+}
+
+/// Strip the runtime envelope without discarding authored whitespace.
+fn strip_refresh_enrichment_prefix(content: &str) -> &str {
+    let Some(rest) = content.strip_prefix("[CURRENT DATE & TIME:") else {
+        return content;
+    };
+    let Some(bracket_end) = rest.find(']') else {
+        return content;
+    };
+    // The runtime inserts exactly two newlines. Authored whitespace is identity.
+    rest[bracket_end + 1..]
+        .strip_prefix("\n\n")
+        .unwrap_or(content)
 }
 
 /// Body-only clipboard text.
@@ -14274,6 +15373,7 @@ mod tests {
             SessionUpdate::AgentMessageChunk {
                 session_id: "sess-1".to_string(),
                 text: "/private".to_string(),
+                presentation_only: false,
             },
             SessionUpdate::AgentThoughtChunk {
                 session_id: "sess-1".to_string(),
@@ -15521,6 +16621,188 @@ mod tests {
     }
 
     #[test]
+    fn terminal_requested_copy_renders_outcome_label_with_matching_width() {
+        use ratatui::{Terminal, backend::TestBackend};
+        use unicode_width::UnicodeWidthStr;
+
+        let mut state = state();
+        state
+            .entries
+            .push(ChatEntry::AgentMessage(Arc::<str>::from("whole message")));
+        state.browse_cursor = Some(0);
+        state.copy_hit_regions.push(CopyHitRegion {
+            rect: Rect::new(10, 1, 20, 1),
+            text: Arc::<str>::from("whole message"),
+            kind: CopyHitKind::Message,
+            group: 0,
+            action: CopyHitAction::Copy,
+        });
+        let outcome = crate::clipboard::CopyOutcome::TerminalRequested;
+        crate::clipboard::with_copy_result(Ok(outcome), || {
+            assert!(state.copy_current_selection());
+        });
+        let feedback = state.copy_feedback.expect("requested feedback");
+        assert_eq!(feedback.outcome, outcome);
+        let CopyFeedbackTarget::Overlay(rect) = feedback.target else {
+            panic!("expected overlay");
+        };
+        assert_eq!(
+            usize::from(rect.width),
+            UnicodeWidthStr::width(outcome.label().as_str())
+        );
+        assert_eq!(state.info_message.as_ref().unwrap().text, outcome.notice());
+
+        // Clearing a selection invalidates hit regions; the next draw rebuilds them.
+        state.copy_hit_regions.push(CopyHitRegion {
+            rect: Rect::new(10, 1, 20, 1),
+            text: Arc::<str>::from("whole message"),
+            kind: CopyHitKind::Code,
+            group: 0,
+            action: CopyHitAction::Copy,
+        });
+        for target in [
+            CopyFeedbackTarget::Overlay(rect),
+            CopyFeedbackTarget::Code(0),
+        ] {
+            state.set_copy_feedback(target, outcome);
+            let mut terminal = Terminal::new(TestBackend::new(60, 3)).expect("test terminal");
+            terminal
+                .draw(|frame| render_copy_feedback(frame, &state))
+                .expect("draw feedback");
+            let rendered: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(
+                rendered.contains(&outcome.label()),
+                "rendered: {rendered:?}"
+            );
+            assert!(!rendered.contains(&crate::clipboard::CopyOutcome::Copied.label()));
+        }
+    }
+
+    #[tokio::test]
+    async fn first_copy_badge_survives_app_notice_resize() {
+        for kind in [PaneKind::Chat, PaneKind::Acp] {
+            for outcome in [
+                crate::clipboard::CopyOutcome::Copied,
+                crate::clipboard::CopyOutcome::TerminalRequested,
+            ] {
+                for code_block in [false, true] {
+                    let (mut chat, _rx) = test_chat();
+                    chat.pane_kind = kind;
+                    let mut code = crate::acp::Acp::new(chat.rpc.clone());
+                    let mut active = state();
+                    for _ in 0..60 {
+                        active.entries.push(ChatEntry::AgentMessage(Arc::from(
+                            "message text\n\n```rust\nlet value = 1;\n```",
+                        )));
+                    }
+                    active.mark_dirty_full();
+                    chat.phase = ChatPhase::Active(Box::new(active));
+                    let (_, before) =
+                        draw_app_notice_frame(crate::app::Mode::Chat, &mut chat, &mut code);
+                    let active = active_state(&mut chat);
+                    let target = if code_block {
+                        let region = active
+                            .copy_hit_regions
+                            .iter()
+                            .rev()
+                            .find(|region| region.kind == CopyHitKind::Code)
+                            .expect("visible code copy target");
+                        CopyFeedbackTarget::Code(region.group)
+                    } else {
+                        let (_, rect) = active.entry_rects.last().expect("visible message");
+                        CopyFeedbackTarget::Overlay(
+                            centered_copy_feedback_rect(&outcome.label(), *rect)
+                                .expect("message feedback rect"),
+                        )
+                    };
+                    crate::clipboard::with_copy_result(Ok(outcome), || {
+                        assert_eq!(
+                            active.copy_text_and_clear_selection("copy payload"),
+                            Some(outcome)
+                        );
+                    });
+                    active.set_copy_feedback(target, outcome);
+                    let (rows, after) =
+                        draw_app_notice_frame(crate::app::Mode::Chat, &mut chat, &mut code);
+                    assert!(
+                        after.height < before.height,
+                        "notice must resize the transcript"
+                    );
+                    assert!(
+                        rows.iter().any(|row| row.contains(&outcome.label())),
+                        "first copy badge missing: {rows:?}"
+                    );
+                    assert!(active_state(&mut chat).copy_feedback.is_some());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_keyboard_copy_keeps_transcript_and_browse_selection() {
+        let mut state = state();
+        state
+            .entries
+            .push(ChatEntry::AgentMessage(Arc::<str>::from("whole message")));
+        state.browse_cursor = Some(0);
+        state.browse_multi.insert(0);
+        state.transcript_snapshot = Some(transcript_snapshot(
+            Rect::new(0, 0, 12, 1),
+            &["visible text"],
+        ));
+        state.transcript_selection = Some(TranscriptSelection {
+            anchor: CellPoint { column: 0, row: 0 },
+            head: CellPoint { column: 6, row: 0 },
+            dragged: true,
+        });
+        let selection = state.transcript_selection;
+        state.set_copy_feedback(
+            CopyFeedbackTarget::Overlay(Rect::new(0, 0, 8, 1)),
+            crate::clipboard::CopyOutcome::Copied,
+        );
+        let error = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "writer rejected copy");
+        let expected = crate::clipboard::copy_failure_notice(&error);
+        crate::clipboard::with_copy_result(Err(error), || {
+            assert!(
+                state.copy_current_selection(),
+                "an attempted copy owns its key"
+            );
+        });
+        assert_eq!(state.transcript_selection, selection);
+        assert_eq!(state.browse_cursor, Some(0));
+        assert!(state.browse_multi.contains(&0));
+        assert!(
+            state.copy_feedback.is_none(),
+            "failed copy must remove stale success feedback"
+        );
+        assert_eq!(state.info_message.as_ref().unwrap().text, expected);
+    }
+
+    #[test]
+    fn unrelated_copy_keeps_transcript_selection() {
+        let mut state = state();
+        state.transcript_snapshot = Some(transcript_snapshot(Rect::new(0, 0, 5, 1), &["hello"]));
+        state.transcript_selection = Some(TranscriptSelection {
+            anchor: CellPoint { column: 0, row: 0 },
+            head: CellPoint { column: 1, row: 0 },
+            dragged: true,
+        });
+        let selection = state.transcript_selection;
+        let outcome = crate::clipboard::CopyOutcome::TerminalRequested;
+        crate::clipboard::with_copy_result(Ok(outcome), || {
+            assert_eq!(state.copy_text("https://example.com"), Some(outcome));
+        });
+        assert_eq!(state.transcript_selection, selection);
+        assert_eq!(state.info_message.as_ref().unwrap().text, outcome.notice());
+    }
+
+    #[test]
     fn copy_shortcuts_do_not_swallow_normal_y_input() {
         use crate::keymap::ChatTabAction;
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -15847,7 +17129,10 @@ mod tests {
         assert!(state.update_transcript_drag(2, 1));
         state.finish_transcript_drag();
         let selection = state.transcript_selection;
-        state.set_overlay_copy_feedback(Rect::new(0, 0, 5, 2));
+        state.set_overlay_copy_feedback(
+            Rect::new(0, 0, 5, 2),
+            crate::clipboard::CopyOutcome::Copied,
+        );
 
         state.scroll_down(1);
         assert_eq!(state.transcript_selection, selection);
@@ -16090,6 +17375,7 @@ mod tests {
             });
             state.copy_feedback = Some(CopyFeedback {
                 target: CopyFeedbackTarget::Overlay(Rect::new(0, 0, 2, 1)),
+                outcome: crate::clipboard::CopyOutcome::Copied,
                 shown_at: Instant::now(),
             });
 
@@ -16990,6 +18276,569 @@ mod tests {
                 data: None,
             }),
         );
+    }
+
+    fn refresh_messages(rows: &[(&str, &str)]) -> Vec<crate::client::MessageEntry> {
+        rows.iter()
+            .map(|(role, content)| crate::client::MessageEntry {
+                role: (*role).into(),
+                content: (*content).into(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    async fn finish_refresh(chat: &mut Chat) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_refresh_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("refresh result");
+        assert!(chat.has_pending_transport_events());
+        chat.tick_transport_events();
+        assert!(chat.session_refresh.is_none());
+    }
+
+    async fn answer_refresh(
+        rx: &mut mpsc::Receiver<String>,
+        rpc: &RpcOutbound,
+        messages: serde_json::Value,
+        after: &str,
+    ) {
+        let before = next_rpc_request(rx, "read initial lifecycle").await;
+        assert_eq!(before["method"], method::SESSION_STATE);
+        respond_ok(rpc, &before, serde_json::json!({"state": "idle"}));
+        let history = next_rpc_request(rx, "read durable history").await;
+        assert_eq!(history["method"], method::SESSION_MESSAGES);
+        let total = messages.as_array().expect("history array").len();
+        respond_ok(
+            rpc,
+            &history,
+            serde_json::json!({"messages": messages, "total": total, "start": 0}),
+        );
+        let final_state = next_rpc_request(rx, "recheck lifecycle").await;
+        assert_eq!(final_state["method"], method::SESSION_STATE);
+        respond_ok(rpc, &final_state, serde_json::json!({"state": after}));
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn session_refresh_yields_to_typing_composer_bindings_and_modals() {
+        use crate::keymap::{ChatTabAction, Chord, InputBarAction, overrides};
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let _guard = overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        overrides::reset();
+        let mut term = key_term();
+        for kind in [PaneKind::Chat, PaneKind::Acp] {
+            let (tx, mut rx) = mpsc::channel(16);
+            let rpc = Arc::new(RpcOutbound::new(tx));
+            let mut chat = Chat::new(Arc::new(RpcClient::with_rpc(rpc)), kind);
+            let mut prior = state();
+            prior.input_bar.insert_text("draft");
+            chat.phase = ChatPhase::Active(Box::new(prior));
+
+            overrides::set_row(
+                ChatTabAction::TAG,
+                "refresh_session",
+                vec![Chord::char('r')],
+            );
+            chat.handle_key(
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+                &mut term,
+            )
+            .await;
+            assert_eq!(active_state(&mut chat).input_bar.input(), "draftr");
+            assert!(chat.session_refresh.is_none());
+            assert!(rx.try_recv().is_err());
+
+            overrides::reset();
+            overrides::set_row(
+                InputBarAction::TAG,
+                "cursor_left",
+                vec![Chord::key(KeyCode::F(5))],
+            );
+            chat.handle_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), &mut term)
+                .await;
+            assert_eq!(active_state(&mut chat).input_bar.cursor(), "draft".len());
+            assert!(chat.session_refresh.is_none());
+            assert!(rx.try_recv().is_err());
+
+            overrides::reset();
+            active_state(&mut chat).model_picker = ModelPickerOverlay::Loading;
+            chat.handle_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), &mut term)
+                .await;
+            assert!(matches!(
+                active_state(&mut chat).model_picker,
+                ModelPickerOverlay::Loading
+            ));
+            assert_eq!(active_state(&mut chat).input_bar.input(), "draftr");
+            assert!(chat.session_refresh.is_none());
+            assert!(rx.try_recv().is_err());
+        }
+        overrides::reset();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn session_refresh_action_imports_external_turn_without_touching_local_owners() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        for kind in [PaneKind::Chat, PaneKind::Acp] {
+            let (tx, mut rx) = mpsc::channel(16);
+            let rpc = Arc::new(RpcOutbound::new(tx));
+            let mut chat = Chat::new(Arc::new(RpcClient::with_rpc(rpc.clone())), kind);
+            let mut prior = state();
+            prior.load_history(
+                refresh_messages(&[("user", "local ask"), ("assistant", "local answer")]),
+                false,
+            );
+            let dir = tempfile::tempdir().expect("attachment fixture");
+            let path = dir.path().join("draft.png");
+            std::fs::write(&path, b"fixture").expect("attachment file");
+            prior
+                .input_bar
+                .load_for_edit("keep draft".into(), vec![clipboard_att(&path, "draft.png")]);
+            prior
+                .enqueue_message("keep queue".into(), Vec::new())
+                .unwrap();
+            prior.toggle_queue_pause();
+            assert!(prior.queue_paused());
+            prior.message_queue.ensure_selection();
+            let selected_queue = prior.message_queue.selected();
+            assert!(selected_queue.is_some());
+            prior.git_branch_last_fetch = Some(Instant::now());
+            chat.phase = ChatPhase::Active(Box::new(prior));
+            let mut term: crate::config_manager::Term = ratatui::Terminal::with_options(
+                crate::terminal_backend::WideCellCleanupBackend::new(std::io::stdout()),
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 100, 30)),
+                },
+            )
+            .unwrap();
+            chat.handle_key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE), &mut term)
+                .await;
+            // This is the history now returned after a different client completed a turn.
+            answer_refresh(
+                &mut rx,
+                &rpc,
+                serde_json::json!([
+                    {"role": "user", "content": "local ask"},
+                    {"role": "assistant", "content": "local answer"},
+                    {"role": "system", "content": "durable recovery notice"},
+                    {"role": "user", "content": "external ask"},
+                    {"role": "assistant", "content": "external answer"}
+                ]),
+                "idle",
+            )
+            .await;
+            finish_refresh(&mut chat).await;
+            let state = active_state(&mut chat);
+            assert_eq!(state.input_bar.input(), "keep draft");
+            assert_eq!(state.input_bar.pending_attachments().len(), 1);
+            assert!(path.exists());
+            assert_eq!(
+                state.message_queue.items().front().unwrap().text,
+                "keep queue"
+            );
+            assert!(state.queue_paused());
+            assert_eq!(state.message_queue.selected(), selected_queue);
+            assert_eq!(state.message_count, 5);
+            let mut output =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+            output.draw(|frame| chat.draw(frame, frame.area())).unwrap();
+            let visible = overlay_text(&output, Rect::new(0, 0, 100, 30));
+            assert!(visible.contains("external answer"));
+            assert_eq!(
+                visible.contains("durable recovery notice"),
+                kind == PaneKind::Acp
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "refresh never dispatches, cancels, or answers an interaction"
+            );
+        }
+    }
+
+    #[test]
+    fn session_refresh_preserves_selection_and_scroll_through_final_render() {
+        let mut state = state();
+        let mut rows = vec![("user", "same ask"), ("assistant", "same reply")];
+        rows.extend([("user", "same ask"), ("assistant", "same reply")]);
+        state.load_history(refresh_messages(&rows), false);
+        state.pinned_to_bottom = false;
+        let mut output =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 14)).unwrap();
+        output
+            .draw(|f| {
+                render_conversation(f, &mut state, f.area());
+            })
+            .unwrap();
+        let row = state
+            .transcript_layout
+            .view()
+            .cached_screen_ranges
+            .iter()
+            .find(|(index, _, _, _)| *index == 1)
+            .unwrap()
+            .1;
+        let (first, last) = state
+            .transcript_snapshot
+            .as_ref()
+            .unwrap()
+            .row_text_bounds(row)
+            .unwrap();
+        state.transcript_selection = Some(TranscriptSelection {
+            anchor: CellPoint { column: first, row },
+            head: CellPoint { column: last, row },
+            dragged: true,
+        });
+        let selected = state.transcript_selected_text().unwrap();
+        let scroll = state.scroll_offset;
+        rows.extend([("user", "external ask"), ("assistant", "external answer")]);
+        state
+            .refresh_history(refresh_messages(&rows), false)
+            .unwrap();
+        output
+            .draw(|f| {
+                render_conversation(f, &mut state, f.area());
+            })
+            .unwrap();
+        assert_eq!(
+            state.transcript_selected_text().as_deref(),
+            Some(selected.as_str())
+        );
+        assert_eq!(state.scroll_offset, scroll);
+        assert!(!state.pinned_to_bottom);
+        assert!(overlay_text(&output, Rect::new(0, 0, 80, 14)).contains("external answer"));
+        // Browse ranges also retain the second occurrence, not the first duplicate.
+        state.transcript_selection = None;
+        state.browse_cursor = Some(3);
+        state.browse_anchor = Some(2);
+        state.browse_multi.insert(3);
+        state
+            .refresh_history(refresh_messages(&rows), false)
+            .unwrap();
+        assert_eq!(state.browse_cursor, Some(3));
+        assert_eq!(state.browse_anchor, Some(2));
+        assert_eq!(
+            state.browse_multi.iter().copied().collect::<Vec<_>>(),
+            vec![3]
+        );
+    }
+
+    #[tokio::test]
+    async fn session_refresh_busy_error_and_stale_reads_keep_the_last_valid_view() {
+        for scenario in [
+            "busy_before",
+            "busy_after",
+            "failed",
+            "local_turn",
+            "notification",
+            "focus",
+        ] {
+            let (tx, mut rx) = mpsc::channel(16);
+            let rpc = Arc::new(RpcOutbound::new(tx));
+            let mut chat = Chat::new(Arc::new(RpcClient::with_rpc(rpc.clone())), PaneKind::Acp);
+            let mut prior = state();
+            prior.load_history(
+                refresh_messages(&[("user", "keep ask"), ("assistant", "keep answer")]),
+                false,
+            );
+            prior.git_branch_last_fetch = Some(Instant::now());
+            let expected = prior.entries.clone();
+            chat.phase = ChatPhase::Active(Box::new(prior));
+            chat.begin_session_refresh();
+            match scenario {
+                "busy_before" | "failed" => {
+                    let request = next_rpc_request(&mut rx, "initial read").await;
+                    assert_eq!(request["method"], method::SESSION_STATE);
+                    if scenario == "failed" {
+                        respond_err(&rpc, &request, -32000, "read unavailable");
+                    } else {
+                        respond_ok(&rpc, &request, serde_json::json!({"state": "running"}));
+                    }
+                }
+                _ => {
+                    answer_refresh(&mut rx, &rpc, serde_json::json!([
+                        {"role": "user", "content": "new ask"}, {"role": "assistant", "content": "new answer"}
+                    ]), if scenario == "busy_after" { "running" } else { "idle" }).await;
+                    match scenario {
+                        "local_turn" => {
+                            active_state(&mut chat).turn_generation += 1;
+                        }
+                        "notification" => {
+                            chat.rpc.push_notification_for_test(
+                                "session/update",
+                                serde_json::json!({
+                                    "type": "plan", "session_id": "sess-1", "entries": []
+                                }),
+                            );
+                        }
+                        "focus" => {
+                            let mut other = state_for("other-session", "other-agent");
+                            other.git_branch_last_fetch = Some(Instant::now());
+                            chat.background.push(other);
+                            chat.focus_session("other-session").await;
+                            // The old read must not become valid again after refocusing.
+                            chat.focus_session("sess-1").await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            finish_refresh(&mut chat).await;
+            assert_eq!(active_state(&mut chat).entries, expected, "{scenario}");
+            if scenario == "failed" {
+                assert!(matches!(
+                    active_state(&mut chat).info_message.as_ref().unwrap().kind,
+                    crate::widgets::InfoKind::Error
+                ));
+            }
+            assert!(
+                rx.try_recv().is_err(),
+                "{scenario}: no cancel, retry, or prompt"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_refresh_never_answers_pending_interactions() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut chat = Chat::new(
+            Arc::new(RpcClient::with_rpc(Arc::new(RpcOutbound::new(tx)))),
+            PaneKind::Acp,
+        );
+        let mut prior = state();
+        prior.pending_approval = Some(PendingApproval {
+            request_id: "keep-approval".into(),
+            tool_name: "shell".into(),
+            arguments_summary: "pwd".into(),
+            timeout_secs: 30,
+        });
+        prior.pending_elicitation = Some(single_elicitation());
+        chat.phase = ChatPhase::Active(Box::new(prior));
+        chat.begin_session_refresh();
+        assert!(active_state(&mut chat).pending_approval.is_some());
+        assert!(active_state(&mut chat).pending_elicitation.is_some());
+        assert!(chat.session_refresh.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn session_refresh_missing_anchor_is_a_non_destructive_failure() {
+        let mut state = state();
+        state.load_history(
+            refresh_messages(&[("user", "keep ask"), ("assistant", "selected reply")]),
+            false,
+        );
+        state.browse_cursor = Some(1);
+        let expected = state.entries.clone();
+        assert!(
+            state
+                .refresh_history(refresh_messages(&[("user", "replacement")]), false)
+                .is_err()
+        );
+        assert_eq!(state.entries, expected);
+        assert_eq!(state.browse_cursor, Some(1));
+    }
+
+    #[test]
+    fn session_refresh_browse_range_rejects_changed_interior() {
+        for inserted in [false, true] {
+            let mut state = state();
+            state.load_history(
+                refresh_messages(&[("user", "ask"), ("assistant", "answer")]),
+                false,
+            );
+            if !inserted {
+                state
+                    .entries
+                    .insert(1, ChatEntry::AgentThought("local thought".into()));
+            }
+            state.browse_anchor = Some(0);
+            state.browse_cursor = Some(state.entries.len() - 1);
+            let expected = state.entries.clone();
+            let selected = state.current_selection_text();
+            let rows = if inserted {
+                vec![
+                    ("user", "ask"),
+                    ("assistant", "inserted"),
+                    ("assistant", "answer"),
+                ]
+            } else {
+                vec![("user", "ask"), ("assistant", "answer")]
+            };
+            assert!(
+                state
+                    .refresh_history(refresh_messages(&rows), false)
+                    .is_err()
+            );
+            assert_eq!(state.entries, expected);
+            assert_eq!(state.current_selection_text(), selected);
+        }
+    }
+
+    #[test]
+    fn session_refresh_sent_attachment_rows_keep_display_and_anchors() {
+        for (prompt, enriched) in [
+            (Some("look here"), false),
+            (None, false),
+            (Some("  look here"), true),
+            (None, true),
+        ] {
+            let mut state = state();
+            state.entries.push(ChatEntry::UserMessage {
+                text: prompt.map(Arc::from),
+                attachments: vec!["photo.png".into(), "notes.txt".into()],
+            });
+            state.entries.push(ChatEntry::AgentMessage("done".into()));
+            state.browse_cursor = Some(0);
+            state.browse_anchor = Some(1);
+            state.pinned_to_bottom = false;
+            let original = state.entries[0].clone();
+            let stored = format!(
+                "{}{}[IMAGE:/fixture/uploads/hash.png]\n[Document: earlier-name.txt] /fixture/uploads/hash.txt",
+                if enriched {
+                    "[CURRENT DATE & TIME: fixture]\n\n"
+                } else {
+                    ""
+                },
+                prompt.map(|text| format!("{text}\n")).unwrap_or_default()
+            );
+            state
+                .refresh_history(
+                    refresh_messages(&[
+                        ("user", &stored),
+                        ("assistant", "done"),
+                        ("assistant", "external answer"),
+                    ]),
+                    enriched,
+                )
+                .unwrap();
+            assert_eq!(state.entries[0], original);
+            assert_eq!(state.browse_cursor, Some(0));
+            assert_eq!(state.browse_anchor, Some(1));
+            let mut output =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
+            output
+                .draw(|f| {
+                    render_conversation(f, &mut state, f.area());
+                })
+                .unwrap();
+            let visible = overlay_text(&output, Rect::new(0, 0, 80, 20));
+            assert!(visible.contains("photo.png") && visible.contains("notes.txt"));
+            assert!(!visible.contains("/fixture/uploads"));
+        }
+        let ordinary = ChatEntry::UserMessage {
+            text: Some("look here".into()),
+            attachments: Vec::new(),
+        };
+        let marked = ChatEntry::UserMessage {
+            text: Some("look here\n[IMAGE:/fixture/file.png]".into()),
+            attachments: Vec::new(),
+        };
+        assert!(!ordinary.refresh_matches(&marked, false));
+    }
+
+    #[tokio::test]
+    async fn session_refresh_first_plan_keeps_visibility_and_selection() {
+        let mut chat = active_chat();
+        let state = active_state(&mut chat);
+        state.todo_tracker =
+            crate::todo_tracker::TodoTracker::new(crate::config::TodoLocation::Right, true, false);
+        state.load_history(
+            refresh_messages(&[("user", "ask"), ("assistant", "selected answer")]),
+            false,
+        );
+        state.pinned_to_bottom = false;
+        let mut output =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        output.draw(|f| chat.draw(f, f.area())).unwrap();
+        let state = active_state(&mut chat);
+        let row = state
+            .transcript_layout
+            .view()
+            .cached_screen_ranges
+            .iter()
+            .find(|(i, _, _, _)| *i == 1)
+            .unwrap()
+            .1;
+        let (first, last) = state
+            .transcript_snapshot
+            .as_ref()
+            .unwrap()
+            .row_text_bounds(row)
+            .unwrap();
+        state.transcript_selection = Some(TranscriptSelection {
+            anchor: CellPoint { column: first, row },
+            head: CellPoint { column: last, row },
+            dragged: true,
+        });
+        let selected = state.transcript_selected_text().unwrap();
+        chat.session_refresh = Some(SessionRefreshAttempt {
+            session_id: state.session_id.clone(),
+            turn_generation: state.turn_generation,
+            invalidated: false,
+        });
+        chat.session_refresh_tx
+            .try_send(Ok(SessionResyncSnapshot {
+                messages: refresh_messages(&[
+                    ("user", "ask"),
+                    ("assistant", "selected answer"),
+                    ("assistant", "external answer"),
+                ]),
+                message_count: 3,
+                plan: Some(vec![crate::wire::PlanEntry {
+                    content: "new plan".into(),
+                    status: crate::wire::PlanStatus::Pending,
+                    priority: crate::wire::PlanPriority::Medium,
+                    active_form: None,
+                }]),
+                turn_running: false,
+            }))
+            .unwrap();
+        chat.drain_session_refresh_results();
+        assert!(!chat.plan_visible());
+        assert_eq!(
+            active_state(&mut chat).todo_tracker.entries()[0].content,
+            "new plan"
+        );
+        output.draw(|f| chat.draw(f, f.area())).unwrap();
+        assert_eq!(
+            chat.transcript_selected_text_for_test().as_deref(),
+            Some(selected.as_str())
+        );
+    }
+
+    #[test]
+    fn session_refresh_append_keeps_existing_rendered_prefix() {
+        let mut state = state();
+        let contents = (0..900).map(|i| format!("message {i}")).collect::<Vec<_>>();
+        let mut rows = contents
+            .iter()
+            .map(|text| ("assistant", text.as_str()))
+            .collect::<Vec<_>>();
+        state.load_history(refresh_messages(&rows), false);
+        state.rebuild_lines(80);
+        let prefix = state.transcript_layout.view().cached_lines.clone();
+        rows.push(("assistant", "external answer"));
+        state
+            .refresh_history(refresh_messages(&rows), false)
+            .unwrap();
+        assert_eq!(
+            &state.transcript_layout.view().cached_lines[..prefix.len()],
+            prefix.as_slice()
+        );
+        assert_eq!(state.transcript_layout.view().dirty, LinesDirty::Clean);
+        assert_eq!(state.transcript_layout.view().cached_entry_count, 901);
     }
 
     #[test]
@@ -18984,10 +20833,7 @@ mod tests {
         chat.session_order.push("sess-1".to_string());
         chat.session_resync_in_flight.insert(
             "sess-1".to_string(),
-            ResyncInFlight {
-                mode: SessionResyncMode::Cancel,
-                owned_turn: None,
-            },
+            ResyncInFlight::new(SessionResyncMode::Cancel, None),
         );
 
         let entries = chat.resume_entries();
@@ -19704,6 +21550,374 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notification_lag_resync_preserves_repeated_received_ordinary_updates() {
+        assert_lag_resync_keeps_received_ordinary_updates(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn notification_lag_resync_preserves_repeated_launch_deferred_ordinary_updates() {
+        assert_lag_resync_keeps_received_ordinary_updates(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn notification_lag_resync_matches_ordinary_reply_occurrences() {
+        assert_lag_resync_keeps_received_ordinary_updates(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn notification_lag_resync_matches_launch_deferred_reply_occurrences() {
+        assert_lag_resync_keeps_received_ordinary_updates(true, true).await;
+    }
+
+    async fn assert_lag_resync_keeps_received_ordinary_updates(
+        launch_deferred: bool,
+        stamped_page: bool,
+    ) {
+        const SID: &str = "sess-1";
+        const HISTORY: &str = "Ordinary durable history";
+        const REPEATED: &str = "Repeated live narration";
+        const BETWEEN: &str = "Between live updates";
+        const MARKED: &str = "Presentation-only attribution";
+        let (tx, mut writer_rx) = mpsc::channel::<String>(32);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let client = Arc::new(RpcClient::with_rpc(outbound.clone()));
+        let mut chat = Chat::new(client, PaneKind::Chat);
+        chat.phase = ChatPhase::Active(Box::new(state_for(SID, "myagent")));
+        chat.session_order = vec![SID.to_owned()];
+        let goal_request = if launch_deferred {
+            use crossterm::event::{KeyCode, KeyModifiers};
+
+            let command = "/goal start Continue the repair";
+            active_state(&mut chat).input_bar.insert_text(command);
+            let mut terminal: crate::config_manager::Term = ratatui::Terminal::with_options(
+                crate::terminal_backend::WideCellCleanupBackend::new(std::io::stdout()),
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 100, 30)),
+                },
+            )
+            .unwrap();
+            chat.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut terminal,
+            )
+            .await;
+            let request = next_rpc_request(&mut writer_rx, "composer submits Goal command").await;
+            assert_eq!(request["method"], method::SESSION_GOAL);
+            assert_eq!(request["params"]["session_id"], SID);
+            assert_eq!(request["params"]["command"], command);
+            assert_eq!(chat.goal_launch_pending.get(SID), Some(&1));
+            Some(request)
+        } else {
+            None
+        };
+
+        // The overflow starts mandatory recovery; the real updates below
+        // are sent only after the lagged backlog has already been drained.
+        for _ in 0..65 {
+            chat.rpc
+                .push_notification_for_test("session/update", serde_json::Value::Null);
+        }
+        chat.tick_transport_events();
+        assert!(chat.session_resync_in_flight.contains_key(SID));
+        let state = next_rpc_request(&mut writer_rx, "ordinary lag recovery reads state").await;
+        assert_eq!(state["method"], method::SESSION_STATE);
+        assert_eq!(state["params"]["session_id"], SID);
+        respond_ok(
+            &outbound,
+            &state,
+            serde_json::json!({ "session_id": SID, "state": "idle" }),
+        );
+        let page = next_rpc_request(&mut writer_rx, "ordinary lag recovery reads history").await;
+        assert_eq!(page["method"], method::SESSION_MESSAGES);
+        assert_eq!(page["params"]["session_id"], SID);
+
+        assert!(chat.notif_rx.is_empty());
+        let mut snapshot = vec![serde_json::json!({ "role": "user", "content": HISTORY })];
+        let mut frames = Vec::new();
+        if stamped_page {
+            // Same text in three separate replies. Only the first identity
+            // is present on the applied page; the last reply uses legacy wire.
+            snapshot.push(serde_json::json!({
+                "role": "assistant", "content": REPEATED, "reply_occurrence": "fixture:1",
+            }));
+            for (index, occurrence) in [Some("fixture:1"), Some("fixture:2"), None]
+                .into_iter()
+                .enumerate()
+            {
+                if index == 0 {
+                    frames.push(serde_json::json!({
+                        "type": "agent_message_chunk", "session_id": SID, "text": MARKED,
+                        "reply_occurrence": "fixture:1", "presentation_only": true,
+                    }));
+                }
+                let mut chunk = serde_json::json!({
+                    "type": "agent_message_chunk", "session_id": SID, "text": REPEATED,
+                });
+                let mut terminal = serde_json::json!({
+                    "type": "turn_complete", "session_id": SID,
+                    "outcome": "completed", "content": REPEATED,
+                });
+                if let Some(id) = occurrence {
+                    chunk["reply_occurrence"] = serde_json::json!(id);
+                    terminal["reply_occurrence"] = serde_json::json!(id);
+                }
+                if index != 0 {
+                    frames.push(serde_json::json!({
+                        "type": "tool_call", "session_id": SID,
+                        "tool_call_id": format!("call-{index}"), "name": "read", "raw_input": {},
+                    }));
+                }
+                frames.extend([chunk, terminal]);
+            }
+        } else {
+            for text in [REPEATED, BETWEEN, REPEATED] {
+                frames.push(serde_json::json!({
+                    "type": "agent_message_chunk", "session_id": SID,
+                    "text": format!("{text}\n\n"),
+                }));
+            }
+            // End the streaming bubble without a terminal event.
+            frames.push(serde_json::json!({
+                "type": "tool_call", "session_id": SID, "tool_call_id": "call-1",
+                "name": "read", "raw_input": {},
+            }));
+        }
+        let received = frames.len();
+        for frame in frames {
+            chat.rpc.push_notification_for_test("session/update", frame);
+        }
+        assert_eq!(
+            chat.notif_rx.len(),
+            received,
+            "the ordinary updates were received"
+        );
+        chat.tick_transport_events();
+        assert!(chat.notif_rx.is_empty());
+        assert!(chat.session_resync_in_flight.contains_key(SID));
+        if let Some(goal_request) = goal_request {
+            assert_eq!(chat.deferred_goal_notifications[SID].len(), received);
+            respond_ok(
+                &outbound,
+                &goal_request,
+                serde_json::json!({ "response": { "kind": "already_active" } }),
+            );
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while chat.goal_completion_rx.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("Goal acknowledgement must arrive during the history read");
+            chat.tick_transport_events();
+            assert!(!chat.goal_launch_pending.contains_key(SID));
+            assert!(!chat.deferred_goal_notifications.contains_key(SID));
+            assert!(chat.session_resync_in_flight.contains_key(SID));
+        }
+
+        respond_ok(
+            &outbound,
+            &page,
+            serde_json::json!({
+                "messages": snapshot,
+                "total": snapshot.len(),
+            }),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_resync_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("ordinary lag recovery should return the history page");
+        for pass in 0..2 {
+            chat.tick_transport_events();
+            let rendered = render_reconnect_transcript(&mut chat);
+            if stamped_page {
+                let relevant: Vec<_> = active_state(&mut chat)
+                    .entries()
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        ChatEntry::AgentMessage(text) if text.as_ref() == REPEATED => Some("reply"),
+                        ChatEntry::AgentMessage(text) if text.as_ref() == MARKED => Some("marked"),
+                        ChatEntry::AgentMessageContinuation(text) if text == REPEATED => {
+                            Some("reply")
+                        }
+                        ChatEntry::Tool { tool_call_id, .. }
+                            if tool_call_id.as_ref() == "call-1" =>
+                        {
+                            Some("first tool")
+                        }
+                        ChatEntry::Tool { tool_call_id, .. }
+                            if tool_call_id.as_ref() == "call-2" =>
+                        {
+                            Some("second tool")
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    (
+                        rendered.matches(HISTORY).count(),
+                        rendered.matches(REPEATED).count(),
+                        rendered.matches(MARKED).count(),
+                        relevant.as_slice()
+                    ),
+                    (
+                        1,
+                        3,
+                        1,
+                        [
+                            "reply",
+                            "marked",
+                            "first tool",
+                            "reply",
+                            "second tool",
+                            "reply"
+                        ]
+                        .as_slice()
+                    ),
+                    "only the exact represented reply is suppressed: {rendered}"
+                );
+                if pass == 0 {
+                    // Same published reply, but partly delayed past gate release.
+                    for frame in [
+                        serde_json::json!({
+                            "type": "agent_message_chunk", "session_id": SID,
+                            "text": REPEATED, "reply_occurrence": "fixture:1",
+                        }),
+                        serde_json::json!({
+                            "type": "turn_complete", "session_id": SID,
+                            "outcome": "completed", "content": REPEATED,
+                            "reply_occurrence": "fixture:1",
+                        }),
+                    ] {
+                        chat.rpc.push_notification_for_test("session/update", frame);
+                    }
+                }
+                continue;
+            }
+            let tools = active_state(&mut chat)
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    matches!(entry, ChatEntry::Tool { tool_call_id, .. }
+                        if tool_call_id.as_ref() == "call-1")
+                })
+                .count();
+            assert_eq!(
+                (
+                    rendered.matches(HISTORY).count(),
+                    rendered.matches(REPEATED).count(),
+                    rendered.matches(BETWEEN).count(),
+                    tools,
+                ),
+                (1, 2, 1, 1),
+                "(history, ordinary repeat, intervening text, ordinary tool): {rendered}"
+            );
+            let history = rendered.find(HISTORY).unwrap();
+            let first = rendered.find(REPEATED).unwrap();
+            let between = rendered.find(BETWEEN).unwrap();
+            let last = rendered.rfind(REPEATED).unwrap();
+            assert!(
+                history < first && first < between && between < last,
+                "{rendered}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn notification_lag_resync_rejects_same_id_replacement_snapshot_and_held_events() {
+        let (mut chat, _rx) = test_chat();
+        let sid = "sess-1";
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        chat.begin_session_resync(sid.into(), SessionResyncMode::Reattach);
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "agent_message_chunk", "session_id": sid, "text": "old held",
+            }),
+        );
+        chat.tick_transport_events();
+        let ticket = Arc::clone(&chat.session_resync_in_flight[sid].ticket);
+        assert_eq!(chat.session_resync_in_flight[sid].held.len(), 1);
+        let mut replacement = state();
+        replacement.push_user_message(Some("successor transcript".into()), vec![]);
+        chat.phase = ChatPhase::Active(Box::new(replacement));
+        chat.apply_session_resync_result(SessionResyncResult {
+            session_id: sid.into(),
+            ticket,
+            result: Ok(SessionResyncSnapshot {
+                messages: vec![crate::client::MessageEntry {
+                    role: "assistant".into(),
+                    content: "old page".into(),
+                    reply_occurrence: Some("old:1".into()),
+                    ..Default::default()
+                }],
+                message_count: 1,
+                plan: None,
+                turn_running: false,
+            }),
+        });
+        assert!(!chat.session_resync_in_flight.contains_key(sid));
+        let rendered = render_reconnect_transcript(&mut chat);
+        assert!(rendered.contains("successor transcript"), "{rendered}");
+        assert!(!rendered.contains("old page"), "{rendered}");
+        assert!(!rendered.contains("old held"), "{rendered}");
+        assert!(
+            active_state(&mut chat)
+                .installed_reply_occurrences
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn notification_lag_resync_failure_preserves_only_received_gate_frames() {
+        let (mut chat, _rx) = test_chat();
+        let sid = "sess-1";
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        chat.begin_session_resync(sid.into(), SessionResyncMode::Reattach);
+        for frame in [
+            serde_json::json!({
+                "type": "agent_message_chunk", "session_id": sid, "text": "held on failed reload",
+                "reply_occurrence": "fixture:1",
+            }),
+            serde_json::json!({
+                "type": "turn_complete", "session_id": sid, "outcome": "completed",
+                "content": "held on failed reload", "reply_occurrence": "fixture:1",
+            }),
+        ] {
+            chat.rpc.push_notification_for_test("session/update", frame);
+        }
+        chat.tick_transport_events();
+        let ticket = Arc::clone(&chat.session_resync_in_flight[sid].ticket);
+        assert_eq!(chat.session_resync_in_flight[sid].held.len(), 2);
+        chat.apply_session_resync_result(SessionResyncResult {
+            session_id: sid.into(),
+            ticket,
+            result: Err("fixture exhausted reload".into()),
+        });
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "agent_message_chunk", "session_id": sid, "text": "after exhausted reload",
+            }),
+        );
+        chat.tick_transport_events();
+        let rendered = render_reconnect_transcript(&mut chat);
+        assert_eq!(
+            rendered.matches("held on failed reload").count(),
+            1,
+            "{rendered}"
+        );
+        assert!(!rendered.contains("after exhausted reload"), "{rendered}");
+        assert_eq!(
+            active_state(&mut chat).last_error,
+            Some(SessionError::ResyncFailed)
+        );
+        assert!(!chat.session_resync_in_flight.contains_key(sid));
+    }
+
+    #[tokio::test]
     async fn notification_lag_resync_reloads_running_and_idle_sessions_without_cancel() {
         let (tx, mut writer_rx) = mpsc::channel::<String>(32);
         let outbound = Arc::new(RpcOutbound::new(tx));
@@ -19717,6 +21931,7 @@ mod tests {
         running.apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-running".to_string(),
             text: "partial answer".to_string(),
+            presentation_only: false,
         });
         let idle = state_for("sess-idle", "myagent");
         chat.phase = ChatPhase::Active(Box::new(running));
@@ -19871,6 +22086,134 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn native_empty_reply_occurrence_cannot_suppress_received_replies() {
+        let (mut chat, _writer) = test_chat();
+        let mut state = state_for("sess-1", "myagent");
+        state.replace_history_after_notification_resync(
+            serde_json::from_value(serde_json::json!([
+                {"role":"assistant","content":"stored without proof","reply_occurrence":""},
+                {"role":"assistant","content":"legacy stored"},
+                {"role":"assistant","content":"stored with proof","reply_occurrence":"known"}
+            ]))
+            .unwrap(),
+            false,
+            ResyncNotice::Idle,
+            None,
+            None,
+        );
+        chat.phase = ChatPhase::Active(Box::new(state));
+        for (id, ordinary, goal) in [
+            (Some(""), "ordinary", "Goal"),
+            (None, "legacy ordinary", "legacy Goal"),
+            (Some("known"), "stored with proof", "stored with proof"),
+        ] {
+            let mark = |mut value: serde_json::Value| {
+                if let Some(id) = id {
+                    value["reply_occurrence"] = id.into();
+                }
+                value
+            };
+            chat.rpc.push_notification_for_test(
+                "session/update",
+                mark(serde_json::json!({
+                    "type":"agent_message_chunk","session_id":"sess-1","text":ordinary
+                })),
+            );
+            chat.rpc.push_notification_for_test("session/update", mark(serde_json::json!({
+                "type":"turn_complete","session_id":"sess-1","outcome":"completed","content":ordinary
+            })));
+            let candidate = mark(serde_json::json!({"session_id":"sess-1","candidate":goal}));
+            chat.rpc.push_notification_for_test(
+                "session/goal_update",
+                serde_json::json!({"verified_candidate":candidate}),
+            );
+        }
+        chat.drain_notifications();
+        let texts: Vec<_> = active_state(&mut chat)
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ChatEntry::AgentMessage(text) => Some(text.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "stored without proof",
+                "legacy stored",
+                "stored with proof",
+                "ordinary",
+                "Goal",
+                "legacy ordinary",
+                "legacy Goal"
+            ]
+        );
+    }
+
+    #[test]
+    fn lag_reattach_second_running_reload_and_cancel_consume_only_native_presentation() {
+        for native in [true, false] {
+            let mut state = state_for("sess-1", "myagent");
+            state.push_user_message(Some("ask".into()), Vec::new());
+            state.reattach_to_running_turn(native);
+            let chunk = |state: &mut ChatState, text: &str, id: Option<&str>, presentation_only| {
+                state.apply_notification_update(
+                    SessionUpdate::AgentMessageChunk {
+                        session_id: "sess-1".into(),
+                        text: text.into(),
+                        presentation_only,
+                    },
+                    &serde_json::json!({"reply_occurrence":id}),
+                    true,
+                );
+            };
+            chunk(&mut state, "repeat", None, false);
+            chunk(&mut state, "saved", Some("seen"), false);
+            state.prepare_for_reattach_resync(SessionResyncMode::Reattach);
+            state.reattach_to_running_turn(native);
+            chunk(&mut state, "repeat", None, false);
+            chunk(&mut state, "!", Some("seen"), true);
+            state.prepare_for_notification_resync();
+            state.capture_reattached_presentation();
+            state.replace_history_after_notification_resync(
+                vec![
+                    serde_json::from_value(serde_json::json!({
+                        "role":"assistant", "content":"saved", "reply_occurrence":"seen"
+                    }))
+                    .unwrap(),
+                ],
+                !native,
+                ResyncNotice::Idle,
+                None,
+                None,
+            );
+            let texts: Vec<_> = state
+                .entries
+                .iter()
+                .filter_map(|row| match row {
+                    ChatEntry::AgentMessage(text) => Some(text.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            if native {
+                assert_eq!(texts, ["saved", "repeat", "repeat!"]);
+            } else {
+                assert_eq!(texts, ["saved"]);
+            }
+            assert!(state.reattach_journal.is_none());
+            assert_eq!(
+                state
+                    .entries
+                    .iter()
+                    .filter(|row| matches!(row, ChatEntry::SystemMessage(_)))
+                    .count(),
+                1
+            );
+        }
+    }
+
     /// A kept-running turn whose terminal frame reports failure with the
     /// daemon's session-loss sentinel: the intercepted TurnComplete must
     /// still record `SessionLost` (re-attach before the next prompt), the
@@ -19939,6 +22282,21 @@ mod tests {
         // The surviving turn fails with the session-loss sentinel. Its
         // terminal frame is intercepted for the terminal reload, but the
         // outcome must still be recorded first.
+        let received_tool = p5_tool(&chat, "read_after_reattach");
+        for (text, id, presentation) in [
+            ("repeat", None, false),
+            ("repeat", None, false),
+            ("durable tail", Some("installed"), false),
+            ("tail", Some("installed"), true),
+            ("!", Some("distinct"), false),
+        ] {
+            let mut params = serde_json::json!({"type":"agent_message_chunk", "session_id":"sess-1", "text":text, "presentation_only":presentation});
+            if let Some(id) = id {
+                params["reply_occurrence"] = id.into();
+            }
+            chat.rpc
+                .push_notification_for_test("session/update", params);
+        }
         chat.rpc.push_notification_for_test(
             "session/update",
             serde_json::json!({
@@ -19980,7 +22338,7 @@ mod tests {
             serde_json::json!({
                 "messages": [
                     { "role": "user", "content": "kept running" },
-                    { "role": "assistant", "content": "durable tail" }
+                    { "role": "assistant", "content": "durable tail", "reply_occurrence":"installed" }
                 ]
             }),
         );
@@ -20002,6 +22360,24 @@ mod tests {
             Some(SessionError::SessionLost),
             "the sentinel must survive the terminal reload so the next prompt re-attaches"
         );
+        assert_eq!(
+            state
+                .entries
+                .iter()
+                .filter(|row| **row == received_tool)
+                .count(),
+            1,
+            "the follow-up page cannot contain the tool result received after reattachment"
+        );
+        let texts: Vec<_> = state
+            .entries
+            .iter()
+            .filter_map(|row| match row {
+                ChatEntry::AgentMessage(text) => Some(text.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, ["durable tail", "repeatrepeattail!"]);
         assert!(
             state
                 .entries
@@ -20822,6 +23198,15 @@ mod tests {
 
         // No TurnComplete is ever delivered: the errored prompt response is
         // the only terminal signal this pane gets.
+        assert!(state.optimistic_user_message.is_some());
+        let received_tool = p5_tool(&chat, "before_refusal");
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type":"agent_message_chunk", "session_id":"sess-1", "text":"unrecorded narration"
+            }),
+        );
+        chat.tick_transport_events();
         respond_err(&outbound, &prompt, -32000, "provider exploded");
         tokio::time::timeout(Duration::from_secs(2), async {
             while chat.prompt_completion_rx.is_empty() {
@@ -20836,6 +23221,13 @@ mod tests {
             panic!("session remains active after the prompt response");
         };
         assert!(!state.turn_in_flight, "the response settles the turn");
+        assert!(
+            !state
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, ChatEntry::UserMessage { .. })),
+            "the refused optimistic row before the running notice was removed"
+        );
 
         // The terminal reload the kept turn owes — not a queued prompt,
         // which the gate holds back while it runs.
@@ -20893,6 +23285,15 @@ mod tests {
             .as_ref()
             .expect("the prompt error must survive the terminal reload");
         assert!(notice.text.contains("provider exploded"));
+        assert_eq!(
+            state
+                .entries
+                .iter()
+                .filter(|row| **row == received_tool)
+                .count(),
+            1
+        );
+        assert_eq!(state.entries.iter().filter(|row| matches!(row, ChatEntry::AgentMessage(text) if text.as_ref() == "unrecorded narration")).count(), 1);
     }
 
     /// Order B: the errored prompt response lands while the first reload is
@@ -25846,6 +28247,882 @@ mod tests {
         assert!(!attachment.exists());
     }
 
+    const RECONNECT_PROMPT: &str = "Choose a bounded repair.";
+    const RECONNECT_QUESTION: &str = "Which option should I use?";
+    const RECONNECT_SUFFIX: &str = "should I use?";
+    const P5_FALLBACK_NOTICE: &str = "⚡ requested-native (openai.fixture) was unavailable; this reply was served by served-native (openai.fixture).";
+
+    #[derive(Clone, Copy)]
+    enum GoalReconnectPath {
+        StartResume,
+        AttachEntry,
+        AttachAcp,
+        StartFreshChat,
+    }
+
+    async fn goal_reconnect_chat(
+        path: GoalReconnectPath,
+        question_in_history: bool,
+    ) -> (Chat, mpsc::Receiver<String>, Arc<RpcOutbound>) {
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let outbound = Arc::new(RpcOutbound::new(tx));
+        let rpc = Arc::new(RpcClient::with_rpc(Arc::clone(&outbound)));
+        let pane_kind = if matches!(path, GoalReconnectPath::AttachAcp) {
+            PaneKind::Acp
+        } else {
+            PaneKind::Chat
+        };
+        let resumed = !matches!(path, GoalReconnectPath::StartFreshChat);
+        let mut chat = Chat::new(rpc, pane_kind);
+        let entry = resume_entry("sess-1", "myagent", true);
+        let client = async {
+            match path {
+                GoalReconnectPath::StartResume => {
+                    chat.set_resume_sessions(vec![entry]);
+                    assert!(matches!(
+                        chat.start_session("myagent", None).await,
+                        SessionStartOutcome::Started
+                    ));
+                }
+                GoalReconnectPath::AttachEntry | GoalReconnectPath::AttachAcp => {
+                    let attached = chat.attach_resume_entry(&entry).await.expect("reattach");
+                    chat.phase = ChatPhase::Active(Box::new(attached));
+                }
+                GoalReconnectPath::StartFreshChat => {
+                    assert!(matches!(
+                        chat.start_session("myagent", Some("/w")).await,
+                        SessionStartOutcome::Started
+                    ));
+                }
+            }
+        };
+        let peer = async {
+            let request = next_rpc_request(&mut rx, "session builder must send session/new").await;
+            assert_eq!(request["method"], method::SESSION_NEW);
+            assert_eq!(request["params"]["agent_alias"], "myagent");
+            if resumed {
+                assert_eq!(request["params"]["session_id"], "sess-1");
+                assert!(request["params"]["cwd"].is_null());
+            } else {
+                assert!(request["params"]["session_id"].is_null());
+                assert_eq!(request["params"]["cwd"], "/w");
+            }
+            if pane_kind == PaneKind::Acp {
+                assert_eq!(request["params"]["chat_mode"], "acp");
+                assert_eq!(request["params"]["exclude_memory"], true);
+            } else {
+                assert!(request["params"]["chat_mode"].is_null());
+            }
+            respond_ok(
+                &outbound,
+                &request,
+                serde_json::json!({ "session_id": "sess-1", "workspace_dir": "/w" }),
+            );
+            let request =
+                next_rpc_request(&mut rx, "session builder requests model identity").await;
+            assert_eq!(request["method"], method::CONFIG_LIST);
+            respond_ok(&outbound, &request, serde_json::json!([]));
+            if !resumed {
+                return;
+            }
+            let request = next_rpc_request(&mut rx, "reconnect must load history").await;
+            assert_eq!(request["method"], "session/messages");
+            assert_eq!(request["params"]["session_id"], "sess-1");
+            let mut messages = vec![serde_json::json!({
+                "role": "user", "content": RECONNECT_PROMPT,
+            })];
+            if question_in_history {
+                messages.push(serde_json::json!({
+                    "role": "assistant", "content": RECONNECT_QUESTION,
+                }));
+            }
+            respond_ok(
+                &outbound,
+                &request,
+                serde_json::json!({ "messages": messages, "total": messages.len() }),
+            );
+        };
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(client, peer) })
+            .await
+            .expect("scripted session builder must finish");
+
+        if !resumed {
+            assert!(active_state(&mut chat).entries().is_empty());
+            return (chat, rx, outbound);
+        }
+        let mut expected = vec![ChatEntry::UserMessage {
+            text: Some(RECONNECT_PROMPT.into()),
+            attachments: vec![],
+        }];
+        if question_in_history {
+            expected.push(ChatEntry::AgentMessage(RECONNECT_QUESTION.into()));
+        }
+        assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+        (chat, rx, outbound)
+    }
+
+    fn reconnect_chunk(chat: &Chat, text: &str) {
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "agent_message_chunk", "session_id": "sess-1", "text": text,
+            }),
+        );
+    }
+
+    fn reconnect_candidate(chat: &Chat, text: &str) {
+        chat.rpc.push_notification_for_test(
+            "session/goal_update",
+            serde_json::json!({ "verified_candidate": { "session_id": "sess-1", "candidate": text } }),
+        );
+    }
+
+    fn p5_marked_chunk(chat: &Chat, text: &str) {
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "agent_message_chunk", "session_id": "sess-1", "text": text,
+                "presentation_only": true,
+            }),
+        );
+    }
+
+    fn p5_tool(chat: &Chat, name: &str) -> ChatEntry {
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "tool_call", "session_id": "sess-1", "tool_call_id": "p5-tool",
+                "name": name, "raw_input": {},
+            }),
+        );
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "tool_result", "session_id": "sess-1", "tool_call_id": "p5-tool",
+                "raw_output": "p5 result",
+            }),
+        );
+        ChatEntry::Tool {
+            tool_call_id: "p5-tool".into(),
+            name: name.into(),
+            input_json: "{}".into(),
+            result: Some("p5 result".into()),
+        }
+    }
+
+    fn reconnect_pause(chat: &Chat) -> ChatEntry {
+        chat.rpc.push_notification_for_test(
+            "session/goal_update",
+            serde_json::json!({ "paused_for_blocker": { "session_id": "sess-1" } }),
+        );
+        ChatEntry::SystemMessage(crate::i18n::t("zc-goal-paused").into())
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_replaces_only_live_suffix_and_keeps_event_order() {
+        // Both builders must reconcile the same live suffix. A resume with no
+        // streamed text would exercise the old fallback and miss this bug.
+        for path in [
+            GoalReconnectPath::StartResume,
+            GoalReconnectPath::AttachEntry,
+        ] {
+            let (mut chat, _writer_rx, _outbound) = goal_reconnect_chat(path, true).await;
+            let mut expected = active_state(&mut chat).entries().to_vec();
+            chat.rpc.push_notification_for_test(
+                "session/update",
+                serde_json::json!({
+                    "type": "agent_thought_chunk", "session_id": "sess-1", "text": "t1",
+                }),
+            );
+            chat.rpc.push_notification_for_test(
+                "session/update",
+                serde_json::json!({
+                    "type": "tool_call", "session_id": "sess-1", "tool_call_id": "call-x",
+                    "name": "X", "raw_input": {},
+                }),
+            );
+            chat.rpc.push_notification_for_test(
+                "session/update",
+                serde_json::json!({
+                    "type": "tool_result", "session_id": "sess-1", "tool_call_id": "call-x",
+                    "raw_output": "result X",
+                }),
+            );
+            reconnect_chunk(&chat, RECONNECT_SUFFIX);
+            reconnect_candidate(&chat, RECONNECT_QUESTION);
+            expected.extend([
+                ChatEntry::AgentThought("t1".into()),
+                ChatEntry::Tool {
+                    tool_call_id: "call-x".into(),
+                    name: "X".into(),
+                    input_json: "{}".into(),
+                    result: Some("result X".into()),
+                },
+                ChatEntry::AgentMessage(RECONNECT_QUESTION.into()),
+                reconnect_pause(&chat),
+            ]);
+            chat.tick_transport_events();
+            assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+            assert_reconnect_question_in_terminal(&mut chat);
+
+            reconnect_chunk(&chat, "next answer");
+            reconnect_candidate(&chat, "next answer.");
+            expected.push(ChatEntry::AgentMessage("next answer".into()));
+            chat.tick_transport_events();
+            assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+        }
+    }
+
+    fn assert_reconnect_question_in_terminal(chat: &mut Chat) {
+        let rendered = render_reconnect_transcript(chat);
+        let paused = crate::i18n::t("zc-goal-paused");
+        assert_eq!(
+            rendered.matches(RECONNECT_QUESTION).count(),
+            2,
+            "{rendered}"
+        );
+        assert_eq!(rendered.matches(&paused).count(), 1, "{rendered}");
+        assert!(rendered.rfind(RECONNECT_QUESTION).unwrap() < rendered.find(&paused).unwrap());
+    }
+
+    fn render_reconnect_transcript(chat: &mut Chat) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut acp = crate::acp::Acp::new(chat.rpc.clone());
+        let mut terminal = Terminal::new(TestBackend::new(120, 48)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::app::draw_app_frame(
+                    frame,
+                    crate::app::Mode::Chat,
+                    chat,
+                    &mut acp,
+                    |frame, rows, chat, _acp| {
+                        chat.draw_with_dock(frame, rows[1], None, None);
+                        chat.draw_dock_overlay(frame);
+                    },
+                );
+            })
+            .unwrap();
+        let area = active_state(chat)
+            .transcript_snapshot
+            .as_ref()
+            .expect("production chat draw captures transcript area")
+            .area;
+        overlay_text(&terminal, area)
+    }
+
+    fn reconnect_question_snapshot() -> serde_json::Value {
+        serde_json::json!([
+            {"role": "user", "content": RECONNECT_PROMPT},
+            {"role": "assistant", "content": RECONNECT_QUESTION},
+        ])
+    }
+
+    fn assert_received_pause_follows_one_question(chat: &mut Chat) {
+        let paused = crate::i18n::t("zc-goal-paused");
+        // The second tick must not reapply either the snapshot or the live notice.
+        for _ in 0..2 {
+            chat.tick_transport_events();
+            let rendered = render_reconnect_transcript(chat);
+            assert_eq!(
+                rendered.matches(RECONNECT_QUESTION).count(),
+                1,
+                "{rendered}"
+            );
+            assert_eq!(
+                rendered.matches(&paused).count(),
+                1,
+                "received post-snapshot Goal pause must render exactly once: {rendered}"
+            );
+            assert!(rendered.find(RECONNECT_QUESTION).unwrap() < rendered.find(&paused).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_manual_refresh_preserves_received_post_snapshot_pause() {
+        let (mut chat, mut rx, outbound) =
+            goal_reconnect_chat(GoalReconnectPath::AttachEntry, true).await;
+        chat.begin_session_refresh();
+        answer_refresh(&mut rx, &outbound, reconnect_question_snapshot(), "idle").await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while chat.session_refresh_rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("refresh result queued before the live pause");
+        assert!(chat.notif_rx.is_empty());
+        reconnect_pause(&chat);
+        assert_eq!(
+            chat.notif_rx.len(),
+            1,
+            "the live pause was received after the snapshot"
+        );
+        assert_received_pause_follows_one_question(&mut chat);
+    }
+
+    #[tokio::test]
+    async fn goal_manual_refresh_invalidation_is_scoped_to_applied_matching_events() {
+        use crate::wire::GoalResponse;
+        const CANDIDATE: &str = "A new live Goal candidate.";
+        const SNAPSHOT: &str = "A new durable snapshot entry.";
+        for (frame, matching_output) in [
+            ("candidate", Some(CANDIDATE.to_owned())),
+            (
+                "lifecycle",
+                Some(goal_response_message(&GoalResponse::NoCurrentGoal)),
+            ),
+            (
+                "completion",
+                Some(goal_response_message(&GoalResponse::BudgetRequired)),
+            ),
+            ("foreign", None),
+            ("stale_completion", None),
+            ("malformed", None),
+        ] {
+            let (mut chat, mut rx, outbound) =
+                goal_reconnect_chat(GoalReconnectPath::AttachEntry, false).await;
+            chat.background.push(state_for("foreign", "myagent"));
+            chat.begin_session_refresh();
+            answer_refresh(
+                &mut rx,
+                &outbound,
+                serde_json::json!([
+                    {"role": "user", "content": RECONNECT_PROMPT},
+                    {"role": "assistant", "content": SNAPSHOT},
+                ]),
+                "idle",
+            )
+            .await;
+            match frame {
+                "candidate" => reconnect_candidate(&chat, CANDIDATE),
+                "lifecycle" => chat.rpc.push_notification_for_test(
+                    "session/goal_update",
+                    serde_json::json!({"lifecycle": {
+                        "session_id": "sess-1", "response": {"kind": "no_current_goal"}
+                    }}),
+                ),
+                "completion" | "stale_completion" => chat
+                    .goal_completion_tx
+                    .try_send(GoalCompletion {
+                        session_id: if frame == "completion" {
+                            "sess-1".into()
+                        } else {
+                            "no-longer-tracked".into()
+                        },
+                        releases_launch_barrier: false,
+                        result: if frame == "completion" {
+                            Ok(GoalResponse::BudgetRequired)
+                        } else {
+                            Err("fixture rejected command".into())
+                        },
+                    })
+                    .unwrap(),
+                "foreign" => chat.rpc.push_notification_for_test(
+                    "session/goal_update",
+                    serde_json::json!({"paused_for_blocker": {"session_id": "foreign"}}),
+                ),
+                "malformed" => chat.rpc.push_notification_for_test(
+                    "session/goal_update",
+                    serde_json::json!({"paused_for_blocker": {
+                        "session_id": "sess-1", "unexpected": true
+                    }}),
+                ),
+                _ => unreachable!(),
+            }
+            finish_refresh(&mut chat).await;
+            let entries = active_state(&mut chat).entries();
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|entry| matches!(entry,
+                        ChatEntry::AgentMessage(text) if text.as_ref() == SNAPSHOT
+                    ))
+                    .count(),
+                usize::from(matching_output.is_none()),
+                "{frame}: {entries:?}"
+            );
+            if let Some(output) = matching_output {
+                assert_eq!(
+                    entries
+                        .iter()
+                        .filter(|entry| matches!(entry,
+                            ChatEntry::AgentMessage(text) | ChatEntry::SystemMessage(text)
+                            if text.as_ref() == output
+                        ))
+                        .count(),
+                    1,
+                    "{frame}: {entries:?}"
+                );
+            }
+            if frame == "foreign" {
+                assert_eq!(
+                    chat.state_for_session("foreign")
+                        .unwrap()
+                        .entries()
+                        .iter()
+                        .filter(|entry| matches!(entry,
+                            ChatEntry::SystemMessage(text)
+                            if text.as_ref() == crate::i18n::t("zc-goal-paused")
+                        ))
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_preserves_fallback_notice_with_full_candidate() {
+        // The daemon streams this presentation-only attribution after the
+        // answer. Its durable candidate contains only the answer itself.
+        const NOTICE: &str = P5_FALLBACK_NOTICE;
+        let (mut chat, _writer_rx, _outbound) =
+            goal_reconnect_chat(GoalReconnectPath::StartResume, false).await;
+        let history = active_state(&mut chat).entries().to_vec();
+        reconnect_chunk(&chat, RECONNECT_SUFFIX);
+        p5_marked_chunk(&chat, &format!("\n\n{NOTICE}"));
+        reconnect_candidate(&chat, RECONNECT_QUESTION);
+        let paused = reconnect_pause(&chat);
+        chat.tick_transport_events();
+
+        let entries = active_state(&mut chat).entries();
+        assert_eq!(&entries[..history.len()], history.as_slice());
+        let (last, output) = entries[history.len()..].split_last().expect("Goal output");
+        assert_eq!(last, &paused);
+        // The attribution may share the answer row or have its own row.
+        let visible: Vec<_> = output
+            .iter()
+            .flat_map(|entry| match entry {
+                ChatEntry::AgentMessage(text) | ChatEntry::SystemMessage(text) => text.lines(),
+                other => panic!("unexpected Goal output: {other:?}"),
+            })
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(visible, [RECONNECT_QUESTION, NOTICE]);
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_presentation_tail_at_each_cutover() {
+        let annotations = ["\n\nR", "\n\nN"];
+        for (answer_tail, observed, expected) in [
+            (Some(RECONNECT_SUFFIX), &annotations[1..], "\n\nN"),
+            (None, &annotations[1..], "\n\nN"),
+            (None, &annotations[..], "\n\nR\n\nN"),
+        ] {
+            let (mut chat, _writer_rx, _outbound) =
+                goal_reconnect_chat(GoalReconnectPath::StartResume, false).await;
+            let mut entries = active_state(&mut chat).entries().to_vec();
+            if let Some(tail) = answer_tail {
+                reconnect_chunk(&chat, tail);
+            }
+            for annotation in observed {
+                p5_marked_chunk(&chat, annotation);
+            }
+            reconnect_candidate(&chat, RECONNECT_QUESTION);
+            entries.extend([
+                ChatEntry::AgentMessage(format!("{RECONNECT_QUESTION}{expected}").into()),
+                reconnect_pause(&chat),
+            ]);
+            chat.tick_transport_events();
+            assert_eq!(active_state(&mut chat).entries(), entries.as_slice());
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_presentation_preserves_committed_loop_notice_once() {
+        let (mut chat, _writer_rx, _outbound) =
+            goal_reconnect_chat(GoalReconnectPath::StartResume, false).await;
+        let mut expected = active_state(&mut chat).entries().to_vec();
+        reconnect_chunk(&chat, "S\n\n");
+        reconnect_chunk(&chat, "narration");
+        let tool = p5_tool(&chat, "X");
+        reconnect_chunk(&chat, RECONNECT_QUESTION);
+        reconnect_candidate(&chat, &format!("S\n\n{RECONNECT_QUESTION}"));
+        let pause = reconnect_pause(&chat);
+        expected.extend([
+            ChatEntry::AgentMessage("S\n\nnarration".into()),
+            tool,
+            ChatEntry::AgentMessage(RECONNECT_QUESTION.into()),
+            pause,
+        ]);
+        chat.tick_transport_events();
+        assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_presentation_preserves_provider_tool_split() {
+        let (mut chat, _writer_rx, _outbound) =
+            goal_reconnect_chat(GoalReconnectPath::StartResume, false).await;
+        let mut expected = active_state(&mut chat).entries().to_vec();
+        reconnect_chunk(&chat, "Which option ");
+        let tool = p5_tool(&chat, "P");
+        reconnect_chunk(&chat, RECONNECT_SUFFIX);
+        reconnect_candidate(&chat, RECONNECT_QUESTION);
+        expected.extend([
+            ChatEntry::AgentMessage("Which option ".into()),
+            tool,
+            ChatEntry::AgentMessage(RECONNECT_SUFFIX.into()),
+            reconnect_pause(&chat),
+        ]);
+        chat.tick_transport_events();
+        assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_presentation_commit_state_does_not_leak_to_next_turn() {
+        let (mut chat, _writer_rx, _outbound) =
+            goal_reconnect_chat(GoalReconnectPath::StartResume, false).await;
+        reconnect_chunk(&chat, "S\n\n");
+        reconnect_chunk(&chat, "narration");
+        p5_tool(&chat, "X");
+        reconnect_chunk(&chat, RECONNECT_QUESTION);
+        reconnect_candidate(&chat, &format!("S\n\n{RECONNECT_QUESTION}"));
+        reconnect_pause(&chat);
+        chat.tick_transport_events();
+        let mut expected = active_state(&mut chat).entries().to_vec();
+
+        reconnect_chunk(&chat, "next answer");
+        reconnect_candidate(&chat, "next answer.");
+        expected.push(ChatEntry::AgentMessage("next answer".into()));
+        chat.tick_transport_events();
+        assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_presentation_tool_without_text_keeps_full_final_round() {
+        let (mut chat, _writer_rx, _outbound) =
+            goal_reconnect_chat(GoalReconnectPath::AttachEntry, true).await;
+        let mut expected = active_state(&mut chat).entries().to_vec();
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "agent_thought_chunk", "session_id": "sess-1", "text": "t1",
+            }),
+        );
+        let tool = p5_tool(&chat, "X");
+        reconnect_chunk(&chat, "Which option ");
+        reconnect_chunk(&chat, RECONNECT_SUFFIX);
+        reconnect_candidate(&chat, RECONNECT_QUESTION);
+        expected.extend([
+            ChatEntry::AgentThought("t1".into()),
+            tool,
+            ChatEntry::AgentMessage(RECONNECT_QUESTION.into()),
+            reconnect_pause(&chat),
+        ]);
+        chat.tick_transport_events();
+        assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_presentation_markers_are_inert_on_ordinary_panes() {
+        for path in [
+            None,
+            Some(GoalReconnectPath::StartFreshChat),
+            Some(GoalReconnectPath::AttachAcp),
+        ] {
+            let (mut chat, _writer_rx) = if let Some(path) = path {
+                let (chat, writer_rx, _outbound) = goal_reconnect_chat(path, false).await;
+                (chat, writer_rx)
+            } else {
+                let (mut chat, writer_rx) = test_chat();
+                chat.phase = ChatPhase::Active(Box::new(state()));
+                (chat, writer_rx)
+            };
+            let mut expected = active_state(&mut chat).entries().to_vec();
+            reconnect_chunk(&chat, "par");
+            p5_marked_chunk(&chat, "\n\nN");
+            reconnect_candidate(&chat, "partial");
+            expected.push(ChatEntry::AgentMessage("par\n\nN".into()));
+            chat.tick_transport_events();
+            assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_presentation_marker_is_inert_after_text_commit() {
+        let (mut chat, _writer_rx, _outbound) =
+            goal_reconnect_chat(GoalReconnectPath::StartResume, false).await;
+        let mut expected = active_state(&mut chat).entries().to_vec();
+        reconnect_chunk(&chat, "earlier text");
+        let tool = p5_tool(&chat, "X");
+        reconnect_chunk(&chat, RECONNECT_QUESTION);
+        p5_marked_chunk(&chat, "\n\nN");
+        reconnect_candidate(&chat, &format!("S\n\n{RECONNECT_QUESTION}"));
+        expected.extend([
+            ChatEntry::AgentMessage("earlier text".into()),
+            tool,
+            ChatEntry::AgentMessage(format!("{RECONNECT_QUESTION}\n\nN").into()),
+            reconnect_pause(&chat),
+        ]);
+        chat.tick_transport_events();
+        assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_presentation_does_not_infer_unmarked_notice() {
+        let (mut chat, _writer_rx, _outbound) =
+            goal_reconnect_chat(GoalReconnectPath::StartResume, false).await;
+        let mut expected = active_state(&mut chat).entries().to_vec();
+        reconnect_chunk(&chat, RECONNECT_SUFFIX);
+        reconnect_chunk(&chat, &format!("\n\n{P5_FALLBACK_NOTICE}"));
+        reconnect_candidate(&chat, RECONNECT_QUESTION);
+        expected.extend([
+            ChatEntry::AgentMessage(RECONNECT_QUESTION.into()),
+            reconnect_pause(&chat),
+        ]);
+        chat.tick_transport_events();
+        assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_presentation_replacement_initializes_ordinary_rendering() {
+        let (mut chat, _writer_rx, _outbound) =
+            goal_reconnect_chat(GoalReconnectPath::StartResume, false).await;
+        reconnect_chunk(&chat, "old session live answer");
+        p5_marked_chunk(&chat, "\n\nOld session notice");
+        chat.tick_transport_events();
+        active_state(&mut chat).reset_for_session(
+            "replacement".into(),
+            None,
+            crate::todo_tracker::TodoTrackerSettings::default(),
+        );
+
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "agent_message_chunk", "session_id": "replacement", "text": "par",
+            }),
+        );
+        chat.rpc.push_notification_for_test(
+            "session/goal_update",
+            serde_json::json!({
+                "verified_candidate": { "session_id": "replacement", "candidate": "partial" },
+            }),
+        );
+        chat.tick_transport_events();
+        assert_eq!(
+            active_state(&mut chat).entries(),
+            &[ChatEntry::AgentMessage("par".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_orphan_tool_result_does_not_add_a_row() {
+        let (mut chat, _writer_rx, _outbound) =
+            goal_reconnect_chat(GoalReconnectPath::AttachEntry, true).await;
+        let expected = active_state(&mut chat).entries().to_vec();
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "tool_result", "session_id": "sess-1", "tool_call_id": "orphan",
+                "raw_output": "result without a visible call",
+            }),
+        );
+        chat.tick_transport_events();
+        assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_question_precedes_pause_whether_loaded_or_live() {
+        for question_in_history in [true, false] {
+            let (mut chat, _writer_rx, _outbound) =
+                goal_reconnect_chat(GoalReconnectPath::StartResume, question_in_history).await;
+            let mut expected = active_state(&mut chat).entries().to_vec();
+            if !question_in_history {
+                reconnect_candidate(&chat, RECONNECT_QUESTION);
+                expected.push(ChatEntry::AgentMessage(RECONNECT_QUESTION.into()));
+            }
+            expected.push(reconnect_pause(&chat));
+            chat.tick_transport_events();
+            assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_fully_streamed_answer_is_not_duplicated_and_next_turn_is_normal() {
+        let (mut chat, _writer_rx, _outbound) =
+            goal_reconnect_chat(GoalReconnectPath::StartResume, false).await;
+        let mut expected = active_state(&mut chat).entries().to_vec();
+        reconnect_chunk(&chat, "full answer");
+        reconnect_candidate(&chat, "full answer");
+        expected.push(ChatEntry::AgentMessage("full answer".into()));
+        chat.tick_transport_events();
+        assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+
+        reconnect_chunk(&chat, "next answer");
+        reconnect_candidate(&chat, "next answer.");
+        expected.push(ChatEntry::AgentMessage("next answer".into()));
+        chat.tick_transport_events();
+        assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_does_not_change_ordinary_pane_stream_precedence() {
+        let (mut chat, _writer_rx) = test_chat();
+        chat.phase = ChatPhase::Active(Box::new(state()));
+        reconnect_chunk(&chat, "par");
+        reconnect_candidate(&chat, "partial");
+        chat.tick_transport_events();
+        assert_eq!(
+            active_state(&mut chat).entries(),
+            &[ChatEntry::AgentMessage("par".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_preserves_stream_precedence_on_resumed_acp() {
+        let (mut chat, _writer_rx, _outbound) =
+            goal_reconnect_chat(GoalReconnectPath::AttachAcp, false).await;
+        let mut expected = active_state(&mut chat).entries().to_vec();
+        reconnect_chunk(&chat, "par");
+        reconnect_candidate(&chat, "partial");
+        chat.tick_transport_events();
+        expected.push(ChatEntry::AgentMessage("par".into()));
+        assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_preserves_stream_precedence_on_fresh_chat() {
+        let (mut chat, _writer_rx, _outbound) =
+            goal_reconnect_chat(GoalReconnectPath::StartFreshChat, false).await;
+        reconnect_chunk(&chat, "par");
+        reconnect_candidate(&chat, "partial");
+        chat.tick_transport_events();
+        assert_eq!(
+            active_state(&mut chat).entries(),
+            &[ChatEntry::AgentMessage("par".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_failure_keeps_partial_before_error_and_next_turn_is_normal() {
+        let (mut chat, _writer_rx, _outbound) =
+            goal_reconnect_chat(GoalReconnectPath::AttachEntry, false).await;
+        let mut expected = active_state(&mut chat).entries().to_vec();
+        let error = "turn failed: provider returned 429";
+        reconnect_chunk(&chat, "par");
+        chat.rpc.push_notification_for_test(
+            "session/update",
+            serde_json::json!({
+                "type": "turn_complete", "session_id": "sess-1", "outcome": "failed",
+                "content": error, "goal_owned": true,
+            }),
+        );
+        expected.extend([
+            ChatEntry::AgentMessage("par".into()),
+            ChatEntry::SystemMessage(error.into()),
+        ]);
+        chat.tick_transport_events();
+        let active = active_state(&mut chat);
+        assert_eq!(active.entries(), expected.as_slice());
+        assert!(
+            active.last_error.is_none(),
+            "Goal failure is not an ordinary prompt failure"
+        );
+
+        reconnect_chunk(&chat, "next answer");
+        reconnect_candidate(&chat, "next answer.");
+        expected.push(ChatEntry::AgentMessage("next answer".into()));
+        chat.tick_transport_events();
+        assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_empty_candidate_preserves_partial() {
+        let (mut chat, _writer_rx, _outbound) =
+            goal_reconnect_chat(GoalReconnectPath::StartResume, false).await;
+        let mut expected = active_state(&mut chat).entries().to_vec();
+        reconnect_chunk(&chat, "par");
+        reconnect_candidate(&chat, "");
+        expected.push(ChatEntry::AgentMessage("par".into()));
+        chat.tick_transport_events();
+        assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn goal_reconnect_rejected_or_queued_command_does_not_steal_current_candidate() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        for (command, response, notice) in [
+            (
+                "/goal start Continue the repair",
+                serde_json::json!({ "kind": "already_active" }),
+                "zc-goal-already-active",
+            ),
+            (
+                "/goal resume",
+                serde_json::json!({ "kind": "queued", "status": "resume" }),
+                "zc-goal-queued-resume",
+            ),
+        ] {
+            let (mut chat, mut rx, outbound) =
+                goal_reconnect_chat(GoalReconnectPath::StartResume, false).await;
+            let mut expected = active_state(&mut chat).entries().to_vec();
+            reconnect_chunk(&chat, RECONNECT_SUFFIX);
+            chat.tick_transport_events();
+            assert_eq!(active_state(&mut chat).streaming_text, RECONNECT_SUFFIX);
+
+            // The initial transport tick polls branch status for the resumed cwd.
+            let request = next_rpc_request(&mut rx, "resumed pane polls branch status").await;
+            assert_eq!(request["method"], method::SESSION_GIT_BRANCH);
+            assert_eq!(request["params"]["session_id"], "sess-1");
+            respond_ok(
+                &outbound,
+                &request,
+                serde_json::json!({ "branch": null, "hash": null }),
+            );
+
+            active_state(&mut chat).input_bar.insert_text(command);
+            let mut terminal: crate::config_manager::Term = ratatui::Terminal::with_options(
+                crate::terminal_backend::WideCellCleanupBackend::new(std::io::stdout()),
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 100, 30)),
+                },
+            )
+            .unwrap();
+            chat.handle_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut terminal,
+            )
+            .await;
+            let request = next_rpc_request(&mut rx, "composer submits Goal command").await;
+            assert_eq!(request["method"], method::SESSION_GOAL);
+            assert_eq!(request["params"]["session_id"], "sess-1");
+            assert_eq!(request["params"]["command"], command);
+
+            reconnect_candidate(&chat, RECONNECT_QUESTION);
+            let pause = reconnect_pause(&chat);
+            chat.tick_transport_events();
+            assert_eq!(active_state(&mut chat).entries(), expected.as_slice());
+
+            respond_ok(
+                &outbound,
+                &request,
+                serde_json::json!({ "response": response }),
+            );
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while chat.goal_completion_rx.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("Goal acknowledgement must arrive");
+            chat.tick_transport_events();
+            expected.extend([
+                ChatEntry::SystemMessage(crate::i18n::t(notice).into()),
+                ChatEntry::AgentMessage(RECONNECT_QUESTION.into()),
+                pause,
+            ]);
+            assert_eq!(
+                active_state(&mut chat).entries(),
+                expected.as_slice(),
+                "{command}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn goal_start_ack_is_rendered_before_buffered_execution_events() {
         let (mut chat, _writer_rx) = test_chat();
@@ -27558,6 +30835,7 @@ mod tests {
         s.apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
             text: "streaming...".to_string(),
+            presentation_only: false,
         });
         assert_eq!(s.current_agent_text(), "streaming...");
     }
@@ -27579,10 +30857,12 @@ mod tests {
         s.apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
             text: "Hello".to_string(),
+            presentation_only: false,
         });
         s.apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
             text: " world".to_string(),
+            presentation_only: false,
         });
         assert_eq!(s.current_agent_text(), "Hello world");
     }
@@ -30358,6 +33638,7 @@ mod tests {
         s.apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
             text: "Here is".to_string(),
+            presentation_only: false,
         });
         // Thought entry committed before streaming text starts.
         assert_eq!(s.entries().len(), 1);
@@ -30377,10 +33658,12 @@ mod tests {
         s.apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
             text: "Hello".to_string(),
+            presentation_only: false,
         });
         s.apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
             text: " world".to_string(),
+            presentation_only: false,
         });
         // Only one AgentThought entry, not two.
         assert_eq!(s.entries().len(), 1);
@@ -30398,6 +33681,7 @@ mod tests {
         s.apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
             text: "I will run ls.".to_string(),
+            presentation_only: false,
         });
 
         // Tool call interrupts the text stream.
@@ -30439,6 +33723,7 @@ mod tests {
         s.apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
             text: "Running ls.".to_string(),
+            presentation_only: false,
         });
         // Tool call flushes pre-tool text.
         s.apply_update(SessionUpdate::ToolCall {
@@ -30457,6 +33742,7 @@ mod tests {
         s.apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
             text: "Done.".to_string(),
+            presentation_only: false,
         });
         assert_eq!(s.current_agent_text(), "Done.");
 
@@ -30515,6 +33801,7 @@ mod tests {
         s.apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
             text: "Before tool.".to_string(),
+            presentation_only: false,
         });
         s.apply_update(SessionUpdate::ToolCall {
             session_id: "sess-1".to_string(),
@@ -30597,6 +33884,7 @@ mod tests {
         s.apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
             text: "partial agent response".to_string(),
+            presentation_only: false,
         });
 
         s.apply_update(SessionUpdate::TurnComplete {
@@ -30644,6 +33932,7 @@ mod tests {
         s.apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
             text: "Done".to_string(),
+            presentation_only: false,
         });
         s.commit_turn("Done".to_string(), true);
         assert_eq!(s.current_agent_text(), "");
@@ -32573,6 +35862,7 @@ mod tests {
         });
         s.copy_feedback = Some(CopyFeedback {
             target: CopyFeedbackTarget::Overlay(Rect::new(1, 1, 8, 1)),
+            outcome: crate::clipboard::CopyOutcome::Copied,
             shown_at: Instant::now(),
         });
         s.reset_for_session(
@@ -32866,31 +36156,29 @@ mod tests {
         use crate::client::MessageEntry;
         use ratatui::{Terminal, backend::TestBackend};
         let mut s = state();
-        s.load_history(
-            vec![
-                MessageEntry {
-                    role: "user".to_string(),
-                    content: "question".to_string(),
-                    ..Default::default()
-                },
-                MessageEntry {
-                    role: "assistant".to_string(),
-                    content: "partial answer".to_string(),
-                    ..Default::default()
-                },
-                MessageEntry {
-                    role: "system".to_string(),
-                    content: "localized recovery notice".to_string(),
-                    ..Default::default()
-                },
-                MessageEntry {
-                    role: "user".to_string(),
-                    content: "continue".to_string(),
-                    ..Default::default()
-                },
-            ],
-            true,
-        );
+        let mut messages = vec![
+            MessageEntry {
+                role: "user".to_string(),
+                content: "question".to_string(),
+                ..Default::default()
+            },
+            MessageEntry {
+                role: "assistant".to_string(),
+                content: "partial answer".to_string(),
+                ..Default::default()
+            },
+            MessageEntry {
+                role: "system".to_string(),
+                content: "localized recovery notice".to_string(),
+                ..Default::default()
+            },
+            MessageEntry {
+                role: "user".to_string(),
+                content: "continue".to_string(),
+                ..Default::default()
+            },
+        ];
+        s.load_history(messages.clone(), true);
         assert!(matches!(
             s.entries.as_slice(),
             [ChatEntry::UserMessage { .. }, ChatEntry::AgentMessage(partial),
@@ -32916,6 +36204,45 @@ mod tests {
             .expect("recovery notice is visible in the final terminal cells");
         let next = text.find("continue").expect("next prompt is visible");
         assert!(partial < notice && notice < next, "{text}");
+
+        let s = active_state(&mut chat);
+        s.browse_cursor = Some(3);
+        s.browse_anchor = Some(1);
+        s.browse_multi.insert(2);
+        let prefix = s.transcript_layout.view().cached_lines.clone();
+        messages.push(MessageEntry {
+            role: "assistant".to_string(),
+            content: "external answer".to_string(),
+            ..Default::default()
+        });
+        s.refresh_history(messages.clone(), true).unwrap();
+        assert_eq!(s.browse_cursor, Some(3));
+        assert_eq!(s.browse_anchor, Some(1));
+        assert!(s.browse_multi.contains(&2));
+        assert_eq!(
+            &s.transcript_layout.view().cached_lines[..prefix.len()],
+            prefix.as_slice()
+        );
+
+        // A changed prefix also maps the unchanged notice's identity.
+        messages.insert(
+            0,
+            MessageEntry {
+                role: "user".to_string(),
+                content: "earlier prompt".to_string(),
+                ..Default::default()
+            },
+        );
+        s.refresh_history(messages, true).unwrap();
+        assert_eq!(s.browse_cursor, Some(4));
+        assert_eq!(s.browse_anchor, Some(2));
+        assert!(s.browse_multi.contains(&3));
+        terminal
+            .draw(|frame| chat.draw_with_dock(frame, area, None, None))
+            .unwrap();
+        let text = overlay_text(&terminal, area);
+        assert!(text.contains("localized recovery notice"));
+        assert!(text.contains("external answer"));
     }
 
     #[test]
@@ -32978,6 +36305,7 @@ mod tests {
                     role: "assistant".to_string(),
                     content: "Tool call: shell\n{}".to_string(),
                     kind: MessageEntryKind::ToolCall,
+                    reply_occurrence: None,
                     tool_call_id: Some("call-1".to_string()),
                     tool_name: Some("shell".to_string()),
                     tool_input: Some(serde_json::json!({"command": "pwd"})),
@@ -32987,6 +36315,7 @@ mod tests {
                     role: "tool".to_string(),
                     content: "Tool result: shell\n/tmp".to_string(),
                     kind: MessageEntryKind::ToolResult,
+                    reply_occurrence: None,
                     tool_call_id: Some("call-1".to_string()),
                     tool_name: Some("shell".to_string()),
                     tool_input: None,
@@ -33019,6 +36348,7 @@ mod tests {
                 role: "assistant".to_string(),
                 content: "tool call".to_string(),
                 kind: MessageEntryKind::ToolCall,
+                reply_occurrence: None,
                 tool_call_id: Some("call-1".to_string()),
                 tool_name: Some("shell".to_string()),
                 tool_input: Some(serde_json::json!({})),
@@ -33202,10 +36532,7 @@ mod tests {
         chat.session_order = vec!["sess-1".to_string()];
         chat.session_resync_in_flight.insert(
             "sess-1".to_string(),
-            ResyncInFlight {
-                mode: SessionResyncMode::Reattach,
-                owned_turn: None,
-            },
+            ResyncInFlight::new(SessionResyncMode::Reattach, None),
         );
         let s = active_state(&mut chat);
         s.set_pending_elicitation(single_elicitation());
@@ -33218,6 +36545,7 @@ mod tests {
         assert!(writer_rx.try_recv().is_err(), "cancel is sent only once");
         chat.apply_session_resync_result(SessionResyncResult {
             session_id: "sess-1".to_string(),
+            ticket: Arc::clone(&chat.session_resync_in_flight["sess-1"].ticket),
             result: Ok(SessionResyncSnapshot {
                 messages: Vec::new(),
                 message_count: 0,
@@ -33325,10 +36653,7 @@ mod tests {
         chat.session_order = vec!["sess-1".to_string()];
         chat.session_resync_in_flight.insert(
             "sess-1".to_string(),
-            ResyncInFlight {
-                mode: SessionResyncMode::Reattach,
-                owned_turn: None,
-            },
+            ResyncInFlight::new(SessionResyncMode::Reattach, None),
         );
         assert!(matches!(
             chat.try_install_elicitation(inbound_single_elicitation("e-mid", "sess-1")),
@@ -33337,6 +36662,7 @@ mod tests {
 
         chat.apply_session_resync_result(SessionResyncResult {
             session_id: "sess-1".to_string(),
+            ticket: Arc::clone(&chat.session_resync_in_flight["sess-1"].ticket),
             result: Ok(SessionResyncSnapshot {
                 messages: Vec::new(),
                 message_count: 0,
@@ -33370,6 +36696,7 @@ mod tests {
         state.apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
             text: "Answer this one:".to_string(),
+            presentation_only: false,
         });
         state.apply_update(SessionUpdate::ToolCall {
             session_id: "sess-1".to_string(),
@@ -33906,6 +37233,7 @@ mod tests {
                 active.apply_update(SessionUpdate::AgentMessageChunk {
                     session_id: "sess-1".to_string(),
                     text: "last streamed chunk".to_string(),
+                    presentation_only: false,
                 });
                 assert!(!matches!(active.turn_status, TurnStatus::Cancelling));
                 assert!(active.cancel_started_at.is_some());
@@ -34073,6 +37401,7 @@ mod tests {
         active_state(&mut chat).apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
             text: "https://example.com".to_string(),
+            presentation_only: false,
         });
         respond_ok(&chat.rpc_out, &request, serde_json::json!({}));
         tokio::task::yield_now().await;
@@ -34100,6 +37429,7 @@ mod tests {
         state.apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
             text: "/long-path?query=yes".to_string(),
+            presentation_only: false,
         });
         assert!(matches!(
             state.transcript_layout.view().dirty,
@@ -34671,6 +38001,8 @@ mod tests {
             serde_json::json!({"completed": {"session_id": "sess-1", "error": "unexpected"}}),
             serde_json::json!({"paused_for_blocker": {"session_id": "sess-1", "error": "unexpected"}}),
             serde_json::json!({"verified_candidate": {"session_id": "sess-1", "candidate": false}}),
+            serde_json::json!({"verified_candidate": {"session_id": "sess-1", "candidate": "answer", "reply_occurrence": 1}}),
+            serde_json::json!({"verified_candidate": {"session_id": "sess-1", "candidate": "answer", "unexpected": "fixture:1"}}),
         ] {
             assert!(parse_goal_update(&invalid).is_none(), "{invalid}");
         }
@@ -34760,6 +38092,7 @@ mod tests {
         active_state(&mut chat).apply_update(SessionUpdate::AgentMessageChunk {
             session_id: "sess-1".to_string(),
             text: "accepted result".to_string(),
+            presentation_only: false,
         });
 
         chat.drain_notifications();
@@ -35072,6 +38405,77 @@ mod tests {
                 "{kind:?}: Esc must close the popup"
             );
             assert!(!state.in_browse_mode());
+        }
+    }
+
+    #[test]
+    fn connected_composer_copy_feedback_reaches_chat_and_code_info_bar() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let _guard = crate::keymap::overrides::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::keymap::overrides::reset();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _runtime_guard = runtime.enter();
+        for kind in [PaneKind::Chat, PaneKind::Acp] {
+            let (tx, mut rx) = mpsc::channel::<String>(16);
+            let rpc = Arc::new(RpcOutbound::new(tx));
+            let client = Arc::new(RpcClient::with_rpc(rpc));
+            let mut chat = Chat::new(client, kind);
+            let mut active = state();
+            active
+                .input_bar
+                .load_for_edit("selected draft".into(), Vec::new());
+            chat.phase = ChatPhase::Active(Box::new(active));
+            let mut term: crate::config_manager::Term = ratatui::Terminal::with_options(
+                crate::terminal_backend::WideCellCleanupBackend::new(std::io::stdout()),
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 100, 30)),
+                },
+            )
+            .expect("test terminal");
+            runtime.block_on(chat.handle_key(
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+                &mut term,
+            ));
+            let copy = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            let outcome = crate::clipboard::CopyOutcome::TerminalRequested;
+            crate::clipboard::with_copy_result(Ok(outcome), || {
+                assert!(!runtime.block_on(chat.handle_key(copy, &mut term)));
+            });
+            assert_eq!(
+                active_state(&mut chat).info_message.as_ref().unwrap().text,
+                outcome.notice()
+            );
+            assert_eq!(active_state(&mut chat).input_bar.input(), "selected draft");
+            assert!(active_state(&mut chat).input_bar.has_selection());
+
+            for key in ['c', 'x'] {
+                let error =
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "writer rejected copy");
+                let expected = crate::clipboard::copy_failure_notice(&error);
+                crate::clipboard::with_copy_result(Err(error), || {
+                    assert!(!runtime.block_on(chat.handle_key(
+                        KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL),
+                        &mut term,
+                    )));
+                });
+                assert_eq!(
+                    active_state(&mut chat).info_message.as_ref().unwrap().text,
+                    expected
+                );
+                assert_eq!(active_state(&mut chat).input_bar.input(), "selected draft");
+                assert!(active_state(&mut chat).input_bar.has_selection());
+                assert!(
+                    chat.wants_quit_chord(&copy),
+                    "failed copy keeps composer ownership"
+                );
+            }
+            assert!(rx.try_recv().is_err(), "composer copy must not issue RPCs");
         }
     }
 

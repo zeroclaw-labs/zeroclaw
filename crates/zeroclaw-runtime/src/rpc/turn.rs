@@ -1,6 +1,8 @@
 //! Shared turn execution. Single source of truth for spawn-drain-cancel.
 
-use crate::agent::agent::{Agent, StreamedTurnError, StreamedTurnSuccess, TurnEvent};
+use crate::agent::agent::{
+    Agent, NativeStreamedTurnSuccess, StreamedTurnError, StreamedTurnSuccess, TurnEvent,
+};
 use crate::agent::cost::{TOOL_LOOP_COST_TRACKING_CONTEXT, ToolLoopCostTrackingContext};
 use crate::agent::loop_::is_tool_loop_cancelled;
 use crate::rpc::types::{ProviderUsageTotals, TurnUsageTotals};
@@ -8,6 +10,7 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 use zeroclaw_api::model_provider::ConversationMessage;
+use zeroclaw_providers::turn_accounting::UsageFold;
 
 pub enum TurnOutcome {
     Completed {
@@ -142,6 +145,47 @@ where
         + Send,
 {
     let (prepare, on_event) = callbacks;
+    execute_turn_prepared_with_native_reply_occurrence(
+        agent,
+        prompt,
+        cancel,
+        attribution,
+        cost_context,
+        connection_activity,
+        steering_rx,
+        admission,
+        (
+            move |guard| async move { prepare(guard).await.map(|guard| (guard, None)) },
+            on_event,
+        ),
+    )
+    .await
+    .map(|(outcome, _)| outcome)
+}
+
+pub(crate) async fn execute_turn_prepared_with_native_reply_occurrence<F, Fut, P, Prep>(
+    agent: Arc<Mutex<Agent>>,
+    prompt: String,
+    cancel: CancellationToken,
+    attribution: TurnAttribution,
+    cost_context: Option<ToolLoopCostTrackingContext>,
+    connection_activity: Option<crate::rpc::ConnectionActivity>,
+    steering_rx: Option<mpsc::Receiver<crate::agent::SteeringInput>>,
+    admission: Option<TurnAdmission>,
+    callbacks: (P, F),
+) -> Result<(TurnOutcome, Option<String>), TurnError>
+where
+    F: Fn(TurnEvent) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+    P: FnOnce(tokio::sync::OwnedMutexGuard<Agent>) -> Prep + Send + 'static,
+    Prep: std::future::Future<
+            Output = Result<
+                (tokio::sync::OwnedMutexGuard<Agent>, Option<String>),
+                StreamedTurnError,
+            >,
+        > + Send,
+{
+    let (prepare, on_event) = callbacks;
     let (event_tx, mut event_rx) = mpsc::channel::<TurnEvent>(64);
     let cancel_clone = cancel.clone();
     let session_key = attribution.session_key.clone();
@@ -154,7 +198,7 @@ where
         let _connection_activity = connection_activity;
         let mut steering_rx = steering_rx;
         let guard = agent.lock_owned().await;
-        let mut guard = prepare(guard).await?;
+        let (mut guard, reply_occurrence) = prepare(guard).await?;
         // Judged on this guard, with no await before the turn starts under
         // it: every earlier check predates at least this lock wait.
         if let Some(admit) = admission
@@ -182,11 +226,12 @@ where
                 .scope(
                     cost_context,
                     guard
-                        .turn_streamed_with_steering_state(
+                        .turn_streamed_with_native_reply_occurrence(
                             &prompt,
                             event_tx,
                             Some(cancel_clone),
                             steering_rx.as_mut(),
+                            reply_occurrence,
                         )
                         .instrument(span),
                 )
@@ -239,22 +284,20 @@ where
                     // processed, the guard aborts what it still owns instead of
                     // leaving a detached task behind.
                     let _ = handle.await;
-                    Ok(TurnOutcome::Cancelled {
-                        partial_text: accumulated_text,
-                        messages: Vec::new(),
-                    })
+                    Ok((
+                        TurnOutcome::Cancelled {
+                            partial_text: accumulated_text,
+                            messages: Vec::new(),
+                        },
+                        None,
+                    ))
                 }
             }
         }
     }
 }
 
-type TurnJoinHandle = tokio::task::JoinHandle<
-    std::result::Result<
-        crate::agent::agent::StreamedTurnSuccess,
-        crate::agent::agent::StreamedTurnError,
-    >,
->;
+type TurnJoinHandle = tokio::task::JoinHandle<Result<NativeStreamedTurnSuccess, StreamedTurnError>>;
 
 /// Owner of the spawned turn task for the whole lifetime of
 /// [`execute_turn`].
@@ -328,7 +371,7 @@ where
                 // this return: bound each delivery and stop draining (but
                 // still report the join) once the deadline is reached.
                 while let Ok(event) = event_rx.try_recv() {
-                    if let TurnEvent::Chunk { ref delta } = event {
+                    if let TurnEvent::Chunk { ref delta } | TurnEvent::NativeReplyChunk { ref delta, .. } = event {
                         accumulated.push_str(delta);
                     }
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -341,7 +384,7 @@ where
             maybe_event = event_rx.recv(), if !event_rx_closed => {
                 match maybe_event {
                     Some(event) => {
-                        if let TurnEvent::Chunk { ref delta } = event {
+                        if let TurnEvent::Chunk { ref delta } | TurnEvent::NativeReplyChunk { ref delta, .. } = event {
                             accumulated.push_str(delta);
                         }
                         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -366,34 +409,44 @@ const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// `Completed`; a cooperative cancel yields `Cancelled` carrying the messages
 /// the task committed so persistence never depends on the abort/commit race.
 fn outcome_from_task_result(
-    joined: Result<StreamedTurnSuccess, StreamedTurnError>,
+    joined: Result<NativeStreamedTurnSuccess, StreamedTurnError>,
     accumulated_text: String,
-) -> Result<TurnOutcome, TurnError> {
+) -> Result<(TurnOutcome, Option<String>), TurnError> {
     match joined {
-        Ok(StreamedTurnSuccess {
-            response,
-            new_messages,
-            safeguard_fallback,
-            final_context_limits,
-            ..
-        }) => Ok(TurnOutcome::Completed {
-            text: response,
-            messages: new_messages,
-            safeguard_fallback,
-            final_context_limits,
-        }),
+        Ok(NativeStreamedTurnSuccess {
+            turn:
+                StreamedTurnSuccess {
+                    response,
+                    new_messages,
+                    safeguard_fallback,
+                    final_context_limits,
+                    ..
+                },
+            reply_occurrence,
+        }) => Ok((
+            TurnOutcome::Completed {
+                text: response,
+                messages: new_messages,
+                safeguard_fallback,
+                final_context_limits,
+            },
+            reply_occurrence,
+        )),
         Err(StreamedTurnError {
             error,
             committed_response,
             new_messages,
-        }) if is_tool_loop_cancelled(&error) => Ok(TurnOutcome::Cancelled {
-            partial_text: if committed_response.is_empty() {
-                accumulated_text
-            } else {
-                committed_response
+        }) if is_tool_loop_cancelled(&error) => Ok((
+            TurnOutcome::Cancelled {
+                partial_text: if committed_response.is_empty() {
+                    accumulated_text
+                } else {
+                    committed_response
+                },
+                messages: new_messages,
             },
-            messages: new_messages,
-        }),
+            None,
+        )),
         Err(StreamedTurnError { error, .. }) => {
             let error = match error.downcast::<TurnRefusal>() {
                 Ok(refusal) => return Err(TurnError::Refused(refusal)),
@@ -447,7 +500,7 @@ where
             maybe_event = event_rx.recv() => {
                 match maybe_event {
                     Some(event) => {
-                        if let TurnEvent::Chunk { ref delta } = event {
+                        if let TurnEvent::Chunk { ref delta } | TurnEvent::NativeReplyChunk { ref delta, .. } = event {
                             accumulated.push_str(delta);
                         }
                         on_event(event).await;
@@ -460,80 +513,16 @@ where
 }
 
 /// Per-turn fold of `TurnEvent::Usage` into the totals carried on
-/// `TurnComplete`. It follows the `TurnEvent::Usage` contract: billing totals
-/// and the per-provider breakdown count every billable attempt, while the
-/// serving snapshot (`last_*`, context limits) advances on accepted events
-/// only, so a billed rejected attempt cannot re-point the terminal identity.
+/// `TurnComplete`. Backed by [`UsageFold`] so RPC and gateway paths share the
+/// exact same billing accumulation and accepted-serving snapshot rules.
 #[derive(Debug, Default)]
 pub(crate) struct TurnUsageFold {
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    last_provider_ref: Option<String>,
-    last_model: Option<String>,
-    last_input_tokens: Option<u64>,
-    last_context_token_budget: Option<u64>,
-    last_model_context_window: Option<u64>,
-    by_provider: std::collections::HashMap<(String, String), ProviderUsageTotals>,
-    saw_usage: bool,
+    inner: UsageFold,
 }
 
 impl TurnUsageFold {
     pub(crate) fn apply(&mut self, event: &TurnEvent) {
-        let TurnEvent::Usage {
-            input_tokens,
-            cached_input_tokens,
-            output_tokens,
-            cost_usd,
-            context_token_budget,
-            model_context_window,
-            provider_ref,
-            model,
-            accepted,
-            // Billing totals and the accepted-serving snapshot describe
-            // provider-measured usage only. The display estimate is a
-            // context-meter concern and is labelled on the RPC
-            // `context_usage` surface, not folded into TurnComplete.
-            estimated_input_tokens: _,
-        } = event
-        else {
-            return;
-        };
-        self.saw_usage = true;
-        if let Some(it) = input_tokens {
-            self.input_tokens = Some(self.input_tokens.unwrap_or(0).saturating_add(*it));
-        }
-        if let Some(ot) = output_tokens {
-            self.output_tokens = Some(self.output_tokens.unwrap_or(0).saturating_add(*ot));
-        }
-        if *accepted {
-            self.last_provider_ref = Some(provider_ref.clone());
-            self.last_model = Some(model.clone());
-            self.last_context_token_budget = *context_token_budget;
-            self.last_model_context_window = *model_context_window;
-            // An accepted call without usage clears the previous route's
-            // snapshot rather than rendering it against this route's window.
-            self.last_input_tokens = *input_tokens;
-        }
-        let entry = self
-            .by_provider
-            .entry((provider_ref.clone(), model.clone()))
-            .or_insert_with_key(|(provider_ref, model)| ProviderUsageTotals {
-                provider_ref: provider_ref.clone(),
-                model: model.clone(),
-                ..Default::default()
-            });
-        if let Some(it) = input_tokens {
-            entry.input_tokens = entry.input_tokens.saturating_add(*it);
-        }
-        if let Some(ot) = output_tokens {
-            entry.output_tokens = entry.output_tokens.saturating_add(*ot);
-        }
-        if let Some(ct) = cached_input_tokens {
-            entry.cached_input_tokens = entry.cached_input_tokens.saturating_add(*ct);
-        }
-        if let Some(cu) = cost_usd {
-            entry.cost_usd += cu;
-        }
+        self.inner.apply_ref(event);
     }
 
     /// Build the wire totals. `final_limits` is the serving route's resolved
@@ -543,41 +532,41 @@ impl TurnUsageFold {
         &self,
         final_limits: Option<zeroclaw_config::schema::ResolvedContextLimits>,
     ) -> Option<TurnUsageTotals> {
-        if !self.saw_usage && final_limits.is_none() {
+        if !self.inner.saw_usage() && final_limits.is_none() {
             return None;
         }
-        // Sorted so the wire order, and the float sum below, are stable.
-        let mut usage_by_provider: Vec<ProviderUsageTotals> =
-            self.by_provider.values().cloned().collect();
-        usage_by_provider.sort_by(|a, b| {
-            (a.provider_ref.as_str(), a.model.as_str())
-                .cmp(&(b.provider_ref.as_str(), b.model.as_str()))
-        });
-        // Same rule as the gateway `done` frame: an unpriced turn has no cost.
-        let cost_sum: f64 = usage_by_provider.iter().map(|e| e.cost_usd).sum();
-        let cost_usd = (cost_sum > 0.0).then_some(cost_sum);
-        let tokens_used = match (self.input_tokens, self.output_tokens) {
-            (None, None) => None,
-            (i, o) => Some(i.unwrap_or(0).saturating_add(o.unwrap_or(0))),
-        };
+        let entries = self.inner.sorted_entries();
+        let cost_usd = UsageFold::total_cost_usd(&entries);
+        let tokens_used = self.inner.total_tokens();
+        let usage_by_provider = entries
+            .into_iter()
+            .map(|entry| ProviderUsageTotals {
+                provider_ref: entry.provider_ref,
+                model: entry.model,
+                input_tokens: entry.input_tokens,
+                output_tokens: entry.output_tokens,
+                cached_input_tokens: entry.cached_input_tokens,
+                cost_usd: entry.cost_usd,
+            })
+            .collect();
         let (max_context_tokens, model_context_window) = match final_limits {
             Some(limits) => (
                 Some(limits.context_token_budget as u64),
                 limits.configured_model_context_window().map(|w| w as u64),
             ),
             None => (
-                self.last_context_token_budget,
-                self.last_model_context_window,
+                self.inner.last_context_token_budget,
+                self.inner.last_model_context_window,
             ),
         };
         Some(TurnUsageTotals {
-            input_tokens: self.input_tokens,
-            output_tokens: self.output_tokens,
+            input_tokens: self.inner.total_input_tokens,
+            output_tokens: self.inner.total_output_tokens,
             tokens_used,
             cost_usd,
-            provider_ref: self.last_provider_ref.clone(),
-            model: self.last_model.clone(),
-            last_input_tokens: self.last_input_tokens,
+            provider_ref: self.inner.last_provider_ref.clone(),
+            model: self.inner.last_model.clone(),
+            last_input_tokens: self.inner.last_input_tokens,
             max_context_tokens,
             model_context_window,
             usage_by_provider,
@@ -941,11 +930,17 @@ mod tests {
 
         let sender = zeroclaw_spawn::spawn!(async move {
             for delta in ["he", "llo", " ", "world"] {
-                let _ = tx
-                    .send(TurnEvent::Chunk {
+                let event = if delta == "world" {
+                    TurnEvent::NativeReplyChunk {
                         delta: delta.to_string(),
-                    })
-                    .await;
+                        reply_occurrence: "scope:world".into(),
+                    }
+                } else {
+                    TurnEvent::Chunk {
+                        delta: delta.into(),
+                    }
+                };
+                let _ = tx.send(event).await;
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
             }
         });
@@ -992,11 +987,17 @@ mod tests {
                 // Blocks once the channel fills, exactly like a real
                 // cooperative unwind synthesizing one event per pending
                 // tool call after cancellation is observed.
-                let _ = tx
-                    .send(TurnEvent::Chunk {
+                let event = if i == EVENTS - 1 {
+                    TurnEvent::NativeReplyChunk {
                         delta: i.to_string(),
-                    })
-                    .await;
+                        reply_occurrence: "scope:final".into(),
+                    }
+                } else {
+                    TurnEvent::Chunk {
+                        delta: i.to_string(),
+                    }
+                };
+                let _ = tx.send(event).await;
             }
             "task-finished"
         });
@@ -1091,8 +1092,10 @@ mod tests {
             new_messages: msgs.clone(),
         };
 
-        let outcome = outcome_from_task_result(Err(err), "accumulated".to_string())
-            .expect("cooperative cancel maps to a Cancelled outcome, not an error");
+        let (outcome, reply_occurrence) =
+            outcome_from_task_result(Err(err), "accumulated".to_string())
+                .expect("cooperative cancel maps to a Cancelled outcome, not an error");
+        assert!(reply_occurrence.is_none());
 
         match outcome {
             TurnOutcome::Cancelled {
@@ -1127,18 +1130,22 @@ mod tests {
             served_model: "served-model".into(),
             category: Some("private-category".into()),
         };
-        let outcome = outcome_from_task_result(
-            Ok(StreamedTurnSuccess {
-                response: "accepted response".into(),
-                new_messages: messages.clone(),
-                provider_name: "requested-provider".into(),
-                model: "requested-model".into(),
-                final_context_limits: None,
-                safeguard_fallback: Some(safeguard),
+        let (outcome, reply_occurrence) = outcome_from_task_result(
+            Ok(NativeStreamedTurnSuccess {
+                turn: StreamedTurnSuccess {
+                    response: "accepted response".into(),
+                    new_messages: messages.clone(),
+                    provider_name: "requested-provider".into(),
+                    model: "requested-model".into(),
+                    final_context_limits: None,
+                    safeguard_fallback: Some(safeguard),
+                },
+                reply_occurrence: None,
             }),
             "accepted response".into(),
         )
         .expect("successful turn maps to RPC completion");
+        assert!(reply_occurrence.is_none());
 
         let TurnOutcome::Completed {
             text,

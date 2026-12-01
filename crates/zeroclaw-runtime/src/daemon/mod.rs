@@ -1372,6 +1372,25 @@ async fn run_with_authority_and_reload_source(
     };
 
     if let Some(ctx) = rpc_ctx.as_ref() {
+        match ctx.reconcile_goal_session_dispositions().await {
+            Ok(0) => {}
+            Ok(unresolved) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_attrs(::serde_json::json!({ "unresolved": unresolved })),
+                    "RPC session Goal cleanup remains pending"
+                );
+            }
+            Err(_) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure),
+                    "RPC session Goal cleanup could not be scanned"
+                );
+            }
+        }
         inproc_connector.bind(std::sync::Arc::clone(ctx));
     }
 
@@ -5146,6 +5165,7 @@ mod tests {
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -5156,6 +5176,8 @@ mod tests {
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
                 debounce_ms: None,
+
+                rich_messages: false,
             },
         );
         assert!(has_supervised_channels(&config));
@@ -5453,6 +5475,7 @@ mod tests {
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -5463,6 +5486,8 @@ mod tests {
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
                 debounce_ms: None,
+
+                rich_messages: false,
             },
         );
 
@@ -5486,6 +5511,7 @@ mod tests {
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -5496,6 +5522,8 @@ mod tests {
                 reply_min_interval_secs: 0,
                 reply_queue_depth_max: 0,
                 debounce_ms: None,
+
+                rich_messages: false,
             },
         );
         // Inbound peer authorization lives in peer_groups in V3.
@@ -5542,6 +5570,7 @@ mod tests {
                 draft_update_interval_ms: 1000,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 ack_reactions: None,
                 proxy_url: None,
@@ -5553,6 +5582,8 @@ mod tests {
                 debounce_ms: None,
                 per_user_session: true,
                 passive_group_context: false,
+
+                rich_messages: false,
             },
         );
         config.peer_groups.insert(

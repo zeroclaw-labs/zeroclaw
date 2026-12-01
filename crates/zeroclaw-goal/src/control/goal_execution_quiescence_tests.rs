@@ -10,6 +10,55 @@ use std::sync::Mutex;
 
 type Events = Arc<Mutex<Vec<&'static str>>>;
 
+#[tokio::test]
+async fn session_quiescence_preserves_the_original_drain_error() {
+    let make = || GoalSessionQuiescence {
+        scope: GoalExecutionScope::new("task", "session", 1).unwrap(),
+        drain: GoalLifecycleDrain {
+            response: None,
+            failure_notice: None,
+            error: Some(anyhow::Error::msg("fixture drain failure")),
+        },
+        notice_in_flight: false,
+    };
+    let mut quiescence = make();
+    assert!(quiescence.has_error());
+    assert_eq!(
+        quiescence.take_error().unwrap().to_string(),
+        "fixture drain failure"
+    );
+    assert!(!quiescence.has_error());
+    quiescence.deliver_notice().await.unwrap();
+    assert_eq!(
+        make().deliver_notice().await.unwrap_err().to_string(),
+        "fixture drain failure"
+    );
+}
+
+#[tokio::test]
+async fn restart_writer_cannot_deadlock_a_new_admission_holding_a_session_lease() {
+    let gate = GoalExecutionRestartGate::new();
+    let existing = gate.barrier.clone().read_owned().await;
+    let barrier = gate.barrier.clone();
+    let writer = zeroclaw_spawn::spawn!(async move { barrier.write_owned().await });
+    tokio::task::yield_now().await;
+    assert!(
+        gate.barrier.clone().try_read_owned().is_err(),
+        "writer must already be queued"
+    );
+    let admission = tokio::time::timeout(
+        std::time::Duration::from_millis(50),
+        gate.admit(&GoalCommand::Resume { response: None }),
+    )
+    .await;
+    drop(existing);
+    drop(writer.await.unwrap());
+    assert!(
+        matches!(admission, Ok(Err(_))),
+        "admission must refuse without waiting for the writer"
+    );
+}
+
 struct RecordingAccountant(Events, Option<GoalAccountingFailure>);
 
 #[async_trait::async_trait]

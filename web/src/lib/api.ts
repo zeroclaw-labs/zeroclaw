@@ -7,11 +7,13 @@ import type {
   DiagResult,
   MemoryEntry,
   CostSummary,
+  OpenRouterCredits,
   CliTool,
   HealthSnapshot,
   Session,
   ChannelDetail,
   SessionMessagesResponse,
+  SessionStateResponse,
   TuiEntry,
 } from "../types/api";
 import type { components } from "./api-generated";
@@ -149,10 +151,13 @@ const inFlightGets = new Map<string, Promise<RawResult>>();
  * the newest result. Mutating endpoints call this for the listings they
  * affect.
  */
-function invalidateInFlightGet(path: string): void {
+function invalidateInFlightGet(path: string, includeQueries = false): void {
   const suffix = ` ${apiOrigin}${basePath}${path}`;
   for (const key of [...inFlightGets.keys()]) {
-    if (key.endsWith(suffix)) inFlightGets.delete(key);
+    if (key.endsWith(suffix) ||
+        (includeQueries && key.startsWith(`${suffix}?`, key.lastIndexOf(" ")))) {
+      inFlightGets.delete(key);
+    }
   }
 }
 
@@ -745,6 +750,8 @@ export async function patchConfig(
       ? { headers: { "X-ZeroClaw-Override-Drift": "true" } }
       : {}),
   }), !opts?.warningsHandledLocally);
+  // A post-save property list must not join a GET that started before commit.
+  if (result.saved) invalidateInFlightGet("/api/config/list", true);
   // Config structure changed: notify listeners (e.g. the ⌘K search index)
   // so they can invalidate caches. Decoupled via a browser event to avoid a
   // circular import (configSearch.ts imports from this module).
@@ -2249,6 +2256,14 @@ export function getCostForAgent(alias: string): Promise<CostSummary> {
   );
 }
 
+/** Account-level OpenRouter credits. Returns null when the integration is not
+ * active, lacks a management key, or cannot currently reach the credits API. */
+export function getOpenRouterCredits(): Promise<OpenRouterCredits | null> {
+  return apiFetch<OpenRouterCredits | undefined>("/api/openrouter/credits").then(
+    (credits) => credits ?? null,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Sessions
 // ---------------------------------------------------------------------------
@@ -2272,6 +2287,21 @@ export function getSessionMessages(
 ): Promise<SessionMessagesResponse> {
   return apiFetch<SessionMessagesResponse>(
     `/api/sessions/${encodeURIComponent(id)}/messages`,
+  );
+}
+
+/**
+ * Whether a persisted session's turn is still running on the gateway. The
+ * signal lets a caller that stops watching cancel the request rather than
+ * leave it to finish unobserved.
+ */
+export function getSessionState(
+  id: string,
+  signal?: AbortSignal,
+): Promise<SessionStateResponse> {
+  return apiFetch<SessionStateResponse>(
+    `/api/sessions/${encodeURIComponent(id)}/state`,
+    signal ? { signal } : {},
   );
 }
 

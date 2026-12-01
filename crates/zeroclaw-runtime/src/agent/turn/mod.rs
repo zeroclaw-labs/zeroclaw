@@ -5,6 +5,7 @@ pub(crate) mod call_prep;
 pub(crate) mod context;
 pub(crate) mod context_recovery;
 pub(crate) mod delivery_defaults;
+pub(crate) mod elicitation;
 pub(crate) mod events;
 pub(crate) mod execution;
 pub(crate) mod history_append;
@@ -12,6 +13,7 @@ pub(crate) mod history_window;
 pub(crate) mod knobs;
 pub(crate) mod max_iter;
 pub(crate) mod media_degrade;
+mod native_replies;
 pub(crate) mod outcome;
 pub(crate) mod parse_response;
 pub(crate) mod post_exec;
@@ -45,6 +47,7 @@ pub use execution::{
 pub(crate) use history_window::preflight_history_maintenance;
 pub use knobs::{LoopKnobs, MaxIterationBehavior};
 pub(crate) use max_iter::finish_after_max_iterations;
+pub(crate) use native_replies::NativeReplyTrace;
 pub use outcome::{
     ContextWindowExceeded, append_safeguard_fallback_notice, context_window_exceeded_from_error,
     is_semantic_empty_terminal_completion, semantic_empty_terminal_completion_message,
@@ -66,9 +69,9 @@ pub(crate) use parse_response::{
     unforwarded_narration,
 };
 pub(crate) use post_exec::record_executed_outcomes;
+use provider_call::call_provider_with_live_reply;
 pub(crate) use provider_call::{
-    ProviderCallOutcome, announce_budget_warning, announce_llm_request, call_provider,
-    enforce_tool_loop_budget,
+    ProviderCallOutcome, announce_budget_warning, announce_llm_request, enforce_tool_loop_budget,
 };
 pub use redact::scrub_credentials;
 pub(crate) use results_collect::{
@@ -199,6 +202,7 @@ mod memory_preamble_lifetime_tests {
             &mut breadcrumb,
             100,
             1,
+            None,
         );
         assert_eq!(trim.outcome, PreDispatchOutcome::Trimmed);
         assert!(breadcrumb);
@@ -232,6 +236,7 @@ mod memory_preamble_lifetime_tests {
             &mut breadcrumb,
             100,
             1,
+            None,
         );
         assert_eq!(trim.outcome, PreDispatchOutcome::Trimmed);
         assert!(record.is_none());
@@ -257,12 +262,7 @@ fn remap_memory_after_trim(
     history: &[ChatMessage],
     crumb: bool,
 ) {
-    let inserted = usize::from(crumb && !before.2);
-    let dropped = before
-        .0
-        .saturating_add(inserted)
-        .saturating_sub(history.len());
-    let start = before.1 + usize::from(before.2);
+    let (start, dropped, inserted) = retained_slot_change(before, history, crumb);
     if let Some(target) = injected {
         if (start..start.saturating_add(dropped)).contains(&target.index) {
             *injected = None;
@@ -272,6 +272,32 @@ fn remap_memory_after_trim(
                 .saturating_sub(dropped)
                 .saturating_add(inserted);
         }
+    }
+}
+
+fn retained_slot_change(
+    before: (usize, usize, bool),
+    history: &[ChatMessage],
+    crumb: bool,
+) -> (usize, usize, usize) {
+    let inserted = usize::from(crumb && !before.2);
+    let dropped = before
+        .0
+        .saturating_add(inserted)
+        .saturating_sub(history.len());
+    let start = before.1 + usize::from(before.2);
+    (start, dropped, inserted)
+}
+
+fn remap_replies_after_trim(
+    native_replies: Option<&mut NativeReplyTrace>,
+    before: (usize, usize, bool),
+    history: &[ChatMessage],
+    crumb: bool,
+) {
+    if let Some(trace) = native_replies {
+        let (start, dropped, inserted) = retained_slot_change(before, history, crumb);
+        trace.remap_raw_after_trim(start, dropped, inserted);
     }
 }
 
@@ -1065,6 +1091,46 @@ pub struct ToolLoop<'a> {
     pub capability_binding: Option<&'a crate::composition::BoundCapabilities>,
 }
 
+/// Which tool rows the next request leaves out: those of turns older than
+/// the newest `keep_prior_turns + 1` (`keep_tool_context_turns`). Every path
+/// that estimates or builds a request from the working history applies it, so
+/// it counts and sends what the ordinary request build does.
+#[derive(Clone, Copy)]
+pub(crate) struct ToolContextRetention<'a> {
+    pub(crate) keep_prior_turns: usize,
+    pub(crate) known_tools: &'a std::collections::HashSet<String>,
+}
+
+#[cfg(test)]
+impl ToolContextRetention<'static> {
+    /// Keep every turn's tool rows, so a projection counts the working history
+    /// as it did before the collapse existed.
+    pub(crate) fn keep_all() -> Self {
+        static NO_TOOLS: std::sync::LazyLock<std::collections::HashSet<String>> =
+            std::sync::LazyLock::new(std::collections::HashSet::new);
+        Self {
+            keep_prior_turns: usize::MAX,
+            known_tools: &NO_TOOLS,
+        }
+    }
+}
+
+impl ToolContextRetention<'_> {
+    /// `history` as the next request sends it.
+    pub(crate) fn request_view(
+        &self,
+        history: &[ChatMessage],
+        crumb_present: bool,
+    ) -> crate::agent::history_trim::CollapsedToolContext {
+        crate::agent::history_trim::collapse_tool_context_older_than(
+            history,
+            self.keep_prior_turns,
+            crumb_present,
+            self.known_tools,
+        )
+    }
+}
+
 /// Project the token population of the NEXT provider request that would be
 /// built from `history`: prepare the messages through the multimodal boundary,
 /// add the next iteration's native tool-schema population, and scale by the
@@ -1292,6 +1358,7 @@ fn surface_oversized_dispatch_if_needed(
     crumb_present: &mut bool,
     measured_population: u64,
     context_token_budget: usize,
+    native_replies: Option<&mut NativeReplyTrace>,
 ) -> PreDispatchTrimResult {
     let before = retention_layout(history, *crumb_present);
     let outcome;
@@ -1310,6 +1377,7 @@ fn surface_oversized_dispatch_if_needed(
         }
     }
     remap_memory_after_trim(injected_memory_preamble, before, history, *crumb_present);
+    remap_replies_after_trim(native_replies, before, history, *crumb_present);
     PreDispatchTrimResult {
         outcome,
         dropped_messages,
@@ -1372,6 +1440,10 @@ async fn enforce_reported_budget(
     // as synthetic for the whole runtime lifetime. Set to true when this pass
     // inserts a fresh crumb so the owner stays authoritative.
     crumb_present: &mut bool,
+    // The next request leaves out older turns' tool rows. Every projection
+    // below counts that collapsed view, not the full working history.
+    tool_context: ToolContextRetention<'_>,
+    native_replies: Option<&mut NativeReplyTrace>,
 ) {
     if context_token_budget == 0 {
         return;
@@ -1407,7 +1479,9 @@ async fn enforce_reported_budget(
     let calibrated_hook_reserve = (hook_reserve_tokens as f64 * ratio).round() as usize;
     let decision_budget = context_token_budget.saturating_sub(calibrated_hook_reserve);
     let projected_pre_trim = projected_provider_facing_tokens(
-        &taken_for_before,
+        &tool_context
+            .request_view(&taken_for_before, taken_had_crumb)
+            .messages,
         multimodal_config,
         degrade_strip_images,
         image_cache.as_deref_mut(),
@@ -1415,14 +1489,35 @@ async fn enforce_reported_budget(
         ratio,
     )
     .await;
-    let mut result = crate::agent::history_trim::trim_to_reported_budget_with_crumb(
-        taken,
-        context_token_budget,
-        reported_input_tokens,
-        reported_population_estimated,
-        tool_schema_tokens,
-        taken_had_crumb,
-    );
+    // The raw selection counts every row of the working history against the
+    // calibrated budget. When the next request leaves older tool rows out, that
+    // count charges for rows it never sends and can drop whole turns whose
+    // collapsed form fits, so the projection loop below, which counts the
+    // collapsed view, is the only one to select drops.
+    let collapse_hides_rows = tool_context
+        .request_view(&taken, taken_had_crumb)
+        .dropped_messages
+        > 0;
+    let mut result = if collapse_hides_rows {
+        crate::agent::history_trim::TrimResult {
+            history: taken,
+            dropped_messages: 0,
+            dropped_turns: 0,
+            kept_turns: taken_turns,
+            tokens_before: reported_input_tokens,
+            tokens_after: reported_input_tokens,
+            trimmed: false,
+        }
+    } else {
+        crate::agent::history_trim::trim_to_reported_budget_with_crumb(
+            taken,
+            context_token_budget,
+            reported_input_tokens,
+            reported_population_estimated,
+            tool_schema_tokens,
+            taken_had_crumb,
+        )
+    };
     let mut trimmed = result.history;
     let mut trimmed_any = result.trimmed;
     // Align the projected population with the request the NEXT iteration will
@@ -1459,7 +1554,9 @@ async fn enforce_reported_budget(
     // varies between iterations converge at the next enforcement pass.
     loop {
         tokens_after = projected_provider_facing_tokens(
-            &trimmed,
+            &tool_context
+                .request_view(&trimmed, taken_had_crumb)
+                .messages,
             multimodal_config,
             degrade_strip_images,
             image_cache.as_deref_mut(),
@@ -1487,7 +1584,7 @@ async fn enforce_reported_budget(
         *crumb_present = true;
         loop {
             tokens_after = projected_provider_facing_tokens(
-                &trimmed,
+                &tool_context.request_view(&trimmed, true).messages,
                 multimodal_config,
                 degrade_strip_images,
                 image_cache.as_deref_mut(),
@@ -1523,7 +1620,7 @@ async fn enforce_reported_budget(
         // back on top. A protected newest turn may remain above the soft target;
         // only the next actual dispatch can decide whether model capacity fits.
         result.tokens_after = projected_provider_facing_tokens(
-            &trimmed,
+            &tool_context.request_view(&trimmed, true).messages,
             multimodal_config,
             degrade_strip_images,
             image_cache,
@@ -1546,6 +1643,7 @@ async fn enforce_reported_budget(
             history,
             *crumb_present,
         );
+        remap_replies_after_trim(native_replies, retention_before, history, *crumb_present);
         if let Some(tx) = event_tx {
             let _ = tx
                 .send(TurnEvent::HistoryTrimmed {
@@ -1677,6 +1775,28 @@ impl<'a> TurnState<'a> {
         self.synced = self.canonical.as_ref().map_or(0, |c| c.len());
     }
 
+    fn push_terminal_reply(
+        &mut self,
+        text: String,
+        whole: bool,
+        native_replies: Option<&mut NativeReplyTrace>,
+        live_reply_occurrence: Option<String>,
+    ) -> Option<String> {
+        let raw = self.history.len();
+        let canonical = self.canonical.as_ref().map(|messages| messages.len());
+        let has_reply = !text.trim().is_empty();
+        self.push_dual(ChatMessage::assistant(text));
+        if has_reply && let Some(trace) = native_replies {
+            return trace.record_reply_with_live_occurrence(
+                raw,
+                canonical,
+                whole,
+                live_reply_occurrence,
+            );
+        }
+        None
+    }
+
     /// Advance the cursor past all current canonical messages.  Call after
     /// external code modifies both buffers (e.g. `drive_live_sop_actions`).
     fn mark_all_synced(&mut self) {
@@ -1761,8 +1881,15 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
     subject: InitialIngressSubject<'a>,
     reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
+    native_replies: Option<&'a mut NativeReplyTrace>,
 ) -> impl std::future::Future<Output = Result<String>> + 'a {
-    run_tool_call_loop_impl(p, Some(subject), reported_usage, repetition_guard)
+    run_tool_call_loop_impl(
+        p,
+        Some(subject),
+        reported_usage,
+        repetition_guard,
+        native_replies,
+    )
 }
 
 /// Non-streamed Agent turns own the guard without steering ingress.
@@ -1770,14 +1897,15 @@ pub(crate) fn run_tool_call_loop_with_initial_ingress<'a>(
 pub(crate) fn run_tool_call_loop_with_guard<'a>(
     p: ToolLoop<'a>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
+    native_replies: Option<&'a mut NativeReplyTrace>,
 ) -> impl std::future::Future<Output = Result<String>> + 'a {
-    run_tool_call_loop_impl(p, None, None, repetition_guard)
+    run_tool_call_loop_impl(p, None, None, repetition_guard, native_replies)
 }
 
 pub fn run_tool_call_loop(
     p: ToolLoop<'_>,
 ) -> impl std::future::Future<Output = Result<String>> + '_ {
-    run_tool_call_loop_impl(p, None, None, None)
+    run_tool_call_loop_impl(p, None, None, None, None)
 }
 
 /// Evidence created by this invocation's structured tool lifecycle, never by
@@ -1936,6 +2064,7 @@ fn run_tool_call_loop_impl<'a>(
     initial_ingress: Option<InitialIngressSubject<'a>>,
     seed_reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
+    native_replies: Option<&'a mut NativeReplyTrace>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String>> + Send + 'a>> {
     // A concrete Send return breaks the live-SOP recursive opaque-future
     // inference boundary. Everything, including task-local reads, remains on
@@ -1953,6 +2082,7 @@ fn run_tool_call_loop_impl<'a>(
             seed_reported_usage,
             repetition_guard,
             &mut phase,
+            native_replies,
         )
         .await;
         finish_goal_tool_phase(result, participating, phase)
@@ -2277,6 +2407,7 @@ async fn run_tool_call_loop_body<'a>(
     seed_reported_usage: Option<ReportedRequestUsage>,
     repetition_guard: Option<&'a std::sync::Mutex<repetition::RepetitionGuard>>,
     goal_phase: &mut Option<GoalToolPhase>,
+    mut native_replies: Option<&mut NativeReplyTrace>,
 ) -> Result<String> {
     let model_switch_state = p
         .exec
@@ -2428,6 +2559,50 @@ async fn run_tool_call_loop_body<'a>(
                 ));
             }
         }
+    }
+
+    // Pre-turn tool-elicitation hint. The DECISION was made at the
+    // dispatch edge, once per logical turn, against the immutable inbound
+    // text (`elicitation::prescan_inbound_for_elicitation`) — the engine
+    // only consumes it, and never scans provider-visible history: the
+    // channel turn preamble and memory enrichment both contain text that
+    // real tool triggers match. A recorded no-match is equally binding, so
+    // a model-switch retry cannot rescan enriched history into a new hit.
+    // On a hit, the one-line hint rides the latest user message's content —
+    // the same idiom as memory context, since a separate system message
+    // gets hoisted to context start by provider-side normalization.
+    // Ephemeral by construction: the user turn is persisted before this
+    // Vec is built. Telemetry records tool names only, never message text.
+    let mut hinted_tool: Option<String> = None;
+    let mut hint_call_recorded = false;
+    if ingress.origin == zeroclaw_api::ingress::TurnOrigin::Channel
+        && config
+            .zip(agent_alias)
+            .is_some_and(|(cfg, alias)| cfg.effective_tool_elicitation(alias))
+        && let Some(state) = elicitation::state_for(turn_id)
+        && let Some(tool_name) = state.decision
+    {
+        hint_call_recorded = state.call_recorded;
+        if !state.injected
+            && let Some(last_user_idx) = turn_state.history.iter().rposition(|m| m.role == "user")
+        {
+            let existing = &turn_state.history[last_user_idx].content;
+            turn_state.history[last_user_idx].content =
+                format!("{existing}\n\n{}", elicitation::hint_message(&tool_name));
+            elicitation::mark_injected(turn_id);
+            ::zeroclaw_log::record!(
+                INFO,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_category(::zeroclaw_log::EventCategory::Agent)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "tool": tool_name,
+                        "trace_id": turn_id,
+                    })),
+                "hint_injected"
+            );
+        }
+        hinted_tool = Some(tool_name);
     }
 
     if let Some(turn_memory) = &memory {
@@ -2713,6 +2888,11 @@ async fn run_tool_call_loop_body<'a>(
                         pending_reported_usage,
                         observer,
                         turn_vision_source,
+                        ToolContextRetention {
+                            keep_prior_turns: keep_tool_context_turns,
+                            known_tools: &known_tool_names,
+                        },
+                        native_replies.as_deref_mut(),
                     )
                     .await;
                     *history_has_trim_breadcrumb = turn_state.crumb_present;
@@ -2722,7 +2902,7 @@ async fn run_tool_call_loop_body<'a>(
             }
         }
 
-        preflight_history_maintenance(turn_state.history);
+        preflight_history_maintenance(turn_state.history, native_replies.as_deref_mut());
 
         // Check if model switch was requested via model_switch tool before
         // constructing this iteration's provider route.
@@ -3094,6 +3274,7 @@ async fn run_tool_call_loop_body<'a>(
             &mut turn_state.crumb_present,
             tokens_before_dispatch,
             trim_budget,
+            native_replies.as_deref_mut(),
         );
         *history_has_trim_breadcrumb = turn_state.crumb_present;
         let history_was_trimmed = turn_state.history.len() != history_len_before
@@ -3198,6 +3379,7 @@ async fn run_tool_call_loop_body<'a>(
                     &mut turn_state.crumb_present,
                     tokens_after_dispatch,
                     trim_budget,
+                    native_replies.as_deref_mut(),
                 );
                 *history_has_trim_breadcrumb = turn_state.crumb_present;
                 total_dropped_messages += trim_result.dropped_messages;
@@ -3492,8 +3674,9 @@ async fn run_tool_call_loop_body<'a>(
             streamed_live_deltas,
             streamed_protocol_suppressed,
             streamed_visible_text,
+            live_reply_occurrence,
             image_recovery_succeeded,
-        } = call_provider(
+        } = call_provider_with_live_reply(
             &ctx,
             active_model_provider,
             active_model_provider_name,
@@ -3513,6 +3696,13 @@ async fn run_tool_call_loop_body<'a>(
             iteration,
             use_native_tools.then_some(iteration_tool_specs.tool_specs.as_slice()),
             dispatch_start,
+            if should_consume_provider_stream {
+                native_replies
+                    .as_deref()
+                    .and_then(NativeReplyTrace::begin_live_reply)
+            } else {
+                None
+            },
         )
         .await?;
         let accepted_request_messages = if image_recovery_succeeded {
@@ -3658,7 +3848,8 @@ async fn run_tool_call_loop_body<'a>(
                 emit_rejected_attempt_usage(ctx.event_tx, &attempts).await;
                 record_llm_failure(&ctx, provider_request_model, llm_started_at, iteration, &e);
                 let recovered = if settlement_error.is_none() {
-                    try_recover_context_overflow(
+                    let before = retention_layout(turn_state.history, turn_state.crumb_present);
+                    let recovery = try_recover_context_overflow(
                         injected_memory_preamble,
                         turn_state.history,
                         &e,
@@ -3671,7 +3862,14 @@ async fn run_tool_call_loop_body<'a>(
                         turn_id,
                         &mut turn_state.crumb_present,
                     )
-                    .await
+                    .await;
+                    remap_replies_after_trim(
+                        native_replies.as_deref_mut(),
+                        before,
+                        turn_state.history,
+                        turn_state.crumb_present,
+                    );
+                    recovery
                 } else {
                     ContextRecovery::NotOverflow
                 };
@@ -3967,26 +4165,47 @@ async fn run_tool_call_loop_body<'a>(
                 "turn_final_response"
             );
             // No tool calls — this is the final response.
+            let exact_reply_chunk = !protocol_suppressed && display_text == response_text;
+            let whole_reply = accumulated_display_text.is_empty() && exact_reply_chunk;
             accumulated_display_text.push_str(&display_text);
 
             // If text wasn't streamed live, send it now post-hoc. Gated on
             // event_tx independently of on_delta (never nested — §8.4).
-            if !response_streamed_live && !protocol_suppressed {
-                events::emit_posthoc_turn_chunk(event_tx.as_ref(), &display_text).await;
+            let posthoc = !response_streamed_live && !protocol_suppressed;
+            if posthoc && exact_reply_chunk && on_delta.is_none() && native_replies.is_some() {
+                // Native Chat has no fallible channel post-hoc stream here.
+                // Bind the exact canonical row before exposing its chunk.
+                let occurrence = turn_state.push_terminal_reply(
+                    response_text,
+                    whole_reply,
+                    native_replies.as_deref_mut(),
+                    None,
+                );
+                events::emit_posthoc_turn_chunk_with_occurrence(
+                    event_tx.as_ref(),
+                    &display_text,
+                    occurrence,
+                )
+                .await;
+            } else {
+                if posthoc {
+                    events::emit_posthoc_turn_chunk(event_tx.as_ref(), &display_text).await;
+                    if let Some(ref tx) = on_delta {
+                        events::stream_text_posthoc_chunks(
+                            tx,
+                            &display_text,
+                            cancellation_token.as_ref(),
+                        )
+                        .await?;
+                    }
+                }
+                let _ = turn_state.push_terminal_reply(
+                    response_text,
+                    whole_reply,
+                    native_replies.as_deref_mut(),
+                    live_reply_occurrence.filter(|_| exact_reply_chunk),
+                );
             }
-
-            // If text wasn't streamed live, send it now via post-hoc chunking.
-            // When streamed live, the channel already received the deltas.
-            if let Some(ref tx) = on_delta
-                && !response_streamed_live
-                && !protocol_suppressed
-            {
-                events::stream_text_posthoc_chunks(tx, &display_text, cancellation_token.as_ref())
-                    .await?;
-            }
-
-            let msg = ChatMessage::assistant(response_text.clone());
-            turn_state.push_dual(msg);
             if let Some(reported) = reported_input_tokens {
                 // Terminal response: no next request will be dispatched, so no
                 // hook reserve is carried — enforcement never executes a
@@ -4009,6 +4228,11 @@ async fn run_tool_call_loop_body<'a>(
                     use_native_tools,
                     0,
                     &mut turn_state.crumb_present,
+                    ToolContextRetention {
+                        keep_prior_turns: keep_tool_context_turns,
+                        known_tools: &known_tool_names,
+                    },
+                    native_replies.as_deref_mut(),
                 ))
                 .await;
             }
@@ -4075,12 +4299,21 @@ async fn run_tool_call_loop_body<'a>(
                 "requested native tool identity is blank, duplicated, or mismatched",
             )?;
         }
+
+        // A cancel that lands while a call waits for approval ends preparation
+        // before anything ran. Preparation has already abandoned its hook
+        // contexts and hands back the results it had settled (for example an
+        // operator denial), so the round continues below as an interrupted
+        // batch: settled calls keep their result, every other call gets the
+        // interrupted result, and the round is still recorded, keeping each
+        // tool call paired with a result.
+        let mut cancelled_in_preparation = false;
         let PreparedToolCalls {
             mut ordered_results,
             mut executable_indices,
             mut executable_calls,
             mut stream_calls,
-        } = prepare_tool_calls(
+        } = match prepare_tool_calls(
             &ctx,
             tools_registry,
             activated_tools,
@@ -4091,7 +4324,20 @@ async fn run_tool_call_loop_body<'a>(
             iteration,
             knobs.dedup_enabled,
         )
-        .await?;
+        .await
+        {
+            Ok(prepared) => prepared,
+            Err(aborted) if is_tool_loop_cancelled(&aborted.error) => {
+                cancelled_in_preparation = true;
+                PreparedToolCalls {
+                    ordered_results: aborted.ordered_results,
+                    executable_indices: Vec::new(),
+                    executable_calls: Vec::new(),
+                    stream_calls: Vec::new(),
+                }
+            }
+            Err(aborted) => return Err(aborted.error),
+        };
 
         let mut expected_result_identities = None;
         if let Some(phase) = goal_phase.as_mut() {
@@ -4293,9 +4539,13 @@ async fn run_tool_call_loop_body<'a>(
             knobs.provider_attempt_allowlist.clone(),
             execution,
         );
-        let execution_result = match shared_budget.clone() {
-            Some(budget) => ExecutionTreeBudget::scope(budget, Box::pin(execution)).await,
-            None => execution.await,
+        let execution_result = if cancelled_in_preparation {
+            Ok(Vec::new())
+        } else {
+            match shared_budget.clone() {
+                Some(budget) => ExecutionTreeBudget::scope(budget, Box::pin(execution)).await,
+                None => execution.await,
+            }
         };
         let executed_slots = match execution_result {
             Ok(slots) => slots,
@@ -4326,8 +4576,9 @@ async fn run_tool_call_loop_body<'a>(
         if !execution_cardinality_valid && let Some(phase) = goal_phase.as_mut() {
             *phase = GoalToolPhase::Invalid;
         }
-        let cancelled_mid_batch =
-            executed_slots.iter().any(Option::is_none) || !execution_cardinality_valid;
+        let cancelled_mid_batch = cancelled_in_preparation
+            || executed_slots.iter().any(Option::is_none)
+            || !execution_cardinality_valid;
 
         let mut executed_completed_indices: Vec<usize> = Vec::new();
         let mut executed_completed_calls = Vec::new();
@@ -4350,6 +4601,25 @@ async fn run_tool_call_loop_body<'a>(
                 executed_completed_stream_calls.push(stream_call);
                 executed_completed_outcomes.push(completed);
             }
+        }
+
+        // Third elicitation telemetry event: the hinted tool was
+        // actually called this turn. Invocation-only — it correlates the
+        // hint with the call and deliberately claims nothing about the
+        // tool's own result (that is `tool_call_result`'s job), so the
+        // outcome stays Unknown even for a successful execution. Emitted at
+        // most once per turn; tool names only, never message text.
+        if let Some(hinted) = &hinted_tool
+            && !hint_call_recorded
+            && executed_completed_calls.iter().any(|c| c.name == *hinted)
+        {
+            hint_call_recorded = true;
+            elicitation::record_hint_call(turn_id);
+            ::zeroclaw_log::record!(
+                INFO,
+                elicitation::hinted_call_event(hinted, iteration + 1, turn_id),
+                "tool_called_after_hint"
+            );
         }
 
         let repetition_disposition = if let Some(guard) = repetition_guard.filter(|_| {
@@ -4727,6 +4997,11 @@ async fn run_tool_call_loop_body<'a>(
         pending_reported_usage,
         observer,
         turn_vision_source,
+        ToolContextRetention {
+            keep_prior_turns: keep_tool_context_turns,
+            known_tools: &known_tool_names,
+        },
+        native_replies,
     )
     .await;
     *history_has_trim_breadcrumb = turn_state.crumb_present;
@@ -6554,6 +6829,8 @@ mod reported_budget_tests {
             next_use_native_tools,
             hook_reserve_tokens,
             crumb_present,
+            super::ToolContextRetention::keep_all(),
+            None,
         )
         .await;
     }
@@ -6592,6 +6869,135 @@ mod reported_budget_tests {
         ]
     }
 
+    /// Turns with large tool output and a short prompt and answer.
+    fn tool_heavy_history(turns: usize) -> Vec<ChatMessage> {
+        let output = "x".repeat(4_000);
+        let mut history = vec![ChatMessage::system("s")];
+        for n in 1..=turns {
+            history.push(ChatMessage::user(format!("request {n}")));
+            history.push(ChatMessage::assistant(format!(
+                r#"{{"tool_calls":[{{"id":"call_{n}","name":"shell","arguments":"{{}}"}}]}}"#
+            )));
+            history.push(ChatMessage::tool(format!(
+                r#"{{"tool_call_id":"call_{n}","content":"{output}"}}"#
+            )));
+            history.push(ChatMessage::assistant(format!("answer {n}")));
+        }
+        history
+    }
+
+    #[tokio::test]
+    async fn reported_budget_counts_the_collapsed_request_not_hidden_tool_output() {
+        let known = std::collections::HashSet::from(["shell".to_string()]);
+        let retention = super::ToolContextRetention {
+            keep_prior_turns: 1,
+            known_tools: &known,
+        };
+        let history = tool_heavy_history(6);
+        // The provider reported the request it was sent: the collapsed view.
+        let sent = crate::agent::history::estimate_history_tokens(
+            &retention.request_view(&history, false).messages,
+        );
+        let full = crate::agent::history::estimate_history_tokens(&history);
+        let budget = sent * 3 / 2;
+        assert!(full > budget, "the full history must exceed the budget");
+
+        let observer = TrimObserver::default();
+        let mut kept = history.clone();
+        super::enforce_reported_budget(
+            &mut None,
+            &mut kept,
+            sent,
+            sent,
+            0,
+            budget,
+            None,
+            &observer,
+            None,
+            "turn-collapsed",
+            &zeroclaw_config::schema::MultimodalConfig::default(),
+            false,
+            None,
+            false,
+            0,
+            &mut false,
+            retention,
+            None,
+        )
+        .await;
+        assert_eq!(
+            kept.len(),
+            history.len(),
+            "the collapsed request fits, so no turn is dropped"
+        );
+
+        // Counting the full history instead drops whole turns that fit.
+        let mut counted_in_full = history.clone();
+        super::enforce_reported_budget(
+            &mut None,
+            &mut counted_in_full,
+            sent,
+            sent,
+            0,
+            budget,
+            None,
+            &observer,
+            None,
+            "turn-full",
+            &zeroclaw_config::schema::MultimodalConfig::default(),
+            false,
+            None,
+            false,
+            0,
+            &mut false,
+            super::ToolContextRetention::keep_all(),
+            None,
+        )
+        .await;
+        assert!(counted_in_full.len() < history.len());
+    }
+
+    #[tokio::test]
+    async fn reported_budget_still_trims_when_the_collapsed_request_is_over() {
+        let known = std::collections::HashSet::from(["shell".to_string()]);
+        let retention = super::ToolContextRetention {
+            keep_prior_turns: 1,
+            known_tools: &known,
+        };
+        let history = tool_heavy_history(6);
+        let sent = crate::agent::history::estimate_history_tokens(
+            &retention.request_view(&history, false).messages,
+        );
+        let mut trimmed = history.clone();
+        let mut crumb_present = false;
+        super::enforce_reported_budget(
+            &mut None,
+            &mut trimmed,
+            sent,
+            sent,
+            0,
+            sent / 2,
+            None,
+            &TrimObserver::default(),
+            None,
+            "turn-over",
+            &zeroclaw_config::schema::MultimodalConfig::default(),
+            false,
+            None,
+            false,
+            0,
+            &mut crumb_present,
+            retention,
+            None,
+        )
+        .await;
+        assert!(
+            trimmed.len() < history.len(),
+            "an over-budget request still trims"
+        );
+        assert!(crumb_present, "a real trim leaves the breadcrumb");
+    }
+
     #[tokio::test]
     async fn reported_budget_observer_identifies_the_effective_turn() {
         let mut history = big_history();
@@ -6614,6 +7020,8 @@ mod reported_budget_tests {
             false,
             0,
             &mut false,
+            super::ToolContextRetention::keep_all(),
+            None,
         )
         .await;
         let events = observer.0.lock().expect("trim events lock");
@@ -6908,7 +7316,12 @@ mod reported_budget_tests {
                 .await
                 .expect("preparation must succeed for the regression");
         let prepared_estimated = crate::agent::history::estimate_history_tokens(&prepared.messages);
-        let raw_estimated = crate::agent::history::estimate_history_tokens(&history);
+        // Preparation also notes on the text-only follow-ups that no new image
+        // is attached, so compare against the prepared messages with only the
+        // image turn left raw: that isolates the per-image pricing.
+        let mut raw_image_turn = prepared.messages.clone();
+        raw_image_turn[1] = history[1].clone();
+        let raw_estimated = crate::agent::history::estimate_history_tokens(&raw_image_turn);
         assert_eq!(
             prepared_estimated, raw_estimated,
             "per-image pricing must stay identical between the raw marker and its prepared payload"
@@ -7629,6 +8042,7 @@ mod trim_budget_tests {
             &mut crumb_present,
             tokens_before as u64,
             budget,
+            None,
         );
         assert_eq!(result.outcome, PreDispatchOutcome::Trimmed);
         let final_tokens = crate::agent::history::estimate_history_tokens(&history);
@@ -7642,6 +8056,7 @@ mod trim_budget_tests {
             &mut crumb_present,
             final_tokens as u64,
             budget,
+            None,
         );
         assert_eq!(floor.outcome, PreDispatchOutcome::Floor);
         let crumb = crate::agent::history_trim::breadcrumb();
@@ -7791,6 +8206,7 @@ mod active_route_context_tests {
             &mut false,
             tokens_before as u64,
             vision_limits.context_token_budget,
+            None,
         );
         assert!(
             trim.outcome == PreDispatchOutcome::Trimmed,
@@ -13912,6 +14328,7 @@ mod tool_lifecycle_abandonment_tests {
                 served_route_sink: None,
             },
             repetition_guard,
+            None,
         )
         .await
     }

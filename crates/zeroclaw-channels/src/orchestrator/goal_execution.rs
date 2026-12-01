@@ -37,7 +37,7 @@ use zeroclaw_runtime::{
         LoopKnobs, ProgressEvent, StreamDelta, ToolLoop, run_tool_call_loop, scope_session_key,
         scope_thread_id,
     },
-    control_plane::control_plane,
+    control_plane::{GoalTransitionResult, control_plane},
     cost::CostTracker,
     goal_accounting::{
         ModelProviderGoalUsagePricer, RuntimeGoalDiagnosticTextGuard,
@@ -51,11 +51,11 @@ use super::foreground::{
 use super::{
     ChannelRouteSelection, ChannelRuntimeContext, append_sender_turn_durably,
     build_channel_system_prompt_for_message_with_signal,
-    callable_protocol_exposed_for_channel_turn, channel_ingress_context, find_channel_for_message,
-    get_or_create_provider, get_route_selection, model_provider_entry_for_ref,
-    outbound_content_format_for_channel, read_goal_canonical_history, runtime_defaults_snapshot,
+    callable_protocol_exposed_for_channel_turn, channel_ingress_context, channel_key_for_message,
+    find_channel_for_message, get_or_create_provider, get_route_selection,
+    model_provider_entry_for_ref, read_goal_canonical_history, runtime_defaults_snapshot,
     sanitize_channel_response_for_format_with_leak_detection, system_prompt_for_channel_turn,
-    turn_execution::resolved_channel_execution,
+    turn_execution::resolved_channel_execution, turn_outbound_content_format,
 };
 
 /// Immutable Matrix facts captured before mutable inbound hooks run.
@@ -554,19 +554,39 @@ pub(super) async fn dispose_matrix_goal_with_command_lease(
     // End the slot guard before disposal awaits or exact-pointer removal
     // reacquires it; an if-let scrutinee would retain it through the body.
     let resident = slot.lock().await.as_ref().cloned();
+    let control_plane = matrix_goal_control_plane(context, history_key);
     if let Some(supervisor) = resident {
-        supervisor.dispose_session(history_key).await?;
+        let registry = control_plane
+            .context("Matrix Goal supervisor has no control plane for disposal")?
+            .goal_store()?;
+        let result = supervisor.dispose_session(history_key).await?;
+        ensure!(
+            result != GoalTransitionResult::Stale
+                && registry
+                    .current_goal_for_session(history_key)
+                    .await?
+                    .is_none(),
+            "Matrix Goal disposal did not clear the session binding"
+        );
         clear_supervisor_slot_if_current(&slot, &supervisor).await;
         return Ok(());
     }
 
-    let Some(control_plane) = matrix_goal_control_plane(context, history_key) else {
+    let Some(control_plane) = control_plane else {
         // Without the canonical control plane no Goal could have been
         // admitted, so ordinary Matrix `/new` keeps its historical behavior.
         return Ok(());
     };
     let registry = control_plane.goal_store()?;
-    let _ = dispose_unowned_session_goal(registry.as_ref(), history_key).await?;
+    let result = dispose_unowned_session_goal(registry.as_ref(), history_key).await?;
+    ensure!(
+        result != GoalTransitionResult::Stale
+            && registry
+                .current_goal_for_session(history_key)
+                .await?
+                .is_none(),
+        "Matrix Goal disposal did not clear the session binding"
+    );
     Ok(())
 }
 
@@ -673,7 +693,8 @@ async fn start_matrix_goal_draft_stream(
             let channel = Arc::clone(&channel);
             let streamed_text = Arc::clone(&streamed_text);
             let live_config = context.live_config.clone();
-            let content_format = super::outbound_content_format_for_channel(&message.channel);
+            let content_format =
+                turn_outbound_content_format(context, &channel_key_for_message(message));
             let turn_flush_narration = channel.supports_turn_flush_narration();
             let outbound_hooks = context.hooks.clone();
             let outbound_channel = message.channel.clone();
@@ -772,7 +793,7 @@ fn matrix_goal_safe_outbound_text(
         text,
         context.tools_registry.as_ref(),
         &leak_detection,
-        outbound_content_format_for_channel(&message.channel),
+        turn_outbound_content_format(context, &channel_key_for_message(message)),
     )
 }
 
@@ -1552,7 +1573,10 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
             let reply_target = self.message.reply_target.clone();
             let thread = super::followup_thread_id(&self.message);
             let live_config = self.context.live_config.clone();
-            let content_format = super::outbound_content_format_for_channel(&self.message.channel);
+            let content_format = turn_outbound_content_format(
+                &self.context,
+                &channel_key_for_message(&self.message),
+            );
             let notify_task = if !self.context.show_tool_calls || draft_stream.is_partial_draft {
                 Some(zeroclaw_spawn::spawn!(async move {
                     while rx.recv().await.is_some() {}
@@ -1582,7 +1606,10 @@ impl GoalSessionExecutionLease for MatrixGoalExecutionLease {
             tx: notify_tx,
             tools_used: std::sync::atomic::AtomicBool::new(false),
             live_config: self.context.live_config.clone(),
-            content_format: super::outbound_content_format_for_channel(&self.message.channel),
+            content_format: turn_outbound_content_format(
+                &self.context,
+                &channel_key_for_message(&self.message),
+            ),
         });
         let typing_controller = if draft_stream.is_partial_draft {
             None
@@ -9234,11 +9261,23 @@ mod tests {
             ctx.autonomy_level = autonomy;
             ctx.non_cli_excluded_tools = Arc::new(vec!["send_message_to_peer".into()]);
             let mut config = ctx.prompt_config.as_ref().clone();
-            config.agents.get_mut("test").unwrap().channels = vec!["matrix.default".into()];
+            config.data_dir = tmp.path().join("data");
+            config.config_path = tmp.path().join("config.toml");
+            config.risk_profiles.insert(
+                "fixture-peer-policy".into(),
+                zeroclaw_config::schema::RiskProfileConfig {
+                    level: autonomy,
+                    ..Default::default()
+                },
+            );
+            let sender = config.agents.get_mut("test").unwrap();
+            sender.channels = vec!["matrix.default".into()];
+            sender.risk_profile = "fixture-peer-policy".into();
             config.agents.insert(
                 "fixture-peer".into(),
                 zeroclaw_config::schema::AliasedAgentConfig {
                     channels: vec!["matrix.default".into()],
+                    risk_profile: "fixture-peer-policy".into(),
                     ..Default::default()
                 },
             );
@@ -9266,10 +9305,13 @@ mod tests {
             ctx.live_config = zeroclaw_config::live::LiveConfig::new(config).handle();
             ctx.tools_registry = Arc::new(
                 zeroclaw_runtime::tools::scoped::ScopedToolRegistry::from_raw_for_test(vec![
-                    Box::new(zeroclaw_runtime::tools::SendMessageToPeerTool::new(
-                        ctx.prompt_config.clone(),
-                        "test",
-                    )),
+                    Box::new(
+                        zeroclaw_runtime::tools::SendMessageToPeerTool::new(
+                            ctx.prompt_config.clone(),
+                            "test",
+                        )
+                        .expect("fixture sender policy"),
+                    ),
                 ]),
             );
             let message = ChannelMessage::new(

@@ -2711,8 +2711,8 @@ mod tests {
         let cli_shim = snapshot
             .model_provider_types
             .iter()
-            .find(|provider| provider.kind == "gemini_cli")
-            .expect("Gemini CLI should be present in the canonical provider registry");
+            .find(|provider| provider.kind == "grok_cli")
+            .expect("Grok Build CLI should be present in the canonical provider registry");
         assert!(cli_shim.local);
         assert_eq!(
             cli_shim.default_runtime_profile.as_deref(),
@@ -3322,7 +3322,7 @@ mod tests {
 
     #[test]
     fn non_webhook_channel_quickstart_fields_exclude_webhook_requirements() {
-        for channel_type in ["irc", "lark"] {
+        for channel_type in ["email", "lark"] {
             let rows = super::field_shape(super::FieldSection::Channel, channel_type);
             assert!(
                 rows.iter()

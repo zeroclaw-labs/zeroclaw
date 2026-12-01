@@ -45,7 +45,7 @@ pub use goal_execution::{
     GoalExecutionSupervisor, GoalExternalCancellation, GoalExternalCancellationFence,
     GoalExternalCancellationScope, GoalExternalCancellationTarget, GoalExternalStopDisposition,
     GoalFailureNoticeDelivery, GoalLaunchFailureReported, GoalPolicyCutover, GoalPolicyFence,
-    GoalSupervisorRetired, dispose_unowned_session_goal,
+    GoalSessionQuiescence, GoalSupervisorRetired, dispose_unowned_session_goal,
 };
 pub use parent_input::{GoalParentTurnInput, goal_parent_turn_input};
 pub use policy::{
@@ -335,8 +335,17 @@ pub trait GoalSessionDriver: Send + Sync {
     /// replacement must not become effective while a submitted Goal command
     /// still owns this lease. The guard remains held across durable controller
     /// I/O, so it must be async-safe and must not be a lock that a Goal
-    /// lifecycle path needs to acquire again.
+    /// lifecycle path needs to acquire again. Bind leases for the same session
+    /// must be mutually exclusive: Goal command admission and worker launch
+    /// use this serialization to order deferred controls against execution.
     async fn bind(&self, ingress: &GoalIngressContext) -> Result<GoalSessionLease>;
+
+    /// Rebind an already admitted launch after its response. A surface with
+    /// a transient session-transition fence may let this handoff register
+    /// an executor, provided the foreground admission still prevents calls.
+    async fn bind_for_launch(&self, ingress: &GoalIngressContext) -> Result<GoalSessionLease> {
+        self.bind(ingress).await
+    }
 
     /// Attempt to own the existing ordinary-turn boundary without waiting.
     /// Surface drivers override this with their ordinary foreground permit.
@@ -656,9 +665,9 @@ Use a nonempty reason of at most 2000 characters. For complete and continue,
 blockers must be an empty array. For blocked, include 1 to 16 blockers, each
 with a nonempty message of at most 2000 characters and a kind of
 "needs_user_input", "human_escalation", or "external_dependency". The optional
-payload may contain only necessary structured context of at most 4096 bytes
-when encoded as compact JSON. Do not rewrite or downgrade a blocked decision
-to continue.
+payload must be a JSON object containing only necessary context, at most 4096
+bytes when encoded as compact JSON. Do not rewrite or downgrade a blocked
+decision to continue.
 "#;
 
 impl fmt::Debug for GoalVerifierTurn {
@@ -1202,19 +1211,6 @@ impl GoalRuntime {
         self.apply_submission(settings, submission).await
     }
 
-    async fn submit_with_launch_guard(
-        &self,
-        settings: &GoalHostSettings<'_>,
-        ingress: GoalIngressContext,
-        driver: Arc<dyn GoalSessionDriver>,
-        command: GoalCommand,
-        guard: &mut GoalLaunchGuard,
-    ) -> Result<GoalRuntimeSubmission> {
-        let submission = self.host.submit(settings, ingress, driver, command).await?;
-        self.apply_submission_with_launch_guard(settings, submission, Some(guard))
-            .await
-    }
-
     async fn submit_bound_with_launch_guard(
         &self,
         settings: &GoalHostSettings<'_>,
@@ -1279,14 +1275,13 @@ impl GoalRuntime {
                 } else {
                     GoalParentTurnKind::Resume
                 };
-                let scope = if let Some(scope) = guard.as_deref().and_then(GoalLaunchGuard::scope) {
-                    scope.clone()
-                } else {
-                    GoalExecutionScope::new(
+                let scope = match guard.as_deref() {
+                    Some(guard) => guard.scope().context("Goal launch scope missing")?.clone(),
+                    None => GoalExecutionScope::new(
                         projection.task_id.clone(),
                         submission.ingress().session_key().durable_id(),
                         projection.execution_epoch,
-                    )?
+                    )?,
                 };
                 (
                     Some(GoalExecutionRequest {
@@ -2079,6 +2074,8 @@ impl GoalController {
                     ingress,
                     &session_id,
                     &task.id,
+                    (task.status, task.execution_epoch),
+                    Some(limits),
                     GoalResponse::BudgetUpdated,
                 )
                 .await
@@ -2128,8 +2125,15 @@ impl GoalController {
             .await?
         {
             GoalTransitionResult::Applied => {
-                self.projection_response(ingress, &session_id, &task.id, GoalResponse::Paused)
-                    .await
+                self.projection_response(
+                    ingress,
+                    &session_id,
+                    &task.id,
+                    (TaskStatus::Paused, task.execution_epoch.saturating_add(1)),
+                    None,
+                    GoalResponse::Paused,
+                )
+                .await
             }
             GoalTransitionResult::Stale | GoalTransitionResult::Missing => Ok(GoalResponse::Stale),
         }
@@ -2254,8 +2258,18 @@ impl GoalController {
             .await?
         {
             GoalTransitionResult::Applied => {
-                self.projection_response(ingress, &session_id, &task.id, GoalResponse::Cancelled)
-                    .await
+                self.projection_response(
+                    ingress,
+                    &session_id,
+                    &task.id,
+                    (
+                        TaskStatus::Cancelled,
+                        task.execution_epoch.saturating_add(1),
+                    ),
+                    None,
+                    GoalResponse::Cancelled,
+                )
+                .await
             }
             GoalTransitionResult::Stale | GoalTransitionResult::Missing => Ok(GoalResponse::Stale),
         }
@@ -2299,30 +2313,10 @@ impl GoalController {
         session_id: &str,
         task: &TaskRecord,
     ) -> Result<Option<GoalStatusProjection>> {
-        match self.registry.get_goal_task(&task.id).await? {
-            Some(goal) => {
-                // The extension read can overlap a lifecycle transition. Fence
-                // the projection with a fresh canonical task snapshot so its
-                // status and epoch cannot come from different moments.
-                let current = self.current(ingress, session_id).await?;
-                if !matches!(current, Ok(ref current) if same_task_snapshot(current, task)) {
-                    return Ok(None);
-                }
-                Ok(Some(GoalStatusProjection::from_parts(task, &goal)))
-            }
-            None => {
-                // A terminal predecessor can be atomically replaced between
-                // the current-task read and extension read. Keep reporting a
-                // genuine missing-extension error only while the same task
-                // snapshot remains current.
-                let current = self.current(ingress, session_id).await?;
-                if !matches!(current, Ok(ref current) if same_task_snapshot(current, task)) {
-                    Ok(None)
-                } else {
-                    bail!("Goal task extension is missing")
-                }
-            }
-        }
+        project_task_snapshot(self.registry.as_ref(), task, async || {
+            Ok(self.current(ingress, session_id).await?.ok())
+        })
+        .await
     }
 
     async fn admitted_projection_response(
@@ -2334,21 +2328,19 @@ impl GoalController {
         response: impl FnOnce(GoalStatusProjection) -> GoalResponse,
         guard: Option<&mut GoalLaunchGuard>,
     ) -> Result<GoalResponse> {
+        // The projection supplies the execution handoff for this epoch.
+        // A budget update within the same epoch changes live limits but
+        // must not discard the handoff for the still-running Goal.
         let projected = self
-            .projection_response(ingress, session_id, task_id, response)
-            .await
-            .and_then(|response| {
-                if let GoalResponse::Started(projection) | GoalResponse::Resumed(projection) =
-                    &response
-                {
-                    anyhow::ensure!(
-                        projection.task_id == task_id
-                            && projection.execution_epoch == execution_epoch,
-                        "Goal admission projection no longer matches its exact committed epoch"
-                    );
-                }
-                Ok(response)
-            });
+            .projection_response(
+                ingress,
+                session_id,
+                task_id,
+                (TaskStatus::Running, execution_epoch),
+                None,
+                response,
+            )
+            .await;
         match projected {
             Ok(response) => Ok(response),
             Err(error) => {
@@ -2410,9 +2402,23 @@ impl GoalController {
         ingress: &GoalIngressContext,
         session_id: &str,
         task_id: &str,
+        expected_state: (TaskStatus, i64),
+        expected_limits: Option<GoalBudgetLimits>,
         response: impl FnOnce(GoalStatusProjection) -> GoalResponse,
     ) -> Result<GoalResponse> {
-        let projection = self.projection_for(ingress, session_id, task_id).await?;
+        // A different command can win before the first read after our write.
+        // Budget writes do not advance the epoch, so also check the values
+        // for commands that wrote the limits.
+        let projection = self
+            .projection_for(ingress, session_id, task_id)
+            .await?
+            .filter(|projection| {
+                (projection.status, projection.execution_epoch) == expected_state
+                    && expected_limits.is_none_or(|limits| {
+                        projection.token_limit == limits.token_limit
+                            && projection.cost_limit_usd == limits.cost_limit_usd
+                    })
+            });
         Ok(projection.map_or(GoalResponse::Stale, response))
     }
 
@@ -2428,6 +2434,24 @@ impl GoalController {
             .await?
             .map_or(GoalResponse::Stale, response))
     }
+}
+
+async fn project_task_snapshot(
+    registry: &dyn GoalTaskRegistry,
+    task: &TaskRecord,
+    recheck: impl AsyncFnOnce() -> Result<Option<TaskRecord>>,
+) -> Result<Option<GoalStatusProjection>> {
+    let goal = registry.get_goal_task(&task.id).await?;
+    // The extension read may overlap a transition or replacement. Suppress
+    // superseded snapshots, but report a missing extension for a current task.
+    if !recheck()
+        .await?
+        .is_some_and(|current| same_task_snapshot(&current, task))
+    {
+        return Ok(None);
+    }
+    let goal = goal.context("Goal task extension is missing")?;
+    Ok(Some(GoalStatusProjection::from_parts(task, &goal)))
 }
 
 fn same_task_snapshot(current: &TaskRecord, original: &TaskRecord) -> bool {
@@ -2757,6 +2781,7 @@ mod tests {
         assert!(normalized_prompt.contains("explicit final request for user clarification"));
         assert!(normalized_prompt.contains("Ordinary progress prose does not"));
         assert!(normalized_prompt.contains("1 to 16 blockers"));
+        assert!(normalized_prompt.contains("payload must be a JSON object"));
         assert!(normalized_prompt.contains(&format!(
             "at most {} bytes when encoded as compact JSON",
             goal_execution::MAX_VERIFIER_BLOCKER_PAYLOAD_BYTES

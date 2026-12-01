@@ -183,6 +183,8 @@ struct OriginalErrorDriver {
 struct OriginalParentGate {
     observed: Notify,
     released: Notify,
+    notice_observed: Notify,
+    notice_released: Notify,
 }
 
 struct OriginalErrorLease {
@@ -426,6 +428,11 @@ impl GoalSessionExecutionLease for OriginalErrorLease {
             notice,
             zeroclaw_goal::GoalExecutionNotice::Failed(self.point.reason().1)
         );
+        if matches!(self.point, OriginalFailurePoint::ParentFencedPending) {
+            let gate = self.parent_gate.as_ref().unwrap();
+            gate.notice_observed.notify_one();
+            gate.notice_released.notified().await;
+        }
         self.events.lock().unwrap().push("failure_notice");
         self.published.notify_one();
         Ok(())
@@ -653,14 +660,45 @@ async fn assert_original_execution_error_for_ingress(
         ));
         gate.released.notify_one();
         let (completion, transition) = timeout(Duration::from_secs(5), async {
-            tokio::join!(biased;
-                supervisor.drain(&scope),
-                supervisor.launch_after_response(&settings_source, &mut control),
-            )
+            let drain = supervisor.drain(&scope);
+            let transition = supervisor.launch_after_response(&settings_source, &mut control);
+            if matches!(point, OriginalFailurePoint::CancelledParent) {
+                return tokio::join!(biased; drain, transition);
+            }
+
+            // Make the generic drainer own the native publication first. The
+            // Pause command then observes Failed while that notice is in flight.
+            tokio::pin!(drain, transition);
+            tokio::select! {
+                _ = gate.notice_observed.notified() => {}
+                result = &mut drain => panic!("the notice must still be in flight: {result:?}"),
+            }
+            assert_eq!(*events.lock().unwrap(), ["host_error", "original_error"]);
+            // This fixture uses the synchronous in-memory registry and no
+            // other drainer holds finalization or worker-map ownership now.
+            std::future::poll_fn(|cx| {
+                assert!(
+                    std::future::Future::poll(transition.as_mut(), cx).is_pending(),
+                    "the command reply must not overtake the typed failure notice"
+                );
+                std::task::Poll::Ready(())
+            })
+            .await;
+            gate.notice_released.notify_one();
+            tokio::join!(drain, transition)
         })
         .await
         .expect("the fenced parent error must drain without a deadlock");
-        transition.unwrap();
+        let transition = transition.unwrap();
+        if matches!(point, OriginalFailurePoint::ParentFencedPending) {
+            let Some(GoalResponse::Terminal(projection)) = transition else {
+                panic!("the pending Pause must report its exact failure: {transition:?}");
+            };
+            assert_eq!(projection.task_id, task_id);
+            assert_eq!(projection.status, TaskStatus::Failed);
+            assert_eq!(projection.execution_epoch, epoch + 2);
+            events.lock().unwrap().push("terminal_reply");
+        }
         completion
     } else if matches!(point, OriginalFailurePoint::ReacquisitionFailure) {
         timeout(Duration::from_secs(5), supervisor.drain(&scope))
@@ -927,9 +965,16 @@ async fn assert_original_execution_error_for_ingress(
         | OriginalFailurePoint::ProtocolVerdict
         | OriginalFailurePoint::PricingVerdict => vec!["failure_notice"],
         OriginalFailurePoint::HostParentTransition
-        | OriginalFailurePoint::HostVerifierTransition
-        | OriginalFailurePoint::ParentFencedPending => {
+        | OriginalFailurePoint::HostVerifierTransition => {
             vec!["host_error", "original_error", "failure_notice"]
+        }
+        OriginalFailurePoint::ParentFencedPending => {
+            vec![
+                "host_error",
+                "original_error",
+                "failure_notice",
+                "terminal_reply",
+            ]
         }
         OriginalFailurePoint::ReacquisitionFailure => Vec::new(),
         OriginalFailurePoint::CancelledParent => vec!["host_error"],
@@ -1727,7 +1772,7 @@ impl GoalSessionDriver for PausingExecutionDriver {
     }
 }
 
-const INVALID_LIVE_VERIFIER_ERROR: &str = "Goal configuration does not admit execution: [dangling_reference] goal.verifier.model_provider = \"openai.missing\" but no matching providers.models entry is configured (goal.verifier.model_provider)";
+const INVALID_LIVE_VERIFIER_ERROR: &str = "Goal configuration does not admit execution: [dangling_reference] goal.verifier.model_provider has no matching configured providers.models entry (goal.verifier.model_provider)";
 
 // Observe the concrete pausing fixture without treating publication custody as
 // execution. The failed task's lease must never enter any execution method.
@@ -1850,7 +1895,7 @@ impl GoalSessionExecutionLease for LiveConfigObservingLease {
         assert_eq!(native.op_index, None);
         assert_eq!(
             native.message,
-            "goal.verifier.model_provider = \"openai.missing\" but no matching providers.models entry is configured"
+            "goal.verifier.model_provider has no matching configured providers.models entry"
         );
         assert_eq!(format!("{error:#}"), INVALID_LIVE_VERIFIER_ERROR);
         assert_eq!(*self.events.lock().unwrap(), Vec::<&str>::new());
@@ -2179,6 +2224,8 @@ struct LeaseObservingRegistry {
     task_after_goal_read: Option<TaskRecord>,
     goal_after_goal_read: Option<GoalTaskRecord>,
     goal_read_observed: AtomicBool,
+    state_before_first_post_write_read: Option<(TaskRecord, GoalTaskRecord)>,
+    mutation_applied: AtomicBool,
 }
 
 impl LeaseObservingRegistry {
@@ -2199,7 +2246,7 @@ impl LeaseObservingRegistry {
                 originator_chain: Vec::new(),
                 delivered: false,
                 idem_key: None,
-                principal_id: Some("@alice:example.org".to_owned()),
+                principal_id: Some("@test-user:example.org".to_owned()),
                 session_id: Some(ingress.session_key().durable_id()),
                 execution_epoch: 1,
                 started_at: "2026-09-02T00:00:00Z".to_owned(),
@@ -2216,6 +2263,8 @@ impl LeaseObservingRegistry {
             task_after_goal_read: None,
             goal_after_goal_read: None,
             goal_read_observed: AtomicBool::new(false),
+            state_before_first_post_write_read: None,
+            mutation_applied: AtomicBool::new(false),
         }
     }
 
@@ -2299,6 +2348,11 @@ impl GoalTaskRegistry for LeaseObservingRegistry {
 
     async fn get_goal_task(&self, task_id: &str) -> anyhow::Result<Option<GoalTaskRecord>> {
         assert_eq!(task_id, self.task.id);
+        if self.mutation_applied.load(Ordering::SeqCst)
+            && let Some((_, goal)) = &self.state_before_first_post_write_read
+        {
+            return Ok(Some(goal.clone()));
+        }
         if self.replacement_after_missing_goal.is_some() {
             self.missing_goal_observed.store(true, Ordering::SeqCst);
             return Ok(None);
@@ -2349,6 +2403,17 @@ impl GoalTaskRegistry for LeaseObservingRegistry {
         session_id: &str,
     ) -> anyhow::Result<Option<TaskRecord>> {
         assert_eq!(self.task.session_id.as_deref(), Some(session_id));
+        if self.mutation_applied.load(Ordering::SeqCst)
+            && let Some((task, _)) = &self.state_before_first_post_write_read
+        {
+            return Ok(Some(task.clone()));
+        }
+        if self.pause_observed.load(Ordering::SeqCst) != 0 {
+            let mut task = self.task.clone();
+            task.status = TaskStatus::Paused;
+            task.execution_epoch += 1;
+            return Ok(Some(task));
+        }
         Ok(Some(if self.goal_read_observed.load(Ordering::SeqCst) {
             self.task_after_goal_read
                 .as_ref()
@@ -2398,13 +2463,19 @@ impl GoalTaskRegistry for LeaseObservingRegistry {
 
     async fn resume_session_goal(
         &self,
-        _task_id: &str,
-        _session_id: &str,
-        _expected_epoch: i64,
+        task_id: &str,
+        session_id: &str,
+        expected_epoch: i64,
         _owner_pid: u32,
         _owner_boot_id: &str,
     ) -> anyhow::Result<GoalTransitionResult> {
-        panic!("unexpected resume")
+        assert_eq!(task_id, self.task.id);
+        assert_eq!(self.task.session_id.as_deref(), Some(session_id));
+        assert_eq!(expected_epoch, self.task.execution_epoch);
+        assert_eq!(self.task.status, TaskStatus::Paused);
+        assert!(self.state_before_first_post_write_read.is_some());
+        self.mutation_applied.store(true, Ordering::SeqCst);
+        Ok(GoalTransitionResult::Applied)
     }
 
     async fn finish_session_goal(
@@ -2441,13 +2512,19 @@ impl GoalTaskRegistry for LeaseObservingRegistry {
 
     async fn update_session_goal_limits(
         &self,
-        _task_id: &str,
-        _session_id: &str,
-        _expected_epoch: i64,
-        _token_limit: Option<u64>,
-        _cost_limit_usd: Option<f64>,
+        task_id: &str,
+        session_id: &str,
+        expected_epoch: i64,
+        token_limit: Option<u64>,
+        cost_limit_usd: Option<f64>,
     ) -> anyhow::Result<GoalTransitionResult> {
-        panic!("unexpected session limits update")
+        assert_eq!(task_id, self.task.id);
+        assert_eq!(self.task.session_id.as_deref(), Some(session_id));
+        assert_eq!(expected_epoch, self.task.execution_epoch);
+        assert_eq!((token_limit, cost_limit_usd), (Some(100), Some(0.75)));
+        assert!(self.state_before_first_post_write_read.is_some());
+        self.mutation_applied.store(true, Ordering::SeqCst);
+        Ok(GoalTransitionResult::Applied)
     }
 
     async fn delete_session_goal(
@@ -2462,11 +2539,11 @@ impl GoalTaskRegistry for LeaseObservingRegistry {
 
 fn matrix_ingress() -> GoalIngressContext {
     GoalIngressContext::trusted(
-        GoalSessionKey::matrix("matrix_room__room_example_org__alice_example_org").unwrap(),
+        GoalSessionKey::matrix("matrix_room__room_example_org__test-user_example_org").unwrap(),
         "main",
         "matrix:primary:!room:example.org",
         GoalIngressPrincipal::Matrix {
-            raw_mxid: "@alice:example.org".into(),
+            raw_mxid: "@test-user:example.org".into(),
         },
     )
     .unwrap()
@@ -4748,6 +4825,7 @@ impl EngineFixture {
 
 mod supervisor_error_contract {
     use super::*;
+    use std::sync::Weak;
     use tokio::sync::Semaphore;
 
     #[derive(Clone, Copy)]
@@ -4766,6 +4844,7 @@ mod supervisor_error_contract {
         command: Arc<tokio::sync::Mutex<()>>,
         binds: AtomicUsize,
         hold_rebind: AtomicBool,
+        deny_bind: AtomicBool,
         rebind_entered: Semaphore,
         release_rebind: Semaphore,
     }
@@ -4786,6 +4865,9 @@ mod supervisor_error_contract {
         }
 
         async fn bind(&self, _ingress: &GoalIngressContext) -> anyhow::Result<GoalSessionLease> {
+            if self.deny_bind.load(Ordering::SeqCst) {
+                anyhow::bail!("fixture session revoked");
+            }
             let ordinal = self.binds.fetch_add(1, Ordering::SeqCst) + 1;
             let command = self.command.clone().lock_owned().await;
             if ordinal == 2 && self.hold_rebind.load(Ordering::SeqCst) {
@@ -4907,8 +4989,421 @@ mod supervisor_error_contract {
         }
     }
 
+    type ResumeAtProjection = Mutex<Option<(Weak<GoalExecutionSupervisor>, GoalExecutionScope)>>;
+
+    struct ReplaceDuringCancelDrain {
+        supervisor: Weak<GoalExecutionSupervisor>,
+        scope: GoalExecutionScope,
+        config: Config,
+        driver: Arc<HeldDriver>,
+        released: AtomicBool,
+        replacement: Mutex<Option<String>>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MissingCompletionPausePoint {
+        ExtensionRead,
+        FailureWrite,
+    }
+
+    struct PauseDuringMissingCompletion {
+        scope: GoalExecutionScope,
+        point: MissingCompletionPausePoint,
+        applied: AtomicBool,
+    }
+
+    struct HoldLifecycleProjection {
+        scope: GoalExecutionScope,
+        status: TaskStatus,
+        extension_read: AtomicBool,
+        captured: AtomicBool,
+        snapshot_ready: Notify,
+        release_snapshot: Notify,
+    }
+
+    tokio::task_local! {
+        // Scope the injection to the cancel drainer, not the separately
+        // spawned worker that also reads the task and extension as it settles.
+        static CANCEL_DRAIN_REPLACEMENT: Arc<ReplaceDuringCancelDrain>;
+        static MISSING_COMPLETION_PAUSE: Arc<PauseDuringMissingCompletion>;
+        static ADMISSION_PROJECTION_HELD: Arc<Notify>;
+        static HOLD_LIFECYCLE_PROJECTION: Arc<HoldLifecycleProjection>;
+        static RESTART_READ_FAILURE: Arc<Notify>;
+    }
+
+    struct ProjectionRaceRegistry {
+        store: Arc<SqliteTaskStore>,
+        resume: Arc<ResumeAtProjection>,
+        admission_cleanup: Option<Arc<Notify>>,
+    }
+
+    impl ProjectionRaceRegistry {
+        async fn pause_during_missing_completion(
+            &self,
+            task_id: &str,
+            point: MissingCompletionPausePoint,
+        ) -> anyhow::Result<()> {
+            let Ok(hook) = MISSING_COMPLETION_PAUSE.try_with(Arc::clone) else {
+                return Ok(());
+            };
+            if hook.point != point
+                || hook.scope.task_id() != task_id
+                || hook.applied.swap(true, Ordering::SeqCst)
+            {
+                return Ok(());
+            }
+            let scope = &hook.scope;
+            let running = self
+                .store
+                .current_goal_for_session(scope.session_id())
+                .await?
+                .unwrap();
+            assert_eq!(running.id, task_id);
+            assert_eq!(running.status, TaskStatus::Running);
+            assert_eq!(running.execution_epoch, scope.execution_epoch());
+            assert_eq!(
+                self.store
+                    .pause_session_goal(
+                        task_id,
+                        scope.session_id(),
+                        scope.execution_epoch(),
+                        GoalPauseState {
+                            reason: GoalPauseReason::OperatorPaused,
+                            description: None,
+                            blockers: Vec::new(),
+                        },
+                    )
+                    .await?,
+                GoalTransitionResult::Applied
+            );
+            Ok(())
+        }
+
+        async fn replace_during_cancel_drain(
+            &self,
+            task: &TaskRecord,
+            hook: &ReplaceDuringCancelDrain,
+        ) -> anyhow::Result<()> {
+            if task.id != hook.scope.task_id()
+                || task.status != TaskStatus::Cancelled
+                || hook.replacement.lock().unwrap().is_some()
+            {
+                return Ok(());
+            }
+            assert_eq!(
+                Some(task.execution_epoch),
+                hook.scope.execution_epoch().checked_add(1)
+            );
+            assert!(
+                hook.supervisor
+                    .upgrade()
+                    .unwrap()
+                    .owns_scope(&hook.scope)
+                    .await
+            );
+            let goal = self.store.get_goal_task(&task.id).await?.unwrap();
+            if goal.pending_call_id.is_some() {
+                // The pre-drain read must see the operation still admitted.
+                // Only now release the worker to settle and report completion.
+                assert_eq!(goal.pending_call_epoch, Some(hook.scope.execution_epoch()));
+                assert!(!hook.released.swap(true, Ordering::SeqCst));
+                hook.driver.release.add_permits(1);
+                return Ok(());
+            }
+            assert!(hook.released.load(Ordering::SeqCst));
+            assert!(goal.pending_call_epoch.is_none());
+            assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+
+            // The drainer has captured the settled Cancelled task but not
+            // its extension. Same-owner Start removes both predecessor rows.
+            let settings = host_settings(&hook.config);
+            let submission = GoalExecutionHost::new()
+                .submit(
+                    &settings,
+                    matrix_ingress(),
+                    hook.driver.clone(),
+                    GoalCommand::Start {
+                        budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
+                        objective: "replace the settled cancelled goal".into(),
+                    },
+                )
+                .await?;
+            let response = GoalController::new(self.store.clone())
+                .submit(&settings, &submission)
+                .await?;
+            let GoalResponse::Started(replacement) = response else {
+                panic!("same-owner Start must replace the settled predecessor: {response:?}");
+            };
+            *hook.replacement.lock().unwrap() = Some(replacement.task_id);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl GoalTaskRegistry for ProjectionRaceRegistry {
+        async fn current_goal_for_session(
+            &self,
+            session_id: &str,
+        ) -> anyhow::Result<Option<TaskRecord>> {
+            if let Ok(entered) = RESTART_READ_FAILURE.try_with(Arc::clone) {
+                entered.notify_one();
+                anyhow::bail!("fixture restart registry read failed");
+            }
+            let current = self.store.current_goal_for_session(session_id).await?;
+            if let Some(task) = &current
+                && let Ok(hook) = HOLD_LIFECYCLE_PROJECTION.try_with(Arc::clone)
+                && task.id == hook.scope.task_id()
+                && task.status == hook.status
+                && hook.scope.execution_epoch().checked_add(1) == Some(task.execution_epoch)
+                && hook.extension_read.load(Ordering::SeqCst)
+                && !hook.captured.swap(true, Ordering::SeqCst)
+            {
+                // Hold only the recheck after the extension read. The ordinary
+                // drainer runs outside this task-local scope and sees live rows.
+                hook.snapshot_ready.notify_one();
+                hook.release_snapshot.notified().await;
+            }
+            let armed = self.resume.lock().unwrap().clone();
+            if let (Some(task), Some((supervisor, scope))) = (&current, armed)
+                && task.id == scope.task_id()
+                && task.status == TaskStatus::Paused
+                && scope.execution_epoch().checked_add(1) == Some(task.execution_epoch)
+                && !supervisor.upgrade().unwrap().owns_scope(&scope).await
+            {
+                // Earlier reads still see the predecessor owned by the supervisor.
+                // This read has captured the paused task for the final response, but
+                // its extension has not been loaded yet. Commit the real guarded
+                // Resume before allowing that response read to proceed.
+                assert!(self.resume.lock().unwrap().take().is_some());
+                assert_eq!(
+                    self.store
+                        .resume_session_goal(
+                            &task.id,
+                            session_id,
+                            task.execution_epoch,
+                            task.owner_pid,
+                            &task.owner_boot_id,
+                        )
+                        .await?,
+                    GoalTransitionResult::Applied
+                );
+            }
+            if let Some(task) = &current
+                && let Ok(hook) = CANCEL_DRAIN_REPLACEMENT.try_with(Arc::clone)
+            {
+                self.replace_during_cancel_drain(task, &hook).await?;
+            }
+            Ok(current)
+        }
+
+        async fn get_goal_task(&self, task_id: &str) -> anyhow::Result<Option<GoalTaskRecord>> {
+            if let Ok(entered) = ADMISSION_PROJECTION_HELD.try_with(Arc::clone) {
+                // The Start CAS returned Applied; the first projection read
+                // will not finish until the test drops the submission future.
+                entered.notify_one();
+                return std::future::pending().await;
+            }
+            // Within public drain, the first extension read is classification;
+            // the spawned worker cannot inherit this test's task-local hook.
+            self.pause_during_missing_completion(
+                task_id,
+                MissingCompletionPausePoint::ExtensionRead,
+            )
+            .await?;
+            let goal = self.store.get_goal_task(task_id).await?;
+            if let Ok(hook) = HOLD_LIFECYCLE_PROJECTION.try_with(Arc::clone)
+                && task_id == hook.scope.task_id()
+                && goal.as_ref().is_some_and(|goal| {
+                    goal.pending_call_epoch == Some(hook.scope.execution_epoch())
+                })
+            {
+                hook.extension_read.store(true, Ordering::SeqCst);
+            }
+            Ok(goal)
+        }
+
+        async fn create_or_replace_session_goal(
+            &self,
+            task: TaskRecord,
+            goal: GoalTaskRecord,
+        ) -> anyhow::Result<GoalTransitionResult> {
+            self.store.create_or_replace_session_goal(task, goal).await
+        }
+
+        async fn pause_session_goal(
+            &self,
+            task_id: &str,
+            session_id: &str,
+            expected_epoch: i64,
+            pause: GoalPauseState,
+        ) -> anyhow::Result<GoalTransitionResult> {
+            let admission_cleanup = pause.reason == GoalPauseReason::ExternalDependency;
+            let transition = self
+                .store
+                .pause_session_goal(task_id, session_id, expected_epoch, pause)
+                .await?;
+            if admission_cleanup
+                && transition == GoalTransitionResult::Applied
+                && let Some(cleanup) = &self.admission_cleanup
+            {
+                cleanup.notify_one();
+            }
+            Ok(transition)
+        }
+
+        async fn terminal_reason_for_session_goal(
+            &self,
+            task_id: &str,
+            session_id: &str,
+        ) -> anyhow::Result<Option<String>> {
+            self.store
+                .terminal_reason_for_session_goal(task_id, session_id)
+                .await
+        }
+
+        async fn finish_session_goal(
+            &self,
+            task_id: &str,
+            session_id: &str,
+            expected_epoch: i64,
+            status: TaskStatus,
+            error: Option<String>,
+        ) -> anyhow::Result<GoalTransitionResult> {
+            if status == TaskStatus::Failed {
+                self.pause_during_missing_completion(
+                    task_id,
+                    MissingCompletionPausePoint::FailureWrite,
+                )
+                .await?;
+            }
+            self.store
+                .finish_session_goal(task_id, session_id, expected_epoch, status, error)
+                .await
+        }
+
+        async fn latest_active_goal_for_agent(
+            &self,
+            _agent: &str,
+        ) -> anyhow::Result<Option<TaskRecord>> {
+            panic!("unexpected legacy agent lookup")
+        }
+
+        async fn latest_active_goal_for_context(
+            &self,
+            _agent: &str,
+            _originator_route: Option<&str>,
+            _principal_id: Option<&str>,
+        ) -> anyhow::Result<Option<TaskRecord>> {
+            panic!("unexpected legacy context lookup")
+        }
+
+        async fn latest_active_goal_id_for_context(
+            &self,
+            _agent: &str,
+            _originator_route: Option<&str>,
+            _principal_id: Option<&str>,
+        ) -> anyhow::Result<Option<String>> {
+            panic!("unexpected legacy context-id lookup")
+        }
+
+        async fn update_goal_limits(
+            &self,
+            _task_id: &str,
+            _token_limit: Option<u64>,
+            _cost_limit_usd: Option<f64>,
+        ) -> anyhow::Result<()> {
+            panic!("unexpected legacy limits update")
+        }
+
+        async fn update_goal_pause(
+            &self,
+            _task_id: &str,
+            _pause: Option<GoalPauseState>,
+        ) -> anyhow::Result<()> {
+            panic!("unexpected legacy pause update")
+        }
+
+        async fn set_continuation_context(
+            &self,
+            _task_id: &str,
+            _context: Option<TaskContinuationContext>,
+        ) -> anyhow::Result<()> {
+            panic!("unexpected continuation update")
+        }
+
+        async fn get_continuation_context(
+            &self,
+            _task_id: &str,
+        ) -> anyhow::Result<Option<TaskContinuationContext>> {
+            panic!("unexpected continuation lookup")
+        }
+
+        async fn begin_operation_dispatch(
+            &self,
+            _task_id: &str,
+            _session_id: &str,
+            _expected_epoch: i64,
+            _pending_call_id: &str,
+        ) -> anyhow::Result<Option<zeroclaw_goal::task::GoalDispatchStart>> {
+            panic!("unexpected provider dispatch")
+        }
+
+        async fn resume_session_goal(
+            &self,
+            _task_id: &str,
+            _session_id: &str,
+            _expected_epoch: i64,
+            _owner_pid: u32,
+            _owner_boot_id: &str,
+        ) -> anyhow::Result<GoalTransitionResult> {
+            panic!("the concurrent writer must use the underlying durable store")
+        }
+
+        async fn admit_pending_operation(
+            &self,
+            _task_id: &str,
+            _session_id: &str,
+            _expected_epoch: i64,
+            _pending_call_id: &str,
+        ) -> anyhow::Result<GoalTransitionResult> {
+            panic!("unexpected provider operation admission")
+        }
+
+        async fn settle_pending_operation(
+            &self,
+            _task_id: &str,
+            _session_id: &str,
+            _admitted_epoch: i64,
+            _pending_call_id: &str,
+            _accounting_state: GoalAccountingState,
+        ) -> anyhow::Result<GoalTransitionResult> {
+            panic!("unexpected provider operation settlement")
+        }
+
+        async fn update_session_goal_limits(
+            &self,
+            _task_id: &str,
+            _session_id: &str,
+            _expected_epoch: i64,
+            _token_limit: Option<u64>,
+            _cost_limit_usd: Option<f64>,
+        ) -> anyhow::Result<GoalTransitionResult> {
+            panic!("unexpected limits update")
+        }
+
+        async fn delete_session_goal(
+            &self,
+            _task_id: &str,
+            _session_id: &str,
+            _expected_epoch: i64,
+        ) -> anyhow::Result<GoalTransitionResult> {
+            panic!("unexpected goal deletion")
+        }
+    }
+
     struct Fixture {
         config: Config,
+        live: LiveConfig,
         source: GoalHostSettingsSource,
         store: Arc<SqliteTaskStore>,
         driver: Arc<HeldDriver>,
@@ -4933,6 +5428,19 @@ mod supervisor_error_contract {
             accounting: Option<GoalAccountingState>,
             real_accounting: bool,
         ) -> Self {
+            Self::new_with_registry(turn, Some(fault), accounting, real_accounting, |store| {
+                store
+            })
+            .await
+        }
+
+        async fn new_with_registry(
+            turn: HeldTurn,
+            fault: Option<ScriptedFault>,
+            accounting: Option<GoalAccountingState>,
+            real_accounting: bool,
+            registry: impl FnOnce(Arc<SqliteTaskStore>) -> Arc<dyn GoalTaskRegistry>,
+        ) -> Self {
             let directory = TempDir::new().unwrap();
             let store = Arc::new(SqliteTaskStore::new(&directory.path().join("control")).unwrap());
             let config = valid_goal_config(true);
@@ -4948,7 +5456,7 @@ mod supervisor_error_contract {
                     verifiers: VecDeque::from([SCRIPTED_COMPLETE.to_owned()]),
                     steps: Vec::new(),
                     events: Vec::new(),
-                    fault: Some(fault),
+                    fault,
                     published_core_errors: Vec::new(),
                     published_notices: Vec::new(),
                 })),
@@ -4964,10 +5472,11 @@ mod supervisor_error_contract {
                 command: Arc::new(tokio::sync::Mutex::new(())),
                 binds: AtomicUsize::new(0),
                 hold_rebind: AtomicBool::new(false),
+                deny_bind: AtomicBool::new(false),
                 rebind_entered: Semaphore::new(0),
                 release_rebind: Semaphore::new(0),
             });
-            let runtime = GoalRuntime::new(store.clone() as Arc<dyn GoalTaskRegistry>);
+            let runtime = GoalRuntime::new(registry(store.clone()));
             let factory: Arc<dyn GoalOperationAccountingFactory> = if real_accounting {
                 let tracker = Arc::new(
                     zeroclaw_config::cost::CostTracker::new(
@@ -5029,6 +5538,7 @@ mod supervisor_error_contract {
                     .unwrap();
             Self {
                 config,
+                live,
                 source,
                 store,
                 driver,
@@ -5152,6 +5662,560 @@ mod supervisor_error_contract {
     }
 
     #[tokio::test]
+    async fn supervisor_dropped_start_settles_durable_epoch_while_projection_is_blocked() {
+        let store = Arc::new(SqliteTaskStore::new_in_memory().unwrap());
+        let projection_entered = Arc::new(Notify::new());
+        let cleanup = Arc::new(Notify::new());
+        let runtime = GoalRuntime::new(Arc::new(ProjectionRaceRegistry {
+            store: store.clone(),
+            resume: Arc::new(ResumeAtProjection::default()),
+            admission_cleanup: Some(cleanup.clone()),
+        }));
+        let supervisor = GoalExecutionSupervisor::new(Arc::new(
+            runtime.execution_engine(Arc::new(ScriptedAccountingFactory)),
+        ));
+        let config = valid_goal_config(true);
+        let settings = host_settings(&config);
+        let ingress = matrix_ingress();
+        let session_id = ingress.session_key().durable_id();
+        let driver = recording_driver(&ingress);
+        let mut submit = Box::pin(ADMISSION_PROJECTION_HELD.scope(
+            projection_entered.clone(),
+            supervisor.submit(
+                &settings,
+                ingress,
+                driver.clone(),
+                GoalCommand::Start {
+                    budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
+                    objective: "finish the bounded task".into(),
+                },
+            ),
+        ));
+        timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                result = &mut submit => panic!("submission escaped the projection gate: {result:?}"),
+                () = projection_entered.notified() => {},
+            }
+        })
+        .await
+        .expect("supervised Start never entered its post-commit projection");
+        let admitted = store
+            .current_goal_for_session(&session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.status, TaskStatus::Running);
+        assert_eq!(admitted.execution_epoch, 1);
+
+        drop(submit);
+        timeout(Duration::from_secs(1), cleanup.notified())
+            .await
+            .expect("dropping the projection future must settle the admitted epoch");
+        let settled = store
+            .current_goal_for_session(&session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let goal = store.get_goal_task(&admitted.id).await.unwrap().unwrap();
+        assert_eq!(settled.id, admitted.id);
+        assert_eq!(settled.status, TaskStatus::Paused);
+        assert_eq!(settled.execution_epoch, admitted.execution_epoch + 1);
+        assert_eq!(goal.pause_reason, Some(GoalPauseReason::ExternalDependency));
+        assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+        assert!(goal.pending_call_id.is_none());
+        assert_eq!(driver.execution_acquires.load(Ordering::SeqCst), 0);
+    }
+
+    async fn fenced_pause_projection(
+        resume_between_reads: bool,
+    ) -> (Fixture, Option<GoalResponse>) {
+        let resume = Arc::new(ResumeAtProjection::default());
+        let mut fixture =
+            Fixture::new_with_registry(HeldTurn::Parent, None, None, false, |store| {
+                Arc::new(ProjectionRaceRegistry {
+                    store,
+                    resume: Arc::clone(&resume),
+                    admission_cleanup: None,
+                })
+            })
+            .await;
+        fixture.start().await;
+        let mut pause = fixture.pause().await;
+        if resume_between_reads {
+            *resume.lock().unwrap() =
+                Some((Arc::downgrade(&fixture.supervisor), fixture.scope.clone()));
+        }
+        fixture.driver.release.add_permits(1);
+        let response = fixture
+            .supervisor
+            .launch_after_response(&fixture.source, &mut pause)
+            .await
+            .unwrap();
+        assert!(resume.lock().unwrap().is_none(), "Resume hook did not fire");
+        assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+        (fixture, response)
+    }
+
+    #[tokio::test]
+    async fn supervisor_fenced_pause_projection_preserves_stable_pause() {
+        let (fixture, response) = fenced_pause_projection(false).await;
+        let Some(GoalResponse::Paused(projection)) = response else {
+            panic!("stable pause must project after predecessor drain: {response:?}");
+        };
+        assert_eq!(projection.task_id, fixture.scope.task_id());
+        assert_eq!(projection.status, TaskStatus::Paused);
+        assert_eq!(
+            projection.execution_epoch,
+            fixture.scope.execution_epoch() + 1
+        );
+        assert_eq!(
+            projection.pause_reason,
+            Some(GoalPauseReason::OperatorPaused)
+        );
+        assert!(projection.resumable);
+    }
+
+    #[tokio::test]
+    async fn supervisor_fenced_pause_projection_omits_superseded_resume() {
+        let (fixture, response) = fenced_pause_projection(true).await;
+        let resumed = fixture.task().await;
+        assert_eq!(resumed.id, fixture.scope.task_id());
+        assert_eq!(resumed.status, TaskStatus::Running);
+        assert_eq!(resumed.execution_epoch, fixture.scope.execution_epoch() + 2);
+        assert_eq!(fixture.goal().await.pause_reason, None);
+        assert!(
+            response.is_none(),
+            "the superseded pause must not be projected with resumed extension data: {response:?}"
+        );
+    }
+
+    async fn assert_lifecycle_receipt_survives_projection_race(
+        command: GoalCommand,
+        action: zeroclaw_goal::GoalPendingAction,
+        transition_status: TaskStatus,
+        final_status: TaskStatus,
+        revoked: bool,
+        disabled: bool,
+    ) {
+        let mut fixture = Fixture::new_with_registry(
+            HeldTurn::Parent,
+            Some(ScriptedFault::ParentError),
+            Some(GoalAccountingState::Missing),
+            false,
+            |store| {
+                Arc::new(ProjectionRaceRegistry {
+                    store,
+                    resume: Arc::new(ResumeAtProjection::default()),
+                    admission_cleanup: None,
+                })
+            },
+        )
+        .await;
+        fixture.start().await;
+        let hook = Arc::new(HoldLifecycleProjection {
+            scope: fixture.scope.clone(),
+            status: transition_status,
+            extension_read: AtomicBool::new(false),
+            captured: AtomicBool::new(false),
+            snapshot_ready: Notify::new(),
+            release_snapshot: Notify::new(),
+        });
+        let settings = host_settings(&fixture.config);
+        let submit = HOLD_LIFECYCLE_PROJECTION.scope(
+            hook.clone(),
+            fixture
+                .supervisor
+                .submit(&settings, matrix_ingress(), fixture.driver.clone(), command),
+        );
+        let drain = async {
+            hook.snapshot_ready.notified().await;
+            let pending_task = fixture.task().await;
+            assert_eq!(pending_task.status, transition_status);
+            assert_eq!(
+                pending_task.execution_epoch,
+                fixture.scope.execution_epoch() + 1
+            );
+            assert_eq!(
+                fixture.goal().await.pending_call_epoch,
+                Some(fixture.scope.execution_epoch())
+            );
+            assert!(fixture.supervisor.owns_scope(&fixture.scope).await);
+            drain_fixture_provider_failure(&fixture, &fixture.scope).await;
+            assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+            assert_eq!(fixture.task().await.status, final_status);
+            hook.release_snapshot.notify_one();
+        };
+        let (submission, ()) = timeout(Duration::from_secs(1), async {
+            tokio::join!(submit, drain)
+        })
+        .await
+        .expect("hold the projection recheck until the ordinary drain retires the worker");
+        let mut submission = submission.unwrap();
+        assert_eq!(
+            submission.response(),
+            &GoalResponse::TransitionPending(action)
+        );
+        fixture.driver.deny_bind.store(revoked, Ordering::SeqCst);
+        if disabled {
+            let mut config = fixture.live.snapshot();
+            config.goal.enabled = false;
+            fixture
+                .live
+                .publish(fixture.live.next_revision().unwrap(), config)
+                .unwrap();
+        }
+        let response = fixture
+            .supervisor
+            .launch_after_response(&fixture.source, &mut submission)
+            .await
+            .unwrap();
+        if revoked || disabled {
+            assert!(response.is_none(), "revoked session received {response:?}");
+            assert_eq!(fixture.task().await.status, final_status);
+            assert!(fixture.goal().await.pending_call_id.is_none());
+            return;
+        }
+        let projection = match (final_status, response) {
+            (TaskStatus::Failed, Some(GoalResponse::Terminal(projection)))
+            | (TaskStatus::Cancelled, Some(GoalResponse::Cancelled(projection))) => projection,
+            (_, response) => {
+                panic!("the receipt must report its exact final outcome: {response:?}")
+            }
+        };
+        let task = fixture.task().await;
+        assert_eq!(projection.task_id, fixture.scope.task_id());
+        assert_eq!(projection.status, final_status);
+        assert_eq!(projection.execution_epoch, task.execution_epoch);
+        assert_eq!(projection.accounting_state, GoalAccountingState::Missing);
+        let goal = fixture.goal().await;
+        assert!(goal.pending_call_id.is_none());
+        assert!(goal.pending_call_epoch.is_none());
+        if final_status == TaskStatus::Failed {
+            assert_eq!(
+                fixture.reason().await.as_deref(),
+                Some("accounting_missing_or_invalid")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn supervisor_pause_receipt_survives_ordinary_drain_during_submission_projection() {
+        assert_lifecycle_receipt_survives_projection_race(
+            GoalCommand::Pause { immediate: true },
+            zeroclaw_goal::GoalPendingAction::Pause,
+            TaskStatus::Paused,
+            TaskStatus::Failed,
+            false,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_cancel_receipt_survives_ordinary_drain_during_submission_projection() {
+        assert_lifecycle_receipt_survives_projection_race(
+            GoalCommand::Cancel,
+            zeroclaw_goal::GoalPendingAction::Cancel,
+            TaskStatus::Cancelled,
+            TaskStatus::Cancelled,
+            false,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_cancel_receipt_is_hidden_after_session_revocation() {
+        assert_lifecycle_receipt_survives_projection_race(
+            GoalCommand::Cancel,
+            zeroclaw_goal::GoalPendingAction::Cancel,
+            TaskStatus::Cancelled,
+            TaskStatus::Cancelled,
+            true,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_disabled_mode_hides_final_lifecycle_receipts() {
+        for (command, action, transition, final_status) in [
+            (
+                GoalCommand::Pause { immediate: true },
+                zeroclaw_goal::GoalPendingAction::Pause,
+                TaskStatus::Paused,
+                TaskStatus::Failed,
+            ),
+            (
+                GoalCommand::Cancel,
+                zeroclaw_goal::GoalPendingAction::Cancel,
+                TaskStatus::Cancelled,
+                TaskStatus::Cancelled,
+            ),
+        ] {
+            assert_lifecycle_receipt_survives_projection_race(
+                command,
+                action,
+                transition,
+                final_status,
+                false,
+                true,
+            )
+            .await;
+        }
+    }
+
+    async fn drain_fixture_provider_failure(fixture: &Fixture, scope: &GoalExecutionScope) {
+        fixture.driver.release.add_permits(1);
+        let error = timeout(Duration::from_secs(1), fixture.supervisor.drain(scope))
+            .await
+            .expect("the released fixture worker must settle")
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("fixture provider failed"));
+    }
+
+    async fn submit_fixture_resume(fixture: &Fixture) -> zeroclaw_goal::GoalExecutionSubmission {
+        let submission = fixture
+            .supervisor
+            .submit(
+                &host_settings(&fixture.config),
+                matrix_ingress(),
+                fixture.driver.clone(),
+                GoalCommand::Resume { response: None },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(submission.response(), GoalResponse::Resumed(_)));
+        submission
+    }
+
+    async fn start_fixture_near_epoch_ceiling(accounting: Option<GoalAccountingState>) -> Fixture {
+        let mut fixture =
+            Fixture::new(HeldTurn::Parent, ScriptedFault::ParentError, accounting).await;
+        let mut initial = fixture.started.take().unwrap();
+        fixture
+            .supervisor
+            .pause_before_launch(&mut initial, GoalPauseReason::OperatorPaused)
+            .await
+            .unwrap();
+        drop(initial);
+        let paused = fixture.task().await;
+        assert_eq!(paused.status, TaskStatus::Paused);
+        // Skip only the early epochs, then use real transition predicates for
+        // acquiring and fencing the worker and settling the saturated task.
+        assert_eq!(
+            rusqlite::Connection::open(&fixture.driver.inner.control_db)
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET execution_epoch = ?1
+                      WHERE id = ?2 AND session_id = ?3 AND kind = 'goal'
+                        AND status = 'paused' AND execution_epoch = ?4",
+                    rusqlite::params![
+                        i64::MAX - 3,
+                        fixture.scope.task_id(),
+                        fixture.scope.session_id(),
+                        paused.execution_epoch,
+                    ],
+                )
+                .unwrap(),
+            1
+        );
+        fixture.started = Some(submit_fixture_resume(&fixture).await);
+        let running = fixture.task().await;
+        assert_eq!(running.id, fixture.scope.task_id());
+        assert_eq!(running.status, TaskStatus::Running);
+        assert_eq!(running.execution_epoch, i64::MAX - 2);
+        fixture.scope = GoalExecutionScope::new(
+            running.id,
+            fixture.scope.session_id(),
+            running.execution_epoch,
+        )
+        .unwrap();
+        fixture.start().await;
+        fixture
+    }
+
+    #[tokio::test]
+    async fn restart_registry_failures_still_wait_for_admitted_parent() {
+        let mut fixture =
+            Fixture::new_with_registry(HeldTurn::Parent, None, None, false, |store| {
+                Arc::new(ProjectionRaceRegistry {
+                    store,
+                    resume: Arc::new(ResumeAtProjection::default()),
+                    admission_cleanup: None,
+                })
+            })
+            .await;
+        fixture.start().await;
+        let entered = Arc::new(Notify::new());
+        let restart =
+            RESTART_READ_FAILURE.scope(entered.clone(), fixture.supervisor.pause_for_restart());
+        tokio::pin!(restart);
+        tokio::select! {
+            result = &mut restart => panic!("restart returned before parent settlement: {result:?}"),
+            () = entered.notified() => {}
+        }
+        assert!(
+            timeout(Duration::from_millis(50), &mut restart)
+                .await
+                .is_err(),
+            "restart must continue waiting for the admitted parent"
+        );
+        fixture.driver.release.add_permits(1);
+        let result = timeout(Duration::from_secs(2), &mut restart)
+            .await
+            .expect("restart must finish after the parent settles");
+        assert!(
+            format!("{:#}", result.unwrap_err()).contains("fixture restart registry read failed")
+        );
+        assert!(fixture.goal().await.pending_call_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn restart_fences_running_saturated_epoch_before_settling_parent() {
+        let mut fixture =
+            Fixture::new_with_registry(HeldTurn::Parent, None, None, false, |store| store).await;
+        let mut initial = fixture.started.take().unwrap();
+        fixture
+            .supervisor
+            .pause_before_launch(&mut initial, GoalPauseReason::OperatorPaused)
+            .await
+            .unwrap();
+        drop(initial);
+        let paused = fixture.task().await;
+        assert_eq!(rusqlite::Connection::open(&fixture.driver.inner.control_db).unwrap().execute(
+            "UPDATE tasks SET execution_epoch = ?1 WHERE id = ?2 AND session_id = ?3 AND status = 'paused' AND execution_epoch = ?4",
+            rusqlite::params![i64::MAX - 1, fixture.scope.task_id(), fixture.scope.session_id(), paused.execution_epoch],
+        ).unwrap(), 1);
+        fixture.started = Some(submit_fixture_resume(&fixture).await);
+        let running = fixture.task().await;
+        assert_eq!(running.execution_epoch, i64::MAX);
+        fixture.scope =
+            GoalExecutionScope::new(running.id, fixture.scope.session_id(), i64::MAX).unwrap();
+        fixture.start().await;
+        let restart = fixture.supervisor.pause_for_restart();
+        let observe = async {
+            timeout(Duration::from_secs(2), async {
+                while fixture.task().await.status == TaskStatus::Running {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("restart must fence before waiting for the parent");
+            assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+            assert_eq!(
+                fixture.reason().await.as_deref(),
+                Some("goal_epoch_exhausted")
+            );
+            fixture.driver.release.add_permits(1);
+        };
+        let (result, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(restart, observe)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert!(fixture.goal().await.pending_call_id.is_none());
+        assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn supervisor_pause_receipt_omits_resumed_failure_at_epoch_ceiling() {
+        let fixture = start_fixture_near_epoch_ceiling(None).await;
+        let mut pause = fixture.pause().await;
+        let paused = fixture.task().await;
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert_eq!(paused.execution_epoch, i64::MAX - 1);
+        drain_fixture_provider_failure(&fixture, &fixture.scope).await;
+        assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+
+        // Model the competing commits between the receipt handoff's lease
+        // release and its first read. Use the guarded store transitions so
+        // this setup need not bypass the supervisor's command serialization.
+        assert_eq!(
+            fixture
+                .store
+                .resume_session_goal(
+                    &paused.id,
+                    fixture.scope.session_id(),
+                    paused.execution_epoch,
+                    paused.owner_pid,
+                    &paused.owner_boot_id,
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let resumed = fixture.task().await;
+        assert_eq!(resumed.id, paused.id);
+        assert_eq!(resumed.status, TaskStatus::Running);
+        assert_eq!(resumed.execution_epoch, i64::MAX);
+        assert_eq!(
+            fixture
+                .store
+                .finish_session_goal(
+                    &resumed.id,
+                    fixture.scope.session_id(),
+                    resumed.execution_epoch,
+                    TaskStatus::Failed,
+                    Some("parent_operation_failed".into()),
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let failed = fixture.task().await;
+        assert_eq!(failed.id, paused.id);
+        assert_eq!(failed.status, TaskStatus::Failed);
+        assert_eq!(failed.execution_epoch, i64::MAX);
+        assert_eq!(fixture.goal().await.pause_reason, None);
+        assert_eq!(
+            fixture.reason().await.as_deref(),
+            Some("parent_operation_failed")
+        );
+        let response = fixture
+            .supervisor
+            .launch_after_response(&fixture.source, &mut pause)
+            .await
+            .unwrap();
+        assert!(
+            response.is_none(),
+            "the resumed epoch's failure cannot complete the old Pause: {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn supervisor_pause_receipt_reports_direct_paused_failure_at_epoch_ceiling() {
+        let fixture = start_fixture_near_epoch_ceiling(Some(GoalAccountingState::Missing)).await;
+        let mut pause = fixture.pause().await;
+        let paused = fixture.task().await;
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert_eq!(paused.execution_epoch, i64::MAX - 1);
+        drain_fixture_provider_failure(&fixture, &fixture.scope).await;
+        assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+        assert_eq!(
+            fixture.reason().await.as_deref(),
+            Some("accounting_missing_or_invalid")
+        );
+        let response = fixture
+            .supervisor
+            .launch_after_response(&fixture.source, &mut pause)
+            .await
+            .unwrap();
+        let Some(GoalResponse::Terminal(projection)) = response else {
+            panic!("direct failure of the saturated Pause must still be reported: {response:?}");
+        };
+        assert_eq!(projection.task_id, paused.id);
+        assert_eq!(projection.status, TaskStatus::Failed);
+        assert_eq!(projection.execution_epoch, i64::MAX);
+        assert_eq!(
+            projection.pause_reason,
+            Some(GoalPauseReason::OperatorPaused)
+        );
+        assert_eq!(projection.accounting_state, GoalAccountingState::Missing);
+    }
+
+    #[tokio::test]
     async fn supervisor_checked_spend_refusal_pauses_or_hands_combined_sql_failure_once() {
         for sql_failure in [false, true] {
             let mut fixture = Fixture::new(
@@ -5216,6 +6280,74 @@ mod supervisor_error_contract {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn supervisor_cancel_drain_retires_predecessor_replaced_during_classification() {
+        let mut fixture = Fixture::new_with_registry(
+            HeldTurn::Parent,
+            None,
+            Some(GoalAccountingState::Complete),
+            false,
+            |store| {
+                Arc::new(ProjectionRaceRegistry {
+                    store,
+                    resume: Arc::new(ResumeAtProjection::default()),
+                    admission_cleanup: None,
+                })
+            },
+        )
+        .await;
+        fixture.start().await;
+        let mut cancel = fixture
+            .supervisor
+            .submit(
+                &host_settings(&fixture.config),
+                matrix_ingress(),
+                fixture.driver.clone(),
+                GoalCommand::Cancel,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            cancel.response(),
+            GoalResponse::TransitionPending(zeroclaw_goal::GoalPendingAction::Cancel)
+        ));
+        let hook = Arc::new(ReplaceDuringCancelDrain {
+            supervisor: Arc::downgrade(&fixture.supervisor),
+            scope: fixture.scope.clone(),
+            config: fixture.config.clone(),
+            driver: fixture.driver.clone(),
+            released: AtomicBool::new(false),
+            replacement: Mutex::new(None),
+        });
+        let response = CANCEL_DRAIN_REPLACEMENT
+            .scope(
+                hook.clone(),
+                fixture
+                    .supervisor
+                    .launch_after_response(&fixture.source, &mut cancel),
+            )
+            .await;
+        let replacement = hook.replacement.lock().unwrap().take().unwrap();
+        let current = fixture.task().await;
+        assert_ne!(current.id, fixture.scope.task_id());
+        assert_eq!(current.id, replacement);
+        assert_eq!(current.status, TaskStatus::Running);
+        assert_eq!(current.execution_epoch, 1);
+        assert!(
+            fixture
+                .store
+                .get_goal_task(fixture.scope.task_id())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            matches!(response, Ok(None)),
+            "a replaced predecessor has no cancellation notice: {response:?}"
+        );
+        assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
     }
 
     #[tokio::test]
@@ -5585,6 +6717,103 @@ mod supervisor_error_contract {
     }
 
     #[tokio::test]
+    async fn supervisor_duplicate_deferred_resume_is_superseded_after_successor_launch() {
+        let mut fixture = Fixture::new(HeldTurn::Parent, ScriptedFault::ParentError, None).await;
+        fixture.start().await;
+        drop(fixture.pause().await);
+
+        let queue_resume = || async {
+            let zeroclaw_goal::GoalControlAdmission::Queued { response, deferred } = fixture
+                .supervisor
+                .admit_control(
+                    &host_settings(&fixture.config),
+                    matrix_ingress(),
+                    fixture.driver.clone(),
+                    GoalCommand::Resume { response: None },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("both Resume commands must queue against the same paused predecessor");
+            };
+            assert!(matches!(response, GoalResponse::Queued(_)));
+            deferred
+        };
+        let first = queue_resume().await;
+        let second = queue_resume().await;
+        assert_eq!(
+            fixture.intent_states(),
+            vec![("pending".to_owned(), None); 2]
+        );
+        fixture.driver.release.add_permits(1);
+
+        let ready = timeout(Duration::from_secs(1), first.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        let first = ready.commit(&host_settings(&fixture.config)).await.unwrap();
+        assert!(matches!(first.response(), GoalResponse::Resumed(_)));
+        fixture
+            .supervisor
+            .launch_after_response(&fixture.source, &mut first.release())
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(1), fixture.driver.entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        let winner = fixture.task().await;
+        assert_eq!(winner.id, fixture.scope.task_id());
+        assert_eq!(winner.status, TaskStatus::Running);
+        assert_eq!(winner.execution_epoch, fixture.scope.execution_epoch() + 2);
+        let winner_scope = GoalExecutionScope::new(
+            winner.id,
+            winner.session_id.unwrap(),
+            winner.execution_epoch,
+        )
+        .unwrap();
+        assert!(fixture.supervisor.owns_scope(&winner_scope).await);
+
+        // The second intent is valid work that lost its binding, not a closed
+        // session. It must reach ordinary commit/audit without draining A's
+        // successor or admitting another execution.
+        let ready = timeout(Duration::from_secs(1), second.wait())
+            .await
+            .unwrap()
+            .expect("a newer worker supersedes the old Resume, not its live session");
+        let second = ready.commit(&host_settings(&fixture.config)).await.unwrap();
+        assert!(matches!(second.response(), GoalResponse::AlreadyActive));
+        assert!(
+            fixture
+                .supervisor
+                .launch_after_response(&fixture.source, &mut second.release())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let current = fixture.task().await;
+        assert_eq!(current.id, winner_scope.task_id());
+        assert_eq!(current.status, TaskStatus::Running);
+        assert_eq!(current.execution_epoch, winner_scope.execution_epoch());
+        assert!(fixture.supervisor.owns_scope(&winner_scope).await);
+        let mut audits = fixture.intent_states();
+        audits.sort();
+        assert_eq!(
+            audits,
+            vec![
+                ("applied".to_owned(), None),
+                ("superseded".to_owned(), Some("binding_changed".to_owned())),
+            ]
+        );
+
+        fixture.driver.release.add_permits(1);
+        let error = fixture.supervisor.drain(&winner_scope).await.unwrap_err();
+        assert!(format!("{error:#}").contains("fixture provider failed"));
+        assert!(!fixture.supervisor.owns_scope(&winner_scope).await);
+    }
+
+    #[tokio::test]
     async fn restart_closes_resume_wait_without_losing_predecessor_custody() {
         let mut fixture = Fixture::new(HeldTurn::Parent, ScriptedFault::ParentError, None).await;
         fixture.start().await;
@@ -5779,13 +7008,185 @@ mod supervisor_error_contract {
     async fn supervisor_missing_completion_is_terminal_even_after_operator_pause() {
         let mut fixture = Fixture::new(HeldTurn::Parent, ScriptedFault::ParentPanic, None).await;
         fixture.start().await;
-        let _pause = fixture.pause().await;
+        let mut pause = fixture.pause().await;
         fixture.driver.release.add_permits(1);
         let error = fixture.supervisor.drain(&fixture.scope).await.unwrap_err();
         assert!(format!("{error:#}").contains("stopped without reporting its completion"));
-        assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+        let failed = fixture.task().await;
+        assert_eq!(failed.status, TaskStatus::Failed);
         assert_eq!(fixture.reason().await.as_deref(), Some("executor_failed"));
         assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+
+        let follow_up = fixture
+            .supervisor
+            .launch_after_response(&fixture.source, &mut pause)
+            .await
+            .unwrap();
+        let Some(GoalResponse::Terminal(projection)) = follow_up else {
+            panic!("the pending Pause must report its exact failure after drain: {follow_up:?}");
+        };
+        assert_eq!(projection.task_id, fixture.scope.task_id());
+        assert_eq!(projection.status, TaskStatus::Failed);
+        assert_eq!(projection.execution_epoch, failed.execution_epoch);
+        assert_eq!(
+            projection.execution_epoch,
+            fixture.scope.execution_epoch() + 2
+        );
+    }
+
+    async fn assert_missing_completion_is_terminal_after_racing_pause(
+        point: MissingCompletionPausePoint,
+    ) {
+        let mut fixture = Fixture::new_with_registry(
+            HeldTurn::Parent,
+            Some(ScriptedFault::ParentPanic),
+            None,
+            false,
+            |store| {
+                Arc::new(ProjectionRaceRegistry {
+                    store,
+                    resume: Arc::new(ResumeAtProjection::default()),
+                    admission_cleanup: None,
+                })
+            },
+        )
+        .await;
+        fixture.start().await;
+        let hook = Arc::new(PauseDuringMissingCompletion {
+            scope: fixture.scope.clone(),
+            point,
+            applied: AtomicBool::new(false),
+        });
+        fixture.driver.release.add_permits(1);
+        let error = MISSING_COMPLETION_PAUSE
+            .scope(hook.clone(), fixture.supervisor.drain(&fixture.scope))
+            .await
+            .unwrap_err();
+        assert!(
+            hook.applied.load(Ordering::SeqCst),
+            "Pause hook did not fire"
+        );
+        assert!(format!("{error:#}").contains("stopped without reporting its completion"));
+        let task = fixture.task().await;
+        assert_eq!(task.id, fixture.scope.task_id());
+        assert_eq!(task.status, TaskStatus::Failed);
+        assert_eq!(task.execution_epoch, fixture.scope.execution_epoch() + 2);
+        assert_eq!(fixture.reason().await.as_deref(), Some("executor_failed"));
+        assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+    }
+
+    #[tokio::test]
+    async fn supervisor_missing_completion_remains_terminal_when_pause_wins_before_extension_read()
+    {
+        assert_missing_completion_is_terminal_after_racing_pause(
+            MissingCompletionPausePoint::ExtensionRead,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_missing_completion_remains_terminal_when_pause_wins_before_failure_write() {
+        assert_missing_completion_is_terminal_after_racing_pause(
+            MissingCompletionPausePoint::FailureWrite,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_pause_then_cancel_settles_old_pending_operation_before_replacement() {
+        let mut fixture = Fixture::new(
+            HeldTurn::Parent,
+            ScriptedFault::ParentPanic,
+            Some(GoalAccountingState::OutcomeUnknown),
+        )
+        .await;
+        fixture.start().await;
+        let mut pause = fixture.pause().await;
+        let pause_handoff = fixture
+            .supervisor
+            .launch_after_response(&fixture.source, &mut pause);
+        tokio::pin!(pause_handoff);
+        // Release the command lease while the admitted parent is still held.
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(pause_handoff.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let mut cancel = fixture
+            .supervisor
+            .submit(
+                &host_settings(&fixture.config),
+                matrix_ingress(),
+                fixture.driver.clone(),
+                GoalCommand::Cancel,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            cancel.response(),
+            GoalResponse::TransitionPending(zeroclaw_goal::GoalPendingAction::Cancel)
+        ));
+        let cancelled = fixture.task().await;
+        assert_eq!(cancelled.id, fixture.scope.task_id());
+        assert_eq!(cancelled.status, TaskStatus::Cancelled);
+        assert_eq!(
+            cancelled.execution_epoch,
+            fixture.scope.execution_epoch() + 2
+        );
+        let pending = fixture.goal().await;
+        assert!(pending.pending_call_id.is_some());
+        assert_eq!(
+            pending.pending_call_epoch,
+            Some(fixture.scope.execution_epoch())
+        );
+
+        fixture.driver.release.add_permits(1);
+        let (pause_follow_up, cancel_follow_up) = tokio::join!(
+            pause_handoff,
+            fixture
+                .supervisor
+                .launch_after_response(&fixture.source, &mut cancel),
+        );
+        let pause_follow_up = pause_follow_up.unwrap();
+        assert!(
+            pause_follow_up.is_none(),
+            "the superseded Pause must not report the winning Cancel: {pause_follow_up:?}"
+        );
+        let cancel_follow_up = cancel_follow_up.unwrap();
+        let Some(GoalResponse::Cancelled(projection)) = cancel_follow_up else {
+            panic!("the winning Cancel must report its exact outcome: {cancel_follow_up:?}");
+        };
+        assert_eq!(projection.task_id, cancelled.id);
+        assert_eq!(projection.status, TaskStatus::Cancelled);
+        assert_eq!(projection.execution_epoch, cancelled.execution_epoch);
+        assert_eq!(
+            projection.accounting_state,
+            GoalAccountingState::OutcomeUnknown
+        );
+        let task = fixture.task().await;
+        assert_eq!(task.id, cancelled.id);
+        assert_eq!(task.status, TaskStatus::Cancelled);
+        assert_eq!(task.execution_epoch, cancelled.execution_epoch);
+        let settled = fixture.goal().await;
+        assert_eq!(
+            settled.accounting_state,
+            GoalAccountingState::OutcomeUnknown
+        );
+        assert!(settled.pending_call_id.is_none());
+        assert!(settled.pending_call_epoch.is_none());
+        assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+
+        let mut replacement = fixture.start_replacement().await;
+        assert!(matches!(replacement.response(), GoalResponse::Started(_)));
+        let current = fixture.task().await;
+        assert_ne!(current.id, cancelled.id);
+        assert_eq!(current.status, TaskStatus::Running);
+        assert_eq!(current.execution_epoch, 1);
+        fixture
+            .supervisor
+            .pause_before_launch(&mut replacement, GoalPauseReason::OperatorPaused)
+            .await
+            .unwrap();
     }
 }
 
@@ -7873,20 +9274,20 @@ async fn submission_debug_does_not_expose_goal_text_or_raw_principals() {
     assert!(debug.contains("surface: Matrix"));
     assert!(debug.contains("command_kind: \"start\""));
     assert!(!debug.contains("private stop condition"));
-    assert!(!debug.contains("@alice:example.org"));
+    assert!(!debug.contains("@test-user:example.org"));
 
     let ingress_debug = format!("{ingress:?}");
-    assert!(!ingress_debug.contains("@alice:example.org"));
+    assert!(!ingress_debug.contains("@test-user:example.org"));
     let scope_debug = format!(
         "{:?}",
         GoalExecutionScope::new(
             "goal-1",
-            "matrix_room__room_example_org__alice_example_org",
+            "matrix_room__room_example_org__test-user_example_org",
             1
         )
         .unwrap()
     );
-    assert!(!scope_debug.contains("alice_example_org"));
+    assert!(!scope_debug.contains("test-user_example_org"));
     let parent_debug = format!(
         "{:?}",
         GoalParentTurn {
@@ -7918,7 +9319,7 @@ fn identical_raw_ids_from_matrix_and_zerocode_are_not_the_same_session() {
 
 #[test]
 fn matrix_history_key_must_already_use_the_canonical_session_form() {
-    let raw = "matrix_room:!room:example.org:@alice:example.org";
+    let raw = "matrix_room:!room:example.org:@test-user:example.org";
 
     assert!(GoalSessionKey::matrix(raw).is_err());
     assert!(GoalSessionKey::matrix(" matrix_room").is_err());
@@ -7928,9 +9329,9 @@ fn matrix_history_key_must_already_use_the_canonical_session_form() {
 #[test]
 fn trusted_ingress_rejects_invalid_or_cross_surface_authority() {
     let matrix_key =
-        GoalSessionKey::matrix("matrix_room__room_example_org__alice_example_org").unwrap();
+        GoalSessionKey::matrix("matrix_room__room_example_org__test-user_example_org").unwrap();
     let matrix_principal = GoalIngressPrincipal::Matrix {
-        raw_mxid: "@alice:example.org".into(),
+        raw_mxid: "@test-user:example.org".into(),
     };
 
     assert!(
@@ -7973,14 +9374,14 @@ fn trusted_ingress_rejects_invalid_or_cross_surface_authority() {
 #[test]
 fn trusted_ingress_rejects_noncanonical_principal_identity() {
     let session_key =
-        GoalSessionKey::matrix("matrix_room__room_example_org__alice_example_org").unwrap();
+        GoalSessionKey::matrix("matrix_room__room_example_org__test-user_example_org").unwrap();
 
     let error = GoalIngressContext::trusted(
         session_key,
         "main",
         "matrix:primary",
         GoalIngressPrincipal::Matrix {
-            raw_mxid: " @alice:example.org ".into(),
+            raw_mxid: " @test-user:example.org ".into(),
         },
     )
     .unwrap_err();
@@ -8115,7 +9516,7 @@ async fn controller_uses_only_a_host_validated_submission_for_lifecycle_transiti
         .expect("the started Goal extension must exist");
     assert_eq!(
         stored_task.principal_id.as_deref(),
-        Some("@alice:example.org")
+        Some("@test-user:example.org")
     );
     assert_eq!(
         stored_goal.objective,
@@ -9329,17 +10730,95 @@ async fn status_for_registry(
     ingress: &GoalIngressContext,
     registry: Arc<LeaseObservingRegistry>,
 ) -> GoalResponse {
+    command_for_registry(config, ingress, registry, GoalCommand::Status).await
+}
+
+async fn command_for_registry(
+    config: &GoalHostSettings<'_>,
+    ingress: &GoalIngressContext,
+    registry: Arc<LeaseObservingRegistry>,
+    command: GoalCommand,
+) -> GoalResponse {
     let controller = GoalController::new(registry as Arc<dyn GoalTaskRegistry>);
     let submission = GoalExecutionHost::new()
-        .submit(
-            config,
-            ingress.clone(),
-            recording_driver(ingress),
-            GoalCommand::Status,
-        )
+        .submit(config, ingress.clone(), recording_driver(ingress), command)
         .await
         .unwrap();
     controller.submit(config, &submission).await.unwrap()
+}
+
+#[tokio::test]
+async fn resume_acknowledges_only_its_own_committed_epoch() {
+    let config = valid_goal_config(true);
+    let settings = host_settings(&config);
+    let ingress = matrix_ingress();
+    for superseded in [false, true] {
+        let mut registry =
+            LeaseObservingRegistry::running_for(&ingress, Arc::new(AtomicUsize::new(1)));
+        registry.task.status = TaskStatus::Paused;
+        registry.task.execution_epoch = 2;
+        let mut observed = registry.task.clone();
+        observed.status = if superseded {
+            TaskStatus::Cancelled
+        } else {
+            TaskStatus::Running
+        };
+        observed.execution_epoch = if superseded { 4 } else { 3 };
+        registry.state_before_first_post_write_read = Some((observed, registry.goal.clone()));
+
+        let response = command_for_registry(
+            &settings,
+            &ingress,
+            Arc::new(registry),
+            GoalCommand::Resume { response: None },
+        )
+        .await;
+        match (superseded, response) {
+            (true, GoalResponse::Stale) => {}
+            (false, GoalResponse::Resumed(projection)) => {
+                assert_eq!(projection.status, TaskStatus::Running);
+                assert_eq!(projection.execution_epoch, 3);
+            }
+            outcome => panic!("unexpected resume acknowledgment: {outcome:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn budget_acknowledges_only_its_own_limits_at_the_same_epoch() {
+    use zeroclaw_commands::goal::{GoalBudgetLimits, GoalBudgetSelection};
+
+    let config = valid_goal_config(true);
+    let settings = host_settings(&config);
+    let ingress = matrix_ingress();
+    for superseded in [false, true] {
+        let mut registry =
+            LeaseObservingRegistry::running_for(&ingress, Arc::new(AtomicUsize::new(1)));
+        let mut observed = registry.goal.clone();
+        observed.effective_token_limit = Some(if superseded { 200 } else { 100 });
+        observed.effective_cost_limit_usd = Some(0.75);
+        registry.state_before_first_post_write_read = Some((registry.task.clone(), observed));
+
+        let response = command_for_registry(
+            &settings,
+            &ingress,
+            Arc::new(registry),
+            GoalCommand::SetBudget(GoalBudgetSelection::Limits(GoalBudgetLimits {
+                token_limit: Some(100),
+                cost_limit_usd: Some(0.75),
+            })),
+        )
+        .await;
+        match (superseded, response) {
+            (true, GoalResponse::Stale) => {}
+            (false, GoalResponse::BudgetUpdated(projection)) => {
+                assert_eq!(projection.execution_epoch, 1);
+                assert_eq!(projection.token_limit, Some(100));
+                assert_eq!(projection.cost_limit_usd, Some(0.75));
+            }
+            outcome => panic!("unexpected budget acknowledgment: {outcome:?}"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -10368,6 +11847,52 @@ async fn assert_post_commit_projection_failure_is_settled(resume: bool, cancelle
         );
         assert_eq!(driver.execution_acquires.load(Ordering::SeqCst), 0);
     }
+}
+
+#[tokio::test]
+async fn start_hands_off_the_same_epoch_when_projection_observes_updated_limits() {
+    use zeroclaw_commands::goal::{GoalBudgetLimits, GoalBudgetSelection};
+
+    let directory = TempDir::new().unwrap();
+    let store = Arc::new(SqliteTaskStore::new(directory.path()).unwrap());
+    let runtime = GoalRuntime::new(store as Arc<dyn GoalTaskRegistry>);
+    let connection = rusqlite::Connection::open(directory.path().join("control_plane.db")).unwrap();
+    // Deterministically change the limits visible to projection without
+    // changing the committed lifecycle or execution epoch.
+    connection
+        .execute_batch(
+            "CREATE TRIGGER update_start_limits AFTER INSERT ON goal_tasks
+             BEGIN UPDATE goal_tasks SET effective_token_limit = 200
+                   WHERE task_id = NEW.task_id; END;",
+        )
+        .unwrap();
+    let config = valid_goal_config(true);
+    let settings = host_settings(&config);
+    let ingress = matrix_ingress();
+    let driver = recording_driver(&ingress);
+    let (response, request) = runtime
+        .submit(
+            &settings,
+            ingress,
+            driver,
+            GoalCommand::Start {
+                budget: GoalBudgetSelection::Limits(GoalBudgetLimits {
+                    token_limit: Some(100),
+                    cost_limit_usd: None,
+                }),
+                objective: "finish the bounded task".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .into_parts();
+    let GoalResponse::Started(projection) = response else {
+        panic!("a limit update must not suppress a committed start");
+    };
+    assert_eq!(projection.token_limit, Some(200));
+    let request = request.expect("the running epoch must retain its execution handoff");
+    assert_eq!(request.scope().task_id(), projection.task_id);
+    assert_eq!(request.scope().execution_epoch(), 1);
 }
 
 #[tokio::test]

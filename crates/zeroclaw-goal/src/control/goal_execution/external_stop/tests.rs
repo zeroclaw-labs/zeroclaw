@@ -409,12 +409,10 @@ async fn capture_is_effect_free_and_completed_idle_custody_is_untouched() {
         .unwrap()
         .status = TaskStatus::Paused;
     let boundary = GoalParentTurnCheckpoint::new();
-    fixture
-        .supervisor
-        .pending_boundaries
-        .lock()
-        .await
-        .insert(fixture.scope.session_id().into(), vec![boundary.clone()]);
+    fixture.supervisor.pending_boundaries.lock().await.insert(
+        fixture.scope.session_id().into(),
+        vec![boundary.clone().into()],
+    );
     let publication = fixture.worker.lock().await.failure_publication.clone();
     let mut held = publication.lock().await;
     held.core_error =
@@ -728,12 +726,10 @@ async fn every_captured_worker_launch_and_pending_boundary_closes_before_lifecyc
         .unwrap()
         .execution_epoch = 3;
     let boundary = GoalParentTurnCheckpoint::new();
-    fixture
-        .supervisor
-        .pending_boundaries
-        .lock()
-        .await
-        .insert(fixture.scope.session_id().into(), vec![boundary.clone()]);
+    fixture.supervisor.pending_boundaries.lock().await.insert(
+        fixture.scope.session_id().into(),
+        vec![boundary.clone().into()],
+    );
     let target = fixture
         .supervisor
         .capture_external_cancellation(fixture.scope.session_id())

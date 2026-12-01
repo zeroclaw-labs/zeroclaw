@@ -13,8 +13,7 @@ use crate::security::ingress::{IngressPolicy, steering_policy};
 use crate::sop::{SopAuditLogger, SopEngine};
 use crate::tools::{self, Tool};
 use anyhow::{Context, Result};
-use chrono::{Datelike, Timelike};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::Arc;
@@ -48,6 +47,15 @@ type SessionModelProvider = (
 struct TurnModelSelection {
     selector: String,
     allowed_provider_refs: Option<Arc<HashSet<String>>>,
+}
+
+/// The physical target and handle for one turn. Adapter-built routers continue
+/// to decode the original selector; a supplied route provider receives its model.
+struct ResolvedTurnRoute {
+    dispatch_model: String,
+    selected_route: zeroclaw_providers::router::ResolvedModelRoute,
+    allowed_provider_refs: Option<Arc<HashSet<String>>>,
+    provider: Option<Box<dyn ModelProvider>>,
 }
 
 /// [`build_session_model_provider`] with the provider obtained from
@@ -565,18 +573,17 @@ pub struct IsolatedTurnOutcome {
     pub history_has_trim_breadcrumb: bool,
 }
 
-struct IsolatedTurnPolicy {
-    selector: String,
-    initial_route: zeroclaw_providers::router::ResolvedModelRoute,
-    allowed_provider_refs: Option<Arc<HashSet<String>>>,
-}
-
 /// One input-bound operation retaining the exact Agent and its pinned policy.
 /// The owned guard prevents refresh or reuse between history capture and run.
 pub(crate) struct PreparedIsolatedTurn {
     agent: tokio::sync::OwnedMutexGuard<Agent>,
     input: zeroclaw_goal::control::GoalParentTurnInput,
-    policy: IsolatedTurnPolicy,
+    policy: ResolvedTurnRoute,
+}
+
+struct IsolatedPresentation<'a> {
+    decorations: &'a mut Vec<String>,
+    replies: Option<&'a mut super::turn::NativeReplyTrace>,
 }
 
 impl PreparedIsolatedTurn {
@@ -610,6 +617,7 @@ impl PreparedIsolatedTurn {
         &mut self.agent
     }
 
+    #[cfg(test)]
     pub(crate) async fn run(
         self,
         source: IsolatedTranscriptSource,
@@ -622,8 +630,44 @@ impl PreparedIsolatedTurn {
             policy,
         } = self;
         agent
-            .run_isolated_turn_with_policy(source, &input, recall_query, event_tx, &policy)
+            .run_isolated_turn_with_policy(source, &input, recall_query, event_tx, &policy, None)
             .await
+    }
+
+    /// Return display-only decorations separately; ordinary events still stream live.
+    pub(crate) async fn run_with_presentation(
+        self,
+        source: IsolatedTranscriptSource,
+        recall_query: &str,
+        event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
+        admitted_reply: Option<String>,
+    ) -> Result<(IsolatedTurnOutcome, Vec<String>, Option<String>)> {
+        let Self {
+            mut agent,
+            input,
+            policy,
+        } = self;
+        let mut presentation = Vec::new();
+        let mut replies =
+            admitted_reply.map(|id| super::turn::NativeReplyTrace::new(BTreeMap::new(), Some(id)));
+        let outcome = agent
+            .run_isolated_turn_with_policy(
+                source,
+                &input,
+                recall_query,
+                Some(event_tx),
+                &policy,
+                Some(IsolatedPresentation {
+                    decorations: &mut presentation,
+                    replies: replies.as_mut(),
+                }),
+            )
+            .await?;
+        Ok((
+            outcome,
+            presentation,
+            replies.and_then(|trace| trace.whole_completion),
+        ))
     }
 }
 
@@ -674,6 +718,9 @@ pub struct Agent {
     auto_save: bool,
     memory_session_id: Option<String>,
     history: Vec<ConversationMessage>,
+    /// Native presentation identity belongs to the exact structured row.
+    /// It is deliberately absent from model messages and tool inputs.
+    native_reply_rows: BTreeMap<usize, String>,
     /// True only when `history` contains the synthetic trim breadcrumb inserted
     /// by this Agent. User text is never inferred to be synthetic by content.
     history_has_trim_breadcrumb: bool,
@@ -806,6 +853,12 @@ pub struct StreamedTurnSuccess {
     /// Display-only accepted safeguard attribution. Callers choose the
     /// transport presentation; `new_messages` remains undecorated.
     pub safeguard_fallback: Option<zeroclaw_providers::SafeguardFallbackNotice>,
+}
+
+pub(crate) struct NativeStreamedTurnSuccess {
+    pub(crate) turn: StreamedTurnSuccess,
+    /// Present only when the complete native presentation represents this row.
+    pub(crate) reply_occurrence: Option<String>,
 }
 
 #[derive(Debug)]
@@ -1525,6 +1578,7 @@ impl AgentBuilder {
             },
             memory_session_id: self.memory_session_id,
             history: Vec::new(),
+            native_reply_rows: BTreeMap::new(),
             history_has_trim_breadcrumb: false,
             history_trim_generation: 0,
             classification_config: self.classification_config.unwrap_or_default(),
@@ -1648,17 +1702,10 @@ impl Agent {
 
     /// Prefixes a user message with the current date/time in the labeled
     /// shape both embedded Agent turn paths store in history, including the
-    /// streamed path used by RPC and ACP. Other runtime owners format their
-    /// own user-message envelopes independently.
+    /// streamed path used by RPC and ACP. `prompt::timestamp_user_message`
+    /// owns that shape.
     fn enrich_user_message(&self, user_message: &str) -> String {
-        let now = self.current_turn_datetime();
-        let (year, month, day) = (now.year(), now.month(), now.day());
-        let (hour, minute, second) = (now.hour(), now.minute(), now.second());
-        let tz = now.format("%Z");
-        let date_str =
-            format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} {tz}");
-
-        format!("[CURRENT DATE & TIME: {date_str}]\n\n{user_message}")
+        crate::agent::prompt::timestamp_user_message(&self.current_turn_datetime(), user_message)
     }
 
     pub fn set_channel_name(&mut self, name: String) {
@@ -1686,6 +1733,26 @@ impl Agent {
 
     pub fn history(&self) -> &[ConversationMessage] {
         &self.history
+    }
+
+    pub(crate) fn native_transcript_rows(
+        &self,
+    ) -> Vec<zeroclaw_infra::session_backend::SessionTranscriptRow> {
+        self.history
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let ConversationMessage::Chat(chat) = row else {
+                    return None;
+                };
+                (chat.role != "system").then(|| {
+                    zeroclaw_infra::session_backend::SessionTranscriptRow {
+                        message: chat.clone(),
+                        reply_occurrence: self.native_reply_rows.get(&index).cloned(),
+                    }
+                })
+            })
+            .collect()
     }
 
     /// Return the owner-maintained structured history for native persistence.
@@ -1809,6 +1876,7 @@ impl Agent {
             return false;
         }
         self.history.truncate(start);
+        self.native_reply_rows.retain(|index, _| *index < start);
         self.history.extend(replacement);
         true
     }
@@ -1861,7 +1929,7 @@ impl Agent {
     fn prepare_isolated_turn_policy(
         &mut self,
         input: &zeroclaw_goal::control::GoalParentTurnInput,
-    ) -> Result<IsolatedTurnPolicy> {
+    ) -> Result<ResolvedTurnRoute> {
         self.sync_config_generation();
         let selection = self.classify_model(&input.objective_message().content)?;
         let inherited = zeroclaw_providers::reliable::current_provider_attempt_allowlist();
@@ -1872,8 +1940,7 @@ impl Agent {
                 selected.intersection(&inherited).cloned().collect(),
             )),
         };
-        Ok(IsolatedTurnPolicy {
-            initial_route: self.model_route_resolver.resolve(&selection.selector),
+        self.resolve_selected_turn_route(TurnModelSelection {
             selector: selection.selector,
             allowed_provider_refs,
         })
@@ -1885,17 +1952,18 @@ impl Agent {
     async fn isolated_canonical_prefix_for_policy(
         &self,
         input: &zeroclaw_goal::control::GoalParentTurnInput,
-        policy: &IsolatedTurnPolicy,
+        policy: &ResolvedTurnRoute,
     ) -> Result<Vec<ChatMessage>> {
         zeroclaw_providers::reliable::scope_provider_attempt_allowlist(
             policy.allowed_provider_refs.clone(),
             async {
-                let selected_route = &policy.initial_route;
-                let base_dispatcher = tool_dispatcher_for_provider(
-                    &self.config,
-                    self.model_provider.as_ref(),
-                    &selected_route.model,
-                );
+                let selected_route = &policy.selected_route;
+                let provider = policy
+                    .provider
+                    .as_deref()
+                    .unwrap_or(self.model_provider.as_ref());
+                let base_dispatcher =
+                    tool_dispatcher_for_provider(&self.config, provider, &selected_route.model);
                 let prefix = base_dispatcher
                     .to_provider_messages(&self.history)
                     .into_iter()
@@ -1908,22 +1976,23 @@ impl Agent {
                 let (vision_provider_box, _) =
                     crate::agent::turn::vision_route::resolve_vision_provider_with_allowed_refs(
                         self.full_config(),
-                        self.model_provider.as_ref(),
+                        provider,
                         &prospective,
                         &self.multimodal_config,
                         &selected_route.provider_name,
                         &selected_route.model,
-                        &policy.selector,
+                        &policy.dispatch_model,
                         Some(self.security.as_ref()),
                         self.vision_provider_source(),
                         policy.allowed_provider_refs.as_deref(),
                     )
                     .await?;
                 let (active_provider, active_model): (&dyn ModelProvider, &str) =
-                    vision_provider_box.as_ref().map_or(
-                        (self.model_provider.as_ref(), selected_route.model.as_str()),
-                        |resolved| (resolved.provider.as_ref(), resolved.model.as_str()),
-                    );
+                    vision_provider_box
+                        .as_ref()
+                        .map_or((provider, selected_route.model.as_str()), |resolved| {
+                            (resolved.provider.as_ref(), resolved.model.as_str())
+                        });
                 let dispatcher =
                     tool_dispatcher_for_provider(&self.config, active_provider, active_model);
                 Ok(dispatcher
@@ -1955,7 +2024,7 @@ impl Agent {
         recall_query: &str,
     ) -> Result<IsolatedTurnOutcome> {
         let policy = self.prepare_isolated_turn_policy(input)?;
-        self.run_isolated_turn_with_policy(source, input, recall_query, None, &policy)
+        self.run_isolated_turn_with_policy(source, input, recall_query, None, &policy, None)
             .await
     }
 
@@ -1971,8 +2040,15 @@ impl Agent {
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
     ) -> Result<IsolatedTurnOutcome> {
         let policy = self.prepare_isolated_turn_policy(input)?;
-        self.run_isolated_turn_with_policy(source, input, recall_query, Some(event_tx), &policy)
-            .await
+        self.run_isolated_turn_with_policy(
+            source,
+            input,
+            recall_query,
+            Some(event_tx),
+            &policy,
+            None,
+        )
+        .await
     }
 
     async fn run_isolated_turn_with_policy(
@@ -1981,11 +2057,19 @@ impl Agent {
         input: &zeroclaw_goal::control::GoalParentTurnInput,
         recall_query: &str,
         event_tx: Option<tokio::sync::mpsc::Sender<TurnEvent>>,
-        policy: &IsolatedTurnPolicy,
+        policy: &ResolvedTurnRoute,
+        presentation: Option<IsolatedPresentation<'_>>,
     ) -> Result<IsolatedTurnOutcome> {
         zeroclaw_providers::reliable::scope_provider_attempt_allowlist(
             policy.allowed_provider_refs.clone(),
-            self.run_isolated_turn_inner(source, input, recall_query, event_tx, policy),
+            self.run_isolated_turn_inner(
+                source,
+                input,
+                recall_query,
+                event_tx,
+                policy,
+                presentation,
+            ),
         )
         .await
     }
@@ -1996,7 +2080,8 @@ impl Agent {
         input: &zeroclaw_goal::control::GoalParentTurnInput,
         recall_query: &str,
         event_tx: Option<tokio::sync::mpsc::Sender<TurnEvent>>,
-        policy: &IsolatedTurnPolicy,
+        policy: &ResolvedTurnRoute,
+        mut presentation: Option<IsolatedPresentation<'_>>,
     ) -> Result<IsolatedTurnOutcome> {
         if self.history.is_empty() {
             self.history
@@ -2005,11 +2090,12 @@ impl Agent {
                 )));
         }
 
-        let mut dispatch_model = policy.selector.clone();
-        let mut selected_route = policy.initial_route.clone();
+        let mut dispatch_model = policy.dispatch_model.clone();
+        let mut selected_route = policy.selected_route.clone();
+        let mut routed_provider = policy.provider.as_deref();
         let base_dispatcher = tool_dispatcher_for_provider(
             &self.config,
-            self.model_provider.as_ref(),
+            routed_provider.unwrap_or(self.model_provider.as_ref()),
             &selected_route.model,
         );
         self.rebuild_system_prompt_for_dispatcher(base_dispatcher.as_ref())?;
@@ -2073,10 +2159,11 @@ impl Agent {
         let sop_memory_owner = self.sop_step_memory_owner();
         let isolated_turn = async {
             loop {
+                let base_provider = routed_provider.unwrap_or(self.model_provider.as_ref());
                 let (vision_provider_box, _) =
                     crate::agent::turn::vision_route::resolve_vision_provider_with_allowed_refs(
                         self.full_config(),
-                        self.model_provider.as_ref(),
+                        base_provider,
                         &working_history,
                         &self.multimodal_config,
                         &selected_route.provider_name,
@@ -2090,7 +2177,7 @@ impl Agent {
                 let (active_provider, active_provider_name, active_model) =
                     vision_provider_box.as_ref().map_or(
                         (
-                            self.model_provider.as_ref(),
+                            base_provider,
                             selected_route.provider_name.as_str(),
                             selected_route.model.as_str(),
                         ),
@@ -2108,8 +2195,12 @@ impl Agent {
                     &self.build_system_prompt_with_dispatcher(active_dispatcher.as_ref())?,
                 );
                 let tool_protocol_prompts = self.tool_protocol_prompts()?;
-                let isolated_loop =
-                    crate::agent::loop_::run_tool_call_loop(crate::agent::loop_::ToolLoop {
+                let mut replies = presentation.as_mut().and_then(|p| p.replies.as_deref_mut());
+                if let Some(trace) = replies.as_deref_mut() {
+                    trace.begin_round();
+                }
+                let isolated_loop = super::turn::run_tool_call_loop_with_guard(
+                    crate::agent::loop_::ToolLoop {
                         exec: crate::agent::loop_::ResolvedAgentExecution::resolve(
                             crate::agent::loop_::ResolvedModelAccess {
                                 model_provider: active_provider,
@@ -2197,7 +2288,10 @@ impl Agent {
                                 }
                             })
                         }),
-                    });
+                    },
+                    None,
+                    replies,
+                );
                 // Match ordinary streamed turns: task-local wrappers must not
                 // embed the large loop future on a nested SOP worker's stack.
                 let isolated_loop = Box::pin(isolated_loop);
@@ -2222,9 +2316,19 @@ impl Agent {
                     && let Some((provider, model)) =
                         crate::agent::loop_::is_model_switch_requested(error)
                     && zeroclaw_providers::reliable::provider_ref_allowed_for_turn(&provider)
-                    && let Some(next_model) =
-                        self.try_apply_model_switch(&dispatch_model, provider, model)
+                    && let Some(next_model) = self.try_apply_model_switch(
+                        &dispatch_model,
+                        vision_provider_box
+                            .as_ref()
+                            .map(|resolved| resolved.provider_name.as_str())
+                            .or_else(|| {
+                                routed_provider.map(|_| selected_route.provider_name.as_str())
+                            }),
+                        provider,
+                        model,
+                    )
                 {
+                    routed_provider = None;
                     dispatch_model = next_model;
                     selected_route = self.model_route_resolver.resolve(&dispatch_model);
                     let dispatcher = tool_dispatcher_for_provider(
@@ -2282,7 +2386,11 @@ impl Agent {
         let response = result?;
 
         // Receipt presentation is separate from the candidate and transcript.
-        if let Some(event_tx) = event_tx.as_ref() {
+        // Only the receipt, provider fallback and safeguard can write here (at most
+        // three chunks). The private queue is drained after the shared renderer.
+        let projection = presentation.as_ref().map(|_| tokio::sync::mpsc::channel(4));
+        let decoration_tx = projection.as_ref().map(|(tx, _)| tx).or(event_tx.as_ref());
+        if let Some(event_tx) = decoration_tx {
             let block = self.append_receipts_block(String::new(), receipt_scope.as_ref());
             if !block.is_empty() {
                 let delta = if response.is_empty() {
@@ -2313,6 +2421,12 @@ impl Agent {
                         delta: delta.to_owned(),
                     })
                     .await;
+            }
+        }
+
+        if let (Some(presentation), Some((_, mut rx))) = (presentation, projection) {
+            while let Ok(TurnEvent::Chunk { delta }) = rx.try_recv() {
+                presentation.decorations.push(delta);
             }
         }
 
@@ -2421,6 +2535,7 @@ impl Agent {
 
     pub fn clear_history(&mut self) {
         self.history.clear();
+        self.native_reply_rows.clear();
         self.history_has_trim_breadcrumb = false;
     }
 
@@ -2470,10 +2585,15 @@ impl Agent {
         &self,
         messages: &[ChatMessage],
         effective_model: &str,
+        routed_provider: Option<(&str, &dyn ModelProvider)>,
     ) -> Option<String> {
         // Bypass the cache when a per-turn memory preamble the key cannot see
         // will be injected downstream (see `memory_injection_active`), or when
         // hooks/tools can change the final provider request after this point.
+        let (provider_name, provider) = routed_provider.unwrap_or((
+            self.model_provider_name.as_str(),
+            self.model_provider.as_ref(),
+        ));
         if self.temperature != Some(0.0)
             || self.response_cache.is_none()
             || self.memory_injection_active()
@@ -2486,9 +2606,7 @@ impl Agent {
                 .is_some_and(|runner| !runner.is_empty())
             || !self.tools.is_empty()
             || self.activated_tools.is_some()
-            || !self
-                .model_provider
-                .has_stable_request_identity(effective_model)
+            || !provider.has_stable_request_identity(effective_model)
         {
             return None;
         }
@@ -2504,10 +2622,10 @@ impl Agent {
         let transcript = Self::encode_response_cache_transcript(messages);
         let provider_model_identity = format!(
             "provider={}:{};alias={}:{};model={}:{}",
-            self.model_provider_name.len(),
-            self.model_provider_name,
-            self.model_provider.alias().len(),
-            self.model_provider.alias(),
+            provider_name.len(),
+            provider_name,
+            provider.alias().len(),
+            provider.alias(),
             effective_model.len(),
             effective_model,
         );
@@ -3035,14 +3153,37 @@ impl Agent {
     /// Hydrate prior chat messages and return a transport event when restoring
     /// the history enforces the structured whole-turn limit.
     pub fn seed_history_with_event(&mut self, messages: &[ChatMessage]) -> Option<TurnEvent> {
+        self.seed_chat_rows(messages.iter().map(|msg| (msg, None)))
+    }
+
+    pub(crate) fn seed_native_transcript_rows_with_event(
+        &mut self,
+        rows: &[zeroclaw_infra::session_backend::SessionTranscriptRow],
+    ) -> Option<TurnEvent> {
+        self.seed_chat_rows(
+            rows.iter()
+                .map(|row| (&row.message, row.reply_occurrence.as_deref())),
+        )
+    }
+
+    fn seed_chat_rows<'a>(
+        &mut self,
+        messages: impl Iterator<Item = (&'a ChatMessage, Option<&'a str>)>,
+    ) -> Option<TurnEvent> {
         if self.history.is_empty()
             && let Ok(sys) = self.build_system_prompt()
         {
             self.history
                 .push(ConversationMessage::Chat(ChatMessage::system(sys)));
         }
-        for msg in messages {
+        for (msg, occurrence) in messages {
             if msg.role != "system" {
+                if msg.role == "assistant"
+                    && let Some(id) = occurrence
+                {
+                    self.native_reply_rows
+                        .insert(self.history.len(), id.to_owned());
+                }
                 self.history.push(ConversationMessage::Chat(msg.clone()));
             }
         }
@@ -3602,6 +3743,49 @@ impl Agent {
         .await
     }
 
+    /// Compose an ACP backchannel agent from its session's capability sources.
+    /// The prepared memory belongs to this agent. Delegates inherit the capability
+    /// sources and resolve their target agent's memory at admission.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn from_acp_session_with_capabilities(
+        config: &Config,
+        agent_alias: &str,
+        workspace: &Path,
+        session_memory: Arc<dyn Memory>,
+        initialize_mcp: bool,
+        exclude_memory: bool,
+        capabilities: &crate::composition::RuntimeCapabilities,
+        sop_engine: Option<Arc<std::sync::Mutex<SopEngine>>>,
+        sop_audit: Option<Arc<SopAuditLogger>>,
+        canvas: Option<tools::CanvasStore>,
+        store: Option<Arc<zeroclaw_infra::acp_session_store::AcpSessionStore>>,
+        live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
+        execution: Option<AgentExecutionCapability>,
+    ) -> Result<Self> {
+        Self::build_with_capabilities(
+            config,
+            agent_alias,
+            capabilities,
+            Some(session_memory),
+            CapabilityOrigin::Adapter,
+            Some(workspace),
+            initialize_mcp,
+            true,
+            exclude_memory,
+            true,
+            None,
+            sop_engine,
+            sop_audit,
+            canvas,
+            store,
+            live_config,
+            None,
+            None,
+            execution,
+        )
+        .await
+    }
+
     /// Build an agent whose provider, memory, observer and supplied tools come
     /// from `capabilities` rather than from config factories.
     ///
@@ -3621,6 +3805,7 @@ impl Agent {
             config,
             agent_alias,
             capabilities,
+            None,
             CapabilityOrigin::Supplied { principal },
             None,
             true,
@@ -3808,6 +3993,7 @@ impl Agent {
             config,
             agent_alias,
             &capabilities,
+            None,
             origin,
             session_cwd,
             initialize_mcp,
@@ -3832,6 +4018,7 @@ impl Agent {
         config: &Config,
         agent_alias: &str,
         capabilities: &crate::composition::RuntimeCapabilities,
+        session_memory: Option<Arc<dyn Memory>>,
         origin: CapabilityOrigin<'_>,
         session_cwd: Option<&Path>,
         initialize_mcp: bool,
@@ -3925,7 +4112,10 @@ impl Agent {
                     );
                 }
             };
-        let memory: Arc<dyn Memory> = capabilities.agent_memory(config, agent_alias).await?;
+        let memory = match session_memory {
+            Some(memory) => memory,
+            None => capabilities.agent_memory(config, agent_alias).await?,
+        };
 
         let tool_config = Arc::new(config.clone());
         let tool_request = crate::composition::ToolRequest {
@@ -4270,10 +4460,11 @@ impl Agent {
             .map_or(self.config.resolved.max_history_messages, |resolve| {
                 resolve()
             });
-        let result = crate::agent::history_trim::trim_conversation_to_recent_turns(
+        let result = crate::agent::history_trim::trim_conversation_with_reply_rows(
             std::mem::take(&mut self.history),
             max_turns,
             self.history_has_trim_breadcrumb,
+            &mut self.native_reply_rows,
         );
         self.history = result.history;
         if !result.trimmed {
@@ -4593,12 +4784,16 @@ impl Agent {
     fn try_apply_model_switch(
         &mut self,
         current_effective_model: &str,
+        routed_provider_name: Option<&str>,
         new_model_provider: String,
         new_model: String,
     ) -> Option<String> {
-        // Same-provider, same-model: nothing to do. The request is owned by
-        // the completed tool-loop scope, so there is no persistent slot to clear.
-        if new_model_provider == self.model_provider_name && new_model == current_effective_model {
+        // A turn-local provider can serve the same model name as the session
+        // provider. An explicit switch must still install the requested handle.
+        if routed_provider_name.is_none()
+            && new_model_provider == self.model_provider_name
+            && new_model == current_effective_model
+        {
             return None;
         }
 
@@ -4607,7 +4802,10 @@ impl Agent {
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
             &format!(
                 "Model switch detected in turn_streamed: {} {} -> {} {}",
-                self.model_provider_name, current_effective_model, new_model_provider, new_model
+                routed_provider_name.unwrap_or(&self.model_provider_name),
+                current_effective_model,
+                new_model_provider,
+                new_model
             )
         );
 
@@ -4763,10 +4961,69 @@ impl Agent {
         })
     }
 
+    fn resolve_turn_route(&self, user_message: &str) -> Result<ResolvedTurnRoute> {
+        let selection = self.classify_model(user_message)?;
+        self.resolve_selected_turn_route(selection)
+    }
+
+    fn resolve_selected_turn_route(
+        &self,
+        selection: TurnModelSelection,
+    ) -> Result<ResolvedTurnRoute> {
+        let selected_route = self.model_route_resolver.resolve(&selection.selector);
+        let mut dispatch_model = selection.selector;
+        let mut provider = None;
+        if let Some(binding) = &self.supplied_capabilities
+            && selected_route.kind == zeroclaw_providers::router::RouteResolutionKind::MatchedHint
+        {
+            if selection
+                .allowed_provider_refs
+                .as_ref()
+                .is_some_and(|allowed| !allowed.contains(&selected_route.provider_name))
+            {
+                anyhow::bail!(
+                    "the selected model route is outside the turn's provider attempt scope"
+                );
+            }
+            let config = self.full_config().ok_or_else(|| {
+                anyhow::Error::msg("a supplied model route requires the agent's config snapshot")
+            })?;
+            let scoped_config = selection
+                .allowed_provider_refs
+                .as_deref()
+                .map(|allowed| super::loop_::effort_scoped_provider_config(config, allowed));
+            provider = Some(binding.capabilities.model_provider(
+                &crate::composition::ProviderRequest {
+                    config: scoped_config.as_deref().unwrap_or(config),
+                    agent_alias: &self.agent_alias,
+                    provider_ref: Some(&selected_route.provider_name),
+                    model: Some(&selected_route.model),
+                    principal: binding.principal.as_ref(),
+                },
+            )?);
+            dispatch_model = selected_route.model.clone();
+        }
+        Ok(ResolvedTurnRoute {
+            dispatch_model,
+            selected_route,
+            allowed_provider_refs: selection.allowed_provider_refs,
+            provider,
+        })
+    }
+
     fn replay_loop_messages(
         loop_messages: &[ChatMessage],
         injected: Option<MemoryPreambleTarget<'_>>,
     ) -> Vec<ConversationMessage> {
+        Self::replay_with_native_rows(loop_messages, injected, None).0
+    }
+
+    fn replay_with_native_rows(
+        loop_messages: &[ChatMessage],
+        injected: Option<MemoryPreambleTarget<'_>>,
+        input_ids: Option<&BTreeMap<usize, String>>,
+    ) -> (Vec<ConversationMessage>, BTreeMap<usize, String>) {
+        let mut output_ids = BTreeMap::new();
         // The turn engine injects the recalled-memory preamble onto the last
         // user message (`turn::mod.rs`'s `memory` handling, which records the
         // exact rendered block) for this turn's provider request only; it
@@ -4809,6 +5066,15 @@ impl Agent {
             }
         };
         for (index, msg) in loop_messages.iter().enumerate() {
+            // A recorded final reply can itself be literal tool-shaped JSON.
+            // Its producer already knows the row kind; do not reinterpret it.
+            if msg.role == "assistant"
+                && let Some(id) = input_ids.and_then(|ids| ids.get(&index))
+            {
+                output_ids.insert(replayed.len(), id.clone());
+                replayed.push(ConversationMessage::Chat(msg.clone()));
+                continue;
+            }
             if msg.role == "assistant"
                 && let Ok(serde_json::Value::Object(obj)) =
                     serde_json::from_str::<serde_json::Value>(&msg.content)
@@ -4919,7 +5185,34 @@ impl Agent {
                 replayed.push(ConversationMessage::Chat(msg));
             }
         }
-        replayed
+        (replayed, output_ids)
+    }
+
+    fn native_flat_history(
+        &self,
+        dispatcher: &dyn ToolDispatcher,
+    ) -> (Vec<ChatMessage>, BTreeMap<usize, String>) {
+        if self.native_reply_rows.is_empty() {
+            return (
+                dispatcher.to_provider_messages(&self.history),
+                BTreeMap::new(),
+            );
+        }
+        let mut messages = Vec::new();
+        let mut ids = BTreeMap::new();
+        for (index, source) in self.history.iter().enumerate() {
+            // Both built-in dispatchers project a chat row verbatim. Project
+            // each source at its boundary: tool rows can expand or coalesce.
+            let flat = dispatcher.to_provider_messages(std::slice::from_ref(source));
+            if let Some(id) = self.native_reply_rows.get(&index)
+                && matches!(source, ConversationMessage::Chat(chat) if chat.role == "assistant")
+                && matches!(flat.as_slice(), [row] if row.role == "assistant")
+            {
+                ids.insert(messages.len(), id.clone());
+            }
+            messages.extend(flat);
+        }
+        (messages, ids)
     }
 
     pub(crate) fn replay_loop_messages_for_retention(
@@ -4975,14 +5268,19 @@ impl Agent {
         let repetition_guard =
             std::sync::Mutex::new(super::turn::repetition::RepetitionGuard::default());
 
-        let model_selection = self.classify_model(user_message)?;
-        let effective_model = model_selection.selector;
-        let attempt_allowlist = model_selection.allowed_provider_refs;
-        let selected_route = self.model_route_resolver.resolve(&effective_model);
+        let ResolvedTurnRoute {
+            dispatch_model: effective_model,
+            selected_route,
+            allowed_provider_refs: attempt_allowlist,
+            provider: routed_provider,
+        } = self.resolve_turn_route(user_message)?;
         let context_limits =
             self.context_limits_for_route(&selected_route.provider_name, &selected_route.model);
 
         let turn_id = Self::new_turn_id();
+        // This frame owns the turn id and any model-switch rounds, so it
+        // backstops the turn's elicitation hint record on every exit.
+        let _hint_scope = crate::agent::loop_::TurnHintScope::new(&turn_id);
         let turn_observer = Arc::clone(&self.observer);
         let mut guard = crate::observability::AgentTurnGuard::start(
             turn_observer.as_ref(),
@@ -5030,7 +5328,7 @@ impl Agent {
                     let (vision_provider_box, _degrade_strip_images) =
                         crate::agent::turn::vision_route::resolve_vision_provider_with_allowed_refs(
                             self.full_config(),
-                            self.model_provider.as_ref(),
+                            routed_provider.as_deref().unwrap_or(self.model_provider.as_ref()),
                             &base_provider_messages,
                             &self.multimodal_config,
                             &selected_route.provider_name,
@@ -5043,7 +5341,12 @@ impl Agent {
                         .await?;
                     let (active_provider, active_model): (&dyn ModelProvider, &str) =
                         vision_provider_box.as_ref().map_or(
-                            (self.model_provider.as_ref(), effective_model.as_str()),
+                            (
+                                routed_provider
+                                    .as_deref()
+                                    .unwrap_or(self.model_provider.as_ref()),
+                                effective_model.as_str(),
+                            ),
                             |resolved| (resolved.provider.as_ref(), resolved.model.as_str()),
                         );
                     Ok::<_, anyhow::Error>(tool_dispatcher_for_provider(
@@ -5075,8 +5378,14 @@ impl Agent {
             }
         };
 
-        let provider_messages = active_dispatcher.to_provider_messages(&self.history);
-        let cache_key = self.response_cache_key_for_messages(&provider_messages, &effective_model);
+        let (provider_messages, flat_ids) = self.native_flat_history(active_dispatcher.as_ref());
+        let cache_key = self.response_cache_key_for_messages(
+            &provider_messages,
+            &effective_model,
+            routed_provider
+                .as_deref()
+                .map(|provider| (selected_route.provider_name.as_str(), provider)),
+        );
 
         if let (Some(cache), Some(key)) = (&self.response_cache, &cache_key) {
             if let Ok(Some(cached)) = cache.get(key) {
@@ -5104,6 +5413,8 @@ impl Agent {
             .rposition(|m| m.role == "user")
             .unwrap_or(provider_messages.len());
         let mut loop_history = provider_messages[..split_idx].to_vec();
+        let mut trace =
+            (!flat_ids.is_empty()).then(|| super::turn::NativeReplyTrace::new(flat_ids, None));
         let original_loop_history_len = loop_history.len();
         let original_loop_history_crumb = self.history_has_trim_breadcrumb;
         // Seed raw-transcript crumb provenance from the structured history's
@@ -5139,7 +5450,9 @@ impl Agent {
                     crate::agent::loop_::ToolLoop {
                         exec: crate::agent::loop_::ResolvedAgentExecution::resolve(
                             crate::agent::loop_::ResolvedModelAccess {
-                                model_provider: self.model_provider.as_ref(),
+                                model_provider: routed_provider
+                                    .as_deref()
+                                    .unwrap_or(self.model_provider.as_ref()),
                                 provider_name: &selected_route.provider_name,
                                 model: &selected_route.model,
                                 dispatch_model: &effective_model,
@@ -5237,6 +5550,7 @@ impl Agent {
                         }),
                     },
                     Some(&repetition_guard),
+                    trace.as_mut(),
                 )),
             ),
         );
@@ -5300,7 +5614,8 @@ impl Agent {
         // `sync_pending` and tool appends.
         let new_prefix_len = loop_history.len().saturating_sub(loop_new_messages.len());
         let history_trimmed_in_loop = new_prefix_len != original_loop_history_len
-            || loop_history_crumb_present != original_loop_history_crumb;
+            || loop_history_crumb_present != original_loop_history_crumb
+            || trace.as_ref().is_some_and(|t| t.rebuild_required);
         if history_trimmed_in_loop {
             // The loop's history is already the authoritative full transcript
             // (trimmed prefix + canonical). It already contains the user and
@@ -5320,9 +5635,11 @@ impl Agent {
                         preamble: &target.preamble,
                         index: target.index,
                     });
-            self.history.clear();
-            self.history
-                .extend(Self::replay_loop_messages(&loop_history, injected));
+            (self.history, self.native_reply_rows) = Self::replay_with_native_rows(
+                &loop_history,
+                injected,
+                trace.as_ref().map(|t| &t.raw),
+            );
             self.history_has_trim_breadcrumb = loop_history_crumb_present;
             self.history_trim_generation = self.history_trim_generation.wrapping_add(1);
         } else {
@@ -5453,12 +5770,32 @@ impl Agent {
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
+        self.turn_streamed_with_native_reply_occurrence(
+            user_message,
+            event_tx,
+            cancel_token,
+            steering_rx,
+            None,
+        )
+        .await
+        .map(|result| result.turn)
+    }
+
+    pub(crate) async fn turn_streamed_with_native_reply_occurrence(
+        &mut self,
+        user_message: &str,
+        event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+        steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
+        reply_occurrence: Option<String>,
+    ) -> std::result::Result<NativeStreamedTurnSuccess, StreamedTurnError> {
         let mut steering = CloseSteeringOnExit(steering_rx);
         self.turn_streamed_with_steering_body(
             user_message,
             event_tx,
             cancel_token,
             steering.0.as_deref_mut(),
+            reply_occurrence,
         )
         .await
     }
@@ -5472,7 +5809,8 @@ impl Agent {
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         mut steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
-    ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
+        reply_occurrence: Option<String>,
+    ) -> std::result::Result<NativeStreamedTurnSuccess, StreamedTurnError> {
         // See `Agent::turn` for the rationale. Same guard: blank input would
         // push a timestamp-only user message into history and the model would
         // narrate the trailing prompt-template sentinel instead of replying.
@@ -5527,17 +5865,23 @@ impl Agent {
         // `effective_model` is `mut` so a `model_switch` requested mid-turn
         // (handled in the round loop's `ModelSwitchRequested` arm via
         // `try_apply_model_switch`) can rebind it for later rounds
-        let model_selection =
-            self.classify_model(user_message)
-                .map_err(|error| StreamedTurnError {
-                    error,
-                    committed_response: String::new(),
-                    new_messages: Vec::new(),
-                })?;
-        let mut effective_model = model_selection.selector;
-        let attempt_allowlist = model_selection.allowed_provider_refs;
-        let mut selected_route = self.model_route_resolver.resolve(&effective_model);
+        let ResolvedTurnRoute {
+            dispatch_model: mut effective_model,
+            mut selected_route,
+            allowed_provider_refs: attempt_allowlist,
+            provider: mut routed_provider,
+        } = self
+            .resolve_turn_route(user_message)
+            .map_err(|error| StreamedTurnError {
+                error,
+                committed_response: String::new(),
+                new_messages: Vec::new(),
+            })?;
         let turn_id = Self::new_turn_id();
+        // This frame owns the turn id and the model-switch round loop, so it
+        // backstops the turn's elicitation hint record on every exit — a
+        // switch round that fails to rebuild its provider included.
+        let _hint_scope = crate::agent::loop_::TurnHintScope::new(&turn_id);
         let mut committed_response = String::new();
         // Requested-vs-served divergence for THIS turn. Source of truth is the
         // task-local record inside `zeroclaw_providers::reliable`, consumed
@@ -5566,7 +5910,7 @@ impl Agent {
                     let (vision_provider_box, _degrade_strip_images) =
                         crate::agent::turn::vision_route::resolve_vision_provider_with_allowed_refs(
                             self.full_config(),
-                            self.model_provider.as_ref(),
+                            routed_provider.as_deref().unwrap_or(self.model_provider.as_ref()),
                             &base_provider_messages,
                             &self.multimodal_config,
                             &selected_route.provider_name,
@@ -5579,7 +5923,12 @@ impl Agent {
                         .await?;
                     let (active_provider, active_model): (&dyn ModelProvider, &str) =
                         vision_provider_box.as_ref().map_or(
-                            (self.model_provider.as_ref(), effective_model.as_str()),
+                            (
+                                routed_provider
+                                    .as_deref()
+                                    .unwrap_or(self.model_provider.as_ref()),
+                                effective_model.as_str(),
+                            ),
                             |resolved| (resolved.provider.as_ref(), resolved.model.as_str()),
                         );
                     Ok::<_, anyhow::Error>(tool_dispatcher_for_provider(
@@ -5626,8 +5975,14 @@ impl Agent {
             }
         };
 
-        let provider_messages = active_dispatcher.to_provider_messages(&self.history);
-        let cache_key = self.response_cache_key_for_messages(&provider_messages, &effective_model);
+        let (provider_messages, flat_ids) = self.native_flat_history(active_dispatcher.as_ref());
+        let cache_key = self.response_cache_key_for_messages(
+            &provider_messages,
+            &effective_model,
+            routed_provider
+                .as_deref()
+                .map(|provider| (selected_route.provider_name.as_str(), provider)),
+        );
 
         if let (Some(cache), Some(key)) = (&self.response_cache, &cache_key) {
             if let Ok(Some(cached)) = cache.get(key) {
@@ -5636,22 +5991,29 @@ impl Agent {
                     tokens_saved: 0,
                 });
                 let cached_msg = ConversationMessage::Chat(ChatMessage::assistant(cached.clone()));
+                if let Some(id) = &reply_occurrence {
+                    self.native_reply_rows
+                        .insert(self.history.len(), id.clone());
+                }
                 new_msgs.push(cached_msg.clone());
                 self.history.push(cached_msg);
                 let notice = self.trim_history(Some(&turn_id));
                 forward_history_trim_notice(&event_tx, notice).await;
                 self.observer.record_event(&ObserverEvent::TurnComplete);
                 committed_response.push_str(&cached);
-                return Ok(StreamedTurnSuccess {
-                    response: committed_response,
-                    new_messages: new_msgs,
-                    provider_name: selected_route.provider_name.clone(),
-                    model: selected_route.model.clone(),
-                    // Cache hit: no LLM call was served, so there is no
-                    // per-call route snapshot. The gateway falls back to
-                    // resolving limits from the selected route.
-                    final_context_limits: None,
-                    safeguard_fallback: None,
+                return Ok(NativeStreamedTurnSuccess {
+                    reply_occurrence,
+                    turn: StreamedTurnSuccess {
+                        response: committed_response,
+                        new_messages: new_msgs,
+                        provider_name: selected_route.provider_name.clone(),
+                        model: selected_route.model.clone(),
+                        // Cache hit: no LLM call was served, so there is no
+                        // per-call route snapshot. The gateway falls back to
+                        // resolving limits from the selected route.
+                        final_context_limits: None,
+                        safeguard_fallback: None,
+                    },
                 });
             }
             self.observer.record_event(&ObserverEvent::CacheMiss {
@@ -5668,6 +6030,8 @@ impl Agent {
             .unwrap_or(provider_messages.len());
         let mut loop_history = provider_messages[..split_idx].to_vec();
         let mut streamed_original_loop_history_len = loop_history.len();
+        let mut trace = (!flat_ids.is_empty() || reply_occurrence.is_some())
+            .then(|| super::turn::NativeReplyTrace::new(flat_ids, reply_occurrence));
         let mut streamed_original_crumb = self.history_has_trim_breadcrumb;
         // Seed raw-transcript crumb provenance from the structured history's
         // owner-tracked state (the conversion preserves the crumb position).
@@ -5755,6 +6119,9 @@ impl Agent {
             } else {
                 Vec::new()
             };
+            if let Some(trace) = trace.as_mut() {
+                trace.begin_round();
+            }
 
             // Steering drain: each admitted mid-turn message becomes its own
             // enriched user turn in both transcripts before the next round.
@@ -5784,7 +6151,9 @@ impl Agent {
                         crate::agent::loop_::ToolLoop {
                             exec: crate::agent::loop_::ResolvedAgentExecution::resolve(
                                 crate::agent::loop_::ResolvedModelAccess {
-                                    model_provider: self.model_provider.as_ref(),
+                                    model_provider: routed_provider
+                                        .as_deref()
+                                        .unwrap_or(self.model_provider.as_ref()),
                                     provider_name: &selected_route.provider_name,
                                     model: &selected_route.model,
                                     dispatch_model: &effective_model,
@@ -5898,6 +6267,7 @@ impl Agent {
                         initial_ingress_subject,
                         carried_reported_usage.take(),
                         Some(&repetition_guard),
+                        trace.as_mut(),
                     )),
                 ),
             );
@@ -5973,7 +6343,15 @@ impl Agent {
             // buffer), so no strip target is passed here either: even the
             // round-0 user message it carries for a single tool-free
             // exchange is the clean clone, and must replay byte-for-byte.
-            for replayed in Self::replay_loop_messages(&round_added, None) {
+            let (round_rows, round_ids) = Self::replay_with_native_rows(
+                &round_added,
+                None,
+                trace.as_ref().map(|t| &t.canonical),
+            );
+            let start = self.history.len();
+            self.native_reply_rows
+                .extend(round_ids.into_iter().map(|(i, id)| (start + i, id)));
+            for replayed in round_rows {
                 new_msgs.push(replayed.clone());
                 self.history.push(replayed);
             }
@@ -5985,6 +6363,7 @@ impl Agent {
             let new_prefix_len = loop_history.len().saturating_sub(total_canonical_len);
             if new_prefix_len != streamed_original_loop_history_len
                 || loop_history_crumb_present != streamed_original_crumb
+                || trace.as_ref().is_some_and(|t| t.rebuild_required)
             {
                 // The prefix was trimmed (old turns dropped or crumb inserted).
                 // Rebuild durable history from the authoritative loop_history
@@ -5998,9 +6377,11 @@ impl Agent {
                             preamble: &target.preamble,
                             index: target.index,
                         });
-                self.history.clear();
-                self.history
-                    .extend(Self::replay_loop_messages(&loop_history, injected));
+                (self.history, self.native_reply_rows) = Self::replay_with_native_rows(
+                    &loop_history,
+                    injected,
+                    trace.as_ref().map(|t| &t.raw),
+                );
                 self.history_has_trim_breadcrumb = loop_history_crumb_present;
                 self.history_trim_generation = self.history_trim_generation.wrapping_add(1);
                 streamed_original_loop_history_len = new_prefix_len;
@@ -6091,6 +6472,7 @@ impl Agent {
                     }
 
                     self.observer.record_event(&ObserverEvent::TurnComplete);
+                    let native_payload_len = committed_response.len();
                     let committed_response =
                         self.append_receipts_block(committed_response, receipt_scope.as_ref());
                     let committed_response = Self::append_model_fallback_notice(
@@ -6118,13 +6500,20 @@ impl Agent {
                             None,
                         ),
                     };
-                    return Ok(StreamedTurnSuccess {
-                        response: committed_response,
-                        new_messages: new_msgs,
-                        provider_name: final_provider,
-                        model: final_model,
-                        final_context_limits: final_limits,
-                        safeguard_fallback: turn_safeguard_fallback,
+                    return Ok(NativeStreamedTurnSuccess {
+                        // Both decorators are append-only. Never give a receipt,
+                        // route notice, or a combined steering turn the row ID.
+                        reply_occurrence: trace.and_then(|t| t.whole_completion).filter(|_| {
+                            round == 0 && committed_response.len() == native_payload_len
+                        }),
+                        turn: StreamedTurnSuccess {
+                            response: committed_response,
+                            new_messages: new_msgs,
+                            provider_name: final_provider,
+                            model: final_model,
+                            final_context_limits: final_limits,
+                            safeguard_fallback: turn_safeguard_fallback,
+                        },
                     });
                 }
                 Err(error)
@@ -6171,6 +6560,9 @@ impl Agent {
                         crate::agent::loop_::is_model_switch_requested(&error)
                         && let Some(new_effective_model) = self.try_apply_model_switch(
                             &effective_model,
+                            routed_provider
+                                .as_ref()
+                                .map(|_| selected_route.provider_name.as_str()),
                             new_model_provider,
                             new_model,
                         )
@@ -6196,6 +6588,8 @@ impl Agent {
                         }
                         let notice = self.trim_history(Some(&turn_id));
                         forward_history_trim_notice(&event_tx, notice).await;
+                        // Later rounds use the newly installed session provider.
+                        routed_provider = None;
                         effective_model = new_effective_model;
                         selected_route = self.model_route_resolver.resolve(&effective_model);
                         continue;
@@ -14626,8 +15020,9 @@ mod tests {
 
     #[test]
     fn session_cwd_keeps_workspace_in_allowed_roots() {
-        let workspace = std::env::temp_dir().join("zeroclaw_test_session_cwd_workspace");
-        let session = std::env::temp_dir().join("zeroclaw_test_session_cwd_session");
+        let tmp = tempfile::TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let session = tmp.path().join("session");
         let _ = std::fs::create_dir_all(&workspace);
         let _ = std::fs::create_dir_all(&session);
 
@@ -15942,6 +16337,115 @@ mod tests {
                 .iter()
                 .all(|chunk| !chunk.contains("private-category"))
         );
+    }
+
+    #[tokio::test]
+    async fn isolated_turn_opt_in_preserves_decoration_order_and_clean_histories() {
+        for safeguard in [false, true] {
+            let mut runs = Vec::new();
+            for collect in [false, true] {
+                let mut agent = if safeguard {
+                    blank_input_agent(Box::new(SafeguardNoticeProvider))
+                } else {
+                    streamed_agent_with_config(show_in_response_config(true))
+                };
+                let primary: Box<dyn ModelProvider> = if safeguard {
+                    Box::new(UnavailableCandidateProvider)
+                } else {
+                    // Already past its first tool call: fails every request, but
+                    // supports native tools just like the served echo fixture.
+                    Box::new(GoalReceiptFailureProvider {
+                        calls: AtomicUsize::new(1),
+                    })
+                };
+                let served = std::mem::replace(
+                    &mut agent.model_provider,
+                    Box::new(UnavailableCandidateProvider),
+                );
+                agent.model_provider =
+                    Box::new(zeroclaw_providers::reliable::ReliableModelProvider::new(
+                        "primary-fixture",
+                        vec![
+                            ("primary-fixture".into(), primary),
+                            ("fallback-fixture".into(), served),
+                        ],
+                        0,
+                        1,
+                    ));
+                agent.model_name = "requested-model".into();
+                agent.seed_history(&[ChatMessage::user("earlier message")]);
+                let agent = Arc::new(tokio::sync::Mutex::new(agent));
+                let input = zeroclaw_goal::control::goal_parent_turn_input(
+                    &zeroclaw_goal::GoalParentTurn {
+                        kind: zeroclaw_goal::GoalParentTurnKind::Start,
+                        objective: "finish".into(),
+                        working_history: Vec::new(),
+                    },
+                );
+                let mut prepared =
+                    PreparedIsolatedTurn::new(agent.clone().lock_owned().await, input).unwrap();
+                let source = IsolatedTranscriptSource::Canonical {
+                    prefix: prepared.canonical_prefix().await.unwrap(),
+                };
+                let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+                let (mut outcome, mut presentation, _) = if collect {
+                    prepared
+                        .run_with_presentation(source, "finish", tx, None)
+                        .await
+                        .unwrap()
+                } else {
+                    (
+                        prepared.run(source, "finish", Some(tx)).await.unwrap(),
+                        Vec::new(),
+                        None,
+                    )
+                };
+                let mut chunks: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                    .filter_map(|event| match event {
+                        TurnEvent::Chunk { delta } => Some(delta),
+                        _ => None,
+                    })
+                    .collect();
+                let count = if safeguard { 1 } else { 2 };
+                if !collect {
+                    assert!(chunks.len() >= count);
+                    presentation = chunks.split_off(chunks.len() - count);
+                }
+                assert_eq!(presentation.len(), count);
+                assert!(chunks.iter().all(|text| !presentation.contains(text)));
+                if safeguard {
+                    assert_eq!(outcome.response, "accepted response");
+                    assert!(presentation[0].contains("Safety safeguards"));
+                    assert!(!presentation[0].contains("private-category"));
+                } else {
+                    assert_eq!(outcome.response, "stream-done");
+                    let tool = outcome
+                        .working_history
+                        .iter_mut()
+                        .find(|row| row.role == "tool")
+                        .unwrap();
+                    let carrier: serde_json::Value = serde_json::from_str(&tool.content).unwrap();
+                    let body = carrier["content"].as_str().unwrap();
+                    let (_, signed) = body.rsplit_once("[receipt: ").unwrap();
+                    let token = signed.strip_suffix(']').unwrap();
+                    assert!(token.starts_with("zc-receipt-"));
+                    assert_eq!(
+                        presentation[0],
+                        format!("\n\n---\nTool receipts:\n  echo: {token}")
+                    );
+                    assert!(presentation[1].contains("fallback-fixture"));
+
+                    // These independent turns mint independent receipts. Compare
+                    // everything except the exact token already checked above.
+                    tool.content = tool.content.replace(token, "<signed>");
+                    presentation[0] = presentation[0].replace(token, "<signed>");
+                }
+                let working = serde_json::to_value(outcome.working_history).unwrap();
+                let canonical = serde_json::to_value(agent.lock().await.history()).unwrap();
+                runs.push((chunks, presentation, outcome.response, working, canonical));
+            }
+            assert_eq!(runs[0], runs[1]);
+        }
     }
 
     #[tokio::test]
@@ -19081,6 +19585,347 @@ mod tests {
     }
 
     #[test]
+    fn native_reply_rows_follow_trim_and_replay_without_entering_provider_messages() {
+        use zeroclaw_infra::session_backend::SessionTranscriptRow;
+        let mut agent = trim_history_test_agent(1, Arc::new(CapturingObserver::default()));
+        let literal = r#"{"tool_calls":[{"id":"literal","name":"not_a_call"}]}"#;
+        let answer = |id: &str| SessionTranscriptRow {
+            message: ChatMessage::assistant(literal),
+            reply_occurrence: Some(id.to_owned()),
+        };
+        agent.seed_native_transcript_rows_with_event(&[
+            ChatMessage::user("same question").into(),
+            answer("older-occurrence"),
+            ChatMessage::user("same question").into(),
+            answer("surviving-occurrence"),
+        ]);
+        let durable = agent.native_transcript_rows();
+        let ids = durable
+            .iter()
+            .filter_map(|row| row.reply_occurrence.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["surviving-occurrence"]);
+        for dispatcher in [
+            &NativeToolDispatcher as &dyn ToolDispatcher,
+            &XmlToolDispatcher,
+        ] {
+            let (provider, origins) = agent.native_flat_history(dispatcher);
+            let payload = serde_json::to_value(&provider).unwrap();
+            assert!(
+                payload
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|row| row.get("reply_occurrence").is_none())
+            );
+            let (replayed, recovered) =
+                Agent::replay_with_native_rows(&provider, None, Some(&origins));
+            assert_eq!(recovered, agent.native_reply_rows);
+            assert!(recovered.keys().all(|index| matches!(
+                &replayed[*index], ConversationMessage::Chat(chat) if chat.content == literal
+            )));
+        }
+        agent.clear_history();
+        agent.seed_history(&[ChatMessage::assistant(literal)]);
+        assert!(
+            agent
+                .native_transcript_rows()
+                .iter()
+                .all(|row| row.reply_occurrence.is_none())
+        );
+    }
+
+    const NATIVE_LITERAL_REPLY: &str =
+        r#"{"content":null,"tool_calls":[{"id":"sample","name":"not_a_tool","arguments":"{}"}]}"#;
+
+    fn native_literal_reply_agent(
+        workspace: &std::path::Path,
+        max_iterations: usize,
+        retained_turns: usize,
+        answer: &str,
+    ) -> (Agent, Arc<Mutex<Vec<Vec<ChatMessage>>>>) {
+        use zeroclaw_infra::session_backend::SessionTranscriptRow;
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let provider = TranscriptCaptureModelProvider {
+            alias: "native-literal-reply".into(),
+            responses: Mutex::new(vec![
+                zeroclaw_providers::ChatResponse {
+                    text: None,
+                    tool_calls: vec![zeroclaw_providers::ToolCall {
+                        id: "sample".into(),
+                        name: MockTool.name().into(),
+                        arguments: "{}".into(),
+                        extra_content: None,
+                    }],
+                    usage: None,
+                    reasoning_content: None,
+                },
+                zeroclaw_providers::ChatResponse {
+                    text: Some(answer.into()),
+                    tool_calls: vec![],
+                    usage: None,
+                    reasoning_content: None,
+                },
+            ]),
+            seen_messages: Arc::clone(&requests),
+        };
+        let memory_config = zeroclaw_config::schema::MemoryConfig {
+            backend: "none".into(),
+            ..Default::default()
+        };
+        let mut config = zeroclaw_config::schema::AliasedAgentConfig::default();
+        config.resolved.tool_dispatcher = "native".into();
+        config.resolved.max_tool_iterations = max_iterations;
+        let mut agent = Agent::builder()
+            .model_provider(Box::new(provider))
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![Box::new(MockTool)],
+            ))
+            .memory(Arc::from(
+                zeroclaw_memory::create_memory(&memory_config, workspace, None)
+                    .expect("create disabled fixture memory"),
+            ))
+            .observer(Arc::new(crate::observability::NoopObserver))
+            .tool_dispatcher(Box::new(NativeToolDispatcher))
+            .workspace_dir(workspace.to_path_buf())
+            .config(config)
+            .structured_max_history_turns(retained_turns)
+            .build()
+            .expect("build native reply fixture");
+        agent.seed_native_transcript_rows_with_event(&[
+            ChatMessage::user("q1").into(),
+            SessionTranscriptRow {
+                message: ChatMessage::assistant(NATIVE_LITERAL_REPLY),
+                reply_occurrence: Some("scope:old".into()),
+            },
+        ]);
+        // Matching bytes are not a genuine invocation and must not keep this result.
+        agent
+            .history
+            .push(ConversationMessage::ToolResults(vec![ToolResultMessage {
+                tool_call_id: "sample".into(),
+                content: "stale fixture result".into(),
+                tool_name: MockTool.name().to_owned(),
+            }]));
+        (agent, requests)
+    }
+
+    fn assert_native_literal_reply_tags(agent: &Agent, expected: &[(&str, &str)]) {
+        let actual: Vec<_> = agent
+            .native_reply_rows
+            .iter()
+            .map(|(&index, id)| match &agent.history[index] {
+                ConversationMessage::Chat(row) if row.role == "assistant" => {
+                    (id.as_str(), row.content.as_str())
+                }
+                _ => panic!("occurrence {id} is not attached to an assistant Chat row"),
+            })
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    fn assert_native_literal_provider_requests(requests: &[Vec<ChatMessage>]) {
+        let [initial, follow_up] = requests else {
+            panic!("expected one tool step and one follow-up request");
+        };
+        for request in [initial, follow_up] {
+            assert_eq!(
+                request
+                    .iter()
+                    .filter(|row| row.role == "assistant" && row.content == NATIVE_LITERAL_REPLY)
+                    .count(),
+                1
+            );
+            assert!(request.iter().all(|row| {
+                !["stale fixture result", "scope:old", "scope:new"]
+                    .iter()
+                    .any(|&needle| row.content.contains(needle))
+            }));
+        }
+        assert!(initial.iter().all(|row| row.role != "tool"));
+        assert!(follow_up.iter().any(|row| {
+            row.role == "assistant"
+                && serde_json::from_str::<serde_json::Value>(&row.content)
+                    .is_ok_and(|value| value["tool_calls"][0]["name"] == MockTool.name())
+        }));
+        let tool_rows: Vec<_> = follow_up.iter().filter(|row| row.role == "tool").collect();
+        let [tool] = tool_rows.as_slice() else {
+            panic!("expected only the genuine tool result");
+        };
+        let tool: serde_json::Value =
+            serde_json::from_str(&tool.content).expect("native tool result envelope");
+        assert_eq!(tool["tool_call_id"], "sample");
+        assert_eq!(tool["content"], "tool-out");
+    }
+
+    #[tokio::test]
+    async fn native_literal_reply_survives_streamed_rebuild_trim_and_reread() {
+        let workspace = tempfile::tempdir().expect("isolated fixture workspace");
+        let (mut agent, requests) =
+            native_literal_reply_agent(workspace.path(), 3, 2, NATIVE_LITERAL_REPLY);
+        let before = agent.history_trim_generation();
+        let (tx, _rx) = tokio::sync::mpsc::channel(128);
+        let NativeStreamedTurnSuccess {
+            turn,
+            reply_occurrence,
+        } = agent
+            .turn_streamed_with_native_reply_occurrence(
+                "q2",
+                tx,
+                None,
+                None,
+                Some("scope:new".into()),
+            )
+            .await
+            .expect("native tool round and literal final reply");
+        assert_eq!(turn.response, NATIVE_LITERAL_REPLY);
+        assert_eq!(reply_occurrence.as_deref(), Some("scope:new"));
+        assert_native_literal_provider_requests(&requests.lock());
+        assert_ne!(
+            agent.history_trim_generation(),
+            before,
+            "must rebuild after pruning"
+        );
+        assert!(
+            !agent.history_has_trim_breadcrumb(),
+            "both turns still fit the cap"
+        );
+        assert!(agent.history.windows(2).any(|rows| matches!(
+            rows,
+            [ConversationMessage::AssistantToolCalls { tool_calls, .. }, ConversationMessage::ToolResults(results)]
+                if tool_calls.len() == 1 && tool_calls[0].id == "sample"
+                    && results.len() == 1 && results[0].tool_call_id == "sample"
+                    && results[0].content.contains("tool-out")
+        )));
+        assert_native_literal_reply_tags(
+            &agent,
+            &[
+                ("scope:old", NATIVE_LITERAL_REPLY),
+                ("scope:new", NATIVE_LITERAL_REPLY),
+            ],
+        );
+
+        for dispatcher in [
+            &NativeToolDispatcher as &dyn ToolDispatcher,
+            &XmlToolDispatcher,
+        ] {
+            let (projected, _) = agent.native_flat_history(dispatcher);
+            let plain = dispatcher.to_provider_messages(agent.history());
+            assert_eq!(
+                projected
+                    .iter()
+                    .map(|row| (&row.role, &row.content))
+                    .collect::<Vec<_>>(),
+                plain
+                    .iter()
+                    .map(|row| (&row.role, &row.content))
+                    .collect::<Vec<_>>(),
+                "adding reply provenance must not change any provider input row",
+            );
+        }
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(128);
+        let third = agent
+            .turn_streamed_with_native_reply_occurrence(
+                "q3",
+                tx,
+                None,
+                None,
+                Some("scope:third".into()),
+            )
+            .await
+            .expect("third turn");
+        assert_eq!(third.reply_occurrence.as_deref(), Some("scope:third"));
+        assert!(agent.history_has_trim_breadcrumb());
+        assert!(matches!(
+            agent.history().get(1),
+            Some(ConversationMessage::Chat(row))
+                if row.role == "user"
+                    && row.content == crate::i18n::get_required_cli_string("history-trim-breadcrumb")
+        ));
+        assert!(!agent.history().iter().any(|row| matches!(
+            row, ConversationMessage::Chat(chat) if chat.role == "user" && chat.content == "q1"
+        )));
+        let expected = [("scope:new", NATIVE_LITERAL_REPLY), ("scope:third", "done")];
+        assert_native_literal_reply_tags(&agent, &expected);
+
+        let stored = agent.native_transcript_rows();
+        let restored_tags: Vec<_> = stored
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    row.reply_occurrence.as_deref()?,
+                    row.message.content.as_str(),
+                ))
+            })
+            .collect();
+        assert_eq!(restored_tags, expected);
+        let mut restored = trim_history_test_agent(8, Arc::new(crate::observability::NoopObserver));
+        restored.seed_native_transcript_rows_with_event(&stored);
+        assert_native_literal_reply_tags(&restored, &expected);
+        let (messages, origins) = restored.native_flat_history(&NativeToolDispatcher);
+        assert_eq!(origins.len(), 2);
+        assert!(
+            origins
+                .iter()
+                .all(|(row, id)| expected.contains(&(id.as_str(), messages[*row].content.as_str())))
+        );
+
+        restored.clear_history();
+        let plain: Vec<_> = stored.into_iter().map(|row| row.message).collect();
+        restored.seed_history(&plain);
+        assert!(restored.native_reply_rows.is_empty());
+        let (messages, origins) = restored.native_flat_history(&NativeToolDispatcher);
+        assert!(origins.is_empty());
+        assert!(Agent::replay_loop_messages(&messages, None).iter().any(|row| matches!(
+            row, ConversationMessage::AssistantToolCalls { tool_calls, .. }
+                if tool_calls.iter().any(|call| call.id == "sample" && call.name == "not_a_tool")
+        )));
+    }
+
+    #[tokio::test]
+    async fn native_literal_reply_survives_actual_max_iterations_summary() {
+        let workspace = tempfile::tempdir().expect("isolated fixture workspace");
+        let summary = "The genuine tool completed.";
+        // q1, q2, and the summary's synthetic user prompt are three turn boundaries.
+        let (mut agent, requests) = native_literal_reply_agent(workspace.path(), 1, 3, summary);
+        let (tx, _rx) = tokio::sync::mpsc::channel(128);
+        let NativeStreamedTurnSuccess {
+            turn,
+            reply_occurrence,
+        } = agent
+            .turn_streamed_with_native_reply_occurrence(
+                "q2",
+                tx,
+                None,
+                None,
+                Some("scope:new".into()),
+            )
+            .await
+            .expect("iteration-cap summary");
+        assert!(turn.response.starts_with(summary));
+        assert!(
+            reply_occurrence.is_none(),
+            "the terminal also contains the stop reason"
+        );
+        let requests = requests.lock();
+        assert_native_literal_provider_requests(&requests);
+        assert!(matches!(
+            requests[1].last(),
+            Some(row) if row.role == "user" && row.content.contains("Summarize what you accomplished")
+        ));
+        assert!(!agent.history_has_trim_breadcrumb());
+        assert!(agent.history().iter().any(|row| matches!(
+            row, ConversationMessage::Chat(chat) if chat.role == "user" && chat.content == "q1"
+        )));
+        assert_native_literal_reply_tags(
+            &agent,
+            &[("scope:old", NATIVE_LITERAL_REPLY), ("scope:new", summary)],
+        );
+    }
+
+    #[test]
     fn trim_history_drops_old_turn_with_breadcrumb_and_observer_event() {
         let capturing = Arc::new(CapturingObserver::default());
         let observer: Arc<dyn Observer> = capturing.clone();
@@ -20448,6 +21293,22 @@ mod tests {
 
         let mut agent_a = build("work", "answer-a", seen_a.clone(), cache.clone());
         let mut agent_b = build("personal", "answer-b", seen_b.clone(), cache);
+        let messages = [ChatMessage::user("same request")];
+        let supplied_target = Some((
+            agent_b.model_provider_name.as_str(),
+            agent_b.model_provider.as_ref(),
+        ));
+        let routed_key =
+            agent_a.response_cache_key_for_messages(&messages, "shared-model", supplied_target);
+        assert!(routed_key.is_some());
+        assert_eq!(
+            routed_key,
+            agent_b.response_cache_key_for_messages(&messages, "shared-model", None)
+        );
+        assert_ne!(
+            routed_key,
+            agent_a.response_cache_key_for_messages(&messages, "shared-model", None)
+        );
         assert_eq!(agent_a.turn("same request").await.unwrap(), "answer-a");
         assert_eq!(agent_b.turn("same request").await.unwrap(), "answer-b");
         assert_eq!(seen_a.lock().len(), 1);
@@ -21479,7 +22340,7 @@ mod tests {
             ChatMessage::system("system prompt"),
             ChatMessage::user("hello"),
         ];
-        let key = agent.response_cache_key_for_messages(&plain_messages, "test-model");
+        let key = agent.response_cache_key_for_messages(&plain_messages, "test-model", None);
         assert!(key.is_some(), "plain text prompt must produce a cache key");
 
         let structurally_distinct_a = vec![
@@ -21491,15 +22352,15 @@ mod tests {
             ChatMessage::user("b"),
         ];
         assert_ne!(
-            agent.response_cache_key_for_messages(&structurally_distinct_a, "test-model"),
-            agent.response_cache_key_for_messages(&structurally_distinct_b, "test-model"),
+            agent.response_cache_key_for_messages(&structurally_distinct_a, "test-model", None),
+            agent.response_cache_key_for_messages(&structurally_distinct_b, "test-model", None),
             "structurally distinct provider requests must not share a cache key"
         );
 
         let mut activated = crate::tools::ActivatedToolSet::new();
         activated.activate("echo".into(), Arc::new(MockTool));
         agent.activated_tools = Some(Arc::new(std::sync::Mutex::new(activated)));
-        let key = agent.response_cache_key_for_messages(&plain_messages, "test-model");
+        let key = agent.response_cache_key_for_messages(&plain_messages, "test-model", None);
         assert!(
             key.is_none(),
             "an activated deferred tool can advertise a schema and must bypass response caching"
@@ -21507,7 +22368,7 @@ mod tests {
         agent.activated_tools = None;
 
         agent.hook_runner = Some(Arc::new(crate::hooks::HookRunner::new()));
-        let key = agent.response_cache_key_for_messages(&plain_messages, "test-model");
+        let key = agent.response_cache_key_for_messages(&plain_messages, "test-model", None);
         assert!(
             key.is_some(),
             "an empty hook runner cannot change the request and must preserve cache eligibility"
@@ -21519,7 +22380,7 @@ mod tests {
             ChatMessage::system("system prompt"),
             ChatMessage::user("describe this image [IMAGE:/tmp/photo.png]"),
         ];
-        let key = agent.response_cache_key_for_messages(&multimodal_messages, "test-model");
+        let key = agent.response_cache_key_for_messages(&multimodal_messages, "test-model", None);
         assert!(
             key.is_none(),
             "multimodal prompt with [IMAGE:] marker must skip response cache"
@@ -25533,6 +26394,7 @@ model_provider = "custom.only"
 
         let switched = agent.try_apply_model_switch(
             "large-v1",
+            None,
             "custom.large".to_string(),
             "large-v2".to_string(),
         );
@@ -25669,6 +26531,7 @@ model_provider = "custom.only"
         let mut agent = build_test_agent("openai", "gpt-4o-mini", None);
         let result = agent.try_apply_model_switch(
             "gpt-4o-mini",
+            None,
             "openai".to_string(),
             "gpt-4o-mini".to_string(),
         );
@@ -25681,6 +26544,7 @@ model_provider = "custom.only"
         let mut agent = build_test_agent("openai", "gpt-4o-mini", None);
         let result = agent.try_apply_model_switch(
             "gpt-4o-mini",
+            None,
             "anthropic".to_string(),
             "claude-haiku".to_string(),
         );
@@ -25800,6 +26664,7 @@ model_provider = "custom.only"
 
         let switched = agent.try_apply_model_switch(
             "current-model",
+            None,
             "hailo_ollama.edge".to_string(),
             "edge-model".to_string(),
         );
@@ -25829,8 +26694,12 @@ model_provider = "custom.only"
         };
 
         let mut agent = build_test_agent("openai", "gpt-4o-mini", Some(switch_cfg));
-        let result =
-            agent.try_apply_model_switch("gpt-4o-mini", "ollama".to_string(), "llama3".to_string());
+        let result = agent.try_apply_model_switch(
+            "gpt-4o-mini",
+            None,
+            "ollama".to_string(),
+            "llama3".to_string(),
+        );
 
         assert_eq!(
             result.as_deref(),
@@ -25891,6 +26760,7 @@ model_provider = "custom.only"
         // Apply in-turn switch
         let result = agent.try_apply_model_switch(
             "gpt-4o-mini",
+            None,
             "ollama.provider-b".to_string(),
             "llama3".to_string(),
         );
@@ -25922,6 +26792,7 @@ model_provider = "custom.only"
         let mut agent = build_test_agent("openai", "shared-name", Some(switch_cfg));
         let result = agent.try_apply_model_switch(
             "shared-name",
+            None,
             "ollama".to_string(),
             "shared-name".to_string(),
         );
@@ -25997,8 +26868,12 @@ model_provider = "custom.only"
         }));
 
         assert_eq!(agent.context_limits().context_token_budget, 180_000);
-        let switched =
-            agent.try_apply_model_switch("large", "ollama.small".to_string(), "small".to_string());
+        let switched = agent.try_apply_model_switch(
+            "large",
+            None,
+            "ollama.small".to_string(),
+            "small".to_string(),
+        );
 
         assert_eq!(switched.as_deref(), Some("small"));
         let selected = agent.model_route_resolver.resolve("small");
@@ -26038,6 +26913,7 @@ model_provider = "custom.only"
         let mut agent = build_test_agent("openai", "gpt-4o-mini", Some(switch_cfg));
         let result = agent.try_apply_model_switch(
             "gpt-4o-mini",
+            None,
             "ollama".to_string(),
             "tinyllama".to_string(),
         );
@@ -27899,6 +28775,184 @@ mod capability_construction_tests {
     }
 
     #[tokio::test]
+    async fn supplied_effort_route_selects_the_provider_and_model_for_both_turn_paths() {
+        use crate::composition::{ProviderRequest, ProviderSource};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zeroclaw_config::schema::{ModelRouteConfig, RuntimeProfileConfig};
+
+        struct EchoProvider(String);
+        impl Attributable for EchoProvider {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                crate::composition::test_support::StubProvider.role()
+            }
+            fn alias(&self) -> &str {
+                &self.0
+            }
+        }
+        #[async_trait]
+        impl ModelProvider for EchoProvider {
+            async fn chat_with_system(
+                &self,
+                _system: Option<&str>,
+                _message: &str,
+                model: &str,
+                _temperature: Option<f64>,
+            ) -> Result<String> {
+                Ok(format!("{} served {model}", self.0))
+            }
+        }
+        struct RouteSource {
+            principal: PrincipalId,
+            routed_requests: AtomicUsize,
+        }
+        impl ProviderSource for RouteSource {
+            fn model_provider(
+                &self,
+                request: &ProviderRequest<'_>,
+            ) -> Result<Arc<dyn ModelProvider>> {
+                let reference = request.provider_ref.unwrap_or("default");
+                if reference != "default" {
+                    self.routed_requests.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(reference, "openai.smart");
+                    assert_eq!(request.model, Some("local-model"));
+                    assert_eq!(request.agent_alias, "test-agent");
+                    assert_eq!(request.principal, Some(&self.principal));
+                    assert!(
+                        request
+                            .config
+                            .providers
+                            .models
+                            .find("openai", "fast")
+                            .is_none()
+                    );
+                    assert!(
+                        request
+                            .config
+                            .model_routes
+                            .iter()
+                            .all(|route| route.model_provider == "openai.smart")
+                    );
+                }
+                Ok(Arc::new(EchoProvider(reference.into())))
+            }
+
+            fn switched_model_provider(
+                &self,
+                request: &ProviderRequest<'_>,
+            ) -> Result<Arc<dyn ModelProvider>> {
+                assert_eq!(request.provider_ref, Some("openai.fast"));
+                assert_eq!(request.model, Some("local-model"));
+                assert_eq!(request.principal, Some(&self.principal));
+                Ok(Arc::new(EchoProvider("switched".into())))
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = two_provider_config(&tmp);
+        config.model_routes = vec![
+            ModelRouteConfig {
+                hint: "local".into(),
+                model_provider: "openai.smart".into(),
+                model: "local-model".into(),
+                api_key: None,
+            },
+            ModelRouteConfig {
+                hint: "cloud".into(),
+                model_provider: "openai.fast".into(),
+                model: "cloud-model".into(),
+                api_key: None,
+            },
+        ];
+        config.runtime_profiles.insert(
+            "effort".into(),
+            RuntimeProfileConfig {
+                effort_routing: Some(zeroclaw_config::scattered_types::EffortRoutingConfig {
+                    local_hint: "local".into(),
+                    cloud_hint: "cloud".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        config.agents.get_mut("test-agent").unwrap().runtime_profile = "effort".into();
+        let principal = PrincipalId::for_oidc("https://issuer.example", "subject-1");
+        let source = Arc::new(RouteSource {
+            principal: principal.clone(),
+            routed_requests: AtomicUsize::new(0),
+        });
+        let caps = RuntimeCapabilities {
+            providers: source.clone(),
+            ..capabilities(
+                Arc::new(RecordingProviders::default()),
+                Arc::new(RecordingMemory::default()),
+            )
+        };
+        let mut agent =
+            Agent::from_config_with_capabilities(&config, "test-agent", &caps, Some(&principal))
+                .await
+                .unwrap();
+        assert_eq!(
+            agent.turn("hello").await.unwrap(),
+            "openai.smart served local-model"
+        );
+        assert_eq!(source.routed_requests.load(Ordering::Relaxed), 1);
+        let (tx, _events) = tokio::sync::mpsc::channel(256);
+        let (reply, _) = agent.turn_streamed("hello", tx, None).await.unwrap();
+        assert_eq!(reply, "openai.smart served local-model");
+        assert_eq!(source.routed_requests.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            agent.model_provider.alias(),
+            "default",
+            "the session provider remains available for later default turns"
+        );
+        let input =
+            zeroclaw_goal::control::goal_parent_turn_input(&zeroclaw_goal::GoalParentTurn {
+                kind: zeroclaw_goal::GoalParentTurnKind::Start,
+                objective: "hello".into(),
+                working_history: Vec::new(),
+            });
+        let denied = zeroclaw_providers::reliable::scope_provider_attempt_allowlist(
+            Some(Arc::new(HashSet::new())),
+            agent.run_isolated_turn(
+                IsolatedTranscriptSource::Canonical { prefix: Vec::new() },
+                &input,
+                "hello",
+            ),
+        )
+        .await;
+        assert!(
+            denied
+                .unwrap_err()
+                .to_string()
+                .contains("outside the turn's provider attempt scope")
+        );
+        assert_eq!(source.routed_requests.load(Ordering::Relaxed), 2);
+        let outcome = agent
+            .run_isolated_turn(
+                IsolatedTranscriptSource::Canonical { prefix: Vec::new() },
+                &input,
+                "hello",
+            )
+            .await
+            .expect("Goal uses the same supplied effort route as the ordinary turns");
+        assert_eq!(outcome.response, "openai.smart served local-model");
+        assert_eq!(source.routed_requests.load(Ordering::Relaxed), 3);
+        assert_eq!(agent.model_provider.alias(), "default");
+        // The route and the requested switch may use the same model string on
+        // different provider profiles. This still rebuilds the session handle.
+        assert_eq!(
+            agent.try_apply_model_switch(
+                "local-model",
+                Some("openai.smart"),
+                "openai.fast".into(),
+                "local-model".into()
+            ),
+            Some("local-model".into())
+        );
+        assert_eq!(agent.model_provider.alias(), "switched");
+    }
+
+    #[tokio::test]
     async fn a_capability_built_agent_passes_its_principal_to_the_provider_source() {
         let tmp = tempfile::TempDir::new().unwrap();
         let config = two_provider_config(&tmp);
@@ -27937,8 +28991,12 @@ mod capability_construction_tests {
 
         // A model switch asks the same source through its switch entry, still
         // for the same principal.
-        let switched =
-            agent.try_apply_model_switch("gpt-4o-mini", "openai.smart".into(), "gpt-4o".into());
+        let switched = agent.try_apply_model_switch(
+            "gpt-4o-mini",
+            None,
+            "openai.smart".into(),
+            "gpt-4o".into(),
+        );
         assert_eq!(switched.as_deref(), Some("gpt-4o"));
         assert_eq!(
             *providers.switches.lock(),
@@ -28112,6 +29170,7 @@ mod capability_construction_tests {
         for agent in [&mut supplied, &mut adapter] {
             let switched = agent.try_apply_model_switch(
                 "gpt-4o-mini",
+                None,
                 "ollama".to_string(),
                 "tinyllama".to_string(),
             );
@@ -28286,8 +29345,12 @@ mod capability_construction_tests {
         );
         agent.sync_config_generation();
 
-        let switched =
-            agent.try_apply_model_switch("gpt-4o-mini", "openai.smart".into(), "gpt-4.1".into());
+        let switched = agent.try_apply_model_switch(
+            "gpt-4o-mini",
+            None,
+            "openai.smart".into(),
+            "gpt-4.1".into(),
+        );
         assert_eq!(switched.as_deref(), Some("gpt-4.1"));
         assert_eq!(
             *providers.switch_target_models.lock(),

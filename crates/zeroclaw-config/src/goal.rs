@@ -479,7 +479,11 @@ mod tests {
         );
         assert_eq!(error.code, ConfigApiCode::DanglingReference);
         assert_eq!(error.path.as_deref(), Some("goal.verifier.model_provider"));
-        assert!(error.message.contains("no matching providers.models entry"));
+        assert!(
+            error
+                .message
+                .contains("no matching configured providers.models entry")
+        );
     }
 
     #[test]
@@ -541,15 +545,15 @@ mod tests {
         for (reference, expected) in [
             (
                 "openai",
-                "goal.verifier.model_provider must use `<type>.<alias>` format (got \"openai\")",
+                "goal.verifier.model_provider must use `<type>.<alias>` format",
             ),
             (
                 ".default",
-                "goal.verifier.model_provider must use non-empty `<type>.<alias>` components (got \".default\")",
+                "goal.verifier.model_provider must use non-empty `<type>.<alias>` components",
             ),
             (
                 "openai.",
-                "goal.verifier.model_provider must use non-empty `<type>.<alias>` components (got \"openai.\")",
+                "goal.verifier.model_provider must use non-empty `<type>.<alias>` components",
             ),
         ] {
             let mut config = Config::default();
@@ -570,7 +574,7 @@ mod tests {
             config,
             ConfigApiCode::DanglingReference,
             "goal.verifier.model_provider",
-            "goal.verifier.model_provider = \"openai.missing\" but no matching providers.models entry is configured",
+            "goal.verifier.model_provider has no matching configured providers.models entry",
         );
     }
 
@@ -621,6 +625,56 @@ mod tests {
         );
         assert_eq!(error.code, ConfigApiCode::DanglingReference);
         assert_eq!(error.path.as_deref(), Some("goal.verifier.model_provider"));
+    }
+
+    #[test]
+    fn goal_validation_runs_before_retired_gemini_cli_sections() {
+        let mut config = Config::default();
+        config.goal.enabled = true;
+        config.goal.verifier.model_provider = ModelProviderRef::new("openai.missing");
+        config
+            .providers
+            .models
+            .gemini_cli
+            .insert("home".into(), Default::default());
+        config.gemini_cli.enabled = true;
+
+        let assert_first_error = |config: &Config, code: ConfigApiCode, path: &str| {
+            let error = ConfigApiError::from_validation(
+                config
+                    .validate()
+                    .expect_err("configuration remains invalid"),
+            );
+            assert_eq!(error.code, code);
+            assert_eq!(error.path.as_deref(), Some(path));
+        };
+        assert_first_error(
+            &config,
+            ConfigApiCode::DanglingReference,
+            "goal.verifier.model_provider",
+        );
+
+        config.goal.verifier.model_provider = ModelProviderRef::new("openai.default");
+        config
+            .providers
+            .models
+            .openai
+            .insert("default".into(), Default::default());
+        assert_first_error(
+            &config,
+            ConfigApiCode::ValidationFailed,
+            "providers.models.gemini_cli.home",
+        );
+
+        config.providers.models.gemini_cli.remove("home");
+        assert_first_error(
+            &config,
+            ConfigApiCode::ValidationFailed,
+            "gemini_cli.enabled",
+        );
+
+        config.gemini_cli.enabled = false;
+        assert!(config.validate().is_ok());
     }
 
     #[test]

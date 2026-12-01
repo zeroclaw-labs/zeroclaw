@@ -312,6 +312,8 @@ test("config saves and toggles retain warnings only for the relevant result", as
     await act(async () => { auth.clearToken(); await flushEffects(); });
     assert.equal(banner.textContent, "");
 
+    await act(async () => { await api.putProp("fixture.path", true); await flushEffects(); });
+    assert.match(banner.textContent ?? "", /fixture retained diagnostic/);
     await edit("6000");
     await click(form, "Save");
     assert.match(form.textContent ?? "", /Saved 1 field/);
@@ -328,6 +330,9 @@ test("config saves and toggles retain warnings only for the relevant result", as
     failNextReload = true;
     await click(form, "Save");
     assert.match(form.textContent ?? "", /fixture reload failed/);
+    assert.match(form.querySelector('[role="status"]')?.textContent ?? "", /fixture retained diagnostic/);
+    await click(form, "Retry");
+    assert.equal((domWindow.document.getElementById("browser.timeout_ms") as HappyInput).value, "6500");
     assert.match(form.querySelector('[role="status"]')?.textContent ?? "", /fixture retained diagnostic/);
     mode = "none";
     await edit("7000");
@@ -375,6 +380,13 @@ test("config saves and toggles retain warnings only for the relevant result", as
     assert.equal(form.querySelector('[role="status"]'), null);
     mode = "warning";
     await click(form, "disabled");
+    await edit("13000");
+    await click(banner, "Save all");
+    assert.match(banner.textContent ?? "", /fixture retained diagnostic/);
+    assert.equal(form.querySelector('[role="status"]'), null);
+    await click(form, "enabled");
+    assert.equal(banner.textContent, "");
+    assert.match(form.querySelector('[role="status"]')?.textContent ?? "", /fixture retained diagnostic/);
     await click(form, "Dismiss warnings");
     assert.equal(form.querySelector('[role="status"]'), null);
 
