@@ -677,6 +677,24 @@ async fn classify_gateway_bind_outcome(
     }
 }
 
+async fn keep_goal_admission_closed_before_policy_cutover(
+    restart: &zeroclaw_goal::GoalExecutionRestartCoordinator,
+) {
+    if restart.quiesce_for_restart().await.is_err() {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+            "Goal restart settlement did not finish; execution admission remains closed"
+        );
+    }
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+        "Goal Start and Resume are unavailable until production policy reconciliation is installed"
+    );
+}
+
 pub async fn run(
     mut config: Config,
     host: String,
@@ -937,12 +955,9 @@ pub async fn run_with_authority(
     // Respawn the reaper for THIS run iteration against the INSTALLED handle, so its
     // boot_id matches what producers stamp via `control_plane()`.
     if let Some(control_plane) = crate::control_plane::control_plane() {
-        // A control-plane handle survives in-process reload. Reopen the
-        // process-local Goal admission gate only after the prior generation
-        // has fully returned from its shutdown path.
-        control_plane
-            .goal_execution_restart()
-            .reopen_for_generation()
+        // Do not allow production Goal execution before policy cutover and
+        // startup reconciliation are installed.
+        keep_goal_admission_closed_before_policy_cutover(&control_plane.goal_execution_restart())
             .await;
         let _ = crate::control_plane::spawn_control_plane_reaper(
             crate::control_plane::reaper::DEFAULT_MAX_RUNTIME_SECS,
@@ -3268,6 +3283,10 @@ fn has_supervised_channels(config: &Config) -> bool {
 
 // run_mqtt_sop_listener has been moved to zeroclaw-channels::orchestrator::mqtt.
 // The daemon now receives it as a starter via DaemonRegistry::register_mqtt.
+
+#[cfg(test)]
+#[path = "../../tests/support/goal_production_admission_fence.rs"]
+mod goal_production_admission_fence;
 
 #[cfg(test)]
 mod tests {
