@@ -5283,6 +5283,7 @@ mod supervisor_error_contract {
 
     struct Fixture {
         config: Config,
+        live: LiveConfig,
         source: GoalHostSettingsSource,
         store: Arc<SqliteTaskStore>,
         driver: Arc<HeldDriver>,
@@ -5417,6 +5418,7 @@ mod supervisor_error_contract {
                     .unwrap();
             Self {
                 config,
+                live,
                 source,
                 store,
                 driver,
@@ -5673,6 +5675,7 @@ mod supervisor_error_contract {
         transition_status: TaskStatus,
         final_status: TaskStatus,
         revoked: bool,
+        disabled: bool,
     ) {
         let mut fixture = Fixture::new_with_registry(
             HeldTurn::Parent,
@@ -5733,12 +5736,20 @@ mod supervisor_error_contract {
             &GoalResponse::TransitionPending(action)
         );
         fixture.driver.deny_bind.store(revoked, Ordering::SeqCst);
+        if disabled {
+            let mut config = fixture.live.snapshot();
+            config.goal.enabled = false;
+            fixture
+                .live
+                .publish(fixture.live.next_revision().unwrap(), config)
+                .unwrap();
+        }
         let response = fixture
             .supervisor
             .launch_after_response(&fixture.source, &mut submission)
             .await
             .unwrap();
-        if revoked {
+        if revoked || disabled {
             assert!(response.is_none(), "revoked session received {response:?}");
             assert_eq!(fixture.task().await.status, final_status);
             assert!(fixture.goal().await.pending_call_id.is_none());
@@ -5775,6 +5786,7 @@ mod supervisor_error_contract {
             TaskStatus::Paused,
             TaskStatus::Failed,
             false,
+            false,
         )
         .await;
     }
@@ -5786,6 +5798,7 @@ mod supervisor_error_contract {
             zeroclaw_goal::GoalPendingAction::Cancel,
             TaskStatus::Cancelled,
             TaskStatus::Cancelled,
+            false,
             false,
         )
         .await;
@@ -5799,8 +5812,37 @@ mod supervisor_error_contract {
             TaskStatus::Cancelled,
             TaskStatus::Cancelled,
             true,
+            false,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_disabled_mode_hides_final_lifecycle_receipts() {
+        for (command, action, transition, final_status) in [
+            (
+                GoalCommand::Pause { immediate: true },
+                zeroclaw_goal::GoalPendingAction::Pause,
+                TaskStatus::Paused,
+                TaskStatus::Failed,
+            ),
+            (
+                GoalCommand::Cancel,
+                zeroclaw_goal::GoalPendingAction::Cancel,
+                TaskStatus::Cancelled,
+                TaskStatus::Cancelled,
+            ),
+        ] {
+            assert_lifecycle_receipt_survives_projection_race(
+                command,
+                action,
+                transition,
+                final_status,
+                false,
+                true,
+            )
+            .await;
+        }
     }
 
     async fn drain_fixture_provider_failure(fixture: &Fixture, scope: &GoalExecutionScope) {

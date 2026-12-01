@@ -913,6 +913,10 @@ impl GoalExecutionSupervisor {
                     {
                         return Ok(None);
                     }
+                    let config = source.snapshot();
+                    if !source.settings(&config)?.enabled() {
+                        return Ok(None);
+                    }
                     return self
                         .lifecycle_receipt_response(&submission.ingress, &receipt, &predecessor)
                         .await;
