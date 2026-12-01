@@ -95,6 +95,7 @@ struct Driver {
     window: Window,
     control: Control,
     refusal: Refusal,
+    paired_tool: bool,
 }
 
 struct Lease {
@@ -104,6 +105,7 @@ struct Lease {
     window: Window,
     control: Control,
     refusal: Refusal,
+    paired_tool: bool,
 }
 
 #[async_trait]
@@ -132,6 +134,7 @@ impl GoalSessionDriver for Driver {
             window: self.window,
             control: self.control,
             refusal: self.refusal,
+            paired_tool: self.paired_tool,
         }))
     }
 }
@@ -252,6 +255,12 @@ impl GoalSessionExecutionLease for Lease {
         self.observation.parents.fetch_add(1, Ordering::SeqCst);
         self.settle_operation().await?;
         if self.window == Window::Parent && turn.kind != GoalParentTurnKind::Resume {
+            if self.paired_tool {
+                zeroclaw_goal::tool_pairing::admit_goal_tool_batch(1)
+                    .await?
+                    .expect("Goal parent has a tool-pairing scope")
+                    .settle()?;
+            }
             self.refuse_after_control(scope).await?;
         }
         GoalParentTurnResult::from_completed_agent_turn(
@@ -336,6 +345,16 @@ impl GoalSessionExecutionLease for Lease {
 }
 
 async fn run_case(key: GoalSessionKey, window: Window, control: Control, refusal: Refusal) {
+    run_case_with_paired_tool(key, window, control, refusal, false).await;
+}
+
+async fn run_case_with_paired_tool(
+    key: GoalSessionKey,
+    window: Window,
+    control: Control,
+    refusal: Refusal,
+    paired_tool: bool,
+) {
     static LOG_INIT: Once = Once::new();
     LOG_INIT.call_once(|| {
         zeroclaw_log::try_install_capture_subscriber();
@@ -376,6 +395,7 @@ async fn run_case(key: GoalSessionKey, window: Window, control: Control, refusal
         window,
         control,
         refusal,
+        paired_tool,
     });
     let ingress = GoalIngressContext::trusted(
         key.clone(),
@@ -642,6 +662,9 @@ async fn run_case(key: GoalSessionKey, window: Window, control: Control, refusal
         operations
     );
     assert!(goal.pending_call_id.is_none() && goal.pending_call_epoch.is_none());
+    if paired_tool {
+        assert!(goal.pending_tool_batch_id.is_none() && goal.pending_tool_epoch.is_none());
+    }
     assert_eq!(
         goal.accounting_state,
         match refusal {
@@ -849,6 +872,42 @@ macro_rules! case {
         }
     };
 }
+
+macro_rules! paired_case {
+    ($matrix:ident, $zerocode:ident, $control:ident) => {
+        #[tokio::test]
+        async fn $matrix() {
+            run_case_with_paired_tool(
+                GoalSessionKey::matrix("matrix_fixture_refusal").unwrap(),
+                Window::Parent,
+                Control::$control,
+                Refusal::Fenced,
+                true,
+            )
+            .await;
+        }
+        #[tokio::test]
+        async fn $zerocode() {
+            run_case_with_paired_tool(
+                GoalSessionKey::zero_code("fixture-refusal").unwrap(),
+                Window::Parent,
+                Control::$control,
+                Refusal::Fenced,
+                true,
+            )
+            .await;
+        }
+    };
+}
+
+paired_case!(paired_parent_pause, zerocode_paired_parent_pause, Pause);
+paired_case!(paired_parent_resume, zerocode_paired_parent_resume, Resume);
+paired_case!(
+    paired_parent_external_cancellation,
+    zerocode_paired_parent_external_cancellation,
+    ExternalCancellation
+);
+paired_case!(paired_parent_budget, zerocode_paired_parent_budget, Budget);
 
 case!(
     clean_parent_pause,

@@ -160,17 +160,12 @@ impl GoalSessionExecutionLease for PairingLease {
 
     async fn publish_goal_core_error(&mut self, error: &anyhow::Error) -> anyhow::Result<()> {
         assert_eq!(self.acquisition, self.expected_error_lease);
-        if self.parent_fails {
-            assert!(error.downcast_ref::<OriginalTransitionFailure>().is_some());
-            assert!(error.downcast_ref::<OriginalSettlementFailure>().is_none());
-        } else {
-            assert!(error.downcast_ref::<OriginalSettlementFailure>().is_some());
-            assert!(error.downcast_ref::<OriginalTransitionFailure>().is_none());
-            assert_eq!(
-                error.to_string(),
-                "settle Goal tool batch after parent-turn pairing"
-            );
-        }
+        assert!(error.downcast_ref::<OriginalSettlementFailure>().is_some());
+        assert!(error.downcast_ref::<OriginalTransitionFailure>().is_none());
+        assert_eq!(
+            error.to_string(),
+            "settle Goal tool batch after parent-turn pairing"
+        );
         self.events.lock().unwrap().push("original_error");
         Ok(())
     }
@@ -376,9 +371,6 @@ async fn assert_pairing_failure_path(
     let pairing_error = match batch_exit {
         BatchExit::HeldOpen => "Goal parent turn returned with an unfinished tool batch",
         BatchExit::Abandoned => "Goal parent turn returned with an unpaired tool batch",
-        BatchExit::Paired if parent_fails => {
-            "Goal parent turn failed before returning its paired working transcript"
-        }
         BatchExit::Paired => {
             "settle Goal tool batch after parent-turn pairing: distinctive original Goal settlement failure"
         }
@@ -432,10 +424,7 @@ async fn assert_pairing_failure_path(
         assert_eq!(fault.fault_counts().0, 0);
         assert_eq!(
             (fault.fault_counts().1, fault.fault_counts().2),
-            (
-                usize::from(!parent_fails),
-                usize::from(fail_transition == Some(true))
-            )
+            (1, usize::from(fail_transition == Some(true)))
         );
     }
     let expected_events = if path == ExecutionPath::PublicRun {
@@ -444,9 +433,9 @@ async fn assert_pairing_failure_path(
         } else {
             vec![]
         }
-    } else if fault.is_some() && parent_fails && fail_transition == Some(true) {
+    } else if fault.is_some() && parent_fails {
         vec!["host_error", "original_error", "failure_notice"]
-    } else if fault.is_some() && !parent_fails {
+    } else if fault.is_some() {
         vec!["original_error", "failure_notice"]
     } else if parent_fails {
         vec!["host_error", "failure_notice"]

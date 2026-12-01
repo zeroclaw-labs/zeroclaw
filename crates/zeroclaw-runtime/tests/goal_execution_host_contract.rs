@@ -1232,6 +1232,7 @@ original_error_zerocode_case!(original_zerocode_fence_lost_error, ParentFencedPe
 #[derive(Clone, Copy)]
 enum OrdinaryLimitRefusalPoint {
     Parent,
+    ParentAfterPairedTool,
     Verifier,
     NonBudgetParent,
 }
@@ -1291,6 +1292,14 @@ impl GoalSessionExecutionLease for OrdinaryLimitLease {
     ) -> anyhow::Result<GoalParentTurnResult> {
         let call = self.parent_calls.fetch_add(1, Ordering::SeqCst);
         match self.point {
+            OrdinaryLimitRefusalPoint::ParentAfterPairedTool if call == 0 => {
+                let batch = zeroclaw_goal::tool_pairing::admit_goal_tool_batch(1)
+                    .await?
+                    .expect("Goal parent has a tool-pairing scope");
+                batch.settle()?;
+                self.core_errors.fetch_add(1, Ordering::SeqCst);
+                Err(self.refusal(TurnStopCode::BudgetExhausted))
+            }
             OrdinaryLimitRefusalPoint::Parent if call == 0 => {
                 self.core_errors.fetch_add(1, Ordering::SeqCst);
                 Err(self.refusal(TurnStopCode::BudgetExhausted))
@@ -1523,7 +1532,10 @@ async fn assert_ordinary_limit_refusal_pauses_resumably(point: OrdinaryLimitRefu
     assert_eq!(driver.parent_calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         driver.verifier_calls.load(Ordering::SeqCst),
-        if matches!(point, OrdinaryLimitRefusalPoint::Parent) {
+        if matches!(
+            point,
+            OrdinaryLimitRefusalPoint::Parent | OrdinaryLimitRefusalPoint::ParentAfterPairedTool
+        ) {
             1
         } else {
             2
@@ -1535,6 +1547,14 @@ async fn assert_ordinary_limit_refusal_pauses_resumably(point: OrdinaryLimitRefu
 #[tokio::test]
 async fn ordinary_cost_limit_refusal_of_the_parent_pauses_the_goal_resumably() {
     assert_ordinary_limit_refusal_pauses_resumably(OrdinaryLimitRefusalPoint::Parent).await;
+}
+
+#[tokio::test]
+async fn ordinary_cost_limit_after_a_paired_tool_round_pauses_resumably() {
+    assert_ordinary_limit_refusal_pauses_resumably(
+        OrdinaryLimitRefusalPoint::ParentAfterPairedTool,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -12076,7 +12096,7 @@ async fn verifier_continue_preserves_the_process_local_parent_transcript() {
     );
 }
 
-async fn assert_parent_error_preserves_unreturned_tool_effects(settle_batch: bool) {
+async fn assert_parent_error_after_tool_batch(settle_batch: bool) {
     let store = Arc::new(SqliteTaskStore::new_in_memory().unwrap());
     let runtime = GoalRuntime::new(store.clone() as Arc<dyn GoalTaskRegistry>);
     let settings = GoalHostSettingsSource::new(
@@ -12136,10 +12156,11 @@ async fn assert_parent_error_preserves_unreturned_tool_effects(settle_batch: boo
         details.contains("synthetic provider failure: quota exhausted"),
         "the original parent/core error must remain in the surfaced chain: {details}"
     );
-    assert!(
-        details.contains("tool pairing"),
-        "the unsafe pairing failure must remain diagnosable: {details}"
-    );
+    if settle_batch {
+        assert!(!details.contains("tool pairing"), "{details}");
+    } else {
+        assert!(details.contains("tool pairing"), "{details}");
+    }
 
     let task = store
         .current_goal_for_session(&session_id)
@@ -12153,18 +12174,22 @@ async fn assert_parent_error_preserves_unreturned_tool_effects(settle_batch: boo
             .await
             .unwrap()
             .as_deref(),
-        Some("goal_tool_pairing_incomplete")
+        Some(if settle_batch {
+            "parent_operation_failed"
+        } else {
+            "goal_tool_pairing_incomplete"
+        })
     );
 }
 
 #[tokio::test]
 async fn parent_core_error_remains_visible_when_tool_pairing_also_fails() {
-    assert_parent_error_preserves_unreturned_tool_effects(false).await;
+    assert_parent_error_after_tool_batch(false).await;
 }
 
 #[tokio::test]
-async fn failed_parent_with_paired_tool_round_fails_instead_of_resuming() {
-    assert_parent_error_preserves_unreturned_tool_effects(true).await;
+async fn failed_parent_after_paired_tool_round_keeps_parent_failure_reason() {
+    assert_parent_error_after_tool_batch(true).await;
 }
 
 #[tokio::test]
