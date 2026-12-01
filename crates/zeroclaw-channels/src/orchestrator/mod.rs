@@ -12305,6 +12305,11 @@ fn render_goal_projection(projection: &zeroclaw_goal::GoalStatusProjection) -> S
                 ("usage_note", &usage_note),
             ],
         ));
+    } else {
+        message.push('\n');
+        message.push_str(&channel_runtime_cli_string(
+            "goal-mode-usage-totals-unavailable",
+        ));
     }
     message
 }
@@ -12364,6 +12369,9 @@ mod goal_response_render_tests {
         assert!(token_offset < incomplete_offset);
         assert!(rendered.contains("USD 12.345600"));
         assert!(rendered.contains("cost may be incomplete"));
+        assert!(
+            rendered.contains("USD 12.345600 · usage may be incomplete · cost may be incomplete.")
+        );
         assert!(rendered.contains("token limit: 12,000"));
     }
 
@@ -12394,6 +12402,7 @@ mod goal_response_render_tests {
                 render_goal_response(&response).contains(&format!("Status: {icon} {label}")),
                 "{status:?} must use {icon}"
             );
+            assert!(render_goal_response(&response).contains("Accounting totals: unavailable."));
         }
     }
 
