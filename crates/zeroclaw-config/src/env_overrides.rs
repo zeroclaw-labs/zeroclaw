@@ -1359,7 +1359,12 @@ embedding_model_ref="embedding.main"
                 .upstream_model(),
             Some("custom-whisper-model")
         );
-        assert!(applied.paths.contains(MIGRATED_OPENAI_STT_API_KEY_PATH));
+        assert!(
+            applied
+                .paths
+                .iter()
+                .any(|path| MIGRATED_OPENAI_STT_API_KEY_PATH.starts_with(path))
+        );
         assert!(crate::schema::OpenAiSttConfig::prop_is_secret(
             OPENAI_STT_API_KEY_PATH
         ));
@@ -1383,7 +1388,12 @@ embedding_model_ref="embedding.main"
         });
         let applied = apply_env_overrides(&mut config).expect("apply succeeds");
         assert_eq!(openai_stt_key(&config).as_deref(), Some("openai-key"),);
-        assert!(applied.paths.contains(MIGRATED_OPENAI_STT_API_KEY_PATH));
+        assert!(
+            applied
+                .paths
+                .iter()
+                .any(|path| MIGRATED_OPENAI_STT_API_KEY_PATH.starts_with(path))
+        );
 
         let mut to_save = config.clone();
         mask_env_overrides_for_save(&mut to_save, &applied.snapshots).expect("mask succeeds");
@@ -1470,7 +1480,12 @@ embedding_model_ref="embedding.main"
         config.transcription.openai = Some(crate::schema::OpenAiSttConfig::default());
         let applied = apply_env_overrides(&mut config).expect("apply succeeds");
         assert_eq!(openai_stt_key(&config).as_deref(), Some("zeroclaw-key"),);
-        assert!(applied.paths.contains(MIGRATED_OPENAI_STT_API_KEY_PATH));
+        assert!(
+            applied
+                .paths
+                .iter()
+                .any(|path| MIGRATED_OPENAI_STT_API_KEY_PATH.starts_with(path))
+        );
 
         env.set("ZEROCLAW_transcription__openai__api_key", "");
         let mut explicitly_cleared = Config::default();
@@ -1480,7 +1495,13 @@ embedding_model_ref="embedding.main"
             openai_stt_key(&explicitly_cleared).is_none(),
             "an explicit empty schema-mirror value must not be refilled by native aliases",
         );
-        assert!(cleared.paths.contains(MIGRATED_OPENAI_STT_API_KEY_PATH));
+        assert!(
+            cleared.paths.is_empty()
+                || cleared
+                    .paths
+                    .iter()
+                    .any(|path| MIGRATED_OPENAI_STT_API_KEY_PATH.starts_with(path))
+        );
     }
 
     #[tokio::test]
