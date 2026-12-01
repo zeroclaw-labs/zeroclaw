@@ -90,7 +90,7 @@ enum TerminalOutcome {
         final_context_limits: Option<ResolvedContextLimits>,
         fallback_limits: Option<ResolvedContextLimits>,
         safeguard_fallback: Option<SafeguardFallbackNotice>,
-        consolidation_target: Option<ConsolidationTarget>,
+        consolidation_target: Option<Box<ConsolidationTarget>>,
     },
     Cancelled {
         persist_error: Option<String>,
@@ -2424,13 +2424,13 @@ impl AcpServer {
                     });
                     let consolidation_target = session.consolidation_memory.as_ref().and_then(|memory| {
                         let config = session.agent.admitted_model_config()?;
-                        Some(ConsolidationTarget {
+                        Some(Box::new(ConsolidationTarget {
                             memory: Arc::clone(memory),
                             config,
                             agent_alias: turn_alias.clone(),
                             model_ref: session.agent.selected_model_provider_ref(),
                             model: live_model,
-                        })
+                        }))
                     });
                     TerminalOutcome::Success {
                         response: success.response,
@@ -2739,7 +2739,7 @@ impl AcpServer {
             agent_alias,
             model_ref: consolidation_provider_ref,
             model: consolidation_model,
-        }) = consolidation_target {
+        }) = consolidation_target.map(|target| *target) {
             let memory_config = consolidation_config.memory.clone();
             let assistant_resp = result_text.clone();
             zeroclaw_spawn::spawn!(async move {
@@ -11792,7 +11792,7 @@ options = { extract_text_tool_calls = true }
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = make_test_config(dir.path());
         cfg.agents.get_mut("test-agent").unwrap().channels = vec!["webhook.sales".into()];
-        let mut other = dispatchable_test_agent("anthropic.default");
+        let mut other = dispatchable_test_agent("chat.test");
         other.channels = vec!["webhook.support".into()];
         cfg.agents.insert("other".into(), other);
         for alias in ["sales", "support"] {

@@ -1885,10 +1885,13 @@ mod tests {
 
             assert_eq!(
                 config
-                    .transcription
-                    .openai
-                    .as_ref()
-                    .and_then(|openai| openai.api_key.as_deref()),
+                    .provider_registry()
+                    .unwrap()
+                    .resolve_asr(&"asr.openai".into())
+                    .unwrap()
+                    .selection
+                    .connection
+                    .api_key(),
                 Some("transcription-manager-fixture"),
             );
             let manager = TranscriptionManager::from_config_for_agent(&config, None)

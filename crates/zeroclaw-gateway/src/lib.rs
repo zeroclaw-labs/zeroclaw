@@ -11411,19 +11411,32 @@ data: [DONE]\n\n";
             peer.workspace.path = Some(tmp.path().join("peer-workspace"));
             peer.model_provider = "custom.peer".into();
             config.agents.insert("peer".to_string(), peer);
-            let mut peer_provider_config = config
+            let mut peer_model = config
                 .providers
                 .models
-                .custom
-                .get("fixture")
-                .expect("fixture provider")
+                .canonical_model(&"custom.fixture".into())
+                .expect("fixture model")
                 .clone();
-            peer_provider_config.base.uri = Some(peer_provider.base_url());
+            let mut peer_connection = config.providers.connections[peer_model.provider()].clone();
+            let zeroclaw_config::provider_registry::ProviderConnection::Custom(connection) =
+                &mut peer_connection
+            else {
+                panic!("custom fixture connection");
+            };
+            connection.uri = Some(peer_provider.base_url());
+            let zeroclaw_config::provider_registry::ModelDefinition::Chat(model) = &mut peer_model
+            else {
+                panic!("chat fixture model");
+            };
+            model.provider = "peer.fixture".into();
+            config
+                .providers
+                .connections
+                .insert("peer.fixture".into(), peer_connection);
             config
                 .providers
                 .models
-                .custom
-                .insert("peer".to_string(), peer_provider_config);
+                .insert_canonical_model("custom.peer".into(), peer_model);
             config.peer_groups.insert(
                 "mesh".to_string(),
                 PeerGroupConfig {

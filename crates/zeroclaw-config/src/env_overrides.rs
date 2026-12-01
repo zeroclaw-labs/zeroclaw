@@ -8,6 +8,8 @@ use std::sync::LazyLock;
 const PREFIX: &str = "ZEROCLAW_";
 const SEP: &str = "__";
 const OPENAI_STT_API_KEY_PATH: &str = "transcription.openai.api_key";
+const MIGRATED_OPENAI_STT_API_KEY_PATH: &str =
+    "/providers/connections/legacy.asr.section.openai/auth/api_key";
 
 /// `[todotracker]` was a daemon schema section in v0.8.3 only; TodoWrite
 /// display config now lives in ZeroCode's `zerocode-config.toml`. Removing the
@@ -237,7 +239,7 @@ pub fn apply_env_overrides(config: &mut Config) -> Result<AppliedOverrides> {
     // The legacy section has already been projected when loading a V4 file.
     // Keep the native aliases bound to that migrated connection only; an
     // unrelated OpenAI connection must never opt into ASR from ambient keys.
-    let migrated_openai = "/providers/connections/legacy.asr.section.openai/auth/api_key";
+    let migrated_openai = MIGRATED_OPENAI_STT_API_KEY_PATH;
     if let Some(connection) = config
         .providers
         .connections
@@ -294,6 +296,17 @@ pub fn apply_env_overrides(config: &mut Config) -> Result<AppliedOverrides> {
 /// `__`-delimited alias token (which may contain single `_` per the alias
 /// validator); everything else resolves via `prop_fields()` lookup.
 fn resolve_path(tail: &str, config: &mut Config) -> Result<String> {
+    // Preserve the released schema-mirror credential override after its V4
+    // section has moved into a canonical connection. In particular, an
+    // explicit empty value must suppress the native environment aliases.
+    if tail == "transcription__openai__api_key"
+        && config
+            .providers
+            .connections
+            .contains_key("legacy.asr.section.openai")
+    {
+        return Ok(MIGRATED_OPENAI_STT_API_KEY_PATH.into());
+    }
     if let Some(path) = crate::provider_registry::env_input::path(config, tail) {
         return Ok(path);
     }
@@ -1262,6 +1275,17 @@ embedding_model_ref="embedding.main"
         );
     }
 
+    fn openai_stt_key(config: &Config) -> Option<String> {
+        let registry = config.provider_registry().expect("canonical registry");
+        registry
+            .resolve_asr(&"asr.openai".into())
+            .expect("migrated ASR model")
+            .selection
+            .connection
+            .api_key()
+            .map(str::to_owned)
+    }
+
     #[tokio::test]
     async fn openai_stt_environment_does_not_enable_an_absent_provider() {
         let _guard = super::env_test_lock().await;
@@ -1304,15 +1328,15 @@ embedding_model_ref="embedding.main"
         });
         let configured_overrides = apply_env_overrides(&mut configured).expect("apply succeeds");
         assert_eq!(
-            configured
-                .transcription
-                .openai
-                .as_ref()
-                .and_then(|openai| openai.api_key.as_deref()),
+            openai_stt_key(&configured).as_deref(),
             Some("configured-key"),
             "an explicit config credential must beat ecosystem env vars",
         );
-        assert!(!configured_overrides.paths.contains(OPENAI_STT_API_KEY_PATH),);
+        assert!(
+            !configured_overrides
+                .paths
+                .contains(MIGRATED_OPENAI_STT_API_KEY_PATH)
+        );
 
         let mut existing_table = Config::default();
         existing_table.transcription.openai = Some(crate::schema::OpenAiSttConfig {
@@ -1320,14 +1344,22 @@ embedding_model_ref="embedding.main"
             model: "custom-whisper-model".to_string(),
         });
         let applied = apply_env_overrides(&mut existing_table).expect("apply succeeds");
-        let openai = existing_table
-            .transcription
-            .openai
-            .as_ref()
-            .expect("existing table stays present");
-        assert_eq!(openai.api_key.as_deref(), Some("transcription-key"));
-        assert_eq!(openai.model, "custom-whisper-model");
-        assert!(applied.paths.contains(OPENAI_STT_API_KEY_PATH));
+        assert_eq!(
+            openai_stt_key(&existing_table).as_deref(),
+            Some("transcription-key")
+        );
+        assert_eq!(
+            existing_table
+                .provider_registry()
+                .unwrap()
+                .resolve_asr(&"asr.openai".into())
+                .unwrap()
+                .selection
+                .model
+                .upstream_model(),
+            Some("custom-whisper-model")
+        );
+        assert!(applied.paths.contains(MIGRATED_OPENAI_STT_API_KEY_PATH));
         assert!(crate::schema::OpenAiSttConfig::prop_is_secret(
             OPENAI_STT_API_KEY_PATH
         ));
@@ -1350,25 +1382,14 @@ embedding_model_ref="embedding.main"
             model: "whisper-1".to_string(),
         });
         let applied = apply_env_overrides(&mut config).expect("apply succeeds");
-        assert_eq!(
-            config
-                .transcription
-                .openai
-                .as_ref()
-                .and_then(|openai| openai.api_key.as_deref()),
-            Some("openai-key"),
-        );
-        assert!(applied.paths.contains(OPENAI_STT_API_KEY_PATH));
+        assert_eq!(openai_stt_key(&config).as_deref(), Some("openai-key"),);
+        assert!(applied.paths.contains(MIGRATED_OPENAI_STT_API_KEY_PATH));
 
         let mut to_save = config.clone();
         mask_env_overrides_for_save(&mut to_save, &applied.snapshots).expect("mask succeeds");
         assert!(
-            to_save
-                .transcription
-                .openai
-                .as_ref()
-                .is_some_and(|openai| openai.api_key.is_none()),
-            "saving must restore the existing table's missing key",
+            openai_stt_key(&to_save).is_none(),
+            "saving must restore the migrated connection's missing key",
         );
         assert!(
             !toml::to_string(&to_save)
@@ -1448,29 +1469,59 @@ embedding_model_ref="embedding.main"
         let mut config = Config::default();
         config.transcription.openai = Some(crate::schema::OpenAiSttConfig::default());
         let applied = apply_env_overrides(&mut config).expect("apply succeeds");
-        assert_eq!(
-            config
-                .transcription
-                .openai
-                .as_ref()
-                .and_then(|openai| openai.api_key.as_deref()),
-            Some("zeroclaw-key"),
-        );
-        assert!(applied.paths.contains(OPENAI_STT_API_KEY_PATH));
+        assert_eq!(openai_stt_key(&config).as_deref(), Some("zeroclaw-key"),);
+        assert!(applied.paths.contains(MIGRATED_OPENAI_STT_API_KEY_PATH));
 
         env.set("ZEROCLAW_transcription__openai__api_key", "");
         let mut explicitly_cleared = Config::default();
         explicitly_cleared.transcription.openai = Some(crate::schema::OpenAiSttConfig::default());
         let cleared = apply_env_overrides(&mut explicitly_cleared).expect("apply succeeds");
         assert!(
-            explicitly_cleared
-                .transcription
-                .openai
-                .as_ref()
-                .and_then(|openai| openai.api_key.as_deref())
-                .is_none(),
+            openai_stt_key(&explicitly_cleared).is_none(),
             "an explicit empty schema-mirror value must not be refilled by native aliases",
         );
-        assert!(cleared.paths.contains(OPENAI_STT_API_KEY_PATH));
+        assert!(cleared.paths.contains(MIGRATED_OPENAI_STT_API_KEY_PATH));
+    }
+
+    #[tokio::test]
+    async fn migrated_openai_stt_schema_mirror_key_beats_native_bridge_including_clear() {
+        let _guard = super::env_test_lock().await;
+        let env = EnvSnapshot::clear(&[
+            "TRANSCRIPTION_API_KEY",
+            "OPENAI_API_KEY",
+            "ZEROCLAW_transcription__openai__api_key",
+        ]);
+        env.set("TRANSCRIPTION_API_KEY", "native-fixture");
+        let config = crate::migration::migrate_to_current(
+            "schema_version = 4\n[transcription.openai]\nmodel = 'whisper-1'\n",
+        )
+        .unwrap();
+        for (value, expected) in [("schema-fixture", Some("schema-fixture")), ("", None)] {
+            env.set("ZEROCLAW_transcription__openai__api_key", value);
+            let mut candidate = config.clone();
+            let applied = apply_env_overrides(&mut candidate).unwrap();
+            let registry = candidate.provider_registry().unwrap();
+            assert_eq!(
+                registry
+                    .resolve_asr(&"asr.openai".into())
+                    .unwrap()
+                    .selection
+                    .connection
+                    .api_key(),
+                expected
+            );
+            assert!(applied.paths.contains(MIGRATED_OPENAI_STT_API_KEY_PATH));
+            mask_env_overrides_for_save(&mut candidate, &applied.snapshots).unwrap();
+            let registry = candidate.provider_registry().unwrap();
+            assert!(
+                registry
+                    .resolve_asr(&"asr.openai".into())
+                    .unwrap()
+                    .selection
+                    .connection
+                    .api_key()
+                    .is_none()
+            );
+        }
     }
 }

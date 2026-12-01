@@ -443,6 +443,13 @@ fn asr_definition(
         connection["api"] = json!({"asr":api});
     }
     let mut model = json!({"capability":"asr", "provider":provider.as_str(), "options":{}});
+    // Released OpenAI-compatible ASR URIs are complete request endpoints,
+    // including private gateway paths, rather than API base URLs.
+    if matches!(family, "groq" | "openai")
+        && let Some(uri) = connection.get("uri")
+    {
+        model["api"] = json!({"endpoint": uri});
+    }
     if let Some(value) = raw.get("model").filter(|value| !value.is_null()) {
         model["model"] = value.clone();
     } else if family == "groq" {
