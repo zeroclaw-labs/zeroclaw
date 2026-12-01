@@ -904,6 +904,15 @@ impl GoalExecutionSupervisor {
                     .deliver()
                     .await;
                 if let Some(receipt) = submission.lifecycle_receipt.take() {
+                    let lease = match submission.driver.bind(&submission.ingress).await {
+                        Ok(lease) => lease,
+                        Err(_) => return Ok(None),
+                    };
+                    if submission.driver.session_key() != submission.ingress.session_key()
+                        || lease.binding().session_key() != submission.ingress.session_key()
+                    {
+                        return Ok(None);
+                    }
                     return self
                         .lifecycle_receipt_response(&submission.ingress, &receipt, &predecessor)
                         .await;
@@ -1356,11 +1365,61 @@ impl GoalExecutionSupervisor {
                     )
                     .await
                 {
-                    Ok(
-                        GoalTransitionResult::Applied
-                        | GoalTransitionResult::Stale
-                        | GoalTransitionResult::Missing,
-                    ) => {}
+                    Ok(GoalTransitionResult::Applied | GoalTransitionResult::Missing) => {}
+                    Ok(GoalTransitionResult::Stale) => {
+                        // The worker checkpoint is already closed above. A
+                        // stale transition may still mean an exhausted epoch
+                        // rather than a competing lifecycle winner.
+                        match self
+                            .engine
+                            .registry
+                            .current_goal_for_session(scope.session_id())
+                            .await
+                        {
+                            Ok(Some(latest))
+                                if latest.id == scope.task_id()
+                                    && latest.execution_epoch == scope.execution_epoch()
+                                    && latest.status == TaskStatus::Running =>
+                            {
+                                if latest.execution_epoch == i64::MAX {
+                                    match self
+                                        .engine
+                                        .registry
+                                        .finish_session_goal(
+                                            &latest.id,
+                                            scope.session_id(),
+                                            latest.execution_epoch,
+                                            TaskStatus::Failed,
+                                            Some("goal_epoch_exhausted".to_owned()),
+                                        )
+                                        .await
+                                    {
+                                        Ok(GoalTransitionResult::Applied) => {}
+                                        Ok(_) => {
+                                            error.get_or_insert_with(|| {
+                                                anyhow::anyhow!(
+                                                    "restart could not fence exhausted Goal epoch"
+                                                )
+                                            });
+                                        }
+                                        Err(candidate) => {
+                                            error.get_or_insert(candidate);
+                                        }
+                                    }
+                                } else {
+                                    error.get_or_insert_with(|| {
+                                        anyhow::anyhow!(
+                                            "restart could not fence running Goal epoch"
+                                        )
+                                    });
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(candidate) => {
+                                error.get_or_insert(candidate);
+                            }
+                        }
+                    }
                     Err(candidate) => {
                         error.get_or_insert(candidate);
                     }
