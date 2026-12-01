@@ -61565,7 +61565,7 @@ mod tests {
                 let data_dir = config.data_dir.clone();
                 let (mut dispatcher, sessions, backend, _acp) =
                     make_persistence_test_dispatcher(config, &data_dir);
-                dispatcher.set_tui_id_for_test(Some("policy-owner".into()));
+                dispatcher.register_tui_for_test("policy-owner");
                 let (outbound, frames) = tokio::sync::mpsc::channel(64);
                 dispatcher.rpc = Arc::new(RpcOutbound::new(outbound));
                 let (goal_provider, goal_entered, release_goal) = gated_provider();
