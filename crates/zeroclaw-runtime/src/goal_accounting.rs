@@ -4301,7 +4301,7 @@ pub(crate) mod tests {
             .admit(GoalOperationRequest::new("primary", "model"))
             .await
             .unwrap();
-        accountant
+        let error = accountant
             .settle(GoalOperationSettlement {
                 accounting_state: GoalAccountingState::Invalid,
                 issues: Vec::new(),
@@ -4313,7 +4313,14 @@ pub(crate) mod tests {
                 }],
             })
             .await
-            .unwrap();
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<GoalAccountingFailure>()
+                .unwrap()
+                .accounting_state(),
+            GoalAccountingState::Invalid
+        );
 
         let ledger = directory.path().join("state/costs.jsonl");
         std::fs::OpenOptions::new()
