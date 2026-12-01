@@ -327,7 +327,9 @@ pub trait GoalSessionDriver: Send + Sync {
     /// replacement must not become effective while a submitted Goal command
     /// still owns this lease. The guard remains held across durable controller
     /// I/O, so it must be async-safe and must not be a lock that a Goal
-    /// lifecycle path needs to acquire again.
+    /// lifecycle path needs to acquire again. Bind leases for the same session
+    /// must be mutually exclusive: Goal command admission and worker launch
+    /// use this serialization to order deferred controls against execution.
     async fn bind(&self, ingress: &GoalIngressContext) -> Result<GoalSessionLease>;
 
     /// Rebind an already admitted launch after its response. A surface with

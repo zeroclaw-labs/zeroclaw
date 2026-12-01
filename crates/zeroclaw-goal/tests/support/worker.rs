@@ -1168,6 +1168,525 @@ async fn running_worker_on(
     (driver, ingress, registry, supervisor)
 }
 
+async fn launch_gap_control(
+    command: GoalCommand,
+    kind: GoalQueuedControl,
+) -> (
+    Arc<WorkerDriver>,
+    GoalIngressContext,
+    Arc<Registry>,
+    Arc<GoalExecutionSupervisor>,
+    GoalHostSettingsSource,
+    GoalDeferredControl,
+    OwnedMutexGuard<()>,
+) {
+    let config = goal_config();
+    let live = LiveConfig::new(config.clone());
+    let settings_source = source(&live);
+    let (ordinary, ingress) = serialized_fixture();
+    let driver = Arc::new(WorkerDriver {
+        ordinary,
+        script: Arc::new(Script::default()),
+    });
+    let registry = Arc::new(Registry::default());
+    let supervisor = Arc::new(GoalExecutionSupervisor::new(Arc::new(
+        GoalRuntime::new(registry.clone()).execution_engine(Arc::new(NoPhysicalAttempts)),
+    )));
+    let mut started = supervisor
+        .submit(
+            &settings(&config),
+            ingress.clone(),
+            driver.clone(),
+            GoalCommand::Start {
+                budget: GoalBudgetSelection::Defaults,
+                objective: "bounded fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let ordinary = driver.ordinary.boundary.clone().lock_owned().await;
+    let admission = {
+        let supervisor = supervisor.clone();
+        let driver = driver.clone();
+        let ingress = ingress.clone();
+        let config = config.clone();
+        zeroclaw_spawn::spawn!(async move {
+            supervisor
+                .admit_control(&settings(&config), ingress, driver, command)
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while driver.ordinary.bind_starts.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let launch = {
+        let supervisor = supervisor.clone();
+        let settings_source = settings_source.clone();
+        zeroclaw_spawn::spawn!(async move {
+            supervisor
+                .launch_after_response(&settings_source, &mut started)
+                .await
+        })
+    };
+    let deferred = queued(admission.await.unwrap().unwrap(), kind);
+    launch.await.unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        driver.script.lease_entered.acquire(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .forget();
+    (
+        driver,
+        ingress,
+        registry,
+        supervisor,
+        settings_source,
+        deferred,
+        ordinary,
+    )
+}
+
+#[tokio::test]
+async fn launch_gap_budget_precedes_first_operation() {
+    let (driver, _, registry, supervisor, settings_source, deferred, ordinary) =
+        launch_gap_control(
+            GoalCommand::SetBudget(GoalBudgetSelection::Unlimited),
+            GoalQueuedControl::Budget,
+        )
+        .await;
+    drop(ordinary);
+    let ready = tokio::time::timeout(Duration::from_secs(1), deferred.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(driver.script.entered.available_permits(), 0);
+    let mut submission = ready
+        .commit(&settings(&goal_config()))
+        .await
+        .unwrap()
+        .release();
+    supervisor
+        .launch_after_response(&settings_source, &mut submission)
+        .await
+        .unwrap();
+    driver.script.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while registry.0.lock().unwrap().task.as_ref().unwrap().status != TaskStatus::Completed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        registry.0.lock().unwrap().transitions,
+        ["start", "budget", "finish"]
+    );
+    assert_eq!(driver.script.verified.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn dropped_launch_gap_control_releases_worker() {
+    let (driver, _, registry, _, _, deferred, ordinary) = launch_gap_control(
+        GoalCommand::Pause { immediate: false },
+        GoalQueuedControl::Pause,
+    )
+    .await;
+    drop(deferred);
+    drop(ordinary);
+    driver.script.release.add_permits(1);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while registry.0.lock().unwrap().task.as_ref().unwrap().status != TaskStatus::Completed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    wait_for_settlement(&registry).await;
+    assert!(matches!(
+        registry.0.lock().unwrap().intents[0].1,
+        IntentState::Settled(GoalControlIntentSettlement::Abandoned { .. })
+    ));
+    assert_eq!(driver.script.verified.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn immediate_controls_close_migrated_launch_gap_ticket() {
+    for command in [GoalCommand::Cancel, GoalCommand::Pause { immediate: true }] {
+        let (driver, ingress, registry, supervisor, settings_source, deferred, _ordinary) =
+            launch_gap_control(
+                GoalCommand::Pause { immediate: false },
+                GoalQueuedControl::Pause,
+            )
+            .await;
+        let GoalControlAdmission::Direct(mut submission) = tokio::time::timeout(
+            Duration::from_secs(1),
+            supervisor.admit_control(&settings(&goal_config()), ingress, driver.clone(), command),
+        )
+        .await
+        .unwrap()
+        .unwrap() else {
+            panic!("immediate control must not queue")
+        };
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            supervisor.launch_after_response(&settings_source, &mut submission),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), deferred.wait())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        wait_for_settlement(&registry).await;
+        assert!(matches!(
+            registry.0.lock().unwrap().intents[0].1,
+            IntentState::Settled(GoalControlIntentSettlement::Superseded { .. })
+        ));
+        assert_eq!(driver.script.entered.available_permits(), 0);
+    }
+}
+
+#[tokio::test]
+async fn restart_and_disposal_close_migrated_launch_gap_ticket() {
+    for restart in [true, false] {
+        let (driver, ingress, registry, supervisor, _, deferred, _ordinary) = launch_gap_control(
+            GoalCommand::Pause { immediate: false },
+            GoalQueuedControl::Pause,
+        )
+        .await;
+        if restart {
+            tokio::time::timeout(Duration::from_secs(1), supervisor.pause_for_restart())
+                .await
+                .unwrap()
+                .unwrap();
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                supervisor.dispose_session(&ingress.session_key().durable_id()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), deferred.wait())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        wait_for_settlement(&registry).await;
+        assert!(!matches!(
+            registry.0.lock().unwrap().intents[0].1,
+            IntentState::Settled(GoalControlIntentSettlement::Applied)
+        ));
+        assert_eq!(driver.script.entered.available_permits(), 0);
+    }
+}
+
+#[tokio::test]
+async fn parked_launch_gap_waiter_moves_to_worker_checkpoint() {
+    let config = goal_config();
+    let live = LiveConfig::new(config.clone());
+    let settings_source = source(&live);
+    let (ordinary, ingress) = serialized_fixture();
+    let driver = Arc::new(WorkerDriver {
+        ordinary,
+        script: Arc::new(Script::default()),
+    });
+    let registry = Arc::new(Registry::default());
+    let supervisor = Arc::new(GoalExecutionSupervisor::new(Arc::new(
+        GoalRuntime::new(registry.clone()).execution_engine(Arc::new(NoPhysicalAttempts)),
+    )));
+    let ordinary = driver.ordinary.boundary.clone().lock_owned().await;
+    let start = queued(
+        supervisor
+            .admit_control(
+                &settings(&config),
+                ingress.clone(),
+                driver.clone(),
+                GoalCommand::Start {
+                    budget: GoalBudgetSelection::Defaults,
+                    objective: "bounded fixture".into(),
+                },
+            )
+            .await
+            .unwrap(),
+        GoalQueuedControl::Start,
+    );
+    drop(ordinary);
+    let mut submission = start
+        .wait()
+        .await
+        .unwrap()
+        .commit(&settings(&config))
+        .await
+        .unwrap()
+        .release();
+    let ordinary = driver.ordinary.boundary.clone().lock_owned().await;
+    let pause = queued(
+        supervisor
+            .admit_control(
+                &settings(&config),
+                ingress,
+                driver.clone(),
+                GoalCommand::Pause { immediate: false },
+            )
+            .await
+            .unwrap(),
+        GoalQueuedControl::Pause,
+    );
+    let binds = driver.ordinary.bind_starts.load(Ordering::SeqCst);
+    let wait = zeroclaw_spawn::spawn!(async move { pause.wait().await });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while driver.ordinary.bind_starts.load(Ordering::SeqCst) == binds {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    supervisor
+        .launch_after_response(&settings_source, &mut submission)
+        .await
+        .unwrap();
+    drop(ordinary);
+    let ready = tokio::time::timeout(Duration::from_secs(1), wait)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(driver.script.entered.available_permits(), 0);
+    let mut paused = ready.commit(&settings(&config)).await.unwrap().release();
+    supervisor
+        .launch_after_response(&settings_source, &mut paused)
+        .await
+        .unwrap();
+    assert_eq!(registry.0.lock().unwrap().transitions, ["start", "pause"]);
+    assert_eq!(driver.script.verified.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn launch_gap_controls_keep_fifo_before_first_operation() {
+    let config = goal_config();
+    let live = LiveConfig::new(config.clone());
+    let settings_source = source(&live);
+    let (ordinary, ingress) = serialized_fixture();
+    let driver = Arc::new(WorkerDriver {
+        ordinary,
+        script: Arc::new(Script::default()),
+    });
+    let registry = Arc::new(Registry::default());
+    let supervisor = Arc::new(GoalExecutionSupervisor::new(Arc::new(
+        GoalRuntime::new(registry.clone()).execution_engine(Arc::new(NoPhysicalAttempts)),
+    )));
+    let ordinary = driver.ordinary.boundary.clone().lock_owned().await;
+    let start = queued(
+        supervisor
+            .admit_control(
+                &settings(&config),
+                ingress.clone(),
+                driver.clone(),
+                GoalCommand::Start {
+                    budget: GoalBudgetSelection::Defaults,
+                    objective: "bounded fixture".into(),
+                },
+            )
+            .await
+            .unwrap(),
+        GoalQueuedControl::Start,
+    );
+    drop(ordinary);
+    let mut submission = start
+        .wait()
+        .await
+        .unwrap()
+        .commit(&settings(&config))
+        .await
+        .unwrap()
+        .release();
+    let ordinary = driver.ordinary.boundary.clone().lock_owned().await;
+    let budget = queued(
+        supervisor
+            .admit_control(
+                &settings(&config),
+                ingress.clone(),
+                driver.clone(),
+                GoalCommand::SetBudget(GoalBudgetSelection::Unlimited),
+            )
+            .await
+            .unwrap(),
+        GoalQueuedControl::Budget,
+    );
+    let pause = queued(
+        supervisor
+            .admit_control(
+                &settings(&config),
+                ingress,
+                driver.clone(),
+                GoalCommand::Pause { immediate: false },
+            )
+            .await
+            .unwrap(),
+        GoalQueuedControl::Pause,
+    );
+    let second = zeroclaw_spawn::spawn!(async move { pause.wait().await });
+    supervisor
+        .launch_after_response(&settings_source, &mut submission)
+        .await
+        .unwrap();
+    drop(ordinary);
+    let first = tokio::time::timeout(Duration::from_secs(1), budget.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!second.is_finished());
+    assert_eq!(driver.script.entered.available_permits(), 0);
+    let mut applied = first.commit(&settings(&config)).await.unwrap().release();
+    supervisor
+        .launch_after_response(&settings_source, &mut applied)
+        .await
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(1), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(driver.script.entered.available_permits(), 0);
+    let mut paused = second.commit(&settings(&config)).await.unwrap().release();
+    supervisor
+        .launch_after_response(&settings_source, &mut paused)
+        .await
+        .unwrap();
+    assert_eq!(
+        registry.0.lock().unwrap().transitions,
+        ["start", "budget", "pause"]
+    );
+    assert_eq!(driver.script.verified.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn queued_pause_in_launch_gap_reaches_next_parent_boundary() {
+    let config = goal_config();
+    let live = LiveConfig::new(config.clone());
+    let settings_source = source(&live);
+    let (ordinary, ingress) = serialized_fixture();
+    let driver = Arc::new(WorkerDriver {
+        ordinary,
+        script: Arc::new(Script::default()),
+    });
+    let registry = Arc::new(Registry::default());
+    let supervisor = Arc::new(GoalExecutionSupervisor::new(Arc::new(
+        GoalRuntime::new(registry.clone()).execution_engine(Arc::new(NoPhysicalAttempts)),
+    )));
+    let mut started = supervisor
+        .submit(
+            &settings(&config),
+            ingress.clone(),
+            driver.clone(),
+            GoalCommand::Start {
+                budget: GoalBudgetSelection::Defaults,
+                objective: "bounded fixture".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let ordinary = driver.ordinary.boundary.clone().lock_owned().await;
+    let pause = {
+        let supervisor = supervisor.clone();
+        let driver = driver.clone();
+        let ingress = ingress.clone();
+        let config = config.clone();
+        zeroclaw_spawn::spawn!(async move {
+            supervisor
+                .admit_control(
+                    &settings(&config),
+                    ingress,
+                    driver,
+                    GoalCommand::Pause { immediate: false },
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while driver.ordinary.bind_starts.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let launch = {
+        let supervisor = supervisor.clone();
+        let settings_source = settings_source.clone();
+        zeroclaw_spawn::spawn!(async move {
+            supervisor
+                .launch_after_response(&settings_source, &mut started)
+                .await
+        })
+    };
+    let deferred = queued(pause.await.unwrap().unwrap(), GoalQueuedControl::Pause);
+    let wait = zeroclaw_spawn::spawn!(async move { deferred.wait().await });
+    launch.await.unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        driver.script.lease_entered.acquire(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .forget();
+    assert!(!wait.is_finished());
+    drop(ordinary);
+    let ready = tokio::time::timeout(Duration::from_secs(1), wait)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(driver.script.entered.available_permits(), 0);
+    assert_eq!(driver.script.published.load(Ordering::SeqCst), 0);
+    assert_eq!(driver.script.verified.load(Ordering::SeqCst), 0);
+    assert_eq!(registry.0.lock().unwrap().transitions, ["start"]);
+    assert!(driver.ordinary.boundary.clone().try_lock_owned().is_err());
+    let committed = tokio::time::timeout(Duration::from_secs(1), ready.commit(&settings(&config)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        committed.response(),
+        GoalResponse::TransitionPending(zeroclaw_goal::GoalPendingAction::Pause)
+    ));
+    let mut submission = committed.release();
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        supervisor.launch_after_response(&settings_source, &mut submission),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(result, Some(GoalResponse::Paused(_))));
+    {
+        let state = registry.0.lock().unwrap();
+        assert_eq!(state.task.as_ref().unwrap().status, TaskStatus::Paused);
+        assert_eq!(state.transitions, ["start", "pause"]);
+        assert!(matches!(
+            state.intents[0].1,
+            IntentState::Settled(GoalControlIntentSettlement::Applied)
+        ));
+    }
+    assert_eq!(driver.script.entered.available_permits(), 0);
+    assert_eq!(driver.script.published.load(Ordering::SeqCst), 0);
+    assert_eq!(driver.script.verified.load(Ordering::SeqCst), 0);
+    assert!(retire_without_waiting(&supervisor).await);
+}
+
 #[tokio::test]
 async fn restart_pause_write_failure_withdraws_the_lease_wait_without_failing_the_goal() {
     let (driver, _, registry, supervisor, held) = launched_worker_on(None, true).await;

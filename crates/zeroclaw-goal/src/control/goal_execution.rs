@@ -177,7 +177,7 @@ pub struct GoalExecutionSupervisor {
         Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<GoalFailurePublication>>>>>,
     restart_gate: Option<Arc<GoalExecutionRestartGate>>,
     /// Process-local cancellation only; task rows remain lifecycle authority.
-    pending_boundaries: Mutex<HashMap<String, Vec<GoalParentTurnCheckpoint>>>,
+    pending_boundaries: Mutex<HashMap<String, Vec<deferred_control::PendingBoundary>>>,
     custody_gate: GoalSupervisorCustodyGate,
 }
 
@@ -357,7 +357,16 @@ impl GoalExecutionRestartGate {
         if self.closed.load(Ordering::Acquire) {
             bail!("Goal execution is quiescing for daemon restart");
         }
-        let guard = Arc::clone(&self.barrier).read_owned().await;
+        // Never wait for the restart writer while a caller may hold a
+        // session lease needed by an earlier admission.
+        let guard = Arc::clone(&self.barrier).try_read_owned().map_err(|_| {
+            zeroclaw_log::record!(
+                DEBUG,
+                zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note),
+                "Goal admission refused while daemon restart is quiescing"
+            );
+            anyhow::Error::msg("Goal execution is quiescing for daemon restart")
+        })?;
         if self.closed.load(Ordering::Acquire) {
             drop(guard);
             bail!("Goal execution is quiescing for daemon restart");
@@ -712,7 +721,8 @@ impl GoalExecutionSupervisor {
     /// epoch remains supervisor-owned. Lifecycle callers must drain the old
     /// epoch first, preserving the durable epoch fence instead of relying on
     /// a best-effort detached task.
-    /// The caller must retain admission custody until worker registration.
+    /// The caller must retain admission custody and the bound session command
+    /// lease until worker registration, serializing it with control intake.
     /// Supply the host generation's canonical live-config source; settings
     /// are resolved by the worker immediately before execution acquisition.
     pub async fn launch(
@@ -740,6 +750,7 @@ impl GoalExecutionSupervisor {
         let engine = Arc::clone(&self.engine);
         let execution_epoch = scope.execution_epoch();
         let checkpoint = GoalParentTurnCheckpoint::new();
+        self.hand_off_pending_boundaries(&scope, &checkpoint).await;
         let worker_checkpoint = checkpoint.clone();
         let failure_publication = Arc::new(Mutex::new(GoalFailurePublication::default()));
         let worker_failure_publication = Arc::clone(&failure_publication);
@@ -1021,6 +1032,10 @@ impl GoalExecutionSupervisor {
                     if submission.driver.session_key() != submission.ingress.session_key()
                         || lease.binding().session_key() != submission.ingress.session_key()
                     {
+                        return Ok(None);
+                    }
+                    let config = source.snapshot();
+                    if !source.settings(&config)?.enabled() {
                         return Ok(None);
                     }
                     return self
@@ -1509,8 +1524,16 @@ impl GoalExecutionSupervisor {
                                         Ok(GoalTransitionResult::Applied) => {}
                                         Ok(_) => {
                                             error.get_or_insert_with(|| {
-                                                anyhow::anyhow!(
-                                                    "restart could not fence exhausted Goal epoch"
+                                                zeroclaw_log::record!(
+                                                    ERROR,
+                                                    zeroclaw_log::Event::new(
+                                                        module_path!(),
+                                                        zeroclaw_log::Action::Note
+                                                    ),
+                                                    "Restart could not fence exhausted Goal epoch"
+                                                );
+                                                anyhow::Error::msg(
+                                                    "restart could not fence exhausted Goal epoch",
                                                 )
                                             });
                                         }
@@ -1520,8 +1543,16 @@ impl GoalExecutionSupervisor {
                                     }
                                 } else {
                                     error.get_or_insert_with(|| {
-                                        anyhow::anyhow!(
-                                            "restart could not fence running Goal epoch"
+                                        zeroclaw_log::record!(
+                                            ERROR,
+                                            zeroclaw_log::Event::new(
+                                                module_path!(),
+                                                zeroclaw_log::Action::Note
+                                            ),
+                                            "Restart could not fence running Goal epoch"
+                                        );
+                                        anyhow::Error::msg(
+                                            "restart could not fence running Goal epoch",
                                         )
                                     });
                                 }
