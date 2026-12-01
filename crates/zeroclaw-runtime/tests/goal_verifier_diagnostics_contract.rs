@@ -13,11 +13,15 @@ use zeroclaw_api::{
     model_provider::{ChatMessage, TokenUsage},
     task::TaskStatus,
 };
-use zeroclaw_commands::goal::{GoalBudgetLimits, GoalBudgetSelection, GoalCommand};
-use zeroclaw_config::{cost::CostTracker, schema::CostConfig};
+use zeroclaw_commands::goal::{GoalBudgetSelection, GoalCommand};
+use zeroclaw_config::{
+    cost::CostTracker,
+    live::LiveConfig,
+    schema::{AliasedAgentConfig, Config, CostConfig, MatrixConfig},
+};
 use zeroclaw_goal::{
     GoalAccountingState, GoalExecutionNotice, GoalExecutionOutcome, GoalExecutionScope,
-    GoalExecutionSupervisor, GoalHostSettings, GoalIngressContext, GoalIngressPrincipal,
+    GoalExecutionSupervisor, GoalHostSettingsSource, GoalIngressContext, GoalIngressPrincipal,
     GoalOperationScope, GoalParentTurn, GoalParentTurnCheckpoint, GoalParentTurnResult,
     GoalRuntime, GoalSessionBinding, GoalSessionDriver, GoalSessionExecutionLease, GoalSessionKey,
     GoalSessionLease, GoalTaskRegistry, GoalVerifierAttribution, GoalVerifierResult,
@@ -25,6 +29,7 @@ use zeroclaw_goal::{
     accounting::{
         GOAL_OPERATION_ACCOUNTING, GoalOperationRequest, GoalOperationSettlement, GoalUsageEvent,
     },
+    control::GoalParentTurnInput,
 };
 use zeroclaw_runtime::{
     control_plane::SqliteTaskStore,
@@ -109,6 +114,7 @@ impl Lease {
                     },
                     priceable: true,
                 }],
+                issues: vec![],
             })
             .await?;
         self.script.settlements.fetch_add(1, Ordering::SeqCst);
@@ -121,7 +127,10 @@ impl GoalSessionExecutionLease for Lease {
     fn session_key(&self) -> &GoalSessionKey {
         &self.key
     }
-    fn canonical_history(&self) -> anyhow::Result<Vec<ChatMessage>> {
+    async fn canonical_history(
+        &mut self,
+        _: &GoalParentTurnInput,
+    ) -> anyhow::Result<Vec<ChatMessage>> {
         Ok(vec![])
     }
 
@@ -252,25 +261,39 @@ async fn run_case_with_guard(reason: String, verdict: Verdict, guarded: bool) ->
     let ingress = GoalIngressContext::trusted(
         key.clone(),
         "fixture-agent",
-        "fixture-origin",
+        "matrix:fixture:!room:example.invalid",
         GoalIngressPrincipal::Matrix {
             raw_mxid: "@fixture:example.invalid".into(),
         },
     )
     .unwrap();
-    let settings = GoalHostSettings::new(
-        true,
-        GoalBudgetLimits {
-            token_limit: Some(100),
-            cost_limit_usd: None,
+    let mut config = Config::default();
+    config.goal.enabled = true;
+    config.goal.default_token_limit = Some(100);
+    config.goal.default_cost_limit_usd = None;
+    config.goal.verifier.model_provider = "openai.fixture".into();
+    config.providers.models.ensure("openai", "fixture").unwrap();
+    config.agents.insert(
+        "fixture-agent".into(),
+        AliasedAgentConfig {
+            channels: vec!["matrix.fixture".into()],
+            ..Default::default()
         },
-        42,
-        "fixture-boot",
-    )
-    .unwrap();
+    );
+    config.channels.matrix.insert(
+        "fixture".into(),
+        MatrixConfig {
+            enabled: true,
+            homeserver: "https://matrix.example.invalid".into(),
+            ..Default::default()
+        },
+    );
+    let live = LiveConfig::new(config);
+    let settings_source = GoalHostSettingsSource::new(live.handle(), 42, "fixture-boot").unwrap();
+    let snapshot = settings_source.snapshot();
     let mut start = supervisor
         .submit(
-            settings.clone(),
+            &snapshot.settings(),
             ingress,
             driver,
             GoalCommand::Start {
@@ -288,7 +311,7 @@ async fn run_case_with_guard(reason: String, verdict: Verdict, guarded: bool) ->
     let scope =
         GoalExecutionScope::new(&original.id, key.durable_id(), original.execution_epoch).unwrap();
     supervisor
-        .launch_after_response(settings, &mut start)
+        .launch_after_response(&settings_source, &mut start)
         .await
         .unwrap();
     let outcome = timeout(Duration::from_secs(5), supervisor.drain(&scope))
