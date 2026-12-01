@@ -460,8 +460,13 @@ impl ActiveGoalFixture {
         let mut agent_config = AliasedAgentConfig {
             enabled: true,
             model_provider: "openai.goal-test".into(),
+            risk_profile: "goal-transport-fixture".into(),
             ..Default::default()
         };
+        config.risk_profiles.insert(
+            "goal-transport-fixture".into(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
         if matches!(script, FixtureScript::RoutingControl) {
             agent_config.risk_profile = "routing-control".into();
             config.risk_profiles.insert(
@@ -1089,6 +1094,7 @@ pub(crate) async fn assert_prefix_projection_failure(
     transport.send("session/goal", json!({"session_id":SESSION_ID,"command":format!("/goal start --unlimited {OBJECTIVE}")}), 10).await;
     let started = transport.receive().await;
     assert_eq!(started["id"], 10);
+    assert!(started["error"].is_null(), "{started}");
     let result: SessionGoalResult = serde_json::from_value(started["result"].clone()).unwrap();
     let GoalResponse::Started(projection) = result.response else {
         panic!("expected Goal start acknowledgement: {result:?}");

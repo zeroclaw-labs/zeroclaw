@@ -2199,7 +2199,7 @@ mod tests {
             .unwrap();
         let (_, started): (_, SessionGoalResult) = read_result(&mut reader).await;
         let GoalResponse::Started(started) = started.response else {
-            panic!("ordinary limit fixture must start a Goal");
+            panic!("ordinary limit fixture must start a Goal: {started:?}");
         };
         let expected_parent_requests = usize::from(case == OrdinaryCostLimitGoalCase::Verifier);
         let paused = fixture

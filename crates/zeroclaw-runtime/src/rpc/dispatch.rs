@@ -17946,6 +17946,19 @@ pub(crate) mod connection_test_support {
         config.cost.enabled = true;
         config.cost.daily_limit_usd = 1.0;
         config.cost.monthly_limit_usd = 100.0;
+        config.agents.insert(
+            "test-agent".into(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                enabled: true,
+                model_provider: "openai.parent".into(),
+                risk_profile: "ordinary-cost-fixture".into(),
+                ..Default::default()
+            },
+        );
+        config.risk_profiles.insert(
+            "ordinary-cost-fixture".into(),
+            zeroclaw_config::schema::RiskProfileConfig::default(),
+        );
         if remote {
             config.gateway.paired_tokens = vec!["zc_tok".to_owned()];
         }

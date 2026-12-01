@@ -867,14 +867,23 @@ async fn run_engine_switch_fixture(case: SwitchFixtureCase) {
             .iter()
             .filter(|call| call.kind == "tool_settle")
             .collect();
-        assert_eq!(admissions.len(), 1);
+        let expected_admissions = if budget || fence || forced { 1 } else { 2 };
+        assert_eq!(admissions.len(), expected_admissions, "{calls:?}");
         assert_eq!(settlements.len(), 1);
-        assert_eq!(admissions[0].batch_id, settlements[0].batch_id);
-        assert_eq!(admissions[0].batch_id, admissions[0].pending_tool_batch_id);
-        assert_eq!(admissions[0].batch_id, settlements[0].pending_tool_batch_id);
-        assert!(!admissions[0].parent_returned);
+        assert!(settlements[0].batch_id.is_some());
+        assert_eq!(
+            settlements[0].batch_id,
+            settlements[0].pending_tool_batch_id
+        );
+        // Each executable round must recheck the fence without replacing the
+        // parent turn's durable marker, including after a model switch.
+        for admission in &admissions {
+            assert_eq!(admission.batch_id, settlements[0].batch_id);
+            assert_eq!(admission.batch_id, admission.pending_tool_batch_id);
+            assert!(!admission.parent_returned);
+            assert!(admission.pending_call_id.is_none());
+        }
         assert!(settlements[0].parent_returned);
-        assert!(admissions[0].pending_call_id.is_none());
         assert_eq!(settlements[0].pending_call_id.is_some(), forced);
         assert!(extension.pending_call_id.is_none());
         assert!(extension.pending_tool_batch_id.is_none());

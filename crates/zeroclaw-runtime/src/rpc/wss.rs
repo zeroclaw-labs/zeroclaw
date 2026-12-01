@@ -2243,7 +2243,7 @@ mod accept_error_tests {
         assert!(frame["error"].is_null(), "{frame}");
         let started: SessionGoalResult = serde_json::from_value(frame["result"].clone()).unwrap();
         let GoalResponse::Started(started) = started.response else {
-            panic!("ordinary limit fixture must start a Goal");
+            panic!("ordinary limit fixture must start a Goal: {started:?}");
         };
         let paused = fixture
             .assert_paused(&started.task_id, started.execution_epoch, 0)

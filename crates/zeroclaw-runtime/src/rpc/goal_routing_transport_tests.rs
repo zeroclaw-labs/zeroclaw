@@ -44,6 +44,7 @@ pub(super) async fn assert_routing_control(
     assert_eq!(initialized["id"], 1);
     assert!(initialized["error"].is_null());
     let mut ordinary_history = Vec::new();
+    let mut ordinary_routing_refusal = None;
     for goal in [false, true] {
         let request_start = fixture.server.received_requests().await.unwrap().len();
         if goal {
@@ -128,8 +129,14 @@ pub(super) async fn assert_routing_control(
             result =
                 serde_json::from_str(content.strip_prefix("Error: ").unwrap_or(content)).unwrap();
         }
-        assert_eq!(result["status"], "ignored", "{result}");
+        assert_eq!(result["status"], "rejected", "{result}");
+        assert!(
+            result["reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty())
+        );
         if goal {
+            assert_eq!(Some(&result), ordinary_routing_refusal.as_ref());
             let data: Value = serde_json::from_str(
                 bodies[2]["messages"][1]["content"]
                     .as_str()
@@ -141,6 +148,7 @@ pub(super) async fn assert_routing_control(
             .unwrap();
             assert_eq!(data["candidate"], TEXT);
         } else {
+            ordinary_routing_refusal = Some(result);
             ordinary_history = fixture.backend.load(&format!("rpc_{SESSION_ID}"));
         }
     }
