@@ -199,7 +199,7 @@ impl Drop for GoalToolBatch {
 
 /// Clear a durable marker only after the complete isolated parent turn has
 /// returned its paired working transcript to the Goal executor.
-pub async fn finalize_goal_tool_pairing() -> Result<()> {
+pub async fn finalize_goal_tool_pairing(parent_returned: bool) -> Result<()> {
     let Some(pairing) = GOAL_TOOL_PAIRING.try_with(Clone::clone).ok() else {
         return Ok(());
     };
@@ -215,6 +215,10 @@ pub async fn finalize_goal_tool_pairing() -> Result<()> {
         ensure!(
             !active_batch.nested_pairing_failed,
             "Goal parent turn returned with an unpaired tool batch"
+        );
+        ensure!(
+            parent_returned,
+            "Goal parent turn failed before returning its paired working transcript"
         );
         ensure!(
             !active_batch.settling,
@@ -503,6 +507,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_parent_keeps_completed_batch_marker_but_allows_no_batch() {
+        let registry = Arc::new(SettlementRegistry::default());
+        let error = scope_goal_tool_pairing(registry.clone(), scope(), async {
+            admit_goal_tool_batch(1)
+                .await
+                .unwrap()
+                .unwrap()
+                .settle()
+                .unwrap();
+            finalize_goal_tool_pairing(false).await.unwrap_err()
+        })
+        .await;
+        assert_eq!(
+            error.to_string(),
+            "Goal parent turn failed before returning its paired working transcript"
+        );
+        assert_eq!(registry.settlement_calls.load(Ordering::SeqCst), 0);
+
+        scope_goal_tool_pairing(registry.clone(), scope(), async {
+            finalize_goal_tool_pairing(false).await.unwrap();
+        })
+        .await;
+        assert_eq!(registry.settlement_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn settlement_store_error_keeps_chain_and_private_marker() {
         let registry = Arc::new(SettlementRegistry::default());
         let error = scope_goal_tool_pairing(registry.clone(), scope(), async {
@@ -512,7 +542,7 @@ mod tests {
                 .unwrap()
                 .settle()
                 .unwrap();
-            finalize_goal_tool_pairing().await.unwrap_err()
+            finalize_goal_tool_pairing(true).await.unwrap_err()
         })
         .await;
         assert_eq!(registry.settlement_calls.load(Ordering::SeqCst), 1);
@@ -537,7 +567,7 @@ mod tests {
         let registry = Arc::new(SettlementRegistry::default());
         let error = scope_goal_tool_pairing(registry.clone(), scope(), async {
             let batch = admit_goal_tool_batch(1).await.unwrap().unwrap();
-            let error = finalize_goal_tool_pairing().await.unwrap_err();
+            let error = finalize_goal_tool_pairing(true).await.unwrap_err();
             drop(batch);
             error
         })
@@ -559,7 +589,7 @@ mod tests {
         let registry = Arc::new(SettlementRegistry::default());
         let error = scope_goal_tool_pairing(registry.clone(), scope(), async {
             drop(admit_goal_tool_batch(1).await.unwrap().unwrap());
-            finalize_goal_tool_pairing().await.unwrap_err()
+            finalize_goal_tool_pairing(true).await.unwrap_err()
         })
         .await;
         assert_eq!(

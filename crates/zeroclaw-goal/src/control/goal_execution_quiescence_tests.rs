@@ -300,7 +300,10 @@ async fn engine_surfaces_retained_settlement_failure_after_quiescence() {
     assert_eq!(error.to_string(), failure.to_string());
     // Failure classification checks the durable tool-pairing marker before
     // committing the terminal transition.
-    assert_eq!(*events.lock().unwrap(), ["quiesce", "failure", "read", "fail"]);
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["quiesce", "failure", "read", "fail"]
+    );
     events.lock().unwrap().clear();
 
     let (reason, error) = engine
