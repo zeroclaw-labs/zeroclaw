@@ -288,6 +288,10 @@ esac
 
 ### 1. Create the jail
 
+The downloaded `base.txz` contains the host's release at patch level 0.
+Apply the latest updates for that release to the jail's userland before its
+first start. See [Creating a Classic Jail in the FreeBSD Handbook](https://docs.freebsd.org/en/books/handbook/jails/#creating-classic-jail).
+
 <div class="os-tabs-src">
 
 #### sh
@@ -296,13 +300,14 @@ esac
 # ZFS dataset for the jail (use a plain directory if you're on UFS).
 doas zfs create -o mountpoint=/jails/zeroclaw zroot/jails/zeroclaw   # adjust pool
 
-# Extract a base matching the HOST's release into it.
-# Download directories omit the installed patch level (e.g. -p1).
+# Download directories use the release name without the installed patch suffix.
 release=$(freebsd-version -u | sed 's/-p[0-9]*$//')
 doas fetch -o /tmp/base.txz \
     "https://download.freebsd.org/releases/$(uname -m)/${release}/base.txz"
 doas tar -xpf /tmp/base.txz -C /jails/zeroclaw
 doas cp /etc/resolv.conf /jails/zeroclaw/etc/
+
+doas freebsd-update -b /jails/zeroclaw --currently-running "${release}" fetch install
 ```
 
 </div>
