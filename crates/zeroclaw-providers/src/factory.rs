@@ -1519,11 +1519,12 @@ impl FamilyProviderFactory for TelnyxModelProviderConfig {
         alias: &str,
         key: Option<&str>,
         _api_url: Option<&str>,
-        _opts: &ModelProviderRuntimeOptions,
+        opts: &ModelProviderRuntimeOptions,
     ) -> Result<Box<dyn ModelProvider>> {
         Ok(Box::new(
             crate::telnyx::TelnyxModelProvider::builder(alias)
                 .api_key(key)
+                .max_tokens(opts.provider_max_tokens)
                 .build(),
         ))
     }
