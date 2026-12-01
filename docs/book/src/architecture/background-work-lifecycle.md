@@ -186,10 +186,11 @@ with unsettled usage or unpaired tool results still fails the Goal.
 Resume continues the same durable session and history. An optional, including
 multiline, response is appended once as a user message before the next Goal
 turn; plain resume adds no synthetic answer. Reload and graceful shutdown fence
-a running Goal, let its admitted operation settle, and record the resumable
-`daemon_restarted` pause. If the daemon is killed before settlement, restart
-recovery pauses the Goal only when its accounting and tool results are settled;
-otherwise it fails the Goal. Restart never automatically launches it again.
+a running Goal and allow its admitted work to settle. The `daemon_restarted`
+pause remains resumable only if accounting and tool results settle cleanly;
+otherwise the Goal fails. If the daemon is killed before settlement, restart
+recovery applies the same completeness requirement. Restart never automatically
+launches the Goal again.
 
 ### Parent-turn prompt assembly
 
