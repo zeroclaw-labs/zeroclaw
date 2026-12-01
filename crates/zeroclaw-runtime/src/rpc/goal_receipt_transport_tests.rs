@@ -567,8 +567,11 @@ async fn assert_receipt_presentation(
     let GoalResponse::Terminal(projection) = result.response else {
         panic!("completion must be terminal: {result:?}")
     };
-    assert_eq!(projection.status, TaskStatus::Completed);
-    assert_eq!(projection.accounting_state, GoalAccountingState::Complete);
+    assert_eq!(projection.status, GoalTaskStatusWire::Completed);
+    assert_eq!(
+        projection.accounting_state,
+        GoalAccountingStateWire::Complete
+    );
     assert_eq!(
         projection.usage_totals.unwrap().total_tokens,
         if fallback {

@@ -13,17 +13,19 @@ use zeroclaw_api::{
     attribution::{Attributable, ModelProviderKind, ProviderKind, Role, ToolKind},
     model_provider::{ChatMessage, TokenUsage},
 };
-use zeroclaw_commands::goal::{GoalBudgetLimits, GoalBudgetSelection, GoalCommand};
+use zeroclaw_commands::goal::{GoalBudgetSelection, GoalCommand};
 use zeroclaw_config::{
     cost::CostTracker,
+    live::LiveConfig,
     schema::{AliasedAgentConfig, Config, RiskProfileConfig},
 };
+use zeroclaw_goal::control::GoalParentTurnInput;
 use zeroclaw_goal::{
     GoalExecutionNotice, GoalExecutionScope, GoalExecutionSupervisor, GoalHostSettings,
-    GoalIngressContext, GoalIngressPrincipal, GoalOperationScope, GoalParentTurn,
-    GoalParentTurnCheckpoint, GoalParentTurnResult, GoalResponse, GoalRuntime, GoalSessionBinding,
-    GoalSessionDriver, GoalSessionExecutionLease, GoalSessionKey, GoalSessionLease,
-    GoalTaskRegistry, GoalVerifierResult, GoalVerifierTurn,
+    GoalHostSettingsSource, GoalIngressContext, GoalIngressPrincipal, GoalOperationScope,
+    GoalParentTurn, GoalParentTurnCheckpoint, GoalParentTurnResult, GoalResponse, GoalRuntime,
+    GoalSessionBinding, GoalSessionDriver, GoalSessionExecutionLease, GoalSessionKey,
+    GoalSessionLease, GoalTaskRegistry, GoalVerifierResult, GoalVerifierTurn,
 };
 use zeroclaw_runtime::{
     agent::{
@@ -210,7 +212,10 @@ impl GoalSessionExecutionLease for SwitchLease {
     fn session_key(&self) -> &GoalSessionKey {
         &self.key
     }
-    fn canonical_history(&self) -> anyhow::Result<Vec<ChatMessage>> {
+    async fn canonical_history(
+        &mut self,
+        _: &GoalParentTurnInput,
+    ) -> anyhow::Result<Vec<ChatMessage>> {
         use zeroclaw_infra::session_backend::SessionBackend;
         Ok(self.backend.load(&self.key.durable_id()))
     }
@@ -319,6 +324,7 @@ impl GoalSessionExecutionLease for SwitchLease {
         accountant
             .settle(GoalOperationSettlement {
                 accounting_state: zeroclaw_goal::GoalAccountingState::Complete,
+                issues: Vec::new(),
                 events: vec![GoalUsageEvent {
                     provider_ref: "fixture.verifier".into(),
                     model: "verifier-model".into(),
@@ -595,6 +601,11 @@ async fn run_engine_switch_fixture(case: SwitchFixtureCase) {
         ..Default::default()
     };
     config.reliability.provider_retries = 0;
+    config.goal.enabled = true;
+    config.goal.default_token_limit = Some(100);
+    config.goal.default_cost_limit_usd = Some(1.0);
+    config.goal.verifier.model_provider =
+        zeroclaw_config::providers::ModelProviderRef::new("custom.target");
     let target = config.providers.models.ensure("custom", "target").unwrap();
     target.uri = Some(server.uri());
     target.api_key = Some("synthetic-key".into());
@@ -622,6 +633,9 @@ async fn run_engine_switch_fixture(case: SwitchFixtureCase) {
         agent_config.resolved.max_execution_tree_iterations = Some(3);
     }
     config.agents.insert("main".into(), agent_config);
+    let live_config = LiveConfig::new(config.clone());
+    let settings_source =
+        GoalHostSettingsSource::new(live_config.handle(), 42, "switch-fixture-boot").unwrap();
     let config = Arc::new(config);
     let pricing = Arc::new(std::collections::HashMap::from([
         (
@@ -682,21 +696,13 @@ async fn run_engine_switch_fixture(case: SwitchFixtureCase) {
             .unwrap(),
         );
         let supervisor = GoalExecutionSupervisor::new(Arc::new(runtime.execution_engine(factory)));
-        let settings = GoalHostSettings::new(
-            true,
-            GoalBudgetLimits {
-                token_limit: Some(100),
-                cost_limit_usd: Some(1.0),
-            },
-            42,
-            "switch-fixture-boot",
-        )
-        .unwrap();
-        let key = GoalSessionKey::zero_code(format!("switch-fixture-{isolated}-{switch}")).unwrap();
+        let settings = GoalHostSettings::from_config(&config, 42, "switch-fixture-boot").unwrap();
+        let raw_session = format!("switch-fixture-{isolated}-{switch}");
+        let key = GoalSessionKey::zero_code(&raw_session).unwrap();
         let ingress = GoalIngressContext::trusted(
             key.clone(),
             "main",
-            "zerocode:local",
+            format!("zerocode:{raw_session}"),
             GoalIngressPrincipal::ZeroCode {
                 tui_id: "fixture-connection".into(),
             },
@@ -760,7 +766,7 @@ async fn run_engine_switch_fixture(case: SwitchFixtureCase) {
         });
         let mut started = supervisor
             .submit(
-                settings.clone(),
+                &settings,
                 ingress.clone(),
                 driver.clone(),
                 GoalCommand::Start {
@@ -781,7 +787,7 @@ async fn run_engine_switch_fixture(case: SwitchFixtureCase) {
         )
         .unwrap();
         supervisor
-            .launch_after_response(settings.clone(), &mut started)
+            .launch_after_response(&settings_source, &mut started)
             .await
             .unwrap();
         let (completion, retry_reached) = if let Some(gate) = &gate {
@@ -796,7 +802,7 @@ async fn run_engine_switch_fixture(case: SwitchFixtureCase) {
             if reached {
                 let mut pause = supervisor
                     .submit(
-                        settings.clone(),
+                        &settings,
                         ingress,
                         driver,
                         GoalCommand::Pause { immediate: true },
@@ -818,7 +824,7 @@ async fn run_engine_switch_fixture(case: SwitchFixtureCase) {
                 );
                 gate.released.notify_one();
                 let (completion, transition) = timeout(Duration::from_secs(5), async {
-                    tokio::join!(biased; supervisor.drain(&scope), supervisor.launch_after_response(settings, &mut pause))
+                    tokio::join!(biased; supervisor.drain(&scope), supervisor.launch_after_response(&settings_source, &mut pause))
                 }).await.expect("a paired, fenced parent must drain without deadlock");
                 let transition = transition.unwrap();
                 if matches!(case, SwitchFixtureCase::OperatorPause) {
@@ -909,11 +915,11 @@ async fn run_engine_switch_fixture(case: SwitchFixtureCase) {
                 snapshot.1,
                 zeroclaw_goal::GoalAccountingState::OutcomeUnknown
             );
-            assert_eq!(snapshot.2.as_deref(), Some("parent_operation_failed"));
+            assert_eq!(snapshot.2.as_deref(), Some("accounting_outcome_unknown"));
             assert_eq!(
                 snapshot.3,
                 vec![GoalExecutionNotice::Failed(
-                    zeroclaw_goal::GoalFailureReason::AgentOperationFailed
+                    zeroclaw_goal::GoalFailureReason::OperationOutcomeUnknown
                 )]
             );
             assert!(

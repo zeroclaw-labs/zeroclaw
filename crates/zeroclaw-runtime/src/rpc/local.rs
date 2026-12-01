@@ -2138,8 +2138,8 @@ mod tests {
         use crate::rpc::dispatch::connection_test_support::{
             OrdinaryCostLimitGoalCase, prepare_ordinary_cost_limit_goal_fixture,
         };
+        use crate::rpc::types::{GoalResponseWire as GoalResponse, GoalTaskStatusWire};
         use crate::rpc::types::{SessionGoalResult, SessionGoalUpdate, SessionUpdateEvent};
-        use zeroclaw_goal::control::GoalResponse;
 
         if crate::rpc::goal_transport_test_support::run_isolated(test_name).await {
             return;
@@ -2171,7 +2171,7 @@ mod tests {
                         tui_id: Some(TUI_ID.into()),
                         tui_sig: None,
                         env: Default::default(),
-                        client_capabilities: None,
+                        client_capabilities: Some(serde_json::json!({ "goalStreamOwnership": {} })),
                         auth_token: None,
                         auth_provider: None,
                     },
@@ -2257,7 +2257,7 @@ mod tests {
             panic!("status must project the paused Goal");
         };
         assert_eq!(status.task_id, started.task_id);
-        assert_eq!(status.status, zeroclaw_api::task::TaskStatus::Paused);
+        assert_eq!(status.status, GoalTaskStatusWire::Paused);
         assert_eq!(core_errors, 1);
         assert_eq!(failure_notices, 0);
         assert_eq!(candidates, expected_parent_requests);

@@ -166,6 +166,7 @@ pub(super) async fn assert_recall_scenario(
     let start = format!("/goal start --unlimited {objective}");
     let resume = format!("/goal resume {ANSWER}");
     let mut task_id = None;
+    let mut paused_epoch = None;
     for (index, (command, candidates)) in [
         (&start, vec![QUESTION]),
         (&resume, vec![PROGRESS, COMPLETION]),
@@ -188,8 +189,36 @@ pub(super) async fn assert_recall_scenario(
         let projection = match result.response {
             GoalResponse::Started(projection) if index == 0 => projection,
             GoalResponse::Resumed(projection) if index == 1 => projection,
+            GoalResponse::Queued(GoalQueuedControlWire::Resume) if index == 1 => {
+                // The pause notice can arrive before the previous turn releases ownership.
+                // Queued acknowledges the command; only the later Resumed admits execution.
+                let lifecycle = transport.receive().await;
+                assert!(lifecycle["id"].is_null(), "{lifecycle}");
+                assert!(lifecycle["error"].is_null(), "{lifecycle}");
+                assert_eq!(
+                    lifecycle["method"], "session/goal_update",
+                    "queued resume must publish its lifecycle before output: {lifecycle}"
+                );
+                let update: SessionGoalUpdate =
+                    serde_json::from_value(lifecycle["params"].clone()).unwrap();
+                match update {
+                    SessionGoalUpdate::Lifecycle {
+                        session_id,
+                        response: GoalResponse::Resumed(projection),
+                    } => {
+                        assert_eq!(session_id, SESSION_ID);
+                        projection
+                    }
+                    other => panic!("unexpected queued resume lifecycle: {other:?}"),
+                }
+            }
             other => panic!("unexpected admission: {other:?}"),
         };
+        assert_eq!(projection.status, GoalTaskStatusWire::Running);
+        if let Some(epoch) = paused_epoch {
+            assert_eq!(projection.execution_epoch, epoch + 1);
+        }
+        let admitted_epoch = projection.execution_epoch;
         if let Some(previous) = &task_id {
             assert_eq!(&projection.task_id, previous);
         } else {
@@ -204,7 +233,14 @@ pub(super) async fn assert_recall_scenario(
                 Some("session/update") => {
                     let event: SessionUpdateEvent =
                         serde_json::from_value(frame["params"].clone()).unwrap();
-                    if let SessionUpdateEvent::AgentMessageChunk { text, .. } = event {
+                    if let SessionUpdateEvent::AgentMessageChunk {
+                        session_id,
+                        text,
+                        presentation_only,
+                    } = event
+                    {
+                        assert_eq!(session_id, SESSION_ID);
+                        assert!(!presentation_only, "recall fixture expects canonical text");
                         chunks.push_str(&text);
                     }
                 }
@@ -212,12 +248,23 @@ pub(super) async fn assert_recall_scenario(
                     let event: SessionGoalUpdate =
                         serde_json::from_value(frame["params"].clone()).unwrap();
                     match event {
-                        SessionGoalUpdate::VerifiedCandidate { candidate, .. } => {
+                        SessionGoalUpdate::VerifiedCandidate {
+                            session_id,
+                            candidate,
+                            ..
+                        } => {
+                            assert_eq!(session_id, SESSION_ID);
                             assert_eq!(candidate, candidates[seen.len()]);
                             seen.push(candidate);
                         }
-                        SessionGoalUpdate::PausedForBlocker { .. } if index == 0 => break,
-                        SessionGoalUpdate::Completed { .. } if index == 1 => break,
+                        SessionGoalUpdate::PausedForBlocker { session_id } if index == 0 => {
+                            assert_eq!(session_id, SESSION_ID);
+                            break;
+                        }
+                        SessionGoalUpdate::Completed { session_id } if index == 1 => {
+                            assert_eq!(session_id, SESSION_ID);
+                            break;
+                        }
                         other => panic!("unexpected lifecycle: {other:?}"),
                     }
                 }
@@ -226,33 +273,41 @@ pub(super) async fn assert_recall_scenario(
         }
         assert_eq!(seen, candidates, "full candidates precede lifecycle");
         assert_eq!(chunks, candidates.concat(), "ordinary text remains visible");
+        let status_id = 20 + index as u64;
         transport
             .send(
                 "session/goal",
                 json!({"session_id":SESSION_ID,"command":"/goal status"}),
-                20 + index as u64,
+                status_id,
             )
             .await;
         let status = transport.receive().await;
+        assert_eq!(status["id"], status_id);
+        assert!(status["error"].is_null(), "{status}");
         let result: SessionGoalResult = serde_json::from_value(status["result"].clone()).unwrap();
         let projection = match result.response {
             GoalResponse::Status(projection) if index == 0 => {
-                assert_eq!(projection.status, TaskStatus::Paused);
+                assert_eq!(projection.status, GoalTaskStatusWire::Paused);
                 assert_eq!(
                     projection.pause_reason,
-                    Some(GoalPauseReason::NeedsUserInput)
+                    Some(GoalPauseReasonWire::NeedsUserInput)
                 );
                 assert!(projection.resumable);
+                paused_epoch = Some(projection.execution_epoch);
                 projection
             }
             GoalResponse::Terminal(projection) if index == 1 => {
-                assert_eq!(projection.status, TaskStatus::Completed);
+                assert_eq!(projection.status, GoalTaskStatusWire::Completed);
                 projection
             }
             other => panic!("unexpected status: {other:?}"),
         };
         assert_eq!(Some(&projection.task_id), task_id.as_ref());
-        assert_eq!(projection.accounting_state, GoalAccountingState::Complete);
+        assert_eq!(projection.execution_epoch, admitted_epoch + 1);
+        assert_eq!(
+            projection.accounting_state,
+            GoalAccountingStateWire::Complete
+        );
         assert_eq!(
             projection.usage_totals.unwrap().total_tokens,
             if index == 0 { 24 } else { 72 }
