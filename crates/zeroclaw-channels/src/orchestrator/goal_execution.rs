@@ -4526,7 +4526,10 @@ mod tests {
         let started_body = started_bodies
             .next()
             .expect("the SDK must deliver the start acknowledgement");
-        assert!(started_bodies.next().is_none(), "duplicate start acknowledgement");
+        assert!(
+            started_bodies.next().is_none(),
+            "duplicate start acknowledgement"
+        );
         assert!(bodies.contains(&candidate));
         assert!(bodies.contains(&paused_notice.as_str()));
         let draft = recorded
