@@ -45,10 +45,6 @@ pub(crate) mod stream_guard;
 pub mod telnyx;
 pub mod temperature;
 pub mod traits;
-pub mod transcription;
-pub(crate) mod transport;
-pub mod tts;
-mod vendors;
 pub mod vision_override;
 
 pub use anthropic::AnthropicRefusalError;

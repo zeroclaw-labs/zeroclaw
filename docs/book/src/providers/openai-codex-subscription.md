@@ -15,10 +15,9 @@ see [Configuration](./configuration.md); for the one-line catalog entry see the
 
 ## Config
 
-Codex subscription auth lives on the `openai` slot. Set `wire_api = "responses"`
-to route through `POST /v1/responses` (the Codex backend, not the chat
-completions API) and `requires_openai_auth = true` to pull credentials from
-ZeroClaw's stored `openai-codex` auth profile instead of an `api_key` field:
+Codex subscription auth lives on an `openai` connection. Set
+`api.chat.wire_api = "responses"` and `auth.mode = "codex"` to use the Codex
+backend with ZeroClaw's stored `openai-codex` auth profile:
 
 ```bash
 # Reuse an existing Codex CLI login:
@@ -85,16 +84,16 @@ Record this route as verified only after `zeroclaw auth status` succeeds, the
 live catalog contains the configured ID, and an agent request returns output.
 API-key verification and Codex-subscription verification are independent.
 
-The alias half (`coding`, `review`) is operator-chosen; pick whatever fits.
-Reference it from an agent with `model_provider = "openai.coding"`.
+Model keys are operator-chosen exact references. Reference one from an agent
+with `model_provider = "chat.openai.coding"`.
 
 ## Check subscription usage
 
 Use the configured native Codex route to check quota before starting a turn:
 
 ```bash
-zeroclaw auth usage --model-provider openai.coding
-zeroclaw auth usage --model-provider openai.coding --json
+zeroclaw auth usage --model-provider chat.openai.coding
+zeroclaw auth usage --model-provider chat.openai.coding --json
 ```
 
 The command uses ZeroClaw's stored Codex OAuth profile and reports the five-hour
@@ -362,8 +361,8 @@ A healthy run returns model output with `exit_code=0`. Two failure signatures:
    (move aside any foreign `auth-profiles.json` first).
 3. `zeroclaw auth status` shows `openai-codex:default ... kind=OAuth ...
    expires=<future>`.
-4. An `openai` entry with `wire_api = "responses"`, `requires_openai_auth =
-   true`, and an exact served model ID.
+4. An `openai` connection with `api.chat.wire_api = "responses"` and
+   `auth.mode = "codex"`, plus a chat model using an exact served model ID.
 5. Daemon on `--config-dir ~/.zeroclaw` (the default).
 6. Drive the agent once → `exit_code=0` with real output.
 7. Router maps roles to current served IDs (don't pin a version you will have

@@ -8744,9 +8744,9 @@ enum AuthCommands {
     List,
     /// Show auth status with active profile and token expiry info
     Status,
-    /// Show ChatGPT/Codex subscription usage (5-hour and weekly) for an `openai.<alias>` route
+    /// Show ChatGPT/Codex subscription usage (5-hour and weekly) for a configured chat model
     Usage {
-        /// Configured native Codex route, e.g. `openai.codex`
+        /// Exact chat-model reference using a native OpenAI Codex connection
         #[arg(long)]
         model_provider: String,
         /// Emit normalized JSON instead of plain text

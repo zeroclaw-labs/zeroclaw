@@ -187,7 +187,7 @@ cli-oidc-browser-waiting = Waiting for the browser sign-in to complete...
 cli-oidc-browser-start-failed = could not start sign-in
 cli-auth-list-about = List auth profiles
 cli-auth-status-about = Show auth status with active profile and token expiry info
-cli-auth-usage-about = Show ChatGPT/Codex subscription usage (5-hour and weekly) for an `openai.<alias>` route
+cli-auth-usage-about = Show ChatGPT/Codex subscription usage (5-hour and weekly) for a configured chat model
 
 cli-memory-list-about = List memory entries with optional filters
 cli-memory-get-about = Get a specific memory entry by key
@@ -1839,7 +1839,7 @@ cli-auth-usage-window = {$window}: {$used}, resets {$reset}
 cli-auth-usage-window-not-reported = {$window}: not reported
 cli-auth-usage-percent = {$percent}% used
 cli-auth-usage-unknown = unknown
-cli-auth-usage-err-unsupported-route = Codex usage supports only a configured native `openai.<alias>` route that uses Codex OAuth with the default endpoint.
+cli-auth-usage-err-unsupported-route = Codex usage requires a configured chat model using native OpenAI Codex OAuth with the default endpoint.
 cli-auth-usage-err-auth-store = The local auth profile store could not be read.
 cli-auth-usage-err-profile-not-found = The requested OpenAI Codex auth profile was not found.
 cli-auth-usage-err-no-profile = No OpenAI Codex OAuth profile found; run `zeroclaw auth login --model-provider openai-codex`.

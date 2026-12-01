@@ -6303,7 +6303,7 @@ permissions = ["http_client"]
             ..MemoryConfig::default()
         };
         let mem: Arc<dyn Memory> =
-            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path(), None).unwrap());
+            Arc::from(zeroclaw_memory::create_memory(&mem_cfg, tmp.path()).unwrap());
         let browser = BrowserConfig {
             enabled: false,
             ..BrowserConfig::default()
