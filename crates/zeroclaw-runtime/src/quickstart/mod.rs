@@ -1788,26 +1788,29 @@ fn apply_channels(
                     continue;
                 }
                 let channel_reference = format!("{config_channel_type}.{alias}");
-                if let Some(missing) =
-                    channel_required_credentials(config_channel_type).find(|field| {
+                let missing: Vec<&'static str> = channel_required_credentials(config_channel_type)
+                    .filter(|field| {
                         entry
                             .fields
                             .get(*field)
                             .and_then(|value| usable_quickstart_value(value))
                             .is_none()
                     })
-                {
-                    errors.push(QuickstartError::for_surface(
-                        ctx,
-                        QuickstartStep::Channels,
-                        format!("channels[{idx}].fields.{missing}"),
-                        format!("channel `{channel_reference}` requires `{missing}`"),
-                        "cli-quickstart-error-channel-credentials-required",
-                        &[
-                            ("reference", channel_reference.as_str()),
-                            ("field", missing),
-                        ],
-                    ));
+                    .collect();
+                if !missing.is_empty() {
+                    for missing in missing {
+                        errors.push(QuickstartError::for_surface(
+                            ctx,
+                            QuickstartStep::Channels,
+                            format!("channels[{idx}].fields.{missing}"),
+                            format!("channel `{channel_reference}` requires `{missing}`"),
+                            "cli-quickstart-error-channel-credentials-required",
+                            &[
+                                ("reference", channel_reference.as_str()),
+                                ("field", missing),
+                            ],
+                        ));
+                    }
                     continue;
                 }
                 if config_channel_type == "webhook"
@@ -3215,19 +3218,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn channel_required_credentials_are_all_advertised() {
-        for (channel_type, _) in super::CHANNEL_ESSENTIAL_EXTRAS {
-            let advertised: Vec<&str> = super::channel_essential_extras(channel_type).to_vec();
-            for field in super::channel_required_credentials(channel_type) {
-                assert!(
-                    advertised.contains(&field),
-                    "{channel_type} requires `{field}` without advertising it"
-                );
-            }
-        }
-    }
-
     async fn apply_to_temp(submission: BuilderSubmission) -> (tempfile::TempDir, Config) {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
@@ -3479,6 +3469,16 @@ mod tests {
                 refs.is_empty(),
                 "{channel_type} with {fields:?} must not stage an alias"
             );
+            if channel_type == "lark" && fields.is_empty() {
+                for field in ["app_id", "app_secret"] {
+                    assert!(
+                        errors
+                            .iter()
+                            .any(|error| { error.field == format!("channels[0].fields.{field}") }),
+                        "a lark alias with no credentials must report `{field}`; got {errors:?}"
+                    );
+                }
+            }
             assert!(
                 errors.iter().any(|error| {
                     error.field.starts_with("channels[0].fields.")

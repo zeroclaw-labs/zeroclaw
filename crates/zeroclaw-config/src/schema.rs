@@ -52403,16 +52403,92 @@ model = "gpt-4o"
     }
 
     #[test]
-    async fn enabled_lark_alias_requires_app_credentials() {
-        let mut config = Config::default();
-        config.channels.lark.insert(
+    async fn enabled_app_credential_channels_require_their_credentials() {
+        for channel in ["lark", "qq", "dingtalk", "wecom", "wecom_ws", "matrix"] {
+            let mut config = Config::default();
+            match channel {
+                "lark" => {
+                    config.channels.lark.insert(
+                        "probe".into(),
+                        LarkConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                "qq" => {
+                    config.channels.qq.insert(
+                        "probe".into(),
+                        QQConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                "dingtalk" => {
+                    config.channels.dingtalk.insert(
+                        "probe".into(),
+                        DingTalkConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                "wecom" => {
+                    config.channels.wecom.insert(
+                        "probe".into(),
+                        WeComConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                "wecom_ws" => {
+                    config.channels.wecom_ws.insert(
+                        "probe".into(),
+                        WeComWsConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                "matrix" => {
+                    config.channels.matrix.insert(
+                        "probe".into(),
+                        MatrixConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                other => panic!("unexpected channel {other}"),
+            }
+
+            let error = config
+                .validate()
+                .expect_err(&format!(
+                    "enabled {channel} alias without credentials must fail"
+                ))
+                .to_string();
+            assert!(
+                error.contains(&format!("channels.{channel}.probe.")),
+                "{channel} validation must name the missing credential; got {error}"
+            );
+        }
+
+        let mut filled = Config::default();
+        filled.channels.lark.insert(
             "probe".into(),
             LarkConfig {
                 enabled: true,
+                app_id: "cli_test".into(),
+                app_secret: "lark-secret".into(),
                 ..Default::default()
             },
         );
-        assert!(config.channels.lark.contains_key("probe"));
+        filled
+            .validate()
+            .expect("filled Lark credentials must validate");
     }
 
     #[test]
