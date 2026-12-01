@@ -1,29 +1,27 @@
 //! TURN relay transport for native SimpleX audio calls.
 //!
 //! The public SimpleX relays expose TURN over TLS/TCP while the allocation
-//! itself is UDP. `turn-client-rustls` is sans-I/O, so this module owns the
-//! connected TCP stream and drives its handshake, TURN transactions, timers,
-//! permissions, and peer packets.
+//! itself is UDP. Tokio owns TLS stream framing; the TURN state machine
+//! consumes decrypted TCP bytes and handles allocation, permissions, and peer packets.
 
 use std::{collections::VecDeque, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
+use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, lookup_host},
     sync::{Mutex as AsyncMutex, mpsc, oneshot},
     time::{Instant, sleep, timeout, timeout_at},
 };
+use tokio_rustls::{TlsConnector, client::TlsStream};
+use turn_client_proto::{api::TurnClientApi, tcp::TurnClientTcp};
 use turn_client_proto::{
     api::{
         CreatePermissionError, SendError, Transmit, TurnConfig, TurnEvent, TurnPeerData,
         TurnPollRet, TurnRecvRet,
     },
     types::{AddressFamily, Instant as TurnInstant, TransportType, TurnCredentials},
-};
-use turn_client_rustls::{
-    TurnClientApi, TurnClientRustls,
-    rustls::{self, ClientConfig, RootCertStore, pki_types::ServerName},
 };
 
 const MAX_HOST_BYTES: usize = 253;
@@ -34,7 +32,6 @@ const MAX_WIRE_READ_BYTES: usize = 64 * 1024;
 const MAX_PENDING_PACKETS: usize = 32;
 const MAX_RESOLVED_ADDRESSES: usize = 8;
 const MAX_TRANSMITS_PER_PUMP: usize = 64;
-const MAX_TLS_PLAINTEXT_READS_PER_EVENT: usize = 32;
 const MAX_QUEUED_SENDS: usize = 32;
 
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -146,8 +143,8 @@ impl Relay {
 }
 
 struct Transport {
-    stream: TcpStream,
-    client: TurnClientRustls,
+    stream: TlsStream<TcpStream>,
+    client: TurnClientTcp,
     base: SocketAddr,
     server: SocketAddr,
     clock: std::time::Instant,
@@ -186,9 +183,15 @@ impl Transport {
                     // The SimpleX public TURN candidates are IPv4. The
                     // control connection to the TURN server remains TLS/TCP.
                     let config = turn_config(username, password, AddressFamily::IPV4);
-                    let tls_config = tls_client_config()?;
-                    let client =
-                        TurnClientRustls::allocate(base, server, config, server_name, tls_config);
+                    let connector = TlsConnector::from(tls_client_config()?);
+                    let stream = timeout(
+                        TLS_ALLOCATION_TIMEOUT,
+                        connector.connect(server_name, stream),
+                    )
+                    .await
+                    .context("simplex_relay_tls_timeout")?
+                    .context("simplex_relay_tls_handshake_failed")?;
+                    let client = TurnClientTcp::allocate(base, server, config);
                     return Ok(Self {
                         stream,
                         client,
@@ -405,12 +408,6 @@ impl Transport {
                 let read = read.context("simplex_relay_read_failed")?;
                 ensure!(read != 0, "simplex_relay_connection_closed");
                 self.feed_incoming(&buffer[..read], pending)?;
-                // turn-client-rustls reads at most 2048 plaintext bytes from
-                // rustls per call. Empty TLS input is safe and lets us drain
-                // coalesced TURN messages already buffered by rustls.
-                for _ in 0..MAX_TLS_PLAINTEXT_READS_PER_EVENT {
-                    self.feed_incoming(&[], pending)?;
-                }
                 self.drain_packets(pending)?;
                 Ok(())
             }

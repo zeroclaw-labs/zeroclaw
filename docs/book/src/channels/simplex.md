@@ -1,18 +1,18 @@
 # SimpleX
 
-The optional `channel-simplex` adapter supports direct text, voice notes, and incoming
-encrypted audio calls from the SimpleX Android app. It uses the official
-SimpleX CLI for local identities, encrypted messaging, and call signaling. A
-separate Node.js/Chromium helper supplies virtual audio using SimpleX's
-unmodified WebRTC implementation. No phone number, registered account, physical
-microphone, or telephony provider is required.
+The optional `channel-simplex` adapter uses the official SimpleX CLI for
+identities, encrypted messaging, and call signaling. ZeroClaw handles direct
+text, live replies, and voice notes in Rust. Builds with `simplex-native-call`
+(which is also included in `channels-full`) support incoming encrypted audio
+calls in Rust.
 
-Omit `bridge_command` for the Rust transport. Text and voice notes only need
-the official SimpleX CLI. Enable the optional `simplex-native-call` build
-feature for encrypted audio calls, and supply the TURN username and password
-through the daemon environment as `SIMPLEX_TURN_USERNAME` and
-`SIMPLEX_TURN_PASSWORD`. The Rust media path uses the SimpleX relay at
-`turn.simplex.im:443` over TLS and offers no direct ICE route.
+To switch an existing configuration to Rust, supply the TURN username and
+password to the daemon as `SIMPLEX_TURN_USERNAME` and
+`SIMPLEX_TURN_PASSWORD`, remove `bridge_command`, and restart ZeroClaw.
+Keep the same CLI endpoint and database so contact IDs and peer grants carry
+over. The media path uses `turn.simplex.im:443` over TLS and offers no direct
+ICE route. If you use only messages and voice notes, leave `calls_enabled`
+off; no TURN credentials are needed.
 
 ## Install
 
@@ -21,8 +21,8 @@ voice notes, or build with `--features simplex-native-call` for calls. Add
 `embedded-web` if you also want the bundled dashboard. The Rust transport
 does not run Node, Chromium, ffmpeg, or ffprobe.
 
-During the draft migration, the existing bridge remains available for
-comparison and rollback. To run it, install Node.js 20 or newer and ffmpeg
+The existing bridge remains available as a rollback option. Restore your
+previous `bridge_command` and restart ZeroClaw to switch back. To run it, install Node.js 20 or newer and ffmpeg
 and ffprobe with AAC support, then run:
 
 ```sh
@@ -319,6 +319,19 @@ cargo test -p zeroclaw-channels --features channel-simplex --lib \
 ```
 
 This requires access to the public SimpleX relays.
+
+The opt-in native call fixture runs the real daemon against the pinned SimpleX
+browser client over public TURN/TLS. It uses simulated CLI signaling and local
+test providers. It checks batch and streaming transcription, audible responses,
+interruption receipts, hangup, and redial. With the test dependencies installed
+in `contrib/simplex`, supply the TURN environment above and run:
+
+```sh
+SIMPLEX_NATIVE_DAEMON_TEST=1 ZEROCLAW_TEST_BINARY=/path/to/zeroclaw \
+  node --test native-daemon.test.mjs
+```
+
+Chromium runs only as the caller in this fixture.
 
 Run the Node tests from `contrib/simplex`. `ffmpeg` and `ffprobe` are required
 for the voice-note tests:

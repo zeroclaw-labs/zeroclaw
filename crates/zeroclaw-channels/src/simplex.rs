@@ -425,10 +425,12 @@ impl SimplexChannel {
                 Some("audio" | "speech_start" | "stop_audio" | "hangup")
             ) {
                 let call = self.inner.native_call.lock().clone();
-                let call = call
-                    .filter(|call| call.matches(value["contact"].as_str().unwrap_or_default()))
-                    .context("simplex_call_closed")?;
-                return call.request(value).await;
+                let call =
+                    call.filter(|call| call.matches(value["contact"].as_str().unwrap_or_default()));
+                if value["type"] == "stop_audio" && call.is_none() {
+                    return Ok(Value::Null);
+                }
+                return call.context("simplex_call_closed")?.request(value).await;
             }
             if value["type"] == "receive_voice" {
                 self.native_receive_note(&value).await?;
@@ -1086,8 +1088,12 @@ impl SimplexChannel {
         if matches!(kind, "interrupted" | "call_ended") {
             // Deliver interruption control before waiting for text cleanup ACKs.
             // A slow platform edit must never delay cancellation of the model.
-            self.playback_observation(&event, tx, kind == "interrupted")
-                .await?;
+            self.playback_observation(
+                &event,
+                tx,
+                kind == "interrupted" || event["interrupt_on_end"] == true,
+            )
+            .await?;
             // The reader cancels speech immediately. Settle text here, where
             // awaiting an edit ACK cannot block the reader that receives it.
             let call_id = event["call_id"].as_str().unwrap_or("");
@@ -1705,9 +1711,9 @@ impl Channel for SimplexChannel {
             let mut menu_pending = true;
             let mut expiry = tokio::time::interval(Duration::from_secs(5));
             let mut note_tasks = JoinSet::new();
-            #[cfg(feature = "simplex-native-call")]
-            let mut call_tasks = JoinSet::new();
-            loop {
+            let mut call_tasks = JoinSet::<Result<()>>::new();
+            let listen_result = async {
+                loop {
                 tokio::select! {
                     () = cancel.cancelled() => return Ok(()),
                     invitations = &mut menu, if menu_pending => {
@@ -1732,6 +1738,13 @@ impl Channel for SimplexChannel {
                         }
                     }
                     _ = note_tasks.join_next(), if !note_tasks.is_empty() => {}
+                    Some(joined) = call_tasks.join_next(), if !call_tasks.is_empty() => {
+                        match joined {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => self.report_event_failure("", false, error).await,
+                            Err(error) => self.report_event_failure("", false, error.into()).await,
+                        }
+                    }
                     frame = cli.next_event() => {
                         let frame = frame?;
                         #[cfg(feature = "simplex-native-call")]
@@ -1755,11 +1768,7 @@ impl Channel for SimplexChannel {
                                 }
                                 _ => {}
                             }
-                            while let Some(joined) = call_tasks.try_join_next() {
-                                if let Ok(Err(error)) = joined {
-                                    self.report_event_failure("", false, error).await;
-                                }
-                            }
+
                         }
                         for event in ingress::text_events(&frame) {
                             ingress.submit(event)?;
@@ -1785,7 +1794,19 @@ impl Channel for SimplexChannel {
                         ingress.complete(joined).await?;
                     }
                 }
+                }
+            }.await;
+            #[cfg(feature = "simplex-native-call")]
+            {
+                if let Some(call) = self.inner.native_call.lock().as_ref() {
+                    call.cancel();
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    while call_tasks.join_next().await.is_some() {}
+                })
+                .await;
             }
+            return listen_result;
         }
         let (program, args) = settings
             .bridge_command

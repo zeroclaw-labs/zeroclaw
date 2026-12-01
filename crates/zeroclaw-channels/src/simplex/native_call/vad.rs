@@ -1,4 +1,7 @@
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 #[derive(Default)]
 pub(super) struct Vad {
@@ -7,6 +10,7 @@ pub(super) struct Vad {
     voiced: usize,
     silence: usize,
     active: bool,
+    last_packet: Option<Instant>,
 }
 
 pub(super) enum Speech {
@@ -15,7 +19,8 @@ pub(super) enum Speech {
 }
 
 impl Vad {
-    pub(super) fn push(&mut self, pcm: &[i16]) -> Option<Speech> {
+    pub(super) fn push(&mut self, pcm: &[i16], now: Instant) -> Option<Speech> {
+        self.last_packet = Some(now);
         let energy = pcm.iter().map(|&v| i64::from(v).pow(2)).sum::<i64>();
         let speech = !pcm.is_empty() && energy >= 155_000 * pcm.len() as i64;
         if !self.active {
@@ -42,6 +47,19 @@ impl Vad {
         }
         Some(Speech::Chunk(wav, finished))
     }
+
+    pub(super) fn on_idle(&mut self, now: Instant) -> Option<Speech> {
+        if !self.active
+            || !self.last_packet.is_some_and(|last| {
+                now.saturating_duration_since(last) >= Duration::from_millis(700)
+            })
+        {
+            return None;
+        }
+        let audio = wav(&self.samples);
+        *self = Self::default();
+        Some(Speech::Chunk(audio, true))
+    }
 }
 
 fn wav(pcm: &[i16]) -> Vec<u8> {
@@ -59,4 +77,22 @@ fn wav(pcm: &[i16]) -> Vec<u8> {
     bytes.extend(size.to_le_bytes());
     bytes.extend(pcm.iter().flat_map(|sample| sample.to_le_bytes()));
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dtx_gap_finishes_active_speech() {
+        let now = Instant::now();
+        let mut vad = Vad::default();
+        assert!(matches!(vad.push(&[1000; 1600], now), Some(Speech::Start)));
+        assert!(vad.on_idle(now + Duration::from_millis(699)).is_none());
+        let Some(Speech::Chunk(wav, true)) = vad.on_idle(now + Duration::from_millis(700)) else {
+            panic!("missing utterance");
+        };
+        assert_eq!(wav.len(), 44 + 3200);
+        assert!(vad.on_idle(now + Duration::from_secs(1)).is_none());
+    }
 }

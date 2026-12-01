@@ -11997,17 +11997,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "turn-client-rustls"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb2cff58163c6dc31c4daae155581d974623cce39648b4c5cbe594d3cf5c137f"
-dependencies = [
- "rustls",
- "tracing",
- "turn-client-proto",
-]
-
-[[package]]
 name = "turn-types"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -14985,7 +14974,6 @@ dependencies = [
  "tokio-util",
  "toml 1.1.2+spec-1.1.0",
  "turn-client-proto",
- "turn-client-rustls",
  "url",
  "urlencoding",
  "uuid",

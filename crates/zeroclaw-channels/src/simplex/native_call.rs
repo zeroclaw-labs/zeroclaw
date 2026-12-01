@@ -25,6 +25,7 @@ pub(super) struct Call {
     id: String,
     messages: mpsc::Sender<Command>,
     stop: CancellationToken,
+    remote_ended: std::sync::atomic::AtomicBool,
 }
 struct Command(Value, oneshot::Sender<Result<Value>>);
 
@@ -44,12 +45,18 @@ impl Drop for ActiveCall<'_> {
 }
 
 impl Call {
+    pub(super) fn cancel(&self) {
+        self.stop.cancel();
+    }
+
     pub(super) fn matches(&self, contact: &str) -> bool {
         self.contact == contact
     }
 
     pub(super) fn signal(&self, frame: Value) {
         if frame["type"] == "callEnded" {
+            self.remote_ended
+                .store(true, std::sync::atomic::Ordering::Release);
             self.stop.cancel();
             return;
         }
@@ -63,6 +70,9 @@ impl Call {
         if value["type"] == "hangup" {
             ensure!(value["call_id"] == self.id, "simplex_stale_call");
             self.stop.cancel();
+            return Ok(Value::Null);
+        }
+        if value["type"] == "stop_audio" && self.stop.is_cancelled() {
             return Ok(Value::Null);
         }
         let (reply, result) = oneshot::channel();
@@ -107,6 +117,7 @@ pub(super) async fn invitation(
         id: uuid::Uuid::new_v4().to_string(),
         messages,
         stop: CancellationToken::new(),
+        remote_ended: std::sync::atomic::AtomicBool::new(false),
     });
     let admitted = {
         let mut current = channel.inner.native_call.lock();
@@ -139,6 +150,7 @@ pub(super) async fn invitation(
     };
     let (username, password) = credentials.context("simplex_turn_credentials_missing")?;
     let cancel = channel.inner.cancel.lock().clone();
+    let mut playback = Playback::default();
     let end = async {
         let streaming = channel
             .start_recognition(&call.contact, &call.id, &tx)
@@ -150,6 +162,10 @@ pub(super) async fn invitation(
             "simplex_call_not_authorized"
         );
         let mut cli = channel.native_cli().await?;
+        ensure!(
+            channel.allowed(&call.contact, true),
+            "simplex_call_not_authorized"
+        );
         cli.command(&format!(
             "/_call offer @{} {}",
             call.contact,
@@ -159,23 +175,49 @@ pub(super) async fn invitation(
             })
         ))
         .await?;
-        media(&channel, &call, &tx, &relay, peer, rx, streaming).await
+        media(
+            &channel,
+            &call,
+            &tx,
+            &relay,
+            peer,
+            rx,
+            streaming,
+            &mut playback,
+        )
+        .await
     };
     let result = tokio::select! {
         () = cancel.cancelled() => Ok(()),
         () = call.stop.cancelled() => Ok(()),
         result = end => result,
     };
-    if let Ok(mut cli) = channel.native_cli().await {
-        let _ = cli.command(&format!("/_call end @{}", call.contact)).await;
-    }
-    let _ = channel
-        .event(
-            json!({"type":"call_ended","contact":call.contact,"call_id":call.id}),
-            &tx,
-        )
-        .await;
-    result
+    call.stop.cancel();
+    let observation = playback.stop(&call, "ended");
+    // Finish vendor signaling while the reservation still belongs to this call.
+    // A new call can begin once local media and that signaling have stopped.
+    let notify = async {
+        if !call.remote_ended.load(std::sync::atomic::Ordering::Acquire)
+            && let Ok(mut cli) = channel.native_cli().await
+            && !call.remote_ended.load(std::sync::atomic::Ordering::Acquire)
+        {
+            cli.command(&format!("/_call end @{}", call.contact))
+                .await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let notified = tokio::time::timeout(Duration::from_secs(3), notify).await;
+    drop(_active);
+    let report = channel.event(
+        json!({"type":"call_ended","contact":call.contact,"call_id":call.id,
+            "scope":observation["scope"],"playback":observation["playback"],"interrupt_on_end":true}),
+        &tx,
+    );
+    let reported = tokio::time::timeout(Duration::from_secs(4), report).await;
+    result?;
+    reported.context("simplex_call_cleanup_timeout")??;
+    notified.context("simplex_call_end_timeout")??;
+    Ok(())
 }
 
 struct Clip {
@@ -183,6 +225,30 @@ struct Clip {
     sent: usize,
     text: String,
     reply: Option<oneshot::Sender<Result<Value>>>,
+}
+
+#[derive(Default)]
+struct Playback {
+    generation: String,
+    clips: VecDeque<Clip>,
+    completed: Vec<String>,
+    decoding: usize,
+}
+
+impl Playback {
+    fn stop(&mut self, call: &Call, next: &str) -> Value {
+        let scope = format!("{}/{}", call.id, self.generation);
+        let event = interrupt(
+            call,
+            &scope,
+            next,
+            &mut self.clips,
+            &mut self.completed,
+            std::mem::take(&mut self.decoding),
+        );
+        self.generation = next.to_owned();
+        event
+    }
 }
 
 async fn media(
@@ -193,17 +259,17 @@ async fn media(
     mut peer: peer::Peer,
     mut rx: mpsc::Receiver<Command>,
     streaming: bool,
+    playback: &mut Playback,
 ) -> Result<()> {
     let start = Instant::now();
     let mut connected = false;
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut generation = uuid::Uuid::new_v4().to_string();
+    playback.generation = uuid::Uuid::new_v4().to_string();
     let mut vad = vad::Vad::default();
-    let mut clips = VecDeque::<Clip>::new();
-    let mut completed = Vec::new();
     let mut decoding = tokio::task::JoinSet::new();
     let mut playback_revision = 0_u64;
+    let mut started_reply: Option<oneshot::Sender<Result<Value>>> = None;
     let (events, mut reader) = mpsc::channel::<Value>(16);
     let dispatch_channel = channel.clone();
     let dispatch_tx = tx.clone();
@@ -234,7 +300,6 @@ async fn media(
             channel.allowed(&call.contact, true),
             "simplex_call_not_authorized"
         );
-        let scope = format!("{}/{}", call.id, generation);
         let deadline = loop {
             match peer.poll()? {
                 peer::Action::Packet(to, data) => relay.send(to, &data).await?,
@@ -260,35 +325,34 @@ async fn media(
                             "audio":base64::engine::general_purpose::STANDARD.encode(bytes)}),
                         )
                     } else {
-                        match vad.push(&pcm) {
+                        match vad.push(&pcm, Instant::now()) {
                             Some(vad::Speech::Start) => {
-                                generation = uuid::Uuid::new_v4().to_string();
                                 playback_revision = playback_revision.wrapping_add(1);
                                 decoding.abort_all();
-                                Some(interrupt(
-                                    call,
-                                    &scope,
-                                    &generation,
-                                    &mut clips,
-                                    &mut completed,
-                                ))
+                                Some(playback.stop(call, &uuid::Uuid::new_v4().to_string()))
                             }
                             Some(vad::Speech::Chunk(bytes, finished)) => Some(json!({
                                 "type":"utterance","contact":call.contact,"call_id":call.id,
-                                "scope":format!("{}/{}",call.id,generation),"finished":finished,
+                                "scope":format!("{}/{}",call.id,playback.generation),"finished":finished,
                                 "audio":base64::engine::general_purpose::STANDARD.encode(bytes)
                             })),
                             None => None,
                         }
                     };
                     if let Some(event) = event {
-                        events
-                            .try_send(event)
-                            .context("simplex_call_ingress_full")?;
+                        // RTP can arrive in bursts. Give the recognition worker a
+                        // bounded window to drain before ending a stalled call.
+                        tokio::time::timeout(Duration::from_secs(1), events.send(event))
+                            .await
+                            .context("simplex_call_ingress_timeout")?
+                            .context("simplex_call_ingress_closed")?;
                     }
                 }
             }
         };
+        if let Some(reply) = started_reply.take() {
+            let _ = reply.send(Ok(Value::Null));
+        }
         tokio::select! {
             _ = status.join_next(), if !status.is_empty() => {}
             joined = dispatch.join_next() => {
@@ -297,7 +361,7 @@ async fn media(
             }
             command = rx.recv() => {
                 let Some(Command(value, reply)) = command else { break; };
-                let scope = format!("{}/{}", call.id, generation);
+                let scope = format!("{}/{}", call.id, playback.generation);
                 match value["type"].as_str() {
                     Some("callAnswer") => peer.answer(value["answer"]["rtcSession"].as_str().context("simplex_call_answer_missing")?, value["answer"]["rtcIceCandidates"].as_str().context("simplex_call_ice_missing")?)?,
                     Some("callExtraInfo") => peer.ice(value["extraInfo"]["rtcIceCandidates"].as_str().context("simplex_call_ice_missing")?)?,
@@ -305,26 +369,27 @@ async fn media(
                     Some("speech_start") if value["call_id"] == call.id => {
                         let next = value["utterance_id"].as_str().filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
                             .context("simplex_invalid_speech_start")?;
-                        let observation = interrupt(call,&scope,next,&mut clips,&mut completed);
-                        generation = next.into();
+                        let observation = playback.stop(call, next);
                         playback_revision = playback_revision.wrapping_add(1);
                         decoding.abort_all();
                         let _ = reply.send(Ok(json!({"observation":observation})));
                     }
                     Some("stop_audio") => {
                         if value["scope"] == scope {
-                            clips.clear();
-                            completed.clear();
+                            playback.clips.clear();
+                            playback.completed.clear();
+                            playback.decoding = 0;
                             playback_revision = playback_revision.wrapping_add(1);
-                        decoding.abort_all();
+                            decoding.abort_all();
                         }
                         let _ = reply.send(Ok(Value::Null));
                     }
-                    Some("audio") if value["scope"] == scope && clips.len() + decoding.len() < 2 => {
+                    Some("audio") if value["scope"] == scope && playback.clips.len() + decoding.len() < 2 => {
                         let format = note_audio::ProviderAudioFormat::from_output_format(value["format"].as_str().unwrap_or("wav"));
                         let text = value["text"].as_str().unwrap_or_default().to_owned();
                         ensure!(text.len() <= 16_000, "simplex_call_clip_text_limit");
                         let revision = playback_revision;
+                        playback.decoding += 1;
                         decoding.spawn_blocking(move || {
                             let audio = base64::engine::general_purpose::STANDARD
                                 .decode(value["audio"].as_str().unwrap_or_default());
@@ -337,8 +402,9 @@ async fn media(
             }
             Some(joined) = decoding.join_next(), if !decoding.is_empty() => {
                 if let Ok((revision, text, pcm, reply)) = joined && revision == playback_revision {
+                    playback.decoding -= 1;
                     match pcm {
-                        Ok(pcm) => clips.push_back(Clip { pcm, sent: 0, text, reply: Some(reply) }),
+                        Ok(pcm) => playback.clips.push_back(Clip { pcm, sent: 0, text, reply: Some(reply) }),
                         Err(error) => { let _ = reply.send(Err(error)); }
                     }
                 }
@@ -347,22 +413,29 @@ async fn media(
             _ = tokio::time::sleep_until(deadline.into()) => peer.timeout()?,
             _ = tick.tick() => {
                 ensure!(connected || start.elapsed() < Duration::from_secs(30), "simplex_call_connect_timeout");
+                if !streaming && let Some(vad::Speech::Chunk(bytes, finished)) = vad.on_idle(Instant::now()) {
+                    events.try_send(json!({
+                        "type":"utterance","contact":call.contact,"call_id":call.id,
+                        "scope":format!("{}/{}",call.id,playback.generation),"finished":finished,
+                        "audio":base64::engine::general_purpose::STANDARD.encode(bytes)
+                    })).context("simplex_call_ingress_full")?;
+                }
                 if connected {
                     let mut packet = [0; peer::FRAME];
-                    if let Some(clip) = clips.front_mut() {
+                    if let Some(clip) = playback.clips.front_mut() {
                         let n = (clip.pcm.len() - clip.sent).min(packet.len());
                         packet[..n].copy_from_slice(&clip.pcm[clip.sent..clip.sent+n]);
                         peer.play(&packet)?;
-                        if let Some(reply) = clip.reply.take() { let _ = reply.send(Ok(Value::Null)); }
+                        started_reply = clip.reply.take();
                         clip.sent += n;
                         if clip.sent == clip.pcm.len() {
-                            if let Some(clip) = clips.pop_front() {
-                                while !completed.is_empty() && (completed.len() == 256
-                                    || completed.iter().map(String::len).sum::<usize>() + clip.text.len() > 240_000)
+                            if let Some(clip) = playback.clips.pop_front() {
+                                while !playback.completed.is_empty() && (playback.completed.len() == 256
+                                    || playback.completed.iter().map(String::len).sum::<usize>() + clip.text.len() > 240_000)
                                 {
-                                    completed.remove(0);
+                                    playback.completed.remove(0);
                                 }
-                                completed.push(clip.text);
+                                playback.completed.push(clip.text);
                             }
                         }
                     } else { peer.play(&packet)?; }
@@ -379,6 +452,7 @@ fn interrupt(
     next: &str,
     clips: &mut VecDeque<Clip>,
     completed: &mut Vec<String>,
+    decoding: usize,
 ) -> Value {
     let partial = clips.front().filter(|clip| clip.sent > 0).map(|clip| json!({
         "text":clip.text,"scope":scope,"played_ms":clip.sent / 48,"duration_ms":clip.pcm.len().div_ceil(48)
@@ -387,7 +461,7 @@ fn interrupt(
     clips.clear();
     json!({"type":"interrupted","contact":call.contact,"call_id":call.id,
     "scope":format!("{}/{next}",call.id),"playback":{
-        "interrupted":partial.is_some() || queued > 0,
+        "interrupted":partial.is_some() || queued > 0 || decoding > 0,
         "completed":std::mem::take(completed),"partial":partial,"queued":queued
     }})
 }

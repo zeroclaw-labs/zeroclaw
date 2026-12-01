@@ -326,7 +326,7 @@ default-channels = [
 channels-full = [
     "default-channels", "zeroclaw-channels/channels-full", "channel-lark",
     "channel-line",
-    "channel-slack", "channel-signal", "channel-simplex",
+    "channel-slack", "channel-signal", "simplex-native-call",
     "channel-mattermost", "channel-imessage",
     "channel-dingtalk", "channel-qq", "channel-bluesky", "channel-git",
     "channel-twitter", "channel-reddit", "channel-notion", "channel-mqtt", "channel-amqp",

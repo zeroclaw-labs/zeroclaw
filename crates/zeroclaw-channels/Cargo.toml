@@ -98,7 +98,6 @@ opus-rs = { version = "=0.1.42", optional = true }
 ring = { version = "0.17", optional = true }
 str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"], optional = true }
 turn-client-proto = { version = "=0.8.0", optional = true }
-turn-client-rustls = { version = "=0.2.0", optional = true }
 reqwest = { version = "0.12", default-features = false, features = [
   "__rustls-ring",
   "json",
@@ -268,7 +267,7 @@ channel-slack = ["ws-transport"]
 channel-simplex = ["ws-transport", "dep:symphonia", "dep:symphonia-opus", "dep:oxideav-aac", "dep:muxide"]
 simplex-native-call = [
   "channel-simplex", "dep:lz-str", "dep:opus-rs", "dep:ring", "dep:str0m",
-  "dep:rubato", "dep:turn-client-proto", "dep:turn-client-rustls", "dep:webpki-roots", "dep:rustls", "tokio/io-std",
+  "dep:rubato", "dep:turn-client-proto", "dep:tokio-rustls", "dep:webpki-roots", "dep:rustls", "tokio/io-std",
 ]
 channel-signal = ["dep:mime_guess"]
 channel-mattermost = ["ws-transport"]
