@@ -229,6 +229,12 @@ export ZEROCLAW_AUTH_TOKEN="$(zeroclaw oidc login corp --browser)"
 export ZEROCLAW_AUTH_TOKEN="$(zeroclaw oidc token corp)"
 ```
 
+The same variable admits the CLI itself where the local transport gives it no
+identity: with a local user roster, `zeroclaw estop` repeats its handshake once
+with `ZEROCLAW_AUTH_TOKEN` (and `ZEROCLAW_AUTH_PROVIDER` for a non-native
+provider), and only to a server that runs as the same user. See
+[Environment Variables](../reference/env-vars.md).
+
 Progress messages go to stderr; stdout carries only the token, so both
 commands compose with command substitution (the `oidc` commands run before
 any startup prelude that could print, the OTP seed disclosure included).

@@ -186,6 +186,10 @@ pub enum LocalRpcCallError {
     /// not reach the daemon.
     #[error("daemon version {daemon} does not match CLI {cli}")]
     VersionMismatch { daemon: String, cli: String },
+    /// The endpoint answered, but its server does not run as the user of this
+    /// process, so the credential the operator exported was not sent to it.
+    #[error("the server at {path} does not run as this user; the credential was not sent")]
+    UntrustedServer { path: PathBuf },
     #[error("local daemon rejected the request ({code}): {message}")]
     Remote {
         code: i64,
@@ -199,6 +203,116 @@ pub enum LocalRpcCallError {
 type ClientStream = tokio::net::UnixStream;
 #[cfg(windows)]
 type ClientStream = tokio::net::windows::named_pipe::NamedPipeClient;
+
+/// Whether the process serving `stream` runs as the user of this process.
+/// An error is "could not tell", which the caller treats as no.
+#[cfg(unix)]
+fn server_runs_as_this_user(stream: &ClientStream) -> std::io::Result<bool> {
+    // SAFETY: `geteuid` is a parameter-free process query with no pointer
+    // arguments and no failure mode.
+    let euid = unsafe { libc::geteuid() };
+    Ok(stream.peer_cred()?.uid() == euid)
+}
+
+#[cfg(windows)]
+fn server_runs_as_this_user(stream: &ClientStream) -> std::io::Result<bool> {
+    server_identity::pipe_server_runs_as_this_user(stream)
+}
+
+/// The identity of a named pipe's server, read from the kernel and not from
+/// anything the server says about itself.
+#[cfg(windows)]
+mod server_identity {
+    use std::io;
+    use std::mem::size_of;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE};
+    use windows::Win32::Security::{
+        GetLengthSid, GetTokenInformation, IsValidSid, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // Each fallible Win32 binding returns an HRESULT made by from_win32: decode
+    // that saved code rather than consult a possibly changed last error.
+    fn win32<T>(result: windows::core::Result<T>) -> io::Result<T> {
+        result.map_err(|error| io::Error::from_raw_os_error(error.code().0 & 0xffff))
+    }
+
+    /// The `User` SID bytes of a token.
+    fn token_user_sid(token: HANDLE) -> io::Result<Vec<u8>> {
+        let mut bytes = 0;
+        // SAFETY: the documented size query, with no output buffer.
+        let probe = win32(unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut bytes) });
+        if let Err(error) = probe
+            && error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER.0 as i32)
+        {
+            return Err(error);
+        }
+        if (bytes as usize) < size_of::<TOKEN_USER>() {
+            return Err(io::Error::other(
+                "token returned an invalid user buffer size",
+            ));
+        }
+        // `Vec<usize>` is aligned for TOKEN_USER on both supported Windows ABIs.
+        let mut buffer = vec![0_usize; (bytes as usize).div_ceil(size_of::<usize>())];
+        let capacity = bytes;
+        // SAFETY: the allocation covers `capacity` bytes and outlives the SID
+        // read from it below.
+        win32(unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buffer.as_mut_ptr().cast()),
+                capacity,
+                &mut bytes,
+            )
+        })?;
+        if bytes > capacity || (bytes as usize) < size_of::<TOKEN_USER>() {
+            return Err(io::Error::other("token returned an invalid user buffer"));
+        }
+        // SAFETY: GetTokenInformation initialized a TOKEN_USER in `buffer`.
+        let sid: PSID = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+        // SAFETY: `sid` points into the initialized TOKEN_USER.
+        if sid.0.is_null() || !unsafe { IsValidSid(sid) }.as_bool() {
+            return Err(io::Error::other("token contains an invalid user SID"));
+        }
+        // SAFETY: the SID was just validated.
+        let length = unsafe { GetLengthSid(sid) } as usize;
+        // SAFETY: a valid SID is `GetLengthSid` bytes long and stays alive in
+        // `buffer` for this copy.
+        Ok(unsafe { std::slice::from_raw_parts(sid.0.cast::<u8>(), length) }.to_vec())
+    }
+
+    fn process_token_user_sid(process: HANDLE) -> io::Result<Vec<u8>> {
+        let mut token = HANDLE::default();
+        // SAFETY: `process` is a valid process handle and `token` is writable.
+        win32(unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) })?;
+        // SAFETY: OpenProcessToken returned an owned, valid handle.
+        let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
+        token_user_sid(HANDLE(token.as_raw_handle()))
+    }
+
+    pub fn pipe_server_runs_as_this_user(pipe: &impl AsRawHandle) -> io::Result<bool> {
+        let mut server_pid = 0_u32;
+        // SAFETY: the handle belongs to a connected pipe client and
+        // `server_pid` is writable.
+        win32(unsafe {
+            GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut server_pid)
+        })?;
+        // SAFETY: a plain open by pid; the handle is owned below.
+        let server =
+            win32(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, server_pid) })?;
+        // SAFETY: OpenProcess returned an owned, valid handle.
+        let server = unsafe { OwnedHandle::from_raw_handle(server.0) };
+        let server_sid = process_token_user_sid(HANDLE(server.as_raw_handle()))?;
+        // SAFETY: the pseudo handle of the current process is always valid.
+        let own_sid = process_token_user_sid(unsafe { GetCurrentProcess() })?;
+        Ok(server_sid == own_sid)
+    }
+}
 
 #[cfg(unix)]
 async fn connect_client(path: &std::path::Path) -> std::io::Result<tokio::net::UnixStream> {
@@ -342,6 +456,15 @@ async fn connect_initialized(
             path: path.to_path_buf(),
             source,
         })?;
+    // A credential goes only to a server that runs as this user. The endpoint
+    // name is predictable and, until the daemon holds it, anyone can create
+    // it: without this a local process could answer the first handshake with
+    // AUTH_REQUIRED and collect the token the retry then sends.
+    if credential.is_some() && !server_runs_as_this_user(&stream).unwrap_or(false) {
+        return Err(LocalRpcCallError::UntrustedServer {
+            path: path.to_path_buf(),
+        });
+    }
     let mut stream = BufReader::new(stream);
     let initialize = request_response(
         &mut stream,
@@ -1388,6 +1511,16 @@ mod platform {
 
 #[cfg(test)]
 mod tests {
+    /// A server in this very process runs as this user. The negative case
+    /// (another user's server) cannot be built without a second account; the
+    /// Windows verification job exercises the positive path on a real pipe.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_that_runs_as_this_user_is_trusted_with_a_credential() {
+        let (client, _server) = tokio::net::UnixStream::pair().unwrap();
+        assert!(server_runs_as_this_user(&client).unwrap());
+    }
+
     #[test]
     fn the_handshake_carries_no_credential_unless_the_operator_exported_one() {
         let bare = initialize_params(None);

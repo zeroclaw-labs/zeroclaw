@@ -14627,14 +14627,21 @@ async fn handle_estop_command(
                 }
             }
             // The daemon has a local user roster and admitted neither the
-            // transport nor the exported credential. Only the handshake ran:
-            // nothing was sent and the state did not change.
+            // transport nor the exported credential (or refused the request
+            // for lack of one). Either way the state did not change.
             Err(LocalRpcCallError::Remote { code, .. })
                 if code == i64::from(zeroclaw_api::jsonrpc::error_codes::AUTH_REQUIRED) =>
             {
                 bail!(t("cli-estop-auth-required", ""))
             }
             Err(LocalRpcCallError::Remote { message, .. }) => bail!(message),
+            // A server that does not run as this user answered; the exported
+            // credential was never sent to it.
+            Err(LocalRpcCallError::UntrustedServer { path }) => bail!(ta(
+                "cli-estop-server-untrusted",
+                &[("path", &path.display().to_string())],
+                ""
+            )),
             // The versions differ: only `initialize` was sent, so the request
             // did not reach the daemon and the state did not change.
             Err(LocalRpcCallError::VersionMismatch { daemon, cli }) => bail!(ta(
@@ -20652,6 +20659,7 @@ mod tests {
             "cli-estop-state-unknown",
             "cli-estop-version-mismatch",
             "cli-estop-auth-required",
+            "cli-estop-server-untrusted",
             "cli-estop-disabled",
             "cli-estop-kill-all",
             "cli-estop-revision",

@@ -58,6 +58,8 @@ fn zeroclaw_command(dir: &Path) -> Command {
         .env_remove("ZEROCLAW_DATA_DIR")
         .env_remove("ZEROCLAW_WORKSPACE")
         .env_remove("ZEROCLAW_SOCKET")
+        .env_remove("ZEROCLAW_AUTH_TOKEN")
+        .env_remove("ZEROCLAW_AUTH_PROVIDER")
         .arg("--config-dir")
         .arg(dir);
     command
@@ -199,6 +201,69 @@ runtime_profile = \"default\"
     .unwrap();
 }
 
+/// A daemon whose local user roster admits nobody on this machine (no uid
+/// matches, and the daemon's own uid is not trusted), with one pairing token.
+/// The transport admits the CLI no longer, so it must present the token.
+fn write_roster_config(dir: &Path, port: u16, state_file: &Path, token: &str) {
+    std::fs::write(
+        dir.join("config.toml"),
+        format!(
+            "schema_version = 4\nlocale = \"en\"\n\n[gateway]\nport = {port}\nrequire_pairing = true\npaired_tokens = [\"{token}\"]\n\n[permission_profiles.operator]\nadmin = true\n\n[users.alice]\nuid = 4242\npermission_profiles = [\"operator\"]\n\n[security]\ntrust_daemon_uid = false\n\n[security.otp]\nenabled = false\n\n[security.estop]\nenabled = true\nrequire_otp_to_resume = false\nstate_file = '{}'\n",
+            state_file.display()
+        ),
+    )
+    .unwrap();
+}
+
+/// The daemon answers `initialize`, with a result or with a refusal: with a
+/// roster configured the credential-less handshake is refused.
+fn rpc_initialize_answered(socket: &Path) -> bool {
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket) else {
+        return false;
+    };
+    if stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .is_err()
+        || writeln!(stream, "{RPC_INITIALIZE}").is_err()
+    {
+        return false;
+    }
+    let mut response = [0_u8; 4096];
+    let Ok(read) = stream.read(&mut response) else {
+        return false;
+    };
+    String::from_utf8_lossy(&response[..read]).contains("\"id\":1")
+}
+
+fn wait_until_answering(daemon: &mut KillOnDrop, dir: &Path, tag: &str) {
+    let socket = dir.join("data").join("daemon.sock");
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while Instant::now() < deadline {
+        if let Some(status) = daemon.0.try_wait().unwrap() {
+            panic!(
+                "the daemon exited before it answered: {status:?}\nstdout:\n{}\nstderr:\n{}",
+                log(dir, &format!("{tag}.stdout")),
+                log(dir, &format!("{tag}.stderr"))
+            );
+        }
+        if rpc_initialize_answered(&socket) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the daemon did not answer within 90 s");
+}
+
+/// `zeroclaw estop <args>` with `ZEROCLAW_AUTH_TOKEN` set to `token`.
+fn estop_with_token(dir: &Path, args: &[&str], token: &str) -> Output {
+    zeroclaw_command(dir)
+        .env("ZEROCLAW_AUTH_TOKEN", token)
+        .arg("estop")
+        .args(args)
+        .output()
+        .expect("failed to run zeroclaw estop")
+}
+
 fn wait_until_ready(daemon: &mut KillOnDrop, dir: &Path, tag: &str) {
     let socket = dir.join("data").join("daemon.sock");
     let deadline = Instant::now() + Duration::from_secs(90);
@@ -333,6 +398,58 @@ fn a_stop_the_cli_acknowledged_governs_the_daemons_own_dispatch_and_survives_res
     assert_ok(&estop(dir.path(), &["resume"]), "estop resume");
     let (ran, output, what) = run_probe("after resume");
     assert!(ran && output.contains(PROBE), "{what}");
+}
+
+/// With a local user roster that admits nobody on this machine the CLI's
+/// credential-less handshake is refused, which is every connection on a
+/// Windows named pipe. The exported credential is then what admits it: the
+/// handshake is repeated once with it, the request is sent once, and a wrong or
+/// missing token is refused with a message that says what to export.
+#[test]
+fn estop_reaches_a_daemon_whose_roster_admits_nobody_through_an_exported_token() {
+    const TOKEN: &str = "zc_component_estop_token";
+    let dir = tempfile::tempdir().unwrap();
+    let state_file = dir.path().join("estop-state.json");
+    let port = free_port();
+    write_roster_config(dir.path(), port, &state_file, TOKEN);
+
+    let mut daemon = spawn_daemon(dir.path(), port, "roster");
+    wait_until_answering(&mut daemon, dir.path(), "roster");
+
+    // No credential: refused, and the message says what to export.
+    let refused = estop(dir.path(), &["status"]);
+    assert!(!refused.status.success(), "{}", stderr_of(&refused));
+    assert!(
+        stderr_of(&refused).contains("ZEROCLAW_AUTH_TOKEN"),
+        "{}",
+        stderr_of(&refused)
+    );
+
+    // A wrong token is refused the same way and changes nothing.
+    let wrong = estop_with_token(dir.path(), &["status"], "zc_wrong");
+    assert!(!wrong.status.success(), "{}", stderr_of(&wrong));
+    assert!(
+        stderr_of(&wrong).contains("ZEROCLAW_AUTH_TOKEN"),
+        "{}",
+        stderr_of(&wrong)
+    );
+
+    // The right token admits it: status, engage, status again.
+    let status = assert_ok(
+        &estop_with_token(dir.path(), &["status"], TOKEN),
+        "estop status with the token",
+    );
+    assert!(status.contains("kill_all:        false"), "{status}");
+    let engaged = assert_ok(
+        &estop_with_token(dir.path(), &[], TOKEN),
+        "estop with the token",
+    );
+    assert!(engaged.contains("kill_all:        true"), "{engaged}");
+    let status = assert_ok(
+        &estop_with_token(dir.path(), &["status"], TOKEN),
+        "estop status after engage",
+    );
+    assert!(status.contains("kill_all:        true"), "{status}");
 }
 
 #[test]
