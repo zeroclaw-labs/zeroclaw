@@ -1219,8 +1219,14 @@ mod tests {
             zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await.unwrap() });
         for (name, expected) in [
             ("missing", "not found"),
-            ("research", "--profile NAME"),
-            ("jwt-expired", "--profile NAME"),
+            (
+                "research",
+                "auth refresh --model-provider openai-codex --profile NAME",
+            ),
+            (
+                "jwt-expired",
+                "auth login --model-provider openai-codex --profile NAME",
+            ),
         ] {
             let err = provider_in(&dir, Some(name))
                 .search_web_at(
