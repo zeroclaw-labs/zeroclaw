@@ -1174,19 +1174,6 @@ impl GoalRuntime {
         self.apply_submission(settings, submission).await
     }
 
-    async fn submit_with_launch_guard(
-        &self,
-        settings: &GoalHostSettings<'_>,
-        ingress: GoalIngressContext,
-        driver: Arc<dyn GoalSessionDriver>,
-        command: GoalCommand,
-        guard: &mut GoalLaunchGuard,
-    ) -> Result<GoalRuntimeSubmission> {
-        let submission = self.host.submit(settings, ingress, driver, command).await?;
-        self.apply_submission_with_launch_guard(settings, submission, Some(guard))
-            .await
-    }
-
     async fn submit_bound_with_launch_guard(
         &self,
         settings: &GoalHostSettings<'_>,
@@ -1250,14 +1237,13 @@ impl GoalRuntime {
                 } else {
                     GoalParentTurnKind::Resume
                 };
-                let scope = if let Some(scope) = guard.as_deref().and_then(GoalLaunchGuard::scope) {
-                    scope.clone()
-                } else {
-                    GoalExecutionScope::new(
+                let scope = match guard.as_deref() {
+                    Some(guard) => guard.scope().context("Goal launch scope missing")?.clone(),
+                    None => GoalExecutionScope::new(
                         projection.task_id.clone(),
                         submission.ingress().session_key().durable_id(),
                         projection.execution_epoch,
-                    )?
+                    )?,
                 };
                 (
                     Some(GoalExecutionRequest {

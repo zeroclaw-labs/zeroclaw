@@ -4888,16 +4888,28 @@ mod supervisor_error_contract {
         applied: AtomicBool,
     }
 
+    struct HoldLifecycleProjection {
+        scope: GoalExecutionScope,
+        status: TaskStatus,
+        extension_read: AtomicBool,
+        captured: AtomicBool,
+        snapshot_ready: Notify,
+        release_snapshot: Notify,
+    }
+
     tokio::task_local! {
         // Scope the injection to the cancel drainer, not the separately
         // spawned worker that also reads the task and extension as it settles.
         static CANCEL_DRAIN_REPLACEMENT: Arc<ReplaceDuringCancelDrain>;
         static MISSING_COMPLETION_PAUSE: Arc<PauseDuringMissingCompletion>;
+        static ADMISSION_PROJECTION_HELD: Arc<Notify>;
+        static HOLD_LIFECYCLE_PROJECTION: Arc<HoldLifecycleProjection>;
     }
 
     struct ProjectionRaceRegistry {
         store: Arc<SqliteTaskStore>,
         resume: Arc<ResumeAtProjection>,
+        admission_cleanup: Option<Arc<Notify>>,
     }
 
     impl ProjectionRaceRegistry {
@@ -5009,6 +5021,19 @@ mod supervisor_error_contract {
             session_id: &str,
         ) -> anyhow::Result<Option<TaskRecord>> {
             let current = self.store.current_goal_for_session(session_id).await?;
+            if let Some(task) = &current
+                && let Ok(hook) = HOLD_LIFECYCLE_PROJECTION.try_with(Arc::clone)
+                && task.id == hook.scope.task_id()
+                && task.status == hook.status
+                && hook.scope.execution_epoch().checked_add(1) == Some(task.execution_epoch)
+                && hook.extension_read.load(Ordering::SeqCst)
+                && !hook.captured.swap(true, Ordering::SeqCst)
+            {
+                // Hold only the recheck after the extension read. The ordinary
+                // drainer runs outside this task-local scope and sees live rows.
+                hook.snapshot_ready.notify_one();
+                hook.release_snapshot.notified().await;
+            }
             let armed = self.resume.lock().unwrap().clone();
             if let (Some(task), Some((supervisor, scope))) = (&current, armed)
                 && task.id == scope.task_id()
@@ -5043,6 +5068,12 @@ mod supervisor_error_contract {
         }
 
         async fn get_goal_task(&self, task_id: &str) -> anyhow::Result<Option<GoalTaskRecord>> {
+            if let Ok(entered) = ADMISSION_PROJECTION_HELD.try_with(Arc::clone) {
+                // The Start CAS returned Applied; the first projection read
+                // will not finish until the test drops the submission future.
+                entered.notify_one();
+                return std::future::pending().await;
+            }
             // Within public drain, the first extension read is classification;
             // the spawned worker cannot inherit this test's task-local hook.
             self.pause_during_missing_completion(
@@ -5050,7 +5081,16 @@ mod supervisor_error_contract {
                 MissingCompletionPausePoint::ExtensionRead,
             )
             .await?;
-            self.store.get_goal_task(task_id).await
+            let goal = self.store.get_goal_task(task_id).await?;
+            if let Ok(hook) = HOLD_LIFECYCLE_PROJECTION.try_with(Arc::clone)
+                && task_id == hook.scope.task_id()
+                && goal.as_ref().is_some_and(|goal| {
+                    goal.pending_call_epoch == Some(hook.scope.execution_epoch())
+                })
+            {
+                hook.extension_read.store(true, Ordering::SeqCst);
+            }
+            Ok(goal)
         }
 
         async fn create_or_replace_session_goal(
@@ -5068,9 +5108,18 @@ mod supervisor_error_contract {
             expected_epoch: i64,
             pause: GoalPauseState,
         ) -> anyhow::Result<GoalTransitionResult> {
-            self.store
+            let admission_cleanup = pause.reason == GoalPauseReason::ExternalDependency;
+            let transition = self
+                .store
                 .pause_session_goal(task_id, session_id, expected_epoch, pause)
-                .await
+                .await?;
+            if admission_cleanup
+                && transition == GoalTransitionResult::Applied
+                && let Some(cleanup) = &self.admission_cleanup
+            {
+                cleanup.notify_one();
+            }
+            Ok(transition)
         }
 
         async fn terminal_reason_for_session_goal(
@@ -5480,6 +5529,71 @@ mod supervisor_error_contract {
         }
     }
 
+    #[tokio::test]
+    async fn supervisor_dropped_start_settles_durable_epoch_while_projection_is_blocked() {
+        let store = Arc::new(SqliteTaskStore::new_in_memory().unwrap());
+        let projection_entered = Arc::new(Notify::new());
+        let cleanup = Arc::new(Notify::new());
+        let runtime = GoalRuntime::new(Arc::new(ProjectionRaceRegistry {
+            store: store.clone(),
+            resume: Arc::new(ResumeAtProjection::default()),
+            admission_cleanup: Some(cleanup.clone()),
+        }));
+        let supervisor = GoalExecutionSupervisor::new(Arc::new(
+            runtime.execution_engine(Arc::new(ScriptedAccountingFactory)),
+        ));
+        let config = valid_goal_config(true);
+        let settings = host_settings(&config);
+        let ingress = matrix_ingress();
+        let session_id = ingress.session_key().durable_id();
+        let driver = recording_driver(&ingress);
+        let mut submit = Box::pin(ADMISSION_PROJECTION_HELD.scope(
+            projection_entered.clone(),
+            supervisor.submit(
+                &settings,
+                ingress,
+                driver.clone(),
+                GoalCommand::Start {
+                    budget: zeroclaw_commands::goal::GoalBudgetSelection::Defaults,
+                    objective: "finish the bounded task".into(),
+                },
+            ),
+        ));
+        timeout(Duration::from_secs(1), async {
+            tokio::select! {
+                result = &mut submit => panic!("submission escaped the projection gate: {result:?}"),
+                () = projection_entered.notified() => {},
+            }
+        })
+        .await
+        .expect("supervised Start never entered its post-commit projection");
+        let admitted = store
+            .current_goal_for_session(&session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admitted.status, TaskStatus::Running);
+        assert_eq!(admitted.execution_epoch, 1);
+
+        drop(submit);
+        timeout(Duration::from_secs(1), cleanup.notified())
+            .await
+            .expect("dropping the projection future must settle the admitted epoch");
+        let settled = store
+            .current_goal_for_session(&session_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let goal = store.get_goal_task(&admitted.id).await.unwrap().unwrap();
+        assert_eq!(settled.id, admitted.id);
+        assert_eq!(settled.status, TaskStatus::Paused);
+        assert_eq!(settled.execution_epoch, admitted.execution_epoch + 1);
+        assert_eq!(goal.pause_reason, Some(GoalPauseReason::ExternalDependency));
+        assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
+        assert!(goal.pending_call_id.is_none());
+        assert_eq!(driver.execution_acquires.load(Ordering::SeqCst), 0);
+    }
+
     async fn fenced_pause_projection(
         resume_between_reads: bool,
     ) -> (Fixture, Option<GoalResponse>) {
@@ -5489,6 +5603,7 @@ mod supervisor_error_contract {
                 Arc::new(ProjectionRaceRegistry {
                     store,
                     resume: Arc::clone(&resume),
+                    admission_cleanup: None,
                 })
             })
             .await;
@@ -5540,6 +5655,286 @@ mod supervisor_error_contract {
             response.is_none(),
             "the superseded pause must not be projected with resumed extension data: {response:?}"
         );
+    }
+
+    async fn assert_lifecycle_receipt_survives_projection_race(
+        command: GoalCommand,
+        action: zeroclaw_goal::GoalPendingAction,
+        transition_status: TaskStatus,
+        final_status: TaskStatus,
+    ) {
+        let mut fixture = Fixture::new_with_registry(
+            HeldTurn::Parent,
+            Some(ScriptedFault::ParentError),
+            Some(GoalAccountingState::Missing),
+            false,
+            |store| {
+                Arc::new(ProjectionRaceRegistry {
+                    store,
+                    resume: Arc::new(ResumeAtProjection::default()),
+                    admission_cleanup: None,
+                })
+            },
+        )
+        .await;
+        fixture.start().await;
+        let hook = Arc::new(HoldLifecycleProjection {
+            scope: fixture.scope.clone(),
+            status: transition_status,
+            extension_read: AtomicBool::new(false),
+            captured: AtomicBool::new(false),
+            snapshot_ready: Notify::new(),
+            release_snapshot: Notify::new(),
+        });
+        let settings = host_settings(&fixture.config);
+        let submit = HOLD_LIFECYCLE_PROJECTION.scope(
+            hook.clone(),
+            fixture
+                .supervisor
+                .submit(&settings, matrix_ingress(), fixture.driver.clone(), command),
+        );
+        let drain = async {
+            hook.snapshot_ready.notified().await;
+            let pending_task = fixture.task().await;
+            assert_eq!(pending_task.status, transition_status);
+            assert_eq!(
+                pending_task.execution_epoch,
+                fixture.scope.execution_epoch() + 1
+            );
+            assert_eq!(
+                fixture.goal().await.pending_call_epoch,
+                Some(fixture.scope.execution_epoch())
+            );
+            assert!(fixture.supervisor.owns_scope(&fixture.scope).await);
+            drain_fixture_provider_failure(&fixture, &fixture.scope).await;
+            assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+            assert_eq!(fixture.task().await.status, final_status);
+            hook.release_snapshot.notify_one();
+        };
+        let (submission, ()) = timeout(Duration::from_secs(1), async {
+            tokio::join!(submit, drain)
+        })
+        .await
+        .expect("hold the projection recheck until the ordinary drain retires the worker");
+        let mut submission = submission.unwrap();
+        assert_eq!(
+            submission.response(),
+            &GoalResponse::TransitionPending(action)
+        );
+        let response = fixture
+            .supervisor
+            .launch_after_response(&fixture.source, &mut submission)
+            .await
+            .unwrap();
+        let projection = match (final_status, response) {
+            (TaskStatus::Failed, Some(GoalResponse::Terminal(projection)))
+            | (TaskStatus::Cancelled, Some(GoalResponse::Cancelled(projection))) => projection,
+            (_, response) => {
+                panic!("the receipt must report its exact final outcome: {response:?}")
+            }
+        };
+        let task = fixture.task().await;
+        assert_eq!(projection.task_id, fixture.scope.task_id());
+        assert_eq!(projection.status, final_status);
+        assert_eq!(projection.execution_epoch, task.execution_epoch);
+        assert_eq!(projection.accounting_state, GoalAccountingState::Missing);
+        let goal = fixture.goal().await;
+        assert!(goal.pending_call_id.is_none());
+        assert!(goal.pending_call_epoch.is_none());
+        if final_status == TaskStatus::Failed {
+            assert_eq!(
+                fixture.reason().await.as_deref(),
+                Some("accounting_missing_or_invalid")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn supervisor_pause_receipt_survives_ordinary_drain_during_submission_projection() {
+        assert_lifecycle_receipt_survives_projection_race(
+            GoalCommand::Pause { immediate: true },
+            zeroclaw_goal::GoalPendingAction::Pause,
+            TaskStatus::Paused,
+            TaskStatus::Failed,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_cancel_receipt_survives_ordinary_drain_during_submission_projection() {
+        assert_lifecycle_receipt_survives_projection_race(
+            GoalCommand::Cancel,
+            zeroclaw_goal::GoalPendingAction::Cancel,
+            TaskStatus::Cancelled,
+            TaskStatus::Cancelled,
+        )
+        .await;
+    }
+
+    async fn drain_fixture_provider_failure(fixture: &Fixture, scope: &GoalExecutionScope) {
+        fixture.driver.release.add_permits(1);
+        let error = timeout(Duration::from_secs(1), fixture.supervisor.drain(scope))
+            .await
+            .expect("the released fixture worker must settle")
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("fixture provider failed"));
+    }
+
+    async fn submit_fixture_resume(fixture: &Fixture) -> zeroclaw_goal::GoalExecutionSubmission {
+        let submission = fixture
+            .supervisor
+            .submit(
+                &host_settings(&fixture.config),
+                matrix_ingress(),
+                fixture.driver.clone(),
+                GoalCommand::Resume { response: None },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(submission.response(), GoalResponse::Resumed(_)));
+        submission
+    }
+
+    async fn start_fixture_near_epoch_ceiling(accounting: Option<GoalAccountingState>) -> Fixture {
+        let mut fixture =
+            Fixture::new(HeldTurn::Parent, ScriptedFault::ParentError, accounting).await;
+        let mut initial = fixture.started.take().unwrap();
+        fixture
+            .supervisor
+            .pause_before_launch(&mut initial, GoalPauseReason::OperatorPaused)
+            .await
+            .unwrap();
+        drop(initial);
+        let paused = fixture.task().await;
+        assert_eq!(paused.status, TaskStatus::Paused);
+        // Skip only the early epochs, then use real transition predicates for
+        // acquiring and fencing the worker and settling the saturated task.
+        assert_eq!(
+            rusqlite::Connection::open(&fixture.driver.inner.control_db)
+                .unwrap()
+                .execute(
+                    "UPDATE tasks SET execution_epoch = ?1
+                      WHERE id = ?2 AND session_id = ?3 AND kind = 'goal'
+                        AND status = 'paused' AND execution_epoch = ?4",
+                    rusqlite::params![
+                        i64::MAX - 3,
+                        fixture.scope.task_id(),
+                        fixture.scope.session_id(),
+                        paused.execution_epoch,
+                    ],
+                )
+                .unwrap(),
+            1
+        );
+        fixture.started = Some(submit_fixture_resume(&fixture).await);
+        let running = fixture.task().await;
+        assert_eq!(running.id, fixture.scope.task_id());
+        assert_eq!(running.status, TaskStatus::Running);
+        assert_eq!(running.execution_epoch, i64::MAX - 2);
+        fixture.scope = GoalExecutionScope::new(
+            running.id,
+            fixture.scope.session_id(),
+            running.execution_epoch,
+        )
+        .unwrap();
+        fixture.start().await;
+        fixture
+    }
+
+    #[tokio::test]
+    async fn supervisor_pause_receipt_omits_resumed_failure_at_epoch_ceiling() {
+        let fixture = start_fixture_near_epoch_ceiling(None).await;
+        let mut pause = fixture.pause().await;
+        let paused = fixture.task().await;
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert_eq!(paused.execution_epoch, i64::MAX - 1);
+        drain_fixture_provider_failure(&fixture, &fixture.scope).await;
+        assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+
+        // Model the competing commits between the receipt handoff's lease
+        // release and its first read. Use the guarded store transitions so
+        // this setup need not bypass the supervisor's command serialization.
+        assert_eq!(
+            fixture
+                .store
+                .resume_session_goal(
+                    &paused.id,
+                    fixture.scope.session_id(),
+                    paused.execution_epoch,
+                    paused.owner_pid,
+                    &paused.owner_boot_id,
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let resumed = fixture.task().await;
+        assert_eq!(resumed.id, paused.id);
+        assert_eq!(resumed.status, TaskStatus::Running);
+        assert_eq!(resumed.execution_epoch, i64::MAX);
+        assert_eq!(
+            fixture
+                .store
+                .finish_session_goal(
+                    &resumed.id,
+                    fixture.scope.session_id(),
+                    resumed.execution_epoch,
+                    TaskStatus::Failed,
+                    Some("parent_operation_failed".into()),
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        let failed = fixture.task().await;
+        assert_eq!(failed.id, paused.id);
+        assert_eq!(failed.status, TaskStatus::Failed);
+        assert_eq!(failed.execution_epoch, i64::MAX);
+        assert_eq!(fixture.goal().await.pause_reason, None);
+        assert_eq!(
+            fixture.reason().await.as_deref(),
+            Some("parent_operation_failed")
+        );
+        let response = fixture
+            .supervisor
+            .launch_after_response(&fixture.source, &mut pause)
+            .await
+            .unwrap();
+        assert!(
+            response.is_none(),
+            "the resumed epoch's failure cannot complete the old Pause: {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn supervisor_pause_receipt_reports_direct_paused_failure_at_epoch_ceiling() {
+        let fixture = start_fixture_near_epoch_ceiling(Some(GoalAccountingState::Missing)).await;
+        let mut pause = fixture.pause().await;
+        let paused = fixture.task().await;
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert_eq!(paused.execution_epoch, i64::MAX - 1);
+        drain_fixture_provider_failure(&fixture, &fixture.scope).await;
+        assert!(!fixture.supervisor.owns_scope(&fixture.scope).await);
+        assert_eq!(
+            fixture.reason().await.as_deref(),
+            Some("accounting_missing_or_invalid")
+        );
+        let response = fixture
+            .supervisor
+            .launch_after_response(&fixture.source, &mut pause)
+            .await
+            .unwrap();
+        let Some(GoalResponse::Terminal(projection)) = response else {
+            panic!("direct failure of the saturated Pause must still be reported: {response:?}");
+        };
+        assert_eq!(projection.task_id, paused.id);
+        assert_eq!(projection.status, TaskStatus::Failed);
+        assert_eq!(projection.execution_epoch, i64::MAX);
+        assert_eq!(
+            projection.pause_reason,
+            Some(GoalPauseReason::OperatorPaused)
+        );
+        assert_eq!(projection.accounting_state, GoalAccountingState::Missing);
     }
 
     #[tokio::test]
@@ -5620,6 +6015,7 @@ mod supervisor_error_contract {
                 Arc::new(ProjectionRaceRegistry {
                     store,
                     resume: Arc::new(ResumeAtProjection::default()),
+                    admission_cleanup: None,
                 })
             },
         )
@@ -6372,6 +6768,7 @@ mod supervisor_error_contract {
                 Arc::new(ProjectionRaceRegistry {
                     store,
                     resume: Arc::new(ResumeAtProjection::default()),
+                    admission_cleanup: None,
                 })
             },
         )
