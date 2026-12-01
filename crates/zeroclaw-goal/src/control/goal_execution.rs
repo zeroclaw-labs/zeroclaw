@@ -177,7 +177,7 @@ pub struct GoalExecutionSupervisor {
         Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<GoalFailurePublication>>>>>,
     restart_gate: Option<Arc<GoalExecutionRestartGate>>,
     /// Process-local cancellation only; task rows remain lifecycle authority.
-    pending_boundaries: Mutex<HashMap<String, Vec<GoalParentTurnCheckpoint>>>,
+    pending_boundaries: Mutex<HashMap<String, Vec<deferred_control::PendingBoundary>>>,
     custody_gate: GoalSupervisorCustodyGate,
 }
 
@@ -608,7 +608,8 @@ impl GoalExecutionSupervisor {
     /// epoch remains supervisor-owned. Lifecycle callers must drain the old
     /// epoch first, preserving the durable epoch fence instead of relying on
     /// a best-effort detached task.
-    /// The caller must retain admission custody until worker registration.
+    /// The caller must retain admission custody and the bound session command
+    /// lease until worker registration, serializing it with control intake.
     /// Supply the host generation's canonical live-config source; settings
     /// are resolved by the worker immediately before execution acquisition.
     pub async fn launch(
@@ -636,6 +637,7 @@ impl GoalExecutionSupervisor {
         let engine = Arc::clone(&self.engine);
         let execution_epoch = scope.execution_epoch();
         let checkpoint = GoalParentTurnCheckpoint::new();
+        self.hand_off_pending_boundaries(&scope, &checkpoint).await;
         let worker_checkpoint = checkpoint.clone();
         let failure_publication = Arc::new(Mutex::new(GoalFailurePublication::default()));
         let worker_failure_publication = Arc::clone(&failure_publication);
