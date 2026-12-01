@@ -1,6 +1,6 @@
 //! Hardware peripherals — STM32, RPi GPIO, etc.
 //! Peripherals extend the agent with physical capabilities. See
-//! `docs/hardware-peripherals-design.md` for the full design.
+//! `docs/book/src/hardware/hardware-peripherals-design.md` for the full design.
 
 pub mod traits;
 
