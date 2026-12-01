@@ -4,7 +4,7 @@ use crate::cron::store::{
 };
 use crate::cron::{
     CronJob, DeliveryConfig, JobType, Schedule, SessionTarget, all_overdue_jobs, claim_job,
-    clear_stale_locks, due_jobs, next_run_for_schedule, release_job, skip_missed_run,
+    clear_stale_locks, due_jobs_where, next_run_for_schedule, release_job, skip_missed_run,
     sync_declarative_jobs,
 };
 use crate::live_config_authority::{
@@ -584,7 +584,7 @@ pub async fn run_with_capability(
                 let selection_config = execution_selection.as_ref()
                     .map(|selection| selection.config_handle().read().clone());
                 let config = selection_config.as_ref().unwrap_or(&config);
-                let jobs = match due_jobs(config, Utc::now()) {
+                let jobs = match select_due_jobs(config, Utc::now()) {
                     Ok(jobs) => jobs,
                     Err(e) => {
                         crate::health::mark_component_error(SCHEDULER_COMPONENT, e.to_string());
@@ -1041,6 +1041,15 @@ fn agent_job_turn<'a>(
         job,
         execution_admission,
     ))
+}
+
+/// The jobs one poll may run. The emergency stop is asked here, before
+/// `max_tasks` truncates the list: a job the stop refuses would otherwise be
+/// selected, claimed, released and selected again at the head of the queue on
+/// every poll, and with `max_tasks` of them overdue it would starve the jobs
+/// the stop does not refuse (a tool freeze of `shell` refuses shell jobs only).
+fn select_due_jobs(config: &Config, now: DateTime<Utc>) -> Result<Vec<CronJob>> {
+    due_jobs_where(config, now, |job| stop_refusal(job).is_ok())
 }
 
 fn claim_due_jobs(config: &Config, jobs: Vec<CronJob>) -> Vec<CronJob> {
@@ -3999,6 +4008,62 @@ mod tests {
         }
         let attempts = std::fs::read_to_string(config.data_dir.join("attempts.log")).unwrap();
         assert_eq!(attempts.lines().count(), 1, "{attempts}");
+    }
+
+    /// Jobs the stop refuses must not hold the `max_tasks` slots: with one slot
+    /// and an older shell job under a freeze of `shell`, the newer agent job,
+    /// which the freeze does not refuse, is the one a poll selects.
+    #[tokio::test]
+    async fn a_job_the_stop_refuses_does_not_hold_a_max_tasks_slot() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp).await;
+        config.scheduler.max_tasks = 1;
+        let first = Utc::now() + ChronoDuration::hours(1);
+        let older_shell = cron::add_shell_job(
+            &config,
+            TEST_AGENT,
+            None,
+            Schedule::At { at: first },
+            "echo older",
+        )
+        .unwrap();
+        let newer_agent = cron::add_agent_job(
+            &config,
+            TEST_AGENT,
+            Some("newer".into()),
+            Schedule::At {
+                at: first + ChronoDuration::hours(1),
+            },
+            "Hello",
+            SessionTarget::Isolated,
+            None,
+            None,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
+        let later = Utc::now() + ChronoDuration::hours(3);
+
+        // Control: with no stop, the older job takes the single slot.
+        let plain = select_due_jobs(&config, later).unwrap();
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].id, older_shell.id);
+
+        let gate: Arc<dyn zeroclaw_api::dispatch_gate::DispatchGate> = Arc::new(FreezeShellGate);
+        let frozen = zeroclaw_api::dispatch_gate::with_scoped_gate(gate, async {
+            select_due_jobs(&config, later)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            frozen.iter().map(|job| job.id.as_str()).collect::<Vec<_>>(),
+            vec![newer_agent.id.as_str()],
+            "the frozen shell job must not hold the only slot"
+        );
+        // Selection claims nothing: the refused job is untouched.
+        assert!(claim_job(&config, &older_shell.id, Utc::now()).unwrap());
+        release_job(&config, &older_shell.id).unwrap();
     }
 
     #[tokio::test]
