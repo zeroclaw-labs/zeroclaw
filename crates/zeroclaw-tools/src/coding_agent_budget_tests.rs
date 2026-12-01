@@ -14,8 +14,7 @@ use zeroclaw_api::tool::Tool;
 use zeroclaw_config::autonomy::AutonomyLevel;
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::schema::{
-    AgyCliConfig, ClaudeCodeConfig, ClaudeCodeRunnerConfig, CodexCliConfig,
-    OpenCodeCliConfig,
+    AgyCliConfig, ClaudeCodeConfig, ClaudeCodeRunnerConfig, CodexCliConfig, OpenCodeCliConfig,
 };
 
 #[derive(Debug)]

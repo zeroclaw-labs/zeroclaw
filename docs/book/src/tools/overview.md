@@ -215,14 +215,12 @@ Selected tools also retain these prerequisites:
 | Hardware probes | `--features hardware`: GPIO reads/writes, device discovery, firmware flashing |
 | `sop_*` tools | Registered when the SOP runtime is enabled (`sop.sops_dir` set to a non-empty value; unset by default, which disables it; the documented value is `shared/sops`): run and inspect SOPs |
 | `discord_search` | Registered when a Discord alias has `archive` enabled |
-| `claude_code`, `codex_cli`, `gemini_cli`, `agy_cli`, `opencode_cli` | `enabled = true` in the matching `[<tool>]` section. Delegate a coding task to an external coding-agent CLI; see [Antigravity CLI](#antigravity-cli-agy_cli) for `agy_cli` |
+| `claude_code`, `codex_cli`, `agy_cli`, `opencode_cli` | `enabled = true` in the matching `[<tool>]` section. Delegate a coding task to an external coding-agent CLI; see [Antigravity CLI](#antigravity-cli-agy_cli) for `agy_cli` |
 
 ### Antigravity CLI (`agy_cli`)
 
 `agy_cli` delegates a coding task to Google's Antigravity CLI (`agy`), the
-successor of Gemini CLI for Google AI subscription accounts. Use `gemini_cli`
-only if you still have Gemini CLI access through Gemini Code Assist or a
-Gemini API key.
+successor of Gemini CLI for Google AI subscription accounts.
 
 Install `agy` and sign in once interactively, then enable the tool:
 
