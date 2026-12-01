@@ -12,18 +12,28 @@ use zeroclaw_api::{
     model_provider::{ChatMessage, TokenUsage},
     task::TaskStatus,
 };
-use zeroclaw_commands::goal::{GoalBudgetLimits, GoalBudgetSelection, GoalCommand};
-use zeroclaw_config::{cost::CostTracker, schema::CostConfig};
+use zeroclaw_commands::goal::{GoalBudgetSelection, GoalCommand};
+use zeroclaw_config::{
+    cost::CostTracker,
+    goal::{GoalConfig, GoalVerifierConfig},
+    live::LiveConfig,
+    providers::ModelProviderRef,
+    schema::{
+        AliasedAgentConfig, Config, CostConfig, MatrixConfig, ModelProviderConfig,
+        OpenAIModelProviderConfig,
+    },
+};
 use zeroclaw_goal::{
     GoalAccountingState, GoalExecutionNotice, GoalExecutionScope, GoalExecutionSupervisor,
-    GoalHostSettings, GoalIngressContext, GoalIngressPrincipal, GoalOperationScope, GoalParentTurn,
-    GoalParentTurnCheckpoint, GoalParentTurnKind, GoalParentTurnResult, GoalPauseReason,
-    GoalResponse, GoalRuntime, GoalSessionBinding, GoalSessionDriver, GoalSessionExecutionLease,
-    GoalSessionKey, GoalSessionLease, GoalTaskRegistry, GoalTransitionResult, GoalVerifierResult,
-    GoalVerifierTurn,
+    GoalHostSettingsSource, GoalIngressContext, GoalIngressPrincipal, GoalOperationScope,
+    GoalParentTurn, GoalParentTurnCheckpoint, GoalParentTurnKind, GoalParentTurnResult,
+    GoalPauseReason, GoalResponse, GoalRuntime, GoalSessionBinding, GoalSessionDriver,
+    GoalSessionExecutionLease, GoalSessionKey, GoalSessionLease, GoalTaskRegistry,
+    GoalTransitionResult, GoalVerifierResult, GoalVerifierTurn,
     accounting::{
         GOAL_OPERATION_ACCOUNTING, GoalOperationRequest, GoalOperationSettlement, GoalUsageEvent,
     },
+    control::GoalParentTurnInput,
 };
 use zeroclaw_runtime::{
     control_plane::SqliteTaskStore,
@@ -31,6 +41,10 @@ use zeroclaw_runtime::{
 };
 
 #[path = "support/goal_transition_fault.rs"]
+#[allow(
+    dead_code,
+    reason = "shared fault fixture serves several integration targets"
+)]
 mod goal_transition_fault;
 use goal_transition_fault::{FenceAdmissionObservation, FinishFaultRegistry};
 
@@ -122,6 +136,7 @@ impl FenceLease {
         accountant
             .settle(GoalOperationSettlement {
                 accounting_state: GoalAccountingState::Complete,
+                issues: Vec::new(),
                 events: vec![GoalUsageEvent {
                     provider_ref: "fixture.route".into(),
                     model: "fixture-model".into(),
@@ -194,7 +209,10 @@ impl GoalSessionExecutionLease for FenceLease {
     fn session_key(&self) -> &GoalSessionKey {
         &self.key
     }
-    fn canonical_history(&self) -> anyhow::Result<Vec<ChatMessage>> {
+    async fn canonical_history(
+        &mut self,
+        _: &GoalParentTurnInput,
+    ) -> anyhow::Result<Vec<ChatMessage>> {
         Ok(vec![])
     }
 
@@ -255,6 +273,47 @@ impl GoalSessionExecutionLease for FenceLease {
     }
 }
 
+fn fixture_settings_source() -> GoalHostSettingsSource {
+    let mut config = Config {
+        goal: GoalConfig {
+            enabled: true,
+            default_token_limit: Some(100),
+            verifier: GoalVerifierConfig {
+                model_provider: ModelProviderRef::new("openai.default"),
+                model: None,
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    config.agents.insert(
+        "fixture-agent".into(),
+        AliasedAgentConfig {
+            channels: vec!["matrix.fixture".into()],
+            ..Default::default()
+        },
+    );
+    config.channels.matrix.insert(
+        "fixture".into(),
+        MatrixConfig {
+            enabled: true,
+            homeserver: "https://matrix.example.invalid".into(),
+            ..Default::default()
+        },
+    );
+    config.providers.models.openai.insert(
+        "default".into(),
+        OpenAIModelProviderConfig {
+            base: ModelProviderConfig {
+                model: Some("fixture-model".into()),
+                ..Default::default()
+            },
+        },
+    );
+    let live = LiveConfig::new(config);
+    GoalHostSettingsSource::new(live.handle(), 42, "fixture-boot").unwrap()
+}
+
 async fn run_case(
     key: GoalSessionKey,
     window: Window,
@@ -271,7 +330,10 @@ async fn run_case(
     let ingress = GoalIngressContext::trusted(
         key.clone(),
         "fixture-agent",
-        "fixture-origin",
+        match &key {
+            GoalSessionKey::Matrix { .. } => "matrix:fixture:!room:example.invalid".to_owned(),
+            GoalSessionKey::ZeroCode { raw_session_id } => format!("zerocode:{raw_session_id}"),
+        },
         match &key {
             GoalSessionKey::Matrix { .. } => GoalIngressPrincipal::Matrix {
                 raw_mxid: "@fixture:example.invalid".into(),
@@ -318,19 +380,10 @@ async fn run_case(
         store: store.clone(),
         events: events.clone(),
     });
-    let settings = GoalHostSettings::new(
-        true,
-        GoalBudgetLimits {
-            token_limit: Some(100),
-            cost_limit_usd: None,
-        },
-        42,
-        "fixture-boot",
-    )
-    .unwrap();
+    let source = fixture_settings_source();
     let mut started = supervisor
         .submit(
-            settings.clone(),
+            &source.snapshot().settings(),
             ingress.clone(),
             driver.clone(),
             GoalCommand::Start {
@@ -352,7 +405,7 @@ async fn run_case(
         "Fence contract diagnostic capture probe"
     );
     supervisor
-        .launch_after_response(settings.clone(), &mut started)
+        .launch_after_response(&source, &mut started)
         .await
         .unwrap();
     timeout(Duration::from_secs(5), gate.ready.notified())
@@ -362,7 +415,7 @@ async fn run_case(
         Control::Pause | Control::PauseAndResume | Control::Cancel => {
             let mut submission = supervisor
                 .submit(
-                    settings.clone(),
+                    &source.snapshot().settings(),
                     ingress.clone(),
                     driver.clone(),
                     if control == Control::Cancel {
@@ -382,7 +435,7 @@ async fn run_case(
             gate.released.notify_one();
             timeout(
                 Duration::from_secs(5),
-                supervisor.launch_after_response(settings.clone(), &mut submission),
+                supervisor.launch_after_response(&source, &mut submission),
             )
             .await
             .unwrap()
@@ -395,11 +448,19 @@ async fn run_case(
                 if control == Control::Restart {
                     controller.pause_for_restart().await
                 } else {
-                    let cancellation = controller.pause_for_external_cancellation(&session).await?;
+                    let cancellation = controller
+                        .capture_external_cancellation(&session)
+                        .await?
+                        .expect("the admitted Goal owns an external-stop scope")
+                        .fence()
+                        .await
+                        .drain()
+                        .await;
+                    assert!(cancellation.operation_drained);
                     if let Some(delivery) = cancellation.failure_notice {
                         delivery.withdraw().await;
                     }
-                    Ok(())
+                    cancellation.error.map_or(Ok(()), Err)
                 }
             });
             timeout(
@@ -439,7 +500,7 @@ async fn run_case(
     );
     let expected_status = if control == Control::Cancel {
         TaskStatus::Cancelled
-    } else if plain_error || uncertainty != Uncertainty::None {
+    } else if uncertainty != Uncertainty::None {
         TaskStatus::Failed
     } else {
         TaskStatus::Paused
@@ -499,6 +560,12 @@ async fn run_case(
     );
     if expected_status != TaskStatus::Failed {
         assert_eq!(events.len(), 1);
+        if plain_error {
+            assert_eq!(
+                events,
+                ["host_error:fixture plain parent failure after pause"]
+            );
+        }
         assert_eq!(terminal_verifier_diagnostics, 0);
         assert_eq!(verifier_operation_diagnostics, 0);
         assert_eq!(task.execution_epoch, original.execution_epoch + 1);
@@ -517,21 +584,35 @@ async fn run_case(
         }
     } else {
         assert_eq!(events.len(), 3);
-        assert_eq!(
-            events[1],
-            "core_error:Goal failure lost its execution fence"
-        );
+        let (core_error, terminal_reason) = match uncertainty {
+            Uncertainty::None => {
+                unreachable!("a settled operation cannot replace the committed pause")
+            }
+            Uncertainty::Pending => (
+                concat!(
+                    "core_error:Goal failure lost its execution fence: Goal accounting is ",
+                    "incomplete: an earlier Goal model call has not settled; ",
+                    "no further Goal model call will be admitted"
+                ),
+                "accounting_outcome_unknown",
+            ),
+            Uncertainty::Missing => (
+                concat!(
+                    "core_error:Goal failure lost its execution fence: Goal accounting is ",
+                    "incomplete: usage was not reported for an earlier Goal model call; ",
+                    "no further Goal model call will be admitted"
+                ),
+                "accounting_missing_or_invalid",
+            ),
+        };
+        assert_eq!(events[1], core_error);
         assert_eq!(
             store
                 .terminal_reason_for_session_goal(&task.id, &key.durable_id())
                 .await
                 .unwrap()
                 .as_deref(),
-            Some(if uncertainty == Uncertainty::Pending {
-                "accounting_outcome_unknown"
-            } else {
-                "executor_failed"
-            })
+            Some(terminal_reason)
         );
         assert_eq!(
             events
@@ -544,7 +625,7 @@ async fn run_case(
     if control == Control::PauseAndResume {
         let mut resumed = supervisor
             .submit(
-                settings.clone(),
+                &source.snapshot().settings(),
                 ingress,
                 driver,
                 GoalCommand::Resume { response: None },
@@ -562,7 +643,7 @@ async fn run_case(
         let scope = GoalExecutionScope::new(&running.id, key.durable_id(), running.execution_epoch)
             .unwrap();
         supervisor
-            .launch_after_response(settings, &mut resumed)
+            .launch_after_response(&source, &mut resumed)
             .await
             .unwrap();
         assert_eq!(
