@@ -14,7 +14,7 @@ use zeroclaw_api::tool_carrier::{
     CarrierKind, CarrierParts, classify, image_refs, is_tool_result_carrier, rebuild_carrier,
     render_prompt_tool_carrier,
 };
-use zeroclaw_config::schema::{MultimodalConfig, build_runtime_proxy_client_with_timeouts};
+use zeroclaw_config::schema::MultimodalConfig;
 
 pub const IMAGE_MARKER_PREFIX: &str = "[IMAGE:";
 
@@ -1810,7 +1810,7 @@ async fn normalize_carrier_attachments(
     message: &ChatMessage,
     config: &MultimodalConfig,
     max_bytes: usize,
-    remote_client: &Client,
+    nat64_prefixes: &[String],
     ctx: &ImageNormalizeCtx<'_>,
     cache: Option<&mut LocalImageCache>,
     remaining_budget: &mut u64,
@@ -1828,7 +1828,7 @@ async fn normalize_carrier_attachments(
         &refs,
         config,
         max_bytes,
-        remote_client,
+        nat64_prefixes,
         ctx,
         cache,
         remaining_budget,
@@ -1872,29 +1872,64 @@ async fn normalize_carrier_attachments(
     ))
 }
 
-pub async fn prepare_messages_for_provider(
+/// Borrow the image limits and the installation's outbound address policy
+/// together for one preparation pass, including cached and retry paths.
+#[derive(Clone, Copy)]
+pub struct ImagePreparationPolicy<'a> {
+    config: &'a MultimodalConfig,
+    nat64_prefixes: &'a [String],
+}
+
+impl<'a> ImagePreparationPolicy<'a> {
+    pub fn new(config: &'a MultimodalConfig, nat64_prefixes: &'a [String]) -> Self {
+        Self {
+            config,
+            nat64_prefixes,
+        }
+    }
+
+    pub fn for_turn(
+        config: &'a MultimodalConfig,
+        root: Option<&'a zeroclaw_config::schema::Config>,
+    ) -> Self {
+        Self::new(
+            config,
+            root.map_or(&[], |root| root.security.nat64_prefixes.as_slice()),
+        )
+    }
+}
+
+// Standalone library callers have no installation-level network configuration.
+impl<'a> From<&'a MultimodalConfig> for ImagePreparationPolicy<'a> {
+    fn from(config: &'a MultimodalConfig) -> Self {
+        Self::new(config, &[])
+    }
+}
+
+pub async fn prepare_messages_for_provider<'a>(
     messages: &[ChatMessage],
-    config: &MultimodalConfig,
+    config: impl Into<ImagePreparationPolicy<'a>>,
 ) -> anyhow::Result<PreparedMessages> {
-    prepare_messages_inner(messages, config, None).await
+    prepare_messages_inner(messages, config.into(), None).await
 }
 
 /// Like [`prepare_messages_for_provider`] but reuses a [`LocalImageCache`]
 /// across calls so each unique local image file is read from disk at most
 /// once per session (or once per modification for mutable files).
-pub async fn prepare_messages_for_provider_cached(
+pub async fn prepare_messages_for_provider_cached<'a>(
     messages: &[ChatMessage],
-    config: &MultimodalConfig,
+    config: impl Into<ImagePreparationPolicy<'a>>,
     cache: &mut LocalImageCache,
 ) -> anyhow::Result<PreparedMessages> {
-    prepare_messages_inner(messages, config, Some(cache)).await
+    prepare_messages_inner(messages, config.into(), Some(cache)).await
 }
 
 async fn prepare_messages_inner(
     messages: &[ChatMessage],
-    config: &MultimodalConfig,
+    policy: ImagePreparationPolicy<'_>,
     mut cache: Option<&mut LocalImageCache>,
 ) -> anyhow::Result<PreparedMessages> {
+    let config = policy.config;
     // Strip loadable audio markers before any provider sees the history. Left
     // in place, an audio path reaches the model as literal text and fails
     // silently — the model typically hallucinates having played the file,
@@ -1946,7 +1981,6 @@ async fn prepare_messages_inner(
     // budget further bounds total work, (2) most images that pass the
     // encoded-byte check will decode successfully, and (3) preventing the
     // resource exhaustion hazard takes precedence over the marginal UX loss.
-    let remote_client = build_runtime_proxy_client_with_timeouts("model_provider.ollama", 30, 10);
     // First pass: apply age-based trimming when configured.
     let age_trimmed = if config.max_image_turns > 0 {
         let before = count_image_markers_with_current_turn_tool_results(
@@ -2049,7 +2083,7 @@ async fn prepare_messages_inner(
                 message,
                 config,
                 max_bytes,
-                &remote_client,
+                policy.nat64_prefixes,
                 &ImageNormalizeCtx {
                     message_index: index,
                     role: &message.role,
@@ -2094,7 +2128,7 @@ async fn prepare_messages_inner(
             &refs,
             config,
             max_bytes,
-            &remote_client,
+            policy.nat64_prefixes,
             &ImageNormalizeCtx {
                 message_index: index,
                 role: &message.role,
@@ -2539,7 +2573,7 @@ async fn normalize_image_references(
     refs: &[String],
     config: &MultimodalConfig,
     max_bytes: usize,
-    remote_client: &Client,
+    nat64_prefixes: &[String],
     ctx: &ImageNormalizeCtx<'_>,
     mut cache: Option<&mut LocalImageCache>,
     remaining_budget: &mut u64,
@@ -2552,7 +2586,7 @@ async fn normalize_image_references(
             reference,
             config,
             max_bytes,
-            remote_client,
+            nat64_prefixes,
             cache.as_deref_mut(),
             &mut *remaining_budget,
         )
@@ -2748,7 +2782,7 @@ async fn normalize_image_reference(
     source: &str,
     config: &MultimodalConfig,
     max_bytes: usize,
-    remote_client: &Client,
+    nat64_prefixes: &[String],
     cache: Option<&mut LocalImageCache>,
     remaining_budget: &mut u64,
 ) -> anyhow::Result<String> {
@@ -2764,7 +2798,12 @@ async fn normalize_image_reference(
             .into());
         }
 
-        return normalize_remote_image(source, max_bytes, remote_client, remaining_budget).await;
+        // Keep the HTTP transport future out of the enclosing agent turn's
+        // future type. Local and inline image preparation stay allocation-free here.
+        use futures_util::FutureExt as _;
+        return normalize_remote_image(source, max_bytes, nat64_prefixes, remaining_budget)
+            .boxed()
+            .await;
     }
 
     match cache {
@@ -2882,13 +2921,165 @@ async fn normalize_data_uri(
     Ok(format!("data:{mime};base64,{}", STANDARD.encode(decoded)))
 }
 
+const MULTIMODAL_REMOTE_PROXY_SERVICE_KEY: &str = "tool.http_request";
+const MULTIMODAL_PROXY_PINNING_ERROR: &str = "remote image fetch cannot use a configured runtime proxy while enforcing validated DNS pinning; disable proxy for this service or disable multimodal.allow_remote_fetch";
+
+fn validate_remote_image_ips(
+    host: &str,
+    ips: &[std::net::IpAddr],
+    nat64_prefixes: &[String],
+) -> anyhow::Result<()> {
+    let prefixes =
+        zeroclaw_infra::net_guard::parse_nat64_prefixes(nat64_prefixes, "security.nat64_prefixes")?;
+    zeroclaw_infra::net_guard::validate_resolved_ips_are_public(host, ips, &prefixes)
+}
+
+fn build_pinned_remote_image_client(
+    source: &str,
+    host: &str,
+    resolved_addrs: &[std::net::SocketAddr],
+    proxy_config: &zeroclaw_config::schema::ProxyConfig,
+) -> Result<Client, MultimodalError> {
+    if proxy_config.should_apply_to_service(MULTIMODAL_REMOTE_PROXY_SERVICE_KEY) {
+        return Err(MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: MULTIMODAL_PROXY_PINNING_ERROR.to_string(),
+        });
+    }
+
+    if let Some(variable) = zeroclaw_config::schema::environment_proxy_for_url(source) {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                .with_attrs(::serde_json::json!({"proxy_variable": variable})),
+            "multimodal: environment proxy ignored to preserve validated DNS pin"
+        );
+    }
+
+    // Select direct transport explicitly (`.no_proxy()`) so reqwest never routes
+    // past the validated DNS pin through an independently resolving proxy.
+    let builder = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(30))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none());
+    let builder = if host.parse::<std::net::IpAddr>().is_ok() {
+        builder
+    } else {
+        builder.resolve_to_addrs(host, resolved_addrs)
+    };
+    builder
+        .build()
+        .map_err(|error| MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("failed to build pinned HTTP client: {error}"),
+        })
+}
+
+async fn resolve_remote_image_addrs(
+    source: &str,
+    parsed: &reqwest::Url,
+    port: u16,
+) -> Result<(String, Vec<std::net::SocketAddr>), MultimodalError> {
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: "URL missing host".to_string(),
+        })?;
+    // `Url::host_str()` wraps IPv6 literals in `[...]` (e.g. `[2606:4700:4700::1111]`).
+    // Unwrap brackets before parsing as an IP literal so public IPv6 image URLs
+    // do not fail numeric address parsing or `lookup_host`.
+    let bare_host = raw_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
+        return Ok((ip.to_string(), vec![std::net::SocketAddr::new(ip, port)]));
+    }
+    let resolved_addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((bare_host, port))
+        .await
+        .map_err(|error| MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("DNS resolution failed: {error}"),
+        })?
+        .collect();
+    if resolved_addrs.is_empty() {
+        return Err(MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("DNS returned no addresses for {bare_host}"),
+        });
+    }
+    Ok((bare_host.to_string(), resolved_addrs))
+}
+
 async fn normalize_remote_image(
     source: &str,
     max_bytes: usize,
-    remote_client: &Client,
+    nat64_prefixes: &[String],
     remaining_budget: &mut u64,
 ) -> anyhow::Result<String> {
-    let response = remote_client.get(source).send().await.map_err(|error| {
+    let proxy_config = zeroclaw_config::schema::runtime_proxy_config();
+    if proxy_config.should_apply_to_service(MULTIMODAL_REMOTE_PROXY_SERVICE_KEY) {
+        return Err(MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: MULTIMODAL_PROXY_PINNING_ERROR.to_string(),
+        }
+        .into());
+    }
+    let parsed =
+        reqwest::Url::parse(source).map_err(|error| MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("invalid URL: {error}"),
+        })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("unsupported URL scheme: {}", parsed.scheme()),
+        }
+        .into());
+    }
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: "URL missing host".to_string(),
+        })?;
+    let host_for_check = raw_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(raw_host);
+    if zeroclaw_infra::net_guard::is_private_or_local_host(host_for_check) {
+        return Err(MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("blocked local or private host: {host_for_check}"),
+        }
+        .into());
+    }
+    let port =
+        parsed
+            .port_or_known_default()
+            .ok_or_else(|| MultimodalError::RemoteFetchFailed {
+                input: source.to_string(),
+                reason: "URL missing known port".to_string(),
+            })?;
+    let (host, resolved_addrs) = resolve_remote_image_addrs(source, &parsed, port).await?;
+    let resolved_ips: Vec<std::net::IpAddr> = resolved_addrs
+        .iter()
+        .map(std::net::SocketAddr::ip)
+        .collect();
+    validate_remote_image_ips(&host, &resolved_ips, nat64_prefixes).map_err(|error| {
+        MultimodalError::RemoteFetchFailed {
+            input: source.to_string(),
+            reason: format!("blocked non-public address: {error}"),
+        }
+    })?;
+
+    let pinned_client =
+        build_pinned_remote_image_client(source, &host, &resolved_addrs, &proxy_config)?;
+
+    let mut response = pinned_client.get(source).send().await.map_err(|error| {
         MultimodalError::RemoteFetchFailed {
             input: source.to_string(),
             reason: error.to_string(),
@@ -2915,13 +3106,20 @@ async fn normalize_remote_image(
         .and_then(|value| value.to_str().ok())
         .map(ToString::to_string);
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| MultimodalError::RemoteFetchFailed {
-            input: source.to_string(),
-            reason: error.to_string(),
-        })?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) =
+        response
+            .chunk()
+            .await
+            .map_err(|error| MultimodalError::RemoteFetchFailed {
+                input: source.to_string(),
+                reason: error.to_string(),
+            })?
+    {
+        let next_len = bytes.len().saturating_add(chunk.len());
+        validate_size(source, next_len, max_bytes)?;
+        bytes.extend_from_slice(&chunk);
+    }
 
     validate_size(source, bytes.len(), max_bytes)?;
 
@@ -13814,5 +14012,87 @@ mod tests {
 
         assert_eq!(prepared.messages[2].content, "thanks");
         assert!(prepared.messages[4].content.contains("data:image"));
+    }
+
+    #[test]
+    fn image_preparation_uses_installed_nat64_policy() {
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.security.nat64_prefixes = vec!["2001:67c:2b0:db32::/96".into()];
+        let policy = ImagePreparationPolicy::for_turn(&config.multimodal, Some(&config));
+        let ips = ["2001:67c:2b0:db32::c000:201".parse().unwrap()];
+        assert!(validate_remote_image_ips("images.example", &ips, &[]).is_ok());
+        assert!(validate_remote_image_ips("images.example", &ips, policy.nat64_prefixes).is_err());
+    }
+
+    #[tokio::test]
+    async fn resolve_remote_image_addrs_preserves_public_ipv6_literals() {
+        let url = "https://[2606:4700:4700::1111]/img.png";
+        let parsed = reqwest::Url::parse(url).unwrap();
+        let port = parsed.port_or_known_default().unwrap();
+        let (host, addrs) = resolve_remote_image_addrs(url, &parsed, port)
+            .await
+            .expect("public IPv6 literal must resolve without bracket error");
+        assert_eq!(host, "2606:4700:4700::1111");
+        assert_eq!(addrs, vec!["[2606:4700:4700::1111]:443".parse().unwrap()]);
+        let ips: Vec<_> = addrs.iter().map(std::net::SocketAddr::ip).collect();
+        assert!(validate_remote_image_ips(&host, &ips, &[]).is_ok());
+        assert!(
+            build_pinned_remote_image_client(
+                url,
+                &host,
+                &addrs,
+                &zeroclaw_config::schema::ProxyConfig::default()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn pinned_remote_image_client_rejects_conflicting_runtime_proxy() {
+        let proxy = zeroclaw_config::schema::ProxyConfig {
+            enabled: true,
+            http_proxy: Some("http://127.0.0.1:8888".into()),
+            scope: zeroclaw_config::schema::ProxyScope::Zeroclaw,
+            ..Default::default()
+        };
+        let addr: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let err = build_pinned_remote_image_client(
+            "https://example.com/img.png",
+            "example.com",
+            &[addr],
+            &proxy,
+        )
+        .expect_err("configured runtime proxy must be refused to preserve DNS pin");
+        assert!(err.to_string().contains("DNS pinning"));
+    }
+
+    #[tokio::test]
+    async fn pinned_remote_image_client_uses_direct_transport_ignoring_system_proxy() {
+        use axum::{Router, routing::get};
+        let app = Router::new().route("/img.png", get(|| async { "direct-ok" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let disabled_proxy = zeroclaw_config::schema::ProxyConfig::default();
+        let client = build_pinned_remote_image_client(
+            "http://example.invalid/img.png",
+            "example.invalid",
+            &[addr],
+            &disabled_proxy,
+        )
+        .unwrap();
+        let body = client
+            .get(format!("http://example.invalid:{}/img.png", addr.port()))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "direct-ok");
+        server.abort();
     }
 }

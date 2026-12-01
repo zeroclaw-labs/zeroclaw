@@ -6,8 +6,6 @@ import { t } from "../../lib/i18n";
 import type { SignInMethods, SignOutNotice } from "../../hooks/useAuth";
 import { RelayNotice } from "./RelayNotice";
 
-// Pairing dialog: the sign-in screen when no sign-in providers are configured,
-// unchanged from before dashboard sign-in existed.
 export function PairingDialog({
   onPair,
   children,
@@ -28,7 +26,8 @@ export function PairingDialog({
   const gatewayPort = window.location.port;
   const cliRecoveryCommand = `zeroclaw gateway get-paircode --new${gatewayPort ? ` --port ${gatewayPort}` : ""}`;
 
-  // Fetch the current pairing code (public endpoint works in Docker too)
+  // Load pairing status and prefill any code the gateway returns. The current
+  // public `/pair/code` endpoint never includes the code (see getAdminPairCode).
   useEffect(() => {
     let cancelled = false;
     getAdminPairCode()
@@ -124,8 +123,8 @@ export function PairingDialog({
       )}
 
       <form onSubmit={handleSubmit}>
-        {/* Pairing codes are case-sensitive alphanumeric by default
-            (#6613). Mobile keyboards auto-capitalise and autocorrect free
+        {/* Pairing codes are case-sensitive alphanumeric by default.
+            Mobile keyboards auto-capitalise and autocorrect free
             text, which silently corrupts a typed or pasted code, so both
             are turned off here. */}
         <input
@@ -175,7 +174,6 @@ function SignInFrame({ status, children }: { status: ReactNode; children: ReactN
       className="min-h-screen flex items-center justify-center"
       style={{ background: "var(--pc-bg-base)" }}
     >
-      {/* Ambient glow */}
       <div className="relative surface-panel p-8 w-full max-w-md animate-fade-in-scale">
         <div className="text-center mb-8">
           <img
