@@ -11,7 +11,6 @@ const OPENAI_STT_API_KEY_PATH: &str = "transcription.openai.api_key";
 const MIGRATED_OPENAI_STT_API_KEY_PATH: &str =
     "/providers/connections/legacy.asr.section.openai/auth/api_key";
 
-
 /// `[todotracker]` was a daemon schema section in v0.8.3 only; TodoWrite
 /// display config now lives in ZeroCode's `zerocode-config.toml`. Removing the
 /// schema section would make these previously valid env vars unresolved, and
