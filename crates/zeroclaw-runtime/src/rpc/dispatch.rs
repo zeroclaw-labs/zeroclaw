@@ -18603,7 +18603,7 @@ pub(crate) mod connection_test_support {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let mut driver =
             super::RpcDispatcher::new(Arc::clone(&ctx), tx, "native-stop-fixture".into());
-        driver.set_tui_id_for_test(Some("native-stop-client".into()));
+        driver.register_tui_for_test("native-stop-client");
         driver.client_goal_stream_ownership = true;
         let (_, resume) = driver
             .handle_session_goal(&serde_json::json!({"session_id": sid, "command": "/goal resume"}))
@@ -46312,7 +46312,8 @@ mod tests {
         let mut dispatcher =
             RpcDispatcher::new(Arc::clone(&context), sender, "goal-cancel-test".into());
         dispatcher.set_authenticated_for_test();
-        dispatcher.set_tui_id_for_test(Some(GoalAdmissionFixture::OWNER.into()));
+        dispatcher.register_tui_for_test(GoalAdmissionFixture::OWNER);
+        dispatcher.client_goal_stream_ownership = true;
         let (value, resume) = dispatcher
             .handle_session_goal(&json!({
                 "session_id": GoalAdmissionFixture::SESSION,
@@ -46416,16 +46417,18 @@ mod tests {
             let closed = error
                 .downcast_ref::<zeroclaw_goal::control::GoalDeferredClosed>()
                 .unwrap();
-            assert!(matches!(closed.response(), GoalResponse::AlreadyPaused(_)));
+            assert_eq!(closed.response(), &GoalResponse::Stale);
             let frame: Value = serde_json::from_str(&receiver.try_recv().unwrap()).unwrap();
-            assert_eq!(
-                frame["params"]["lifecycle"]["session_id"],
-                GoalAdmissionFixture::SESSION
-            );
-            assert_eq!(
-                frame["params"]["lifecycle"]["response"],
-                serde_json::to_value(closed.response()).unwrap()
-            );
+            assert_eq!(frame["method"], "session/goal_update");
+            let update: SessionGoalUpdate =
+                serde_json::from_value(frame["params"].clone()).unwrap();
+            assert!(matches!(
+                update,
+                SessionGoalUpdate::Lifecycle {
+                    session_id,
+                    response: crate::rpc::types::GoalResponseWire::Stale,
+                } if session_id == GoalAdmissionFixture::SESSION
+            ));
             assert!(
                 receiver.try_recv().is_err(),
                 "closed control publishes once"
@@ -73812,7 +73815,7 @@ mod tests {
             .durable_id();
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let mut driver = RpcDispatcher::new(Arc::clone(&ctx), tx, "provider-error-fixture".into());
-        driver.set_tui_id_for_test(Some(owner.into()));
+        driver.register_tui_for_test(owner);
         driver.client_goal_stream_ownership = true;
         let (_, resume) = driver
             .handle_session_goal(&json!({"session_id": sid, "command": "/goal resume"}))
