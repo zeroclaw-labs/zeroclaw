@@ -1195,6 +1195,14 @@ mod tests {
         edit_store(&dir, |doc| {
             doc["profiles"]["openai-codex:research"]["expires_at"] = json!("2000-01-01T00:00:00Z");
         });
+        store_profile(&dir, "jwt-expired", FAKE_OTHER_ACCOUNT, false).await;
+        edit_store(&dir, |doc| {
+            let p = &mut doc["profiles"]["openai-codex:jwt-expired"];
+            p["expires_at"] = Value::Null;
+            let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(json!({"exp":1,"chatgpt_account_id":FAKE_OTHER_ACCOUNT}).to_string());
+            p["access_token"] = json!(format!("fake.{claims}.fake"));
+        });
         let store = dir.path().join("auth-profiles.json");
         let before = std::fs::read(&store).unwrap();
         let hits = Arc::new(AtomicUsize::new(0));
@@ -1209,7 +1217,11 @@ mod tests {
         let url = format!("http://{}/responses", listener.local_addr().unwrap());
         let server =
             zeroclaw_spawn::spawn!(async move { axum::serve(listener, app).await.unwrap() });
-        for (name, expected) in [("missing", "not found"), ("research", "--profile NAME")] {
+        for (name, expected) in [
+            ("missing", "not found"),
+            ("research", "--profile NAME"),
+            ("jwt-expired", "--profile NAME"),
+        ] {
             let err = provider_in(&dir, Some(name))
                 .search_web_at(
                     &url,
@@ -1263,13 +1275,30 @@ mod tests {
         });
         // Use a real local destination even if routing regresses. Only the proxy returns SSE.
         let url = &origin.base;
+        let abandoned = budget.reserve_action().unwrap();
+        let error = provider
+            .search_web_at(
+                url,
+                "test-model",
+                "query",
+                1,
+                Duration::from_secs(5),
+                move || {
+                    drop(abandoned);
+                    Err(anyhow::Error::msg("selection changed"))
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "selection changed");
         for (model, expected) in [("  ", "requires a model"), ("test-model", "cited answer")] {
             let slot = budget
                 .reserve_action()
                 .expect("validation must leave the slot free");
             let error = provider
                 .search_web_at(url, model, "query", 1, Duration::from_secs(5), || {
-                    slot.commit()
+                    slot.commit();
+                    Ok(())
                 })
                 .await
                 .unwrap_err();
@@ -1326,7 +1355,7 @@ mod tests {
                 "example query",
                 2,
                 Duration::from_secs(5),
-                || (),
+                || Ok(()),
             )
             .await
             .unwrap();

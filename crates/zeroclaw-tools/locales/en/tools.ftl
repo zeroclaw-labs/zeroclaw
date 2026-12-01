@@ -249,6 +249,7 @@ tool-tool-search = Fetch full schema definitions for deferred MCP tools so they 
 tool-web-fetch = Fetch a web page and return its content as clean plain text. HTML pages are automatically converted to readable text. JSON and plain text responses are returned as-is. Only GET requests; follows redirects. Security: allowlist-only domains, no local/private hosts.
 
 tool-web-search-tool = Search the web for information. Returns search results, or a cited answer and source URLs with the Codex backend. Use this to find current information, news, or research topics.
+tool-web-search-tool-error-codex-changed = Codex search settings changed before dispatch; no request was sent.
 tool-web-search-tool-error-codex-revoked = Codex search is no longer enabled
 tool-web-search-tool-error-codex-model = Codex search requires [web_search] codex_model
 tool-web-search-tool-error-codex-profile = Codex search requires [web_search] codex_auth_profile

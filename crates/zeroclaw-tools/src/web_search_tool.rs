@@ -467,6 +467,21 @@ impl WebSearchTool {
         }
     }
 
+    /// Credential lookup can yield. Recheck the billing choice at the dispatch boundary.
+    fn check_codex_dispatch(
+        &self,
+        expected: &(Option<String>, Option<String>),
+    ) -> anyhow::Result<()> {
+        if matches!(self.codex_config, Some(CodexConfig::Live(_)))
+            && self.codex_selection()? != *expected
+        {
+            return Err(anyhow::Error::msg(get_required_tool_string(
+                "tool-web-search-tool-error-codex-changed",
+            )));
+        }
+        Ok(())
+    }
+
     /// All backends use the caller's action budget. Only subscription search commits
     /// at dispatch rather than on a successful result; don't wrap that route twice.
     pub fn rate_limited(mut self, security: Arc<SecurityPolicy>) -> Arc<dyn Tool> {
@@ -483,8 +498,9 @@ impl WebSearchTool {
         use zeroclaw_providers::{
             ModelProviderRuntimeOptions, openai_codex::OpenAiCodexModelProvider,
         };
-        let (model, profile) = self.codex_selection()?;
-        let model = model
+        let selection = self.codex_selection()?;
+        let model = selection
+            .0
             .as_deref()
             .map(str::trim)
             .filter(|m| !m.is_empty())
@@ -493,7 +509,8 @@ impl WebSearchTool {
                     "tool-web-search-tool-error-codex-model",
                 ))
             })?;
-        let profile = profile
+        let profile = selection
+            .1
             .as_deref()
             .map(str::trim)
             .filter(|p| !p.is_empty())
@@ -530,7 +547,11 @@ impl WebSearchTool {
                 query,
                 self.max_results,
                 Duration::from_secs(self.timeout_secs),
-                || reservation.commit(),
+                || {
+                    self.check_codex_dispatch(&selection)?;
+                    reservation.commit();
+                    Ok(())
+                },
             )
             .await?;
         Ok(ToolResult::ok(serde_json::to_string(&result)?))
@@ -2991,10 +3012,12 @@ mod tests {
         let live = LiveConfig::new(config.clone());
         let tool = WebSearchTool::new("codex".into(), None, None, 1, 1)
             .with_codex_config(&config.web_search, Some(live.handle()));
+        let prepared = tool.codex_selection().unwrap();
         config.web_search.codex_model = Some("second".into());
         config.web_search.codex_auth_profile = Some("two".into());
         live.publish(live.next_revision().unwrap(), config.clone())
             .unwrap();
+        assert!(tool.check_codex_dispatch(&prepared).is_err());
         assert_eq!(
             tool.codex_selection().unwrap(),
             (Some("second".into()), Some("two".into()))
