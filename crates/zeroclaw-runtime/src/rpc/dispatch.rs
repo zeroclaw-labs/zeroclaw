@@ -767,13 +767,18 @@ impl RpcGoalConfigWrite {
             .map_err(|error| goal_config_write_error(&error, count, published))
     }
 
-    /// Preserve destructive cleanup's warning result even when the later Goal
-    /// drain fails. Only a count joins the public error; actual warning facts
-    /// and the still-native error chain receive the canonical diagnostic guard.
-    async fn finish_destructive(self, warnings: Vec<String>) -> Result<Vec<String>, JsonRpcError> {
+    /// Finish the Goal drain before touching owned state. Committed cleanup
+    /// still runs on a drain error; only its warning count joins the public
+    /// error, while the guarded diagnostic keeps the native causes.
+    async fn finish_destructive(
+        self,
+        cleanup: impl std::future::Future<Output = Vec<String>>,
+    ) -> Result<Vec<String>, JsonRpcError> {
         let count = self.cutover.cancelled_goal_count();
         let published = self.published;
-        match self.cutover.finish(published, self.primary).await {
+        let policy_result = self.cutover.finish(published, self.primary).await;
+        let warnings = cleanup.await;
+        match policy_result {
             Ok(()) => Ok(warnings),
             Err(error) => {
                 if !warnings.is_empty() {
@@ -14159,27 +14164,33 @@ impl RpcDispatcher {
                         // Release the writer before slow cleanup while the
                         // active cutover retains generation participation.
                         cutover.release_config_commit(config_commit);
-                        let mut warnings: Vec<String> =
-                            if let (Some(old_ws), Some(new_ws)) = (old_workspace, new_workspace) {
-                                move_renamed_agent_workspace(&old_ws, &new_ws)
-                                    .await
-                                    .into_iter()
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
-                        let owned = crate::agent_lifecycle::cascade_rename_agent(
-                            &working,
-                            memory.as_ref(),
-                            session_backend.as_ref(),
-                            &from,
-                            &to,
-                        )
-                        .await;
-                        warnings.extend(owned.warnings);
                         // Both committed leases release only when this future
                         // completes.
-                        cutover.finish_destructive(warnings).await
+                        cutover
+                            .finish_destructive(async {
+                                let mut warnings: Vec<String> =
+                                    if let (Some(old_ws), Some(new_ws)) =
+                                        (old_workspace, new_workspace)
+                                    {
+                                        move_renamed_agent_workspace(&old_ws, &new_ws)
+                                            .await
+                                            .into_iter()
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                let owned = crate::agent_lifecycle::cascade_rename_agent(
+                                    &working,
+                                    memory.as_ref(),
+                                    session_backend.as_ref(),
+                                    &from,
+                                    &to,
+                                )
+                                .await;
+                                warnings.extend(owned.warnings);
+                                warnings
+                            })
+                            .await
                     }));
 
                 cleanup.await.map_err(|error| {
@@ -14456,29 +14467,34 @@ impl RpcDispatcher {
                 // Release the writer before slow cleanup while the active
                 // cutover retains generation participation.
                 cutover.release_config_commit(config_commit);
-                let archive = crate::agent_lifecycle::archive_agent_workspace(
-                    &working,
-                    &cleanup_alias,
-                    &workspace,
-                )
-                .await;
-                let mut warnings = archive.warnings;
-                if memory_unavailable {
-                    warnings.push(
-                        "memory backend unavailable; memory state was not purged".to_string(),
-                    );
-                }
-                let owned = crate::agent_lifecycle::cascade_owned_state(
-                    &working,
-                    &memory,
-                    session_backend.as_ref(),
-                    &cleanup_alias,
-                    &archive.archive_dir,
-                )
-                .await;
-                warnings.extend(owned.warnings);
                 // The committed lease releases only when this future completes.
-                cutover.finish_destructive(warnings).await
+                cutover
+                    .finish_destructive(async {
+                        let archive = crate::agent_lifecycle::archive_agent_workspace(
+                            &working,
+                            &cleanup_alias,
+                            &workspace,
+                        )
+                        .await;
+                        let mut warnings = archive.warnings;
+                        if memory_unavailable {
+                            warnings.push(
+                                "memory backend unavailable; memory state was not purged"
+                                    .to_string(),
+                            );
+                        }
+                        let owned = crate::agent_lifecycle::cascade_owned_state(
+                            &working,
+                            &memory,
+                            session_backend.as_ref(),
+                            &cleanup_alias,
+                            &archive.archive_dir,
+                        )
+                        .await;
+                        warnings.extend(owned.warnings);
+                        warnings
+                    })
+                    .await
             }));
         let warnings = cleanup.await.map_err(|error| {
             rpc_err(
@@ -61022,6 +61038,104 @@ mod tests {
         exercise_live_policy_rpc_retained_completion(false, true).await;
     }
 
+    #[tokio::test]
+    async fn destructive_completion_waits_to_poll_cleanup_until_admitted_goal_drains() {
+        if !isolated_goal_policy_rpc_child(
+            "rpc::dispatch::tests::destructive_completion_waits_to_poll_cleanup_until_admitted_goal_drains",
+        )
+        .await
+        {
+            return;
+        }
+
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            let directory = tempfile::tempdir().unwrap();
+            let mut config = make_acp_test_config(&directory);
+            config.goal.enabled = true;
+            config.goal.verifier.model_provider = "openai.test-provider".into();
+            config.save().await.unwrap();
+            let data_dir = config.data_dir.clone();
+            let owner = crate::control_plane::ControlPlaneRecoveryOwner::start(&data_dir)
+                .await
+                .unwrap();
+            let plane = owner.handle().clone();
+            assert!(crate::control_plane::init_control_plane(owner));
+            let (mut dispatcher, sessions, backend, _acp) =
+                make_persistence_test_dispatcher(config, &data_dir);
+            dispatcher.set_tui_id_for_test(Some("destructive-drain-owner".into()));
+            dispatcher.client_goal_stream_ownership = true;
+            let (provider, mut started, release) = gated_provider();
+            install_state_test_session_at(
+                &sessions,
+                &backend,
+                "destructive-drain-goal",
+                PolicyUsageGatedProvider {
+                    inner: provider,
+                    calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                },
+                Some("destructive-drain-owner"),
+                &data_dir,
+            )
+            .await;
+            let (_, start) = dispatcher
+                .handle_session_goal(&json!({
+                    "session_id": "destructive-drain-goal",
+                    "command": "/goal start --unlimited settle this one admitted call",
+                }))
+                .await
+                .unwrap();
+            start.after_response().await.unwrap();
+            started.recv().await.unwrap();
+            let goal = plane
+                .goal_store()
+                .unwrap()
+                .current_goal_for_session("rpc_destructive-drain-goal")
+                .await
+                .unwrap()
+                .unwrap();
+
+            // Both destructive handlers share this completion path but reject
+            // an alias with a live RPC session before reaching it.
+            let commit = dispatcher.ctx.begin_config_commit().await.unwrap();
+            let revision = commit.next_revision().unwrap();
+            let mut candidate = commit.current_config();
+            candidate.goal.enabled = false;
+            candidate.mark_dirty("goal.enabled");
+            let mut write = save_and_publish_config_detached(&commit, revision, candidate)
+                .await
+                .unwrap();
+            assert!(write.published);
+            assert_eq!(write.cutover.cancelled_goal_count(), Some(1));
+            let cancelled = plane.store.get(&goal.id).await.unwrap().unwrap();
+            assert_eq!(
+                cancelled.status,
+                crate::control_plane::TaskStatus::Cancelled
+            );
+            assert_eq!(cancelled.execution_epoch, goal.execution_epoch + 1);
+            write.release_config_commit(commit);
+
+            let cleanup_started = std::cell::Cell::new(false);
+            let mut completion = std::pin::pin!(write.finish_destructive(async {
+                cleanup_started.set(true);
+                vec!["fixture cleanup warning".to_owned()]
+            }));
+            assert!(futures_util::poll!(&mut completion).is_pending());
+            assert!(
+                !cleanup_started.get(),
+                "cleanup must not be polled while the admitted Goal parent is held"
+            );
+
+            release.send(()).unwrap();
+            assert_eq!(
+                completion.await.unwrap(),
+                vec!["fixture cleanup warning".to_owned()]
+            );
+            assert!(cleanup_started.get());
+        })
+        .await
+        .expect("destructive completion must settle after the admitted Goal drains");
+    }
+
     /// The real destructive handlers reject live RPC sessions for their alias.
     /// Warning-only arms reach those handlers; failure arms exercise their
     /// shared completion with a real published cutover and native I/O cause,
@@ -61126,7 +61240,10 @@ mod tests {
                 ));
                 let count = warnings.len();
                 write.primary = Some(primary);
-                let error = write.finish_destructive(warnings).await.unwrap_err();
+                let error = write
+                    .finish_destructive(async { warnings })
+                    .await
+                    .unwrap_err();
                 assert_eq!(error.code, INTERNAL_ERROR);
                 assert!(error.message.contains("Config was published"), "{error:?}");
                 assert!(
@@ -61289,7 +61406,10 @@ mod tests {
             published: true,
             primary: None,
         };
-        assert_eq!(write.finish_destructive(warnings).await.unwrap(), original);
+        assert_eq!(
+            write.finish_destructive(async { warnings }).await.unwrap(),
+            original
+        );
     }
 
     async fn seed_live_policy_rpc_goal(
