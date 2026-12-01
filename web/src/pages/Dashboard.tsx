@@ -1832,6 +1832,7 @@ export default function Dashboard() {
           setStatus(s);
           setCost(c);
           setTuis(t);
+          setError(null);
         })
         .catch((err) => {
           if (!isStale()) setError(err.message);
