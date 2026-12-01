@@ -69,6 +69,14 @@ Tool-specific network gates (browser, HTTP, web_fetch) live on those tools' own 
 
 For `http_request`, private/local targets remain blocked by default. Use `[http_request].allowed_private_hosts` to allow only named private/local hosts such as `localhost` or `10.0.0.1` while keeping `[http_request].allowed_domains` non-empty; `allowed_domains = []` still disables requests. The existing `[http_request].allow_private_hosts = true` setting remains a broader compatibility opt-in.
 
+`[web_fetch].allowed_domains = ["*"]` lets the model build any public address, and a model-built path or query can carry conversation data out without a click. `[web_fetch].provenance` adds a rule keyed on who pointed at the address. In `enforce` mode a URL is fetched only when one of these holds:
+
+1. It is an exact link that reached the conversation from outside the model: in an operator or channel message, a `web_search_tool` result, or a page `web_fetch` returned. The comparison drops the scheme, a leading `www.`, the default port, a trailing slash and the fragment, but keeps the path and query.
+2. Its host was named by the trusted principal in this conversation. Hosts in untrusted input, such as a channel message from an outside sender, don't count.
+3. Its host, or a parent domain of it, is listed in `[web_fetch].known_hosts_file` (one host per line, `#` comments). The file is read on each checked fetch.
+
+Otherwise the fetch is refused before any request, with an error that tells the model to search and open a result link. Hosts never join rule 2 or 3 automatically. Links on hosts that the model's own search query or fetch URL names are not recorded, so an echoed address cannot count as seen. `record` mode logs each would-be refusal (host only) and fetches anyway; `off`, the default, skips the rule. The record of links is kept in memory per session, so after a restart earlier links must be seen again. Leave hosts that pass data on off the list: archivers, translation proxies, URL shorteners, form and paste services, and request catchers.
+
 ### Environment
 
 The sandbox passes through only the env vars listed in `[risk_profiles.<alias>].shell_env_passthrough`. Inherited secrets do not reach sandboxed tools unless explicitly passed.
