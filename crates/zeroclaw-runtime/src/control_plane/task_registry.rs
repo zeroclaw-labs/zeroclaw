@@ -1,4 +1,4 @@
-//! The durable task/run registry contract — EPIC A's stable seam.
+//! The durable task/run registry contract — the control plane's stable seam.
 
 use serde::{Deserialize, Serialize};
 
@@ -76,7 +76,7 @@ pub struct TerminalSettlementIntent {
 }
 
 /// THE stable seam. One trait, backed once by SQLite. The ACP session store and the
-/// delegate/subagent/peer producers all converge here (CROSS-CUTTING epic-A D1).
+/// delegate/subagent/peer producers all converge here.
 #[async_trait::async_trait]
 pub trait TaskRegistry: Send + Sync {
     /// Register a new non-Goal unit of work. Idempotent on `rec.id`; Goal

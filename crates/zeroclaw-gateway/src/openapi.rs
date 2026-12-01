@@ -109,6 +109,7 @@ pub fn build_spec() -> serde_json::Value {
             "TriggerSourceRegistry": schema_value::<zeroclaw_runtime::sop::TriggerSourceRegistry>(),
             "SlashOptionKindsResult": schema_value::<crate::api_skills::SlashOptionKindsResult>(),
             "StatusResponse": response_schema_value::<StatusResponse>(),
+            "OpenRouterCreditsResponse": schema_value::<crate::api::OpenRouterCreditsResponse>(),
             "InstalledPluginPackage": schema_value::<crate::api_plugins::InstalledPluginPackage>(),
             "AvailablePluginPackage": schema_value::<crate::api_plugins::AvailablePluginPackage>(),
             "PluginCatalogEntry": schema_value::<crate::api_plugins::PluginCatalogEntry>(),
@@ -236,6 +237,25 @@ pub fn build_spec() -> serde_json::Value {
                     "200": {
                         "description": "Current gateway status.",
                         "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StatusResponse" } } }
+                    }
+                }
+            }
+        },
+        "/api/openrouter/credits": {
+            "get": {
+                "tags": ["providers"],
+                "summary": "Read OpenRouter account credits",
+                "description": "Returns account-level OpenRouter credit totals only when an enabled agent uses a configured OpenRouter alias and that alias has working inference and management API credentials. Secrets are never returned. Otherwise responds with 204 so dashboard clients can omit the balance card.",
+                "responses": {
+                    "200": {
+                        "description": "Current OpenRouter account credit totals.",
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/OpenRouterCreditsResponse" } } }
+                    },
+                    "204": {
+                        "description": "OpenRouter credit reporting is not configured or the credits API is unavailable."
+                    },
+                    "401": {
+                        "description": "A valid pairing-derived bearer token is required."
                     }
                 }
             }
@@ -970,6 +990,31 @@ mod tests {
         assert!(
             csp.contains("script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net"),
             "docs CSP must admit the Scalar CDN script: {csp}"
+        );
+    }
+
+    #[test]
+    fn docs_html_pins_scalar_with_sri() {
+        // include_str! is what handle_docs serves; assert the pin + SRI here so
+        // a regression cannot silently drop them without touching the handler.
+        let html = include_str!("openapi_docs.html");
+        assert!(
+            html.contains(
+                "cdn.jsdelivr.net/npm/@scalar/api-reference@1.76.3/dist/browser/standalone.js"
+            ),
+            "docs page must pin an exact Scalar version"
+        );
+        assert!(
+            html.contains(r#"integrity="sha384-H/jJ+XQ0S+5wKmVCrODlHKRKyDzdSBog4sUPc+AQTZddtU1FyQsiCrA47EUte2Fd""#),
+            "docs page must set Subresource Integrity on the Scalar script"
+        );
+        assert!(
+            html.contains(r#"crossorigin="anonymous""#),
+            "SRI requires crossorigin=anonymous"
+        );
+        assert!(
+            !html.contains(r#"src="https://cdn.jsdelivr.net/npm/@scalar/api-reference""#),
+            "unversioned Scalar CDN URL must not remain"
         );
     }
 

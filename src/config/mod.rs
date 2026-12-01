@@ -110,6 +110,7 @@ mod tests {
             multi_message_delay_ms: 800,
             interrupt_on_new_message: false,
             mention_only: false,
+            trusted_groups: vec![],
             unauthorized_message: None,
             per_user_session: true,
             passive_group_context: false,
@@ -120,6 +121,8 @@ mod tests {
             reply_min_interval_secs: 0,
             reply_queue_depth_max: 0,
             debounce_ms: None,
+
+            rich_messages: false,
         };
 
         let discord = DiscordConfig {
