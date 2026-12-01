@@ -109,7 +109,7 @@ function VoiceSettings({ oidc, admin, usable }: { oidc: boolean; admin: boolean;
   return (
     <div className="text-pc-text">
       <p className="mt-3 max-w-2xl text-sm text-pc-text-muted">{t('voice.help_intro')}</p>
-      <fieldset className="mt-5 max-w-2xl rounded-xl border border-pc-border px-4 pb-4 pt-3 text-sm sm:px-5 sm:pb-5" disabled={!usable || globalTimeout.seconds === null || globalSaving}>
+      <fieldset className="mt-5 min-w-0 max-w-2xl rounded-xl border border-pc-border px-4 pb-4 pt-3 text-sm sm:px-5 sm:pb-5" disabled={!usable || globalTimeout.seconds === null || globalSaving}>
         <legend className="px-2 font-medium">{t('voice.global_settings')}</legend>
         <div className="flex flex-col gap-4">
           <label className="flex flex-col items-start gap-2">
@@ -149,7 +149,7 @@ function VoiceSettings({ oidc, admin, usable }: { oidc: boolean; admin: boolean;
         <p className="mt-3">{t('voice.help_limits')}</p>
         <p className="mt-3 text-pc-text-muted">{t(accountLocal ? 'voice.oidc_note' : 'voice.help_identity')}</p>
       </details>
-      <fieldset disabled={!ready || saving || (!accountLocal && (inventoryLoading || !selectedDeviceId))} className="grid gap-3 max-w-2xl mt-3 text-sm">
+      <fieldset disabled={!ready || saving || (!accountLocal && (inventoryLoading || !selectedDeviceId))} className="grid min-w-0 grid-cols-1 gap-3 max-w-2xl mt-3 text-sm">
         {!accountLocal && <p className="text-pc-text-muted">{t('voice.device_note')}</p>}
         <label><input type="checkbox" checked={prefs.dictation} onChange={e => update({ dictation: e.target.checked })} /> {t('voice.dictation')}</label>
         <div className="grid gap-1">
