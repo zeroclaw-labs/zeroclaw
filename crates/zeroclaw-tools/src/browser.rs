@@ -1383,6 +1383,13 @@ impl BrowserTool {
         mut action: BrowserAction,
         backend: ResolvedBackend,
     ) -> anyhow::Result<ToolResult> {
+        // Validate navigation URLs centrally before dispatching to ANY backend
+        // (agent_browser, rust_native, etc.) so `allowed_domains` and the
+        // private/metadata host blocks cannot drift across backends.
+        if let BrowserAction::Open { ref url } = action {
+            self.validate_url(url)?;
+        }
+
         // Validate screenshot path before any backend writes a file
         let mut screenshot_target: Option<String> = None;
         if matches!(action, BrowserAction::Screenshot { .. }) {
