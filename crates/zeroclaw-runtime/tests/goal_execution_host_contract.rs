@@ -1382,8 +1382,18 @@ impl GoalSessionDriver for OrdinaryLimitDriver {
     }
 }
 
+struct FailingStatusTotalsReader;
+
+#[async_trait]
+impl zeroclaw_goal::accounting::GoalUsageTotalsReader for FailingStatusTotalsReader {
+    async fn read_for_task(&self, _: &str) -> anyhow::Result<zeroclaw_goal::GoalUsageTotals> {
+        anyhow::bail!("synthetic ledger read failure")
+    }
+}
+
 async fn ordinary_limit_supervisor(
     point: OrdinaryLimitRefusalPoint,
+    unavailable_totals: bool,
 ) -> (
     GoalExecutionSupervisor,
     Arc<SqliteTaskStore>,
@@ -1414,9 +1424,13 @@ async fn ordinary_limit_supervisor(
         )
         .unwrap(),
     );
-    let supervisor = GoalExecutionSupervisor::new(Arc::new(
-        GoalRuntime::new(registry).execution_engine(accounting),
-    ));
+    let runtime = GoalRuntime::new(registry);
+    let runtime = if unavailable_totals {
+        runtime.with_usage_totals_reader(Arc::new(FailingStatusTotalsReader))
+    } else {
+        runtime
+    };
+    let supervisor = GoalExecutionSupervisor::new(Arc::new(runtime.execution_engine(accounting)));
     let ingress = zerocode_ingress("main");
     let driver = Arc::new(OrdinaryLimitDriver {
         binding: GoalSessionBinding::new(ingress.session_key().clone()),
@@ -1442,9 +1456,12 @@ async fn ordinary_limit_supervisor(
     )
 }
 
-async fn assert_ordinary_limit_refusal_pauses_resumably(point: OrdinaryLimitRefusalPoint) {
+async fn assert_ordinary_limit_refusal_pauses_resumably(
+    point: OrdinaryLimitRefusalPoint,
+    unavailable_totals: bool,
+) {
     let (supervisor, store, settings, ingress, driver, _directory) =
-        ordinary_limit_supervisor(point).await;
+        ordinary_limit_supervisor(point, unavailable_totals).await;
     let mut started = supervisor
         .submit(
             &settings.snapshot().settings(),
@@ -1477,6 +1494,21 @@ async fn assert_ordinary_limit_refusal_pauses_resumably(point: OrdinaryLimitRefu
         .unwrap();
     assert_eq!(task.id, task_id);
     assert_eq!(task.status, TaskStatus::Paused);
+    if unavailable_totals {
+        let status = supervisor
+            .submit(
+                &settings.snapshot().settings(),
+                ingress.clone(),
+                driver.clone(),
+                GoalCommand::Status,
+            )
+            .await
+            .unwrap();
+        let GoalResponse::Status(projection) = status.response() else {
+            panic!("status remains available even when the usage ledger is unreadable");
+        };
+        assert!(projection.usage_totals.is_none());
+    }
     let goal = store.get_goal_task(&task_id).await.unwrap().unwrap();
     assert_eq!(goal.pause_reason, Some(GoalPauseReason::BudgetExhausted));
     assert_eq!(goal.accounting_state, GoalAccountingState::Complete);
@@ -1546,26 +1578,33 @@ async fn assert_ordinary_limit_refusal_pauses_resumably(point: OrdinaryLimitRefu
 
 #[tokio::test]
 async fn ordinary_cost_limit_refusal_of_the_parent_pauses_the_goal_resumably() {
-    assert_ordinary_limit_refusal_pauses_resumably(OrdinaryLimitRefusalPoint::Parent).await;
+    assert_ordinary_limit_refusal_pauses_resumably(OrdinaryLimitRefusalPoint::Parent, false).await;
 }
 
 #[tokio::test]
 async fn ordinary_cost_limit_after_a_paired_tool_round_pauses_resumably() {
     assert_ordinary_limit_refusal_pauses_resumably(
         OrdinaryLimitRefusalPoint::ParentAfterPairedTool,
+        false,
     )
     .await;
 }
 
 #[tokio::test]
 async fn ordinary_cost_limit_refusal_of_the_verifier_pauses_the_goal_resumably() {
-    assert_ordinary_limit_refusal_pauses_resumably(OrdinaryLimitRefusalPoint::Verifier).await;
+    assert_ordinary_limit_refusal_pauses_resumably(OrdinaryLimitRefusalPoint::Verifier, false)
+        .await;
+}
+
+#[tokio::test]
+async fn unreadable_usage_totals_do_not_hide_status_or_budget_pause() {
+    assert_ordinary_limit_refusal_pauses_resumably(OrdinaryLimitRefusalPoint::Parent, true).await;
 }
 
 #[tokio::test]
 async fn non_budget_turn_stop_from_the_parent_still_fails_the_goal() {
     let (supervisor, store, settings, ingress, driver, _directory) =
-        ordinary_limit_supervisor(OrdinaryLimitRefusalPoint::NonBudgetParent).await;
+        ordinary_limit_supervisor(OrdinaryLimitRefusalPoint::NonBudgetParent, false).await;
     let mut started = supervisor
         .submit(
             &settings.snapshot().settings(),

@@ -2376,7 +2376,7 @@ impl GoalController {
             return Ok(Some(GoalStatusProjection::from_parts(task, goal)));
         };
 
-        let totals = reader.read_for_task(&task.id).await?;
+        let totals = read_status_totals(reader.as_ref(), &task.id).await;
         let Ok(current) = self.current(ingress, session_id).await? else {
             return Ok(None);
         };
@@ -2393,10 +2393,11 @@ impl GoalController {
             );
             bail!("Goal task extension is missing");
         };
-        let totals =
-            mark_stale_totals_if_state_changed(totals, task, &current, &goal, &current_goal);
+        let totals = totals.map(|totals| {
+            mark_stale_totals_if_state_changed(totals, task, &current, &goal, &current_goal)
+        });
         let mut projection = GoalStatusProjection::from_parts(&current, current_goal);
-        projection.usage_totals = Some(totals);
+        projection.usage_totals = totals;
         Ok(Some(projection))
     }
 
@@ -2440,7 +2441,7 @@ impl GoalController {
             return Ok(Some(GoalStatusProjection::from_parts(&task, goal)));
         };
 
-        let totals = reader.read_for_task(&task.id).await?;
+        let totals = read_status_totals(reader.as_ref(), &task.id).await;
         let Some(current) = self
             .registry
             .current_goal_for_session(scope.session_id())
@@ -2461,10 +2462,11 @@ impl GoalController {
             );
             bail!("Goal extension disappeared after fenced-tool classification");
         };
-        let totals =
-            mark_stale_totals_if_state_changed(totals, &task, &current, &goal, &current_goal);
+        let totals = totals.map(|totals| {
+            mark_stale_totals_if_state_changed(totals, &task, &current, &goal, &current_goal)
+        });
         let mut projection = GoalStatusProjection::from_parts(&current, current_goal);
-        projection.usage_totals = Some(totals);
+        projection.usage_totals = totals;
         Ok(Some(projection))
     }
 
@@ -2582,6 +2584,25 @@ impl GoalController {
             .project_current(ingress, session_id, task)
             .await?
             .map_or(GoalResponse::Stale, response))
+    }
+}
+
+async fn read_status_totals(
+    reader: &dyn GoalUsageTotalsReader,
+    task_id: &str,
+) -> Option<GoalUsageTotals> {
+    match reader.read_for_task(task_id).await {
+        Ok(totals) => Some(totals),
+        Err(_) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"task_id": task_id})),
+                "Goal usage totals unavailable during status projection"
+            );
+            None
+        }
     }
 }
 
