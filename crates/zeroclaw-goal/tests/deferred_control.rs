@@ -1903,6 +1903,27 @@ async fn competing_epoch_change_supersedes_the_exact_bound_control() {
 }
 
 #[tokio::test]
+async fn superseded_pause_respects_fresh_disabled_settings() {
+    let mut config = goal_config();
+    let (_, _, registry, _, ordinary, deferred) = queued_pause_fixture().await;
+    drop(ordinary);
+    let ready = deferred.wait().await.unwrap();
+    {
+        let mut state = registry.0.lock().unwrap();
+        let task = state.task.as_mut().unwrap();
+        task.execution_epoch += 1;
+        task.status = TaskStatus::Paused;
+    }
+    config.goal.enabled = false;
+    let committed = ready.commit(&settings(&config)).await.unwrap();
+    assert_eq!(committed.response(), &GoalResponse::Disabled);
+    drop(committed.release());
+    let state = registry.0.lock().unwrap();
+    assert!(state.transitions.is_empty());
+    assert!(matches!(state.intents[0].1, IntentState::Settled(_)));
+}
+
+#[tokio::test]
 async fn dropped_deferred_control_abandons_the_intent_without_touching_an_ordinary_turn() {
     let (driver, _, registry, _, ordinary, deferred) = queued_pause_fixture().await;
     drop(deferred);

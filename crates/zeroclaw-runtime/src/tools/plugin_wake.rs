@@ -2500,7 +2500,7 @@ mod tests {
                 settle_failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 settle_failed: Arc::new(tokio::sync::Notify::new()),
             }),
-            boot_id: real.boot_id,
+            ..real
         };
         (gated, store)
     }
@@ -2526,7 +2526,7 @@ mod tests {
                 settle_failing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 settle_failed: Arc::new(tokio::sync::Notify::new()),
             }),
-            boot_id: real.boot_id,
+            ..real
         };
         (flaky, store)
     }
@@ -2553,7 +2553,7 @@ mod tests {
                 settle_failing: Arc::clone(settle_failing),
                 settle_failed: Arc::clone(settle_failed),
             }),
-            boot_id: real.boot_id,
+            ..real
         };
         (flaky, store)
     }

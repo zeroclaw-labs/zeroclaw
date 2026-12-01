@@ -2795,6 +2795,7 @@ mod supervisor_error_contract {
         command: Arc<tokio::sync::Mutex<()>>,
         binds: AtomicUsize,
         hold_rebind: AtomicBool,
+        deny_bind: AtomicBool,
         rebind_entered: Semaphore,
         release_rebind: Semaphore,
     }
@@ -2815,6 +2816,9 @@ mod supervisor_error_contract {
         }
 
         async fn bind(&self, _ingress: &GoalIngressContext) -> anyhow::Result<GoalSessionLease> {
+            if self.deny_bind.load(Ordering::SeqCst) {
+                anyhow::bail!("fixture session revoked");
+            }
             let ordinal = self.binds.fetch_add(1, Ordering::SeqCst) + 1;
             let command = self.command.clone().lock_owned().await;
             if ordinal == 2 && self.hold_rebind.load(Ordering::SeqCst) {
@@ -3396,6 +3400,7 @@ mod supervisor_error_contract {
                 command: Arc::new(tokio::sync::Mutex::new(())),
                 binds: AtomicUsize::new(0),
                 hold_rebind: AtomicBool::new(false),
+                deny_bind: AtomicBool::new(false),
                 rebind_entered: Semaphore::new(0),
                 release_rebind: Semaphore::new(0),
             });
@@ -3716,6 +3721,7 @@ mod supervisor_error_contract {
         action: zeroclaw_goal::GoalPendingAction,
         transition_status: TaskStatus,
         final_status: TaskStatus,
+        revoked: bool,
     ) {
         let mut fixture = Fixture::new_with_registry(
             HeldTurn::Parent,
@@ -3775,11 +3781,18 @@ mod supervisor_error_contract {
             submission.response(),
             &GoalResponse::TransitionPending(action)
         );
+        fixture.driver.deny_bind.store(revoked, Ordering::SeqCst);
         let response = fixture
             .supervisor
             .launch_after_response(&fixture.source, &mut submission)
             .await
             .unwrap();
+        if revoked {
+            assert!(response.is_none(), "revoked session received {response:?}");
+            assert_eq!(fixture.task().await.status, final_status);
+            assert!(fixture.goal().await.pending_call_id.is_none());
+            return;
+        }
         let projection = match (final_status, response) {
             (TaskStatus::Failed, Some(GoalResponse::Terminal(projection)))
             | (TaskStatus::Cancelled, Some(GoalResponse::Cancelled(projection))) => projection,
@@ -3810,6 +3823,7 @@ mod supervisor_error_contract {
             zeroclaw_goal::GoalPendingAction::Pause,
             TaskStatus::Paused,
             TaskStatus::Failed,
+            false,
         )
         .await;
     }
@@ -3821,6 +3835,19 @@ mod supervisor_error_contract {
             zeroclaw_goal::GoalPendingAction::Cancel,
             TaskStatus::Cancelled,
             TaskStatus::Cancelled,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn supervisor_cancel_receipt_is_hidden_after_session_revocation() {
+        assert_lifecycle_receipt_survives_projection_race(
+            GoalCommand::Cancel,
+            zeroclaw_goal::GoalPendingAction::Cancel,
+            TaskStatus::Cancelled,
+            TaskStatus::Cancelled,
+            true,
         )
         .await;
     }
@@ -3893,6 +3920,54 @@ mod supervisor_error_contract {
         .unwrap();
         fixture.start().await;
         fixture
+    }
+
+    #[tokio::test]
+    async fn restart_fences_running_saturated_epoch_before_settling_parent() {
+        let mut fixture =
+            Fixture::new_with_registry(HeldTurn::Parent, None, None, false, |store| store).await;
+        let mut initial = fixture.started.take().unwrap();
+        fixture
+            .supervisor
+            .pause_before_launch(&mut initial, GoalPauseReason::OperatorPaused)
+            .await
+            .unwrap();
+        drop(initial);
+        let paused = fixture.task().await;
+        assert_eq!(rusqlite::Connection::open(&fixture.driver.inner.control_db).unwrap().execute(
+            "UPDATE tasks SET execution_epoch = ?1 WHERE id = ?2 AND session_id = ?3 AND status = 'paused' AND execution_epoch = ?4",
+            rusqlite::params![i64::MAX - 1, fixture.scope.task_id(), fixture.scope.session_id(), paused.execution_epoch],
+        ).unwrap(), 1);
+        fixture.started = Some(submit_fixture_resume(&fixture).await);
+        let running = fixture.task().await;
+        assert_eq!(running.execution_epoch, i64::MAX);
+        fixture.scope =
+            GoalExecutionScope::new(running.id, fixture.scope.session_id(), i64::MAX).unwrap();
+        fixture.start().await;
+        let restart = fixture.supervisor.pause_for_restart();
+        let observe = async {
+            timeout(Duration::from_secs(2), async {
+                while fixture.task().await.status == TaskStatus::Running {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("restart must fence before waiting for the parent");
+            assert_eq!(fixture.task().await.status, TaskStatus::Failed);
+            assert_eq!(
+                fixture.reason().await.as_deref(),
+                Some("goal_epoch_exhausted")
+            );
+            fixture.driver.release.add_permits(1);
+        };
+        let (result, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(restart, observe)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert!(fixture.goal().await.pending_call_id.is_none());
+        assert_eq!(fixture.task().await.status, TaskStatus::Failed);
     }
 
     #[tokio::test]

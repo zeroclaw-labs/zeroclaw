@@ -748,6 +748,14 @@ impl GoalDeferredReady {
                 })
                 .await?;
             Some(GoalResponse::Stale)
+        } else if !settings.enabled() {
+            control
+                .guard
+                .settle(GoalControlIntentSettlement::Superseded {
+                    reason: "goal_disabled".into(),
+                })
+                .await?;
+            Some(GoalResponse::Disabled)
         } else if !control.binding_matches().await? {
             control
                 .guard
