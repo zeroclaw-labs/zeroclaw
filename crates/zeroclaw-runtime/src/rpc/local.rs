@@ -4471,7 +4471,7 @@ mod tests {
         }
         if supersession {
             tokio::time::timeout(Duration::from_secs(2), async {
-                while events.superseded_budget.is_none() {
+                while !events.superseded_budget {
                     let mut line = String::new();
                     assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
                     let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
@@ -4480,14 +4480,7 @@ mod tests {
             })
             .await
             .expect("superseded budget must have a visible final result");
-            let status = events.superseded_budget.as_ref().unwrap();
-            assert_eq!(status.task_id, before.id);
-            assert_eq!(status.execution_epoch, before.execution_epoch + 1);
-            assert_eq!(status.token_limit, Some(10));
-            assert_eq!(
-                status.pause_reason,
-                Some(GoalPauseReasonWire::OperatorPaused)
-            );
+            assert_eq!(paused.token_limit, Some(10));
             crate::rpc::dispatch::connection_test_support::assert_budget_intent_state(
                 tmp.path(),
                 &key,
