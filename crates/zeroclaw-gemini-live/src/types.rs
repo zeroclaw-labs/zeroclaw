@@ -53,7 +53,7 @@ pub enum Role {
 
 /// An emotion label from a native-audio affective frame (e.g. `<ctrl95>` /
 /// `emotion_model` annotations). Opaque text as reported by the model; the
-/// affective parser (Task 5) is responsible for extracting it.
+/// affective parser is what extracts it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AffectLabel(pub String);
 
