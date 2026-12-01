@@ -19,6 +19,7 @@ pub mod grok_cli;
 pub mod transcription;
 pub(crate) mod transport;
 pub mod tts;
+pub mod turn_accounting;
 mod vendors;
 // glm.rs excluded — not compiled in upstream (dead code with known issues)
 pub mod hailo_ollama;
@@ -125,7 +126,6 @@ impl Drop for RuntimeProxyTestGuard {
     }
 }
 
-#[allow(unused_imports)]
 pub use traits::{
     ChatMessage, ChatRequest, ChatResponse, ConversationMessage, ModelProvider,
     ProviderCapabilityError, ToolCall, ToolResultMessage, durable_chat_messages,
@@ -784,6 +784,8 @@ pub struct ModelProviderRuntimeOptions {
     /// instead of silently reverting to defaults and re-trimming history a
     /// configured request had legitimately accepted.
     pub multimodal: zeroclaw_config::schema::MultimodalConfig,
+    /// Installation-level translation rules for standalone provider image fetches.
+    pub nat64_prefixes: Vec<String>,
     /// How compatible chat-completions providers handle images a native
     /// role=`tool` result declared in its `attachments` array; legacy tool
     /// results (no array key) pass verbatim under both settings.
@@ -823,6 +825,7 @@ impl Default for ModelProviderRuntimeOptions {
             tls_ca_cert_path: None,
             tool_result_image_policy: Default::default(),
             multimodal: Default::default(),
+            nat64_prefixes: Vec::new(),
         }
     }
 }
@@ -895,6 +898,7 @@ pub fn model_provider_runtime_options_from_model_provider_entry(
         chat_template_kwargs: entry.and_then(|e| e.chat_template_kwargs.clone()),
         tls_ca_cert_path,
         multimodal: config.multimodal.clone(),
+        nat64_prefixes: config.security.nat64_prefixes.clone(),
         tool_result_image_policy: entry
             .map(|e| e.tool_result_image_policy)
             .unwrap_or_default(),
@@ -955,6 +959,9 @@ pub fn options_for_provider_ref(
         Some((family, alias)) => provider_runtime_options_for_alias(config, family, alias),
         None => {
             let mut options = fallback.clone();
+            options
+                .nat64_prefixes
+                .clone_from(&config.security.nat64_prefixes);
             options.provider_kind = None;
             options.provider_api_url = None;
             // `vision` is provider-specific: a bare family ref must not inherit
@@ -2114,6 +2121,7 @@ pub fn provider_runtime_options_for_bare_family(
 ) -> ModelProviderRuntimeOptions {
     ModelProviderRuntimeOptions {
         multimodal: config.multimodal.clone(),
+        nat64_prefixes: config.security.nat64_prefixes.clone(),
         ..ModelProviderRuntimeOptions::default()
     }
 }
@@ -3250,6 +3258,7 @@ mod tests {
     fn root_multimodal_section_maps_into_runtime_options() {
         use zeroclaw_config::schema::{Config, ModelProviderConfig};
         let mut config = Config::default();
+        config.security.nat64_prefixes = vec!["2001:db8::/96".into()];
         config.multimodal.max_images = 1;
         config.multimodal.max_image_size_mb = 2;
         config.multimodal.max_image_turns = 3;
@@ -3261,6 +3270,16 @@ mod tests {
 
         // Operator limits must reach the adapter that expands `[IMAGE:...]`
         // markers; library defaults here mean the section is inert.
+        assert_eq!(opts.nat64_prefixes, config.security.nat64_prefixes);
+        assert_eq!(
+            options_for_provider_ref(&config, "openai", &ModelProviderRuntimeOptions::default())
+                .nat64_prefixes,
+            config.security.nat64_prefixes
+        );
+        assert_eq!(
+            provider_runtime_options_for_bare_family(&config).nat64_prefixes,
+            opts.nat64_prefixes
+        );
         assert_eq!(opts.multimodal.max_images, 1);
         assert_eq!(opts.multimodal.max_image_size_mb, 2);
         assert_eq!(opts.multimodal.max_image_turns, 3);
@@ -3939,6 +3958,8 @@ mod tests {
             "route".to_string(),
             OpenRouterModelProviderConfig {
                 base: ModelProviderConfig::default(),
+                management_api_key: None,
+                credit_balance_enabled: false,
             },
         );
         let options = provider_runtime_options_for_alias(&config, "openai", "primary");
