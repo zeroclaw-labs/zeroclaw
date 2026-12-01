@@ -353,7 +353,7 @@ install_prebuilt() {
     return 0
   fi
 
-  tmp_dir=$(mktemp -d)
+  tmp_dir=$(mktemp -d) || die "Could not create a temporary directory for the release download"
   trap 'rm -rf "$tmp_dir"' EXIT
 
   # Fetch the checksum manifest first — it lists every published asset, so we
@@ -396,17 +396,18 @@ install_prebuilt() {
   fi
   info "Checksum verified"
 
-  tar -xzf "$tmp_dir/$asset_name" -C "$tmp_dir"
-  mkdir -p "$CARGO_HOME/bin"
-  install -m 755 "$tmp_dir/zeroclaw" "$CARGO_HOME/bin/zeroclaw"
+  # The caller tests this function in an if statement, so set -e is inactive here.
+  tar -xzf "$tmp_dir/$asset_name" -C "$tmp_dir" || die "Could not extract the release archive $asset_name"
+  mkdir -p "$CARGO_HOME/bin" || die "Could not create the binary install directory $CARGO_HOME/bin"
+  install -m 755 "$tmp_dir/zeroclaw" "$CARGO_HOME/bin/zeroclaw" || die "Could not install zeroclaw to $CARGO_HOME/bin"
   if [ -f "$tmp_dir/$TUI_BIN_NAME" ]; then
-    install -m 755 "$tmp_dir/$TUI_BIN_NAME" "$CARGO_HOME/bin/$TUI_BIN_NAME"
+    install -m 755 "$tmp_dir/$TUI_BIN_NAME" "$CARGO_HOME/bin/$TUI_BIN_NAME" || die "Could not install $TUI_BIN_NAME to $CARGO_HOME/bin"
   fi
 
   # Install web dashboard assets bundled in the release tarball
   if [ -d "$tmp_dir/web/dist" ]; then
-    mkdir -p "$web_data_dir"
-    cp -r "$tmp_dir/web/dist/." "$web_data_dir/"
+    mkdir -p "$web_data_dir" || die "Could not create the dashboard directory $web_data_dir"
+    cp -r "$tmp_dir/web/dist/." "$web_data_dir/" || die "Could not copy dashboard files to $web_data_dir"
     info "Web dashboard installed to $web_data_dir"
   fi
 
