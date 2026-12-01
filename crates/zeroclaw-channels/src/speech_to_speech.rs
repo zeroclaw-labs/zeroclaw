@@ -7,7 +7,7 @@
 //! handle land in a later task.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -359,25 +359,27 @@ impl SpeechToSpeechChannel {
     /// the caller keeps it (typically to drive [`Self::run_session`]
     /// immediately afterward).
     pub(crate) fn attach_session(&self, session: &Session) {
-        *self
-            .active_session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ActiveSession {
+        *self.session() = Some(ActiveSession {
             id: uuid::Uuid::new_v4().to_string(),
             sender: session.text_sender(),
             lost_tool_acks: Vec::new(),
         });
     }
 
+    /// The active-session entry, taken with the poison recovery its field
+    /// documents. Every use goes through here rather than locking at the use
+    /// site, where that recovery has to be remembered each time.
+    fn session(&self) -> MutexGuard<'_, Option<ActiveSession>> {
+        self.active_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// The identity of the call currently attached to this alias, if any.
     /// Messages carry it so history and reply routing follow the call rather
     /// than the alias.
     fn session_id(&self) -> Option<String> {
-        self.active_session
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|s| s.id.clone())
+        self.session().as_ref().map(|s| s.id.clone())
     }
 
     /// The reply address of one call: what the orchestrator echoes back as
@@ -391,10 +393,7 @@ impl SpeechToSpeechChannel {
     /// so the loss is correlated to the model turn still waiting for it.
     fn note_lost_ack(&self, id: &str, reason: &str) {
         let session_id = {
-            let mut guard = self
-                .active_session
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = self.session();
             match guard.as_mut() {
                 Some(active) => {
                     active.lost_tool_acks.push(id.to_string());
@@ -515,9 +514,7 @@ impl SpeechToSpeechChannel {
     /// assert on them through this accessor.
     #[cfg(test)]
     fn lost_tool_acks(&self) -> Vec<String> {
-        self.active_session
-            .lock()
-            .unwrap()
+        self.session()
             .as_ref()
             .map(|active| active.lost_tool_acks.clone())
             .unwrap_or_default()
@@ -759,11 +756,7 @@ impl SpeechToSpeechChannel {
         // unconditional clear is safe on every break path above. Replies have
         // already reported their own fate to the orchestrator through
         // `send()`; what needs saying here is which tool calls died unanswered.
-        let ended = self
-            .active_session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+        let ended = self.session().take();
         if let Some(active) = ended
             && !active.lost_tool_acks.is_empty()
         {
@@ -834,10 +827,7 @@ impl Channel for SpeechToSpeechChannel {
     /// line (see [`ActiveSession`]).
     async fn send(&self, message: &SendMessage) -> Result<()> {
         let sender = {
-            let mut guard = self
-                .active_session
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = self.session();
             match guard.as_mut() {
                 Some(active) => {
                     let expected = format!("{}:{}", self.alias, active.id);
@@ -1599,7 +1589,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            ch.active_session.lock().unwrap().is_none(),
+            ch.session().is_none(),
             "session must be detached once run_session closes it"
         );
 
@@ -1642,7 +1632,7 @@ mod tests {
             .unwrap();
 
         assert!(
-            ch.active_session.lock().unwrap().is_none(),
+            ch.session().is_none(),
             "session must be detached once stop() closes it"
         );
     }
@@ -1667,7 +1657,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            ch.active_session.lock().unwrap().is_none(),
+            ch.session().is_none(),
             "session must be detached once the idle timeout closes it"
         );
     }
