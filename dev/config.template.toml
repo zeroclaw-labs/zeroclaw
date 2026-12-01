@@ -23,7 +23,7 @@ path = "/zeroclaw-data/workspace"
 port = 42617
 host = "[::]"
 allow_public_bind = true
-require_pairing = false
+require_pairing = true
 web_dist_dir = "/usr/share/zeroclawlabs/web/dist"
 # Send WebSocket keepalive pings every 30 seconds; set to 0 to disable.
 # Applied when each chat WebSocket opens; reconnect clients after changing it.
