@@ -1696,7 +1696,7 @@ pub async fn run_gateway_with_plugin_webhooks(
                         security: &security,
                         built: all_tools_result,
                         // The gateway registers no skills today; unifying the two
-                        // skill loaders through this seam is the Epic F follow-up.
+                        // skill loaders through this seam is follow-up work.
                         skills: &[],
                         runtime: Arc::clone(&runtime),
                         caller_allowed: None,
@@ -1866,7 +1866,7 @@ pub async fn run_gateway_with_plugin_webhooks(
             security: &security,
             built: agent_tools_result,
             // Same divergence note as the dashboard seed: no skills on the
-            // gateway until Epic F unifies the loaders.
+            // gateway until the two skill loaders are unified.
             skills: &[],
             runtime: Arc::clone(&runtime),
             caller_allowed: None,

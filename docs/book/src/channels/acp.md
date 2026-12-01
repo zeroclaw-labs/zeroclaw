@@ -133,6 +133,7 @@ Errors:
 |---|---|
 | `-32000` `SESSION_NOT_FOUND` | No active session with the given `sessionId` |
 | `-32002` `SESSION_BUSY` | A prompt turn is already in flight for this session, wait for it to complete or cancel it first |
+| `-32600` `INVALID_REQUEST` | Gateway WebSocket prompt with a missing or null `id`, or a `jsonrpc` value other than `"2.0"` |
 | `-32602` `INVALID_PARAMS` | Missing or malformed `sessionId` / `prompt` |
 | `-32603` `INTERNAL_ERROR` | Agent task panicked or turn failed |
 
