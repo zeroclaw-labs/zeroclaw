@@ -1090,7 +1090,7 @@ async fn goal_legacy_reader_cannot_displace_live_owner_after_full_history() {
         .unwrap()
         .channel_handles()
         .get_channel("rpc")
-        .expect("the resumed session must have an approval route");
+        .expect("the resumed session must have an RPC channel");
     let approval = zeroclaw_spawn::spawn!(async move {
         channel
             .request_approval_attributed(
