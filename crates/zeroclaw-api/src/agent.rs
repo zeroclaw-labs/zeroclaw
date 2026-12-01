@@ -133,6 +133,12 @@ pub enum TurnEvent {
         /// Synthesised by `crate::approval::summarize_args`; never the raw
         /// `args` value.
         arguments_summary: String,
+        /// The call's structured arguments with secret-looking keys redacted,
+        /// for surfaces whose viewer already receives the same call's
+        /// `ToolCall` args, so the approver can see every value before
+        /// answering. Built by `crate::approval::display_arguments`; `None`
+        /// when the arguments are too large or the surface does not send them.
+        arguments: Option<serde_json::Value>,
         /// How long the channel will wait before auto-denying.
         timeout_secs: u64,
     },
