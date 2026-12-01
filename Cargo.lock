@@ -14126,6 +14126,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest 0.12.28",
+ "ruma-html",
  "rumqttc-v4-next",
  "rusqlite",
  "rustls",
@@ -14156,7 +14157,9 @@ dependencies = [
  "whatsapp-rust-ureq-http-client",
  "wiremock",
  "zeroclaw-api",
+ "zeroclaw-commands",
  "zeroclaw-config",
+ "zeroclaw-goal",
  "zeroclaw-infra",
  "zeroclaw-log",
  "zeroclaw-memory",
@@ -14172,6 +14175,7 @@ name = "zeroclaw-commands"
 version = "0.9.0"
 dependencies = [
  "serde",
+ "zeroclaw-api",
 ]
 
 [[package]]
@@ -14334,6 +14338,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-goal"
+version = "0.9.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "uuid",
+ "zeroclaw-api",
+ "zeroclaw-commands",
+ "zeroclaw-config",
+ "zeroclaw-log",
+ "zeroclaw-spawn",
+]
+
+[[package]]
 name = "zeroclaw-hardware"
 version = "0.9.0"
 dependencies = [
@@ -14374,12 +14397,14 @@ dependencies = [
  "parking_lot",
  "portable-atomic",
  "rusqlite",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
  "url",
+ "uuid",
  "zeroclaw-api",
  "zeroclaw-log",
  "zeroclaw-spawn",
@@ -14662,6 +14687,7 @@ dependencies = [
  "zeroclaw-api",
  "zeroclaw-commands",
  "zeroclaw-config",
+ "zeroclaw-goal",
  "zeroclaw-infra",
  "zeroclaw-log",
  "zeroclaw-macros",

@@ -57,7 +57,7 @@ The local endpoint bounds what one client can hold:
 | Frame size | 8 MiB per line | One `-32600` error with `id: null` and `data: {"reason": "frame_too_large", "limit_bytes": 8388608}`, then end of stream. The rest of the oversized line is never read, so the connection cannot continue. |
 | Initialize | 30 s from connect | A connection that has not completed `initialize` 30 s after it connected is closed with no reply, so a client that connects and sends nothing cannot hold a connection slot. The deadline covers authentication too: an `initialize` sent in time whose authentication is still running when it passes, such as a slow OIDC check, is closed rather than accepted late. |
 | Unfinished frame | 30 s from the frame's first byte | Once a frame starts, the whole line must arrive within 30 s of its first byte, however steadily the rest arrives. Past that the client receives one `-32600` error with `id: null` and `data: {"reason": "frame_timeout", "limit_ms": 30000}`, then end of stream. The wait between frames is not bounded, so an initialized client may stay idle. |
-| Write stall | 30 s per frame | A client that stops reading for 30 s while the daemon has output queued for it is disconnected. Other connections are unaffected. Disconnecting ends the turns that connection started, as any other disconnect does. That includes a suspended client: a zerocode stopped with Ctrl-Z, or frozen with Ctrl-S, while a turn streams has that turn cancelled after 30 s, where before it finished once the client resumed. |
+| Write stall | 30 s per frame | A client that stops reading for 30 s while the daemon has output queued for it is disconnected. Other connections are unaffected. Disconnecting ends the ordinary turns that connection started, as any other disconnect does. That includes a suspended client: a zerocode stopped with Ctrl-Z, or frozen with Ctrl-S, while an ordinary turn streams has that turn cancelled after 30 s, where before it finished once the client resumed. Durable Goal execution follows the separate lifecycle described below. |
 | Open connections | `rpc.max_local_connections`, default 512 | A connection past the ceiling receives one `-32004` error with `id: null` and `data: {"reason": "connection_limit", "limit": N}`, then end of stream. The daemon logs one warning when it starts refusing. The value is read when the listener starts. |
 
 Payloads larger than a frame travel as a chunked upload rather than in one
@@ -126,12 +126,165 @@ the operating system:
 | `session/kill` | client -> daemon | Remove the live session and tombstone its ACP durable history |
 | `session/delete` | client -> daemon | Remove the live session and its selected durable history |
 | `session/prompt` | client -> daemon | Run a turn (streamed via `session/update` notifications) |
+| `session/goal` | client -> daemon | Submit a typed Goal Mode control command for an existing session |
 | `session/cancel` | client -> daemon | Cancel an in-flight turn |
+| `session/abort` | client -> daemon | Interrupt an in-flight turn with operator authority |
 | `session/state` | client -> daemon | Read live session lifecycle state, active turn identity, and the optional current plan; active or queued work is represented by `state: "running"` so recovery clients can confirm terminal status before releasing retained work |
 | `status` | client -> daemon | Server version, protocol version, active session list |
 | `file/upload/begin`, `file/upload/chunk`, `file/upload/commit` | client -> daemon | Upload one file in ordered chunks; see [Chunked uploads](#chunked-uploads) |
 | `session/update` | daemon -> client | Streaming notification during a turn (text chunks, tool calls, approvals) |
 | `elicitation/create` | daemon -> client | Request interactive input for ask-user and poll flows |
+
+### Goal controls and parent output
+
+`session/goal` uses the existing authenticated session and the same Goal control
+plane as Matrix. It is available through local IPC and WSS, not through Web
+chat or the in-process dashboard transport. The latter does not advertise the
+method or command. Native clients opt in during each `initialize` with
+`"clientCapabilities": {"goalStreamOwnership": {}}`, declaring they handle
+Goal output without settling a separately submitted ordinary prompt. Without
+this capability the daemon does not advertise Goal Mode, refuses explicit
+`session/goal` requests, and does not attach the connection to Goal output,
+including after a successful resume and history read. Ordinary chat and
+authorized transcript reads remain available. A TUI identity provides
+continuity; neither the identity nor the capability is an authorization grant.
+`session/goal` requires `sessions:execute`.
+Session ownership and current permissions are rechecked after admission waits,
+before preparing a parent operation.
+
+Ordinary start, resume, pause and budget mutations acknowledge queued work
+promptly and apply at the current turn boundary. Cancel and `pause now`
+interrupt immediately while already admitted usage and cleanup settle. The
+channel-only `/stop` shortcut uses the same immediate-pause semantics.
+`resume [RESPONSE]` preserves multiline text in the same durable session when
+execution is acquired, before the next parent prepares its history. Plain
+resume inserts no user response.
+
+Parent thinking, drafts, text, tool calls, results and errors retain the normal
+`session/update` path. Goal lifecycle notices use the typed
+`session/goal_update` payload in the OpenRPC contract. A
+`session_unavailable` reply does not disclose a session's owner or Goal state;
+it is distinct from `no_current_goal`.
+Started/resumed notices precede execution; an agent's question precedes a
+verifier-blocked pause. The legacy `verified_candidate` update is a successful
+parent's presentation fallback after its ordinary event stream drains. It is
+not a verifier verdict or a persistence acknowledgement. A client that resumed
+while the parent was already running may use it to show the full response in
+place of the partial text it received. The daemon sets `presentation_only: true`
+on native `agent_message_chunk` events for a Goal parent's trailing tool
+receipts, model fallback notice, or safeguard notice. Clients display these
+chunks in arrival order after the answer; restoring the complete answer must
+not discard them. Ordinary text omits the field (equivalent to `false`).
+These notices are not part of the saved answer or the verifier input.
+
+If the pane has already displayed part of the answer before a tool call, it
+keeps that text and the tool in order instead of inserting the whole answer
+again. A client that joined midway through that text can therefore miss the
+beginning in the live view. The saved transcript contains the full candidate
+after the separate, once-only append succeeds. If the append fails, the client
+receives the original error and the typed `candidate_persistence_failed` reason.
+Native Goal core errors retain the ordinary `turn_complete` event with
+`goal_owned: true`. That provenance marks presentation only; it cannot
+finish a separately submitted `session/prompt`.
+
+An admitted Start/Resume can encounter a forward configuration revision conflict
+before worker registration. Only a conflict within the same canonical storage,
+configuration epoch and process generation, with fresh authorization, enabled
+scope and valid configuration, can settle as `Paused/ExternalDependency`.
+After successful settlement, the initial Started/Resumed acknowledgement is
+followed by a late lifecycle response on `session/goal_update`, reflecting the
+actual canonical winner. No worker executes the refused request. A fresh
+authorized Resume can continue the same durable Goal and session under current
+settings; the daemon does not retry automatically. A refused Resume's response
+text is not appended or automatically replayed: include it again in the explicit
+retry if still intended. Disabled scope, malformed configuration, authority
+failures and genuine operation or persistence failures retain their existing
+policies; this is not general failure resumability.
+
+After the worker is registered, a same-epoch forward publication while it waits
+for the session lane does not by itself interrupt the Goal. The worker checks
+fresh configuration and scope eligibility, and the existing session authority
+checks still apply. If they pass, it appends an optional Resume response once
+to the canonical session before the first parent turn. Disabled scope, invalid
+configuration, different or older epochs and authority failures keep their
+existing failure policies. Revocation cancels before publication; an answer
+from an acquisition that is refused, fenced or fails before append is not
+automatically replayed.
+
+The native parent has no additional overall Goal timeout. Existing finite
+tool, child, summary and Matrix turn bounds remain enforced. A daemon restart
+requires explicit authorized resume; an ordinary client disconnect does not
+cancel a durable Goal. With a control plane installed, orphan retirement
+keeps live sessions with active, resumable, or unsettled Goals. Opening
+another same-mode session also keeps siblings with any bound Goal, including
+terminal ones. If a Goal lookup fails, the sweep retains the live session.
+
+Goal output follows the client that currently holds the session once it has
+read the complete session history (a `session/messages` request without
+`limit`, `before_index` or `cursor`) and that history reads back without errors.
+After a client reattaches, the rest of a parent turn already under way is
+delivered live from that point; earlier events of that
+turn are not replayed. Each frame is sent only while that client may still read
+the session. Output produced before the attach is not replayed; the saved
+transcript and `/goal status` remain available. Over WSS, the client that already
+owns the session can resume it while its Goal runs; the resume is checked
+against the same current credentials, policy, ownership, environment and
+channel rules, and approvals move to it between turns.
+This approval route is independent of Goal stream ownership: an authorized
+older client that resumes the same session can receive approval requests even
+though it cannot receive the Goal stream; the stream owner no longer receives
+those requests. If the resumer lacks form capability, form prompts are not
+sent to either client.
+
+During initialization a native client can send
+`"clientCapabilities": {"replyOccurrence": {}}`. This opts in only that
+connection to reply identifiers, independently of `goalStreamOwnership`.
+Without the reply-identifier capability, the daemon omits `reply_occurrence`
+from notifications and history. An older daemon can ignore the capability;
+no echo or protocol-version change is required.
+
+The optional `reply_occurrence` identifies one ordinary or Goal assistant
+reply, not its text. Two identical answers can have different IDs. When
+ZeroCode reloads history after missing updates, it keeps events received
+during the reload in order. It skips replaying reply text only when that ID
+is already on an assistant row it actually displayed for the same session.
+Live text can carry an ID before the reply is saved. A discarded attempt
+or narration before a tool call does not share the saved answer's ID.
+Thoughts, tools, display-only notices and terminal bookkeeping still run.
+When replaying held events, ZeroCode shows text without a matching ID
+even if it could be a duplicate. An ID is not a grant, a verifier verdict,
+or proof of persistence. This does not replay events the client never received.
+
+An older client must be updated to receive live Goal output from a daemon
+that requires `goalStreamOwnership`. An older daemon may ignore that
+capability; its existing delivery behavior remains unchanged.
+
+If the daemon starts without control-plane supervision, ordinary live-session
+eviction can still run. Neither automatic sweep fences, settles, or deletes a
+durable Goal or deletes the durable transcript. Explicit session disposal and
+daemon-generation shutdown have their own fence-and-drain boundaries.
+
+For an executing Goal, an accepted `session/cancel` or `session/abort` fences
+continuation and requests an immediate pause without removing its session.
+Cancel uses `Sessions:Update` and Abort uses `Sessions:Delete`. Over WSS both
+keep the existing owning-client restriction; a trusted local connection may
+stop any live session it can access, including another client's turn.
+Neither operation requires the `session/goal` grant. Both recheck current
+authority and the captured live session after admission waits; a reused session
+ID does not authorize stopping its replacement.
+
+The stop fences Goal continuation before waiting for admitted work to settle.
+It releases Goal command serialization before that wait and signals ordinary
+turn cancellation only after Goal operation settlement is established. The
+request response precedes any separately owed Goal failure notice, so a notice
+waiting for the foreground does not hold up the acknowledgement. Notifications
+still perform an accepted stop without a response. Losing the connection
+withdraws undeliverable output, not already accepted settlement duties. Genuine
+terminal outcomes still win: a failure committed before the stop stays terminal,
+and pending, unknown or incomplete accounting still ends the Goal Failed. A fully
+accounted operation error that settles after the committed stop leaves the Goal
+paused. The ordinary cancellation response is not a promise that the Goal ended
+paused.
 
 ### Atomic configuration writes
 
@@ -149,6 +302,13 @@ All fields are staged on one candidate and validated before one persistent
 commit. Later entries for the same property win. A staging or commit failure
 leaves the persisted and live config unchanged; an invalid entry error names
 its zero-based index.
+
+Goal policy revocation has a separate durable effect: affected Goals are
+cancelled before the configuration is saved. A later save or publication
+failure does not revive them; the error reports the committed cancellation
+alongside the configuration failure. Expanding Goal eligibility requires
+runtime replacement before a new Goal may execute. See [Config lifecycle](config-lifecycle.md)
+for the distinction between saved, published and applied configuration.
 
 The caller needs `Config:Update` and authorization for every requested path.
 The daemon resolves current authority while holding the config write lock,
@@ -220,7 +380,27 @@ The lifecycle operations have distinct durable meanings:
 - `session/kill` retains the history but marks the row as tombstoned, so it is not eligible for runtime rehydration.
 - `session/delete` removes the ACP row and its recoverable checkpoint before unregistering and removing the live session when the target is a live ACP session, or when no live mode exists and an ACP durable row is selected. A live same-ID Chat session remains isolated from ACP storage.
 
-Kill and delete signal cancellation before attempting their fallible SQLite operation. If that operation fails for an idle target, the RPC reports an internal error and preserves the live owner and channel registration. If hard cancellation has already removed an active owner, the RPC cannot restore that live generation; the durable row and recoverable checkpoint remain available once storage is working again.
+Kill and delete can signal cancellation before attempting the SQLite operation.
+A definite rejection before that operation commits leaves the ACP row and its
+recoverable checkpoint in place. It also preserves an idle live owner and its
+channel registration. An active owner already evicted for hard-cancel recovery
+cannot be restored in place.
+
+### Goal-bound session disposition
+
+A rejected replacement, close, kill, or delete does not dispose of the bound
+Goal. Disposal is bound to the authorized change to the exact session, not the
+request or an early cancellation signal. For live-only changes, exact Goal
+disposal commits before the live session changes. A storage failure rejects
+the change and preserves the Goal. A previously running Goal may remain paused
+if its turn was interrupted. After storage recovers, an authorized retry of the
+same live removal can clear an abandoned preparation without replaying it.
+
+If an independent session store commits the change but the previous Goal's
+cleanup fails, the RPC reports an error. Pending cleanup can block same-ID
+admission; it cannot attach the old Goal to a new session or remove a
+successor's Goal. Recovery does not replay the command. See
+[Goal-mode target contract](./background-work-lifecycle.md#goal-mode-target-contract).
 
 ### Chunked uploads
 
@@ -360,6 +540,16 @@ layer in `crates/zeroclaw-runtime/src/rpc/`:
 | `wss.rs` | WSS (WebSocket Secure) transport + TLS acceptor |
 | `attachments.rs` | File upload processing, dedup, marker generation |
 | `upload.rs` | Chunked-upload staging: ordering, per-connection and process-wide bounds |
+
+Long-running `session/prompt`, `session/goal`, `session/cancel` and
+`session/abort` work belongs to the accepted connection generation. The
+dispatcher retains their task handles through
+connection teardown, and a ZeroCode Goal worker retains the generation's
+liveness token for its full lifetime. This prevents a replacement daemon
+generation from admitting work for the same durable session while old Goal
+work is still unwinding. An ordinary client disconnect still retains the
+session and its Goal; explicit session lifecycle operations remain responsible
+for Goal disposal.
 
 The `RpcTransport` trait is designed so that additional transports (vsock,
 custom IPC) slot in without touching the dispatch or session logic. The
