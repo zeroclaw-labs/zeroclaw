@@ -1073,13 +1073,19 @@ impl GoalExecutionSupervisor {
     }
 
     async fn drain_restart_fence(&self, scopes: Vec<GoalExecutionScope>) -> Result<()> {
+        let mut first_error = None;
         for scope in scopes {
             // A stale or terminal task can still retain a finished worker.
             // Consume it as well, so restart never leaves a process-local
             // executor behind after the durable lifecycle has moved on.
-            let _ = self.drain_lifecycle_fence(&scope).await?;
+            if let Err(error) = self.drain_lifecycle_fence(&scope).await {
+                first_error.get_or_insert(error);
+            }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Return whether the exact epoch still has a process-local owner.
@@ -1233,7 +1239,21 @@ impl GoalExecutionSupervisor {
             .engine
             .registry
             .current_goal_for_session(scope.session_id())
-            .await?;
+            .await;
+        let current = match current {
+            Ok(current) => current,
+            Err(error) => {
+                // An unavailable registry cannot prove that this worker is
+                // fenced. Stop admission but let the admitted work finish.
+                checkpoint.close();
+                while completion.borrow().is_none() {
+                    if completion.changed().await.is_err() {
+                        break;
+                    }
+                }
+                return Err(error);
+            }
+        };
         let exact_epoch_is_still_running = current.as_ref().is_some_and(|task| {
             task.id == scope.task_id()
                 && task.execution_epoch == scope.execution_epoch()

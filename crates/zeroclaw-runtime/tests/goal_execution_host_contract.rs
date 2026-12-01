@@ -2964,6 +2964,7 @@ mod supervisor_error_contract {
         static MISSING_COMPLETION_PAUSE: Arc<PauseDuringMissingCompletion>;
         static ADMISSION_PROJECTION_HELD: Arc<Notify>;
         static HOLD_LIFECYCLE_PROJECTION: Arc<HoldLifecycleProjection>;
+        static RESTART_READ_FAILURE: Arc<Notify>;
     }
 
     struct ProjectionRaceRegistry {
@@ -3080,6 +3081,10 @@ mod supervisor_error_contract {
             &self,
             session_id: &str,
         ) -> anyhow::Result<Option<TaskRecord>> {
+            if let Ok(entered) = RESTART_READ_FAILURE.try_with(Arc::clone) {
+                entered.notify_one();
+                anyhow::bail!("fixture restart registry read failed");
+            }
             let current = self.store.current_goal_for_session(session_id).await?;
             if let Some(task) = &current
                 && let Ok(hook) = HOLD_LIFECYCLE_PROJECTION.try_with(Arc::clone)
@@ -3920,6 +3925,42 @@ mod supervisor_error_contract {
         .unwrap();
         fixture.start().await;
         fixture
+    }
+
+    #[tokio::test]
+    async fn restart_registry_failures_still_wait_for_admitted_parent() {
+        let mut fixture =
+            Fixture::new_with_registry(HeldTurn::Parent, None, None, false, |store| {
+                Arc::new(ProjectionRaceRegistry {
+                    store,
+                    resume: Arc::new(ResumeAtProjection::default()),
+                    admission_cleanup: None,
+                })
+            })
+            .await;
+        fixture.start().await;
+        let entered = Arc::new(Notify::new());
+        let restart =
+            RESTART_READ_FAILURE.scope(entered.clone(), fixture.supervisor.pause_for_restart());
+        tokio::pin!(restart);
+        tokio::select! {
+            result = &mut restart => panic!("restart returned before parent settlement: {result:?}"),
+            () = entered.notified() => {}
+        }
+        assert!(
+            timeout(Duration::from_millis(50), &mut restart)
+                .await
+                .is_err(),
+            "restart must continue waiting for the admitted parent"
+        );
+        fixture.driver.release.add_permits(1);
+        let result = timeout(Duration::from_secs(2), &mut restart)
+            .await
+            .expect("restart must finish after the parent settles");
+        assert!(
+            format!("{:#}", result.unwrap_err()).contains("fixture restart registry read failed")
+        );
+        assert!(fixture.goal().await.pending_call_id.is_none());
     }
 
     #[tokio::test]
