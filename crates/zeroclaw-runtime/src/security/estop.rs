@@ -68,23 +68,19 @@ pub struct EstopState {
     /// - Within one process every committed state has its own revision and
     ///   revisions only grow, up to `u64::MAX`, where a hand-edited file makes
     ///   them saturate: later states then share that number.
-    /// - When a state file was recovered from, a snapshot with
-    ///   `durable == true` carries a revision that is in that file. Every
-    ///   later start recovers above the file's value and writes it back, so no
-    ///   later process hands that number to different contents, and a start
-    ///   that engages nothing does not repeat the previous start's number.
-    /// - A start with no state file (a first start, or the file was deleted)
-    ///   recovers nothing and writes nothing: it counts from `1`, so numbers
-    ///   can repeat across such starts. Deleting the file of an engaged stop
-    ///   already loses the stop; it also loses the numbering.
-    /// - A snapshot with `durable == false` means the daemon could not confirm
-    ///   that the file holds this state. Usually the write failed and the file
-    ///   holds an older one, so the revision exists only in this process and
-    ///   after a restart the same number can name other contents; a client must
-    ///   not order it against revisions of a later start. (A failed directory
-    ///   sync can leave the file already holding the new state: the report is
-    ///   then conservative.) A stop is only certain to survive a restart when
-    ///   `durable` is `true`.
+    /// - A start recovers above the state file's revision (`file + 1`) and
+    ///   does not write it: the number is persisted by the next engage or
+    ///   resume. Two starts with no engage or resume between them hand out the
+    ///   same number, and for the same contents, because the file did not
+    ///   change. A start with no state file counts from `1`.
+    /// - A snapshot with `durable == true` means the file holds its state. A
+    ///   snapshot with `durable == false` means the daemon could not confirm
+    ///   that: usually the write failed and the file holds an older state, so
+    ///   after a restart the same number can name other contents. A client must
+    ///   not order such a revision against revisions of a later start, and a
+    ///   stop is only certain to survive a restart when `durable` is `true`.
+    ///   (A failed directory sync can leave the file already holding the new
+    ///   state; the report is then conservative.)
     /// - A state file that cannot be parsed keeps its numbering when its text
     ///   still holds `"revision": <number>` (valid JSON with a wrongly typed
     ///   field, or a truncated file; a stray non-UTF-8 byte does not matter).
@@ -230,10 +226,6 @@ impl EstopAuthority {
 
         let state_path = resolve_state_file_path(config_dir, &config.state_file);
         let mut fail_closed = false;
-        // Whether a state file was there to recover from. Only then does the
-        // bumped revision below have to be written back; with no file there is
-        // nothing a later start could reuse a number from.
-        let mut recovered_from_file = true;
         let mut state = match fs::read(&state_path) {
             Ok(raw) => match serde_json::from_slice::<EstopState>(&raw) {
                 Ok(parsed) => parsed,
@@ -247,10 +239,7 @@ impl EstopAuthority {
                     state
                 }
             },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                recovered_from_file = false;
-                EstopState::default()
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => EstopState::default(),
             Err(error) => {
                 ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"path": state_path.display().to_string(), "error": format!("{}", error)})), "Failed to read estop state file; entering fail-closed mode: ");
                 fail_closed = true;
@@ -261,15 +250,14 @@ impl EstopAuthority {
         // Never reuse a revision that an earlier process may have handed out.
         state.revision = state.revision.saturating_add(1);
 
-        // Record the recovery revision. Without this a start that engages
-        // nothing leaves the file at the old number, and the next start would
-        // hand out the same one again. A failed write is reported the same way
-        // as a failed engage: the snapshot is not durable.
+        // Only the fail-closed replacement is written here. A state that was
+        // recovered intact is not rewritten at startup: a second process that
+        // starts while a daemon is running must not be able to overwrite that
+        // daemon's file (it fails on the endpoint only afterwards). The
+        // recovered revision is persisted by the next engage or resume.
         let mut durable = true;
         let mut persist_error = None;
-        if (fail_closed || recovered_from_file)
-            && let Err(error) = persist(&state_path, &state)
-        {
+        if fail_closed && let Err(error) = persist(&state_path, &state) {
             durable = false;
             persist_error = Some(format!("{error:#}"));
         }
@@ -920,38 +908,42 @@ mod tests {
         assert!(second.check_tool("shell").is_err());
     }
 
-    /// A start that engages nothing must still advance the number: it handed
-    /// out `previous + 1`, and the next start would otherwise hand out the
-    /// same one again.
+    /// A start does not write the state file, so two starts with no engage or
+    /// resume between them hand out the same number, for the same contents;
+    /// the next transaction persists a number above both.
     #[test]
-    fn restarts_that_engage_nothing_never_repeat_a_revision() {
+    fn restarts_that_change_nothing_hand_out_the_same_number_for_the_same_contents() {
         let dir = tempdir().unwrap();
-        let cfg = estop_config(&dir.path().join("estop-state.json"));
+        let state_path = dir.path().join("estop-state.json");
+        let cfg = estop_config(&state_path);
         let first = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
         let engaged = first.engage(EstopLevel::KillAll).unwrap();
         assert!(engaged.durable);
         drop(first);
+        let before = fs::read(&state_path).unwrap();
 
         let second = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
         let second_status = second.status();
         assert!(second_status.durable, "{:?}", second_status.persist_error);
         assert!(second_status.revision > engaged.revision);
         drop(second);
+        assert_eq!(
+            fs::read(&state_path).unwrap(),
+            before,
+            "a start must not rewrite a state file it recovered intact"
+        );
 
         let third = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
-        assert!(
-            third.status().revision > second_status.revision,
-            "the third start repeated the second's revision {}",
-            second_status.revision
-        );
+        let third_status = third.status();
+        assert_eq!(third_status.revision, second_status.revision);
+        assert_eq!(third_status.state, second_status.state);
+
+        // The next transaction persists a number above all of them.
+        let resumed = third.resume(ResumeSelector::KillAll, None).unwrap();
+        assert!(resumed.revision > third_status.revision);
         let on_disk: EstopState =
-            serde_json::from_str(&fs::read_to_string(dir.path().join("estop-state.json")).unwrap())
-                .unwrap();
-        assert_eq!(
-            on_disk.revision,
-            third.status().revision,
-            "a durable snapshot's revision is the one in the file"
-        );
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(on_disk.revision, resumed.revision);
     }
 
     /// An engage whose write fails is live and acknowledged as not durable;
@@ -997,9 +989,11 @@ mod tests {
         assert_eq!(status.revision, lost.revision);
         drop(restarted);
 
-        // And the restarts that follow never repeat a durable number.
+        // The restart did not write, so the next start hands out the same
+        // number for the same contents.
         let again = EstopAuthority::new(&cfg, dir.path(), None).unwrap();
-        assert!(again.status().revision > status.revision);
+        assert_eq!(again.status().revision, status.revision);
+        assert_eq!(again.status().state, status.state);
     }
 
     /// A file that no longer parses still says how far the numbering got;
