@@ -6202,7 +6202,7 @@ fn mcp_required_by_transport() -> serde_json::Value {
 }
 
 /// Configuration for a single external MCP server.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, Configurable)]
+#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[cfg_attr(
     feature = "schema-export",
@@ -6273,6 +6273,42 @@ pub struct McpServerConfig {
     /// plaintext URLs and downgrade redirects are rejected. Ignored by stdio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_ca_cert_path: Option<String>,
+    /// Optional working directory for `stdio` transport child processes.
+    /// When unset, stdio servers inherit ZeroClaw's process working directory.
+    /// Ignored by HTTP/SSE transports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    /// Enforce [`SecurityPolicy`] filesystem and shell path checks on tool and
+    /// resource arguments routed to this server (default: `true`). Set to
+    /// `false` for non-filesystem servers (e.g., REST, browser, database, or
+    /// remote-shell integrations) whose arguments carry URL paths, XPaths, or
+    /// remote commands rather than local filesystem paths.
+    #[serde(default = "default_mcp_enforce_path_policy")]
+    pub enforce_path_policy: bool,
+}
+
+fn default_mcp_enforce_path_policy() -> bool {
+    true
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            transport: McpTransport::default(),
+            url: None,
+            command: String::new(),
+            args: Vec::new(),
+            env: HashMap::new(),
+            headers: HashMap::new(),
+            tool_timeout_secs: None,
+            max_response_bytes: None,
+            pinned_resources: Vec::new(),
+            tls_ca_cert_path: None,
+            working_dir: None,
+            enforce_path_policy: default_mcp_enforce_path_policy(),
+        }
+    }
 }
 
 /// External MCP client configuration (`[mcp]` section).
@@ -12056,6 +12092,15 @@ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
                 if server.command.trim().is_empty() {
                     anyhow::bail!(
                         "mcp.servers[{i}] with transport=stdio requires non-empty command"
+                    );
+                }
+                if let Some(dir) = server.working_dir.as_deref()
+                    && dir.trim().is_empty()
+                {
+                    validation_bail!(
+                        RequiredFieldEmpty,
+                        format!("mcp.servers[{i}].working_dir"),
+                        "mcp.servers[{i}].working_dir must not be empty"
                     );
                 }
             }
