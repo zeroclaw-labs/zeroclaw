@@ -152,7 +152,7 @@ function VoiceSettings({ oidc, admin, usable }: { oidc: boolean; admin: boolean;
       <fieldset disabled={!ready || saving || (!accountLocal && (inventoryLoading || !selectedDeviceId))} className="grid min-w-0 grid-cols-1 gap-3 max-w-2xl mt-3 text-sm">
         {!accountLocal && <p className="text-pc-text-muted">{t('voice.device_note')}</p>}
         <label><input type="checkbox" checked={prefs.dictation} onChange={e => update({ dictation: e.target.checked })} /> {t('voice.dictation')}</label>
-        <div className="grid gap-1">
+        <div className="grid min-w-0 grid-cols-1 gap-1">
           <label htmlFor="browser-voice-language">{t('voice.language')}</label>
           <Select id="browser-voice-language" aria-label={t('voice.language')}
             value={prefs.language} onChange={language => void update({ language })}
@@ -160,7 +160,7 @@ function VoiceSettings({ oidc, admin, usable }: { oidc: boolean; admin: boolean;
               .map(language => ({ value: language, label: language }))}
           />
         </div>
-        <div className="grid gap-1">
+        <div className="grid min-w-0 grid-cols-1 gap-1">
           <label htmlFor="browser-voice-recognition">{t('voice.recognition')}</label>
           <Select id="browser-voice-recognition" aria-label={t('voice.recognition')}
             value={prefs.recognition} onChange={value => update({ recognition: value === 'browser' ? 'browser' : 'local' })}
@@ -175,7 +175,7 @@ function VoiceSettings({ oidc, admin, usable }: { oidc: boolean; admin: boolean;
         {prefs.recognition === 'browser' && <p className="text-status-warning">{t('voice.remote_warning')}</p>}
         {currentDevice && (localStatus === 'downloadable' || localStatus === 'downloading') && <Button size="sm" disabled={installing || localStatus === 'downloading'} onClick={() => void install()}>{t('voice.install')}</Button>}
         <label><input type="checkbox" checked={prefs.reading} onChange={e => update({ reading: e.target.checked })} /> {t('voice.reading')}</label>
-        <div className="grid gap-1">
+        <div className="grid min-w-0 grid-cols-1 gap-1">
           {currentDevice ? <>
             <label htmlFor="browser-voice-narrator">{t('voice.voice')}</label>
             <Select id="browser-voice-narrator" aria-label={t('voice.voice')}
