@@ -1859,6 +1859,7 @@ goal-mode-failure-executor-start = The Goal executor could not start, so the Goa
 goal-mode-failure-executor = The Goal executor failed, so the Goal was marked as failed.
 goal-mode-failure-candidate-persistence = The accepted candidate could not be saved, so the Goal was marked as failed.
 goal-mode-failure-other = The Goal encountered an unexpected failure and was marked as failed.
+rpc-goal-client-update-required = Goal Mode requires an updated client that supports Goal stream ownership. Ordinary chat is still available.
 goal-mode-child-foreground-only = Goal Mode permits only synchronous foreground child execution.
 goal-mode-child-route-unsupported = Goal Mode cannot start an agent through this tool. Use a supported foreground delegation tool instead.
 goal-mode-child-recursion-disallowed = A Goal child cannot create another child.
