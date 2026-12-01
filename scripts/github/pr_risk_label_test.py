@@ -633,7 +633,7 @@ class RiskClassifierTest(unittest.TestCase):
         self.assertEqual(evaluate(api)["proposed_risk"], "risk:medium")
         self.assertEqual(api.merge_base_requests, [(BASE, HEAD)])
 
-    def test_merge_base_is_not_resolved_without_removed_files(self) -> None:
+    def test_merge_base_is_not_resolved_for_ordinary_modified_files(self) -> None:
         api = FakeAPI(pull(), [changed_file("src/lib.rs")])
         evaluate(api)
         self.assertEqual(api.merge_base_requests, [])
@@ -750,11 +750,43 @@ class RiskClassifierTest(unittest.TestCase):
     def test_9530_positive_test_only_rust_high_path_proposes_medium(self) -> None:
         path = "crates/zeroclaw-runtime/src/security/policy.rs"
         api = FakeAPI(pull(), [changed_file(path, 1, 1, TEST_PATCH)])
+        api.merge_base = BASE
         api.add_source(path, BASE, TEST_SOURCE)
         api.add_source(path, HEAD, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(1, 2)"))
         report = evaluate(api)
         self.assertEqual(report["proposed_risk"], "risk:medium")
         self.assertTrue(report["exception_9530"]["applied"])
+
+    def test_9530_test_only_rust_uses_merge_base_when_base_branch_advances(self) -> None:
+        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        for with_removed_doc in (False, True):
+            with self.subTest(with_removed_doc=with_removed_doc):
+                files = [changed_file(path, 1, 1, TEST_PATCH)]
+                if with_removed_doc:
+                    files.append(removed_file("docs/old.md"))
+                api = FakeAPI(pull(), files)
+                api.add_source(path, BASE, "// Unrelated comment added on master\n" + TEST_SOURCE)
+                api.add_source(path, MERGE_BASE, TEST_SOURCE)
+                api.add_source(path, HEAD, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(1, 2)"))
+
+                report = evaluate(api)
+
+                self.assertEqual(report["proposed_risk"], "risk:medium", report["exception_9530"]["detail"])
+                self.assertTrue(report["exception_9530"]["applied"])
+                self.assertEqual(api.merge_base_requests, [(BASE, HEAD)])
+
+    def test_9530_unavailable_merge_base_proposes_high(self) -> None:
+        path = "crates/zeroclaw-runtime/src/security/policy.rs"
+        api = FakeAPI(pull(), [changed_file(path, 1, 1, TEST_PATCH)])
+        api.add_source(path, BASE, TEST_SOURCE)
+        api.add_source(path, HEAD, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(1, 2)"))
+
+        with mock.patch.object(api, "get_merge_base", side_effect=classifier.RiskReportError("compare unavailable")):
+            report = evaluate(api)
+
+        self.assertEqual(report["proposed_risk"], "risk:high")
+        self.assertFalse(report["exception_9530"]["applied"])
+        self.assertIn("compare unavailable", report["exception_9530"]["detail"])
 
     def test_9530_negative_cases_propose_high(self) -> None:
         path = "crates/zeroclaw-runtime/src/security/policy.rs"
@@ -871,7 +903,7 @@ pub fn allowed() -> bool {
         for name, file, base_source, head_source in cases:
             with self.subTest(name=name):
                 api = FakeAPI(pull(), [file])
-                api.add_source(path, BASE, base_source)
+                api.add_source(path, MERGE_BASE, base_source)
                 api.add_source(path, HEAD, head_source)
                 report = evaluate(api)
                 self.assertEqual(report["proposed_risk"], "risk:high")
@@ -887,7 +919,7 @@ pub fn allowed() -> bool {
                 if status in {"renamed", "copied"}:
                     file["previous_filename"] = path
                 api = FakeAPI(pull(), [file])
-                api.add_source(path, BASE, TEST_SOURCE)
+                api.add_source(path, MERGE_BASE, TEST_SOURCE)
                 api.add_source(path, HEAD, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(1, 2)"))
                 self.assertEqual(evaluate(api)["proposed_risk"], "risk:high")
 
@@ -898,7 +930,7 @@ pub fn allowed() -> bool {
                 changed_file("crates/zeroclaw-runtime/src/policy.rs"),
             ],
         )
-        api.add_source(path, BASE, TEST_SOURCE)
+        api.add_source(path, MERGE_BASE, TEST_SOURCE)
         api.add_source(path, HEAD, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(1, 2)"))
         self.assertEqual(evaluate(api)["proposed_risk"], "risk:high")
 
@@ -918,7 +950,7 @@ pub fn allowed() -> bool {
         self.assertEqual(report["proposed_risk"], "risk:high")
 
         api = FakeAPI(pull(), [changed_file(path, 1, 1, TEST_PATCH)])
-        api.add_source(path, BASE, "fn broken() {\n")
+        api.add_source(path, MERGE_BASE, "fn broken() {\n")
         api.add_source(path, HEAD, "fn broken() {\n")
         report = evaluate(api)
         self.assertEqual(report["proposed_risk"], "risk:high")
@@ -943,14 +975,14 @@ pub fn allowed() -> bool {
         head_source = base_source.replace("run_old();", "run_new();")
         patch = "@@ -11,1 +11,1 @@\n-        run_old();\n+        run_new();\n"
         api = FakeAPI(pull(), [changed_file(path, 1, 1, patch)])
-        api.add_source(path, BASE, base_source)
+        api.add_source(path, MERGE_BASE, base_source)
         api.add_source(path, HEAD, head_source)
         report = evaluate(api)
         self.assertEqual(report["proposed_risk"], "risk:high")
         self.assertFalse(report["exception_9530"]["applied"])
 
         api = FakeAPI(pull(), [changed_file(path, 1, 1, TEST_PATCH)])
-        api.add_source(path, BASE, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(9, 9)"))
+        api.add_source(path, MERGE_BASE, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(9, 9)"))
         api.add_source(path, HEAD, TEST_SOURCE.replace("assert_eq!(1, 1)", "assert_eq!(1, 2)"))
         report = evaluate(api)
         self.assertEqual(report["proposed_risk"], "risk:high")
