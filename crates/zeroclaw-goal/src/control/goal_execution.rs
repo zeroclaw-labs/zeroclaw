@@ -36,8 +36,8 @@ use super::{
     GoalExecutionNotice, GoalExecutionRequest, GoalExecutionScope, GoalFailureReason,
     GoalHostSettings, GoalHostSettingsSource, GoalIngressContext, GoalParentTurn, GoalResponse,
     GoalRuntime, GoalRuntimeSubmission, GoalSessionDriver, GoalSessionExecutionLease,
-    GoalSessionLease, GoalTurnBoundary, GoalVerifierAttribution, GoalVerifierTurn,
-    goal_verifier_feedback_message,
+    GoalSessionLease, GoalStatusProjection, GoalTurnBoundary, GoalVerifierAttribution,
+    GoalVerifierTurn, goal_verifier_feedback_message,
 };
 
 mod deferred_control;
@@ -85,6 +85,7 @@ pub struct GoalExecutionSubmission {
     /// A replaced predecessor has been fenced durably, but must settle before
     /// the admitted successor can launch.
     predecessor: Option<GoalExecutionScope>,
+    lifecycle_receipt: Option<GoalLifecycleReceipt>,
     /// Retained so the surface can reacquire its command/liveness lease after
     /// waiting for a predecessor, without holding that lease across the wait.
     driver: Arc<dyn GoalSessionDriver>,
@@ -94,6 +95,25 @@ pub struct GoalExecutionSubmission {
     boundary: Option<GoalTurnBoundary>,
     /// Owns cancellation cleanup and restart admission until worker handoff.
     launch_guard: GoalLaunchGuard,
+}
+
+/// Identifies the committed command outcome independently of the worker it fenced.
+struct GoalLifecycleReceipt {
+    task_id: String,
+    session_id: String,
+    status: TaskStatus,
+    execution_epoch: i64,
+}
+
+impl GoalLifecycleReceipt {
+    fn new(projection: GoalStatusProjection, ingress: &GoalIngressContext) -> Self {
+        Self {
+            task_id: projection.task_id,
+            session_id: ingress.session_key().durable_id(),
+            status: projection.status,
+            execution_epoch: projection.execution_epoch,
+        }
+    }
 }
 
 impl std::fmt::Debug for GoalExecutionSubmission {
@@ -831,7 +851,7 @@ impl GoalExecutionSupervisor {
         launch_guard: GoalLaunchGuard,
         boundary: Option<GoalTurnBoundary>,
     ) -> GoalExecutionSubmission {
-        let (mut response, execution, lease) = runtime_submission.into_parts_with_lease();
+        let (response, execution, lease) = runtime_submission.into_parts_with_lease();
 
         let needs_predecessor_drain = execution.is_some()
             || matches!(
@@ -843,22 +863,26 @@ impl GoalExecutionSupervisor {
                     | GoalResponse::Terminal(_)
             );
         let predecessor = needs_predecessor_drain.then_some(previous).flatten();
-        if predecessor.is_some() {
-            response = match response {
-                GoalResponse::Paused(_) | GoalResponse::AlreadyPaused(_) => {
-                    GoalResponse::TransitionPending(super::GoalPendingAction::Pause)
-                }
-                GoalResponse::Cancelled(_) | GoalResponse::AlreadyCancelled(_) => {
-                    GoalResponse::TransitionPending(super::GoalPendingAction::Cancel)
-                }
-                response => response,
-            };
-        }
+        let (response, lifecycle_receipt) = match (predecessor.is_some(), response) {
+            (true, GoalResponse::Paused(projection) | GoalResponse::AlreadyPaused(projection)) => (
+                GoalResponse::TransitionPending(super::GoalPendingAction::Pause),
+                Some(GoalLifecycleReceipt::new(projection, &ingress)),
+            ),
+            (
+                true,
+                GoalResponse::Cancelled(projection) | GoalResponse::AlreadyCancelled(projection),
+            ) => (
+                GoalResponse::TransitionPending(super::GoalPendingAction::Cancel),
+                Some(GoalLifecycleReceipt::new(projection, &ingress)),
+            ),
+            (_, response) => (response, None),
+        };
 
         GoalExecutionSubmission {
             response,
             execution,
             predecessor,
+            lifecycle_receipt,
             driver,
             ingress,
             _lease: lease,
@@ -887,13 +911,14 @@ impl GoalExecutionSupervisor {
             drop(submission.boundary.take());
 
             if let Some(predecessor) = submission.predecessor.take() {
-                let response = self
-                    .drain_lifecycle_fence(&predecessor)
+                self.drain_lifecycle_fence(&predecessor)
                     .await?
                     .deliver()
                     .await;
-                if matches!(&submission.response, GoalResponse::TransitionPending(_)) {
-                    return Ok(response);
+                if let Some(receipt) = submission.lifecycle_receipt.take() {
+                    return self
+                        .lifecycle_receipt_response(&submission.ingress, &receipt, &predecessor)
+                        .await;
                 }
             }
 
@@ -959,6 +984,68 @@ impl GoalExecutionSupervisor {
                 Ok(response)
             }
         }
+    }
+
+    async fn lifecycle_receipt_response(
+        &self,
+        ingress: &GoalIngressContext,
+        receipt: &GoalLifecycleReceipt,
+        predecessor: &GoalExecutionScope,
+    ) -> Result<Option<GoalResponse>> {
+        let controller = &self.engine.runtime.controller;
+        let Ok(task) = controller.current(ingress, &receipt.session_id).await? else {
+            return Ok(None);
+        };
+        if task.id != receipt.task_id {
+            return Ok(None);
+        }
+        let render: fn(GoalStatusProjection) -> GoalResponse = match (receipt.status, task.status) {
+            (TaskStatus::Paused, TaskStatus::Paused)
+                if task.execution_epoch == receipt.execution_epoch =>
+            {
+                GoalResponse::Paused
+            }
+            (TaskStatus::Cancelled, TaskStatus::Cancelled)
+                if task.execution_epoch == receipt.execution_epoch =>
+            {
+                GoalResponse::Cancelled
+            }
+            // Status distinguishes the failed settlement even at saturation.
+            (TaskStatus::Paused, TaskStatus::Failed)
+                if task.execution_epoch == receipt.execution_epoch.saturating_add(1) =>
+            {
+                if predecessor.task_id() == receipt.task_id.as_str() {
+                    self.wait_for_worker_failure_publication(predecessor).await;
+                }
+                GoalResponse::Terminal
+            }
+            _ => return Ok(None),
+        };
+        Ok(controller
+            .project_current(ingress, &receipt.session_id, &task)
+            .await?
+            .map(render))
+    }
+
+    // Another drainer can still own native publication after our drain returns,
+    // including when Failed is two epochs past the worker. Retirement cannot
+    // remove that worker while its publication latch is held. Wait outside the
+    // command, foreground, and finalization locks before projecting a reply.
+    async fn wait_for_worker_failure_publication(&self, scope: &GoalExecutionScope) {
+        let worker = self.workers.lock().await.get(scope.session_id()).cloned();
+        let Some(worker) = worker else {
+            return;
+        };
+        let publication = {
+            let worker = worker.lock().await;
+            if worker.task_id != scope.task_id()
+                || worker.execution_epoch != scope.execution_epoch()
+            {
+                return;
+            }
+            Arc::clone(&worker.failure_publication)
+        };
+        drop(publication.lock().await);
     }
 
     async fn reconcile_launch_failure(
@@ -1562,11 +1649,13 @@ impl GoalExecutionSupervisor {
             withdrawal,
         ) = {
             let worker_guard = worker.lock().await;
-            ensure!(
-                worker_guard.task_id == scope.task_id()
-                    && worker_guard.execution_epoch == scope.execution_epoch(),
-                "Goal execution worker epoch is stale"
-            );
+            if worker_guard.task_id != scope.task_id()
+                || worker_guard.execution_epoch != scope.execution_epoch()
+            {
+                // A deferred command can reach the old scope after another
+                // command has drained it and launched its successor.
+                return Ok(GoalLifecycleDrain::from_response(None));
+            }
             (
                 Arc::clone(&worker_guard.lifecycle_finalization),
                 worker_guard.completion.clone(),
@@ -1642,21 +1731,32 @@ impl GoalExecutionSupervisor {
                 .await;
             return Ok(GoalLifecycleDrain::from_response(None));
         };
-        if current.id != scope.task_id() || !is_fenced_lifecycle_epoch(&current, scope) {
+        let cancelled_after_pause = current.status == TaskStatus::Cancelled
+            && scope.execution_epoch().checked_add(2) == Some(current.execution_epoch);
+        // Pause followed by cancel does not revoke custody of the operation
+        // admitted by this worker. Settlement still uses its exact old epoch.
+        if current.id != scope.task_id()
+            || !(is_fenced_lifecycle_epoch(&current, scope) || cancelled_after_pause)
+        {
             self.remove_worker_if_settled(scope.session_id(), &worker)
                 .await;
             return Ok(GoalLifecycleDrain::from_response(None));
         }
         let registry = self.engine.registry.as_ref();
-        let Some(goal) = super::read_task_snapshot_extension(registry, &current, async || {
-            registry.current_goal_for_session(scope.session_id()).await
-        })
-        .await
-        .context("read Goal snapshot while classifying a fenced operation")?
-        else {
-            self.remove_worker_if_exact(scope.session_id(), &worker)
+        let Some(goal) = registry.get_goal_task(&current.id).await? else {
+            // Terminal replacement can remove the old extension while this
+            // worker still owns cleanup. A same-task pause, by contrast, must
+            // not discard this worker's completion or accounting evidence.
+            ensure!(
+                registry
+                    .current_goal_for_session(scope.session_id())
+                    .await?
+                    .is_none_or(|task| task.id != current.id),
+                "Goal extension disappeared while classifying a fenced operation"
+            );
+            self.remove_worker_if_settled(scope.session_id(), &worker)
                 .await;
-            return Ok(None);
+            return Ok(GoalLifecycleDrain::from_response(None));
         };
         if let Some((pending_id, admitted_epoch)) =
             goal.pending_call_id.as_deref().zip(goal.pending_call_epoch)
@@ -1686,7 +1786,7 @@ impl GoalExecutionSupervisor {
                 }
             }
         }
-        let Some(current) = self
+        let Some(mut current) = self
             .engine
             .registry
             .current_goal_for_session(scope.session_id())
@@ -1707,7 +1807,7 @@ impl GoalExecutionSupervisor {
         let durable_accounting = (pending_operation || incomplete_accounting)
             .then_some((goal.accounting_state, pending_operation));
         let accounting = merge_accounting_metadata(durable_accounting, accounting_failure);
-        if matches!(current.status, TaskStatus::Paused | TaskStatus::Running)
+        while matches!(current.status, TaskStatus::Paused | TaskStatus::Running)
             && (accounting.is_some()
                 || completion_missing
                 || (current.status == TaskStatus::Running && completion_failed))
@@ -1735,8 +1835,22 @@ impl GoalExecutionSupervisor {
                     } else {
                         failure_epoch
                     });
+                    break;
                 }
                 GoalTransitionResult::Stale | GoalTransitionResult::Missing => {
+                    if current.status == TaskStatus::Running
+                        && let Some(paused) = registry
+                            .current_goal_for_session(scope.session_id())
+                            .await?
+                        && paused.id == current.id
+                        && paused.status == TaskStatus::Paused
+                        && paused.execution_epoch == current.execution_epoch.saturating_add(1)
+                    {
+                        // A winning pause cannot erase incomplete settlement
+                        // or a missing completion. Reclassify that pause once.
+                        current = paused;
+                        continue;
+                    }
                     self.remove_worker_if_settled(scope.session_id(), &worker)
                         .await;
                     return Ok(GoalLifecycleDrain::from_response(None));
