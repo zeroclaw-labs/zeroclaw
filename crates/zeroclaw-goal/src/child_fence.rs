@@ -77,8 +77,7 @@ pub async fn scope_goal_parent<F: Future>(future: F) -> F::Output {
 }
 
 /// Re-scopes an inline child so it cannot recursively create Goal-owned work.
-/// The child still has no global tool fence: its ordinary tool batch remains
-/// independently parallel according to normal agent configuration.
+/// Its tool batches retain Goal accounting and execute serially.
 pub async fn scope_goal_child<'a, T>(future: Pin<Box<dyn Future<Output = T> + Send + 'a>>) -> T {
     if is_goal_scoped() {
         GOAL_CHILD_FENCE
