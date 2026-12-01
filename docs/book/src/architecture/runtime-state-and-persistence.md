@@ -74,6 +74,10 @@ Unlaunched Goal cleanup belongs to the existing process-local execution supervis
 
 ## Reload and restart
 
+In this Goal proposal slice, production generation startup keeps Start and
+Resume admission closed until policy reconciliation is wired. Other Goal
+commands still use their ordinary policy checks.
+
 `POST /admin/reload` sends an in-process reload signal to the daemon. The outer
 daemon loop re-reads config from disk and re-runs the daemon, creating fresh
 gateway, channel, heartbeat, scheduler, MQTT, session, memory, and cost wiring

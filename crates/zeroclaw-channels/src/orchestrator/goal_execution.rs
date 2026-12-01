@@ -2273,6 +2273,193 @@ mod tests {
         control_plane
     }
 
+    #[tokio::test]
+    async fn matrix_goal_closed_coordinator_rejects_execution_without_blocking_other_ingress() {
+        use super::super::{AgentRouter, channel_runtime_cli_string, run_message_dispatch_loop};
+        use zeroclaw_goal::{GoalTaskRecord, GoalTransitionResult};
+        use zeroclaw_runtime::control_plane::{TaskRecord, TaskStatus};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let channel = Arc::new(MatrixGoalErrorRecordingChannel::default());
+        let provider = Arc::new(GoalPolicyProvider {
+            requests: Mutex::new(Vec::new()),
+            tool_rounds: 0,
+            calls_per_round: 0,
+        });
+        let mut context = super::super::test_channel_ctx_with_backend_channel_and_provider(
+            Arc::new(
+                zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(tmp.path()).unwrap(),
+            ),
+            channel.clone(),
+            provider.clone(),
+            0,
+        );
+        let verifier = wiremock::MockServer::start().await;
+        let mut config = fixture_goal_config(&context);
+        config.data_dir = tmp.path().to_owned();
+        config.goal.verifier.model_provider = "openai.fixture".into();
+        let verifier_profile = config.providers.models.ensure("openai", "fixture").unwrap();
+        verifier_profile.kind = Some("openai-compatible".into());
+        verifier_profile.uri = Some(verifier.uri());
+        verifier_profile.wire_api = Some(zeroclaw_config::schema::WireApi::ChatCompletions);
+        verifier_profile.model = Some("fixture-verifier".into());
+        verifier_profile.live_pricing = false;
+        let agent = config.agents.get_mut(context.agent_alias.as_str()).unwrap();
+        agent.precheck.enabled = false;
+        let agent = Arc::new(agent.clone());
+        config.validate_goal_config().unwrap();
+        let live_config = zeroclaw_config::live::LiveConfig::new(config.clone());
+        let ctx = Arc::get_mut(&mut context).unwrap();
+        ctx.workspace_dir = Arc::new(tmp.path().to_owned());
+        ctx.agent_cfg = agent;
+        ctx.prompt_config = Arc::new(config);
+        ctx.live_config = live_config.handle();
+
+        let message = ChannelMessage::new(
+            "",
+            "@fixture:example.test",
+            "!room:example.test",
+            "",
+            "matrix",
+            1,
+        );
+        let key = super::super::runtime_conversation_history_key(&context, &message);
+        let control = install_matrix_test_control_plane(&context, tmp.path(), &key);
+        control
+            .goal_execution_restart()
+            .quiesce_for_restart()
+            .await
+            .unwrap();
+        let store = control.goal_store().unwrap();
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        let router = AgentRouter::single(context.clone());
+        let dispatch = zeroclaw_spawn::spawn!(run_message_dispatch_loop(receiver, router, 4));
+        let exchange = |id: &str, content: &str| {
+            let mut inbound = message.clone();
+            inbound.id = id.into();
+            inbound.content = content.into();
+            let (sender, channel) = (&sender, &channel);
+            async move {
+                sender.send(inbound).await.unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        let mut replies = channel.messages.lock().await;
+                        if !replies.is_empty() {
+                            return replies.remove(0);
+                        }
+                        drop(replies);
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("Matrix ingress must deliver a reply")
+            }
+        };
+
+        let refused = channel_runtime_cli_string("goal-mode-command-failed");
+        assert_eq!(
+            exchange("start", "/goal start bounded repair").await,
+            refused
+        );
+        assert!(
+            store
+                .current_goal_for_session(&key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            control
+                .store
+                .list_by_agent(context.agent_alias.as_str())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(provider.requests.lock().unwrap().is_empty());
+        assert_eq!(
+            exchange("empty-status", "/goal status").await,
+            channel_runtime_cli_string("goal-mode-no-current")
+        );
+
+        let task: TaskRecord = serde_json::from_value(serde_json::json!({
+            "id": "fixture-closed-gate", "kind": "goal", "status": "running",
+            "agent": context.agent_alias.as_str(), "session_id": key,
+            "principal_id": message.sender, "execution_epoch": 1,
+            "originator_route": format!("matrix::{}", message.reply_target),
+            "started_at": chrono::Utc::now().to_rfc3339(),
+        }))
+        .unwrap();
+        let id = task.id.clone();
+        assert_eq!(
+            store
+                .create_or_replace_session_goal(
+                    task,
+                    GoalTaskRecord {
+                        task_id: id.clone(),
+                        objective: "bounded repair".into(),
+                        effective_token_limit: Some(1000),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+            GoalTransitionResult::Applied
+        );
+        assert_eq!(
+            exchange("status", "/goal status").await,
+            channel_runtime_cli_string("goal-mode-status")
+        );
+        assert_eq!(
+            exchange("stop", "/stop").await,
+            channel_runtime_cli_string("goal-mode-paused")
+        );
+        let paused = store.current_goal_for_session(&key).await.unwrap().unwrap();
+        assert_eq!(paused.id, id);
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert!(paused.execution_epoch > 1);
+
+        assert_eq!(exchange("resume", "/goal resume").await, refused);
+        let still_paused = store.current_goal_for_session(&key).await.unwrap().unwrap();
+        assert_eq!(still_paused.id, paused.id);
+        assert_eq!(still_paused.status, TaskStatus::Paused);
+        assert_eq!(still_paused.execution_epoch, paused.execution_epoch);
+        let goal = store.get_goal_task(&id).await.unwrap().unwrap();
+        assert_eq!(goal.pause_reason, Some(GoalPauseReason::OperatorPaused));
+        assert!(goal.pending_call_id.is_none() && goal.pending_call_epoch.is_none());
+        assert!(provider.requests.lock().unwrap().is_empty());
+
+        assert_eq!(
+            exchange("ordinary", "ordinary fixture").await,
+            "policy candidate"
+        );
+        let mut disabled = live_config.snapshot();
+        disabled.goal.enabled = false;
+        live_config
+            .publish(live_config.next_revision().unwrap(), disabled)
+            .unwrap();
+        assert_eq!(
+            exchange("disabled-status", "/goal status").await,
+            channel_runtime_cli_string("goal-mode-disabled")
+        );
+
+        drop(sender);
+        tokio::time::timeout(std::time::Duration::from_secs(5), dispatch)
+            .await
+            .unwrap()
+            .unwrap();
+        {
+            let requests = provider.requests.lock().unwrap();
+            let [ordinary] = requests.as_slice() else {
+                panic!("only the ordinary message may reach the provider");
+            };
+            assert!(ordinary.iter().any(|message| {
+                message.role == "user" && message.content.contains("ordinary fixture")
+            }));
+        }
+        assert!(verifier.received_requests().await.unwrap().is_empty());
+    }
+
     #[derive(Default)]
     struct OrdinarySpendChannel {
         messages: tokio::sync::Mutex<Vec<String>>,
