@@ -3667,7 +3667,8 @@ impl GoalExecutionEngine {
                             )
                             .await;
                         let pairing_result =
-                            crate::tool_pairing::finalize_goal_tool_pairing().await;
+                            crate::tool_pairing::finalize_goal_tool_pairing(parent_result.is_ok())
+                                .await;
                         (parent_result, pairing_result)
                     },
                 ),
@@ -3703,7 +3704,7 @@ impl GoalExecutionEngine {
                     let transition = self.fail(scope, "goal_tool_pairing_incomplete").await;
                     let context = match &transition {
                         Err(error) => format!(
-                            "Goal tool pairing failed and terminal transition also failed: {error:#}"
+                            "Goal tool pairing failed and terminal settlement reported an error: {error:#}"
                         ),
                         Ok(()) => "Goal tool batch could not be paired".to_owned(),
                     };
@@ -3780,7 +3781,7 @@ impl GoalExecutionEngine {
                     let transition = self.fail(scope, "goal_tool_pairing_incomplete").await;
                     let context = match &transition {
                         Err(error) => format!(
-                            "Goal parent operation failed; tool pairing also failed ({pairing_error:#}); terminal transition also failed ({error:#})"
+                            "Goal parent operation failed; tool pairing also failed ({pairing_error:#}); terminal settlement reported an error ({error:#})"
                         ),
                         Ok(()) => format!(
                             "Goal parent operation failed; tool pairing also failed ({pairing_error:#})"
