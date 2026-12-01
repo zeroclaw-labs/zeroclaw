@@ -55,6 +55,42 @@ messages. To have them answered as one, set `[channels] debounce_ms`; large
 files may need a longer window because the file arrives only after it has
 downloaded.
 
+## Text styles
+
+Models write Markdown, and Signal renders none of it: `**bold**` arrives with
+its asterisks. With `text_styles = true` the channel converts the reply before
+it is sent, and signal-cli's `textStyle` carries the styling:
+
+| Markdown | In Signal |
+|---|---|
+| `**bold**`, `__bold__` | bold |
+| `*italic*`, `_italic_` | italic |
+| `~~strike~~` | strikethrough |
+| `` `code` ``, fenced blocks | monospace |
+| `# heading` | a bold line |
+| `- item`, `* item` | `• item` |
+| `[text](url)` | `text (url)` |
+
+The markers are removed from the text. `snake_case_name`, `2 * 3 * 4` and
+anything that does not pair stay as written, and so does a bare URL
+(`https://...` or `www.`), so a marker inside a link target cannot change where
+it points. Signal has no underline or spoiler style, so neither is produced.
+Offsets are counted in UTF-16 units, as signal-cli requires. A reply with more
+than 512 styled ranges goes out as written. If signal-cli refuses the styles,
+the message is sent once more exactly as the model wrote it, so formatting does
+not cost the reply.
+
+Only the agent's replies are converted. An approval request and a choice
+prompt echo values such as a tool's arguments, so they are always sent as
+written.
+
+```toml
+[channels.signal.default]
+text_styles = true
+```
+
+The default is `false`: the text goes out exactly as written.
+
 ## Start and check
 
 Start the daemon first, then start ZeroClaw channels:

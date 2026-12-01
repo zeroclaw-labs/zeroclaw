@@ -19146,6 +19146,16 @@ pub struct SignalConfig {
     /// newest send is dropped and a `WARN` is logged.
     #[serde(default)]
     pub reply_queue_depth_max: u16,
+    /// Send the Markdown a model writes as Signal text styles instead of
+    /// literal `**` and backticks. `**bold**`, `*italic*`, `~~strike~~`,
+    /// `` `code` `` and fenced blocks become bold, italic, strikethrough and
+    /// monospace ranges; headings become bold lines, `- ` bullets become `• `,
+    /// and `[text](url)` becomes `text (url)`. The markers are removed from the
+    /// text. Signal has no underline, so there is none. Default: `false`,
+    /// the text goes out exactly as the model wrote it.
+    #[tab(Behavior)]
+    #[serde(default)]
+    pub text_styles: bool,
 }
 
 impl Default for SignalConfig {
@@ -38799,6 +38809,7 @@ access_token = "tok"
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
             reply_queue_depth_max: 0,
+            text_styles: false,
         };
         let json = serde_json::to_string(&sc).unwrap();
         let parsed: SignalConfig = serde_json::from_str(&json).unwrap();
@@ -38825,6 +38836,7 @@ access_token = "tok"
             excluded_tools: vec![],
             reply_min_interval_secs: 0,
             reply_queue_depth_max: 0,
+            text_styles: true,
         };
         let toml_str = toml::to_string(&sc).unwrap();
         let parsed: SignalConfig = toml::from_str(&toml_str).unwrap();
