@@ -14891,14 +14891,15 @@ mod tests {
             "resumable": false
         }))
         .unwrap();
-        assert_eq!(
-            goal_response_message(&crate::wire::GoalResponse::Budget(status.clone())),
-            "Goal budget is available."
+        let lookup = goal_response_message(&crate::wire::GoalResponse::Budget(status.clone()));
+        let updated = goal_response_message(&crate::wire::GoalResponse::BudgetUpdated(status));
+        assert!(
+            lookup.starts_with("Goal budget is available.\n"),
+            "{lookup}"
         );
-        assert_eq!(
-            goal_response_message(&crate::wire::GoalResponse::BudgetUpdated(status)),
-            "Goal budget updated."
-        );
+        assert!(updated.starts_with("Goal budget updated.\n"), "{updated}");
+        assert!(lookup.contains("token limit: 100"), "{lookup}");
+        assert!(updated.contains("token limit: 100"), "{updated}");
     }
 
     #[test]
@@ -28464,7 +28465,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn goal_command_with_attachments_stays_an_ordinary_prompt() {
+    async fn goal_command_with_attachments_keeps_the_draft_attachments() {
         use crossterm::event::{KeyCode, KeyModifiers};
 
         for kind in [PaneKind::Chat, PaneKind::Acp] {
@@ -28489,12 +28490,11 @@ mod tests {
             )
             .await;
 
-            let request =
-                next_rpc_request(&mut rx, "attachments must keep /goal on session/prompt").await;
-            assert_eq!(request["method"], method::SESSION_PROMPT);
-            assert_eq!(request["params"]["prompt"], "/goal help");
+            let request = next_rpc_request(&mut rx, "Goal command must use session/goal").await;
+            assert_eq!(request["method"], method::SESSION_GOAL);
+            assert_eq!(request["params"]["command"], "/goal help");
             assert_eq!(
-                request["params"]["attachments"][0]["filename"],
+                active_state(&mut chat).input_bar.pending_attachments()[0].filename,
                 "goal-attachment.txt"
             );
         }
@@ -29045,7 +29045,7 @@ mod tests {
             "session/goal_update",
             serde_json::json!({ "paused_for_blocker": { "session_id": "sess-1" } }),
         );
-        ChatEntry::SystemMessage(crate::i18n::t("zc-goal-paused").into())
+        ChatEntry::SystemMessage(crate::i18n::t("zc-goal-paused-blocked").into())
     }
 
     #[tokio::test]
@@ -29105,7 +29105,7 @@ mod tests {
 
     fn assert_reconnect_question_in_terminal(chat: &mut Chat) {
         let rendered = render_reconnect_transcript(chat);
-        let paused = crate::i18n::t("zc-goal-paused");
+        let paused = crate::i18n::t("zc-goal-paused-blocked");
         assert_eq!(
             rendered.matches(RECONNECT_QUESTION).count(),
             2,
@@ -29150,7 +29150,7 @@ mod tests {
     }
 
     fn assert_received_pause_follows_one_question(chat: &mut Chat) {
-        let paused = crate::i18n::t("zc-goal-paused");
+        let paused = crate::i18n::t("zc-goal-paused-blocked");
         // The second tick must not reapply either the snapshot or the live notice.
         for _ in 0..2 {
             chat.tick_transport_events();
@@ -29245,7 +29245,7 @@ mod tests {
                         result: if frame == "completion" {
                             Ok(GoalResponse::BudgetRequired)
                         } else {
-                            Err("fixture rejected command".into())
+                            Err(GoalCommandFailure::Refused)
                         },
                     })
                     .unwrap(),
@@ -29294,7 +29294,7 @@ mod tests {
                         .iter()
                         .filter(|entry| matches!(entry,
                             ChatEntry::SystemMessage(text)
-                            if text.as_ref() == crate::i18n::t("zc-goal-paused")
+                            if text.as_ref() == crate::i18n::t("zc-goal-paused-blocked")
                         ))
                         .count(),
                     1
