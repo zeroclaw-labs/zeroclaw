@@ -70,20 +70,21 @@ is_aggregate() {
   case " $NON_ROW_FEATURES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
 
-# Expand `default` to the picker rows it implies: walk aggregates
-# (default-channels, etc.) until only real feature names remain. Reads the
-# graph from Cargo.toml — no hardcoded channel list.
-expand_default_features() {
-  local toml="$1" queue leaf=" " f members
-  queue=$(printf '%s' "$DEFAULT_FEATURES" | tr ',' ' ')
+# Walk aggregates (default-channels, ci-all, aliases, etc.) to find the
+# selectable feature rows implied by a feature list from Cargo.toml.
+expand_feature_rows() {
+  local toml="$1" features="$2" queue leaf=" " seen=" " f members
+  queue=$(printf '%s' "$features" | tr ',' ' ')
   while [ -n "$queue" ]; do
     f=${queue%% *}; queue=${queue#"$f"}; queue=${queue# }
-    case "$f" in dep:* | */*) continue ;; esac
+    case "$f" in '' | dep:* | */*) continue ;; esac
+    case "$seen" in *" $f "*) continue ;; esac
+    seen="$seen$f "
     if is_aggregate "$f"; then
       members=$(feature_members "$toml" "$f" | tr '\n' ' ')
       queue="$queue $members"
     else
-      case "$leaf" in *" $f "*) ;; *) leaf="$leaf$f " ;; esac
+      leaf="$leaf$f "
     fi
   done
   printf '%s' "$leaf"
@@ -593,7 +594,7 @@ interactive_feature_picker() {
   # `default = [...]` list, expanded transitively so aggregate defaults like
   # `default-channels` pre-check their leaf channel-* rows.
   selected_apps="$DEFAULT_APPS"
-  selected_features=$(expand_default_features "$toml")
+  selected_features=$(expand_feature_rows "$toml" "$DEFAULT_FEATURES")
 
   # Flat entry list, in display order: apps, then features, then channels.
   # Each entry is tagged "app:" or "feat:" so toggling routes to the right
@@ -1052,21 +1053,6 @@ if [ "${PREBUILT_OK:-false}" != true ]; then
   fi
   # >>> end generated:rust-bootstrap <<<
 
-  # ── Preflight: 32-bit ARM ────────────────────────────────────────
-
-  case "$(uname -m)" in
-  armv7l | armv6l | armhf)
-    die "32-bit ARM detected — the default feature 'observability-prometheus'
-requires 64-bit atomics and will not compile on this architecture.
-
-Example (full agent without prometheus):
-  $0 --minimal --features agent-runtime,schema-export
-
-See all available features:
-  $0 --list-features"
-    ;;
-  esac
-
   # ── Build feature flags ──────────────────────────────────────────
   #
   # Cargo cannot remove individual entries from `default`, so toggling
@@ -1176,6 +1162,30 @@ See all available features:
     fi
   fi
   # >>> end generated:feature-picker <<<
+
+  # ── Preflight: 32-bit ARM ────────────────────────────────────────
+
+  case "$(uname -m)" in
+  armv7l | armv6l | armhf)
+    arm_features="$USER_FEATURES"
+    case "$CARGO_FLAGS" in
+    *--no-default-features*) ;;
+    *) arm_features="default${arm_features:+,$arm_features}" ;;
+    esac
+    case "$(expand_feature_rows Cargo.toml "$arm_features")" in
+    *" observability-prometheus "*)
+      die "32-bit ARM detected — 'observability-prometheus' requires 64-bit
+atomics and will not compile on this architecture.
+
+Example (agent runtime without Prometheus):
+  $0 --minimal --features agent-runtime,schema-export
+
+See all available features:
+  $0 --list-features"
+      ;;
+    esac
+    ;;
+  esac
 
   # ── Detect existing installs ──────────────────────────────────────
 
