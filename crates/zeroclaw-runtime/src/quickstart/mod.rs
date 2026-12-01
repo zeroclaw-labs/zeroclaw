@@ -866,10 +866,10 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
             )
         }
         FieldSection::Channel => {
-            let essentials = if type_key == "webhook" {
-                WEBHOOK_CHANNEL_ESSENTIALS
-            } else {
-                CHANNEL_ESSENTIALS
+            let essentials = match type_key {
+                "webhook" => WEBHOOK_CHANNEL_ESSENTIALS,
+                "lark" => LARK_CHANNEL_ESSENTIALS,
+                _ => CHANNEL_ESSENTIALS,
             };
             (format!("channels.{type_key}"), essentials, false)
         }
@@ -953,6 +953,7 @@ pub fn field_shape(section: FieldSection, type_key: &str) -> Vec<FieldDescriptor
 /// is listed from the endpoint and credentials asked before it.
 const MODEL_PROVIDER_ESSENTIALS: &[&str] = &[QUICKSTART_AUTH_MODE_FIELD, "api_key", "uri", "model"];
 const CHANNEL_ESSENTIALS: &[&str] = &["bot_token", "token", "webhook_url", "allowed_users"];
+const LARK_CHANNEL_ESSENTIALS: &[&str] = &["app_id", "app_secret"];
 const WEBHOOK_CHANNEL_ESSENTIALS: &[&str] = &[
     "bot_token",
     "token",
@@ -1760,6 +1761,30 @@ fn apply_channels(
                         &[],
                     ));
                     continue;
+                }
+                if config_channel_type == "lark" {
+                    let mut missing = false;
+                    for &key in LARK_CHANNEL_ESSENTIALS {
+                        if entry
+                            .fields
+                            .get(key)
+                            .and_then(|value| usable_quickstart_value(value))
+                            .is_none()
+                        {
+                            errors.push(QuickstartError::for_surface(
+                                ctx,
+                                QuickstartStep::Channels,
+                                format!("channels[{idx}].fields.{key}"),
+                                format!("Lark {key} is required"),
+                                "cli-quickstart-error-channel-field-required",
+                                &[("field", key)],
+                            ));
+                            missing = true;
+                        }
+                    }
+                    if missing {
+                        continue;
+                    }
                 }
                 let mut staged = config.clone();
                 if let Err(err) =
@@ -3123,6 +3148,53 @@ mod tests {
                 "{channel_type} must not inherit webhook-only fields; got {rows:?}"
             );
         }
+    }
+
+    #[test]
+    fn lark_channel_quickstart_fields_offer_both_credentials() {
+        let rows = super::field_shape(super::FieldSection::Channel, "lark");
+        let app_id = rows.iter().find(|row| row.key == "app_id").expect("app ID");
+        let app_secret = rows
+            .iter()
+            .find(|row| row.key == "app_secret")
+            .expect("app secret");
+        assert!(app_id.required);
+        assert!(app_secret.required && app_secret.is_secret);
+        assert_eq!(app_secret.default, None);
+    }
+
+    #[test]
+    fn lark_channel_quickstart_rejects_missing_credentials() {
+        let mut submission = fresh_submission("bot");
+        submission.channels = vec![SelectorChoice::Fresh(fresh_channel("lark", "ops", &[]))];
+        let errors = validate_only(&submission, &Config::default())
+            .expect_err("a Lark channel needs an app ID and secret");
+
+        for key in ["app_id", "app_secret"] {
+            assert!(errors.iter().any(|error| {
+                error.step == QuickstartStep::Channels
+                    && error.field == format!("channels[0].fields.{key}")
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn lark_channel_quickstart_saves_reloadable_config() {
+        let mut submission = fresh_submission("bot");
+        submission.channels = vec![SelectorChoice::Fresh(fresh_channel(
+            "lark",
+            "ops",
+            &[("app_id", "demo-app"), ("app_secret", "test-placeholder")],
+        ))];
+
+        let (dir, _) = apply_to_temp(submission).await;
+        let config = reload(&dir);
+        let channel = config.channels.lark.get("ops").expect("Lark alias");
+        assert!(channel.enabled);
+        assert_eq!(channel.app_id, "demo-app");
+        // Saved credentials may be encrypted. A full TOML round trip still
+        // requires the field to be present and populated.
+        assert!(!channel.app_secret.is_empty());
     }
 
     async fn apply_to_temp(submission: BuilderSubmission) -> (tempfile::TempDir, Config) {
