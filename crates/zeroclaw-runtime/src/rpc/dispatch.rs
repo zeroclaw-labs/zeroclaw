@@ -18604,6 +18604,7 @@ pub(crate) mod connection_test_support {
         let mut driver =
             super::RpcDispatcher::new(Arc::clone(&ctx), tx, "native-stop-fixture".into());
         driver.set_tui_id_for_test(Some("native-stop-client".into()));
+        driver.client_goal_stream_ownership = true;
         let (_, resume) = driver
             .handle_session_goal(&serde_json::json!({"session_id": sid, "command": "/goal resume"}))
             .await
@@ -73540,6 +73541,7 @@ mod tests {
                     .await;
                 let (mut driver, _driver_rx) = local_operator(&ctx).await;
                 driver.set_tui_id_for_test(Some("fixture-goal-client".into()));
+                driver.client_goal_stream_ownership = true;
                 let (_, resume) = driver
                     .handle_session_goal(&json!({
                         "session_id": sid, "command": "/goal resume",
@@ -73811,6 +73813,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let mut driver = RpcDispatcher::new(Arc::clone(&ctx), tx, "provider-error-fixture".into());
         driver.set_tui_id_for_test(Some(owner.into()));
+        driver.client_goal_stream_ownership = true;
         let (_, resume) = driver
             .handle_session_goal(&json!({"session_id": sid, "command": "/goal resume"}))
             .await
