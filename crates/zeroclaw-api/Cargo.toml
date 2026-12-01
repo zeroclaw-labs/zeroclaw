@@ -12,6 +12,8 @@ publish = true
 anyhow = "1.0"
 async-trait = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "alloc"] }
+getrandom = "0.4"
+hex = "0.4"
 serde = { version = "1.0", default-features = false, features = ["derive", "std", "rc"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 schemars = { version = "1.2", optional = true, features = ["uuid1"] }
