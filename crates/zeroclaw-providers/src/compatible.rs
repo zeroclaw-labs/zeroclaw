@@ -18221,7 +18221,9 @@ mod tests {
         });
 
         let client = reqwest::Client::new();
-        let bound = crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT);
+        let timeouts = crate::StreamTimeouts::from(crate::StreamIdleBound::Configurable(
+            crate::STREAM_IDLE_TIMEOUT,
+        ));
 
         // 1. Verify sse_bytes_to_chunks
         let resp = client
@@ -18229,7 +18231,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let chunks: Vec<String> = sse_bytes_to_chunks(resp, false, bound)
+        let chunks: Vec<String> = sse_bytes_to_chunks(resp, false, timeouts.start())
             .filter_map(|item| async move {
                 let c = item.ok()?;
                 (!c.is_final && !c.delta.is_empty()).then_some(c.delta)
@@ -18244,15 +18246,16 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let events: Vec<String> = sse_bytes_to_events_for_contract(resp2, false, false, bound)
-            .filter_map(|item| async move {
-                match item.ok()? {
-                    StreamEvent::TextDelta(c) if !c.delta.is_empty() => Some(c.delta),
-                    _ => None,
-                }
-            })
-            .collect()
-            .await;
+        let events: Vec<String> =
+            sse_bytes_to_events_for_contract(resp2, false, false, timeouts.start())
+                .filter_map(|item| async move {
+                    match item.ok()? {
+                        StreamEvent::TextDelta(c) if !c.delta.is_empty() => Some(c.delta),
+                        _ => None,
+                    }
+                })
+                .collect()
+                .await;
         assert_eq!(events, vec!["after-bad".to_string(), "中".to_string()]);
 
         // 3. Verify single-read, 1-byte, and 7-byte chunking across mixed invalid UTF-8 + valid
@@ -18271,7 +18274,10 @@ mod tests {
                 let chunks: Vec<_> = sse_bytes_to_chunks(
                     response(),
                     false,
-                    crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+                    crate::StreamTimeouts::from(crate::StreamIdleBound::Fixed(
+                        crate::STREAM_IDLE_TIMEOUT,
+                    ))
+                    .start(),
                 )
                 .try_collect()
                 .await
@@ -18282,10 +18288,17 @@ mod tests {
                             && tail.delta == "tail" && !tail.is_final && end.is_final),
                     "width {width}: {chunks:?}"
                 );
-                let events: Vec<_> = sse_bytes_to_events(response(), false)
-                    .try_collect()
-                    .await
-                    .unwrap();
+                let events: Vec<_> = sse_bytes_to_events(
+                    response(),
+                    false,
+                    crate::StreamTimeouts::from(crate::StreamIdleBound::Fixed(
+                        crate::STREAM_IDLE_TIMEOUT,
+                    ))
+                    .start(),
+                )
+                .try_collect()
+                .await
+                .unwrap();
                 assert!(
                     matches!(events.as_slice(), [StreamEvent::TextDelta(first), StreamEvent::TextDelta(tail), StreamEvent::Final]
                         if first.delta == "a\u{FFFD}é\u{FFFD}z" && tail.delta == "tail"),
