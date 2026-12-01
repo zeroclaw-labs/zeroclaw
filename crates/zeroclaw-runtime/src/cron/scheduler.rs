@@ -1302,21 +1302,19 @@ fn run_agent_job<'a>(
 /// Run an agent job with supplied capabilities: the turn and the
 /// isolated-session purge both obtain their provider and memory from
 /// `capabilities`.
-pub fn run_agent_job_with_capabilities<'a>(
-    config: &'a Config,
-    capabilities: &'a crate::composition::RuntimeCapabilities,
-    security: &'a SecurityPolicy,
-    agent_alias: &'a str,
-    job: &'a CronJob,
-) -> impl std::future::Future<Output = (bool, String)> + 'a {
-    async move {
-        // A public entry point that runs a model turn asks the stop itself:
-        // it does not go through the attempt loop that asks for the scheduler.
-        if let Err(denied) = stop_refusal(job) {
-            return (false, denied.to_string());
-        }
-        run_agent_job_inner(config, Some(capabilities), security, agent_alias, job, None).await
+pub async fn run_agent_job_with_capabilities(
+    config: &Config,
+    capabilities: &crate::composition::RuntimeCapabilities,
+    security: &SecurityPolicy,
+    agent_alias: &str,
+    job: &CronJob,
+) -> (bool, String) {
+    // A public entry point that runs a model turn asks the stop itself: it
+    // does not go through the attempt loop that asks for the scheduler.
+    if let Err(denied) = stop_refusal(job) {
+        return (false, denied.to_string());
     }
+    run_agent_job_inner(config, Some(capabilities), security, agent_alias, job, None).await
 }
 
 async fn run_agent_job_inner(
