@@ -1012,6 +1012,7 @@ const translations: Record<Locale, Record<string, string>> = {
     'quickstart.configured_suffix': "configured",
     'quickstart.contents_of_prefix': "Contents of ",
     'quickstart.create': "Create",
+    'quickstart.create_failed': "Could not confirm agent creation. Your setup selections are still here.",
     'quickstart.create_new': "Create new",
     'quickstart.creating': "Creating...",
     'quickstart.description': "Create one working agent end-to-end. Pick a provider, choose your profiles, and start chatting.",
