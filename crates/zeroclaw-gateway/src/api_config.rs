@@ -4199,8 +4199,12 @@ mod tests {
                 .send(
                     1,
                     "initialize",
-                    serde_json::json!({"protocol_version": 1,
-                "tui_id": "gateway-policy-owner", "tui_sig": tui_sig}),
+                    serde_json::json!({
+                        "protocol_version": 1,
+                        "tui_id": "gateway-policy-owner",
+                        "tui_sig": tui_sig,
+                        "clientCapabilities": { "goalStreamOwnership": {} },
+                    }),
                 )
                 .await;
             fixture.result(1).await;
