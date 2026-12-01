@@ -1094,8 +1094,42 @@ mod tests {
             assert_eq!(stored.content, "PostgreSQL CI value");
             assert_eq!(memory.count().await.unwrap(), 1);
             assert!(memory.health_check().await);
+
+            let sibling_id = memory.ensure_agent_uuid("sibling").await.unwrap();
+            memory
+                .store_with_agent(
+                    "ci_key",
+                    "Sibling agent value",
+                    MemoryCategory::Core,
+                    Some("ci_session"),
+                    None,
+                    None,
+                    Some(&sibling_id),
+                )
+                .await
+                .unwrap();
+            assert_eq!(memory.count().await.unwrap(), 2);
+            let default_id = memory.ensure_agent_uuid("default").await.unwrap();
+            assert!(
+                memory
+                    .forget_for_agent("ci_key", &default_id)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(memory.count().await.unwrap(), 1);
+            let sibling_row = memory
+                .get_for_agent("ci_key", &sibling_id)
+                .await
+                .unwrap()
+                .expect("scoped deletion must preserve the sibling row");
+            assert_eq!(sibling_row.content, "Sibling agent value");
+            memory
+                .store("ci_key", "Default again", MemoryCategory::Core, None)
+                .await
+                .unwrap();
             assert!(memory.forget("ci_key").await.unwrap());
             assert_eq!(memory.count().await.unwrap(), 0);
+            assert!(!memory.forget("ci_key").await.unwrap());
         });
     }
 
