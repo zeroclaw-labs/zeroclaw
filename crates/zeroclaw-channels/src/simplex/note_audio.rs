@@ -61,7 +61,7 @@
 //! them in `tokio::task::spawn_blocking`.
 //!
 //! [`ProviderAudioFormat::from_output_format`] maps the values returned by
-//! [`crate::tts::TtsProvider::output_format`]. Raw `pcm` defaults to the
+//! [`zeroclaw_providers::tts::TtsProvider::output_format`]. Raw `pcm` defaults to the
 //! OpenAI-compatible 24 kHz mono signed-16 little-endian layout, while `ulaw`
 //! and `audio/basic` default to 8 kHz mono G.711. Callers must use
 //! [`ProviderAudioFormat::Pcm16Le`] or [`ProviderAudioFormat::Ulaw`] directly

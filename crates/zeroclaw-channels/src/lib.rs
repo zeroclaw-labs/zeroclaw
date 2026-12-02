@@ -30,9 +30,15 @@ pub mod util;
 pub mod acp_channel;
 pub mod cli;
 pub mod link_enricher;
-pub mod transcription;
-pub mod tts;
 pub mod voice;
+#[cfg(any(feature = "channel-telegram", feature = "channel-simplex"))]
+mod tts {
+    #[cfg(any(feature = "channel-telegram", test))]
+    pub(crate) use zeroclaw_providers::tts::transcode_to_opus;
+    pub(crate) use zeroclaw_providers::tts::{FFMPEG_TRANSCODE_TIMEOUT, TtsManager};
+    pub(crate) mod speech;
+    pub(crate) use speech::SpeechJob;
+}
 
 // Feature-gated channels
 #[cfg(feature = "channel-amqp")]

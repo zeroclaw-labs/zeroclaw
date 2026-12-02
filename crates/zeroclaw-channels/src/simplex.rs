@@ -1,6 +1,7 @@
 //! SimpleX transport adapter. The official CLI owns identities, encrypted
 //! messaging and call signaling; its external WebRTC bridge owns live media.
 //! Config and peer_groups remain the live policy authority at every boundary.
+use crate::voice::live::{LiveVoiceAudio, LiveVoiceCall, LiveVoiceSession};
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -101,12 +102,75 @@ struct Inner {
 }
 /// Owns the backend connection and its event pump for one call, not policy.
 struct CallRecognition {
-    stream: crate::transcription::live::LiveTranscription,
+    audio: LiveVoiceAudio,
+    endpoint: String,
     events: tokio::task::JoinHandle<()>,
 }
 impl Drop for CallRecognition {
     fn drop(&mut self) {
         self.events.abort();
+    }
+}
+struct SimplexLiveCall {
+    inner: std::sync::Weak<Inner>,
+    contact: String,
+    call: String,
+    tx: mpsc::Sender<ChannelMessage>,
+}
+
+#[async_trait]
+impl LiveVoiceCall for SimplexLiveCall {
+    fn is_current(&self, endpoint: &str) -> bool {
+        self.inner.upgrade().is_some_and(|inner| {
+            let channel = SimplexChannel { inner };
+            channel.stream_authorized(&self.contact, &self.call)
+                && channel
+                    .inner
+                    .recognition
+                    .lock()
+                    .get(&self.call)
+                    .is_some_and(|resource| resource.endpoint == endpoint)
+        })
+    }
+
+    async fn interrupt(&self, utterance: &str) -> Result<()> {
+        let channel = SimplexChannel {
+            inner: self.inner.upgrade().context("simplex_channel_closed")?,
+        };
+        let (contact, call) = (&self.contact, &self.call);
+        let reply = channel.request_reply(json!({"type":"speech_start","contact":contact,"call_id":call,"utterance_id":utterance})).await?;
+        let observation = &reply["observation"];
+        ensure!(
+            observation["contact"] == *contact
+                && observation["call_id"] == *call
+                && observation["scope"] == format!("{call}/{utterance}"),
+            "simplex_playback_scope_mismatch"
+        );
+        channel
+            .playback_observation(observation, &self.tx, true)
+            .await?;
+        if let Err(error) = channel.cancel_call_drafts(contact, call).await {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_attrs(json!({"error": error.to_string()})),
+                "simplex_live_draft_cancel_failed"
+            );
+        }
+        Ok(())
+    }
+
+    async fn dispatch(&self, utterance: &str, text: String) -> Result<()> {
+        let channel = SimplexChannel {
+            inner: self.inner.upgrade().context("simplex_channel_closed")?,
+        };
+        let (contact, call) = (&self.contact, &self.call);
+        let scope = format!("{call}/{utterance}");
+        let message = json!({"contact":contact,"call_id":call,"scope":scope,"id":scope});
+        let generation = channel.call_transcription_generation(contact, call);
+        channel
+            .dispatch_message(&message, text, true, true, &generation, &self.tx)
+            .await
     }
 }
 struct PendingRequest<'a> {
@@ -764,7 +828,16 @@ impl SimplexChannel {
                     let duration = encoded.message_duration_secs();
                     (encoded.m4a, duration)
                 } else {
-                    (note.manager.concat_parts_to_m4a(&parts).await?, 0)
+                    (
+                        crate::tts::speech::concat_parts_with_format(
+                            &parts,
+                            note.manager.agent_output_format().unwrap_or("wav"),
+                            crate::tts::speech::SpeechContainer::M4a,
+                            tokio::process::Command::new("ffmpeg"),
+                        )
+                        .await?,
+                        0,
+                    )
                 };
                 ensure!(audio.len() <= notes::MAX_AUDIO, "simplex_voice_size_limit");
                 ensure!(
@@ -883,14 +956,18 @@ impl SimplexChannel {
         let selected = config
             .agent_for_channel(&format!("simplex.{}", self.inner.alias))
             .and_then(|owner| config.agents.get(owner))
-            .and_then(|agent| agent.transcription_provider.strip_prefix("local_whisper."))
-            .and_then(|alias| config.providers.transcription.local_whisper.get(alias))
+            .and_then(|agent| {
+                config
+                    .providers
+                    .transcription
+                    .compatible_endpoint(&agent.transcription_provider)
+            })
             .and_then(|provider| provider.stream_uri.as_deref());
         self.inner
             .recognition
             .lock()
             .get(call)
-            .is_some_and(|resource| selected == Some(resource.stream.endpoint.as_str()))
+            .is_some_and(|resource| selected == Some(resource.endpoint.as_str()))
     }
     async fn start_recognition(
         &self,
@@ -898,100 +975,69 @@ impl SimplexChannel {
         call_id: &str,
         tx: &mpsc::Sender<ChannelMessage>,
     ) -> Result<bool> {
-        let settings = {
-            let config = self.inner.config.read();
-            let owner = config
-                .agent_for_channel(&format!("simplex.{}", self.inner.alias))
-                .and_then(|a| config.agents.get(a))
-                .context("simplex_unowned_channel")?;
-            owner
-                .transcription_provider
-                .strip_prefix("local_whisper.")
-                .and_then(|alias| config.providers.transcription.local_whisper.get(alias))
-                .filter(|provider| provider.stream_uri.is_some())
-                .cloned()
-        };
-        let Some(settings) = settings else {
+        let config = self.inner.config.snapshot();
+        let owner = config
+            .agent_for_channel(&format!("simplex.{}", self.inner.alias))
+            .context("simplex_unowned_channel")?;
+        if let Some(uri) = config
+            .agents
+            .get(owner)
+            .and_then(|agent| {
+                config
+                    .providers
+                    .transcription
+                    .compatible_endpoint(&agent.transcription_provider)
+            })
+            .and_then(|provider| provider.stream_uri.as_deref())
+        {
+            ensure!(
+                zeroclaw_config::simplex::live_transcription_url_allowed(uri),
+                "simplex_live_requires_loopback"
+            );
+        }
+        let Some(session) = LiveVoiceSession::connect(&config, owner).await? else {
             return Ok(false);
         };
-        let (stream, mut events) =
-            crate::transcription::live::LiveTranscription::connect(&settings).await?;
-        let channel = Arc::downgrade(&self.inner);
-        let contact = contact.to_string();
-        let call = call_id.to_string();
-        let tx = tx.clone();
+        let endpoint = session.endpoint().to_owned();
+        let audio = session.audio();
+        let call = SimplexLiveCall {
+            inner: Arc::downgrade(&self.inner),
+            contact: contact.to_owned(),
+            call: call_id.to_owned(),
+            tx: tx.clone(),
+        };
+        // Hold registration until the worker is visible to authorization.
+        let mut recognition = self.inner.recognition.lock();
         let worker = zeroclaw_spawn::spawn!(async move {
-            while let Some(event) = events.recv().await {
-                let Some(inner) = channel.upgrade() else {
-                    break;
+            if let Err(error) = session.run(&call).await {
+                let Some(inner) = call.inner.upgrade() else {
+                    return;
                 };
                 let channel = SimplexChannel { inner };
-                if !channel.stream_authorized(&contact, &call) {
-                    let _ = channel
-                        .request(json!({"type":"hangup","contact":contact,"call_id":call}))
-                        .await;
-                    break;
-                }
-                let result = async {
-                    match event["type"].as_str() {
-                        Some("speech_start") => {
-                            let utterance = event["utteranceId"].as_str().context("simplex_live_utterance_missing")?;
-                            let reply = channel.request_reply(json!({"type":"speech_start","contact":contact,"call_id":call,"utterance_id":utterance})).await?;
-                            // The same producer sends the observation before its final transcript.
-                            // A backlogged PCM reader must not reorder these two session events.
-                            let observation = &reply["observation"];
-                            ensure!(observation["contact"] == contact && observation["call_id"] == call
-                                && observation["scope"] == format!("{call}/{utterance}"), "simplex_playback_scope_mismatch");
-                            channel.playback_observation(observation, &tx, true).await?;
-                            // Shared dispatch has already received the interrupt. Keep
-                            // each native draft until the bridge confirms its terminal
-                            // text edit, so this path cannot strand a live placeholder.
-                            if let Err(error) = channel.cancel_call_drafts(&contact, &call).await {
-                                ::zeroclaw_log::record!(
-                                    WARN,
-                                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                                        .with_attrs(json!({"error": error.to_string()})),
-                                    "simplex_live_draft_cancel_failed"
-                                );
-                            }
-                        }
-                        Some("final") => {
-                            let utterance = event["utteranceId"].as_str().context("simplex_live_utterance_missing")?;
-                            let message = json!({"contact":contact,"call_id":call,
-                                "scope":format!("{call}/{utterance}"),"id":format!("{call}/{utterance}")});
-                            let generation = channel.call_transcription_generation(&contact, &call);
-                            channel.dispatch_message(&message,
-                                event["text"].as_str().context("simplex_live_text_missing")?.to_string(), true, true, &generation, &tx).await?;
-                        }
-                        _ => anyhow::bail!("simplex_live_recognition_failed"),
-                    }
-                    Ok::<(), anyhow::Error>(())
-                }.await;
-                if result.is_err() {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail),
-                        "simplex_live_recognition_failed"
-                    );
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_attrs(json!({"error": error.to_string()})),
+                    "simplex_live_recognition_failed"
+                );
+                if channel.allowed(&call.contact, false) {
                     let text = zeroclaw_runtime::i18n::get_required_cli_string(
                         "channel-simplex-live-recognition-failed",
                     );
-                    if channel.allowed(&contact, false) {
-                        let _ = channel
-                            .request(json!({"type":"send","contact":contact,"text":text}))
-                            .await;
-                    }
                     let _ = channel
-                        .request(json!({"type":"hangup","contact":contact,"call_id":call}))
+                        .request(json!({"type":"send","contact":call.contact,"text":text}))
                         .await;
-                    break;
                 }
+                let _ = channel
+                    .request(json!({"type":"hangup","contact":call.contact,"call_id":call.call}))
+                    .await;
             }
         });
-        self.inner.recognition.lock().insert(
+        recognition.insert(
             call_id.into(),
             CallRecognition {
-                stream,
+                audio,
+                endpoint,
                 events: worker,
             },
         );
@@ -1116,19 +1162,15 @@ impl SimplexChannel {
                 .recognition
                 .lock()
                 .get(call)
-                .map(|r| r.stream.audio.clone());
+                .map(|r| r.audio.clone());
             if let Some(sender) = sender {
                 let pcm = base64::engine::general_purpose::STANDARD
                     .decode(event["audio"].as_str().context("simplex_audio_missing")?)?;
-                ensure!(pcm.len() <= 8192, "simplex_pcm_limit");
-                if !matches!(
-                    tokio::time::timeout(Duration::from_secs(1), sender.send(pcm)).await,
-                    Ok(Ok(()))
-                ) {
+                if let Err(error) = sender.send_pcm(pcm).await {
                     self.inner.recognition.lock().remove(call);
                     self.request(json!({"type":"hangup","contact":contact,"call_id":call}))
                         .await?;
-                    anyhow::bail!("simplex_live_audio_backpressure");
+                    return Err(error.context("simplex_live_audio_failed"));
                 }
             }
             return Ok(());
@@ -1265,7 +1307,7 @@ impl SimplexChannel {
                 let owner = config
                     .agent_for_channel(&format!("simplex.{}", self.inner.alias))
                     .context("simplex_unowned_channel")?;
-                crate::transcription::TranscriptionManager::from_config_for_agent(
+                zeroclaw_providers::transcription::TranscriptionManager::from_config_for_agent(
                     &config,
                     Some(owner),
                 )?

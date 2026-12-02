@@ -38,7 +38,7 @@ impl SpeechJob {
         let (updates, mut rx) = tokio::sync::watch::channel(SpeechSnapshot::default());
         let worker = zeroclaw_spawn::spawn!(async move {
             let cfg = crate::speech_segment::SpeechSegmentConfig::default()
-                .with_max_chars(manager.max_text_length);
+                .with_max_chars(manager.max_text_length());
             let mut completed: Vec<String> = Vec::new();
             let mut audio = Vec::new();
             loop {
