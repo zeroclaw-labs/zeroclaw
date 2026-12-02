@@ -792,6 +792,8 @@ impl SimplexChannel {
             ensure!(!draft.cancelled, "simplex_draft_cancelled");
         }
         let is_call = draft.as_ref().is_some_and(|d| !d.scope.is_empty());
+        let suppress_voice =
+            suppress_voice || text.trim() == crate::orchestrator::SESSION_INTERRUPTED_MARKER;
         let live_text = draft.as_mut().and_then(|draft| draft.text.as_mut());
         let text_committed = if let (Some(live), Some(id)) = (live_text, draft_id) {
             live.stop().await?;
@@ -2182,6 +2184,9 @@ impl Channel for SimplexChannel {
             self.allowed(recipient, false),
             "simplex_contact_not_authorized"
         );
+        if text.trim() == crate::orchestrator::SESSION_INTERRUPTED_MARKER {
+            return Ok(());
+        }
         let mut drafts = self.inner.drafts.lock();
         if let Some(draft) = drafts.get_mut(id) {
             ensure!(draft.contact == recipient, "simplex_draft_scope_mismatch");
@@ -2237,6 +2242,9 @@ impl Channel for SimplexChannel {
             self.allowed(recipient, false),
             "simplex_contact_not_authorized"
         );
+        if text.trim() == crate::orchestrator::SESSION_INTERRUPTED_MARKER {
+            return Ok(());
+        }
         if let Some(draft) = self.inner.drafts.lock().get_mut(id) {
             ensure!(draft.contact == recipient, "simplex_draft_scope_mismatch");
             if draft.cancelled {

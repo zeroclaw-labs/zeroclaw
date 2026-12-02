@@ -576,12 +576,17 @@ fn queue_packet<T: AsRef<[u8]> + core::fmt::Debug>(
         "simplex_relay_peer_transport_invalid"
     );
     validate_packet_size(packet.data())?;
-    ensure!(
-        pending.len() < MAX_PENDING_PACKETS,
-        "simplex_relay_receive_queue_full"
-    );
-    pending.push_back((packet.peer, packet.data().to_vec()));
+    enqueue_peer_packet(pending, (packet.peer, packet.data().to_vec()));
     Ok(())
+}
+
+fn enqueue_peer_packet(pending: &mut VecDeque<PeerPacket>, packet: PeerPacket) {
+    // UDP media is time sensitive. Under backpressure, keep the latest
+    // datagrams instead of closing the TURN allocation over a receive burst.
+    if pending.len() == MAX_PENDING_PACKETS {
+        pending.pop_front();
+    }
+    pending.push_back(packet);
 }
 
 fn normalized_host(host: &str) -> &str {
@@ -661,6 +666,22 @@ fn tls_client_config() -> Result<Arc<ClientConfig>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receive_burst_keeps_latest_packets_in_order() {
+        let mut pending = VecDeque::new();
+        let peer = "127.0.0.1:9000".parse().unwrap();
+        for ordinal in 0..MAX_PENDING_PACKETS + 5 {
+            enqueue_peer_packet(&mut pending, (peer, vec![ordinal as u8]));
+        }
+        assert_eq!(pending.len(), MAX_PENDING_PACKETS);
+        assert!(
+            pending
+                .into_iter()
+                .zip(5..)
+                .all(|((source, data), ordinal)| { source == peer && data == [ordinal as u8] })
+        );
+    }
 
     #[test]
     fn validates_public_relay_inputs_without_echoing_credentials() {
