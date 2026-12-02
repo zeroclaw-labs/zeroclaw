@@ -12237,24 +12237,75 @@ pub(crate) fn validate_required_field(
     Ok(())
 }
 
-/// Apply [`validate_required_field`] to every required credential of one
-/// channel alias. Channel families whose credential leaves are not named
-/// `bot_token` cannot use [`validate_required_bot_token`]'s suffix-derived
-/// enabled path, so they call this with their explicit leaf names.
-pub(crate) fn validate_required_credentials(
+/// Required credential leaves for channel families whose credentials are not
+/// named `bot_token`. Single source of truth: `Config::validate` and
+/// Quickstart both read this list, so an advertised field and a validated
+/// field cannot drift apart.
+pub const CHANNEL_REQUIRED_CREDENTIALS: &[(&str, &[&str])] = &[
+    ("lark", &["app_id", "app_secret"]),
+    ("qq", &["app_id", "app_secret"]),
+    ("dingtalk", &["client_id", "client_secret"]),
+    ("wecom", &["webhook_key"]),
+    ("wecom_ws", &["bot_id", "secret"]),
+    ("matrix", &["homeserver"]),
+];
+
+/// Fields Quickstart may collect that are not individually required:
+/// regional selection and alternative authentication modes. Matrix requires
+/// at least one auth mode, which `apply_channels` enforces as a disjunction.
+pub const CHANNEL_OPTIONAL_CREDENTIALS: &[(&str, &[&str])] = &[
+    ("lark", &["use_feishu"]),
+    ("matrix", &["access_token", "user_id", "password"]),
+];
+
+/// Validate one alias's always-required credential leaves against the shared
+/// [`CHANNEL_REQUIRED_CREDENTIALS`] list. The config is serialized once so the
+/// field names come from the same list Quickstart advertises, instead of a
+/// second hand-written set that could drift.
+fn validate_serialized_required_credentials<T: serde::Serialize>(
     channel: &str,
     alias: &str,
     enabled: bool,
-    fields: &[(&str, &str)],
+    config: &T,
+    fields: &[&str],
 ) -> Result<()> {
+    let table = toml::Value::try_from(config)
+        .with_context(|| format!("cannot inspect channels.{channel}.{alias} credentials"))?;
     let enabled_path = format!("channels.{channel}.{alias}.enabled");
-    for (name, value) in fields {
+    for field in fields {
+        let value = table
+            .get(*field)
+            .and_then(toml::Value::as_str)
+            .unwrap_or("");
         validate_required_field(
-            &format!("channels.{channel}.{alias}.{name}"),
+            &format!("channels.{channel}.{alias}.{field}"),
             &enabled_path,
             enabled,
             value,
         )?;
+    }
+    Ok(())
+}
+
+/// Matrix accepts an access token or a user ID + password login. At least one
+/// mode must be present once the alias is enabled.
+fn validate_matrix_auth(alias: &str, config: &MatrixConfig) -> Result<()> {
+    if !config.enabled {
+        return Ok(());
+    }
+    let present = |value: Option<&str>| {
+        value.is_some_and(|value| !crate::traits::is_unset_display_value(value))
+    };
+    let has_token = present(config.access_token.as_deref());
+    let has_password_login =
+        present(config.user_id.as_deref()) && present(config.password.as_deref());
+    if !has_token && !has_password_login {
+        let path = format!("channels.matrix.{alias}.access_token");
+        validation_bail!(
+            RequiredFieldEmpty,
+            path,
+            "{path} must be set when channels.matrix.{alias}.enabled = true, unless user_id and password are both set",
+        );
     }
     Ok(())
 }
@@ -25609,12 +25660,6 @@ impl Config {
             matrix.validate_stream_tool_arguments().with_context(|| {
                 format!("invalid channels.matrix.{alias}.stream_tool_arguments")
             })?;
-            validate_required_credentials(
-                "matrix",
-                alias,
-                matrix.enabled,
-                &[("homeserver", &matrix.homeserver)],
-            )?;
         }
 
         for (alias, slack) in &self.channels.slack {
@@ -25633,57 +25678,86 @@ impl Config {
             dc.validate_bot_token(alias)?;
         }
 
-        // Lark/Feishu, QQ, DingTalk, and WeCom name their required
-        // credentials differently from the bot-token family, so each family
-        // states its leaves explicitly. Same crashloop rationale as Signal
-        // and Voice Call below: an enabled alias with an empty credential
-        // never connects, and its supervisor would restart it forever.
-        for (alias, lk) in &self.channels.lark {
-            validate_required_credentials(
-                "lark",
-                alias,
-                lk.enabled,
-                &[("app_id", &lk.app_id), ("app_secret", &lk.app_secret)],
-            )?;
-        }
-
-        for (alias, qq) in &self.channels.qq {
-            validate_required_credentials(
-                "qq",
-                alias,
-                qq.enabled,
-                &[("app_id", &qq.app_id), ("app_secret", &qq.app_secret)],
-            )?;
-        }
-
-        for (alias, ding) in &self.channels.dingtalk {
-            validate_required_credentials(
-                "dingtalk",
-                alias,
-                ding.enabled,
-                &[
-                    ("client_id", &ding.client_id),
-                    ("client_secret", &ding.client_secret),
-                ],
-            )?;
-        }
-
-        for (alias, wecom) in &self.channels.wecom {
-            validate_required_credentials(
-                "wecom",
-                alias,
-                wecom.enabled,
-                &[("webhook_key", &wecom.webhook_key)],
-            )?;
-        }
-
-        for (alias, wecom) in &self.channels.wecom_ws {
-            validate_required_credentials(
-                "wecom_ws",
-                alias,
-                wecom.enabled,
-                &[("bot_id", &wecom.bot_id), ("secret", &wecom.secret)],
-            )?;
+        // Channel families whose credentials are not named `bot_token` state
+        // their required leaves in one shared list, so Quickstart advertising
+        // and config validation cannot drift apart. Same crashloop rationale
+        // as Signal and Voice Call below: an enabled alias with an empty
+        // credential never connects, and its supervisor would restart it
+        // forever.
+        for (channel, fields) in CHANNEL_REQUIRED_CREDENTIALS {
+            match *channel {
+                "lark" => {
+                    for (alias, cfg) in &self.channels.lark {
+                        validate_serialized_required_credentials(
+                            "lark",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                "qq" => {
+                    for (alias, cfg) in &self.channels.qq {
+                        validate_serialized_required_credentials(
+                            "qq",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                "dingtalk" => {
+                    for (alias, cfg) in &self.channels.dingtalk {
+                        validate_serialized_required_credentials(
+                            "dingtalk",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                "wecom" => {
+                    for (alias, cfg) in &self.channels.wecom {
+                        validate_serialized_required_credentials(
+                            "wecom",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                "wecom_ws" => {
+                    for (alias, cfg) in &self.channels.wecom_ws {
+                        validate_serialized_required_credentials(
+                            "wecom_ws",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                    }
+                }
+                "matrix" => {
+                    for (alias, cfg) in &self.channels.matrix {
+                        validate_serialized_required_credentials(
+                            "matrix",
+                            alias,
+                            cfg.enabled,
+                            cfg,
+                            fields,
+                        )?;
+                        validate_matrix_auth(alias, cfg)?;
+                    }
+                }
+                other => debug_assert!(
+                    false,
+                    "unhandled required-credential channel family {other}"
+                ),
+            }
         }
 
         // Signal and Voice Call: like Telegram/Discord's bot_token, these
@@ -52489,6 +52563,69 @@ model = "gpt-4o"
         filled
             .validate()
             .expect("filled Lark credentials must validate");
+
+        let mut matrix = Config::default();
+        matrix.channels.matrix.insert(
+            "probe".into(),
+            MatrixConfig {
+                enabled: true,
+                homeserver: "matrix.example.org".into(),
+                ..Default::default()
+            },
+        );
+        let error = matrix
+            .validate()
+            .expect_err("enabled Matrix alias without an auth mode must fail")
+            .to_string();
+        assert!(
+            error.contains("channels.matrix.probe.access_token"),
+            "Matrix validation must name the missing auth mode; got {error}"
+        );
+
+        matrix
+            .channels
+            .matrix
+            .get_mut("probe")
+            .unwrap()
+            .access_token = Some("matrix-token".into());
+        matrix
+            .validate()
+            .expect("Matrix access token must validate");
+
+        {
+            let probe = matrix.channels.matrix.get_mut("probe").unwrap();
+            probe.access_token = None;
+            probe.user_id = Some("@bot:matrix.org".into());
+            probe.password = Some("matrix-password".into());
+        }
+        matrix
+            .validate()
+            .expect("Matrix user ID and password must validate");
+    }
+
+    #[test]
+    async fn shared_channel_credential_lists_name_existing_fields() {
+        for (family, fields) in CHANNEL_REQUIRED_CREDENTIALS
+            .iter()
+            .chain(CHANNEL_OPTIONAL_CREDENTIALS)
+        {
+            let mut config = Config::default();
+            config
+                .create_map_key(&format!("channels.{family}"), "probe")
+                .expect("map-keyed section accepts a new alias");
+            let names: Vec<String> = config
+                .prop_fields()
+                .into_iter()
+                .map(|field| field.name)
+                .collect();
+            for field in *fields {
+                let path = format!("channels.{family}.probe.{field}");
+                assert!(
+                    names.contains(&path),
+                    "{family} credential list names `{field}`, which is not a schema field ({path})"
+                );
+            }
+        }
     }
 
     #[test]
