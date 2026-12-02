@@ -1,6 +1,7 @@
 # Task-owned SSH transports (Linux, opt-in)
 
-This adapter reuses an OpenSSH connection for commands addressed to the same
+For Linux operators provisioning SSH for trusted, explicitly opted-in agent
+workloads, this adapter reuses an OpenSSH connection for commands addressed to the same
 configured alias and identical effective OpenSSH configuration during one logical
 turn. Distinct aliases never share a master, even when their resolved endpoint is
 the same. Concurrent calls use separate channels over a matching connection.
@@ -46,10 +47,12 @@ The native Rust broker currently discards OpenSSH stderr and reports localized
 connection-stage errors. Connecting one key does not hold the
 pool lock while waiting for the network; other keys and task shutdown proceed.
 
-When a turn owns a host SSH broker, the built-in shell refuses commands under
-an OS sandbox. Shell and coding CLI launchers reject sandboxed execution
-while the host helper is configured or a broker lease is active. This also
-protects a broker owned by a different turn when the sandbox shares host paths.
+Setting `ZEROCLAW_SSH_TASK_HELPER` makes host task SSH and OS-sandboxed subprocess
+execution mutually exclusive throughout that daemon. The shared launch wrapper
+refuses shell, coding CLI and Git commands under an OS sandbox, including commands
+from unrelated turns without an SSH owner and commands submitted before a broker
+starts. Use separate isolated runtimes for those workloads. Disabling the helper
+requires removing its environment setting and PATH wrapper and restarting the daemon.
 
 Foreground parallel delegates awaited by the current turn reuse its SSH task
 owner. Tokio workers restore the captured task identity before entering their
@@ -71,6 +74,8 @@ an operator's vault-backed agent if present. The adapter does not read a vault,
 copy a private key, change host-key trust, forward the agent or grant remote
 permissions. Identity, trust, forwarding and multiplexing overrides are refused.
 The operator remains responsible for target authorization and tool approvals.
+Agent-only means authentication and identity selection stay with the operator's
+OpenSSH configuration. The helper is not a destination allowlist or tenant boundary.
 
 Remote exit codes, stdin and stdout are preserved. A shell pipeline may still
 mask its left-hand command's status; capture the SSH status before filtering
