@@ -119,6 +119,16 @@ pub enum ChildExecutionMode {
 // it through the canonical parent invocation, without a parallel identity map.
 macro_rules! event_data {
     ($($name:ident { $($field:ident : $type:ty),* $(,)? }),* $(,)?) => {
+        /// Supported semantic event tags, generated from the body declaration.
+        /// Unknown tags retain their raw type and fields in `EventBody`.
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum EventKind {
+            $( $name, )*
+            /// Read-only view of a future type, never accepted for a write.
+            #[serde(other)]
+            Unknown,
+        }
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
         #[serde(tag="kind", content="fields", rename_all="snake_case")]
         pub enum EventData { $( $name { $( $field : $type ),* }, )* #[serde(skip)] Unknown { raw_body: Value } }
