@@ -253,12 +253,11 @@ fn retain_configured_forbidden_locations(
     };
     for path in configured {
         push_unique(path.clone());
-        if let (Some(configured_home), Some(resolved_home)) = (configured_home, resolved_home) {
-            if configured_home != resolved_home {
-                if let Ok(rel) = path.strip_prefix(configured_home) {
-                    push_unique(resolved_home.join(rel));
-                }
-            }
+        if let (Some(configured_home), Some(resolved_home)) = (configured_home, resolved_home)
+            && configured_home != resolved_home
+            && let Ok(rel) = path.strip_prefix(configured_home)
+        {
+            push_unique(resolved_home.join(rel));
         }
     }
     out
