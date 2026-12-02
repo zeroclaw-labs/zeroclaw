@@ -1056,15 +1056,17 @@ mod tests {
     #[test]
     fn a_staging_directory_that_is_a_link_is_refused_and_nothing_behind_it_is_deleted() {
         let tmp = tempfile::tempdir().unwrap();
+        // The link is relative and its target is inside the log directory, the
+        // one case that `cap-std` alone follows: only `open_dir_nofollow`
+        // refuses it.
         let dir = tmp.path().join("logs");
-        let elsewhere = tmp.path().join("elsewhere");
-        fs::create_dir(&dir).unwrap();
-        fs::create_dir(&elsewhere).unwrap();
+        let elsewhere = dir.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
         let name = orphan_name(1, ORPHAN_MIN_AGE * 4);
         let victim = elsewhere.join(&name);
         fs::write(&victim, "not ours").unwrap();
         set_modified(&victim, modified_at(nanos_ago(ORPHAN_MIN_AGE * 4)));
-        std::os::unix::fs::symlink(&elsewhere, staging_of(&dir)).unwrap();
+        std::os::unix::fs::symlink("elsewhere", staging_of(&dir)).unwrap();
 
         let result = sweep_orphans(&active_in(&dir), NOW, ORPHAN_MIN_AGE, &NO_PAUSE);
 
