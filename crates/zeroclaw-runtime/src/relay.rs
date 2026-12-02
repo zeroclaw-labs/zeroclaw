@@ -152,7 +152,7 @@ pub struct RelayBridgeConfig {
     pub relay_ca_path: Option<String>,
     /// Skip relay outer-cert verification (test only).
     pub relay_insecure: bool,
-    /// Opt-in trust-on-first-use for the relay's OUTER leaf cert (A2): accept the
+    /// Opt-in trust-on-first-use for the relay's OUTER leaf cert: accept the
     /// first leaf and record its pin to `<data_dir>/relay/relay_pin`, pinning it
     /// thereafter. Never silently enabled; ignored when a relay CA is configured.
     pub relay_tofu: bool,
@@ -163,7 +163,7 @@ pub struct RelayBridgeConfig {
     pub outer_client_key: Option<String>,
     /// Cap on simultaneously-bridged client connections (bridge-side DoS cap).
     pub max_conns: usize,
-    /// Per-node `OPEN` handshake-rate cap (A6): burst allowance + steady refill
+    /// Per-node `OPEN` handshake-rate cap: burst allowance + steady refill
     /// per second. A flood of `OPEN`s beyond this is fast-rejected with `Close`
     /// BEFORE a loopback mTLS handshake is spun up, so the relay's caps are not
     /// the only line of defense.
@@ -327,7 +327,7 @@ fn private_key_permissions(_options: &mut std::fs::OpenOptions) {}
 ///
 /// The node-id is an UNGUESSABLE routing CAPABILITY, not a name (design relay/02):
 /// high entropy + non-enumerability stops attackers probing which daemons are
-/// online or flooding a daemon's inner mTLS by guessing ids (A6/A10). It is kept
+/// online or flooding a daemon's inner mTLS by guessing ids. It is kept
 /// DECOUPLED from the cert/identity so the relay (a metadata adversary) only ever
 /// learns an opaque handle, and so it can be rotated without reissuing certs.
 pub fn ensure_node_id(data_dir: &std::path::Path, configured: &str) -> Result<String> {
@@ -684,7 +684,7 @@ async fn connect_and_register(
 
     // Outer TLS + WS to the relay. An operator-configured CA wins over remembered
     // TOFU state; otherwise a stored pin wins, or opt-in TOFU records the leaf for
-    // next time (A2).
+    // next time.
     let stored_pin = std::fs::read_to_string(relay_pin_path(&cfg.data_dir))
         .ok()
         .map(|s| s.trim().to_string())
@@ -795,7 +795,7 @@ async fn serve_established(
         zeroclaw_spawn::spawn!(keepalive_watchdog(to_relay, last_seen, link_dead));
     }
 
-    // Per-node OPEN handshake-rate cap (A6). Single-threaded reader loop, so a
+    // Per-node OPEN handshake-rate cap. Single-threaded reader loop, so a
     // plain local bucket suffices (no lock). A flood of OPENs is fast-rejected
     // before any loopback mTLS handshake is dialed.
     let mut open_bucket = TokenBucket::new(cfg.open_burst, cfg.open_rate_per_sec);
@@ -816,7 +816,7 @@ async fn serve_established(
                         match Control::from_json(t.as_str()) {
                             Ok(Control::Open { conn_id, peer_hint, client_addr }) => {
                                 // Fast-reject an OPEN flood before allocating conn
-                                // state or dialing a loopback mTLS handshake (A6).
+                                // state or dialing a loopback mTLS handshake.
                                 if !open_bucket.try_take() {
                                     // No conn state was allocated, so the refusal
                                     // is the only thing at stake: best-effort.

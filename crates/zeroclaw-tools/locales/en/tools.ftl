@@ -9,6 +9,9 @@
 #
 # Literal { and } in values must be escaped as {"{"}  and  {"}"} respectively.
 
+# Keep the DISMISSED status marker literal when translating the surrounding text.
+tool-ask-user-result-dismissed = DISMISSED: the question was closed without a choice.
+
 tool-backup = Create, list, verify, and restore shared data directory backups
 
 tool-browser = Web/browser automation with pluggable backends (agent-browser, rust-native, computer_use). Supports DOM actions plus optional OS-level actions (mouse_move, mouse_click, mouse_drag, key_type, key_press, screen_capture) through a computer-use sidecar. Use 'snapshot' to map interactive elements to refs (@e1, @e2). Enforces browser.allowed_domains for open actions.
@@ -64,7 +67,7 @@ tool-cron-update = Patch an existing cron job (schedule, command, prompt, enable
 
 tool-data-management = Shared data directory retention preview and storage statistics
 
-tool-delegate = Delegate a subtask to a specialized agent. Use when: a task benefits from a different model (e.g. fast summarization, deep reasoning, code generation). The sub-agent runs a single prompt by default; with agentic=true it can iterate with a filtered tool-call loop.
+tool-delegate = Delegate a subtask to a specialized agent. Use when: a task benefits from a different model (e.g. fast summarization, deep reasoning, code generation). The sub-agent runs a single prompt by default; a target whose runtime profile is agentic can iterate with a filtered tool-call loop.
 
 tool-file-edit = Edit a file by replacing an exact string match with new content
 
@@ -253,6 +256,8 @@ tool-web-search-tool-error-anysearch-config-parse = Failed to parse config file 
 tool-web-search-tool-error-anysearch-config-parse-line = , line { $line }
 tool-web-search-tool-error-anysearch-config-read = Failed to read config file { $path } for AnySearch API key: { $error }
 tool-web-search-tool-error-anysearch-response-too-large = AnySearch response exceeds the { $limit } byte size limit
+tool-web-search-tool-error-parallel-invalid-response = Parallel returned invalid web search results.
+tool-web-search-tool-error-parallel-timeout = Parallel web search timed out (search_status=unavailable, transport=timeout).
 tool-web-search-tool-error-anysearch-invalid-response = Invalid AnySearch API response
 tool-web-search-tool-error-anysearch-api = AnySearch returned error (code { $code }): { $message }
 tool-web-search-tool-anysearch-no-title = No title

@@ -1,4 +1,4 @@
-//! Durable SQLite-backed [`SopRunStore`] (EPIC B).
+//! Durable SQLite-backed [`SopRunStore`].
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -11,7 +11,7 @@ use super::model::{
 };
 use super::{RETAINED_TERMINAL_ROLLBACK_HOLDER, SopRunStore, StoreError, pending_capacity_member};
 
-/// Default claim lease. The concurrency tick (EPIC A1) renews via `heartbeat_claim`;
+/// Default claim lease. The concurrency tick renews via `heartbeat_claim`;
 /// the reaper reclaims claims past this without a heartbeat.
 const DEFAULT_CLAIM_LEASE_SECS: i64 = 3600;
 
