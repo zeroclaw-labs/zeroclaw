@@ -676,6 +676,7 @@ cli-quickstart-error-channel-required = le type de canal et l'alias sont requis
 cli-quickstart-error-channel-field-not-advertised = le champ de canal `{$field}` n'est pas disponible dans Quickstart
 cli-quickstart-error-channel-token-required = le jeton du bot Telegram est requis
 cli-quickstart-error-channel-credentials-required = le canal `{$reference}` nécessite `{$field}`
+cli-quickstart-error-matrix-auth-required = Matrix nécessite `access_token`, ou à la fois `user_id` et `password`
 cli-quickstart-error-webhook-secret-required = le secret partagé du webhook est requis
 cli-quickstart-error-webhook-port-conflict = le port webhook {$port} est déjà utilisé par le webhook activé `{$alias}` — chaque webhook activé doit avoir son propre port
 cli-quickstart-error-peer-group-name-required = le nom du groupe de pairs est requis
