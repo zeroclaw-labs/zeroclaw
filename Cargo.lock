@@ -9155,6 +9155,7 @@ dependencies = [
  "schemars_derive 1.2.2",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
@@ -14035,6 +14036,8 @@ dependencies = [
  "anyhow",
  "async-trait",
  "futures-util",
+ "getrandom 0.4.3",
+ "hex",
  "parking_lot",
  "schemars 1.2.2",
  "serde",
@@ -14045,6 +14048,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -14341,7 +14345,6 @@ dependencies = [
  "console",
  "dialoguer",
  "directories",
- "glob",
  "nusb",
  "portable-atomic",
  "probe-rs",
@@ -14351,10 +14354,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.20",
  "tokio",
  "tokio-serial",
- "toml 1.1.2+spec-1.1.0",
  "tracing-subscriber",
  "uuid",
  "zeroclaw-api",
@@ -14545,10 +14546,13 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "windows-sys 0.61.2",
+ "wiremock",
  "zeroclaw-api",
  "zeroclaw-config",
+ "zeroclaw-infra",
  "zeroclaw-log",
  "zeroclaw-spawn",
+ "zeroclaw-tool-call-parser",
 ]
 
 [[package]]

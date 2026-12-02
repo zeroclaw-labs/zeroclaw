@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 pub use zeroclaw_api::model_provider::ModelRefusalError as AnthropicRefusalError;
 use zeroclaw_api::model_provider::{
     AnthropicIncompleteError, AnthropicIncompleteReason, ThinkingDisplay, strip_think_tags,
-    strip_trailing_terminal_markers,
 };
 use zeroclaw_api::tool::ToolSpec;
 use zeroclaw_config::schema::CacheTtl;
+use zeroclaw_tool_call_parser::strip_trailing_terminal_markers;
 
 /// Anthropic's API documentation lists 1.0 as the default sampling temperature.
 const TEMPERATURE_DEFAULT: f64 = 1.0;
