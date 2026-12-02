@@ -23,7 +23,7 @@
 //! sweep that follows the rule that somebody is using it.
 
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -187,6 +187,48 @@ pub(crate) fn last_created_temp() -> Option<PathBuf> {
     LAST_CREATED.with(|seen| seen.borrow().clone())
 }
 
+/// Take the ownership lock on `file` without waiting. The producers and the
+/// sweep both go through here, so a test can make the lock fail the way a file
+/// system without lock support does, which a real file cannot be made to do.
+pub(crate) fn try_lock_file(file: &File) -> Result<(), TryLockError> {
+    #[cfg(test)]
+    {
+        if LOCK_FAILURE.with(std::cell::Cell::get) {
+            return Err(TryLockError::Error(io::Error::other(
+                "injected: locking is not supported here",
+            )));
+        }
+    }
+    file.try_lock()
+}
+
+// Test seam: while armed on this thread, `try_lock_file` fails with an error
+// that is not `WouldBlock`.
+#[cfg(test)]
+thread_local! {
+    static LOCK_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Arms the lock failure for the current thread and disarms it on drop, so a
+/// failing assertion cannot leak the armed state into a later test.
+#[cfg(test)]
+pub(crate) struct LockFailure;
+
+#[cfg(test)]
+impl LockFailure {
+    pub(crate) fn arm() -> Self {
+        LOCK_FAILURE.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for LockFailure {
+    fn drop(&mut self) {
+        LOCK_FAILURE.with(|flag| flag.set(false));
+    }
+}
+
 /// Removes the temp file on drop unless [`TempFileCleanup::disarm`] was called,
 /// and holds the ownership lock on it until then.
 ///
@@ -262,7 +304,7 @@ impl TempFileCleanup {
         let Ok(holder) = file.try_clone() else {
             return;
         };
-        if holder.try_lock().is_ok() {
+        if try_lock_file(&holder).is_ok() {
             self.lock = Some(holder);
         }
     }
@@ -486,6 +528,26 @@ mod tests {
             probe.try_lock().is_ok(),
             "once the guard lets go, nobody owns the file"
         );
+    }
+
+    #[test]
+    fn a_file_system_without_locks_does_not_stop_the_producer() {
+        // On such a file system the temp file has no owner the sweep can see,
+        // and only its age protects it. The trim or migration itself must go
+        // on: failing it would stop the log from being trimmed at all.
+        let tmp = tempfile::tempdir().unwrap();
+        let active = tmp.path().join("trace.jsonl");
+        let _no_locks = LockFailure::arm();
+
+        let (mut file, path, mut cleanup) =
+            create_staged_temp(&active, TempKind::Trim, "trim").unwrap();
+
+        assert!(!cleanup.holds_lock(), "no lock could be taken");
+        io::Write::write_all(&mut file, b"data\n").unwrap();
+        drop(file);
+        cleanup.before_rename();
+        cleanup.disarm();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "data\n");
     }
 
     #[test]

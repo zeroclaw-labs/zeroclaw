@@ -42,7 +42,7 @@ use cap_fs_ext::DirExt;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, Metadata};
 
-use crate::temp_guard::{STAGING_DIR_NAME, parse_staged_temp};
+use crate::temp_guard::{STAGING_DIR_NAME, parse_staged_temp, try_lock_file};
 
 /// A temp file younger than this may belong to a producer that has not locked
 /// it yet, so it is kept. Two readings must both reach it: the creation time in
@@ -346,7 +346,7 @@ fn judge_and_remove(
     // Ownership: only a file this sweep can lock has no owner. The lock is kept
     // until the file is gone, so no producer can take it over meanwhile.
     let file = file.into_std();
-    match file.try_lock() {
+    match try_lock_file(&file) {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Outcome::KeptOwned,
         Err(TryLockError::Error(err)) => return Outcome::Failed(err),
@@ -822,6 +822,37 @@ mod tests {
         let report = sweep_orphans(&active, NOW, ORPHAN_MIN_AGE, &NO_PAUSE).unwrap();
         assert_eq!(report.deleted, 1);
         assert!(names(tmp.path()).is_empty());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_locked_is_kept_and_reported() {
+        // A file system without lock support (some network mounts) answers the
+        // lock with an error, not with "held by someone else". Whether the file
+        // has an owner is then unknown, and unknown is kept: deleting on it
+        // would be the destructive choice.
+        let tmp = tempfile::tempdir().unwrap();
+        let active = active_in(tmp.path());
+        let name = seed_idle(tmp.path(), ORPHAN_MIN_AGE * 40, ORPHAN_MIN_AGE * 40);
+        let no_locks = crate::temp_guard::LockFailure::arm();
+
+        let report = sweep_orphans(&active, NOW, ORPHAN_MIN_AGE, &NO_PAUSE).unwrap();
+
+        assert_eq!(report.deleted, 0);
+        assert_eq!(report.errors, 1);
+        assert!(
+            report
+                .first_error
+                .as_deref()
+                .is_some_and(|first| first.contains("locking is not supported")),
+            "the cause must be reported: {:?}",
+            report.first_error
+        );
+        assert_eq!(names(tmp.path()), BTreeSet::from([name]));
+
+        // With locks available again, the same file is an orphan.
+        drop(no_locks);
+        let report = sweep_orphans(&active, NOW, ORPHAN_MIN_AGE, &NO_PAUSE).unwrap();
+        assert_eq!(report.deleted, 1);
     }
 
     #[test]
