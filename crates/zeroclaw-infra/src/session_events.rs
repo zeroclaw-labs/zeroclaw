@@ -31,6 +31,7 @@ fn committed_event_bytes(used: usize, event_len: usize) -> Result<usize, AppendE
 }
 
 mod filesystem;
+mod index;
 mod jsonl;
 mod sqlite_history;
 
@@ -352,6 +353,14 @@ impl SqliteEventStore {
         Self::receipt_range(conn, &request.stream_id, first, last)
             .map(Some)
             .map_err(|error| AppendError::Corrupt(error.to_string()))
+    }
+
+    pub(super) fn with_connection<T>(
+        &self,
+        operation: impl FnOnce(&mut Connection) -> Result<T, AppendError>,
+    ) -> Result<T, AppendError> {
+        let mut connection = self.conn.lock();
+        operation(&mut connection)
     }
 }
 
