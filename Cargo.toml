@@ -443,7 +443,7 @@ sandbox-bubblewrap = ["zeroclaw-runtime/sandbox-bubblewrap"]
 browser-native = ["tools-external", "zeroclaw-tools/browser-native"]
 portable-ssh = ["zeroclaw-runtime/portable-ssh", "zeroclaw-tools/portable-ssh"]
 plugins-wasm = [
-    "dep:zeroclaw-plugins",
+    "dep:zeroclaw-plugins", "dep:zeroclaw-tools",
     "dep:semver",
     "zeroclaw-runtime/plugins-wasm",
     "zeroclaw-gateway?/plugins-wasm",
