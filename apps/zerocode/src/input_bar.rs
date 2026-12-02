@@ -2096,13 +2096,15 @@ impl InputBarState {
         match clipboard::read_clipboard_image() {
             Some((bytes, mime)) => {
                 let ext = mime.rsplit('/').next().unwrap_or("png");
-                let tmp_path = clipboard::clipboard_temp_path(ext);
-                if let Err(e) = std::fs::write(&tmp_path, &bytes) {
-                    return InputBarAction::StatusMessage(crate::i18n::t_args(
-                        "zc-input-clipboard-error",
-                        &[("error", &e.to_string())],
-                    ));
-                }
+                let tmp_path = match clipboard::write_clipboard_temp_file(ext, &bytes) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        return InputBarAction::StatusMessage(crate::i18n::t_args(
+                            "zc-input-clipboard-error",
+                            &[("error", &e.to_string())],
+                        ));
+                    }
+                };
                 match PendingAttachment::from_path(tmp_path.to_str().unwrap_or("")) {
                     Ok(mut att) => {
                         att.source = crate::attachment::AttachmentSource::Clipboard;
