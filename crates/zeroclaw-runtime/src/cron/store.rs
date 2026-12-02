@@ -2510,7 +2510,7 @@ fn apply_schema_and_migrations(conn: &Connection, config: &Config) -> Result<()>
     // In-flight execution lock: RFC3339 timestamp of when a run claimed this job,
     // or NULL when idle. `due_jobs`/`all_overdue_jobs` skip locked rows so a job that
     // runs longer than the poll interval cannot be launched again while still in
-    // flight (see `claim_job`/`release_job` and
+    // flight (see `claim_job`/`release_job`).
     add_column_if_missing(conn, "cron_jobs", "locked_at", "TEXT")?;
     // Agent-triggered claims also carry an opaque per-execution token. Startup
     // recovery preserves only tokens whose manual-run guards are still live in
