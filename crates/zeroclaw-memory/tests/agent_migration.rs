@@ -9,6 +9,43 @@ fn db_path(workspace: &Path) -> std::path::PathBuf {
     workspace.join("memory").join("brain.db")
 }
 
+#[tokio::test]
+async fn sqlite_scoped_and_unscoped_deletion_match_the_memory_contract() {
+    let workspace = TempDir::new().unwrap();
+    let memory = SqliteMemory::new("test", workspace.path()).unwrap();
+    let first = memory.ensure_agent_uuid("default").await.unwrap();
+    let second = memory.ensure_agent_uuid("sibling").await.unwrap();
+    for id in [&first, &second] {
+        memory
+            .store_with_agent(
+                "same-key",
+                "value",
+                MemoryCategory::Core,
+                None,
+                None,
+                None,
+                Some(id),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(memory.forget_for_agent("same-key", &first).await.unwrap());
+    assert!(
+        memory
+            .get_for_agent("same-key", &second)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    memory
+        .store("same-key", "default again", MemoryCategory::Core, None)
+        .await
+        .unwrap();
+    assert!(memory.forget("same-key").await.unwrap());
+    assert_eq!(memory.count().await.unwrap(), 0);
+    assert!(!memory.forget("same-key").await.unwrap());
+}
+
 fn open_raw(workspace: &Path) -> Connection {
     Connection::open(db_path(workspace)).expect("open sqlite")
 }
