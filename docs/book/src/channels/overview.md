@@ -189,6 +189,19 @@ The orchestrator reads the current live config when it delivers the reply, so a 
 
 These notices are added only to outbound delivery. Stored assistant history keeps the model's response without the notice, so later turns do not receive this delivery metadata as conversation content. Attribution must identify a successful fallback to a different model before a notice is added; same-family, same-model profile changes remain indistinguishable in the current attribution record.
 
+## Recovery when session persistence fails
+
+The shared orchestrator checkpoints completed tool exchanges before publishing
+a final answer. If that write fails, it sends the incomplete-operation notice
+instead of the model's final answer and suppresses the terminal recovery marker.
+The in-memory history is reconciled with the accepted persisted rows, so a
+restart does not imply that an unrecorded tool result was saved.
+
+A superseded or cancelled turn also sends this notice if its checkpoint fails;
+ordinary cancellation without a checkpoint failure keeps its existing behavior.
+Operators should verify completed external effects before retrying an incomplete
+operation. The notice does not mean those effects were rolled back.
+
 ## Streaming capability
 
 Channels declare what kind of streaming they support: see [Providers → Streaming](../providers/streaming.md) for the capability matrix and what `supports_draft_updates` / `supports_multi_message_streaming` mean.

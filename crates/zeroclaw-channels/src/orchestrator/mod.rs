@@ -58695,7 +58695,12 @@ Done."#;
             ChatMessage::user("next question"),
         ];
 
+        let expected = serde_json::to_value(&turns).unwrap();
         let normalized = normalize_cached_channel_turns(turns);
+        // Native results use the explicit (_, "tool") match arm, independent
+        // of expected user/assistant alternation. Preserve every field, not
+        // merely the number of messages or a prompt-style result wrapper.
+        assert_eq!(serde_json::to_value(&normalized).unwrap(), expected);
         // user, assistant(tool_call), tool, assistant(final), user
         assert_eq!(normalized.len(), 5);
         assert_eq!(normalized[2].role, "tool");
