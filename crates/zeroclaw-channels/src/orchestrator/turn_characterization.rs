@@ -17,9 +17,10 @@
 //! comment below names how C compares with them.
 //!
 //! The channel context comes from the orchestrator's own test builder. The
-//! fields `start_channels` derives from config (agent config, workspace,
-//! memory, iteration cap, pacing) are set from the harness config the way
-//! `start_channels` sets them; that startup wiring itself is not exercised.
+//! agent config, workspace, iteration cap and pacing are set from the harness
+//! config the way `start_channels` derives them; that startup wiring itself
+//! is not exercised. Memory is a recording stand-in, not the per-agent memory
+//! factory `start_channels` uses.
 //! Every turn reaches only the scripted provider supplied here. The system
 //! prompt `start_channels` renders once at startup (workspace file cap, tool
 //! descriptions) is not reachable without starting channels, so it is not
@@ -423,8 +424,9 @@ impl Harness {
             vec![Box::new(ProbeTool(Arc::clone(&self.probe_calls)))],
         );
         assert_eq!(base.agent_alias.as_str(), AGENT, "shared builder alias");
-        // The shared builder fixes these; `start_channels` derives them from
-        // config exactly like this.
+        // The shared builder fixes these. `start_channels` derives the
+        // workspace, iteration cap and pacing from config like this; memory is
+        // the recording stand-in instead of the per-agent memory factory.
         Arc::new(ChannelRuntimeContext {
             workspace_dir: Arc::new(self.config.agent_workspace_dir(AGENT)),
             memory: Arc::new(RecallLog(Arc::clone(&self.recalls))),
@@ -545,9 +547,9 @@ async fn characterize_channel_session_history() {
 /// Pins current behaviour; the turn-path convergence will change this deliberately.
 ///
 /// History cap: the channel keeps at most `channel_history_cap` cached
-/// messages per sender, which resolves to the runtime profile's
-/// `max_history_messages` (50 when unset; asserted as the resolved value, since
-/// three turns cannot reach it). The cap counts messages, not exchanges, and
+/// messages per sender, which resolves to a positive `max_history_messages`
+/// from the runtime profile, otherwise 50 (asserted as the resolved value,
+/// since three turns cannot reach it). The cap counts messages, not exchanges, and
 /// drops the oldest first.
 #[tokio::test]
 async fn characterize_channel_history_cap() {
@@ -686,8 +688,8 @@ async fn characterize_channel_duplicate_tool_call_handling() {
 /// it the same way), so a 1 s `step_timeout_secs` stops the slow model, like
 /// A; B runs on `PacingConfig::default()` and waits it out. The stop is
 /// delivered to the message's reply target as an error notice, not a final
-/// reply.
-#[tokio::test]
+/// reply. The clock is paused, so the timeout wins deterministically.
+#[tokio::test(start_paused = true)]
 async fn characterize_channel_pacing_source() {
     let mut h = Harness::new(Script::Slow(3), RuntimeProfileConfig::default());
     h.config.pacing.step_timeout_secs = Some(1);
