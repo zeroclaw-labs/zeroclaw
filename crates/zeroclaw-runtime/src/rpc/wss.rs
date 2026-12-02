@@ -6316,18 +6316,18 @@ mod accept_error_tests {
     }
 
     #[tokio::test]
-    async fn goal_start_surfaces_late_capability_refusal_before_failure_over_wss() {
+    async fn goal_start_denies_late_local_capability_without_disclosure_over_wss() {
         goal_wss_fixture(
-            "rpc::wss::accept_error_tests::goal_start_surfaces_late_capability_refusal_before_failure_over_wss",
+            "rpc::wss::accept_error_tests::goal_start_denies_late_local_capability_without_disclosure_over_wss",
             GoalWssScenario::AdmissionFenced(crate::rpc::goal_transport_test_support::GoalRefusalScenario::Start),
         )
         .await;
     }
 
     #[tokio::test]
-    async fn goal_resume_surfaces_late_refusal_without_persisting_answer_over_wss() {
+    async fn goal_resume_denies_late_local_capability_without_disclosure_over_wss() {
         goal_wss_fixture(
-            "rpc::wss::accept_error_tests::goal_resume_surfaces_late_refusal_without_persisting_answer_over_wss",
+            "rpc::wss::accept_error_tests::goal_resume_denies_late_local_capability_without_disclosure_over_wss",
             GoalWssScenario::AdmissionFenced(crate::rpc::goal_transport_test_support::GoalRefusalScenario::AnsweredResume),
         )
         .await;

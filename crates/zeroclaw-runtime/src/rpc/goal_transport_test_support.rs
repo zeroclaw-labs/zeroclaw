@@ -16,7 +16,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::method};
 use zeroclaw_api::{model_provider::ChatMessage, task::TaskStatus};
 use zeroclaw_config::schema::{AliasedAgentConfig, Config};
-use zeroclaw_goal::GoalPauseReason;
+use zeroclaw_goal::{GoalExecutionOutcome, GoalExecutionScope, GoalPauseReason};
 use zeroclaw_infra::{session_backend::SessionBackend, session_sqlite::SqliteSessionBackend};
 
 use super::{
@@ -784,9 +784,26 @@ pub(crate) async fn assert_remote_goal_control_parity(
     assert_eq!(initialized["id"], 1);
     assert!(initialized["error"].is_null(), "{initialized}");
 
+    let key = zeroclaw_goal::control::GoalSessionKey::zero_code(SESSION_ID).unwrap();
     let mut baseline = None;
     for with_local_capability in [false, true] {
-        let task_id = start_goal_and_wait_for_input(transport).await;
+        let (task_id, epoch) = start_goal_and_wait_for_input(transport).await;
+        let scope = GoalExecutionScope::new(&task_id, key.durable_id(), epoch).unwrap();
+        let supervisor = fixture
+            .context
+            .goal_runtime
+            .supervisor(SESSION_ID)
+            .await
+            .unwrap();
+        // Compare controls on the same fully settled paused state. The
+        // blocker notice can precede worker settlement and a pending receipt
+        // belongs to that transient state, not to the capability change.
+        let outcome = tokio::time::timeout(Duration::from_secs(5), supervisor.drain(&scope))
+            .await
+            .expect("verifier-blocked worker must settle before the parity check")
+            .unwrap();
+        assert_eq!(outcome, GoalExecutionOutcome::VerifierBlocked);
+        assert!(!supervisor.owns_scope(&scope).await);
         if with_local_capability {
             fixture.add_local_capability().await;
         }
@@ -869,7 +886,6 @@ pub(crate) async fn assert_remote_goal_control_parity(
                 .is_err()
         );
         drop(agent_guard);
-        let key = zeroclaw_goal::control::GoalSessionKey::zero_code(SESSION_ID).unwrap();
         let registry = crate::control_plane::global::control_plane()
             .unwrap()
             .goal_store()
@@ -889,7 +905,7 @@ pub(crate) async fn assert_remote_goal_control_parity(
     }
 }
 
-async fn start_goal_and_wait_for_input(transport: &mut GoalTestTransport) -> String {
+async fn start_goal_and_wait_for_input(transport: &mut GoalTestTransport) -> (String, i64) {
     transport
         .send(
             "session/goal",
@@ -936,7 +952,7 @@ async fn start_goal_and_wait_for_input(transport: &mut GoalTestTransport) -> Str
             other => panic!("unexpected pre-refusal frame: {other:?}: {frame}"),
         }
     }
-    projection.task_id
+    (projection.task_id, projection.execution_epoch)
 }
 
 /// Fail the actual durable resume append, retaining native transport framing.
@@ -950,7 +966,7 @@ pub(crate) async fn assert_answer_append_failure(
     let initialized = transport.receive().await;
     assert_eq!(initialized["id"], 1);
     assert!(initialized["error"].is_null(), "{initialized}");
-    let task_id = start_goal_and_wait_for_input(transport).await;
+    let (task_id, _) = start_goal_and_wait_for_input(transport).await;
     let key = zeroclaw_goal::control::GoalSessionKey::zero_code(SESSION_ID).unwrap();
     let before_history = serde_json::to_value(fixture.backend.load(&key.durable_id())).unwrap();
     assert_eq!(before_history.as_array().unwrap().len(), 1);
@@ -1328,7 +1344,7 @@ pub(crate) async fn assert_remote_goal_command_refusal(
     drop(held_agent);
 }
 
-/// Prove a late execution refusal is delivered before its durable failure notice.
+/// Prove a late capability change blocks remote execution and disclosure.
 pub(crate) async fn assert_admitted_goal_capability_refusal(
     fixture: &ActiveGoalFixture,
     transport: &mut GoalTestTransport,
@@ -1385,7 +1401,7 @@ async fn assert_admitted_goal_refusal(
     }
     let key = zeroclaw_goal::control::GoalSessionKey::zero_code(SESSION_ID).unwrap();
     let previous_task = if matches!(scenario, GoalRefusalScenario::AnsweredResume) {
-        Some(start_goal_and_wait_for_input(transport).await)
+        Some(start_goal_and_wait_for_input(transport).await.0)
     } else {
         None
     };
@@ -1514,10 +1530,27 @@ async fn assert_admitted_goal_refusal(
     if let Some(previous_task) = previous_task {
         assert_eq!(admitted.task_id, previous_task);
     }
-    let expected_refusal = match refusal {
+    // The transition notice precedes launch authorization. Wait for the worker
+    // to pass that check and queue behind the held ordinary turn, so the change
+    // below is tested at parent-turn admission rather than launch binding.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture
+            .context
+            .sessions
+            .session_queue
+            .queue_depth(SESSION_ID)
+            .await
+            < 2
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Goal worker must queue behind the held ordinary turn before the authority change");
+    let expected_refusal: Option<&str> = match refusal {
         AdmissionRefusal::RemoteCapabilities => {
             fixture.add_local_capability().await;
-            "turn refused by daemon: Remote caller cannot use this session's local capabilities"
+            None
         }
         #[cfg(unix)]
         AdmissionRefusal::ExecuteGrant => {
@@ -1531,44 +1564,61 @@ async fn assert_admitted_goal_refusal(
                 .insert(Resource::Sessions, vec![Verb::Read]);
             fixture.context.auth.refresh_from_config(&config).unwrap();
             fixture.context.config_authority.publish_for_test(config);
-            "turn refused by daemon: Principal is not granted sessions:execute (required by session/goal)"
+            Some(
+                "turn refused by daemon: Principal is not granted sessions:execute (required by session/goal)",
+            )
         }
     };
     drop(permit);
 
-    let refused = transport.receive().await;
-    assert_eq!(refused["method"], "session/update", "{refused}");
-    let update: SessionUpdateEvent = serde_json::from_value(refused["params"].clone()).unwrap();
-    let SessionUpdateEvent::TurnComplete {
-        session_id,
-        outcome,
-        content,
-        ..
-    } = update
-    else {
-        panic!("first execution event must be the ordinary refusal: {update:?}");
-    };
-    assert_eq!(session_id, SESSION_ID);
-    assert_eq!(outcome, super::types::TurnCompletionOutcome::Failed);
-    assert_eq!(content, expected_refusal);
+    // Start checks authority during history preparation; answered resume
+    // checks before appending the answer. Neither admits a parent operation.
+    if let Some(expected_refusal) = expected_refusal {
+        let refused = transport.receive().await;
+        assert_eq!(refused["method"], "session/update", "{refused}");
+        let update: SessionUpdateEvent = serde_json::from_value(refused["params"].clone()).unwrap();
+        let SessionUpdateEvent::TurnComplete {
+            session_id,
+            outcome,
+            content,
+            ..
+        } = update
+        else {
+            panic!("first execution event must be the ordinary refusal: {update:?}");
+        };
+        assert_eq!(session_id, SESSION_ID);
+        assert_eq!(outcome, super::types::TurnCompletionOutcome::Failed);
+        assert_eq!(content, expected_refusal);
 
-    let failed = transport.receive().await;
-    assert_eq!(failed["method"], "session/goal_update", "{failed}");
-    let update: SessionGoalUpdate = serde_json::from_value(failed["params"].clone()).unwrap();
-    let SessionGoalUpdate::Failed { session_id, reason } = update else {
-        panic!("ordinary refusal must precede one Goal failure notice: {update:?}");
-    };
-    assert_eq!(session_id, SESSION_ID);
-    let (expected_reason, terminal_reason) = match scenario {
-        GoalRefusalScenario::Start => (
-            GoalFailureReasonWire::AgentOperationFailed,
-            "parent_operation_failed",
-        ),
-        GoalRefusalScenario::AnsweredResume => {
-            (GoalFailureReasonWire::ExecutorFailed, "executor_failed")
-        }
-    };
-    assert_eq!(reason, expected_reason);
+        let failed = transport.receive().await;
+        assert_eq!(failed["method"], "session/goal_update", "{failed}");
+        let update: SessionGoalUpdate = serde_json::from_value(failed["params"].clone()).unwrap();
+        let SessionGoalUpdate::Failed { session_id, reason } = update else {
+            panic!("ordinary refusal must precede one Goal failure notice: {update:?}");
+        };
+        assert_eq!(session_id, SESSION_ID);
+        assert_eq!(reason, GoalFailureReasonWire::ExecutorFailed);
+    } else {
+        // Unlike a local execute-grant change, adding a local capability
+        // also revokes remote read authority. Both frames must remain
+        // private. Wait for settlement before checking wire silence.
+        let supervisor = fixture
+            .context
+            .goal_runtime
+            .supervisor(SESSION_ID)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !supervisor
+                .worker_completed_for_session(&key.durable_id())
+                .await
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the denied remote Goal worker must settle without a model call");
+    }
     let task = registry
         .current_goal_for_session(&key.durable_id())
         .await
@@ -1582,7 +1632,7 @@ async fn assert_admitted_goal_refusal(
             .await
             .unwrap()
             .as_deref(),
-        Some(terminal_reason)
+        Some("executor_failed")
     );
     assert_eq!(
         fixture.server.received_requests().await.unwrap().len(),
@@ -1600,7 +1650,7 @@ async fn assert_admitted_goal_refusal(
         tokio::time::timeout(Duration::from_millis(100), transport.receive())
             .await
             .is_err(),
-        "no duplicate ordinary or Goal failure notification is permitted"
+        "no duplicate or unauthorized ordinary or Goal failure notification is permitted"
     );
 }
 
