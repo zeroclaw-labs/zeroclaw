@@ -129,7 +129,7 @@ pub struct SlackChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     thread_replies: bool,
     mention_only: bool,
@@ -211,7 +211,8 @@ pub struct SlackChannel {
     /// Voice transcription config — when set, audio file attachments are
     /// downloaded, transcribed, and their text inlined into the message.
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
-    transcription_manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager:
+        Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     /// Enable progressive draft message updates via `chat.update`.
     stream_drafts: bool,
     /// Minimum interval (ms) between draft edits to stay within Slack rate limits.
@@ -622,7 +623,7 @@ impl SlackChannel {
     /// otherwise leaves the choice unbound (see
     /// `transcription::manager_from_snapshot`).
     pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
-        let manager = super::transcription::manager_from_snapshot(&config);
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
         self.with_transcription_manager(config, manager)
     }
 
@@ -632,7 +633,7 @@ impl SlackChannel {
     pub(crate) fn with_transcription_manager(
         mut self,
         config: zeroclaw_config::schema::TranscriptionConfig,
-        manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+        manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
         if let Some(manager) = manager {
             self.transcription_manager = Some(manager);
@@ -4078,10 +4079,23 @@ impl SlackChannel {
             return true;
         }
 
-        if let Some(msg) = Self::parse_block_action_as_command(envelope, bot_user_id, &self.alias)
-            && tx.send(msg).await.is_err()
-        {
-            return false;
+        if let Some(msg) = Self::parse_block_action_as_command(envelope, bot_user_id, &self.alias) {
+            if !self.is_user_allowed(&msg.sender) {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "sender": msg.sender,
+                            "channel_id": msg.reply_target,
+                        })),
+                    "Slack block_actions command rejected for unauthorized user"
+                );
+                return true;
+            }
+            if tx.send(msg).await.is_err() {
+                return false;
+            }
         }
 
         true
@@ -4122,7 +4136,7 @@ impl SlackChannel {
             .get("user")
             .and_then(|u| u.get("id"))
             .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
+            .filter(|id| !id.trim().is_empty())?;
 
         let channel_id = payload
             .get("channel")
@@ -10150,6 +10164,89 @@ mod tests {
             }
         });
         assert!(SlackChannel::try_parse_approval_block_action(&envelope).is_none());
+    }
+
+    #[tokio::test]
+    async fn socket_mode_block_action_command_requires_allowed_user() {
+        let channel = SlackChannel::new(
+            "xoxb-test".to_string(),
+            Some("C_ORIGIN".to_string()),
+            vec![],
+            "slack_test_alias",
+            Arc::new(|| vec!["U_OPERATOR".to_string()]),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+
+        let unauthorized = serde_json::json!({
+            "type": "interactive",
+            "payload": {
+                "type": "block_actions",
+                "user": { "id": "U_ATTACKER" },
+                "channel": { "id": "C_ORIGIN" },
+                "actions": [{
+                    "action_id": "zeroclaw_config_model",
+                    "selected_option": { "value": "evil-model" }
+                }]
+            }
+        });
+        assert!(
+            channel
+                .handle_socket_mode_interactive(&unauthorized, &tx, "U_BOT")
+                .await
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                .await
+                .is_err(),
+            "unauthorized user block_actions must not enqueue commands"
+        );
+
+        let missing_user = serde_json::json!({
+            "type": "interactive",
+            "payload": {
+                "type": "block_actions",
+                "channel": { "id": "C_ORIGIN" },
+                "actions": [{
+                    "action_id": "zeroclaw_config_model",
+                    "selected_option": { "value": "evil-model" }
+                }]
+            }
+        });
+        assert!(
+            channel
+                .handle_socket_mode_interactive(&missing_user, &tx, "U_BOT")
+                .await
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), rx.recv())
+                .await
+                .is_err(),
+            "block_actions without user.id must not enqueue commands"
+        );
+
+        let authorized = serde_json::json!({
+            "type": "interactive",
+            "payload": {
+                "type": "block_actions",
+                "user": { "id": "U_OPERATOR" },
+                "channel": { "id": "C_ORIGIN" },
+                "actions": [{
+                    "action_id": "zeroclaw_config_model",
+                    "selected_option": { "value": "good-model" }
+                }]
+            }
+        });
+        assert!(
+            channel
+                .handle_socket_mode_interactive(&authorized, &tx, "U_BOT")
+                .await
+        );
+        let msg = rx
+            .recv()
+            .await
+            .expect("authorized operator command enqueued");
+        assert_eq!(msg.sender, "U_OPERATOR");
+        assert_eq!(msg.content, "/model good-model");
     }
 
     #[test]
