@@ -1,11 +1,11 @@
 //! JSONL-based session persistence for channel conversations.
 
-use crate::session_backend::SessionBackend;
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 use zeroclaw_api::model_provider::ChatMessage;
+use zeroclaw_api::session_backend::SessionBackend;
 pub use zeroclaw_api::session_keys::sanitize_session_key;
 
 #[derive(Default)]
@@ -518,7 +518,7 @@ impl SessionBackend for SessionStore {
         &self,
         session_key: &str,
         message: &ChatMessage,
-        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+        authorize: &zeroclaw_api::session_backend::SessionEffectAuthorization<'_>,
         committed: &mut dyn FnMut(),
     ) -> std::io::Result<usize> {
         let _guard = self.mutation_guard()?;
@@ -597,7 +597,7 @@ impl SessionBackend for SessionStore {
         self.list_sessions()
     }
 
-    fn list_sessions_with_metadata(&self) -> Vec<crate::session_backend::SessionMetadata> {
+    fn list_sessions_with_metadata(&self) -> Vec<zeroclaw_api::session_backend::SessionMetadata> {
         use chrono::{DateTime, Utc};
         self.list_sessions()
             .into_iter()
@@ -606,7 +606,7 @@ impl SessionBackend for SessionStore {
                     .session_mtime(&key)
                     .map(DateTime::<Utc>::from)
                     .unwrap_or_else(Utc::now);
-                crate::session_backend::SessionMetadata {
+                zeroclaw_api::session_backend::SessionMetadata {
                     name: None,
                     created_at: last_activity,
                     last_activity,
@@ -643,7 +643,7 @@ impl SessionBackend for SessionStore {
         &self,
         session_key: &str,
         expected_owner: Option<&str>,
-        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+        authorize: &zeroclaw_api::session_backend::SessionEffectAuthorization<'_>,
     ) -> std::io::Result<bool> {
         let _guard = self.mutation_guard()?;
         let _authority = authorize(None)?;

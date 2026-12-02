@@ -1,8 +1,5 @@
 //! SQLite-backed session persistence with FTS5 search.
 
-use crate::session_backend::{
-    SessionBackend, SessionContext, SessionMetadata, SessionQuery, SessionState,
-};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
@@ -11,6 +8,9 @@ use sha2::{Digest, Sha256};
 use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 use zeroclaw_api::model_provider::ChatMessage;
+use zeroclaw_api::session_backend::{
+    SessionBackend, SessionContext, SessionMetadata, SessionQuery, SessionState,
+};
 
 /// How long opening the session store waits on another connection that holds
 /// the database.
@@ -978,8 +978,8 @@ impl SessionBackend for SqliteSessionBackend {
     fn load_with_timestamps(
         &self,
         session_key: &str,
-    ) -> Vec<crate::session_backend::TimestampedMessage> {
-        use crate::session_backend::TimestampedMessage;
+    ) -> Vec<zeroclaw_api::session_backend::TimestampedMessage> {
+        use zeroclaw_api::session_backend::TimestampedMessage;
         let conn = self.conn.lock();
         let mut stmt = match conn.prepare(
             "SELECT role, content, created_at FROM sessions WHERE session_key = ?1 ORDER BY id ASC",
@@ -1018,7 +1018,7 @@ impl SessionBackend for SqliteSessionBackend {
         &self,
         session_key: &str,
         message: &ChatMessage,
-        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+        authorize: &zeroclaw_api::session_backend::SessionEffectAuthorization<'_>,
         committed: &mut dyn FnMut(),
     ) -> std::io::Result<usize> {
         let mut conn = self.conn.lock();
@@ -1052,7 +1052,7 @@ impl SessionBackend for SqliteSessionBackend {
         &self,
         session_key: &str,
         name: &str,
-        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+        authorize: &zeroclaw_api::session_backend::SessionEffectAuthorization<'_>,
     ) -> std::io::Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn
@@ -1376,7 +1376,7 @@ impl SessionBackend for SqliteSessionBackend {
         &self,
         session_key: &str,
         expected_owner: Option<&str>,
-        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+        authorize: &zeroclaw_api::session_backend::SessionEffectAuthorization<'_>,
     ) -> std::io::Result<bool> {
         let mut conn = self.conn.lock();
         let tx = conn
@@ -1417,7 +1417,7 @@ impl SessionBackend for SqliteSessionBackend {
         state: &str,
         turn_id: Option<&str>,
         _live_owner: Option<&str>,
-        authorize: &crate::session_backend::SessionEffectAuthorization<'_>,
+        authorize: &zeroclaw_api::session_backend::SessionEffectAuthorization<'_>,
     ) -> std::io::Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn
@@ -1919,7 +1919,7 @@ mod tests {
             let worker = std::thread::spawn(move || {
                 started.send(()).unwrap();
                 let authorize = |owner: Option<&str>| -> std::io::Result<
-                    Box<dyn crate::session_backend::SessionEffectGuard>,
+                    Box<dyn zeroclaw_api::session_backend::SessionEffectGuard>,
                 > {
                     assert_eq!(owner, Some("user:bob"));
                     if !worker_allowed.load(Ordering::SeqCst) {
@@ -3308,7 +3308,7 @@ mod tests {
             }
         }
         let authorize = |owner: Option<&str>| -> std::io::Result<
-            Box<dyn crate::session_backend::SessionEffectGuard + '_>,
+            Box<dyn zeroclaw_api::session_backend::SessionEffectGuard + '_>,
         > {
             assert_eq!(owner, Some("owner"));
             held.set(true);
@@ -3337,8 +3337,13 @@ mod tests {
             Some("accepted")
         );
         assert!(!held.get());
-        let deny = |_: Option<&str>| -> std::io::Result<Box<dyn crate::session_backend::SessionEffectGuard>> {
-            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "revoked"))
+        let deny = |_: Option<&str>| -> std::io::Result<
+            Box<dyn zeroclaw_api::session_backend::SessionEffectGuard>,
+        > {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "revoked",
+            ))
         };
         assert!(
             backend
