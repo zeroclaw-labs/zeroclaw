@@ -9,8 +9,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub mod codec;
+mod index;
+pub mod lineage;
 pub mod payloads;
+mod provider_observation;
+pub mod rules;
 pub use codec::*;
+pub use provider_observation::order_provider_segments;
 use sha2::{Digest as ShaDigest, Sha256};
 use std::fmt;
 use uuid::Uuid;
