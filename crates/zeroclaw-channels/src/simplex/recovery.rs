@@ -174,7 +174,7 @@ mod tests {
             "personal".into(),
             SimplexConfig {
                 enabled: true,
-                websocket_url: format!("ws://{address}"),
+                websocket_url: format!("ws://{address}"), // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
                 bridge_command: Vec::new(),
                 ..Default::default()
             },

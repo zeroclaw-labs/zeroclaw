@@ -223,10 +223,13 @@ impl Notes {
         authorize: impl Fn() -> bool + Send,
     ) -> std::result::Result<(), (bool, anyhow::Error)> {
         if !valid_contact(contact) {
-            return Err((false, anyhow::anyhow!("simplex_invalid_voice_invitation")));
+            return Err((
+                false,
+                anyhow::Error::msg("simplex_invalid_voice_invitation"),
+            ));
         }
         if audio.is_empty() || audio.len() > MAX_AUDIO {
-            return Err((false, anyhow::anyhow!("simplex_voice_size_limit")));
+            return Err((false, anyhow::Error::msg("simplex_voice_size_limit")));
         }
         let mut artifact = Self::artifact(Direction::Send, contact.to_owned(), None, None)
             .map_err(|error| (false, error))?;
@@ -256,10 +259,10 @@ impl Notes {
         {
             let mut notes = state.lock();
             if notes.receiving.len() + notes.sending.len() >= MAX_ARTIFACTS {
-                return Err((false, anyhow::anyhow!("simplex_voice_transfer_limit")));
+                return Err((false, anyhow::Error::msg("simplex_voice_transfer_limit")));
             }
             if !authorize() {
-                return Err((false, anyhow::anyhow!("simplex_voice_not_authorized")));
+                return Err((false, anyhow::Error::msg("simplex_voice_not_authorized")));
             }
             notes.sending.insert(path.clone(), artifact);
         }
@@ -274,7 +277,7 @@ impl Notes {
             .flatten()
             .find_map(|item| positive_json_u64(&item["chatItem"]["file"]["fileId"]));
         if response["type"] != "newChatItems" || file_id.is_none() {
-            return Err((true, anyhow::anyhow!("simplex_voice_upload_ack_missing")));
+            return Err((true, anyhow::Error::msg("simplex_voice_upload_ack_missing")));
         }
         if let Some(artifact) = state.lock().sending.get_mut(&path) {
             artifact.file_id = file_id;

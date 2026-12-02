@@ -430,9 +430,9 @@ pub(crate) fn encode_voice_note(
         channels: channels as u8,
         bitrate: AAC_BITRATE_BPS,
     })
-    .map_err(|error| anyhow::anyhow!("simplex_voice_aac_config: {error}"))?
+    .map_err(|error| anyhow::Error::msg(format!("simplex_voice_aac_config: {error}")))?
     .encode_all(&pcm)
-    .map_err(|error| anyhow::anyhow!("simplex_voice_aac_encode: {error}"))?;
+    .map_err(|error| anyhow::Error::msg(format!("simplex_voice_aac_encode: {error}")))?;
 
     let (m4a, encoded_frames) = mux_finalized_m4a(&adts, sample_rate, channels)?;
     ensure!(
@@ -523,7 +523,7 @@ fn decode_part(
             FormatOptions::default(),
             MetadataOptions::default(),
         )
-        .map_err(|error| anyhow::anyhow!("simplex_voice_audio_unsupported: {error}"))?;
+        .map_err(|error| anyhow::Error::msg(format!("simplex_voice_audio_unsupported: {error}")))?;
 
     let track = reader
         .default_track(TrackType::Audio)
@@ -539,20 +539,20 @@ fn decode_part(
     let mut decoder = context
         .codecs
         .make_audio_decoder(&codec_params, &Default::default())
-        .map_err(|error| anyhow::anyhow!("simplex_voice_audio_unsupported: {error}"))?;
+        .map_err(|error| anyhow::Error::msg(format!("simplex_voice_audio_unsupported: {error}")))?;
 
     let mut stream_spec = None;
     let mut frames = 0u64;
     while let Some(packet) = reader
         .next_packet()
-        .map_err(|error| anyhow::anyhow!("simplex_voice_audio_demux: {error}"))?
+        .map_err(|error| anyhow::Error::msg(format!("simplex_voice_audio_demux: {error}")))?
     {
         if packet.track_id != track_id {
             continue;
         }
         let decoded = decoder
             .decode(&packet)
-            .map_err(|error| anyhow::anyhow!("simplex_voice_audio_decode: {error}"))?;
+            .map_err(|error| anyhow::Error::msg(format!("simplex_voice_audio_decode: {error}")))?;
         let rate = decoded.spec().rate();
         let channel_count = decoded.spec().channels().count();
         let channel_count =
@@ -758,7 +758,7 @@ fn mux_finalized_m4a(adts: &[u8], sample_rate: u32, channels: u16) -> Result<(Ve
         .audio(AudioCodec::Aac(AacProfile::Lc), sample_rate, channels)
         .with_fast_start(true)
         .build()
-        .map_err(|error| anyhow::anyhow!("simplex_voice_m4a_open: {error}"))?;
+        .map_err(|error| anyhow::Error::msg(format!("simplex_voice_m4a_open: {error}")))?;
 
     let mut offset = 0usize;
     let mut frame_index = 0u64;
@@ -776,7 +776,7 @@ fn mux_finalized_m4a(adts: &[u8], sample_rate: u32, channels: u16) -> Result<(Ve
             (frame_index * u64::from(AAC_FRAME_SAMPLES)) as f64 / f64::from(sample_rate);
         muxer
             .write_audio(pts_seconds, frame)
-            .map_err(|error| anyhow::anyhow!("simplex_voice_m4a_write: {error}"))?;
+            .map_err(|error| anyhow::Error::msg(format!("simplex_voice_m4a_write: {error}")))?;
         frame_index += 1;
         offset = end;
     }
@@ -787,7 +787,7 @@ fn mux_finalized_m4a(adts: &[u8], sample_rate: u32, channels: u16) -> Result<(Ve
 
     let stats = muxer
         .finish_in_place_with_stats()
-        .map_err(|error| anyhow::anyhow!("simplex_voice_m4a_finalize: {error}"))?;
+        .map_err(|error| anyhow::Error::msg(format!("simplex_voice_m4a_finalize: {error}")))?;
     ensure!(
         stats.audio_frames == frame_index,
         "simplex_voice_m4a_finalize"

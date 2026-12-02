@@ -86,16 +86,16 @@ impl Cli {
         )
         .await
         .context("simplex_cli_connect_timeout")?
-        .map_err(|_| anyhow::anyhow!("simplex_cli_connect_failed"))?;
+        .map_err(|_| anyhow::Error::msg("simplex_cli_connect_failed"))?;
         Ok(Self(socket))
     }
 
     pub(super) async fn next_event(&mut self) -> Result<Value> {
         while let Some(message) = self.0.next().await {
-            match message.map_err(|_| anyhow::anyhow!("simplex_cli_read_failed"))? {
+            match message.map_err(|_| anyhow::Error::msg("simplex_cli_read_failed"))? {
                 Message::Text(text) => {
                     let frame: Value = serde_json::from_str(&text)
-                        .map_err(|_| anyhow::anyhow!("simplex_cli_invalid_json"))?;
+                        .map_err(|_| anyhow::Error::msg("simplex_cli_invalid_json"))?;
                     if frame["corrId"].is_null() {
                         return frame
                             .get("resp")
@@ -107,7 +107,7 @@ impl Cli {
                     .0
                     .flush()
                     .await
-                    .map_err(|_| anyhow::anyhow!("simplex_cli_send_failed"))?,
+                    .map_err(|_| anyhow::Error::msg("simplex_cli_send_failed"))?,
                 Message::Close(_) => break,
                 Message::Binary(_) => anyhow::bail!("simplex_cli_unexpected_binary"),
                 _ => {}
@@ -129,12 +129,12 @@ impl Cli {
             self.0
                 .send(Message::Text(frame.into()))
                 .await
-                .map_err(|_| anyhow::anyhow!("simplex_cli_send_failed"))?;
+                .map_err(|_| anyhow::Error::msg("simplex_cli_send_failed"))?;
             while let Some(message) = self.0.next().await {
-                match message.map_err(|_| anyhow::anyhow!("simplex_cli_read_failed"))? {
+                match message.map_err(|_| anyhow::Error::msg("simplex_cli_read_failed"))? {
                     Message::Text(text) => {
                         let response: Value = serde_json::from_str(&text)
-                            .map_err(|_| anyhow::anyhow!("simplex_cli_invalid_json"))?;
+                            .map_err(|_| anyhow::Error::msg("simplex_cli_invalid_json"))?;
                         if response["corrId"].as_str() != Some(id.as_str()) {
                             continue;
                         }
@@ -152,7 +152,7 @@ impl Cli {
                         .0
                         .flush()
                         .await
-                        .map_err(|_| anyhow::anyhow!("simplex_cli_send_failed"))?,
+                        .map_err(|_| anyhow::Error::msg("simplex_cli_send_failed"))?,
                     Message::Close(_) => break,
                     Message::Binary(_) => anyhow::bail!("simplex_cli_unexpected_binary"),
                     _ => {}
@@ -201,7 +201,7 @@ mod tests {
         });
         let settings = zeroclaw_config::simplex::SimplexConfig {
             enabled: true,
-            websocket_url: format!("ws://{address}"),
+            websocket_url: format!("ws://{address}"), // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
             bridge_command: vec!["unused-fixture".into()],
             ..Default::default()
         };

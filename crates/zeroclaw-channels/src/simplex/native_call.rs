@@ -88,6 +88,11 @@ pub(super) async fn invitation(
     frame: Value,
     tx: mpsc::Sender<ChannelMessage>,
 ) -> Result<()> {
+    ::zeroclaw_log::record!(
+        INFO,
+        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+        "SimpleX call invitation received"
+    );
     let invitation = &frame["callInvitation"];
     let id = invitation["contact"]["contactId"]
         .as_u64()
@@ -152,10 +157,12 @@ pub(super) async fn invitation(
     let cancel = channel.inner.cancel.lock().clone();
     let mut playback = Playback::default();
     let end = async {
-        let streaming = channel
-            .start_recognition(&call.contact, &call.id, &tx)
-            .await?;
-        let relay = relay::Relay::allocate("turn.simplex.im", 443, username, password).await?;
+        // Recognition and relay setup are independent prerequisites. Open
+        // them together to shorten the time before we can answer the phone.
+        let (streaming, relay) = tokio::try_join!(
+            channel.start_recognition(&call.contact, &call.id, &tx),
+            relay::Relay::allocate("turn.simplex.im", 443, username, password),
+        )?;
         let (peer, offer, ice) = peer::Peer::offer(relay.addr(), relay.base(), key)?;
         ensure!(
             channel.allowed(&call.contact, true),
@@ -175,6 +182,11 @@ pub(super) async fn invitation(
             })
         ))
         .await?;
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+            "SimpleX call offer acknowledged"
+        );
         media(
             &channel,
             &call,
@@ -214,6 +226,14 @@ pub(super) async fn invitation(
         &tx,
     );
     let reported = tokio::time::timeout(Duration::from_secs(4), report).await;
+    if let Err(error) = &result {
+        ::zeroclaw_log::record!(
+            WARN,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                .with_attrs(json!({"error": error.to_string()})),
+            "SimpleX native call ended with an error"
+        );
+    }
     result?;
     reported.context("simplex_call_cleanup_timeout")??;
     notified.context("simplex_call_end_timeout")??;
@@ -305,6 +325,12 @@ async fn media(
                 peer::Action::Packet(to, data) => relay.send(to, &data).await?,
                 peer::Action::Connected => {
                     connected = true;
+                    ::zeroclaw_log::record!(
+                        INFO,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
+                        "SimpleX call media connected"
+                    );
+
                     let channel = channel.clone();
                     let contact = call.contact.clone();
                     status.spawn(async move {
@@ -397,7 +423,7 @@ async fn media(
                             (revision, text, pcm, reply)
                         });
                     }
-                    _ => { let _ = reply.send(Err(anyhow::anyhow!("simplex_stale_call_audio"))); }
+                    _ => { let _ = reply.send(Err(anyhow::Error::msg("simplex_stale_call_audio"))); }
                 }
             }
             Some(joined) = decoding.join_next(), if !decoding.is_empty() => {

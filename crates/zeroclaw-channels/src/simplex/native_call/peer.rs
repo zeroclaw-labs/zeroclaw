@@ -26,7 +26,7 @@ pub(super) struct Peer {
     cipher: CallCipher,
     encoder: OpusEncoder,
     decoder: OpusDecoder,
-    started: Instant,
+    next_audio_timestamp: u64,
 }
 
 pub(super) enum Action {
@@ -85,7 +85,7 @@ impl Peer {
                 encoder: OpusEncoder::new(SAMPLE_RATE as i32, 1, Application::Voip)
                     .map_err(anyhow::Error::msg)?,
                 decoder: OpusDecoder::new(16_000, 1).map_err(anyhow::Error::msg)?,
-                started,
+                next_audio_timestamp: 0,
             },
             offer,
             ice,
@@ -164,14 +164,16 @@ impl Peer {
             .map_err(anyhow::Error::msg)?;
         let encrypted = self.cipher.encrypt_frame(FrameKind::Audio, &packet[..n])?;
         let now = Instant::now();
-        let timestamp =
-            now.duration_since(self.started).as_micros() as u64 * SAMPLE_RATE / 1_000_000;
+        // Each packet represents exactly FRAME samples, even if the async
+        // sender wakes early or late. Wall time is only the send-time anchor.
+        let timestamp = self.next_audio_timestamp;
         writer.write(
             pt,
             now,
             MediaTime::new(timestamp, Frequency::FORTY_EIGHT_KHZ),
             encrypted,
         )?;
+        self.next_audio_timestamp += FRAME as u64;
         Ok(())
     }
 

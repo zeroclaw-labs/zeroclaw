@@ -1871,6 +1871,8 @@ channel-simplex-cmd-model-label = Model
 channel-simplex-cmd-models-label = Providers
 channel-simplex-cmd-config-label = Config
 
+channel-simplex-voice-transcript-context = [Transcribed SimpleX voice note. Speech recognition may mishear words. Ask for clarification if an unclear detail affects your answer.]
+channel-simplex-call-transcript-context = [Transcribed SimpleX call audio. Speech recognition may mishear words. Ask for clarification if an unclear detail affects your answer.]
 channel-simplex-voice-note-failed = I couldn’t process that voice note. Please try again, or send your message as text.
 
 channel-simplex-voice-reply-failed = I couldn’t send the voice reply. The text response is available above.

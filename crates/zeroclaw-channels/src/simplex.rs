@@ -2634,7 +2634,7 @@ mod tests {
         let settings = config.channels.simplex.get_mut("personal").unwrap();
         settings.calls_enabled = false;
         settings.bridge_command.clear();
-        settings.websocket_url = format!("ws://{}", socket.local_addr().unwrap());
+        settings.websocket_url = format!("ws://{}", socket.local_addr().unwrap()); // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
         live.publish(live.next_revision().unwrap(), config).unwrap();
         let cancel = CancellationToken::new();
         channel.set_cancel_token(cancel.clone());
@@ -2726,7 +2726,7 @@ mod tests {
         let settings = config.channels.simplex.get_mut("personal").unwrap();
         settings.calls_enabled = false;
         settings.bridge_command.clear();
-        settings.websocket_url = format!("ws://{}", socket.local_addr().unwrap());
+        settings.websocket_url = format!("ws://{}", socket.local_addr().unwrap()); // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
         live.publish(live.next_revision().unwrap(), config).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             let server = zeroclaw_spawn::spawn!(async move {

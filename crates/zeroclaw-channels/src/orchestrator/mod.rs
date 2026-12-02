@@ -1827,11 +1827,16 @@ fn message_debounce_key(
     history_key: String,
     msg: &zeroclaw_api::channel::ChannelMessage,
 ) -> String {
-    match msg.conversation_scope {
+    let key = match msg.conversation_scope {
         zeroclaw_api::channel::ChannelConversationScope::Sender => history_key,
         zeroclaw_api::channel::ChannelConversationScope::ReplyTarget => {
             sanitize_session_key(&format!("{history_key}_{}", msg.sender))
         }
+    };
+    // The debounce bucket retains the first message's metadata.
+    match simplex_audio_source(msg) {
+        Some(source) => format!("{source}:{key}"),
+        None => key,
     }
 }
 
@@ -2543,11 +2548,25 @@ fn attributed_channel_user_turn(
     content.to_string()
 }
 
+fn simplex_audio_source(msg: &zeroclaw_api::channel::ChannelMessage) -> Option<&'static str> {
+    if msg.channel != "simplex" || !msg.voice_origin || msg.passive_context {
+        return None;
+    }
+    Some(if msg.interruption_scope_id.is_some() {
+        "channel-simplex-call-transcript-context"
+    } else {
+        "channel-simplex-voice-transcript-context"
+    })
+}
+
 fn timestamped_channel_user_history_content(
     msg: &zeroclaw_api::channel::ChannelMessage,
     label: &str,
 ) -> String {
-    let timestamped_content = timestamp_channel_user_content(&msg.content);
+    let content = simplex_audio_source(msg)
+        .map(|source| format!("{}\n{}", channel_runtime_cli_string(source), msg.content));
+    let timestamped_content =
+        timestamp_channel_user_content(content.as_deref().unwrap_or(&msg.content));
     attributed_channel_user_turn(msg, label, &timestamped_content)
 }
 
@@ -41246,6 +41265,30 @@ api_key = "other-key"
             message_debounce_key(conversation_history_key(&msg), &msg),
             conversation_history_key(&msg)
         );
+    }
+
+    #[test]
+    fn simplex_transcript_origin_reaches_agent_history_without_mixing_debounce_buckets() {
+        let mut msg = ChannelMessage {
+            channel: "simplex".into(),
+            content: "A spoken phrase".into(),
+            ..Default::default()
+        };
+        let render = |msg: &ChannelMessage| timestamped_channel_user_history_content(msg, "");
+        let key = |msg: &ChannelMessage| message_debounce_key("session".into(), msg);
+        assert!(!render(&msg).contains("Transcribed SimpleX"));
+        let text_key = key(&msg);
+        msg.voice_origin = true;
+        assert!(render(&msg).contains("Transcribed SimpleX voice note"));
+        let note_key = key(&msg);
+        assert_ne!(text_key, note_key);
+        msg.interruption_scope_id = Some("call".into());
+        let rendered = render(&msg);
+        assert!(rendered.contains("Transcribed SimpleX call audio"));
+        assert!(rendered.contains("A spoken phrase"));
+        assert_ne!(note_key, key(&msg));
+        msg.passive_context = true;
+        assert!(!render(&msg).contains("Transcribed SimpleX"));
     }
 
     #[test]

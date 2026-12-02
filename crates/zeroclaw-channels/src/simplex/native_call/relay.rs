@@ -88,7 +88,14 @@ impl Relay {
         let (packet_tx, packet_rx) = mpsc::channel(MAX_PENDING_PACKETS);
         let base = wire.base;
         tokio::spawn(async move {
-            let _ = wire.run(command_rx, packet_tx, pending).await;
+            if let Err(error) = wire.run(command_rx, packet_tx, pending).await {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                        .with_attrs(serde_json::json!({"error": error.to_string()})),
+                    "SimpleX relay worker stopped"
+                );
+            }
         });
         Ok(Self {
             commands,
@@ -120,10 +127,10 @@ impl Relay {
         }) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
-                return Err(anyhow::anyhow!("simplex_relay_send_queue_full"));
+                return Err(anyhow::Error::msg("simplex_relay_send_queue_full"));
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Err(anyhow::anyhow!("simplex_relay_worker_closed"));
+                return Err(anyhow::Error::msg("simplex_relay_worker_closed"));
             }
         }
         timeout(SEND_COMMAND_TIMEOUT, result)
@@ -201,7 +208,7 @@ impl Transport {
                     });
                 }
                 Ok(Err(error)) => last_error = Some(error),
-                Err(_) => return Err(anyhow::anyhow!("simplex_relay_tcp_connect_timeout")),
+                Err(_) => return Err(anyhow::Error::msg("simplex_relay_tcp_connect_timeout")),
             }
 
             ensure!(
@@ -212,7 +219,7 @@ impl Transport {
 
         match last_error {
             Some(error) => Err(error).context("simplex_relay_tcp_connect_failed"),
-            None => Err(anyhow::anyhow!("simplex_relay_resolve_empty")),
+            None => Err(anyhow::Error::msg("simplex_relay_resolve_empty")),
         }
     }
 
@@ -270,7 +277,7 @@ impl Transport {
             }
             Err(error) => {
                 let _ = command.response.send(Err(error));
-                Err(anyhow::anyhow!("simplex_relay_worker_stopped"))
+                Err(anyhow::Error::msg("simplex_relay_worker_stopped"))
             }
         }
     }
@@ -337,7 +344,7 @@ impl Transport {
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => return Ok(()),
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Err(anyhow::anyhow!("simplex_relay_receive_closed"));
+                    return Err(anyhow::Error::msg("simplex_relay_receive_closed"));
                 }
             }
         }
@@ -356,10 +363,12 @@ impl Transport {
                         return Ok((addr, pending));
                     }
                     TurnEvent::AllocationCreated(TransportType::Tcp, _) => {
-                        return Err(anyhow::anyhow!("simplex_relay_tcp_allocation_unsupported"));
+                        return Err(anyhow::Error::msg(
+                            "simplex_relay_tcp_allocation_unsupported",
+                        ));
                     }
                     TurnEvent::AllocationCreateFailed(_) => {
-                        return Err(anyhow::anyhow!("simplex_relay_allocation_rejected"));
+                        return Err(anyhow::Error::msg("simplex_relay_allocation_rejected"));
                     }
                     _ => {}
                 }
@@ -386,10 +395,12 @@ impl Transport {
         let wait = match self.client.poll(self.now()) {
             TurnPollRet::WaitUntil(until) => until.duration_since(self.now()),
             TurnPollRet::Closed => {
-                return Err(anyhow::anyhow!("simplex_relay_connection_closed"));
+                return Err(anyhow::Error::msg("simplex_relay_connection_closed"));
             }
             TurnPollRet::AllocateTcpSocket { .. } | TurnPollRet::TcpClose { .. } => {
-                return Err(anyhow::anyhow!("simplex_relay_tcp_allocation_unsupported"));
+                return Err(anyhow::Error::msg(
+                    "simplex_relay_tcp_allocation_unsupported",
+                ));
             }
         };
         self.flush_transmits().await?;
@@ -421,7 +432,7 @@ impl Transport {
             TurnRecvRet::Handled => Ok(()),
             TurnRecvRet::PeerData(data) => queue_packet(pending, data),
             TurnRecvRet::PeerIcmp { .. } => Ok(()),
-            TurnRecvRet::Ignored(_) => Err(anyhow::anyhow!("simplex_relay_packet_ignored")),
+            TurnRecvRet::Ignored(_) => Err(anyhow::Error::msg("simplex_relay_packet_ignored")),
         }
     }
 
@@ -481,16 +492,16 @@ impl Transport {
                     created = true;
                 }
                 TurnEvent::PermissionCreateFailed(TransportType::Udp, ip) if ip == peer.ip() => {
-                    return Err(anyhow::anyhow!("simplex_relay_permission_rejected"));
+                    return Err(anyhow::Error::msg("simplex_relay_permission_rejected"));
                 }
                 TurnEvent::ChannelCreated(TransportType::Udp, addr) if addr == peer => {
                     created = true;
                 }
                 TurnEvent::ChannelCreateFailed(TransportType::Udp, addr) if addr == peer => {
-                    return Err(anyhow::anyhow!("simplex_relay_channel_rejected"));
+                    return Err(anyhow::Error::msg("simplex_relay_channel_rejected"));
                 }
                 TurnEvent::AllocationCreateFailed(_) => {
-                    return Err(anyhow::anyhow!("simplex_relay_allocation_rejected"));
+                    return Err(anyhow::Error::msg("simplex_relay_allocation_rejected"));
                 }
                 _ => {}
             }
@@ -501,7 +512,7 @@ impl Transport {
     fn ensure_alive(&mut self) -> Result<()> {
         while let Some(event) = self.client.poll_event() {
             if matches!(event, TurnEvent::AllocationCreateFailed(_)) {
-                return Err(anyhow::anyhow!("simplex_relay_allocation_rejected"));
+                return Err(anyhow::Error::msg("simplex_relay_allocation_rejected"));
             }
         }
         Ok(())
@@ -530,7 +541,7 @@ impl Transport {
         }
         let now = self.now();
         if self.client.poll_transmit(now).is_some() {
-            Err(anyhow::anyhow!("simplex_relay_transmit_burst_limit"))
+            Err(anyhow::Error::msg("simplex_relay_transmit_burst_limit"))
         } else {
             Ok(())
         }
