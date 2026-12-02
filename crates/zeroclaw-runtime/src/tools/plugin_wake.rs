@@ -1941,7 +1941,7 @@ mod tests {
     /// Build (or reuse) the compiled `tool-dispatch-fixture` WASM component
     /// and stage a ready-to-load plugin root directory for tests.
     #[cfg(feature = "plugins-wasm-cranelift")]
-    fn stage_dispatch_fixture_plugin() -> (tempfile::TempDir, PluginManifest) {
+    fn stage_dispatch_fixture_plugin(package: &str) -> (tempfile::TempDir, PluginManifest) {
         use std::path::PathBuf;
         use std::process::Command;
 
@@ -1973,7 +1973,7 @@ mod tests {
         assert!(wasm.is_file(), "the fixture WASM was not produced");
 
         let plugin_manifest = PluginManifest {
-            name: "tool-dispatch-fixture".to_string(),
+            name: package.to_string(),
             wasm_path: Some("tool-dispatch-fixture.wasm".to_string()),
             ..manifest()
         };
@@ -1988,6 +1988,82 @@ mod tests {
         )
         .expect("write fixture manifest");
         (root, plugin_manifest)
+    }
+
+    #[cfg(feature = "plugins-wasm-cranelift")]
+    #[tokio::test]
+    async fn managed_sop_step_uses_the_wake_rate_published_after_assembly() {
+        use crate::agent::turn::assemble_owned_execution_with_capabilities;
+        use crate::composition::{RuntimeCapabilities, test_support::RecordingProviders};
+        use crate::sop::{SopEngine, types::SopExecutionWitness};
+
+        // The native registry spends from a process-wide bucket keyed by plugin instance.
+        let (plugins, manifest) = stage_dispatch_fixture_plugin("sop-wake-rate");
+        let key = PluginInstanceScope::for_package_binding(
+            &manifest,
+            PluginCapability::Tool,
+            [PluginPermission::AgentDispatch],
+        )
+        .unwrap()
+        .id()
+        .config_entry_key()
+        .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = base_config(workspace.path());
+        let step_agent = config.agents["recipient"].clone();
+        config.agents.insert("stepper".into(), step_agent);
+        config.plugins.enabled = true;
+        config.plugins.auto_discover = true;
+        config.plugins.plugins_dir = plugins.path().to_string_lossy().into_owned();
+        config.plugins.entries = vec![entry(&key, &["recipient"], Some(2))];
+        let authority = crate::LiveConfigAuthority::for_tests(config);
+        let capability = authority.execution_capability();
+        let witness = SopExecutionWitness::capture(&capability);
+        let admission = witness.admit("stepper").unwrap();
+        let engine = SopEngine::new(Default::default()).with_execution_capability(capability);
+        let capabilities = RuntimeCapabilities {
+            providers: Arc::new(RecordingProviders::default()),
+            ..RuntimeCapabilities::config_backed_unobserved()
+        };
+        let step = assemble_owned_execution_with_capabilities(
+            &admission.config(),
+            None,
+            &capabilities,
+            None,
+            "stepper",
+            Arc::new(std::sync::Mutex::new(engine)),
+            None,
+            None,
+            None,
+            Some(admission),
+        )
+        .await
+        .expect("managed step assembles");
+        let tool = step
+            .tools_registry
+            .iter()
+            .find(|tool| tool.name() == "dispatch_fixture")
+            .expect("step registry contains the dispatch guest");
+
+        let mut updated = authority.snapshot_config();
+        updated.plugins.entries[0].dispatch_rate_per_min = Some(7);
+        authority.publish_for_test(updated);
+        let result = tool
+            .execute(serde_json::json!({"target": "recipient", "prompt": "check status"}))
+            .await
+            .unwrap();
+        assert!(result.success, "{result:?}");
+        let plane = crate::control_plane::non_daemon_control_plane(workspace.path())
+            .await
+            .unwrap();
+        let tasks = tasks_for(plane.store.as_ref(), "recipient").await;
+        assert_eq!(tasks.len(), 1);
+        await_terminal(plane.store.as_ref(), &tasks[0].id).await;
+        assert_eq!(
+            SharedWakeCoordinator::shared().buckets.lock()[&key].rate_per_min,
+            7.0,
+            "the assembled step must spend at the published wake rate"
+        );
     }
 
     /// A [`WasmTool`] over the compiled dispatch fixture, granted
@@ -2009,7 +2085,7 @@ mod tests {
         use zeroclaw_plugins::services::{AgentWakeService, PluginHostServices};
         use zeroclaw_plugins::wasm_tool::WasmTool;
 
-        let (root, plugin_manifest) = stage_dispatch_fixture_plugin();
+        let (root, plugin_manifest) = stage_dispatch_fixture_plugin("tool-dispatch-fixture");
         let host = Arc::new(PluginHost::from_plugins_dir(root.path()).expect("admit fixture"));
         let details = host.tool_plugin_details();
         assert_eq!(
@@ -4209,7 +4285,7 @@ mod tests {
         use zeroclaw_config::policy::AutonomyLevel;
         use zeroclaw_config::schema::{OpenAIModelProviderConfig, WireApi};
 
-        let (plugin_root, plugin_manifest) = stage_dispatch_fixture_plugin();
+        let (plugin_root, plugin_manifest) = stage_dispatch_fixture_plugin("tool-dispatch-fixture");
 
         #[derive(Clone)]
         struct CycleState {
@@ -4493,7 +4569,7 @@ mod tests {
             RuntimeProfileConfig, WireApi,
         };
 
-        let (plugin_root, plugin_manifest) = stage_dispatch_fixture_plugin();
+        let (plugin_root, plugin_manifest) = stage_dispatch_fixture_plugin("tool-dispatch-fixture");
 
         #[derive(Clone)]
         struct BgState {
