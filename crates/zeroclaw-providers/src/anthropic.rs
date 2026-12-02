@@ -7,7 +7,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 #[cfg(test)]
 use base64::Engine as _;
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 pub use zeroclaw_api::model_provider::ModelRefusalError as AnthropicRefusalError;
@@ -4033,16 +4033,13 @@ impl AnthropicModelProvider {
             let credential =
                 Self::resolve_profile_credential(&auth_service, &transport.alias).await;
             match credential {
-                Ok(credential) => Self::stream_prepared(prepared, credential, transport),
-                Err(error) => stream::once(async move {
-                    Err(StreamError::ModelProvider(super::format_error_chain(
-                        error.as_ref(),
-                    )))
-                })
-                .boxed(),
+                Ok(credential) => Ok(Self::stream_prepared(prepared, credential, transport)),
+                Err(error) => Err(StreamError::ModelProvider(super::format_error_chain(
+                    error.as_ref(),
+                ))),
             }
         })
-        .flatten()
+        .try_flatten()
         .boxed()
     }
 }

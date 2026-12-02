@@ -120,7 +120,7 @@ fn discard_until_newline<R: std::io::BufRead>(reader: &mut R) -> std::io::Result
 /// discarding the alias before it reaches the typed provider factory.
 #[cfg(not(feature = "agent-runtime"))]
 async fn build_foundation_agent_provider(
-    config: &Config,
+    config: Config,
     agent_alias: &str,
 ) -> Result<(Box<dyn zeroclaw_providers::ModelProvider>, String)> {
     let (model_provider_ref, resolved_entry) = config
@@ -137,7 +137,6 @@ async fn build_foundation_agent_provider(
         .unwrap_or("default")
         .to_string();
     // Alias-aware factories may synchronously exchange refresh tokens.
-    let config = config.clone();
     let model_provider = tokio::task::spawn_blocking(move || {
         zeroclaw_providers::create_model_provider_from_ref(&config, &model_provider_ref)
     })
@@ -10178,7 +10177,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                 }
 
                 let (model_provider, model_name) =
-                    build_foundation_agent_provider(&config, &agent_alias).await?;
+                    Box::pin(build_foundation_agent_provider(config, &agent_alias)).await?;
                 match message {
                     Some(msg) => {
                         let response =
@@ -16919,7 +16918,7 @@ mod tests {
             },
         );
 
-        let (provider, model) = build_foundation_agent_provider(&config, "worker")
+        let (provider, model) = Box::pin(build_foundation_agent_provider(config, "worker"))
             .await
             .expect("kernel CLI construction must retain the configured alias");
 
@@ -16936,7 +16935,7 @@ mod tests {
     async fn foundation_agent_provider_without_a_configured_entry_keeps_the_bare_openai_fallback() {
         let config = Config::default();
 
-        let (provider, model) = build_foundation_agent_provider(&config, "worker")
+        let (provider, model) = Box::pin(build_foundation_agent_provider(config, "worker"))
             .await
             .expect("the historical bare OpenAI fallback must remain constructible");
 
@@ -16996,7 +16995,7 @@ mod tests {
                 .expect(1)
                 .mount_as_scoped(&server)
                 .await;
-            match build_foundation_agent_provider(&config, "worker").await {
+            match Box::pin(build_foundation_agent_provider(config.clone(), "worker")).await {
                 Ok((provider, model)) => {
                     assert_eq!(status, 200);
                     assert_eq!(model, "qwen-fixture");
