@@ -67,6 +67,10 @@ struct Inner {
     /// process-randomized hash so eviction churn never penalizes unrelated
     /// zero-failure clients.
     evicted: HashMap<u64, Vec<Instant>>,
+    /// A retained failure history can become a hard cooldown even when no
+    /// exact slot is free. Each such cooldown consumes the slot released from
+    /// `evicted` and is keyed by the full client identity until it expires.
+    retained_lockouts: HashMap<String, Instant>,
     last_sweep: Instant,
     // Allocated only if every exact slot is locked. Each bank counts failures
     // by a separate part of the process-randomized key hash. An unseen client
@@ -85,6 +89,7 @@ impl AuthRateLimiter {
                 attempts: HashMap::new(),
                 lockouts: HashMap::new(),
                 evicted: HashMap::new(),
+                retained_lockouts: HashMap::new(),
                 last_sweep: Instant::now(),
                 overflow: None,
             }),
@@ -123,8 +128,8 @@ impl AuthRateLimiter {
         Self::maybe_sweep(&mut inner, now);
 
         // Check active lockout first.
-        if let Some(&locked_at) = inner.lockouts.get(key) {
-            let elapsed = now.duration_since(locked_at).as_secs();
+        if let Some(locked_at) = inner.locked_at(key) {
+            let elapsed = now.saturating_duration_since(locked_at).as_secs();
             if elapsed < LOCKOUT_SECS {
                 return Err(RateLimitError {
                     retry_after_secs: LOCKOUT_SECS - elapsed,
@@ -132,6 +137,7 @@ impl AuthRateLimiter {
             }
             // Lockout expired — remove it and let the attempt through.
             inner.lockouts.remove(key);
+            inner.retained_lockouts.remove(key);
             inner.attempts.remove(key);
         }
 
@@ -171,32 +177,15 @@ impl AuthRateLimiter {
         };
 
         if exact_count + evicted_count >= MAX_ATTEMPTS as usize {
-            inner.evicted.remove(&fp);
-            // If promoting an evicted-only key into `lockouts` would exceed
-            // `max_tracked_keys`, free a non-locked-out slot from `attempts` first.
-            if !inner.attempts.contains_key(key)
-                && !inner.lockouts.contains_key(key)
-                && Self::tracked_key_count(&inner) >= self.max_tracked_keys
-            {
-                Self::force_sweep(&mut inner, now);
-                if Self::tracked_key_count(&inner) >= self.max_tracked_keys
-                    && let Some(evict_key) = inner
-                        .attempts
-                        .iter()
-                        .filter(|(k, _)| !inner.lockouts.contains_key(*k))
-                        .min_by_key(|(_, ts)| ts.last().copied())
-                        .map(|(k, _)| k.clone())
-                    && let Some(evicted_ts) = inner.attempts.remove(&evict_key)
-                {
-                    inner.retain_evicted_failures(&evict_key, evicted_ts, now);
-                }
-            }
-            if inner.attempts.contains_key(key)
-                || inner.lockouts.contains_key(key)
-                || Self::tracked_key_count(&inner) < self.max_tracked_keys
-            {
+            if exact_count > 0 || Self::tracked_key_count(&inner) < self.max_tracked_keys {
                 inner.lockouts.insert(key.to_owned(), now);
+            } else {
+                // This threshold includes an evicted history, so it already
+                // owns one slot in the retention budget. Transfer that slot
+                // under the mutex before retiring its failure history.
+                inner.retained_lockouts.insert(key.to_owned(), now);
             }
+            inner.evicted.remove(&fp);
             return Err(RateLimitError {
                 retry_after_secs: LOCKOUT_SECS,
             });
@@ -247,6 +236,13 @@ impl AuthRateLimiter {
 
         let mut inner = self.inner.lock();
         Self::maybe_sweep(&mut inner, now);
+        if let Some(&started) = inner.retained_lockouts.get(key) {
+            if now.saturating_duration_since(started) < Duration::from_secs(LOCKOUT_SECS) {
+                return;
+            }
+            inner.retained_lockouts.remove(key);
+        }
+
         if !inner.attempts.contains_key(key)
             && !inner.lockouts.contains_key(key)
             && Self::tracked_key_count(&inner) >= self.max_tracked_keys
@@ -309,8 +305,8 @@ impl AuthRateLimiter {
 
         let now = Instant::now();
         let inner = self.inner.lock();
-        if let Some(&locked_at) = inner.lockouts.get(key) {
-            return now.duration_since(locked_at).as_secs() < LOCKOUT_SECS;
+        if let Some(locked_at) = inner.locked_at(key) {
+            return now.saturating_duration_since(locked_at).as_secs() < LOCKOUT_SECS;
         }
         false
     }
@@ -338,16 +334,34 @@ impl AuthRateLimiter {
             !timestamps.is_empty()
         });
 
-        inner.evicted.retain(|_, timestamps| {
-            timestamps.retain(|t| now.saturating_duration_since(*t) < window_dur);
-            !timestamps.is_empty()
-        });
+        inner.prune_retained(now);
     }
 }
 
 impl Inner {
     fn key_fingerprint(&self, key: &str) -> u64 {
         self.attempts.hasher().hash_one(key)
+    }
+
+    fn locked_at(&self, key: &str) -> Option<Instant> {
+        self.lockouts
+            .get(key)
+            .or_else(|| self.retained_lockouts.get(key))
+            .copied()
+    }
+
+    fn retained_count(&self) -> usize {
+        self.evicted.len() + self.retained_lockouts.len()
+    }
+
+    fn prune_retained(&mut self, now: Instant) {
+        self.retained_lockouts.retain(|_, started| {
+            now.saturating_duration_since(*started) < Duration::from_secs(LOCKOUT_SECS)
+        });
+        self.evicted.retain(|_, times| {
+            times.retain(|t| now.saturating_duration_since(*t) < Duration::from_secs(WINDOW_SECS));
+            !times.is_empty()
+        });
     }
 
     fn retain_evicted_failures(&mut self, key: &str, timestamps: Vec<Instant>, now: Instant) {
@@ -360,22 +374,20 @@ impl Inner {
             return;
         }
         let fp = self.key_fingerprint(key);
-        if !self.evicted.contains_key(&fp) && self.evicted.len() >= EVICTED_HISTORY_MAX_KEYS {
+        if !self.evicted.contains_key(&fp) && self.retained_count() >= EVICTED_HISTORY_MAX_KEYS {
             // Sweep expired entries first; if still at cap, evict the entry with
             // the fewest/oldest failures so multi-failure clients stay prioritized.
-            self.evicted.retain(|_, ts| {
-                ts.retain(|t| now.saturating_duration_since(*t) < window_dur);
-                !ts.is_empty()
-            });
-            if self.evicted.len() >= EVICTED_HISTORY_MAX_KEYS
-                && let Some(&drop_fp) = self
+            self.prune_retained(now);
+            if self.retained_count() >= EVICTED_HISTORY_MAX_KEYS {
+                let Some((&drop_fp, failures)) = self
                     .evicted
                     .iter()
                     .min_by_key(|(_, ts)| (ts.len(), ts.last().copied()))
-                    .map(|(k, _)| k)
-            {
-                let drop_len = self.evicted.get(&drop_fp).map_or(0, Vec::len);
-                if active.len() < drop_len {
+                else {
+                    // Only active cooldowns remain. Keep their promised expiries.
+                    return;
+                };
+                if active.len() < failures.len() {
                     return;
                 }
                 self.evicted.remove(&drop_fp);
@@ -549,6 +561,79 @@ mod tests {
         assert!(limiter.check_rate_limit_at("second", after_window).is_ok());
         assert!(limiter.check_rate_limit_at("first", after_window).is_err());
         assert_eq!(AuthRateLimiter::tracked_key_count(&limiter.inner.lock()), 1);
+    }
+
+    #[test]
+    fn retained_cooldown_lasts_until_advertised_expiry_at_capacity() {
+        let limiter = AuthRateLimiter::with_max_keys(1);
+        let now = Instant::now();
+        {
+            let mut inner = limiter.inner.lock();
+            inner.lockouts.insert("occupied".into(), now);
+            inner.retain_evicted_failures("retained", vec![now; MAX_ATTEMPTS as usize], now);
+        }
+
+        let promised = limiter
+            .check_rate_limit_at("retained", now)
+            .unwrap_err()
+            .retry_after_secs;
+        assert_eq!(promised, LOCKOUT_SECS);
+        assert!(limiter.is_locked_out("retained"));
+        assert_eq!(limiter.inner.lock().retained_count(), 1);
+        assert!(
+            limiter
+                .check_paired_bearer("retained", || panic!(
+                    "hard cooldown must precede verification"
+                ))
+                .is_err()
+        );
+        limiter.record_attempt_at("retained", now);
+        let later = now + Duration::from_secs(WINDOW_SECS + 1);
+        AuthRateLimiter::force_sweep(&mut limiter.inner.lock(), later);
+        assert_eq!(
+            limiter
+                .check_rate_limit_at("retained", later)
+                .unwrap_err()
+                .retry_after_secs,
+            promised - WINDOW_SECS - 1
+        );
+        assert!(limiter.check_rate_limit_at("fresh", later).is_ok());
+        assert!(limiter.check_rate_limit_at("occupied", later).is_err());
+        assert_eq!(
+            limiter
+                .check_rate_limit_at("retained", now + Duration::from_secs(promised - 1))
+                .unwrap_err()
+                .retry_after_secs,
+            1
+        );
+        assert_eq!(AuthRateLimiter::tracked_key_count(&limiter.inner.lock()), 1);
+        assert!(
+            limiter
+                .check_rate_limit_at("retained", now + Duration::from_secs(promised))
+                .is_ok()
+        );
+        assert_eq!(limiter.inner.lock().retained_count(), 0);
+    }
+
+    #[test]
+    fn retention_budget_protects_cooldowns_and_reclaims_expired_slots() {
+        let limiter = AuthRateLimiter::with_max_keys(1);
+        let now = Instant::now();
+        let mut inner = limiter.inner.lock();
+        for i in 0..EVICTED_HISTORY_MAX_KEYS {
+            inner.retained_lockouts.insert(i.to_string(), now);
+        }
+        inner.retain_evicted_failures("fresh", vec![now], now);
+        assert!(inner.evicted.is_empty());
+        assert_eq!(inner.retained_count(), EVICTED_HISTORY_MAX_KEYS);
+
+        let expiry = now + Duration::from_secs(LOCKOUT_SECS);
+        inner.retain_evicted_failures("fresh", vec![expiry], expiry);
+        assert!(inner.retained_lockouts.is_empty());
+        assert_eq!(
+            inner.evicted.get(&inner.key_fingerprint("fresh")),
+            Some(&vec![expiry])
+        );
     }
 
     #[test]
