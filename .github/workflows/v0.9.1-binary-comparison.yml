@@ -37,7 +37,7 @@ jobs:
           for side in prev next; do
             src="$RUNNER_TEMP/$side"
             mkdir -p "$src/web/dist"
-            touch "$src/web/dist/.gitkeep"
+            git -C "$src" status --short
             test -z "$(git -C "$src" status --porcelain)"
             scripts/ci/binary_size_report.sh measure --repo-root "$src" \
               --profile "$PROFILE" --target-dir "$RUNNER_TEMP/build-$side" \
