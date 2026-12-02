@@ -141,7 +141,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `glob_search` | List files matching a glob pattern within the workspace, or under an allowed root with an absolute pattern |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
-| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), or Firecrawl |
+| `web_search_tool` | Web search. Provider is configurable: DuckDuckGo (default, no key), Brave, Tavily, SearXNG, Jina, Bocha, AnySearch, Serply, Parallel (no key required), Keenable (no key required; optional key lifts rate limits), Firecrawl, or SearchApi |
 | `web_fetch` | Fetch a page and return clean plain text |
 | `browser` | Headless-browser automation. Opt-in: requires `[browser] automation_enabled = true`. See [Browser automation](./browser.md) |
 | `memory_recall` | Search long-term memory for relevant facts, preferences, or context |
@@ -197,6 +197,26 @@ fallback is configured separately under `[web_fetch.firecrawl]` and uses its own
 key. Selecting this provider
 sends search queries to a third-party service. It does not change the default
 provider and is not used as an automatic fallback.
+
+### SearchApi provider
+
+[SearchApi](https://www.searchapi.io/docs) is an explicit, opt-in backend for
+`web_search_tool` that returns Google web results as structured JSON:
+
+```toml
+[web_search]
+search_provider = "searchapi"
+searchapi_api_key = "..."
+```
+
+Search queries and the configured result limit (`num`, at most 10) are sent to
+`https://www.searchapi.io/api/v1/search` with `engine=google`. ZeroClaw sends
+the key only as a Bearer authorization header. Each result is the title, link,
+and snippet of an organic Google result; some links are Google redirect URLs
+(`google.com/goto?url=...`) and are returned as SearchApi reports them. A query
+Google has no results for is reported as no results, not as an error. Selecting
+this provider sends search queries to a third-party service. It does not change
+the default provider and is not used as an automatic fallback.
 
 Additional first-party built-ins, included in full but not in minimal:
 
