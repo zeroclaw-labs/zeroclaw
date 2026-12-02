@@ -1044,7 +1044,10 @@ async fn admitted_plugin_tls_slots(
         use zeroclaw_plugins::{host::PluginHost, instance::PluginInstanceId};
 
         static DISCOVERY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-        let permit = DISCOVERY.try_acquire().ok()?;
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(2), DISCOVERY.acquire())
+            .await
+            .ok()?
+            .ok()?;
         let directory = config.plugins.resolved_plugins_dir();
         let mode = PluginHost::resolve_signature_mode(&config.plugins.security.signature_mode);
         let keys = config.plugins.security.trusted_publisher_keys.clone();
@@ -1341,7 +1344,7 @@ async fn mutate_plugin_tls_credential_inner(
         INFO,
         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(
             serde_json::json!({
-                "actor": "operator",
+                "actor": crate::principal_gate::request_principal_id(principal),
                 "consumer": mutation.instance,
                 "credential": mutation.property,
                 "operation": operation,
@@ -6621,6 +6624,80 @@ mod tests {
         // is_secret marker must be present so the dashboard can render it as locked.
         assert_eq!(obj.get("is_secret"), Some(&serde_json::Value::Bool(true)));
         assert_eq!(obj.get("populated"), Some(&serde_json::Value::Bool(true)));
+    }
+
+    #[tokio::test]
+    async fn openrouter_balance_settings_are_editable_without_reading_the_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = temp_config(&tmp);
+        config.providers.models.openrouter.insert(
+            "primary".into(),
+            zeroclaw_config::schema::OpenRouterModelProviderConfig {
+                management_api_key: Some("test-management-credential".into()),
+                ..Default::default()
+            },
+        );
+        let state = test_state(config);
+        let (status, json) = response_json(
+            handle_list(
+                State(state.clone()),
+                Query(ListQuery {
+                    prefix: Some("providers.models.openrouter.primary".into()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let entries = json["entries"].as_array().unwrap();
+        let key = entries
+            .iter()
+            .find(|e| e["path"] == "providers.models.openrouter.primary.management_api_key")
+            .unwrap();
+        assert_eq!(key["is_secret"], true);
+        assert_eq!(key["populated"], true);
+        assert_eq!(key["tab"], "Connection");
+        assert!(key.get("value").is_none());
+        assert!(!json.to_string().contains("test-management-credential"));
+        let toggle = entries
+            .iter()
+            .find(|e| e["path"] == "providers.models.openrouter.primary.credit_balance_enabled")
+            .unwrap();
+        assert_eq!(toggle["kind"], "bool");
+        assert_eq!(toggle["value"], "false");
+        assert_eq!(toggle["tab"], "Connection");
+
+        for enabled in [true, false] {
+            let (status, _) = response_json(
+                handle_patch(
+                    State(state.clone()),
+                    None,
+                    HeaderMap::new(),
+                    Json(serde_json::json!([{
+                        "op": "replace",
+                        "path": "providers.models.openrouter.primary.credit_balance_enabled",
+                        "value": enabled
+                    }])),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let saved = std::fs::read_to_string(tmp.path().join("config.toml")).unwrap();
+            let saved: toml::Value = toml::from_str(&saved).unwrap();
+            let provider = &saved["providers"]["models"]["openrouter"]["primary"];
+            assert_eq!(provider["credit_balance_enabled"].as_bool(), Some(enabled));
+            assert_ne!(
+                provider["management_api_key"].as_str(),
+                Some("test-management-credential")
+            );
+            assert_eq!(
+                state.config.read().providers.models.openrouter["primary"]
+                    .management_api_key
+                    .as_deref(),
+                Some("test-management-credential")
+            );
+        }
     }
 
     #[test]

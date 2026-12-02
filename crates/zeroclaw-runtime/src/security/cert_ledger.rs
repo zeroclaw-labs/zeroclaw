@@ -32,12 +32,16 @@
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::path::Path;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::audit::{AuditEvent, AuditEventType, AuditLogger};
 use super::auth_provider::enrollment::ClientAuthentication;
-use super::auth_provider::refresh_grant::{GrantBinding, SealedRefreshGrant};
+use super::auth_provider::refresh_grant::{
+    GrantBinding, RefreshBegin, SealedRefreshGrant, StoredRefreshGrant,
+};
 
 /// The `issued_certs.status` value for a row that is committed but whose
 /// issuance has not been recorded as complete in the audit trail.
@@ -68,17 +72,27 @@ const PENDING_RECONCILE_GRACE_SECS: i64 = 60;
 ///   ([`CertLedger::mark_delivered`]).
 /// * 3 - the `refresh_grants` table: one sealed IdP refresh token per provider
 ///   alias and device ([`CertLedger::record_issued_with_refresh_grant`]).
-const SCHEMA_VERSION: i64 = 3;
+/// * 4 - refresh-attempt state on that table: a grant identity and version for
+///   compare-and-set, the in-flight marker, and the uncertain flag.
+const SCHEMA_VERSION: i64 = 4;
 
-/// The `refresh_grants` table (schema v3). A grant belongs to a device, not to
-/// one certificate: `device_id` survives renewal, and a grant ends when the
-/// device's certificate is revoked or lapses unrenewed.
+/// Column definitions for `refresh_grants` at [`SCHEMA_VERSION`].
 ///
-/// `refresh_token` holds only `SecretStore` ciphertext (`enc2:`); the sealing
-/// refuses to produce plaintext. `principal` is the canonical principal id,
-/// which already encodes the issuer and `sub`.
-const REFRESH_GRANTS_SCHEMA: &str = "
-     CREATE TABLE IF NOT EXISTS refresh_grants (
+/// A grant belongs to a device, not to one certificate: `device_id` survives
+/// renewal, and a grant ends when the device's certificate is revoked or
+/// lapses unrenewed. `refresh_token` holds only `SecretStore` ciphertext
+/// (`enc2:`); sealing refuses to produce plaintext. `principal` is the
+/// canonical principal id, which already encodes the issuer and `sub`.
+///
+/// `grant_id` identifies this grant instance. A replacement after deletion
+/// gets a new id, so a refresh that started against the deleted grant cannot
+/// commit onto the replacement by matching a restarted version number.
+/// `version` is bumped when an attempt begins and again when it commits.
+/// Deletion removes the row, which invalidates every in-flight version.
+/// `in_flight` is written before the refresh request is sent, so a restarted
+/// daemon can tell that the outcome may be unknown. `uncertain` records that
+/// unknown outcome; the next attempt is the one retry.
+const REFRESH_GRANTS_COLUMNS: &str = "
          alias         TEXT NOT NULL,
          device_id     TEXT NOT NULL,
          issuer        TEXT NOT NULL,
@@ -88,10 +102,23 @@ const REFRESH_GRANTS_SCHEMA: &str = "
                            CHECK(client_auth IN ('client_secret_basic','client_secret_post')),
          refresh_token TEXT NOT NULL,
          created_at    INTEGER NOT NULL,
+         grant_id      TEXT NOT NULL UNIQUE,
+         version       INTEGER NOT NULL DEFAULT 1 CHECK(version > 0),
+         in_flight     INTEGER NOT NULL DEFAULT 0 CHECK(in_flight IN (0, 1)),
+         uncertain     INTEGER NOT NULL DEFAULT 0 CHECK(uncertain IN (0, 1)),
          PRIMARY KEY (alias, device_id)
-     );
-     CREATE INDEX IF NOT EXISTS idx_refresh_grants_device ON refresh_grants(device_id);
 ";
+
+/// The `refresh_grants` table (schema v4), including its device index.
+fn refresh_grants_schema() -> String {
+    format!(
+        "CREATE TABLE IF NOT EXISTS refresh_grants ({REFRESH_GRANTS_COLUMNS});
+         CREATE INDEX IF NOT EXISTS idx_refresh_grants_device ON refresh_grants(device_id);"
+    )
+}
+
+/// Staging name for the v3 → v4 rebuild of `refresh_grants`.
+const REFRESH_GRANTS_MIGRATION_TABLE: &str = "refresh_grants_v4";
 
 /// The `issued_certs` column definitions at [`SCHEMA_VERSION`].
 ///
@@ -323,12 +350,36 @@ pub struct CertLedger {
     /// Where revocations are materialized for the WSS verifier to read
     /// (`<data_dir>/tls/revoked`). `None` for an in-memory ledger.
     revoked_path: Option<std::path::PathBuf>,
+    refresh_ownership: RefreshOwnership,
     #[cfg(test)]
     pub(crate) hooks: LedgerTestHooks,
 }
 
+// The file lock (not a persisted process ID or a timeout) is the authority
+// for whether another refresher can still be live. Use an atomic for in-memory
+// ledgers, which cannot be opened through a second connection.
+enum RefreshOwnership {
+    File(PathBuf),
+    InMemory(Arc<AtomicBool>),
+}
+
+pub(crate) struct RefreshOwner(RefreshOwnerGuard);
+
+enum RefreshOwnerGuard {
+    File { _file: File },
+    InMemory(Arc<AtomicBool>),
+}
+
+impl Drop for RefreshOwner {
+    fn drop(&mut self) {
+        if let RefreshOwnerGuard::InMemory(owned) = &self.0 {
+            owned.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// The revoked-fingerprint list the daemon's WSS mTLS verifier reads for
-/// connect-time revocation refusal (A5). The ledger materializes it on revoke.
+/// connect-time revocation refusal. The ledger materializes it on revoke.
 pub fn revoked_list_path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("tls").join("revoked")
 }
@@ -372,9 +423,16 @@ impl CertLedger {
         let db_path = tls_dir.join("ledger.db");
         let conn = Connection::open(&db_path)
             .with_context(|| format!("open cert ledger DB: {}", db_path.display()))?;
+        // Resolve aliases before deriving the lock path: opening through a
+        // symlink must not create a second owner for the same database.
+        let canonical_db = db_path
+            .canonicalize()
+            .with_context(|| format!("resolve cert ledger DB: {}", db_path.display()))?;
+        let refresh_ownership =
+            RefreshOwnership::File(canonical_db.with_extension("db.refresh.lock"));
         // Name the file: a migration or reconciliation error is only actionable
         // if the operator knows which ledger to look at.
-        Self::init(conn, audit, Some(revoked_path))
+        Self::init(conn, audit, Some(revoked_path), refresh_ownership)
             .with_context(|| format!("initialize cert ledger DB: {}", db_path.display()))
     }
 
@@ -384,13 +442,71 @@ impl CertLedger {
             Connection::open_in_memory().context("open in-memory cert ledger")?,
             audit,
             None,
+            RefreshOwnership::InMemory(Arc::default()),
         )
+    }
+
+    /// Reserve the sole refresher for this backing ledger. Ordinary ledger
+    /// handles can still open and revoke or replace grants while it is held.
+    pub(crate) fn claim_refresh_owner(&self) -> Result<RefreshOwner> {
+        let guard = match &self.refresh_ownership {
+            RefreshOwnership::File(path) => {
+                let mut options = OpenOptions::new();
+                options.read(true).write(true).create(true).truncate(false);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+                }
+                let file = options.open(path).with_context(|| {
+                    format!("open cert ledger refresh lock: {}", path.display())
+                })?;
+                match file.try_lock() {
+                    Ok(()) => {
+                        let locked = file
+                            .metadata()
+                            .context("inspect cert ledger refresh lock")?;
+                        anyhow::ensure!(locked.is_file(), "cert ledger refresh lock is not a file");
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt as _;
+                            let current = std::fs::symlink_metadata(path)
+                                .context("confirm cert ledger refresh lock")?;
+                            anyhow::ensure!(
+                                locked.dev() == current.dev() && locked.ino() == current.ino(),
+                                "cert ledger refresh lock was replaced during acquisition"
+                            );
+                        }
+                        RefreshOwnerGuard::File { _file: file }
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        bail!("cert ledger already has a refresh owner")
+                    }
+                    Err(TryLockError::Error(error)) => {
+                        return Err(error).with_context(|| {
+                            format!("lock cert ledger refresh owner: {}", path.display())
+                        });
+                    }
+                }
+            }
+            RefreshOwnership::InMemory(owned) => {
+                if owned
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    bail!("cert ledger already has a refresh owner");
+                }
+                RefreshOwnerGuard::InMemory(Arc::clone(owned))
+            }
+        };
+        Ok(RefreshOwner(guard))
     }
 
     fn init(
         mut conn: Connection,
         audit: Option<Arc<AuditLogger>>,
         revoked_path: Option<std::path::PathBuf>,
+        refresh_ownership: RefreshOwnership,
     ) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -406,6 +522,7 @@ impl CertLedger {
             conn: Mutex::new(conn),
             audit,
             revoked_path,
+            refresh_ownership,
             #[cfg(test)]
             hooks: LedgerTestHooks::default(),
         };
@@ -455,6 +572,10 @@ impl CertLedger {
     /// backfill would mark its undelivered certificates delivered. A v0 or v1
     /// ledger gets the table in the same transaction as its rebuild.
     ///
+    /// v4 adds attempt state to `refresh_grants` and nothing else. A v3 ledger
+    /// rebuilds that table alone, copying every sealed token and assigning a
+    /// fresh grant identity. It must not reach the `issued_certs` rebuild.
+    ///
     /// **Backfill rule: a row that exists at migration time gets
     /// `delivered_at = issued_at`.** Those rows predate delivery tracking, so
     /// the ledger has no evidence either way - and the two possible defaults are
@@ -493,34 +614,56 @@ impl CertLedger {
         if existing == 0 {
             // Fresh ledger: create at the current schema and stamp it, so this
             // path never looks like a pre-versioned table on the next open.
+            let grants = refresh_grants_schema();
             conn.execute_batch(&format!(
                 "CREATE TABLE IF NOT EXISTS issued_certs ({ISSUED_CERTS_COLUMNS});
                  {ISSUED_CERTS_INDEXES}
-                 {REFRESH_GRANTS_SCHEMA}
+                 {grants}
                  PRAGMA user_version = {SCHEMA_VERSION};"
             ))
             .context("create cert-ledger schema")?;
             return Ok(());
         }
 
-        if version == 2 {
-            // `issued_certs` is already current; v3 only adds the grant table.
-            // This must not reach the rebuild below, whose `delivered_at`
-            // backfill would mark every undelivered v2 certificate delivered.
+        if version == 2 || version == 3 {
+            // `issued_certs` is already current. v3 only adds the grant table;
+            // v4 only rebuilds that table to add attempt state. Neither may
+            // reach the rebuild below, whose `delivered_at` backfill would
+            // mark every undelivered certificate delivered.
             let tx = conn
                 .transaction()
                 .context("begin cert-ledger schema migration")?;
-            tx.execute_batch(&format!(
-                "{REFRESH_GRANTS_SCHEMA}
-                 PRAGMA user_version = {SCHEMA_VERSION};"
-            ))
-            .context("add the cert-ledger refresh_grants table")?;
+            if version == 2 {
+                let grants = refresh_grants_schema();
+                tx.execute_batch(&format!(
+                    "{grants}
+                     PRAGMA user_version = {SCHEMA_VERSION};"
+                ))
+                .context("add the cert-ledger refresh_grants table")?;
+            } else {
+                tx.execute_batch(&format!(
+                    "CREATE TABLE {REFRESH_GRANTS_MIGRATION_TABLE} ({REFRESH_GRANTS_COLUMNS});
+                     INSERT INTO {REFRESH_GRANTS_MIGRATION_TABLE}
+                         (alias, device_id, issuer, client_id, principal, client_auth,
+                          refresh_token, created_at, grant_id, version, in_flight, uncertain)
+                     SELECT alias, device_id, issuer, client_id, principal, client_auth,
+                            refresh_token, created_at, lower(hex(randomblob(16))), 1, 0, 0
+                     FROM refresh_grants;
+                     DROP TABLE refresh_grants;
+                     ALTER TABLE {REFRESH_GRANTS_MIGRATION_TABLE} RENAME TO refresh_grants;
+                     CREATE INDEX IF NOT EXISTS idx_refresh_grants_device
+                         ON refresh_grants(device_id);
+                     PRAGMA user_version = {SCHEMA_VERSION};"
+                ))
+                .context("add refresh-grant attempt state")?;
+            }
             return tx.commit().context("commit cert-ledger schema migration");
         }
 
         let tx = conn
             .transaction()
             .context("begin cert-ledger schema migration")?;
+        let grants = refresh_grants_schema();
         tx.execute_batch(&format!(
             "CREATE TABLE {MIGRATION_TABLE} ({ISSUED_CERTS_COLUMNS});
              INSERT INTO {MIGRATION_TABLE} ({ISSUED_CERTS_COLUMN_LIST}, delivered_at)
@@ -528,7 +671,7 @@ impl CertLedger {
              DROP TABLE issued_certs;
              ALTER TABLE {MIGRATION_TABLE} RENAME TO issued_certs;
              {ISSUED_CERTS_INDEXES}
-             {REFRESH_GRANTS_SCHEMA}
+             {grants}
              PRAGMA user_version = {SCHEMA_VERSION};"
         ))
         .with_context(|| {
@@ -1508,6 +1651,20 @@ impl CertLedger {
         alias: &str,
         device_id: &str,
     ) -> Result<Option<SealedRefreshGrant>> {
+        Ok(self
+            .load_refresh_grant(alias, device_id)?
+            .map(StoredRefreshGrant::into_sealed))
+    }
+
+    /// The grant and the version a refresh compares against.
+    ///
+    /// Lapse is decided here, as in [`CertLedger::refresh_grant`]: a device
+    /// with no live certificate loses the grant in this transaction.
+    pub(crate) fn load_refresh_grant(
+        &self,
+        alias: &str,
+        device_id: &str,
+    ) -> Result<Option<StoredRefreshGrant>> {
         let mut conn = self.conn.lock();
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -1524,7 +1681,8 @@ impl CertLedger {
         }
         let grant = tx
             .query_row(
-                "SELECT alias, issuer, client_id, principal, client_auth, refresh_token
+                "SELECT alias, issuer, client_id, principal, client_auth, refresh_token,
+                        grant_id, version, in_flight, uncertain
                      FROM refresh_grants WHERE alias = ?1 AND device_id = ?2",
                 params![alias, device_id],
                 |row| {
@@ -1535,6 +1693,10 @@ impl CertLedger {
                         row.get::<_, String>(3)?,
                         row.get::<_, String>(4)?,
                         row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, i64>(8)?,
+                        row.get::<_, i64>(9)?,
                     ))
                 },
             )
@@ -1543,20 +1705,242 @@ impl CertLedger {
         tx.commit().context("commit refresh-grant read")?;
         grant
             .map(
-                |(alias, issuer, client_id, principal, client_auth, sealed)| {
-                    Ok(SealedRefreshGrant::from_stored(
-                        GrantBinding {
-                            alias,
-                            issuer,
-                            client_id,
-                            principal: zeroclaw_api::principal::PrincipalId(principal),
-                        },
-                        client_auth_from_db(&client_auth)?,
-                        sealed,
+                |(
+                    alias,
+                    issuer,
+                    client_id,
+                    principal,
+                    client_auth,
+                    sealed,
+                    grant_id,
+                    version,
+                    in_flight,
+                    uncertain,
+                )| {
+                    Ok(StoredRefreshGrant::from_row(
+                        SealedRefreshGrant::from_stored(
+                            GrantBinding {
+                                alias,
+                                issuer,
+                                client_id,
+                                principal: zeroclaw_api::principal::PrincipalId(principal),
+                            },
+                            client_auth_from_db(&client_auth)?,
+                            sealed,
+                        ),
+                        grant_id,
+                        version,
+                        in_flight != 0,
+                        uncertain != 0,
                     ))
                 },
             )
             .transpose()
+    }
+
+    /// Claim the grant for one refresh attempt, bumping its version.
+    ///
+    /// Returns the version the attempt must commit against, or `None` when
+    /// the grant was deleted or another attempt already moved it. The
+    /// in-flight marker is set in the same update, before the caller sends
+    /// the request.
+    pub(crate) fn begin_refresh_attempt(
+        &self,
+        alias: &str,
+        device_id: &str,
+        grant_id: &str,
+        version: i64,
+        kind: RefreshBegin,
+    ) -> Result<Option<i64>> {
+        let sql = match kind {
+            RefreshBegin::Fresh => {
+                "UPDATE refresh_grants
+                 SET in_flight = 1, version = version + 1
+                 WHERE alias = ?1 AND device_id = ?2 AND grant_id = ?3 AND version = ?4
+                   AND in_flight = 0 AND uncertain = 0"
+            }
+            RefreshBegin::Retry => {
+                "UPDATE refresh_grants
+                 SET in_flight = 1, version = version + 1
+                 WHERE alias = ?1 AND device_id = ?2 AND grant_id = ?3 AND version = ?4
+                   AND in_flight = 0 AND uncertain = 1"
+            }
+            RefreshBegin::Takeover => {
+                "UPDATE refresh_grants
+                 SET in_flight = 1, uncertain = 1, version = version + 1
+                 WHERE alias = ?1 AND device_id = ?2 AND grant_id = ?3 AND version = ?4
+                   AND in_flight = 1 AND uncertain = 0"
+            }
+        };
+        self.cas_version(
+            sql,
+            alias,
+            device_id,
+            grant_id,
+            version,
+            version.saturating_add(1),
+        )
+    }
+
+    /// The request never left this process. Clears the marker and leaves
+    /// `uncertain` as it was. `false` means the grant is no longer at this
+    /// version.
+    pub(crate) fn clear_refresh_in_flight(
+        &self,
+        alias: &str,
+        device_id: &str,
+        grant_id: &str,
+        version: i64,
+    ) -> Result<bool> {
+        self.cas_matches(
+            "UPDATE refresh_grants SET in_flight = 0
+             WHERE alias = ?1 AND device_id = ?2 AND grant_id = ?3 AND version = ?4
+               AND in_flight = 1",
+            alias,
+            device_id,
+            grant_id,
+            version,
+        )
+    }
+
+    /// Record that a sent refresh had no usable answer. The next attempt is
+    /// the one retry. `false` means the grant is no longer at this version.
+    pub(crate) fn mark_refresh_uncertain(
+        &self,
+        alias: &str,
+        device_id: &str,
+        grant_id: &str,
+        version: i64,
+    ) -> Result<bool> {
+        self.cas_matches(
+            "UPDATE refresh_grants SET uncertain = 1, in_flight = 0
+             WHERE alias = ?1 AND device_id = ?2 AND grant_id = ?3 AND version = ?4",
+            alias,
+            device_id,
+            grant_id,
+            version,
+        )
+    }
+
+    /// Store the refresh token this attempt will keep, and clear the attempt,
+    /// only if the grant is still at `version`.
+    ///
+    /// Returns the version after the commit. A rotated token must already be
+    /// sealed; this writes that ciphertext before the caller releases the
+    /// access token. `None` means deletion won.
+    pub(crate) fn commit_refresh_attempt(
+        &self,
+        alias: &str,
+        device_id: &str,
+        grant_id: &str,
+        version: i64,
+        sealed_refresh_token: &str,
+    ) -> Result<Option<i64>> {
+        let changed = self
+            .conn
+            .lock()
+            .execute(
+                "UPDATE refresh_grants
+                 SET refresh_token = ?5, version = version + 1, in_flight = 0, uncertain = 0
+                 WHERE alias = ?1 AND device_id = ?2 AND grant_id = ?3 AND version = ?4",
+                params![alias, device_id, grant_id, version, sealed_refresh_token],
+            )
+            .context("commit refresh grant")?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(Some(version.saturating_add(1)))
+    }
+
+    /// Delete the grant only if it is still the attempt that `version` names.
+    ///
+    /// A sign-out that already deleted it, or a replacement grant, is left
+    /// alone. Returns whether this call deleted the row.
+    pub(crate) fn delete_refresh_grant_at(
+        &self,
+        alias: &str,
+        device_id: &str,
+        grant_id: &str,
+        version: i64,
+    ) -> Result<bool> {
+        self.cas_matches(
+            "DELETE FROM refresh_grants
+             WHERE alias = ?1 AND device_id = ?2 AND grant_id = ?3 AND version = ?4",
+            alias,
+            device_id,
+            grant_id,
+            version,
+        )
+    }
+
+    fn cas_version(
+        &self,
+        sql: &str,
+        alias: &str,
+        device_id: &str,
+        grant_id: &str,
+        version: i64,
+        next: i64,
+    ) -> Result<Option<i64>> {
+        let changed = self
+            .conn
+            .lock()
+            .execute(sql, params![alias, device_id, grant_id, version])
+            .context("compare-and-set refresh grant")?;
+        Ok((changed > 0).then_some(next))
+    }
+
+    /// Test fixture: set the durable attempt flags without going through a refresh.
+    #[cfg(test)]
+    pub(crate) fn testing_set_refresh_attempt_flags(
+        &self,
+        alias: &str,
+        device_id: &str,
+        in_flight: bool,
+        uncertain: bool,
+    ) -> Result<()> {
+        let changed = self
+            .conn
+            .lock()
+            .execute(
+                "UPDATE refresh_grants SET in_flight = ?3, uncertain = ?4
+                 WHERE alias = ?1 AND device_id = ?2",
+                params![alias, device_id, i64::from(in_flight), i64::from(uncertain)],
+            )
+            .context("set refresh attempt flags")?;
+        if changed == 0 {
+            bail!("no refresh grant to mark in flight");
+        }
+        Ok(())
+    }
+
+    /// Test fixture: expire a certificate so the next grant read treats it as lapsed.
+    #[cfg(test)]
+    pub(crate) fn testing_expire_certificate(&self, fingerprint: &str) -> Result<()> {
+        self.conn
+            .lock()
+            .execute(
+                "UPDATE issued_certs SET not_after = ?2 WHERE fingerprint = ?1",
+                params![fingerprint, now_unix() - 60],
+            )
+            .context("expire certificate")?;
+        Ok(())
+    }
+
+    fn cas_matches(
+        &self,
+        sql: &str,
+        alias: &str,
+        device_id: &str,
+        grant_id: &str,
+        version: i64,
+    ) -> Result<bool> {
+        let changed = self
+            .conn
+            .lock()
+            .execute(sql, params![alias, device_id, grant_id, version])
+            .context("compare-and-set refresh grant")?;
+        Ok(changed > 0)
     }
 
     /// Delete the refresh grant `device_id` holds for `alias`, as sign-out
@@ -1654,8 +2038,9 @@ impl CertLedger {
         let binding = grant.binding();
         conn.execute(
             "INSERT INTO refresh_grants
-                 (alias, device_id, issuer, client_id, principal, client_auth, refresh_token, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (alias, device_id, issuer, client_id, principal, client_auth, refresh_token,
+                  created_at, grant_id, version, in_flight, uncertain)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, 0, 0)",
             params![
                 binding.alias,
                 device_id,
@@ -1665,6 +2050,7 @@ impl CertLedger {
                 client_auth_to_db(grant.client_auth())?,
                 grant.sealed_refresh_token(),
                 now_unix(),
+                uuid::Uuid::new_v4().simple().to_string(),
             ],
         )
         .context("store the refresh grant")?;
@@ -2537,7 +2923,7 @@ mod tests {
     #[test]
     fn revoke_materializes_the_crl_file_for_the_wss_verifier() {
         // P1 contract: revoking in the ledger writes <data_dir>/tls/revoked so the
-        // WSS verifier refuses that cert on the next connect (A5).
+        // WSS verifier refuses that cert on the next connect.
         let dir = tempfile::tempdir().unwrap();
         let led = CertLedger::open(dir.path(), None).unwrap();
         led.record_issued(&entry("fpA", "dev1"), false).unwrap();
@@ -4304,6 +4690,149 @@ mod tests {
                 .lock()
                 .execute("UPDATE refresh_grants SET client_auth = 'none'", [])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_v3_ledger_gains_refresh_state_without_losing_the_grant_or_delivery() {
+        // v3 -> v4 adds the version, in-flight marker and uncertain flag. It
+        // must not rebuild issued_certs: that backfill would mark an
+        // undelivered certificate delivered.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tls")).unwrap();
+        {
+            let conn = Connection::open(dir.path().join("tls").join("ledger.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE issued_certs (
+                     fingerprint TEXT PRIMARY KEY,
+                     device_id   TEXT NOT NULL,
+                     token_hash  TEXT NOT NULL DEFAULT '',
+                     not_before  INTEGER NOT NULL,
+                     not_after   INTEGER NOT NULL,
+                     status      TEXT NOT NULL DEFAULT 'active',
+                     issued_at   INTEGER NOT NULL,
+                     actor       TEXT NOT NULL,
+                     delivered_at INTEGER
+                 );
+                 CREATE TABLE refresh_grants (
+                     alias         TEXT NOT NULL,
+                     device_id     TEXT NOT NULL,
+                     issuer        TEXT NOT NULL,
+                     client_id     TEXT NOT NULL,
+                     principal     TEXT NOT NULL,
+                     client_auth   TEXT NOT NULL,
+                     refresh_token TEXT NOT NULL,
+                     created_at    INTEGER NOT NULL,
+                     PRIMARY KEY (alias, device_id)
+                 );
+                 CREATE INDEX idx_refresh_grants_device ON refresh_grants(device_id);
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO issued_certs
+                     (fingerprint, device_id, token_hash, not_before, not_after, status, issued_at,
+                      actor, delivered_at)
+                 VALUES ('fpUndelivered', 'devU', '', 1, ?1, 'active', ?2, 'operator', NULL),
+                        ('fpLive', 'dev_a', '', 1, ?1, 'active', ?2, 'operator', ?2)",
+                params![now_unix() + 86_400, now_unix()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO refresh_grants
+                     (alias, device_id, issuer, client_id, principal, client_auth, refresh_token,
+                      created_at)
+                 VALUES ('corp', 'dev_a', 'https://idp.example', 'zerocode-cli', 'oidc:alice',
+                         'client_secret_post', 'enc2:sealed-token', 10)",
+                [],
+            )
+            .unwrap();
+        }
+        let led = CertLedger::open(dir.path(), None).unwrap();
+        assert_eq!(user_version(dir.path()), SCHEMA_VERSION);
+        let delivered: Option<i64> = led
+            .conn
+            .lock()
+            .query_row(
+                "SELECT delivered_at FROM issued_certs WHERE fingerprint = 'fpUndelivered'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(delivered, None, "migration must not backfill delivery");
+        let index_column: String = led
+            .conn
+            .lock()
+            .query_row("PRAGMA index_info(idx_refresh_grants_device)", [], |r| {
+                r.get(2)
+            })
+            .unwrap();
+        assert_eq!(index_column, "device_id");
+        let (token, grant_id, version, in_flight, uncertain): (String, String, i64, i64, i64) = led
+            .conn
+            .lock()
+            .query_row(
+                "SELECT refresh_token, grant_id, version, in_flight, uncertain
+                     FROM refresh_grants WHERE alias = 'corp' AND device_id = 'dev_a'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(token, "enc2:sealed-token");
+        assert!(
+            !grant_id.is_empty(),
+            "a migrated grant needs its own identity"
+        );
+        assert_eq!(version, 1);
+        assert_eq!(in_flight, 0);
+        assert_eq!(uncertain, 0);
+    }
+
+    #[test]
+    fn a_commit_cannot_land_on_a_grant_that_replaced_the_one_it_started_from() {
+        let keys = tempfile::tempdir().unwrap();
+        let store = SecretStore::new(keys.path(), true);
+        let led = CertLedger::open_in_memory(None).unwrap();
+        led.record_issued_with_refresh_grant(
+            &live_entry("fp1", "dev_a"),
+            &sealed(&store, "corp", "alice", "rt-old"),
+        )
+        .unwrap();
+        let started = led.load_refresh_grant("corp", "dev_a").unwrap().unwrap();
+        let attempt = led
+            .begin_refresh_attempt(
+                "corp",
+                "dev_a",
+                started.grant_id(),
+                started.version(),
+                RefreshBegin::Fresh,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(led.delete_refresh_grant("corp", "dev_a").unwrap());
+        CertLedger::insert_refresh_grant(
+            &led.conn.lock(),
+            "dev_a",
+            &sealed(&store, "corp", "alice", "rt-replacement"),
+        )
+        .unwrap();
+        assert!(
+            led.commit_refresh_attempt(
+                "corp",
+                "dev_a",
+                started.grant_id(),
+                attempt,
+                "enc2:rotated",
+            )
+            .unwrap()
+            .is_none(),
+            "deletion must win over a commit of the attempt it interrupted"
+        );
+        let replacement = led.load_refresh_grant("corp", "dev_a").unwrap().unwrap();
+        assert_ne!(replacement.grant_id(), started.grant_id());
+        assert_eq!(
+            replacement.sealed().unseal(&store).unwrap().as_str(),
+            "rt-replacement"
         );
     }
 
