@@ -478,6 +478,68 @@ def nix_comments(path: str, lines: list[str]) -> list[Comment]:
     return out
 
 
+# A `/` after one of these characters, or first in the file, opens a regex
+# literal. `<`, `>` and `}` are left out: in TSX, `</` closes a tag and
+# `{x} />` closes a self-closing one.
+TS_REGEX_PREFIX = set("(,=:[!&|?{;+-*%~^") | {""}
+
+
+def ts_comments(path: str, lines: list[str]) -> list[Comment]:
+    """TypeScript/TSX comments. Strings, template literals (with nested `${}`)
+    and regex literals are skipped. A quote string ends at its line break
+    (unless the line ends in `\\`), so an apostrophe in JSX text hides at most
+    the rest of its line."""
+    out: list[Comment] = []
+    block_id = 0
+    mode: Optional[str] = None  # "block", a quote character, or None for code
+    braces: list[int] = []  # unclosed `{` inside each open `${` of a template
+    prev = ""  # last code character, to tell a regex from division
+    for lineno, line in enumerate(lines, 1):
+        text = line.rstrip("\n")
+        i = 0
+        while i < len(text):
+            ch = text[i]
+            if mode == "block" or (mode is None and text.startswith("/*", i)):
+                start = i
+                if mode != "block":
+                    block_id, mode, i = block_id + 1, "block", i + 2
+                end = text.find("*/", i)
+                i = len(text) if end < 0 else end + 2
+                add(out, path, lines, lineno, text[start:i], "ts_block", block_id)
+                mode = "block" if end < 0 else None
+            elif mode is not None:  # inside a string or template literal
+                if mode == "`" and text.startswith("${", i):
+                    braces.append(0)
+                    mode, prev = None, "{"
+                elif ch == mode:
+                    mode, prev = None, ch
+                i += 2 if ch == "\\" or text.startswith("${", i) else 1
+            elif text.startswith("//", i):
+                add(out, path, lines, lineno, text[i:], "ts_line")
+                break
+            else:
+                if ch in "'\"`":
+                    mode = ch
+                elif ch == "/" and prev in TS_REGEX_PREFIX:
+                    i, in_class = i + 1, False
+                    while i < len(text) and (in_class or text[i] != "/"):
+                        in_class = (in_class or text[i] == "[") and text[i] != "]"
+                        i += 2 if text[i] == "\\" else 1
+                elif ch == "{" and braces:
+                    braces[-1] += 1
+                elif ch == "}" and braces:
+                    if braces[-1]:
+                        braces[-1] -= 1
+                    else:
+                        braces.pop()
+                        mode = "`"
+                prev = prev if ch.isspace() else ch
+                i += 1
+        if mode in ("'", '"') and not text.endswith("\\"):
+            mode = None
+    return out
+
+
 def extract(path: str) -> list[Comment]:
     with open(path, encoding="utf-8", errors="replace") as source:
         raw = source.read()
@@ -495,6 +557,8 @@ def extract(path: str) -> list[Comment]:
         return shell_comments(path, lines)
     if ext == ".nix":
         return nix_comments(path, lines)
+    if ext in (".ts", ".tsx"):
+        return ts_comments(path, lines)
     return []
 
 
