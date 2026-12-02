@@ -12,7 +12,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 // Re-export for external use (used by main.rs)
-#[allow(unused_imports)]
 pub use crate::auth::oauth_common::{PkceState, generate_pkce_state};
 
 pub const OPENAI_OAUTH_ISSUER: &str = "https://auth.openai.com";
@@ -541,7 +540,14 @@ pub fn parse_code_from_redirect(input: &str, expected_state: Option<&str>) -> Re
     }
 }
 
-fn decode_account_claims(token: &str) -> Option<serde_json::Value> {
+/// Strict variant of [`extract_account_id_from_jwt`]: only the explicit
+/// `chatgpt_account_id` claims, with none of the generic `sub`/`acct`
+/// fallbacks, so it can be compared against a stored account id.
+pub fn extract_chatgpt_account_id_from_jwt(token: &str) -> Option<String> {
+    explicit_chatgpt_account_id(&decode_jwt_claims(token)?)
+}
+
+fn decode_jwt_claims(token: &str) -> Option<serde_json::Value> {
     let payload = token.split('.').nth(1)?;
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
@@ -549,7 +555,7 @@ fn decode_account_claims(token: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&decoded).ok()
 }
 
-fn explicit_account_id(claims: &serde_json::Value) -> Option<String> {
+fn explicit_chatgpt_account_id(claims: &serde_json::Value) -> Option<String> {
     // Prefer the flat chatgpt_account_id claim when present.
     if let Some(value) = claims.get("chatgpt_account_id").and_then(|v| v.as_str())
         && !value.trim().is_empty()
@@ -559,13 +565,17 @@ fn explicit_account_id(claims: &serde_json::Value) -> Option<String> {
 
     // Real OpenAI OAuth tokens namespace custom claims under
     // https://api.openai.com/auth as a JSON object, not a flat dotted key.
-    if let Some(value) = claims
+    claims
         .get("https://api.openai.com/auth")
         .and_then(|auth| auth.get("chatgpt_account_id"))
         .and_then(|v| v.as_str())
-        && !value.trim().is_empty()
-    {
-        return Some(value.to_string());
+        .filter(|value| !value.trim().is_empty())
+        .map(ToString::to_string)
+}
+
+fn explicit_account_id(claims: &serde_json::Value) -> Option<String> {
+    if let Some(account) = explicit_chatgpt_account_id(claims) {
+        return Some(account);
     }
 
     for key in [
@@ -612,15 +622,15 @@ pub(super) fn account_id_for_tokens(
     id_token: Option<&str>,
     saved: Option<&str>,
 ) -> Option<String> {
-    let access = decode_account_claims(access_token);
-    let identity = id_token.and_then(decode_account_claims);
+    let access = decode_jwt_claims(access_token);
+    let identity = id_token.and_then(decode_jwt_claims);
     select_account_id(access.as_ref(), identity.as_ref(), saved)
 }
 
 /// Imported profiles may explicitly select a workspace. Older profiles could
 /// also store the access-token subject before examining the identity token.
 pub(crate) fn request_account_id(tokens: &TokenSet, saved: Option<&str>) -> Option<String> {
-    let access = decode_account_claims(&tokens.access_token);
+    let access = decode_jwt_claims(&tokens.access_token);
     let subject = access
         .as_ref()
         .and_then(|claims| claims.get("sub")?.as_str());
@@ -629,7 +639,7 @@ pub(crate) fn request_account_id(tokens: &TokenSet, saved: Option<&str>) -> Opti
     {
         return Some(account.to_owned());
     }
-    let identity = tokens.id_token.as_deref().and_then(decode_account_claims);
+    let identity = tokens.id_token.as_deref().and_then(decode_jwt_claims);
     select_account_id(access.as_ref(), identity.as_ref(), saved)
 }
 
