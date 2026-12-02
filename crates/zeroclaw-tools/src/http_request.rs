@@ -759,7 +759,7 @@ impl Tool for HttpRequestTool {
                 },
                 "credential": {
                     "type": "string",
-                    "description": "Operator-managed credential alias bound to this HTTPS origin. Supports Bearer tokens, X-API-Key, and HTTP Basic. Pass only the alias."
+                    "description": "Operator-managed credential alias bound to this HTTPS origin. Supports Bearer tokens, X-API-Key, Authorization: Token, and HTTP Basic. Pass only the alias."
                 },
                 "auth_secret": {
                     "type": "string",
