@@ -16,6 +16,9 @@ jobs:
       - name: Fetch the proposed merge without credentials
         run: |
           set -euo pipefail
+          test -f /usr/bin/sandbox-exec
+          test -x /usr/bin/sandbox-exec
+          echo "Native launcher present and executable on $(uname -m)"
           git init -q
           git -c credential.helper= fetch --no-tags --depth=2 https://github.com/zeroclaw-labs/zeroclaw.git refs/pull/12150/merge
           test "$(git rev-parse FETCH_HEAD)" = 845f98c60e92a72834331a0907c947cd2811abd6
