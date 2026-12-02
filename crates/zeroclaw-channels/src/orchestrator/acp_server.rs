@@ -196,6 +196,24 @@ struct Session {
     model: String,
     /// Session cwd / workspace jail root (absolute), used for embedded blob materialization.
     workspace_dir: String,
+    /// Whether the current consecutive ACP plan-write failure episode has
+    /// already emitted a `_zeroclaw/plan_persistence` notice for this session.
+    /// Reset once a durable plan write succeeds so a later failure notifies again.
+    plan_write_failure_notified: bool,
+}
+
+impl Session {
+    fn record_plan_write_result(&mut self, succeeded: bool) -> bool {
+        if succeeded {
+            self.plan_write_failure_notified = false;
+            false
+        } else if self.plan_write_failure_notified {
+            false
+        } else {
+            self.plan_write_failure_notified = true;
+            true
+        }
+    }
 }
 
 // ── ACP Server ───────────────────────────────────────────────────
@@ -1354,6 +1372,7 @@ impl AcpServer {
                         .and_then(|mp| mp.model.clone())
                         .unwrap_or_default(),
                     workspace_dir: workspace_dir.clone(),
+                    plan_write_failure_notified: false,
                 })),
             );
         }
@@ -1764,6 +1783,7 @@ impl AcpServer {
                         .and_then(|mp| mp.model.clone())
                         .unwrap_or_default(),
                     workspace_dir: workspace_dir.to_string_lossy().into_owned(),
+                    plan_write_failure_notified: false,
                 })),
             );
         }
@@ -2056,6 +2076,7 @@ impl AcpServer {
                         .and_then(|mp| mp.model.clone())
                         .unwrap_or_default(),
                     workspace_dir: workspace_dir.to_string_lossy().into_owned(),
+                    plan_write_failure_notified: false,
                 })),
             );
         }
@@ -2395,6 +2416,7 @@ impl AcpServer {
         let persist_store = self.store.clone();
         let persist_session_id = session_id.clone();
         let user_prompt_for_consolidation = prompt.clone();
+        let session_arc_for_plan = Arc::clone(&session_arc);
         let turn_handle = zeroclaw_spawn::spawn!(async move {
             let mut session = session_arc.lock().await;
             let (turn_alias, turn_provider, turn_model) = session.agent.attribution_fields();
@@ -2835,14 +2857,9 @@ impl AcpServer {
         // replays on session/resume (best-effort; the live emission above
         // already reached the client). Whole-list replace, including an
         // empty list (a cleared plan).
-        if let Some(store) = &self.store
-            && let Some(entries) = latest_plan
-            && let Err(failure) =
-                write_plan_to_acp_store(store.clone(), session_id.clone(), entries).await
-        {
-            log_plan_persistence_failure(&session_id, &failure);
-            let notification = plan_persistence_notification(&session_id, failure.operation);
-            self.write_notification(&notification).await;
+        if let Some(entries) = latest_plan {
+            self.persist_turn_plan(&session_id, &session_arc_for_plan, entries)
+                .await;
         }
 
         // Surface an at-most-one safety-safeguard downgrade notice just before
@@ -3871,6 +3888,30 @@ impl AcpServer {
 
     async fn write_notification(&self, notification: &JsonRpcNotification) {
         self.write_json(notification).await;
+    }
+
+    async fn persist_turn_plan(
+        &self,
+        session_id: &str,
+        session_arc: &Arc<Mutex<Session>>,
+        entries: Vec<PlanEntry>,
+    ) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let write_result =
+            write_plan_to_acp_store(store.clone(), session_id.to_string(), entries).await;
+        let should_notify = {
+            let mut session = session_arc.lock().await;
+            session.record_plan_write_result(write_result.is_ok())
+        };
+        if let Err(failure) = write_result {
+            log_plan_persistence_failure(session_id, &failure);
+            if should_notify {
+                let notification = plan_persistence_notification(session_id, failure.operation);
+                self.write_notification(&notification).await;
+            }
+        }
     }
 
     async fn write_json<T: Serialize>(&self, value: &T) {
@@ -11594,6 +11635,104 @@ mod tests {
             .await
             .expect("later TodoWrite refresh should persist once storage recovers");
         assert_eq!(store.get_plan(session_id).unwrap(), entries);
+    }
+
+    #[tokio::test]
+    async fn plan_write_failure_notifications_dedup_and_reset_after_recovery() {
+        use zeroclaw_api::plan::{PlanEntry, PlanPriority, PlanStatus};
+        let cwd = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(zeroclaw_infra::acp_session_store::AcpSessionStore::new(cwd.path()).unwrap());
+        let (writer_tx, mut writer_rx) = tokio::sync::mpsc::channel::<String>(64);
+        let server = Arc::new(AcpServer::new_with_writer_and_store(
+            make_test_config(cwd.path()),
+            AcpServerConfig::default(),
+            writer_tx,
+            Arc::clone(&store),
+        ));
+
+        let new_result = server
+            .handle_session_new(&serde_json::json!({
+                "cwd": cwd.path().to_string_lossy()
+            }))
+            .await
+            .expect("session/new must succeed");
+        let session_id = new_result["sessionId"].as_str().unwrap().to_string();
+        let session_arc = {
+            let sessions = server.sessions.lock().await;
+            Arc::clone(sessions.get(&session_id).unwrap())
+        };
+
+        let db_path = cwd.path().join("sessions/acp-sessions.db");
+        let second = rusqlite::Connection::open(&db_path).unwrap();
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+
+        let make_plan = |content: &str| {
+            vec![PlanEntry {
+                content: content.to_string(),
+                status: PlanStatus::InProgress,
+                priority: PlanPriority::High,
+                active_form: None,
+            }]
+        };
+
+        // First write failure emits one notification.
+        server
+            .persist_turn_plan(&session_id, &session_arc, make_plan("step 1"))
+            .await;
+        let raw = writer_rx
+            .try_recv()
+            .expect("first write failure must emit notification");
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["method"], "_zeroclaw/plan_persistence");
+        assert_eq!(v["params"]["sessionId"], session_id);
+        assert_eq!(v["params"]["operation"], "write");
+        assert_eq!(v["params"]["status"], "unavailable");
+
+        // Second consecutive write failure is deduplicated.
+        server
+            .persist_turn_plan(&session_id, &session_arc, make_plan("step 2"))
+            .await;
+        assert!(
+            writer_rx.try_recv().is_err(),
+            "consecutive write failures must not repeat the notice"
+        );
+
+        // Storage recovers: write succeeds, emits nothing, and resets dedup state.
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json_broken TO plan_json;")
+            .unwrap();
+        let recovered = make_plan("recovered");
+        server
+            .persist_turn_plan(&session_id, &session_arc, recovered.clone())
+            .await;
+        assert!(writer_rx.try_recv().is_err());
+        assert_eq!(store.get_plan(&session_id).unwrap(), recovered);
+
+        // Storage breaks again: failure notifies once more, then deduplicates again.
+        second
+            .execute_batch("ALTER TABLE acp_sessions RENAME COLUMN plan_json TO plan_json_broken;")
+            .unwrap();
+        server
+            .persist_turn_plan(&session_id, &session_arc, make_plan("broken again"))
+            .await;
+        let raw = writer_rx
+            .try_recv()
+            .expect("failure after recovery must emit notification again");
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["method"], "_zeroclaw/plan_persistence");
+        assert_eq!(v["params"]["operation"], "write");
+        assert_eq!(v["params"]["status"], "unavailable");
+
+        server
+            .persist_turn_plan(&session_id, &session_arc, make_plan("still broken"))
+            .await;
+        assert!(
+            writer_rx.try_recv().is_err(),
+            "consecutive failure after re-break must be deduplicated"
+        );
     }
 
     #[tokio::test]
