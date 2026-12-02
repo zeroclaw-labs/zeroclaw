@@ -2753,7 +2753,7 @@
         "type": "object"
       },
       "PlanPersistenceOperation": {
-        "description": "Typed session update events pushed via `session/update` notifications.\nReplaces the hand-built `notification_for_turn_event` function.",
+        "description": "ACP plan-store operation whose durable projection failed.",
         "enum": [
           "load",
           "write"
@@ -2761,6 +2761,7 @@
         "type": "string"
       },
       "PlanPersistenceStatus": {
+        "description": "Stable status reported when ACP plan persistence is unavailable.",
         "enum": [
           "unavailable"
         ],
@@ -3921,6 +3922,7 @@
         "type": "object"
       },
       "SessionUpdateEvent": {
+        "description": "Typed session update events pushed via `session/update` notifications.\nReplaces the hand-built `notification_for_turn_event` function.",
         "oneOf": [
           {
             "properties": {
