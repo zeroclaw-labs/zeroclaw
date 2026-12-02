@@ -26,7 +26,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
 
       # Same pinned builds as the Security job in ci.yml, so this scan and PR CI
       # judge master with the same tools.

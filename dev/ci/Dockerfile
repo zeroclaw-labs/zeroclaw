@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM rust:1.100.0-slim@sha256:e9d95b74296f7126a83ae3d041aeaba1ff4c478f13abc5cc034fcf7c131c3d4a
+FROM rust:1.100.1-slim@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578
 
 # Tools the checks need that the slim base does not ship:
 # - g++: inkjet (zerocode's syntax highlighter) compiles its tree-sitter
@@ -21,8 +21,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     jq \
     && rm -rf /var/lib/apt/lists/*
 
-RUN rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
-RUN rustup default 1.100.0
+RUN rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+RUN rustup default 1.100.1
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
