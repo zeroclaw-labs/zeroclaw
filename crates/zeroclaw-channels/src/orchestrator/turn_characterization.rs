@@ -441,11 +441,10 @@ fn roles(roles: &[&str]) -> Vec<String> {
 
 /// Pins current behaviour; the turn-path convergence will change this deliberately.
 ///
-/// Memory recall limit: the channel turn recalls
-/// `memory_inject::DEFAULT_RECALL_LIMIT` (5) whatever the runtime profile's
-/// `memory_recall_limit` says, like A and B; D honours the profile. A message
-/// outside a group recalls once per session scope: the conversation history
-/// key and the sender.
+/// Memory recall limit: the channel turn recalls the runtime profile's
+/// `memory_recall_limit` (`Config::effective_memory_recall_limit`), as A, B
+/// and D do. A message outside a group recalls once per session scope: the
+/// conversation history key and the sender. A, B and D recall once per turn.
 #[tokio::test]
 async fn characterize_channel_memory_recall_limit() {
     let h = Harness::new(
@@ -464,7 +463,7 @@ async fn characterize_channel_memory_recall_limit() {
             h.config.effective_memory_recall_limit(AGENT),
             h.recalls.lock().clone(),
         ),
-        (9, vec![5, 5]),
+        (9, vec![9, 9]),
         "configured memory_recall_limit, and the limit C requested per session scope"
     );
 }
