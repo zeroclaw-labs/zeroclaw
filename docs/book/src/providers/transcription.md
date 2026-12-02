@@ -76,7 +76,7 @@ and endpoint markers. Its WebSocket URL requires a Soniox adapter.
 
 A call adapter can use `zeroclaw_channels::voice::live::LiveVoiceSession` after
 admitting a caller and resolving the agent that owns the call. The session
-provides independent handles for sending PCM and reading ordered speech events.
+provides an audio sender and runs ordered interruption and transcript callbacks.
 Keep audio ingestion running while processing those events so that a pause
 followed by more speech does not lose audio. Treat a send timeout or stream
 failure as a call error. Dropping the session closes recognition.

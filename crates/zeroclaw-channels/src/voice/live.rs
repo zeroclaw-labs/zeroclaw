@@ -12,12 +12,24 @@ use zeroclaw_providers::transcription::live::LiveTranscription;
 /// Ordered input to the call adapter. Interrupt playback on speech onset,
 /// then dispatch the final transcript through the ordinary agent turn path.
 #[derive(Debug, PartialEq, Eq)]
-pub enum LiveVoiceEvent {
+enum LiveVoiceEvent {
     SpeechStarted { utterance_id: String },
     Transcript { utterance_id: String, text: String },
 }
 
-/// Owns one recognition connection. Dropping this handle ends recognition.
+/// Operations supplied by an admitted transport. Cancellation targets the
+/// existing agent dispatcher; playback stops at the transport that owns it.
+#[async_trait::async_trait]
+pub trait LiveVoiceCall: Send + Sync {
+    /// Check current call admission and speech provider selection.
+    fn is_current(&self, endpoint: &str) -> bool;
+    /// Stop playback and dispatch the scoped interruption before returning.
+    async fn interrupt(&self, utterance_id: &str) -> Result<()>;
+    /// Enqueue a finalized utterance without waiting for its agent reply.
+    async fn dispatch(&self, utterance_id: &str, text: String) -> Result<()>;
+}
+
+/// Owns one recognition connection. Dropping it ends recognition.
 pub struct LiveVoiceSession {
     recognition: LiveTranscription,
     events: mpsc::Receiver<Value>,
@@ -34,46 +46,55 @@ impl LiveVoiceSession {
             }))
     }
 
-    /// Borrow independent handles for sending PCM and reading events.
-    pub fn split(&mut self) -> (LiveVoiceAudio<'_>, LiveVoiceEvents<'_>) {
-        (
-            LiveVoiceAudio(&self.recognition),
-            LiveVoiceEvents(&mut self.events),
-        )
+    pub fn endpoint(&self) -> &str {
+        &self.recognition.endpoint
+    }
+
+    /// Media ingestion can continue concurrently with playback and dispatch.
+    pub fn audio(&self) -> LiveVoiceAudio {
+        LiveVoiceAudio(self.recognition.audio.clone())
+    }
+
+    /// Handle events in wire order so interruption and its receipt precede
+    /// the next finalized utterance. The owner cancels this future on hangup
+    /// and ends the call if it returns an error.
+    pub async fn run(mut self, call: &impl LiveVoiceCall) -> Result<()> {
+        loop {
+            let event = self
+                .events
+                .recv()
+                .await
+                .context("live_voice_recognition_closed")?;
+            ensure!(
+                call.is_current(self.endpoint()),
+                "live_voice_call_no_longer_current"
+            );
+            match decode(event)? {
+                LiveVoiceEvent::SpeechStarted { utterance_id } => {
+                    call.interrupt(&utterance_id).await?
+                }
+                LiveVoiceEvent::Transcript { utterance_id, text } => {
+                    call.dispatch(&utterance_id, text).await?
+                }
+            }
+        }
     }
 }
 
-pub struct LiveVoiceAudio<'a>(&'a LiveTranscription);
+#[derive(Clone)]
+pub struct LiveVoiceAudio(mpsc::Sender<Vec<u8>>);
 
-impl LiveVoiceAudio<'_> {
-    /// The connection's endpoint, for comparison against current configuration.
-    pub fn endpoint(&self) -> &str {
-        &self.0.endpoint
-    }
-
+impl LiveVoiceAudio {
     /// Failed enqueue is terminal: end the call rather than discard audio.
     pub async fn send_pcm(&self, pcm: Vec<u8>) -> Result<()> {
         ensure!(
             !pcm.is_empty() && pcm.len() <= 8192 && pcm.len().is_multiple_of(2),
             "live_voice_invalid_pcm"
         );
-        tokio::time::timeout(Duration::from_secs(1), self.0.audio.send(pcm))
+        tokio::time::timeout(Duration::from_secs(1), self.0.send(pcm))
             .await
             .context("live_voice_audio_backpressure")?
             .context("live_voice_audio_closed")
-    }
-}
-
-pub struct LiveVoiceEvents<'a>(&'a mut mpsc::Receiver<Value>);
-
-impl LiveVoiceEvents<'_> {
-    pub async fn next(&mut self) -> Result<LiveVoiceEvent> {
-        let event = self
-            .0
-            .recv()
-            .await
-            .context("live_voice_recognition_closed")?;
-        decode(event)
     }
 }
 
