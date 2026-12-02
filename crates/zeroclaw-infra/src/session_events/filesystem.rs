@@ -2,6 +2,7 @@
 //! follow a symlink for event files; successful commits still require fsync.
 use super::*;
 use std::fs::{File, OpenOptions};
+use std::io::Read;
 
 fn nofollow_options() -> OpenOptions {
     #[cfg_attr(
@@ -42,6 +43,28 @@ pub(super) fn reader(path: &Path) -> std::io::Result<File> {
     let mut options = nofollow_options();
     options.read(true);
     regular_file(options.open(path)?)
+}
+
+pub(super) fn read(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(super) fn sync_directory(path: &Path) -> Result<(), AppendError> {
+    #[cfg(unix)]
+    {
+        File::open(path)
+            .and_then(|file| file.sync_all())
+            .map_err(storage)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(AppendError::StorageUnavailable(
+            "JSONL directory durability is unsupported on this platform".into(),
+        ))
+    }
 }
 
 pub(super) fn directory(path: &Path) -> Result<(), AppendError> {

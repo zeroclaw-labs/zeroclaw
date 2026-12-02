@@ -28,10 +28,17 @@ fn crash_worker() {
 
 #[test]
 fn process_interruption_is_atomic_and_receipt_retry_never_duplicates() {
-    for (backend, point, visible) in [
+    let mut boundaries = vec![
         ("sqlite", "sqlite_before_commit", false),
         ("sqlite", "sqlite_after_commit", true),
-    ] {
+    ];
+    #[cfg(unix)]
+    boundaries.extend([
+        ("jsonl", "jsonl_segment_published", false),
+        ("jsonl", "jsonl_commit_published", false),
+        ("jsonl", "jsonl_root_published", true),
+    ]);
+    for (backend, point, visible) in boundaries {
         let directory = tempfile::TempDir::new().expect("directory");
         let stream = SessionStreamId::new();
         let store = open_event_store(directory.path(), backend).expect("store");
