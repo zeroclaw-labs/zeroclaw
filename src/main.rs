@@ -976,8 +976,6 @@ mod agent;
 #[cfg(feature = "agent-runtime")]
 mod alias_cli;
 #[cfg(feature = "agent-runtime")]
-mod approval;
-#[cfg(feature = "agent-runtime")]
 mod auth;
 #[cfg(feature = "agent-runtime")]
 mod channels;
@@ -1004,10 +1002,6 @@ mod gateway;
 #[cfg(feature = "agent-runtime")]
 mod hardware;
 #[cfg(feature = "agent-runtime")]
-mod health;
-#[cfg(feature = "agent-runtime")]
-mod heartbeat;
-#[cfg(feature = "agent-runtime")]
 mod hooks;
 #[cfg(feature = "agent-runtime")]
 mod i18n;
@@ -1020,13 +1014,9 @@ mod memory;
 #[cfg(feature = "agent-runtime")]
 mod migration;
 #[cfg(feature = "agent-runtime")]
-mod multimodal;
-#[cfg(feature = "agent-runtime")]
 mod observability;
 #[cfg(feature = "agent-runtime")]
 mod peripherals;
-#[cfg(feature = "agent-runtime")]
-mod platform;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_catalog;
 #[cfg(feature = "plugins-wasm")]
@@ -1056,8 +1046,6 @@ mod trust;
 mod tunnel;
 #[cfg(feature = "agent-runtime")]
 mod util;
-#[cfg(feature = "agent-runtime")]
-mod verifiable_intent;
 
 use config::Config;
 
@@ -10884,7 +10872,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                     (None, None)
                 };
 
-                // EPIC A1 + SOP cron: drive periodic maintenance and cron
+                // Drive periodic SOP maintenance and cron
                 // triggers against the shared engine for this daemon iteration.
                 // The generation-owned driver supervisor: exists whenever the
                 // SOP engine does, whether or not the maintenance tick runs.
@@ -11151,7 +11139,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                                 )
                             }
                         };
-                        // Connect-time revocation refusal (A5): default to the
+                        // Connect-time revocation refusal: default to the
                         // ledger-materialized list under <data_dir>/tls/revoked
                         // (the daemon rewrites it on every revoke), overridable by
                         // [wss.client_auth].crl_path.
@@ -11324,7 +11312,7 @@ async fn async_main_inner(command: clap::Command) -> Result<()> {
                             outer_client_key: Some(relay_cfg.outer_client_key)
                                 .filter(|p| !p.is_empty()),
                             max_conns: 256,
-                            // Bridge-side OPEN-flood cap (A6): fast-reject beyond
+                            // Bridge-side OPEN-flood cap: fast-reject beyond
                             // ~20 new conns/sec (burst 60) so an OPEN flood cannot
                             // force unbounded loopback mTLS handshakes.
                             open_burst: 60,
@@ -12433,7 +12421,7 @@ Add pricing to the active provider profile or supply a catalog entry."
                 } else {
                     (None, None)
                 };
-                // EPIC A1 + SOP cron: same tick as the full daemon path.
+                // SOP maintenance + cron: same tick as the full daemon path.
                 let sop_driver_supervisor = sop_engine
                     .as_ref()
                     .map(|engine| SopDriverSupervisor::new(Vec::new(), engine));
@@ -14445,7 +14433,7 @@ async fn sop_admin_dispatch(cmd: SopCommands, config: &crate::config::Config) ->
     sop_admin_request(cmd, config).await
 }
 
-/// CLI -> daemon dispatch for the out-of-band SOP approval verbs (EPIC C, C8).
+/// CLI -> daemon dispatch for the out-of-band SOP approval verbs.
 /// Posts to `/admin/sop/*` on the running gateway (mirrors `shutdown_gateway`);
 /// never builds a throwaway local engine, which cannot see the daemon's runs.
 #[cfg(feature = "agent-runtime")]
@@ -16161,7 +16149,7 @@ fn reap_orphaned_sop_drivers(
     }))
 }
 
-/// Spawn the periodic SOP maintenance tick (EPIC A1 + SOP cron): on each interval it
+/// Spawn the periodic SOP maintenance tick (plus SOP cron): on each interval it
 /// fires fail-closed approval timeouts, reaps expired concurrency-claim leases,
 /// prunes terminal runs past the retention policy, and dispatches cached cron
 /// SOP triggers. Returns `None` (no task) when the tick is disabled
@@ -16606,9 +16594,9 @@ async fn run_sop_maintenance_tick(
                 zeroclaw_runtime::sop::dispatch::DispatchResult::Skipped { .. }
                 | zeroclaw_runtime::sop::dispatch::DispatchResult::Deferred { .. }
                 | zeroclaw_runtime::sop::dispatch::DispatchResult::Coalesced { .. } => {
-                    // A2: deferred (backpressure) / coalesced triggers did not start a
-                    // run this tick; the cron schedule re-fires them next pass. The
-                    // precise outcome is logged by process_headless_results below.
+                    // Deferred (backpressure) / coalesced triggers did not start a
+                    // run this tick. The precise outcome is logged by
+                    // process_headless_results below.
                     report.cron_skipped += 1;
                 }
                 zeroclaw_runtime::sop::dispatch::DispatchResult::BlockedUnsafe { .. } => {
@@ -19563,7 +19551,7 @@ mod tests {
 
     /// Operator revocation through the `revoke-client-cert` handler writes the
     /// fingerprint into `<data_dir>/tls/revoked` - the exact file the WSS
-    /// verifier reads - so a revoked cert is refused at the next handshake (A5).
+    /// verifier reads - so a revoked cert is refused at the next handshake.
     /// Guards the production trigger for revocation (the path the ledger revoke
     /// API exposes but nothing operator-facing reached before this command).
     #[test]
@@ -23753,6 +23741,7 @@ type = "string"
             egress_hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -23872,6 +23861,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
 
         let lines = egress_grant_gap_lines(&config, &manifest).expect("gap lines must build");
@@ -24268,6 +24258,7 @@ type = "string"
             egress_hosts: vec![" api.example.com ".to_string(), String::new()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
         assert!(
             !runtime_accepts_row(&config, &instance_key),
@@ -24327,6 +24318,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string(), "10.0.0.5".to_string()],
             egress_allow_private: vec!["10.0.0.5".to_string()],
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
 
         let install = existing_egress_grant_lines(&config, "weather-tool", &instance_key, &[]);
@@ -24384,6 +24376,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
         config.security.nat64_prefixes = vec!["2001:db8::/97".to_string()];
         assert!(
@@ -24453,6 +24446,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: vec!["other.example.com".to_string()],
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
         assert!(
             !runtime_accepts_row(&config, &instance_key),
@@ -24507,6 +24501,7 @@ type = "string"
             egress_hosts: vec!["*.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
         assert!(
             !runtime_accepts_row(&config, &instance_key),
@@ -24803,6 +24798,7 @@ type = "string"
             P::MemoryWrite,
             P::StateRead,
             P::StateWrite,
+            P::AgentDispatch,
         ] {
             let uses_declaration = match permission {
                 P::HttpClient | P::WebSocketClient | P::SocketClient => true,
@@ -24812,7 +24808,8 @@ type = "string"
                 | P::MemoryRead
                 | P::MemoryWrite
                 | P::StateRead
-                | P::StateWrite => false,
+                | P::StateWrite
+                | P::AgentDispatch => false,
             };
             let name = serde_json::to_value(permission).expect("a permission serializes");
             let (manifest, rows) = rows_for(&[name.as_str().expect("a permission is a string")]);
@@ -25158,6 +25155,7 @@ type = "string"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         };
         // The tool row and the `operations` row keep a grant; `support` has no
         // row at all.
@@ -25737,6 +25735,7 @@ hosts = ["irc.example.net"]
                     client_certificate_secret: None,
                     client_private_key_secret: None,
                 }],
+                ..Default::default()
             });
         config.mark_dirty(&format!("plugins.entries.{operations_key}"));
         // `support`: a binding with no row.
@@ -25832,6 +25831,7 @@ hosts = ["irc.example.net"]
                 egress_hosts: Vec::new(),
                 egress_allow_private: Vec::new(),
                 tls_profiles: Vec::new(),
+                ..Default::default()
             });
         config.mark_dirty(&format!("plugins.entries.{key}"));
         Box::pin(config.save_dirty())
@@ -26087,6 +26087,7 @@ hosts = ["irc.example.net"]
             egress_hosts: hosts.iter().map(|host| (*host).to_string()).collect(),
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         };
         config.plugins.entries = vec![
             row(&tool_key, &["tool.example.net"]),
@@ -27671,6 +27672,7 @@ hosts = ["api.example.com", "api2.example.com"]
             egress_hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         };
 
         let dir_a = tempfile::tempdir().expect("profile a");
@@ -28477,6 +28479,7 @@ hosts = ["api.example.com", "api2.example.com"]
             egress_hosts: Vec::new(),
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
 
         let channel_rows = updated_channel_rows(&config, "chat-bridge", &manifest);
@@ -29824,6 +29827,7 @@ type = "integer"
             egress_hosts: vec!["api.example.com".to_string()],
             egress_allow_private: Vec::new(),
             tls_profiles: Vec::new(),
+            ..Default::default()
         }];
 
         let rows = instance_rows(&config, manifest).expect("the package's rows still derive");

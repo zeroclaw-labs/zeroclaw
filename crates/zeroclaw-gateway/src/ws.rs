@@ -530,8 +530,7 @@ where
     let frame = if let Some(engine) = state.sop_engine.as_ref() {
         let principal =
             SopApprovalPrincipal::ws(session_id.to_string(), auth_subject.map(str::to_string));
-        // EPIC G: route through the broker (membership + quorum); with no
-        // `[sop.approval]` policy this is exactly `resolve_gate`.
+        // Route through the broker (membership + quorum).
         let resolved = match engine.lock() {
             Ok(mut g) => Some(g.resolve_via_broker_deferred(&run_id, decision, principal)),
             Err(_) => None,
@@ -1141,8 +1140,8 @@ async fn handle_socket(
 
                 // ── approval_response (operator answered a tool prompt) ──
                 if msg_type == "approval_response" {
-                    // EPIC C: a SOP-kind frame resolves a SOP gate via the shared
-                    // engine + resolve_gate (keyed by run_id), NOT the tool-prompt
+                    // A SOP-kind frame resolves a SOP gate via the shared
+                    // engine (keyed by run_id), NOT the tool-prompt
                     // pending_approvals map (keyed by request_id). The principal is
                     // transport-derived (ws + session id), never from the frame.
                     if handle_ws_sop_frame(
@@ -2581,7 +2580,6 @@ async fn process_chat_message(
 
             // Append a runtime-trace.jsonl record so a `zeroclaw doctor`
             // sweep sees gateway WS turns alongside channel and CLI turns.
-            // Closes the gateway-side trace gap from
             ::zeroclaw_log::record!(
                 INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)

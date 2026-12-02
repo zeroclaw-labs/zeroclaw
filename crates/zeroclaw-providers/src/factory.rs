@@ -329,7 +329,9 @@ pub fn apply_compat_options(
     // The configured `[multimodal]` policy. Without this the provider boundary
     // would re-normalize already-prepared messages under defaults and could
     // trim images the runtime had accepted under the operator's settings.
-    b = b.multimodal(opts.multimodal.clone());
+    b = b
+        .multimodal(opts.multimodal.clone())
+        .nat64_prefixes(opts.nat64_prefixes.clone());
     if opts.cache_passthrough {
         b = b.with_cache_passthrough();
     }
@@ -577,7 +579,7 @@ use zeroclaw_config::schema::{
     ArceeModelProviderConfig, AstraiModelProviderConfig, AtlasCloudModelProviderConfig,
     AtomicChatModelProviderConfig, AuthMode, AvianModelProviderConfig, AzureModelProviderConfig,
     BaichuanModelProviderConfig, BasetenModelProviderConfig, BedrockModelProviderConfig,
-    CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
+    Bf16ModelProviderConfig, CerebrasModelProviderConfig, CheaperInferenceModelProviderConfig,
     CloudflareModelProviderConfig, CohereModelProviderConfig, CopilotModelProviderConfig,
     CrusoeModelProviderConfig, CustomModelProviderConfig, DeepinfraModelProviderConfig,
     DeepmystModelProviderConfig, DeepseekModelProviderConfig, DoubaoModelProviderConfig,
@@ -681,6 +683,12 @@ impl CompatFamilySpec for CheaperInferenceModelProviderConfig {
     const DEFAULT_URL: &'static str =
         zeroclaw_config::schema::CheaperInferenceEndpoint::DEFAULT_URI;
     const AUTH: AuthStyle = AuthStyle::Bearer;
+}
+impl CompatFamilySpec for Bf16ModelProviderConfig {
+    const DISPLAY: &'static str = "bf16.ai";
+    const DEFAULT_URL: &'static str = zeroclaw_config::schema::Bf16Endpoint::DEFAULT_URI;
+    const AUTH: AuthStyle = AuthStyle::Bearer;
+    const PUBLIC_MODEL_LISTING: bool = true;
 }
 impl CompatFamilySpec for ZerorouterModelProviderConfig {
     const DISPLAY: &'static str = "ZeroRouter";
@@ -2761,6 +2769,16 @@ mod tests {
         assert_eq!(
             get_default_url("atlascloud"),
             Some("https://api.atlascloud.ai/v1")
+        );
+    }
+
+    #[test]
+    fn bf16_default_url_matches_schema_endpoint() {
+        use zeroclaw_config::schema::{Bf16Endpoint, ModelEndpoint};
+        assert_eq!(
+            <Bf16ModelProviderConfig as CompatFamilySpec>::DEFAULT_URL,
+            Bf16Endpoint::default().uri(),
+            "schema Bf16Endpoint and factory DEFAULT_URL disagree"
         );
     }
 

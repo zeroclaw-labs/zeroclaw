@@ -145,8 +145,8 @@ impl std::fmt::Debug for MemoryEntry {
 
 /// Memory kind, orthogonal to [`MemoryCategory`].
 ///
-/// Epic A owns this shared type and storage field. Later epics classify writes
-/// into kinds and use them during recall and context assembly.
+/// This crate owns the shared type and storage field; writers (for example
+/// memory consolidation) classify entries into kinds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryKind {
@@ -532,7 +532,7 @@ pub trait Memory: Send + Sync + crate::attribution::Attributable {
     }
 
     /// Export every memory row attributed to `agent_alias`, for the agent-
-    /// deletion archive (export-then-delete,). Pairs with
+    /// deletion archive (export-then-delete). Pairs with
     /// [`Self::purge_agent`]: the surface exports these rows to the archive,
     /// then purges. Default: empty (backends without per-agent export).
     async fn export_agent(&self, _agent_alias: &str) -> anyhow::Result<Vec<MemoryEntry>> {
