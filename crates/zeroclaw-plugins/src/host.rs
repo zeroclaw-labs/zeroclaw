@@ -311,7 +311,7 @@ impl PluginHost {
             trusted_native_builder_keys: Vec::new(),
         };
 
-        host.discover()?;
+        host.loaded = host.discovered_matching(include)?;
         Ok(host)
     }
 
@@ -336,7 +336,7 @@ impl PluginHost {
             trusted_publisher_keys,
             trusted_native_builder_keys,
         };
-        host.loaded = host.discovered_matching(include)?;
+        host.loaded = host.discovered()?;
         Ok(host)
     }
 
