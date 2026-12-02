@@ -371,7 +371,7 @@ pub struct WhatsAppWebChannel {
     /// bound to. Used to scope peer-group writes and resolver lookups.
     alias: String,
     /// Resolves inbound external peers from canonical state at message-time.
-    /// No cache (see AGENTS.md "ABSOLUTE RULE — SINGLE SOURCE OF TRUTH").
+    /// No cache (see AGENTS.md "Single Source Of Truth").
     peer_resolver: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     /// When true, only respond to messages that @-mention the bot in groups
     mention_only: bool,
@@ -415,10 +415,11 @@ pub struct WhatsAppWebChannel {
     tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<ChannelMessage>>>>,
     /// Voice transcription (STT) config
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
-    transcription_manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager:
+        Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     /// Text-to-speech runtime for voice replies (built from
     /// `tts_providers.<type>.<alias>`).
-    tts_manager: Option<Arc<super::tts::TtsManager>>,
+    tts_manager: Option<Arc<zeroclaw_providers::tts::TtsManager>>,
     /// Chats awaiting a voice reply — maps chat JID to the latest substantive
     /// reply text. A background task debounces and sends the voice note after
     /// the agent finishes its turn (no new send() for 3 seconds).
@@ -484,7 +485,7 @@ struct WhatsAppInboundContext {
     dm_mention_patterns: Arc<Vec<regex::Regex>>,
     group_mention_patterns: Arc<Vec<regex::Regex>>,
     transcription_config: Option<zeroclaw_config::schema::TranscriptionConfig>,
-    transcription_manager: Option<Arc<super::transcription::TranscriptionManager>>,
+    transcription_manager: Option<Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     voice_chats: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
@@ -647,7 +648,7 @@ impl WhatsAppWebChannel {
     /// `transcription::manager_from_snapshot`).
     #[cfg(feature = "whatsapp-web")]
     pub fn with_transcription(self, config: zeroclaw_config::schema::TranscriptionConfig) -> Self {
-        let manager = super::transcription::manager_from_snapshot(&config);
+        let manager = zeroclaw_providers::transcription::manager_from_snapshot(&config);
         self.with_transcription_manager(config, manager)
     }
 
@@ -658,7 +659,7 @@ impl WhatsAppWebChannel {
     pub(crate) fn with_transcription_manager(
         mut self,
         config: zeroclaw_config::schema::TranscriptionConfig,
-        manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+        manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
         if let Some(manager) = manager {
             self.transcription_manager = Some(manager);
@@ -671,7 +672,7 @@ impl WhatsAppWebChannel {
     pub fn with_tts(mut self, config: &zeroclaw_config::schema::Config) -> Self {
         if config.tts.enabled {
             let owner = config.agent_for_channel(&format!("whatsapp.{}", self.alias));
-            match super::tts::TtsManager::from_config_for_agent(config, owner) {
+            match zeroclaw_providers::tts::TtsManager::from_config_for_agent(config, owner) {
                 Ok(m) => self.tts_manager = Some(Arc::new(m)),
                 Err(e) => ::zeroclaw_log::record!(
                     WARN,
@@ -1017,7 +1018,7 @@ impl WhatsAppWebChannel {
                     is_group,
                     &context.dm_mention_patterns,
                     &context.group_mention_patterns,
-                    msg.text_content().unwrap_or(""),
+                    Self::inbound_text(msg),
                 )
             {
                 ::zeroclaw_log::record!(
@@ -1087,7 +1088,7 @@ impl WhatsAppWebChannel {
 
         let conversation_scope = Self::group_context_scope(context.passive_group_context, is_group);
         let mut passive_context = false;
-        let text_content = msg.text_content().unwrap_or("").trim().to_string();
+        let text_content = Self::inbound_text(msg).trim().to_string();
         let mut content = Self::media_fallback_content(text_content, msg);
 
         ::zeroclaw_log::record!(
@@ -1323,6 +1324,50 @@ impl WhatsAppWebChannel {
             .build())
     }
 
+    /// Show a pairing QR code in the terminal and emit it as a login event,
+    /// unless the listener that owns the client has stopped (`fence`
+    /// cancelled). whatsapp-rust rotates QR codes on a detached task that
+    /// neither `disconnect` nor the bot's shutdown ends, so a channel stopped
+    /// while unpaired would keep surfacing unscannable codes for minutes.
+    /// Returns whether the code was surfaced.
+    #[cfg(feature = "whatsapp-web")]
+    fn surface_pairing_qr(alias: &str, code: &str, fence: &CancellationToken) -> bool {
+        if fence.is_cancelled() {
+            return false;
+        }
+        crate::login_events::LoginEvent::Qr {
+            payload: code,
+            image_url: None,
+            attempt: None,
+            max_attempts: None,
+        }
+        .emit(
+            "whatsapp",
+            alias,
+            "WhatsApp Web QR code received (scan with WhatsApp > Linked Devices)",
+        );
+        match Self::render_pairing_qr(code) {
+            Ok(rendered) => {
+                eprintln!();
+                eprintln!("WhatsApp Web QR code (scan in WhatsApp > Linked Devices):");
+                eprintln!("{rendered}");
+                eprintln!();
+            }
+            Err(err) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
+                    &format!("failed to render pairing QR in terminal: {}", err)
+                );
+                eprintln!();
+                eprintln!("WhatsApp Web QR payload: {code}");
+                eprintln!();
+            }
+        }
+        true
+    }
+
     #[cfg(feature = "whatsapp-web")]
     fn recipient_to_jid(&self, recipient: &str) -> Result<wacore_binary::jid::Jid> {
         let trimmed = recipient.trim();
@@ -1453,7 +1498,7 @@ impl WhatsAppWebChannel {
         client: &whatsapp_rust::Client,
         audio: &waproto::whatsapp::message::AudioMessage,
         transcription_config: Option<&zeroclaw_config::schema::TranscriptionConfig>,
-        transcription_manager: Option<&super::transcription::TranscriptionManager>,
+        transcription_manager: Option<&zeroclaw_providers::transcription::TranscriptionManager>,
     ) -> Option<String> {
         let config = transcription_config?;
         let manager = transcription_manager?;
@@ -1734,6 +1779,20 @@ impl WhatsAppWebChannel {
         }
     }
 
+    /// The text the sender typed: the message body, or the caption of an
+    /// image, video or document when there is no body. wacore's
+    /// `text_content()` reads only `conversation` and `extended_text_message`,
+    /// so without the caption fallback a captioned photo would reach the
+    /// agent, and the mention gate, as a bare `[Image]`.
+    #[cfg(feature = "whatsapp-web")]
+    fn inbound_text(msg: &waproto::whatsapp::Message) -> &str {
+        use wacore::proto_helpers::MessageExt;
+        msg.text_content()
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| msg.get_caption())
+            .unwrap_or("")
+    }
+
     #[cfg(feature = "whatsapp-web")]
     fn media_fallback_content(content: String, msg: &waproto::whatsapp::Message) -> String {
         if !content.is_empty() {
@@ -1987,7 +2046,7 @@ impl WhatsAppWebChannel {
         client: &whatsapp_rust::Client,
         to: &wacore_binary::jid::Jid,
         text: &str,
-        tts_manager: &super::tts::TtsManager,
+        tts_manager: &zeroclaw_providers::tts::TtsManager,
     ) -> Result<()> {
         let audio_bytes = tts_manager.synthesize_opus(text).await?;
         let audio_len = audio_bytes.len();
@@ -4152,8 +4211,9 @@ impl Channel for WhatsAppWebChannel {
                 voice_chats: self.voice_chats.clone(),
             };
             let configured_push_name = self.push_name.clone();
-            // The SDK detaches event callbacks. Fence their config writes
-            // even when listener cancellation skips the shutdown code below.
+            // The SDK detaches event callbacks. Fence their config writes and
+            // pairing output even when listener cancellation skips the
+            // shutdown code below.
             let persistence_cancel = tokio_util::sync::CancellationToken::new();
             let persistence_guard = persistence_cancel.clone().drop_guard();
 
@@ -4285,34 +4345,11 @@ impl Channel for WhatsAppWebChannel {
                                 eprintln!();
                             }
                             Event::PairingQrCode(qr) => {
-                                let code = &qr.code;
-                                crate::login_events::LoginEvent::Qr {
-                                    payload: code.as_str(),
-                                    image_url: None,
-                                    attempt: None,
-                                    max_attempts: None,
-                                }
-                                .emit(
-                                    "whatsapp",
+                                Self::surface_pairing_qr(
                                     alias.as_ref(),
-                                    "WhatsApp Web QR code received (scan with WhatsApp > Linked Devices)",
+                                    &qr.code,
+                                    &persistence_cancel,
                                 );
-                                match Self::render_pairing_qr(code) {
-                                    Ok(rendered) => {
-                                        eprintln!();
-                                        eprintln!(
-                                            "WhatsApp Web QR code (scan in WhatsApp > Linked Devices):"
-                                        );
-                                        eprintln!("{rendered}");
-                                        eprintln!();
-                                    }
-                                    Err(err) => {
-                                        ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown), &format!("failed to render pairing QR in terminal: {}", err));
-                                        eprintln!();
-                                        eprintln!("WhatsApp Web QR payload: {code}");
-                                        eprintln!();
-                                    }
-                                }
                             }
                             _ => {}
                         }
@@ -4766,7 +4803,7 @@ impl WhatsAppWebChannel {
     pub(crate) fn with_transcription_manager(
         self,
         _config: zeroclaw_config::schema::TranscriptionConfig,
-        _manager: Option<std::sync::Arc<super::transcription::TranscriptionManager>>,
+        _manager: Option<std::sync::Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
     ) -> Self {
         self
     }
@@ -5128,6 +5165,32 @@ mod tests {
             .write_to(&mut bytes, format)
             .expect("encode test image");
         bytes.into_inner()
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn pairing_qr_is_surfaced_while_the_listener_runs() {
+        let fence = CancellationToken::new();
+        assert!(WhatsAppWebChannel::surface_pairing_qr(
+            "assistant",
+            "2@pairing-ref,noise,identity,adv",
+            &fence,
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn pairing_qr_from_a_stopped_listener_is_not_surfaced() {
+        // whatsapp-rust keeps rotating QR codes after disconnect; once the
+        // listener's fence is cancelled they must not reach the terminal or
+        // the login event stream.
+        let fence = CancellationToken::new();
+        fence.cancel();
+        assert!(!WhatsAppWebChannel::surface_pairing_qr(
+            "assistant",
+            "2@pairing-ref,noise,identity,adv",
+            &fence,
+        ));
     }
 
     /// A JPEG whose EXIF block says "rotate 90° clockwise to display"
@@ -6897,6 +6960,47 @@ mod tests {
                     "{mode:?} must honour policy=ignore for a listed sender (is_group={is_group})"
                 );
             }
+
+            // Drive caption extraction through the real sender/group policy,
+            // mention gate and dispatch tail. No structured mention is present:
+            // without the caption fallback this event would be dropped.
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let mut context = context_for(&mode, &Policy::Allowlist, tx);
+            context.mention_only = true;
+            *context.bot_phone.lock() = Some("15550001234".to_string());
+            let caption = "@15550001234 what is this?";
+            let captioned = single_message_event(
+                Arc::new(captioned_media("image", Some(caption))),
+                Arc::new(MessageInfo {
+                    source: MessageSource {
+                        chat: GROUP_JID.parse().unwrap(),
+                        sender: Jid::pn(ALLOWED),
+                        is_from_me: false,
+                        is_group: true,
+                        ..Default::default()
+                    },
+                    id: format!("caption-{mode:?}"),
+                    r#type: "image".to_string(),
+                    timestamp: chrono::Utc::now(),
+                    ..Default::default()
+                }),
+            );
+            tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                WhatsAppWebChannel::handle_inbound_message_event(&captioned, &client, &context),
+            )
+            .await
+            .expect("caption handling must finish without a paired account");
+            let dispatched = rx
+                .try_recv()
+                .expect("allowed captioned group mention must reach dispatch");
+            assert_eq!(dispatched.content, caption);
+            assert_eq!(dispatched.sender, format!("+{ALLOWED}"));
+            assert_eq!(dispatched.reply_target, GROUP_JID);
+            assert!(
+                rx.try_recv().is_err(),
+                "one caption must dispatch only once"
+            );
         }
     }
 
@@ -7334,9 +7438,11 @@ mod tests {
                 ..Default::default()
             },
         );
-        let manager =
-            super::super::transcription::build_channel_transcription_manager(&config, "groq.fast")
-                .expect("typed provider must build a manager");
+        let manager = zeroclaw_providers::transcription::build_channel_transcription_manager(
+            &config,
+            "groq.fast",
+        )
+        .expect("typed provider must build a manager");
 
         let cfg = zeroclaw_config::schema::WhatsAppConfig {
             enabled: true,
@@ -7723,6 +7829,120 @@ mod tests {
             WhatsAppWebChannel::media_fallback_content(String::new(), &msg),
             ""
         );
+    }
+
+    /// The content the inbound handler builds before mention gating.
+    #[cfg(feature = "whatsapp-web")]
+    fn inbound_content(msg: &waproto::whatsapp::Message) -> String {
+        WhatsAppWebChannel::media_fallback_content(
+            WhatsAppWebChannel::inbound_text(msg).trim().to_string(),
+            msg,
+        )
+    }
+
+    #[cfg(feature = "whatsapp-web")]
+    fn captioned_media(kind: &str, caption: Option<&str>) -> waproto::whatsapp::Message {
+        let caption = caption.map(str::to_string);
+        let mut msg = waproto::whatsapp::Message::default();
+        match kind {
+            "image" => {
+                msg.image_message = waproto::whatsapp::message::ImageMessage {
+                    caption,
+                    ..Default::default()
+                }
+                .into();
+            }
+            "video" => {
+                msg.video_message = waproto::whatsapp::message::VideoMessage {
+                    caption,
+                    ..Default::default()
+                }
+                .into();
+            }
+            "document" => {
+                msg.document_message = waproto::whatsapp::message::DocumentMessage {
+                    caption,
+                    ..Default::default()
+                }
+                .into();
+            }
+            other => panic!("unknown media kind {other}"),
+        }
+        msg
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn inbound_content_uses_media_captions() {
+        for kind in ["image", "video", "document"] {
+            let msg = captioned_media(kind, Some("  what is this?  "));
+            assert_eq!(inbound_content(&msg), "what is this?", "{kind}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn inbound_content_keeps_placeholders_for_media_without_caption() {
+        for (kind, placeholder) in [
+            ("image", "[Image]"),
+            ("video", "[Video]"),
+            ("document", "[Document]"),
+        ] {
+            assert_eq!(inbound_content(&captioned_media(kind, None)), placeholder);
+            assert_eq!(
+                inbound_content(&captioned_media(kind, Some("   "))),
+                placeholder
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn inbound_content_reads_captions_inside_wrappers() {
+        let document_with_caption = waproto::whatsapp::Message {
+            document_with_caption_message: waproto::whatsapp::message::FutureProofMessage {
+                message: captioned_media("document", Some("invoice")).into(),
+            }
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(inbound_content(&document_with_caption), "invoice");
+
+        let ephemeral = waproto::whatsapp::Message {
+            ephemeral_message: waproto::whatsapp::message::FutureProofMessage {
+                message: captioned_media("image", Some("receipt")).into(),
+            }
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(inbound_content(&ephemeral), "receipt");
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn inbound_content_leaves_text_messages_unchanged() {
+        let conversation = waproto::whatsapp::Message {
+            conversation: Some("hello".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(inbound_content(&conversation), "hello");
+        assert_eq!(
+            inbound_content(&extended_text_reply("200@lid", &[])),
+            "expand the previous response"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "whatsapp-web")]
+    fn captioned_media_text_mention_addresses_the_bot() {
+        let msg = captioned_media("image", Some("@15550001234 what is this?"));
+        let content = inbound_content(&msg);
+        assert!(WhatsAppWebChannel::is_message_addressed_to_bot(
+            &msg,
+            &content,
+            "15550001234",
+            None
+        ));
     }
 
     #[test]

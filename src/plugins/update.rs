@@ -355,10 +355,8 @@ mod tests {
         let candidate =
             manifest("capabilities = [\"tool\"]\npermissions = []\npublisher_key = \"aa\"\n");
 
-        assert_eq!(
-            authority_increase(&installed, &candidate),
-            Vec::<AuthorityItem>::new()
-        );
+        let increase = authority_increase(&installed, &candidate);
+        assert!(increase.is_empty(), "{increase:?}");
     }
 
     #[test]
@@ -378,10 +376,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["publisher:unsigned"]
         );
-        assert_eq!(
-            authority_increase(&installed, &installed),
-            Vec::<AuthorityItem>::new()
-        );
+        let increase = authority_increase(&installed, &installed);
+        assert!(increase.is_empty(), "{increase:?}");
     }
 
     #[test]

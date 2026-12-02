@@ -170,10 +170,9 @@ fn load_tls_ca_pem(config: &McpServerConfig, path: &str) -> Result<Vec<u8>> {
 /// enabled, and normal chain and hostname verification stay in force.
 fn build_remote_http_client(
     config: &McpServerConfig,
+    mut builder: reqwest::ClientBuilder,
     sse_origin: Option<reqwest::Url>,
 ) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder();
-
     // SSE endpoint discovery and redirects must not widen the destination to
     // which the operator entrusted this server's headers and request bodies.
     if sse_origin.is_some() || config.tls_ca_cert_path.is_some() {
@@ -236,9 +235,14 @@ fn build_remote_http_client(
 
 // ── Transport Errors ───────────────────────────────────────────────────────
 
+#[derive(Debug, thiserror::Error)]
+#[error("MCP server returned HTTP {0}")]
+pub(crate) struct McpHttpStatus(pub(crate) reqwest::StatusCode);
+
 /// Transport-level failures that require reconnecting and re-running the MCP
 /// handshake. The client may retry only when the request is known not to have
-/// been written; failures after a possible write are surfaced without replay.
+/// been written or not to have been executed (a Streamable HTTP stale-session
+/// 404/410); other failures after a possible write are surfaced without replay.
 /// Distinct from a genuine tool/application error, which is always reported
 /// as-is and never retried.
 #[derive(Debug, thiserror::Error)]
@@ -265,8 +269,9 @@ const REQUEST_OUTCOME_UNKNOWN: u8 = 1;
 const REQUEST_COMPLETED: u8 = 2;
 
 /// Tracks whether a request can still be proved not to have reached the
-/// server. The client uses this state to recover cancelled post-write calls
-/// without replaying a possibly side-effecting operation.
+/// server, or to have been rejected by it unexecuted (a Streamable HTTP
+/// stale-session 404/410). The client uses this state to recover cancelled
+/// post-write calls without replaying a possibly side-effecting operation.
 pub(crate) struct McpRequestLifecycle {
     phase: AtomicU8,
     epoch: AtomicU64,
@@ -325,6 +330,14 @@ impl McpRequestLifecycle {
 
     fn mark_completed(&self) {
         self.phase.store(REQUEST_COMPLETED, Ordering::Release);
+    }
+
+    /// The server answered with a status proving it did not execute the
+    /// request. Return to the pre-write phase so the caller may recover and
+    /// retry; the stored epoch stays the one the request was written under, so
+    /// recovery resets exactly that session.
+    fn mark_rejected_unexecuted(&self) {
+        self.phase.store(REQUEST_PRE_WRITE, Ordering::Release);
     }
 
     pub(crate) fn outcome_unknown_epoch(&self) -> Option<u64> {
@@ -1162,6 +1175,13 @@ pub struct HttpTransport {
 
 impl HttpTransport {
     pub fn new(config: &McpServerConfig) -> Result<Self> {
+        Self::with_builder(config, reqwest::Client::builder())
+    }
+
+    pub(crate) fn with_builder(
+        config: &McpServerConfig,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<Self> {
         let url = config
             .url
             .as_ref()
@@ -1183,7 +1203,7 @@ impl HttpTransport {
         if config.tls_ca_cert_path.is_some() {
             require_https_url(&config.name, &url, "configured remote URL")?;
         }
-        let client = build_remote_http_client(config, None)?;
+        let client = build_remote_http_client(config, builder, None)?;
 
         Ok(Self {
             url,
@@ -1277,13 +1297,22 @@ impl SharedMcpTransportConn for HttpTransport {
             if self.session_id.lock().is_some()
                 && (status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE)
             {
+                // A Streamable HTTP server that has terminated a session MUST
+                // answer every request carrying that session id with 404 (MCP
+                // spec, Session Management). The spec does not define 410 Gone;
+                // it is accepted for servers that report an expired session as
+                // Gone, on the assumption that such a server, like a 404 one,
+                // rejected the request without executing it. Either way the
+                // outcome is known and the caller may replay the request after
+                // re-establishing the session.
+                lifecycle.mark_rejected_unexecuted();
                 return Err(McpTransportError::StaleSession {
                     status: status.as_u16(),
                 }
                 .into());
             }
             lifecycle.mark_completed();
-            bail!("MCP server returned HTTP {}", status);
+            return Err(McpHttpStatus(status).into());
         }
 
         self.update_session_id_from_headers(resp.headers());
@@ -1403,7 +1432,7 @@ impl SseTransport {
         }
         let origin = reqwest::Url::parse(&sse_url).context("invalid configured MCP SSE URL")?;
         require_sse_origin(&origin, &origin)?;
-        let client = build_remote_http_client(config, Some(origin))?;
+        let client = build_remote_http_client(config, reqwest::Client::builder(), Some(origin))?;
 
         Ok(Self {
             sse_url,
@@ -3898,7 +3927,9 @@ mod tests {
         // A 404 only signals a stale session when the request carried a session id.
         *transport.session_id.lock() = Some("sess-1".into());
         let req = JsonRpcRequest::new(1, "tools/call", serde_json::json!({}));
-        let lifecycle = McpRequestLifecycle::uncoordinated(0);
+        // A non-zero epoch, so the assertion below proves the write epoch is
+        // kept rather than reset.
+        let lifecycle = McpRequestLifecycle::uncoordinated(7);
         let err = transport
             .send_and_recv(&req, &lifecycle)
             .await
@@ -3907,6 +3938,10 @@ mod tests {
             Some(McpTransportError::StaleSession { status }) => assert_eq!(*status, 404),
             other => panic!("expected StaleSession, got {other:?}"),
         }
+        // The server rejected the request without executing it: the outcome is
+        // known, so the request is back in the retryable pre-write phase.
+        assert_eq!(lifecycle.outcome_unknown_epoch(), None);
+        assert_eq!(lifecycle.pre_write_epoch(), Some(7));
     }
 
     #[tokio::test]

@@ -63,6 +63,7 @@ pub struct OpenAiCompatibleModelProvider {
     /// Operator `[multimodal]` policy for this provider's image-marker
     /// expansion pass. Resolved once at build time.
     multimodal: zeroclaw_config::schema::MultimodalConfig,
+    nat64_prefixes: Vec<String>,
     user_agent: Option<String>,
     /// When true, collect all `system` messages and prepend their content
     /// to the first `user` message, then drop the system messages.
@@ -524,6 +525,7 @@ pub struct OpenAiCompatibleBuilder {
     supports_vision: bool,
     tool_result_image_policy: ToolResultImagePolicy,
     multimodal: zeroclaw_config::schema::MultimodalConfig,
+    nat64_prefixes: Vec<String>,
     user_agent: Option<String>,
     /// Set via [`OpenAiCompatibleBuilder::merge_system_into_user`] — the
     /// combined "merge + drop native tool calling" preset. Distinct from
@@ -579,6 +581,10 @@ impl OpenAiCompatibleBuilder {
     /// runtime already applied.
     pub fn multimodal(mut self, config: zeroclaw_config::schema::MultimodalConfig) -> Self {
         self.multimodal = config;
+        self
+    }
+    pub(crate) fn nat64_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        self.nat64_prefixes = prefixes;
         self
     }
 
@@ -876,6 +882,7 @@ impl OpenAiCompatibleBuilder {
             supports_vision: self.supports_vision,
             tool_result_image_policy: self.tool_result_image_policy,
             multimodal: self.multimodal,
+            nat64_prefixes: self.nat64_prefixes,
             user_agent: self.user_agent,
             native_tool_calling,
             merge_system_into_user,
@@ -919,6 +926,7 @@ impl OpenAiCompatibleModelProvider {
             supports_vision: false,
             tool_result_image_policy: ToolResultImagePolicy::default(),
             multimodal: zeroclaw_config::schema::MultimodalConfig::default(),
+            nat64_prefixes: Vec::new(),
             user_agent: None,
             merge_system_into_user: false,
             merge_system_into_user_preserve_native: false,
@@ -1136,7 +1144,7 @@ impl OpenAiCompatibleModelProvider {
             let builder = self.add_tls_cert_to_builder(builder);
             let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
                 builder,
-                "provider.compatible",
+                "model_provider.compatible",
             );
             return builder.build().unwrap_or_else(|error| {
                 ::zeroclaw_log::record!(
@@ -1156,8 +1164,10 @@ impl OpenAiCompatibleModelProvider {
             .connect_timeout(std::time::Duration::from_secs(10))
             .read_timeout(super::stream_idle_timeout(self.timeout_secs).duration());
         let builder = crate::opencode_session::restrict_redirects(builder, &endpoint);
-        let builder =
-            zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "provider.compatible");
+        let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
+            builder,
+            "model_provider.compatible",
+        );
         builder.build().unwrap_or_else(|error| {
             ::zeroclaw_log::record!(
                 WARN,
@@ -2488,6 +2498,57 @@ struct StreamToolCallAccumulator {
     extra_content: Option<serde_json::Value>,
 }
 
+/// Resolve the tool-call slot for a streaming delta.
+///
+/// When `index` is present it is authoritative (OpenAI chat-completions).
+/// When it is missing, continue the last open call for argument-only
+/// fragments. Some OpenAI-compatible local servers omit `index` on later
+/// argument pieces of the same call. A delta that introduces a different
+/// non-empty `id` (or a different function name while the prior call already
+/// has one) opens a new slot so two distinct calls without `index` do not
+/// merge.
+fn stream_tool_call_delta_slot(
+    delta: &StreamToolCallDelta,
+    tool_calls: &[StreamToolCallAccumulator],
+) -> usize {
+    if let Some(index) = delta.index {
+        return index;
+    }
+    if tool_calls.is_empty() {
+        return 0;
+    }
+
+    let delta_id = delta.id.as_ref().filter(|value| !value.is_empty());
+    let delta_name = delta
+        .function
+        .as_ref()
+        .and_then(|function| function.name.as_ref())
+        .or(delta.name.as_ref())
+        .filter(|value| !value.is_empty());
+
+    // Argument-only fragment: keep appending to the open call.
+    if delta_id.is_none() && delta_name.is_none() {
+        return tool_calls.len() - 1;
+    }
+
+    let last = &tool_calls[tool_calls.len() - 1];
+    if let Some(id) = delta_id {
+        match last.id.as_ref() {
+            Some(last_id) if last_id != id => return tool_calls.len(),
+            _ => return tool_calls.len() - 1,
+        }
+    }
+
+    if let Some(name) = delta_name {
+        match last.name.as_ref() {
+            Some(last_name) if last_name != name => return tool_calls.len(),
+            _ => return tool_calls.len() - 1,
+        }
+    }
+
+    tool_calls.len() - 1
+}
+
 impl StreamToolCallAccumulator {
     fn apply_delta(&mut self, delta: &StreamToolCallDelta) {
         if let Some(id) = delta.id.as_ref().filter(|value| !value.is_empty()) {
@@ -2630,6 +2691,20 @@ fn is_valid_mistral_tool_call_id(id: &str) -> bool {
     id.len() == 9 && id.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+/// Read the `tool_call_id` out of the leading JSON envelope of a tool-result
+/// content string, tolerating trailing bytes.
+///
+/// Some replay paths concatenate a follow-up turn onto the result text, which
+/// leaves the envelope itself intact but makes the whole string invalid JSON.
+/// Parsing just the first value recovers the id the result belongs to, so the
+/// request keeps a `role=tool` message that carries its `tool_call_id` (strict
+/// providers reject the entire request otherwise).
+fn recover_leading_tool_call_id(content: &str) -> Option<String> {
+    let mut values = serde_json::Deserializer::from_str(content).into_iter::<serde_json::Value>();
+    let value = values.next()?.ok()?;
+    value.get("tool_call_id")?.as_str().map(ToString::to_string)
+}
+
 fn reserve_tool_call_id_for_contract(
     targets_mistral_tool_call_contract: bool,
     raw_id: Option<String>,
@@ -2713,6 +2788,27 @@ fn parse_sse_line(line: &str) -> StreamResult<Option<StreamChunk>> {
     Ok(None)
 }
 
+/// Decode a complete SSE line from raw bytes. An HTTP read may split a UTF-8
+/// code point across reads, but the ASCII newline delimiter (`0x0A`) cannot
+/// occur inside any multi-byte UTF-8 sequence. Buffering raw bytes until `\n`
+/// avoids quadratic buffer shifting and decodes every complete line in one pass.
+fn decode_sse_line<'a>(
+    partial: &mut Vec<u8>,
+    segment: &'a [u8],
+) -> Option<std::borrow::Cow<'a, str>> {
+    let Some(line) = segment.strip_suffix(b"\n") else {
+        partial.extend_from_slice(segment);
+        return None;
+    };
+    if partial.is_empty() {
+        return Some(String::from_utf8_lossy(line));
+    }
+    partial.extend_from_slice(line);
+    let text = String::from_utf8_lossy(partial).into_owned();
+    partial.clear();
+    Some(std::borrow::Cow::Owned(text))
+}
+
 /// Convert SSE byte stream to text chunks.
 /// Convert an SSE byte stream into structured chunks. `idle_timeout` is the
 /// streaming client's read-idle bound; it names the bound that fired in
@@ -2725,7 +2821,7 @@ fn sse_bytes_to_chunks(
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamChunk>>(100);
 
     let handle = ::zeroclaw_spawn::spawn!(async move {
-        let mut buffer = String::new();
+        let mut partial_line = Vec::new();
 
         match response.error_for_status_ref() {
             Ok(_) => {}
@@ -2738,41 +2834,14 @@ fn sse_bytes_to_chunks(
         }
 
         let mut bytes_stream = response.bytes_stream();
-        // Accumulate partial UTF-8 sequences that may be split across
-        // HTTP/1.1 chunked transfer boundaries (e.g. 3-byte CJK chars).
-        let mut utf8_buf: Vec<u8> = Vec::new();
 
         'stream: while let Some(item) = bytes_stream.next().await {
             match item {
                 Ok(bytes) => {
-                    utf8_buf.extend_from_slice(&bytes);
-                    let text = match std::str::from_utf8(&utf8_buf) {
-                        Ok(s) => {
-                            let owned = s.to_string();
-                            utf8_buf.clear();
-                            owned
-                        }
-                        Err(e) => {
-                            let valid_up_to = e.valid_up_to();
-                            if valid_up_to == 0 && utf8_buf.len() < 4 {
-                                // Could still be an incomplete multi-byte char; wait for more data
-                                continue;
-                            }
-                            let valid =
-                                String::from_utf8_lossy(&utf8_buf[..valid_up_to]).into_owned();
-                            utf8_buf.drain(..valid_up_to);
-                            valid
-                        }
-                    };
-                    if text.is_empty() {
-                        continue;
-                    }
-
-                    buffer.push_str(&text);
-
-                    while let Some(pos) = buffer.find('\n') {
-                        let line = buffer[..pos].to_string();
-                        buffer.drain(..=pos);
+                    for segment in bytes.split_inclusive(|&byte| byte == b'\n') {
+                        let Some(line) = decode_sse_line(&mut partial_line, segment) else {
+                            continue;
+                        };
 
                         if line.trim().strip_prefix("data:").map(str::trim) == Some("[DONE]") {
                             break 'stream;
@@ -2841,7 +2910,7 @@ fn sse_bytes_to_events_for_contract(
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
     let handle = ::zeroclaw_spawn::spawn!(async move {
-        let mut buffer = String::new();
+        let mut partial_line = Vec::new();
         let mut tool_calls: Vec<StreamToolCallAccumulator> = Vec::new();
         let mut used_tool_call_ids = std::collections::HashSet::new();
         let mut emitted_tool_calls = false;
@@ -2858,38 +2927,13 @@ fn sse_bytes_to_events_for_contract(
         }
 
         let mut bytes_stream = response.bytes_stream();
-        // Accumulate partial UTF-8 sequences split across chunk boundaries.
-        let mut utf8_buf: Vec<u8> = Vec::new();
         'stream: while let Some(item) = bytes_stream.next().await {
             match item {
                 Ok(bytes) => {
-                    utf8_buf.extend_from_slice(&bytes);
-                    let text = match std::str::from_utf8(&utf8_buf) {
-                        Ok(s) => {
-                            let owned = s.to_string();
-                            utf8_buf.clear();
-                            owned
-                        }
-                        Err(e) => {
-                            let valid_up_to = e.valid_up_to();
-                            if valid_up_to == 0 && utf8_buf.len() < 4 {
-                                continue;
-                            }
-                            let valid =
-                                String::from_utf8_lossy(&utf8_buf[..valid_up_to]).into_owned();
-                            utf8_buf.drain(..valid_up_to);
-                            valid
-                        }
-                    };
-                    if text.is_empty() {
-                        continue;
-                    }
-
-                    buffer.push_str(&text);
-
-                    while let Some(pos) = buffer.find('\n') {
-                        let line = buffer[..pos].to_string();
-                        buffer.drain(..=pos);
+                    for segment in bytes.split_inclusive(|&byte| byte == b'\n') {
+                        let Some(line) = decode_sse_line(&mut partial_line, segment) else {
+                            continue;
+                        };
 
                         // Custom proxy events for pre-executed tool calls
                         // (e.g. claude-max-api-proxy streaming x_tool_start/x_tool_result)
@@ -2948,7 +2992,7 @@ fn sse_bytes_to_events_for_contract(
 
                             if let Some(deltas) = choice.delta.tool_calls.as_ref() {
                                 for delta in deltas {
-                                    let index = delta.index.unwrap_or(tool_calls.len());
+                                    let index = stream_tool_call_delta_slot(delta, &tool_calls);
                                     if index >= tool_calls.len() {
                                         tool_calls.resize_with(index + 1, Default::default);
                                     }
@@ -2995,6 +3039,18 @@ fn sse_bytes_to_events_for_contract(
                     return;
                 }
             }
+        }
+
+        // Some compatible endpoints close after a complete terminal sentinel
+        // without a final newline. Do not infer completion from an unfinished
+        // JSON response, partial sentinel, or trailing incomplete UTF-8 bytes.
+        if std::str::from_utf8(&partial_line)
+            .ok()
+            .and_then(|line| line.strip_prefix("data:"))
+            .map(str::trim)
+            == Some("[DONE]")
+        {
+            saw_completion = true;
         }
 
         if !emitted_tool_calls {
@@ -3330,8 +3386,11 @@ impl OpenAiCompatibleModelProvider {
         } else {
             messages
         };
-        let prepared =
-            multimodal::prepare_messages_for_provider(messages, &self.multimodal).await?;
+        let prepared = multimodal::prepare_messages_for_provider(
+            messages,
+            multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
+        )
+        .await?;
         Ok(prepared.messages)
     }
 
@@ -3665,7 +3724,54 @@ impl OpenAiCompatibleModelProvider {
                         name: tool_name,
                     };
                 }
-
+                // A tool turn whose envelope did not parse (for example a replay
+                // path appended a follow-up turn to the result text) must still
+                // carry the id its result belongs to: strict providers reject the
+                // request when `role=tool` arrives without `tool_call_id`. Read
+                // the id out of the leading JSON envelope, ignoring trailing
+                // bytes, and fall back to the most recent assistant tool call.
+                // Groq native tool calling also requires the tool `name` on
+                // every role-tool message. Resolve it with the same
+                // `tool_name_map` lookup the whole-envelope branch uses, keyed
+                // by the raw id recovered from the leading envelope.
+                let recovered_tool_name = if message.role == "tool" {
+                    recover_leading_tool_call_id(&message.content)
+                        .and_then(|raw_id| tool_name_map.get(raw_id.as_str()).cloned())
+                } else {
+                    None
+                };
+                let recovered_tool_call_id = (message.role == "tool").then(|| {
+                    let recovered = recover_leading_tool_call_id(&message.content)
+                        .map(|raw_id| {
+                            // Resolve through the same map the whole-envelope
+                            // branch uses: a contract that rewrites ids (Mistral
+                            // uses nine alphanumeric characters) must see the call
+                            // and its result carry the same id, or the request is
+                            // rejected just like the missing-field case.
+                            tool_call_id_map.get(raw_id.as_str()).cloned().unwrap_or_else(|| {
+                                let normalized = reserve_tool_call_id_for_contract(
+                                    targets_mistral_tool_call_contract,
+                                    Some(raw_id.clone()),
+                                    &mut used_tool_call_ids,
+                                );
+                                tool_call_id_map.insert(raw_id, normalized.clone());
+                                normalized
+                            })
+                        })
+                        .or_else(|| last_assistant_tool_call_ids.first().cloned());
+                    if recovered.is_none() {
+                        ::zeroclaw_log::record!(
+                            WARN,
+                            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                                .with_attrs(::serde_json::json!({
+                                    "content_chars": message.content.chars().count(),
+                                })),
+                            "tool-result message serialized without tool_call_id: neither the leading envelope nor the preceding assistant turn supplied an id"
+                        );
+                    }
+                    recovered
+                }).flatten();
                 NativeMessage {
                     role: message.role.clone(),
                     content: Some(self.message_content_for_role(
@@ -3673,12 +3779,12 @@ impl OpenAiCompatibleModelProvider {
                         &message.content,
                         allow_user_image_parts,
                     )),
-                    tool_call_id: None,
+                    tool_call_id: recovered_tool_call_id,
                     tool_calls: None,
                     reasoning_content: None,
                     reasoning: None,
                     thinking_blocks: None,
-                    name: None,
+                    name: recovered_tool_name,
                 }
             })
             .collect();
@@ -5395,6 +5501,25 @@ mod tests {
     fn sanitize_tool_arguments_empty_or_whitespace_becomes_empty_object() {
         assert_eq!(sanitize_tool_arguments("f", ""), "{}");
         assert_eq!(sanitize_tool_arguments("f", "   \n\t  "), "{}");
+    }
+
+    /// A tool-result envelope that some replay path extended with trailing
+    /// prose is still readable: take the leading JSON value and keep the id so
+    /// `role=tool` never reaches the wire without `tool_call_id`.
+    #[test]
+    fn recover_leading_tool_call_id_tolerates_trailing_turn() {
+        assert_eq!(
+            recover_leading_tool_call_id(
+                "{\"content\":\"out\",\"tool_call_id\":\"call_1\"}\n\ngrade the host"
+            ),
+            Some("call_1".to_string())
+        );
+        assert_eq!(recover_leading_tool_call_id("plain tool output"), None);
+        assert_eq!(
+            recover_leading_tool_call_id("{\"content\":\"out\"}"),
+            None,
+            "an envelope without an id yields nothing"
+        );
     }
 
     /// The `/models` success path buffers the whole body before parsing, so a
@@ -10020,16 +10145,16 @@ mod tests {
         // The path-read step stores raw bytes; PEM parsing happens in http_client().
         // Writing invalid PEM to a temp file: read succeeds (bytes stored), then
         // http_client() logs a WARN and falls back to system roots — no panic, no error.
-        let path = format!("/tmp/zeroclaw-test-invalid-pem-{}.pem", std::process::id());
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("invalid.pem");
         std::fs::write(&path, b"not-a-valid-pem").unwrap();
         let p = OpenAiCompatibleModelProvider::builder("test")
             .display_name("test")
             .base_url("https://example.com")
             .credential(None)
             .auth_style(AuthStyle::Bearer)
-            .tls_ca_cert_path(&path)
+            .tls_ca_cert_path(path.to_str().expect("UTF-8 test path"))
             .build();
-        std::fs::remove_file(&path).ok();
         assert!(
             p.tls_ca_cert_pem.is_some(),
             "readable file (even with bad PEM) must populate tls_ca_cert_pem bytes"
@@ -10044,19 +10169,16 @@ mod tests {
     fn with_tls_ca_cert_path_invalid_pem_streaming_http_client_still_builds() {
         // Streaming requests use a separate client builder, so the TLS override
         // must degrade the same way there: warn, use system roots, and keep going.
-        let path = format!(
-            "/tmp/zeroclaw-test-invalid-pem-streaming-{}.pem",
-            std::process::id()
-        );
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("invalid.pem");
         std::fs::write(&path, b"not-a-valid-pem").unwrap();
         let p = OpenAiCompatibleModelProvider::builder("test")
             .display_name("test")
             .base_url("https://example.com")
             .credential(None)
             .auth_style(AuthStyle::Bearer)
-            .tls_ca_cert_path(&path)
+            .tls_ca_cert_path(path.to_str().expect("UTF-8 test path"))
             .build();
-        std::fs::remove_file(&path).ok();
         assert!(
             p.tls_ca_cert_pem.is_some(),
             "readable file (even with bad PEM) must populate tls_ca_cert_pem bytes"
@@ -10193,6 +10315,58 @@ mod tests {
             matches!(events.last(), Some(Ok(StreamEvent::Final))),
             "got: {events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn eof_after_done_without_newline_preserves_content_and_usage() {
+        let events = collect_stream_events(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2,\"total_tokens\":9}}\n\ndata: [DONE]",
+        ).await;
+        assert!(
+            events.iter().all(Result::is_ok),
+            "complete sentinel must terminate: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Ok(StreamEvent::TextDelta(c)) if c.delta == "hi"))
+        );
+        assert!(events.iter().any(|e| matches!(e, Ok(StreamEvent::Usage(u)) if u.input_tokens == Some(7) && u.output_tokens == Some(2))));
+        assert!(matches!(events.last(), Some(Ok(StreamEvent::Final))));
+    }
+
+    #[tokio::test]
+    async fn eof_after_done_with_incomplete_utf8_is_still_truncated() {
+        let body: &'static [u8] = b"data: [DONE]\xe2\x82";
+        let response = reqwest::Response::from(
+            axum::http::Response::builder()
+                .status(reqwest::StatusCode::OK)
+                .body(reqwest::Body::from(body))
+                .expect("test response should build"),
+        );
+        let events: Vec<_> = sse_bytes_to_events(response, false).collect().await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Ok(StreamEvent::Final))),
+            "incomplete UTF-8 must not emit Final: {events:?}"
+        );
+        assert!(
+            matches!(events.last(), Some(Err(StreamError::Http(message))) if message.contains("truncated")),
+            "expected truncation error: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_with_partial_terminal_data_is_still_truncated() {
+        for body in [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DON",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\"}]}",
+        ] {
+            let events = collect_stream_events(body).await;
+            assert!(!events.iter().any(|e| matches!(e, Ok(StreamEvent::Final))));
+            assert!(matches!(events.last(), Some(Err(_))));
+        }
     }
 
     #[tokio::test]
@@ -11552,6 +11726,76 @@ mod tests {
             converted[0].content.as_ref(),
             Some(MessageContent::Text(value)) if value == "done"
         ));
+    }
+
+    /// A contract that rewrites ids (Mistral allows nine alphanumeric
+    /// characters) must see the assistant call and its tool result carry the
+    /// same id, including when the result envelope only parses as a leading
+    /// JSON value because a replayed turn was appended to it.
+    #[test]
+    fn convert_messages_for_native_maps_recovered_tool_id_through_contract() {
+        let input = vec![
+            ChatMessage::user("run it"),
+            ChatMessage::assistant(
+                r#"{"content":null,"tool_calls":[{"id":"call_1","name":"shell","arguments":"{}"}]}"#,
+            ),
+            ChatMessage::tool(
+                "{\"tool_call_id\":\"call_1\",\"content\":\"out\",\"attachments\":[]}\n\ngo again",
+            ),
+        ];
+        let provider = make_model_provider("mistral", "https://api.mistral.ai", None);
+        let converted = provider.convert_messages_for_native(&input, true);
+
+        let call_id = converted[1]
+            .tool_calls
+            .as_ref()
+            .expect("the assistant turn keeps its tool call")[0]
+            .id
+            .clone()
+            .expect("the assistant call carries an id");
+        assert_eq!(call_id.len(), 9, "the Mistral contract rewrites ids");
+        assert_eq!(
+            converted[2].tool_call_id.as_deref(),
+            Some(call_id.as_str()),
+            "a recovered result id must be resolved through the same map as the call"
+        );
+    }
+
+    /// A recovered tool result must also carry the paired assistant
+    /// tool-call's `name`: Groq requires it on every role-tool message, so
+    /// leaving it unset would keep replaying damaged envelopes failing there
+    /// even after the id is restored.
+    #[test]
+    fn convert_messages_for_native_recovers_tool_result_name_from_tool_name_map() {
+        let input = vec![
+            ChatMessage::user("run it"),
+            ChatMessage::assistant(
+                r#"{"content":null,"tool_calls":[{"id":"call_1","name":"shell","arguments":"{}"}]}"#,
+            ),
+            ChatMessage::tool(
+                "{\"tool_call_id\":\"call_1\",\"content\":\"out\",\"attachments\":[]}\n\ngo again",
+            ),
+        ];
+        let provider = make_model_provider("test", "https://example.com", None);
+        let converted = provider.convert_messages_for_native(&input, true);
+
+        let carrier_call_id = converted[1]
+            .tool_calls
+            .as_ref()
+            .expect("the assistant turn keeps its tool call")[0]
+            .id
+            .clone()
+            .expect("the assistant call carries an id");
+        assert_eq!(
+            converted[2].tool_call_id.as_deref(),
+            Some(carrier_call_id.as_str()),
+            "a recovered result id must be resolved through the same map as the call"
+        );
+        assert_eq!(
+            converted[2].name.as_deref(),
+            Some("shell"),
+            "a recovered result must carry the paired assistant tool-call's name"
+        );
     }
 
     #[tokio::test]
@@ -14252,6 +14496,161 @@ mod tests {
         assert_eq!(tool_call.id, "call_1");
         assert_eq!(tool_call.name, "shell");
         assert_eq!(tool_call.arguments, r#"{"command":"date"}"#);
+    }
+
+    #[test]
+    fn stream_tool_call_delta_slot_continues_last_when_omitted() {
+        let empty: Vec<StreamToolCallAccumulator> = Vec::new();
+        let one = vec![StreamToolCallAccumulator {
+            id: Some("call_1".to_string()),
+            name: Some("memory_store".to_string()),
+            arguments: "{".to_string(),
+            extra_content: None,
+        }];
+        let arg_only = StreamToolCallDelta {
+            index: None,
+            id: None,
+            function: Some(StreamFunctionDelta {
+                name: None,
+                arguments: Some(r#""key":"x"}"#.to_string()),
+            }),
+            name: None,
+            arguments: None,
+            extra_content: None,
+        };
+        assert_eq!(stream_tool_call_delta_slot(&arg_only, &empty), 0);
+        assert_eq!(stream_tool_call_delta_slot(&arg_only, &one), 0);
+        assert_eq!(
+            stream_tool_call_delta_slot(
+                &StreamToolCallDelta {
+                    index: Some(1),
+                    id: None,
+                    function: None,
+                    name: None,
+                    arguments: None,
+                    extra_content: None,
+                },
+                &one
+            ),
+            1
+        );
+        // Old unwrap_or(len) would have returned 1 here and opened a 2nd slot.
+        assert_ne!(stream_tool_call_delta_slot(&arg_only, &one), 1);
+    }
+
+    #[test]
+    fn stream_tool_call_accumulator_keeps_args_when_index_omitted() {
+        // llama.cpp / some OpenAI-compatible servers omit `index` on later
+        // fragments and may put the first `{` on the same delta as `name`.
+        // Missing-index argument deltas must continue the open call.
+        let mut tool_calls: Vec<StreamToolCallAccumulator> = Vec::new();
+        let deltas = [
+            StreamToolCallDelta {
+                index: None,
+                id: Some("call_mem".to_string()),
+                function: Some(StreamFunctionDelta {
+                    name: Some("memory_store".to_string()),
+                    arguments: Some("{".to_string()),
+                }),
+                name: None,
+                arguments: None,
+                extra_content: None,
+            },
+            StreamToolCallDelta {
+                index: None,
+                id: None,
+                function: Some(StreamFunctionDelta {
+                    name: None,
+                    arguments: Some(
+                        r#""key":"dog_name","content":"My dog is named Biscuit.","category":"core"}"#
+                            .to_string(),
+                    ),
+                }),
+                name: None,
+                arguments: None,
+                extra_content: None,
+            },
+        ];
+        for delta in &deltas {
+            let index = stream_tool_call_delta_slot(delta, &tool_calls);
+            if index >= tool_calls.len() {
+                tool_calls.resize_with(index + 1, Default::default);
+            }
+            tool_calls[index].apply_delta(delta);
+        }
+        assert_eq!(
+            tool_calls.len(),
+            1,
+            "omitted index must not open a second call"
+        );
+        let mut used_tool_call_ids = std::collections::HashSet::new();
+        let tool_call = tool_calls
+            .pop()
+            .unwrap()
+            .into_provider_tool_call(false, &mut used_tool_call_ids)
+            .expect("accumulator should emit tool call");
+        assert_eq!(tool_call.name, "memory_store");
+        assert_eq!(
+            tool_call.arguments,
+            r#"{"key":"dog_name","content":"My dog is named Biscuit.","category":"core"}"#
+        );
+    }
+
+    #[test]
+    fn stream_tool_call_delta_slot_separates_distinct_calls_without_index() {
+        // Two complete calls streamed without `index` must not merge.
+        let mut tool_calls: Vec<StreamToolCallAccumulator> = Vec::new();
+        let deltas = [
+            StreamToolCallDelta {
+                index: None,
+                id: Some("call_a".to_string()),
+                function: Some(StreamFunctionDelta {
+                    name: Some("memory_store".to_string()),
+                    arguments: Some(r#"{"key":"a"}"#.to_string()),
+                }),
+                name: None,
+                arguments: None,
+                extra_content: None,
+            },
+            StreamToolCallDelta {
+                index: None,
+                id: Some("call_b".to_string()),
+                function: Some(StreamFunctionDelta {
+                    name: Some("shell".to_string()),
+                    arguments: Some(r#"{"command":"date"}"#.to_string()),
+                }),
+                name: None,
+                arguments: None,
+                extra_content: None,
+            },
+        ];
+        for delta in &deltas {
+            let index = stream_tool_call_delta_slot(delta, &tool_calls);
+            if index >= tool_calls.len() {
+                tool_calls.resize_with(index + 1, Default::default);
+            }
+            tool_calls[index].apply_delta(delta);
+        }
+        assert_eq!(
+            tool_calls.len(),
+            2,
+            "distinct ids without index stay separate"
+        );
+        let mut used_tool_call_ids = std::collections::HashSet::new();
+        let first = tool_calls
+            .remove(0)
+            .into_provider_tool_call(false, &mut used_tool_call_ids)
+            .expect("first call");
+        let second = tool_calls
+            .remove(0)
+            .into_provider_tool_call(false, &mut used_tool_call_ids)
+            .expect("second call");
+        assert_eq!(first.id, "call_a");
+        assert_eq!(first.name, "memory_store");
+        assert_eq!(first.arguments, r#"{"key":"a"}"#);
+        assert_eq!(second.id, "call_b");
+        assert_eq!(second.name, "shell");
+        assert_eq!(second.arguments, r#"{"command":"date"}"#);
     }
 
     #[test]
@@ -17749,5 +18148,125 @@ mod tests {
             !text.contains("[Tool attachments: 1]"),
             "the declared count header must not ride the delivered text: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn sse_decoders_drain_final_events_after_invalid_utf8_and_split_multibyte() {
+        use axum::{Router, body::Body, routing::get};
+        use futures_util::StreamExt;
+
+        // Build two network chunks:
+        // Chunk 1: a malformed 0xFF byte, followed immediately in the SAME read by a
+        // complete SSE event, followed by the first 2 bytes of a 3-byte UTF-8 char ('中' = E4 B8 AD).
+        // Chunk 2: the final byte (0xAD) completing '中' and closing the SSE event + [DONE].
+        let mut chunk1 = Vec::new();
+        chunk1.push(0xFF);
+        chunk1.extend_from_slice(
+            b"\ndata: {\"choices\":[{\"delta\":{\"content\":\"after-bad\"}}]}\n",
+        );
+        chunk1.extend_from_slice(b"data: {\"choices\":[{\"delta\":{\"content\":\"");
+        chunk1.extend_from_slice(&[0xE4, 0xB8]); // first 2 bytes of '中'
+
+        let mut chunk2 = Vec::new();
+        chunk2.push(0xAD); // final byte of '中'
+        chunk2.extend_from_slice(b"\"}}]}\ndata: [DONE]\n");
+
+        let c1 = chunk1.clone();
+        let c2 = chunk2.clone();
+        let app = Router::new().route(
+            "/sse",
+            get(move || {
+                let c1 = c1.clone();
+                let c2 = c2.clone();
+                async move {
+                    let s = futures_util::stream::iter(vec![
+                        Ok::<_, std::io::Error>(c1),
+                        Ok::<_, std::io::Error>(c2),
+                    ]);
+                    Body::from_stream(s)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let bound = crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT);
+
+        // 1. Verify sse_bytes_to_chunks
+        let resp = client
+            .get(format!("http://{addr}/sse"))
+            .send()
+            .await
+            .unwrap();
+        let chunks: Vec<String> = sse_bytes_to_chunks(resp, false, bound)
+            .filter_map(|item| async move {
+                let c = item.ok()?;
+                (!c.is_final && !c.delta.is_empty()).then_some(c.delta)
+            })
+            .collect()
+            .await;
+        assert_eq!(chunks, vec!["after-bad".to_string(), "中".to_string()]);
+
+        // 2. Verify sse_bytes_to_events_for_contract
+        let resp2 = client
+            .get(format!("http://{addr}/sse"))
+            .send()
+            .await
+            .unwrap();
+        let events: Vec<String> = sse_bytes_to_events_for_contract(resp2, false, false, bound)
+            .filter_map(|item| async move {
+                match item.ok()? {
+                    StreamEvent::TextDelta(c) if !c.delta.is_empty() => Some(c.delta),
+                    _ => None,
+                }
+            })
+            .collect()
+            .await;
+        assert_eq!(events, vec!["after-bad".to_string(), "中".to_string()]);
+
+        // 3. Verify single-read, 1-byte, and 7-byte chunking across mixed invalid UTF-8 + valid
+        // multi-byte chars + completion sentinel on both streaming APIs.
+        {
+            use futures_util::TryStreamExt as _;
+            const WIRE: &[u8] =
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"a\xff\xc3\xa9\xfez\"}}]}\r\n\
+                \r\ndata: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}\n\ndata: [DONE]\n\n";
+            for width in [WIRE.len(), 1, 7] {
+                let response = || {
+                    let reads = stream::iter(WIRE.chunks(width).map(Ok::<_, std::io::Error>));
+                    let body = reqwest::Body::wrap_stream(reads);
+                    reqwest::Response::from(axum::http::Response::new(body))
+                };
+                let chunks: Vec<_> = sse_bytes_to_chunks(
+                    response(),
+                    false,
+                    crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+                )
+                .try_collect()
+                .await
+                .unwrap();
+                assert!(
+                    matches!(chunks.as_slice(), [first, tail, end]
+                        if first.delta == "a\u{FFFD}é\u{FFFD}z" && !first.is_final
+                            && tail.delta == "tail" && !tail.is_final && end.is_final),
+                    "width {width}: {chunks:?}"
+                );
+                let events: Vec<_> = sse_bytes_to_events(response(), false)
+                    .try_collect()
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(events.as_slice(), [StreamEvent::TextDelta(first), StreamEvent::TextDelta(tail), StreamEvent::Final]
+                        if first.delta == "a\u{FFFD}é\u{FFFD}z" && tail.delta == "tail"),
+                    "width {width}: {events:?}"
+                );
+            }
+        }
+
+        server.abort();
     }
 }
