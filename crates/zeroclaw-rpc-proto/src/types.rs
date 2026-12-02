@@ -1718,8 +1718,7 @@ rpc_type! {
 // ── Session update notifications ─────────────────────────────────────
 // ══════════════════════════════════════════════════════════════════════
 
-/// Typed session update events pushed via `session/update` notifications.
-/// Replaces the hand-built `notification_for_turn_event` function.
+/// ACP plan-store operation whose durable projection failed.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -1728,6 +1727,7 @@ pub enum PlanPersistenceOperation {
     Write,
 }
 
+/// Stable status reported when ACP plan persistence is unavailable.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -1735,6 +1735,8 @@ pub enum PlanPersistenceStatus {
     Unavailable,
 }
 
+/// Typed session update events pushed via `session/update` notifications.
+/// Replaces the hand-built `notification_for_turn_event` function.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
