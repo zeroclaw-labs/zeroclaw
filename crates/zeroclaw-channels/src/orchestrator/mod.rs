@@ -8,6 +8,8 @@ pub mod consolidation;
 pub mod media_pipeline;
 #[cfg(feature = "channel-mqtt")]
 pub mod mqtt;
+#[cfg(test)]
+mod turn_characterization;
 
 // Channel types imported directly from source crates (no shim files)
 #[cfg(feature = "channel-amqp")]
@@ -27101,7 +27103,7 @@ api_key = "anthropic-key"
     /// lifecycle test focused on the real post-tool transition rather than an
     /// approval-path short circuit.
     #[allow(clippy::too_many_arguments)]
-    fn test_runtime_ctx_with_observer_and_tools(
+    pub(super) fn test_runtime_ctx_with_observer_and_tools(
         channel: Arc<dyn Channel>,
         model_provider: Arc<dyn ModelProvider>,
         prompt_config: zeroclaw_config::schema::Config,
@@ -58595,7 +58597,7 @@ Done."#;
         );
     }
 
-    // --- Surface 1(a) regression tests ---
+    // --- Channel prompt tool-framing regression tests ---
 
     fn build_msg_for_signal_test() -> zeroclaw_api::channel::ChannelMessage {
         zeroclaw_api::channel::ChannelMessage {
@@ -58873,7 +58875,7 @@ Done."#;
         // The wrapper now unpacks only the channel-name and bot_mention
         // from the ChannelMessage into `build_channel_system_prompt`. The
         // volatile per-turn fields (reply_target, sender, message_id) live
-        // in the turn-context preamble, not here. See
+        // in the turn-context preamble, not here.
         let msg = channel_message("discord", None);
         let prompt = build_channel_system_prompt_for_message("Base.", &msg, None);
         assert!(
