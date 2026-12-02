@@ -10,6 +10,7 @@ use zeroclaw_config::schema::{LinkedInContentConfig, LinkedInImageConfig};
 pub struct LinkedInTool {
     security: Arc<SecurityPolicy>,
     workspace_dir: PathBuf,
+    live_config: Option<zeroclaw_config::live::LiveConfigHandle>,
     api_version: String,
     content_config: LinkedInContentConfig,
     image_config: LinkedInImageConfig,
@@ -26,10 +27,16 @@ impl LinkedInTool {
         Self {
             security,
             workspace_dir,
+            live_config: None,
             api_version,
             content_config,
             image_config,
         }
+    }
+
+    pub fn with_live_config(mut self, config: zeroclaw_config::live::LiveConfigHandle) -> Self {
+        self.live_config = Some(config);
+        self
     }
 
     fn is_write_action(action: &str) -> bool {
@@ -258,7 +265,12 @@ impl Tool for LinkedInTool {
                             let image_bytes = tokio::fs::read(&image_path).await?;
                             let creds = client.get_credentials().await?;
                             let image_urn = client
-                                .upload_image(&image_bytes, &creds.access_token, &creds.person_id)
+                                .upload_image_with_policy(
+                                    &image_bytes,
+                                    &creds.access_token,
+                                    &creds.person_id,
+                                    self.live_config.as_ref(),
+                                )
                                 .await?;
 
                             let post_id = client
