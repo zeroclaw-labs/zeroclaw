@@ -83,6 +83,7 @@ fn history_deltas_publish_only_the_committed_coordinates() {
     let root = origin();
     let mut index = rules::HistoryIndex::from_history(std::slice::from_ref(&root)).unwrap();
     let mut turn = accepted(&root);
+    let proposed = turn.clone();
     let delta = index.plan(&request(&root, vec![turn.clone()])).unwrap();
     assert!(index.get_event(&turn.event_id).is_none());
     turn.sequence = 2;
@@ -90,6 +91,7 @@ fn history_deltas_publish_only_the_committed_coordinates() {
     index.commit(delta, std::slice::from_ref(&turn));
     assert_eq!(index.get_event(&turn.event_id), Some(&turn));
     assert!(index.plan(&request(&root, vec![turn])).is_err());
+    assert!(index.plan(&request(&root, vec![proposed])).is_err());
 }
 
 #[test]
