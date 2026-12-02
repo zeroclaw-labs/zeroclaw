@@ -117,8 +117,18 @@ unchanged: zero is the empty prefix, one is the first event, and a cursor reject
 gaps, repeats, wraparound, or a different stream. A logical session can contain
 separate root and child ordering domains; source protocols do not form IDs.
 
-Concrete backends, admission/recovery rules, caller wiring, and one-way legacy
-migration are separate follow-up layers. Native capture and migration must
+Shared historical validation lives beside the contract: `HistoryIndex` checks
+lifecycle and reference coordinates, `PayloadIndex` checks codec reachability
+and erasure, and frozen lineage selects an ancestor prefix for a branch. These
+are disposable projections of committed facts, with transaction-local deltas
+that publish only after a backend commit. They do not own live authorization,
+scheduling, or another durable copy of session state. Both backend implementations
+must use these same rules. Unknown codecs stay readable but cannot authorize
+reference mutation or erasure. A previously observed tool start makes a turn
+ineligible for automatic requeue, even if its final outcome is unavailable.
+
+Concrete backends, execution recovery, caller wiring, and one-way legacy
+migration remain follow-up layers. Native capture and migration must
 preserve current session isolation and erasure contracts and remain subject to
 the #10526 plaintext-first amendment and Core boundary decisions tracked in
 #12712. This contract alone does not establish crash recovery or enable replay.
