@@ -1850,7 +1850,7 @@ impl RpcDispatcher {
         // removes that precondition: sessions are now stamped with their owner
         // on both the live and durable records, and resume, prompt,
         // rehydration and approval binding are all predicated on owner match
-        // (see `resolve_session_record` / `authorize_session_owner` /
+        // (see `resolve_session_record_for_mode` / `authorize_session_owner` /
         // `resume_existing`'s `expected_owner`). A constrained principal can no
         // longer reach another's session by ID, so the outright refusal is
         // lifted and the selector is composed into that principal's own,
@@ -3928,7 +3928,7 @@ impl RpcDispatcher {
         let ledger = CertLedger::open_at(&data_dir, Some(audit), crl_path)
             .map_err(|e| rpc_err(INTERNAL_ERROR, format!("cert ledger: {e}")))?;
 
-        // Gate on ledger status (A5): revoked cannot self-renew; an unknown cert
+        // Gate on ledger status: revoked cannot self-renew; an unknown cert
         // must re-enroll rather than renew.
         match ledger
             .status_of(fingerprint)
@@ -8617,7 +8617,7 @@ impl RpcDispatcher {
 
     /// Set a session's display name.
     async fn handle_session_rename(&self, params: &Value) -> RpcResult {
-        const MAX_SESSION_NAME_CHARS: usize = 200;
+        use zeroclaw_api::session_keys::MAX_SESSION_NAME_CHARS;
         let req: SessionRenameParams = parse_params(params)?;
         let name = req.name.trim();
         if name.is_empty() {
@@ -21567,7 +21567,7 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl crate::sop::DecisionModel for PausedSopDecision {
+    impl zeroclaw_api::decision::DecisionModel for PausedSopDecision {
         fn id(&self) -> &str {
             "paused"
         }
@@ -21575,8 +21575,8 @@ mod tests {
         async fn ask(
             &self,
             _state: Value,
-            _questions: std::collections::BTreeMap<String, crate::sop::decision::Question>,
-        ) -> anyhow::Result<crate::sop::decision::Answers> {
+            _questions: std::collections::BTreeMap<String, zeroclaw_api::decision::Question>,
+        ) -> anyhow::Result<zeroclaw_api::decision::Answers> {
             self.entered.notify_one();
             self.release.notified().await;
             // RunStrict admits this synthetic outage, so only authorization
@@ -21618,7 +21618,7 @@ mod tests {
                     .with_store(Arc::clone(&store))
                     .with_decision_models(std::collections::HashMap::from([(
                         "paused".into(),
-                        model.clone() as Arc<dyn crate::sop::DecisionModel>,
+                        model.clone() as Arc<dyn zeroclaw_api::decision::DecisionModel>,
                     )]));
                 replacement.set_sops_for_test(vec![sop.clone()]);
                 *engine.lock().unwrap() = replacement;
@@ -29793,7 +29793,7 @@ mod tests {
 
     // cost/org: null only for a genuinely-absent snapshot; any other read failure
     // (unreadable file, a directory at the path, bad JSON) surfaces as an error so a
-    // broken deployment is not mistaken for a vanilla one. (Audacity88/JordanTheJet,)
+    // broken deployment is not mistaken for a vanilla one.
     #[test]
     fn cost_org_absent_returns_null() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -31174,7 +31174,7 @@ mod tests {
             "an active cert should renew"
         );
 
-        // Revoked-but-unexpired cert is refused (A5).
+        // Revoked-but-unexpired cert is refused.
         let revoked_disp = RpcDispatcher::new(ctx.clone(), tx.clone(), "wss:test".into())
             .with_peer_cert_fingerprint(Some(revoked.fingerprint.clone()));
         assert!(

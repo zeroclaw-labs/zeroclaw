@@ -13,6 +13,7 @@ cli-daemon-about = Start the long-running autonomous daemon
 cli-service-about = Manage OS service lifecycle (launchd/systemd user service)
 cli-doctor-about = Run diagnostics for daemon/scheduler/channel freshness
 cli-status-about = Show system status (full details)
+cli-status-format-local-health = Output format: "exit-code" exits 0 when the local daemon answers health with daemon status "ok", and 1 otherwise.
 cli-estop-about = Emergency stop (not enforced: every form of this command refuses to run)
 cli-cron-about = Configure and manage scheduled tasks
 cli-models-about = Manage provider model catalogs
@@ -722,7 +723,11 @@ cli-cron-added-oneshot-agent = ✅ Added one-shot agent cron job {$id}
 cli-cron-added-oneshot = ✅ Added one-shot cron job {$id}
 cli-cron-added-interval-agent = ✅ Added interval agent cron job {$id}
 cli-cron-added-interval = ✅ Added interval cron job {$id}
+cli-cron-agent = {"  "}Agent: {$v}
 cli-cron-updated = ✅ Updated cron job {$id}
+cli-cron-owner-empty = Cron job '{$id}': the agent alias cannot be empty
+cli-cron-owner-declarative = Cron job '{$id}': the owning agent of a declarative job is set by [agents.<alias>].cron_jobs in config.toml, not the database. Move the id between agents' cron_jobs lists and restart the daemon.
+cli-cron-update-owner-forbidden = cron_update cannot change a job's owning agent. Ask an operator to reassign it with `zeroclaw cron update <id> --agent <alias>`.
 cli-cron-update-no-field = At least one of --expression, --tz, --command, --name, --allowed-tool, --uses-memory, or a delivery flag (--channel, --to, --thread, --best-effort, --no-best-effort) must be provided
 cli-cron-removed = ✅ Removed cron job {$id}
 cli-cron-paused = ⏸️  Paused cron job {$id}
@@ -1140,6 +1145,8 @@ cli-plugin-egress-invalid-grant-legacy = {$name}: the runtime rejects its egress
 cli-plugin-egress-repair-incomplete = {$name}: after the printed command the runtime would still reject the grant ({$reason}). Fix `plugins.entries.{$key}.egress_allow_private` to match the granted hosts, or remove the carve-out.
 cli-plugin-egress-deployment-rejected = The runtime rejects every plugin egress policy in this deployment ({$reason}), so no plugin's grant can take effect until it is fixed. Check `security.nat64_prefixes` and `plugins.limits.max_connections_per_instance`.
 cli-plugin-install-verify-failed = install failed: '{$name}' does not load against this host: {$error} — rebuild the plugin against this host's WIT (see wit/v0), or override with --no-verify to install anyway.
+cli-plugin-install-package-name-reserved = install failed: '{$package}' will not register: package name '{$name}' is reserved by a built-in tool. Rename the plugin package so it does not use a reserved built-in tool name.
+cli-plugin-install-tool-name-reserved = install failed: '{$package}' will not register: its tool name '{$name}' is reserved by a built-in tool. Declare a different tool name in the plugin.
 cli-plugin-install-verify-bypassed = note: skipping the install-time load check for '{$name}' (--no-verify); if it does not load against this host it will be skipped at startup
 cli-plugin-install-unadmitted-package = install failed: '{$name}' already exists in the plugins directory but is not an installed package, and install never overwrites it. If an interrupted install left it behind, delete it with `zeroclaw plugin remove {$name}`, then install again.
 cli-plugin-remove-unadmitted-package = `zeroclaw plugin remove` left '{$name}' in place: {$reason}. It deletes a directory the host has not loaded only when the directory is empty, or when it holds only what an install writes and admission rejects its own contents rather than its signature; delete '{$name}' by hand if it should go.
@@ -1153,6 +1160,8 @@ cli-config-section-degraded = warning: config section `{$section}` in {$path} is
 cli-config-section-degraded-executable = warning: config section `{$section}` in {$path} is malformed and was reset to defaults for this run. Values in that section are NOT in effect. Use the running executable at `{$executable}` with `config migrate` to see the parse error, then repair the file.
 cli-plugin-list-entry-loads = {$name} v{$version} — {$description} [loads]
 cli-plugin-list-entry-failed = {$name} v{$version} — {$description} [does not load: {$error}]
+cli-plugin-list-entry-package-name-reserved = {$name} v{$version} — {$description} [will not register: package name '{$reserved}' is reserved by a built-in tool]
+cli-plugin-list-entry-tool-name-reserved = {$name} v{$version} — {$description} [will not register: tool name '{$reserved}' is reserved by a built-in tool]
 cli-plugin-list-entry-no-component = {$name} v{$version} — {$description} [no component to load]
 cli-config-migration-assumed-v1 = warning: {$path} has no `schema_version`, so it was read as schema V1 and migrated from there. The V1 migration reshapes sections written for a newer version: provider entries can end up nested one level too deep, and channel sections are merged into a `default` alias. If this file was written for a newer ZeroClaw, add `schema_version` at the top with the version it was written for (restore the `.backup` copy first if `zeroclaw config migrate` already rewrote it).
 cli-config-retired-key-removed = warning: dropped retired config key `{$key}` from {$path}: {$reason}
@@ -1246,6 +1255,8 @@ cli-plugin-update-legacy-row = Could not update '{$name}': its config row still 
 cli-plugin-update-interrupted = Could not update '{$name}': {$error}. Its previous version was not moved back and is preserved at {$preserved}. Run `{$command}` to put it back and try the update again, unless a package named '{$name}' is installed by then.
 cli-plugin-update-not-in-registry = the registry does not list '{$spec}'
 cli-plugin-update-does-not-load = it does not load against this host: {$error}
+cli-plugin-update-package-name-reserved = it will not register: package name '{$name}' is reserved by a built-in tool. Rename the plugin package so it does not use a reserved built-in tool name
+cli-plugin-update-tool-name-reserved = it will not register: its tool name '{$name}' is reserved by a built-in tool. Declare a different tool name in the plugin
 cli-plugin-update-displaced-ambiguous = an interrupted update left several copies of '{$name}' ({$paths}), and which one was installed last is not known. Rename the one to keep to '{$name}' in the plugins directory, then run this command again
 cli-plugin-update-displaced-occupied = an interrupted update left it at {$displaced}, but {$occupant} is in the way. Move that aside, then run this command again
 cli-plugin-update-config-rejected = warning: '{$name}' {$version} rejects the configuration of its instance {$key} ({$error}). That instance will not load until its configuration fits the new version.
@@ -1306,6 +1317,12 @@ cli-plugin-info-load-ok = Loads: yes. The component instantiates against this ho
 cli-plugin-info-load-failed =
     Loads: no. {$error}
     Rebuild the plugin against the WIT shipped with this host (see wit/v0) and reinstall it.
+cli-plugin-info-package-name-reserved =
+    Loads: no. The runtime refuses registration before loading the component: package name '{$name}' is reserved by a built-in tool.
+    Rename the plugin package so it does not use a reserved built-in tool name.
+cli-plugin-info-tool-name-reserved =
+    Loads: no. The component instantiates against this host's WIT world, but the runtime will not register it: tool name '{$name}' is reserved by a built-in tool.
+    Declare a different tool name in the plugin.
 cli-plugin-info-load-not-applicable = Loads: not applicable. This is a skill-only plugin, so there is no component to instantiate.
 cli-plugin-info-load-failed-exit = plugin '{$name}' does not load against this host
 cli-plugin-info-load-config-refused =
@@ -1319,6 +1336,7 @@ cli-estop-updated-at = {"  "}updated_at:     {$v}
 cli-auth-saved = Saved profile {$profile}
 cli-auth-active-for = Active profile for {$provider}: {$profile}
 cli-auth-refresh-ok = ✓ Token refresh OK (profile {$profile})
+cli-auth-codex-refresh-reused = This OpenAI Codex refresh token was already used. If you imported your Codex CLI login, run `{$command}` again. For a named profile, add `--profile <name>`. Otherwise, sign in again.
 cli-auth-removed = Removed auth profile {$provider}:{$profile}
 cli-auth-not-found = Auth profile not found: {$provider}:{$profile}
 cli-auth-xai-imported = Imported xAI auth profile from {$path}
@@ -1745,12 +1763,30 @@ sop-rpc-policy-unavailable = The parked SOP policy is unavailable: {$reason}.
 tool-runtime-command-build-failed = Failed to build runtime command: {$error}
 tool-runtime-command-docker-workspace-path = Failed to build runtime command: Failed to canonicalize Docker workspace path {$path}: {$cause}
 tool-runtime-command-docker-allowed-root = Failed to build runtime command: Failed to canonicalize Docker workspace root {$path}: {$cause}
+tool-file-read-error-pattern-not-allowed = Path not allowed by file_read allowed patterns: '{ $path }'
 
 # ── Shell tool failure labels (user-facing ToolComplete.error) ──
 tool-shell-exit-status = exit status { $code }
 tool-shell-killed-by-signal = killed by signal { $signal }
 tool-shell-exited-unsuccessfully = exited unsuccessfully
 tool-shell-failure-with-detail = { $status }: { $detail }
+
+# ── Tool arguments a tool's schema does not declare ──
+# Returned to the model when a call carries a top-level argument the tool does
+# not accept. $names lists the undeclared names, each in single quotes,
+# separated by ", "; $declared lists the accepted names separated by ", ".
+# $count_plural is "one" for a single undeclared name, otherwise "other".
+tool-error-undeclared-arguments =
+    { $count_plural ->
+        [one] Unknown argument { $names }. Use { $declared }.
+       *[other] Unknown arguments { $names }. Use { $declared }.
+    }
+# The same refusal for a tool that accepts no arguments at all.
+tool-error-undeclared-arguments-none-declared =
+    { $count_plural ->
+        [one] Unknown argument { $names }. This tool takes no arguments.
+       *[other] Unknown arguments { $names }. This tool takes no arguments.
+    }
 
 # ── Terminal tool approval ──
 # The ASCII shortcut tokens stay aligned with the Rust-owned response parser.
@@ -1773,6 +1809,7 @@ channel-approval-args-label = Args
 channel-approval-btn-approve = Approve
 channel-approval-btn-deny = Deny
 channel-approval-btn-always = Always
+channel-approval-react-instruction = React ✅ to approve once, 🔁 to allow this tool for the rest of the session, or ❌ to deny.
 channel-approval-tap-instruction = Tap a button below:
 channel-approval-position = Tool call { $index } of { $total }
 channel-approval-reply-instruction-yesno = Reply: "{ $yes_command }", "{ $no_command }", or "{ $always_command }"
