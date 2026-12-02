@@ -87,7 +87,7 @@ impl Relay {
         let (commands, command_rx) = mpsc::channel(MAX_QUEUED_SENDS);
         let (packet_tx, packet_rx) = mpsc::channel(MAX_PENDING_PACKETS);
         let base = wire.base;
-        tokio::spawn(async move {
+        zeroclaw_spawn::spawn!(async move {
             if let Err(error) = wire.run(command_rx, packet_tx, pending).await {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -738,7 +738,7 @@ mod tests {
         assert_eq!(packet, b"relay probe three");
 
         let receiver = second.clone();
-        let receiving = tokio::spawn(async move { receiver.recv().await });
+        let receiving = zeroclaw_spawn::spawn!(async move { receiver.recv().await });
         tokio::time::sleep(Duration::from_millis(50)).await;
         first
             .send(second.addr(), b"relay probe four")
