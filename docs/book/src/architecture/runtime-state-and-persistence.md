@@ -150,6 +150,36 @@ preserve current session isolation and erasure contracts and remain subject to
 the #10526 plaintext-first amendment and Core boundary decisions tracked in
 #12712. This contract alone does not establish crash recovery or enable replay.
 
+## Native SQLite implementation (not yet selected)
+
+`zeroclaw-infra::session_events::SqliteEventStore` implements the event port in
+`<data-dir>/sessions/session-events.db`. The existing backend factory still
+selects the message stores in the state map; no entry point calls the native
+factory yet. JSONL, the persisted discovery index, installation ownership, and
+master-to-native migration remain separate layers.
+
+The native database has three canonical tables: `session_events` stores ordered
+envelopes, `event_payloads` stores codec-tagged bytes and erasure state, and
+`session_append_receipts` stores idempotent commit ranges. Expression indexes
+on outer event kind, branch, and turn support latest-event lookup. SQLite assigns
+sequence/commit time and commits events, payload updates, and receipts in one
+transaction under WAL with full synchronization. Shared historical validators
+stage deltas before commit. Physical erasure clears payload bytes and checkpoints
+the WAL; a pinned reader can make acknowledgement uncertain, so the caller must
+retry the same receipt. Reopening resumes checkpoint cleanup from canonical state.
+
+Readers use contiguous, stream-scoped pages with a bounded event count per page;
+payload reads have no total byte limit. There is no content hash or hash chain.
+Unknown event types retain raw envelope bytes. Opaque IDs use the same validation
+when encoded and decoded, including IDs nested inside semantic bodies.
+
+Fresh empty databases initialize schema version one. Nonempty unversioned native
+databases and future versions are rejected without attempting an intermediate
+format migration. Legacy master databases have separate paths and are not read
+or modified by this implementation. Process-exit tests cover the boundaries
+immediately before and after transaction commit; they do not simulate machine
+power loss.
+
 ## Session backend migration
 
 Selecting the SQLite session backend imports legacy `data/sessions/*.jsonl` files when a backend handle is constructed. The importer moves each source to a private `.jsonl.importing` generation while holding the process-local JSONL mutation lock, writes the messages, metadata, and a source-bound import receipt in one SQLite transaction, then retains the source as `.jsonl.migrated` for rollback.

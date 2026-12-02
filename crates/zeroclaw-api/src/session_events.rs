@@ -26,9 +26,15 @@ use uuid::Uuid;
 
 macro_rules! opaque_id {
     ($name:ident) => {
-        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-        #[serde(transparent)]
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         pub struct $name(String);
+
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                validate_id(&self.0).map_err(serde::ser::Error::custom)?;
+                self.0.serialize(serializer)
+            }
+        }
 
         impl $name {
             #[must_use]
