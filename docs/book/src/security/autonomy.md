@@ -46,6 +46,8 @@ Cron agent jobs, heartbeat phases, headless SOP steps, and `spawn_subagent` chil
 
 To let a scheduled agent use a tool unattended, add it to that profile's `auto_approve`. Keep tools that must never act without a person in `always_ask`.
 
+Outside headless SOP steps, approving a tool does not approve the command it carries. If a cron agent job, heartbeat phase, or `spawn_subagent` child calls `shell`, `schedule`, `cron_add`, `cron_update`, or `cron_run`, the command is checked as unapproved, so on a `supervised` profile with `require_approval_for_medium_risk` (the default) a medium-risk command is refused even when the profile auto-approves the tool.
+
 ## Per-tool overrides
 
 `auto_approve`, `always_ask`, and `excluded_tools` live as flat lists of tool names on the risk profile (not nested tables). `always_ask` outranks Full autonomy, `auto_approve`, and a session-level "Always" grant: a listed tool (or `"*"`) still prompts. `excluded_tools` is also available per-channel (`channels.<type>.<alias>.excluded_tools`) to hide tools from specific surfaces without changing the profile.

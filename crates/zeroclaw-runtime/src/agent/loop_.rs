@@ -425,23 +425,31 @@ fn glob_match(pattern: &str, name: &str) -> bool {
 /// An interactive run prompts the operator through the CLI. Every other run of
 /// this entry point is unattended: cron agent jobs, daemon heartbeat phases,
 /// headless SOP steps and `spawn_subagent` children. Nobody can answer a
-/// prompt there, so they get the fail-closed non-interactive manager built from
+/// prompt there, so they get a fail-closed non-interactive manager built from
 /// the owning agent's own profile. That policy still applies in full, and
 /// anything it would put in front of a person (an `always_ask` tool, or a tool
-/// a supervised profile does not auto-approve) is denied. This is the same
-/// manager channel-driven turns already run under.
+/// a supervised profile does not auto-approve) is denied.
+///
+/// A headless SOP step keeps the manager it has always had, which passes a
+/// tool's approval on to the command inside it. Every other unattended run gets
+/// the bounded manager: the profile still decides which tools may run, but
+/// auto-approving `shell`, `schedule` or a cron tool does not approve the
+/// command it carries, so that command is checked as if nobody approved it.
 ///
 /// A run never goes without a manager: the approval gate reads a missing
 /// manager as "no approval required", which would make the owning agent's
 /// `always_ask` list inert on exactly the runs no one watches.
 fn run_approval_manager(
     interactive: bool,
+    headless_sop_step: bool,
     risk_profile: &zeroclaw_config::schema::RiskProfileConfig,
 ) -> ApprovalManager {
     if interactive {
         ApprovalManager::from_risk_profile(risk_profile)
-    } else {
+    } else if headless_sop_step {
         ApprovalManager::for_non_interactive(risk_profile)
+    } else {
+        ApprovalManager::for_bounded_non_interactive(risk_profile)
     }
 }
 
@@ -2218,7 +2226,11 @@ async fn run_inner(
         )?;
 
         // ── Approval manager (supervised mode) ───────────────────────
-        let approval_manager = Some(run_approval_manager(interactive, &risk_profile));
+        let approval_manager = Some(run_approval_manager(
+            interactive,
+            sop_step_scope.is_some(),
+            &risk_profile,
+        ));
         let memory_session_id = session_state_file.as_deref().and_then(|path| {
             let raw = path.to_string_lossy().trim().to_string();
             if raw.is_empty() {
@@ -6289,10 +6301,10 @@ mod tests {
             ..zeroclaw_config::schema::RiskProfileConfig::default()
         };
         assert!(
-            !run_approval_manager(true, &profile).is_non_interactive(),
+            !run_approval_manager(true, false, &profile).is_non_interactive(),
             "an interactive run keeps the operator prompt"
         );
-        let manager = run_approval_manager(false, &profile);
+        let manager = run_approval_manager(false, false, &profile);
         assert!(
             manager.is_non_interactive(),
             "an unattended run has nobody to prompt, so its manager must fail closed"
@@ -6401,7 +6413,7 @@ mod tests {
             always_ask: vec!["guarded_write".to_string()],
             ..zeroclaw_config::schema::RiskProfileConfig::default()
         };
-        let manager = run_approval_manager(false, &profile);
+        let manager = run_approval_manager(false, false, &profile);
         assert!(manager.is_non_interactive());
         assert_eq!(
             manager.approval_requirement("plain_read"),
@@ -6415,6 +6427,28 @@ mod tests {
             manager.approval_requirement("guarded_write"),
             crate::approval::ApprovalRequirement::Prompt
         );
+    }
+
+    /// A tool's approval covers the command inside it (`shell`, `schedule`,
+    /// the cron tools) only where it did before: on interactive runs and
+    /// headless SOP steps. Any other unattended run still lets the profile
+    /// decide which tools may run, but auto-approving a tool does not approve
+    /// the command it carries.
+    #[test]
+    fn only_interactive_runs_and_sop_steps_pass_tool_approval_to_commands() {
+        let profile = zeroclaw_config::schema::RiskProfileConfig::default();
+
+        let interactive = run_approval_manager(true, false, &profile);
+        assert!(!interactive.is_non_interactive());
+        assert!(interactive.propagates_runtime_command_approval());
+
+        let sop_step = run_approval_manager(false, true, &profile);
+        assert!(sop_step.is_non_interactive());
+        assert!(sop_step.propagates_runtime_command_approval());
+
+        let unattended = run_approval_manager(false, false, &profile);
+        assert!(unattended.is_non_interactive());
+        assert!(!unattended.propagates_runtime_command_approval());
     }
 
     struct CountingTool {
