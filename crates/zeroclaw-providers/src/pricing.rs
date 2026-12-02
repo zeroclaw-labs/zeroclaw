@@ -591,7 +591,10 @@ mod tests {
     /// An operator's opt-out written through the bound live handle, the way
     /// the gateway config API writes its handle, stops live pricing on the
     /// next cycle without a reload: the snapshot is cleared.
-    #[allow(clippy::await_holding_lock)]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "GLOBAL_STATE serializes tests on the process-wide pricing state across awaits"
+    )]
     #[tokio::test]
     async fn a_live_opt_out_on_the_bound_handle_clears_prices_on_the_next_cycle() {
         let _guard = GLOBAL_STATE.lock();
