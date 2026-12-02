@@ -503,7 +503,7 @@ mod tests {
                     forwarded.push_str(&tail);
                 }
                 assert_eq!(forwarded, "");
-                assert!(guard.suppressed_protocol);
+                assert!(guard.suppressed_protocol());
             }
         }
         let malformed = r#"{"tool_calls":[{"arguments":{"command":"ls},"name":"shell"}]}"#;
@@ -524,7 +524,7 @@ mod tests {
         let mut forwarded = guard.push(ordinary).unwrap_or_default();
         forwarded.push_str(&guard.finish().unwrap_or_default());
         assert_eq!(forwarded, ordinary);
-        assert!(!guard.suppressed_protocol);
+        assert!(!guard.suppressed_protocol());
     }
 
     #[test]
@@ -803,7 +803,7 @@ mod argument_preservation_tests {
             // independently; the preamble case also proves upstream stream
             // suppression and downstream export agree on the same raw text.
             if malformed.starts_with("Saving that.") {
-                assert!(guard.suppressed_protocol);
+                assert!(guard.suppressed_protocol());
                 assert!(!forwarded.contains(marker));
             }
             let interpreted = interpret_chat_response(
@@ -818,7 +818,7 @@ mod argument_preservation_tests {
                 },
                 &[],
                 &specs,
-                guard.suppressed_protocol,
+                guard.suppressed_protocol(),
                 0,
                 false,
             )
