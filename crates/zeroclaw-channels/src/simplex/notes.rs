@@ -785,7 +785,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let settings = zeroclaw_config::simplex::SimplexConfig {
             enabled: true,
-            websocket_url: format!("ws://{}", listener.local_addr().unwrap()),
+            websocket_url: format!("ws://{}", listener.local_addr().unwrap()), // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket
             ..Default::default()
         };
         let state = Mutex::new(Notes::default());
