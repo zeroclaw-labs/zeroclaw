@@ -74,7 +74,7 @@ impl Tool for McpToolWrapper {
     /// Override the default: hand out the stored schema by `Arc::clone`
     /// (pointer copy + refcount increment) instead of deep-cloning it.
     /// MCP schemas can be tens of KB and specs are rebuilt every agent-loop
-    /// iteration, so this is the hot path of
+    /// iteration, so this is on the agent-loop hot path.
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: self.prefixed_name.clone(),
