@@ -1,4 +1,3 @@
-#![allow(clippy::to_string_in_format_args)]
 //! Hardware discovery — USB device enumeration and introspection.
 //! See `docs/book/src/hardware/hardware-peripherals-design.md` for the full design.
 
@@ -19,100 +18,11 @@ pub mod discover;
 ))]
 pub mod introspect;
 
-/// Datasheet management — search, download, and manage device datasheets.
-#[cfg(feature = "hardware")]
-pub mod datasheet;
-
-/// Interactive hardware onboarding wizard UI.
-#[cfg(feature = "hardware")]
-pub mod wizard;
-
 pub mod util;
 
 #[cfg(feature = "hardware")]
 use anyhow::Result;
 
-// Re-export config types so wizard can use `hardware::HardwareConfig` etc.
-pub use zeroclaw_config::schema::{HardwareConfig, HardwareTransport};
-
-/// A hardware device discovered during auto-scan.
-#[derive(Debug, Clone)]
-pub struct DiscoveredDevice {
-    pub name: String,
-    pub detail: Option<String>,
-    pub device_path: Option<String>,
-    pub transport: HardwareTransport,
-}
-
-/// Auto-discover connected hardware devices.
-/// Returns an empty vec on platforms without hardware support.
-pub fn discover_hardware() -> Vec<DiscoveredDevice> {
-    // USB/serial discovery is behind the "hardware" feature gate and only
-    // available on platforms where nusb supports device enumeration.
-    #[cfg(all(
-        feature = "hardware",
-        any(target_os = "linux", target_os = "macos", target_os = "windows")
-    ))]
-    {
-        if let Ok(devices) = discover::list_usb_devices() {
-            return devices
-                .into_iter()
-                .map(|d| DiscoveredDevice {
-                    name: d
-                        .board_name
-                        .unwrap_or_else(|| format!("{:04x}:{:04x}", d.vid, d.pid)),
-                    detail: d.product_string,
-                    device_path: None,
-                    transport: if d.architecture.as_deref() == Some("native") {
-                        HardwareTransport::Native
-                    } else {
-                        HardwareTransport::Serial
-                    },
-                })
-                .collect();
-        }
-    }
-    Vec::new()
-}
-
-/// Return the recommended default wizard choice index based on discovered devices.
-/// 0 = Native, 1 = Tethered/Serial, 2 = Debug Probe, 3 = Software Only
-pub fn recommended_wizard_default(devices: &[DiscoveredDevice]) -> usize {
-    if devices.is_empty() {
-        3 // software only
-    } else {
-        1 // tethered (most common for detected USB devices)
-    }
-}
-
-/// Build a `HardwareConfig` from the wizard menu choice (0–3) and discovered devices.
-pub fn config_from_wizard_choice(choice: usize, devices: &[DiscoveredDevice]) -> HardwareConfig {
-    match choice {
-        0 => HardwareConfig {
-            enabled: true,
-            transport: HardwareTransport::Native,
-            ..HardwareConfig::default()
-        },
-        1 => {
-            let serial_port = devices
-                .iter()
-                .find(|d| d.transport == HardwareTransport::Serial)
-                .and_then(|d| d.device_path.clone());
-            HardwareConfig {
-                enabled: true,
-                transport: HardwareTransport::Serial,
-                serial_port,
-                ..HardwareConfig::default()
-            }
-        }
-        2 => HardwareConfig {
-            enabled: true,
-            transport: HardwareTransport::Probe,
-            ..HardwareConfig::default()
-        },
-        _ => HardwareConfig::default(), // software only
-    }
-}
 #[cfg(feature = "hardware")]
 pub fn run_discover() -> Result<()> {
     let devices = discover::list_usb_devices()?;

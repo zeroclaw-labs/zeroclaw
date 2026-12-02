@@ -396,7 +396,8 @@ export async function getAdminPairCode(): Promise<{
   // /pair/code reports whether pairing is required but never returns the code:
   // no HTTP caller can prove it is on the gateway host. The operator reads the
   // code from the gateway log or `zeroclaw gateway get-paircode` and types it in.
-  // The admin fallback only answers callers holding the gateway admin token.
+  // Keep the legacy admin probe under the same path prefix when the public
+  // route is unavailable; current gateways still refuse it without the admin token.
   const publicResp = await fetchThroughRestart(`${basePath}/pair/code`);
   if (publicResp.ok) {
     return publicResp.json() as Promise<{
@@ -405,7 +406,7 @@ export async function getAdminPairCode(): Promise<{
     }>;
   }
 
-  const response = await fetchThroughRestart("/admin/paircode");
+  const response = await fetchThroughRestart(`${basePath}/admin/paircode`);
   if (!response.ok) {
     throw new Error(`Failed to fetch pairing code (${response.status})`);
   }
@@ -413,46 +414,6 @@ export async function getAdminPairCode(): Promise<{
     pairing_code: string | null;
     pairing_required: boolean;
   }>;
-}
-
-/** Thrown when the localhost-only mint endpoint answers 403. */
-export class PairCodeForbiddenError extends Error {
-  constructor() {
-    super('forbidden');
-    this.name = 'PairCodeForbiddenError';
-  }
-}
-
-/**
- * Mint a fresh pairing code on demand against the localhost-only
- * `POST /admin/paircode/new` endpoint (the "add another client" path — it does
- * not revoke existing tokens). It exists because an already-paired gateway
- * never mints a code on restart, so a new browser/device (e.g. on an alternate
- * port) would otherwise face the pairing prompt with no code anywhere.
- *
- * The endpoint answers 403 unless the request comes from a loopback peer and
- * carries the gateway admin token, which this request does not send. The 403
- * is surfaced as {@link PairCodeForbiddenError} so the caller can fall back to
- * showing the equivalent CLI command instead of a raw error.
- */
-export async function generatePairCode(): Promise<{
-  pairing_code: string | null;
-  pairing_required: boolean;
-  message?: string;
-}> {
-  const response = await fetchThroughRestart(`${basePath}/admin/paircode/new`, { method: 'POST' });
-  if (response.status === 403) {
-    throw new PairCodeForbiddenError();
-  }
-  const data = (await response.json().catch(() => null)) as {
-    pairing_code: string | null;
-    pairing_required: boolean;
-    message?: string;
-  } | null;
-  if (!response.ok || !data) {
-    throw new Error(data?.message || `Failed to generate pairing code (${response.status})`);
-  }
-  return data;
 }
 
 // ---------------------------------------------------------------------------
