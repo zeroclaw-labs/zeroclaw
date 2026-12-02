@@ -1860,3 +1860,31 @@ cli-auth-usage-err-body-too-large = The usage response exceeded the size limit.
 cli-auth-usage-err-malformed = The usage response could not be parsed.
 cli-auth-usage-err-ambiguous = The usage response reported the same window more than once.
 cli-auth-usage-err-no-windows = The usage response contained no five-hour or weekly window.
+
+channel-simplex-not-configured-error = The SimpleX channel is not configured.
+
+channel-simplex-cmd-new-label = New session
+channel-simplex-cmd-clear-label = Clear session
+channel-simplex-cmd-stop-label = Stop task
+channel-simplex-cmd-thinking-label = Thinking
+channel-simplex-cmd-model-label = Model
+channel-simplex-cmd-models-label = Providers
+channel-simplex-cmd-config-label = Config
+
+channel-simplex-voice-transcript-context = [Transcribed SimpleX voice note. Speech recognition may mishear words. Ask for clarification if an unclear detail affects your answer.]
+channel-simplex-call-transcript-context = [Transcribed SimpleX call audio. Speech recognition may mishear words. Ask for clarification if an unclear detail affects your answer.]
+channel-simplex-voice-note-failed = I couldn’t process that voice note. Please try again, or send your message as text.
+
+channel-simplex-voice-reply-failed = I couldn’t send the voice reply. The text response is available above.
+
+channel-simplex-playback-interrupted = [Live audio delivery report] The user interrupted spoken output. Completed segments at the sender: { $completed }. Interrupted segment (full text, only partly played): { $partial }. Playback stopped approximately { $played } ms into its { $duration } ms audio. Queued audio was discarded. Do not assume the user heard the remaining response. This is sender playback timing; phone/network buffering can shift the audible cutoff. The original generated response remains in history.
+
+channel-simplex-live-recognition-failed = Live speech recognition stopped. Please call again or send your message as text.
+
+channel-simplex-progress-processing = Processing…
+
+channel-simplex-progress-thinking = Thinking…
+
+channel-simplex-progress-working = Working…
+
+channel-simplex-progress-interrupted = [Interrupted]

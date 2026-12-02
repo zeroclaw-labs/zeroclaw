@@ -18,7 +18,7 @@ const GOOGLE_TTS_ENDPOINT: &str = "https://texttospeech.googleapis.com/v1/text:s
 const GOOGLE_TTS_API_KEY_HEADER: &str = "x-goog-api-key";
 
 /// Maximum time allowed for a local ffmpeg transcode.
-const FFMPEG_TRANSCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+pub const FFMPEG_TRANSCODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 // ── TtsProvider trait ────────────────────────────────────────────
 
@@ -1014,7 +1014,7 @@ async fn write_audio_and_wait_with_output(
     .with_context(|| format!("ffmpeg transcode timed out after {timeout:?}"))?
 }
 
-async fn transcode_to_opus(audio: Vec<u8>) -> Result<Vec<u8>> {
+pub async fn transcode_to_opus(audio: Vec<u8>) -> Result<Vec<u8>> {
     use std::process::Stdio;
 
     let child = tokio::process::Command::new("ffmpeg")
@@ -1242,6 +1242,11 @@ impl TtsManager {
         let mut names: Vec<_> = self.tts_providers.keys().cloned().collect();
         names.sort();
         names
+    }
+
+    /// Current bound provider's text limit, used to size a speech segment.
+    pub fn max_text_length(&self) -> usize {
+        self.max_text_length
     }
 
     pub fn agent_output_format(&self) -> Option<&str> {

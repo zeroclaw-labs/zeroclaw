@@ -1,3 +1,4 @@
+pub use crate::simplex::SimplexConfig;
 // Historical schema typed lenses for migration. Each module is frozen after
 // its corresponding version ships; only their `migrate(self) -> ...` methods
 // are referenced at runtime by `crate::migration`.
@@ -103,6 +104,7 @@ const SUPPORTED_PROXY_SERVICE_KEYS: &[&str] = &[
     "transcription.assemblyai",
     "transcription.google",
     "transcription.local_whisper",
+    "transcription.custom",
 ];
 
 const SUPPORTED_PROXY_SERVICE_SELECTORS: &[&str] = &[
@@ -6897,6 +6899,9 @@ impl TranscriptionEndpoint for LocalWhisperTranscriptionEndpoint {
 pub struct LocalWhisperTranscriptionProviderConfig {
     /// Endpoint URL, e.g. `"http://10.10.0.1:8001/v1/transcribe"`.
     pub uri: String,
+    /// Optional live PCM transcription endpoint. Remote endpoints must use WSS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_uri: Option<String>,
     /// Bearer token for endpoint authentication. Omit for unauthenticated
     /// local endpoints.
     #[serde(default)]
@@ -6940,10 +6945,25 @@ pub struct LocalWhisperTranscriptionProviderConfig {
 // bridges those fields into `LocalWhisperProvider::from_config`, which still
 // rejects zero for both fields. Defaults here mirror `LocalWhisperConfig` so
 // scaffolded entries load without operator intervention.
+/// A configured live ASR endpoint may use plaintext only on loopback.
+pub fn live_transcription_url_allowed(uri: &str) -> bool {
+    url::Url::parse(uri).is_ok_and(|url| {
+        let has_host = url.host_str().is_some_and(|host| {
+            url.scheme() == "wss"
+                || (url.scheme() == "ws" && matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
+        });
+        has_host
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+    })
+}
+
 impl Default for LocalWhisperTranscriptionProviderConfig {
     fn default() -> Self {
         Self {
             uri: String::new(),
+            stream_uri: None,
             bearer_token: None,
             language: None,
             model: None,
@@ -12797,7 +12817,6 @@ pub type ProxiedWsStream = tokio_tungstenite::WebSocketStream<BoxedIo>;
 /// Resolve the effective proxy URL for a WebSocket connection to the
 /// given `ws_url`, taking into account the per-channel `proxy_url`
 /// override, the runtime proxy config, scope and no_proxy list.
-#[cfg(feature = "ws-transport")]
 fn resolve_ws_proxy_url(
     service_key: &str,
     ws_url: &str,
@@ -12851,6 +12870,14 @@ fn resolve_ws_proxy_url(
         normalize_proxy_url_option(cfg.http_proxy.as_deref())
     };
     preferred.or_else(|| normalize_proxy_url_option(cfg.all_proxy.as_deref()))
+}
+
+/// Whether a direct WebSocket would disregard an applicable proxy.
+pub fn websocket_requires_proxy(service_key: &str, uri: &str) -> bool {
+    resolve_ws_proxy_url(service_key, uri, None).is_some()
+        || uri
+            .strip_prefix("ws")
+            .is_some_and(|suffix| environment_proxy_for_url(&format!("http{suffix}")).is_some())
 }
 
 /// Connect a WebSocket through the configured proxy (if any).
@@ -17035,6 +17062,10 @@ pub struct ChannelsConfig {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
     pub signal: HashMap<String, SignalConfig>,
+    /// SimpleX CLI instances (`[channels.simplex.<alias>]`).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[nested]
+    pub simplex: HashMap<String, SimplexConfig>,
     /// WhatsApp channel instances (`[channels.whatsapp.<alias>]`).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     #[nested]
@@ -17254,6 +17285,13 @@ impl ChannelsConfig {
                 configured: !self.matrix.is_empty(),
             },
             ChannelInfo {
+                kind: "simplex",
+                config_key: "simplex",
+                name: <SimplexConfig as crate::traits::ChannelConfig>::name(),
+                desc: <SimplexConfig as crate::traits::ChannelConfig>::desc(),
+                configured: !self.simplex.is_empty(),
+            },
+            ChannelInfo {
                 kind: "signal",
                 config_key: "signal",
                 name: "Signal",
@@ -17466,6 +17504,7 @@ impl ChannelsConfig {
             || self.imessage.values().any(|c| c.enabled)
             || self.matrix.values().any(|c| c.enabled)
             || self.signal.values().any(|c| c.enabled)
+            || self.simplex.values().any(|c| c.enabled)
             || self.whatsapp.values().any(|c| c.enabled)
             || self.linq.values().any(|c| c.enabled)
             || self.nextcloud_talk.values().any(|c| c.enabled)
@@ -17501,7 +17540,7 @@ impl ChannelsConfig {
     /// amqp are fan-in listeners; voice_wake is input-only), so a name-addressed
     /// outbound surface such as `heartbeat.target` can refuse them at validation
     /// instead of accepting a target the delivery layer silently drops.
-    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 34] {
+    pub fn channel_presence(&self) -> [(&'static str, bool, bool); 35] {
         [
             ("telegram", !self.telegram.is_empty(), true),
             ("discord", !self.discord.is_empty(), true),
@@ -17511,6 +17550,7 @@ impl ChannelsConfig {
             ("imessage", !self.imessage.is_empty(), true),
             ("matrix", !self.matrix.is_empty(), true),
             ("signal", !self.signal.is_empty(), true),
+            ("simplex", !self.simplex.is_empty(), true),
             ("whatsapp", !self.whatsapp.is_empty(), true),
             ("linq", !self.linq.is_empty(), true),
             ("nextcloud_talk", !self.nextcloud_talk.is_empty(), true),
@@ -17608,6 +17648,7 @@ impl Default for ChannelsConfig {
             imessage: HashMap::new(),
             matrix: HashMap::new(),
             signal: HashMap::new(),
+            simplex: HashMap::new(),
             whatsapp: HashMap::new(),
             linq: HashMap::new(),
             nextcloud_talk: HashMap::new(),
@@ -25335,6 +25376,20 @@ impl Config {
         validate_memory_rerank_config(&self.memory)?;
         self.cost.rates.validate()?;
 
+        for (family, alias, provider) in self.providers.transcription.compatible_endpoints() {
+            if provider
+                .stream_uri
+                .as_deref()
+                .is_some_and(|uri| !live_transcription_url_allowed(uri))
+            {
+                validation_bail!(
+                    InvalidFormat,
+                    format!("providers.transcription.{family}.{alias}.stream_uri"),
+                    "Use a WSS endpoint or a loopback WS endpoint without user info or a fragment"
+                );
+            }
+        }
+
         for (profile_alias, profile) in &self.runtime_profiles {
             if profile.max_execution_tree_iterations == Some(0) {
                 validation_bail!(
@@ -25566,6 +25621,9 @@ impl Config {
         // enabled channel built with an empty credential never connects and
         // its per-channel supervisor restarts it forever (crashloop), so
         // reject at config-load time instead.
+        for (alias, channel) in &self.channels.simplex {
+            channel.validate(alias)?;
+        }
         for (alias, sig) in &self.channels.signal {
             sig.validate_required(alias)?;
         }
@@ -36422,6 +36480,7 @@ auto_save = true
                 imessage: HashMap::new(),
                 matrix: HashMap::new(),
                 signal: HashMap::new(),
+                simplex: HashMap::new(),
                 whatsapp: HashMap::new(),
                 linq: HashMap::new(),
                 nextcloud_talk: HashMap::new(),
@@ -38961,6 +39020,7 @@ access_token = "tok"
                 },
             )]),
             signal: HashMap::new(),
+            simplex: HashMap::new(),
             whatsapp: HashMap::new(),
             linq: HashMap::new(),
             nextcloud_talk: HashMap::new(),
@@ -39550,6 +39610,7 @@ allowed_numbers = ["+1", "+2"]
             imessage: HashMap::new(),
             matrix: HashMap::new(),
             signal: HashMap::new(),
+            simplex: HashMap::new(),
             whatsapp: HashMap::from([(
                 "default".to_string(),
                 WhatsAppConfig {
@@ -42301,6 +42362,7 @@ api_token = "tok"
             "transcription.assemblyai",
             "transcription.google",
             "transcription.local_whisper",
+            "transcription.custom",
             "transcription.*",
         ] {
             proxy.services = vec![selector.to_string()];
@@ -51868,6 +51930,7 @@ api_key = "op://zeroclaw/provider/openai-api-key"
             assemblyai: std::iter::once(("a".to_string(), Default::default())).collect(),
             google: std::iter::once(("a".to_string(), Default::default())).collect(),
             local_whisper: std::iter::once(("a".to_string(), Default::default())).collect(),
+            custom: std::iter::once(("a".to_string(), Default::default())).collect(),
         })
         .unwrap();
         let mut tr_fields: Vec<&str> = tr.as_table().unwrap().keys().map(String::as_str).collect();

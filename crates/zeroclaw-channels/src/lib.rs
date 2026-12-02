@@ -20,6 +20,9 @@ pub mod login_relink;
 pub(crate) mod model_picker_delivery;
 pub mod orchestrator;
 pub mod paced_channel;
+/// Sentence and paragraph boundaries for streaming voice replies.
+#[cfg(any(feature = "channel-telegram", feature = "channel-simplex"))]
+pub(crate) mod speech_segment;
 pub mod util;
 
 // Always-compiled channels and utilities (no feature gate)
@@ -28,6 +31,14 @@ pub mod acp_channel;
 pub mod cli;
 pub mod link_enricher;
 pub mod voice;
+#[cfg(any(feature = "channel-telegram", feature = "channel-simplex"))]
+mod tts {
+    #[cfg(any(feature = "channel-telegram", test))]
+    pub(crate) use zeroclaw_providers::tts::transcode_to_opus;
+    pub(crate) use zeroclaw_providers::tts::{FFMPEG_TRANSCODE_TIMEOUT, TtsManager};
+    pub(crate) mod speech;
+    pub(crate) use speech::SpeechJob;
+}
 
 // Feature-gated channels
 #[cfg(feature = "channel-amqp")]
@@ -76,6 +87,8 @@ pub mod qq;
 pub mod reddit;
 #[cfg(feature = "channel-signal")]
 pub mod signal;
+#[cfg(feature = "channel-simplex")]
+pub mod simplex;
 #[cfg(feature = "channel-slack")]
 pub mod slack;
 #[cfg(feature = "channel-telegram")]

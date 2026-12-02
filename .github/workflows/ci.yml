@@ -1667,6 +1667,11 @@ jobs:
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-mqtt --lib orchestrator::mqtt"
           - name: QQ
             command: "cargo nextest run --locked -p zeroclaw-channels --no-default-features --features channel-qq --lib qq::tests::health_check one_off_send_resolves_dotted_qq_alias deliver_announcement_routes_qq_to_qq_arm deliver_announcement_rejects_disabled_qq_alias compiled_channel_keys_have_intentional_announcement_delivery_registration compiled_channel_keys_have_intentional_one_shot_builder_support"
+          - name: SimpleX
+            command: >-
+              cargo nextest run --locked -p zeroclaw-channels
+              --no-default-features --features simplex-native-call --lib
+              -E 'test(/^(simplex|transcription::live)::/)'
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
@@ -2024,6 +2029,7 @@ jobs:
       docs: ${{ steps.filter.outputs.docs }}
       nix: ${{ steps.filter.outputs.nix }}
       nix_hash: ${{ steps.filter.outputs.nix_hash }}
+      simplex: ${{ steps.filter.outputs.simplex }}
       web: ${{ steps.filter.outputs.web }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -2042,6 +2048,7 @@ jobs:
                 echo "docs=true"
                 echo "nix=true"
                 echo "nix_hash=true"
+                echo "simplex=true"
                 echo "web=true"
               } >> "$GITHUB_OUTPUT"
               exit 0
@@ -2067,6 +2074,7 @@ jobs:
           emit docs     "\.mdx?$|^docs/|^\.markdownlint-cli2\.yaml$|^scripts/ci/((check_internal_docs_links|collect_changed_links)(_test)?\.py|docs_diff_gate_test\.py|docs_(quality_gate|links_gate)\.sh)$|${wf}"
           emit nix      "\.nix$|^flake\.(nix|lock)$|^nix/|${wf}"
           emit nix_hash "(^|/)Cargo\.(toml|lock)$|^nix/hashes\.json$|^scripts/ci/list_git_dep_keys(_test)?\.py$|${wf}"
+          emit simplex  "^contrib/simplex/|^\.nvmrc$|${wf}"
           # The generated dashboard contract includes schemas owned by the
           # config, runtime, and SOP graph crates and is rendered by the xtask generator.
           # Keep this trigger aligned with every source that can change it.
@@ -2189,17 +2197,19 @@ jobs:
           printf 'value=%s\n' "$value" >> "$GITHUB_OUTPUT"
 
   web-permission-tests:
-    name: Web Permission Tests
+    name: Web and SimpleX Tests
     needs: [path-changes]
-    if: needs.path-changes.outputs.web == 'true'
+    if: needs.path-changes.outputs.web == 'true' || needs.path-changes.outputs.simplex == 'true'
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        if: needs.path-changes.outputs.web == 'true'
         with:
           toolchain: 1.98.0
       - uses: ./.github/actions/rust-cache
+        if: needs.path-changes.outputs.web == 'true'
         with:
           use-blacksmith: 'false'
           cache-on-failure: true
@@ -2208,31 +2218,49 @@ jobs:
         with:
           node-version-file: '.nvmrc'
           cache: npm
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: |
+            web/package-lock.json
+            contrib/simplex/package-lock.json
       - name: Install web dependencies
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         run: npm ci
+      - name: Install SimpleX bridge test dependencies
+        if: needs.path-changes.outputs.simplex == 'true'
+        working-directory: contrib/simplex
+        run: npm ci --ignore-scripts
+      - name: Install SimpleX bridge media dependency
+        if: needs.path-changes.outputs.simplex == 'true'
+        run: bash scripts/ci/apt_install.sh ffmpeg
       - name: Typecheck generated dashboard contract
+        if: needs.path-changes.outputs.web == 'true'
         run: cargo web check
       - name: Run permission and catalog regressions
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         run: npm run test:permissions
       - name: Run turn-stream regressions
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         run: npm run test:contexts
       - name: Run run-surface regressions
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         run: npm run test:sops
       - name: Run SOP editor regressions
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         run: npm run test:sop-editor
       - name: Voice tests
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         run: npm run test:voice
       - name: Run dashboard sign-in regressions
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         run: npm run test:auth
       - name: Run mounted Canvas iframe and browser CSP regressions
+        if: needs.path-changes.outputs.web == 'true'
         working-directory: web
         env:
           REQUIRE_CHROMIUM: '1'
@@ -2241,6 +2269,10 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq chromium-browser || sudo apt-get install -y -qq chromium
           fi
           npm run test:canvas
+      - name: Run SimpleX bridge tests
+        if: needs.path-changes.outputs.simplex == 'true'
+        working-directory: contrib/simplex
+        run: npm test
 
   # ── Required gate ─────────────────────────────────────────────────────────
   # Branch protection requires only this single job — internal structure
