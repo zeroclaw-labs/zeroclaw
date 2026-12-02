@@ -301,7 +301,9 @@ pub fn build_spec() -> serde_json::Value {
                 "400": {"description": "Invalid credential or grant"},
                 "403": {"description": "Authenticated operator required"},
                 "409": {"description": "Alias already exists on create, or is absent on replace (including grant updates) or delete"},
-                "412": {"description": "Initialized encryption required"}
+                "412": {"description": "Initialized encryption required"},
+                "422": {"description": "Existing credential record is unreadable; delete and recreate the alias before replacing it or changing its grant"},
+                "503": {"description": "Configuration commit admission is temporarily unavailable"}
             }
         }
     });
@@ -1181,6 +1183,8 @@ mod tests {
         assert!(path["get"]["responses"]["200"].is_object());
         assert!(path["post"]["responses"]["204"].is_object());
         assert!(path["post"]["responses"]["409"].is_object());
+        assert!(path["post"]["responses"]["422"].is_object());
+        assert!(path["post"]["responses"]["503"].is_object());
         assert!(path["post"]["responses"]["404"].is_null());
         assert_eq!(
             path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]

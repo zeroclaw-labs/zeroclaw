@@ -1525,7 +1525,7 @@ pub async fn mutate_http_credential(
             let (record, operation, grant) = match (mutation.credential, mutation.permissions) {
                 (None, Some(permissions)) if edit.1 == "replace" => {
                     let Some(mut record) = existing() else {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
                     };
                     record.http_allowed = permissions.http_allowed;
                     (
@@ -1538,7 +1538,7 @@ pub async fn mutate_http_credential(
                     // Creation always starts denied. Rotation preserves the prior grant.
                     record.http_allowed = if present {
                         let Some(prior) = existing() else {
-                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                            return StatusCode::UNPROCESSABLE_ENTITY.into_response();
                         };
                         ScopedHttpCredential::https_origin(&record.origin).as_deref()
                             == Some(prior.origin.as_str())

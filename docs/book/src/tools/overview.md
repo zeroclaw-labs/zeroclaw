@@ -149,7 +149,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `ask_user` | Send a question to the active channel and wait for a reply. Supports optional `choices` for structured responses (inline keyboard on Telegram, numbered list on CLI). On ACP, `choices` are required: free-form ask awaits the ACP elicitation RFD. Parameters: `question` (required), `choices` (optional list), `timeout_secs` (default 600). |
 | `escalate_to_human` | Send a structured escalation message with urgency routing. `high` / `critical` urgency additionally notifies any channels listed in `[escalation] alert_channels`. Parameters: `summary` (required), `context` (optional), `urgency` (`low`/`medium`/`high`/`critical`, default `medium`), `wait_for_response` (bool, default false), `timeout_secs` (default 600). On ACP, `wait_for_response: true` fails immediately if the channel cannot receive free-form replies (awaits ACP elicitation RFD). |
 
-In **Settings → Secrets**, operators can create, replace, and delete
+In **Config → Storage → Secrets**, operators can create, replace, and delete
 **Username and password credentials** (HTTP Basic) and **API token
 credentials** (Bearer or `X-API-Key`). Each alias is bound to one exact HTTPS
 origin, including any non-default port. The tool's existing domain policy
@@ -158,6 +158,11 @@ If a stored record cannot be read, other credentials remain visible. The
 unreadable alias is listed separately with deletion as its only action; delete
 and recreate it to restore access. Secret values and decoding errors are never
 included in the catalog response.
+Because an unreadable record's kind is unknown, its alias appears in both the
+username/password and API-token tabs; these are the same record, not duplicates.
+Replacing it or changing its grant returns **422**, which requires operator
+repair rather than retrying. A temporary configuration-admission failure returns
+**503** instead.
 
 For example, register an API token as `INVENTORY_API` for
 `https://inventory.example.com`. In chat, ask: “Read the inventory status at

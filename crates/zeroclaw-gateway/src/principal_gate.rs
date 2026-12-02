@@ -1608,13 +1608,26 @@ type = "string"
             assert!(!body.to_string().contains(hidden));
         }
         // An unreadable record cannot gain a grant, but can still be removed.
-        let grant = serde_json::json!({"name": "BAD_CIPHER", "operation": "replace", "permissions": {"http_allowed": true}});
-        assert_eq!(
-            send(&router, "POST", path, OPERATOR.0, OPERATOR.1, Some(grant))
-                .await
-                .0,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        for name in ["BAD_CIPHER", "BAD_RECORD"] {
+            for mutation in [
+                serde_json::json!({"name": name, "operation": "replace", "permissions": {"http_allowed": true}}),
+                serde_json::json!({"name": name, "operation": "replace", "credential": record.clone()}),
+            ] {
+                let (status, body) = send(
+                    &router,
+                    "POST",
+                    path,
+                    OPERATOR.0,
+                    OPERATOR.1,
+                    Some(mutation),
+                )
+                .await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+                assert!(!body.to_string().contains("synthetic-hidden-value"));
+                assert!(!body.to_string().contains("synthetic-invalid-record"));
+                assert!(!body.to_string().contains("enc2:"));
+            }
+        }
         for name in ["BAD_CIPHER", "BAD_RECORD"] {
             let delete = serde_json::json!({"name": name, "operation": "delete"});
             assert_eq!(
