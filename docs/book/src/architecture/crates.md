@@ -4,6 +4,17 @@ The workspace is split into layers. Edge crates talk to the outside world; core 
 
 ## Layer: Core
 
+### `zeroclaw-kernel`
+
+Core execution policy extracted from the transitional runtime crate. The
+`approval` module owns approval requirements, session allowlists, decision
+records, and bounded argument summaries. It depends on configuration types;
+it does not depend on runtime, storage implementations, or transport adapters.
+
+The runtime approval bridge preserves the existing entry points. Terminal
+input and Fluent prompt rendering stay in that bridge, while policy and
+mutable decision state have a single owner in the kernel.
+
 ### `zeroclaw-runtime`
 
 The agent loop, security-policy enforcement, SOP engine, cron scheduler, SubAgent lifecycle, and RPC layer for zerocode. Depends on every other core and edge crate.
@@ -11,6 +22,7 @@ The agent loop, security-policy enforcement, SOP engine, cron scheduler, SubAgen
 Notable submodules:
 
 - `agent/`: the main request/response loop, streaming, tool-call orchestration
+- `approval/`: compatibility bridge and terminal prompts for kernel-owned approval policy
 - `security/`: policy types, sandbox detection, OTP, emergency stop
 - `sop/`: Standard Operating Procedure engine (see [SOP → Overview](../sop/index.md))
 - `subagent/`: SubAgent spawning and lifecycle (see [Delegation & SubAgents](../agents/delegation.md))

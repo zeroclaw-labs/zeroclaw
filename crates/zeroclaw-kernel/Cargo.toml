@@ -1,0 +1,23 @@
+[package]
+name = "zeroclaw-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core execution policy and state for ZeroClaw."
+repository.workspace = true
+homepage.workspace = true
+publish = true
+
+[dependencies]
+zeroclaw-config.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+parking_lot = "0.12"
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+zeroclaw-api.workspace = true
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

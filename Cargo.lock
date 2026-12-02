@@ -14369,6 +14369,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeroclaw-kernel"
+version = "0.9.0"
+dependencies = [
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "zeroclaw-api",
+ "zeroclaw-config",
+]
+
+[[package]]
 name = "zeroclaw-log"
 version = "0.9.0"
 dependencies = [
@@ -14647,6 +14659,7 @@ dependencies = [
  "zeroclaw-commands",
  "zeroclaw-config",
  "zeroclaw-infra",
+ "zeroclaw-kernel",
  "zeroclaw-log",
  "zeroclaw-macros",
  "zeroclaw-memory",
