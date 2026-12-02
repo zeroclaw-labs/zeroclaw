@@ -42,7 +42,7 @@ use crate::migrate;
 use crate::observer_bridge;
 use crate::orphan_sweep::spawn_orphan_sweep;
 use crate::reader::{ArchiveOrder, SEQ_WIDTH, list_archives, split_base_ext};
-use crate::temp_guard::{TempKind, create_exclusive_temp, temp_sibling_path};
+use crate::temp_guard::{TempKind, create_staged_temp};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
@@ -765,16 +765,13 @@ fn trim_to_last_entries(state: &Arc<WorkerState>) -> Result<()> {
     }
     let skip = total - state.policy.max_entries;
 
-    let tmp = temp_sibling_path(
-        &state.policy.path,
-        TempKind::Trim,
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default(),
-    );
-
-    // The guard lives outside the inner block and the file is moved into the
-    // `BufWriter` inside it, so the handle is closed before the guard can
-    // remove the temp file.
-    let (out_file, mut temp_cleanup) = create_exclusive_temp(&tmp, "trim")?;
+    // The temp file is staged in the log's staging directory and locked for as
+    // long as the guard lives, which is what tells the orphan sweep it has an
+    // owner. The guard lives outside the inner block and the file is moved into
+    // the `BufWriter` inside it, so the writer's handle is closed before the
+    // guard can remove the temp file.
+    let (out_file, tmp, mut temp_cleanup) =
+        create_staged_temp(&state.policy.path, TempKind::Trim, "trim")?;
     {
         let mut out = BufWriter::new(out_file);
 
@@ -812,6 +809,7 @@ fn trim_to_last_entries(state: &Arc<WorkerState>) -> Result<()> {
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
     before_trim_rename_hook()?;
+    temp_cleanup.before_rename();
     fs::rename(&tmp, &state.policy.path).with_context(|| {
         format!(
             "renaming trim temp {} → {}",
@@ -1243,7 +1241,11 @@ mod tests {
     // them directly, so importing them at module scope would be unused in a
     // non-test build.
     use crate::reader::{is_archive_core, is_stamp};
-    use crate::temp_guard::parse_temp_sibling;
+    use crate::temp_guard::{STAGING_DIR_NAME, parse_staged_temp};
+
+    /// File name of the log the default config writes; the names of its temp
+    /// files start with it.
+    const LOG_FILE: &str = "runtime-trace.jsonl";
 
     fn install_writer(dir: &Path, max_entries: usize) {
         let cfg = LogConfig {
@@ -1482,14 +1484,23 @@ mod tests {
         assert_eq!(messages, [Some("three"), Some("two"), Some("one")]);
     }
 
-    /// Names in `dir` that look like a leaked trim temp file
-    /// (`runtime-trace.tmp.<pid>.<nanos>`).
+    /// Names in the staging directory of the log directory `dir` that look like
+    /// a leaked trim temp file (`runtime-trace.jsonl.tmp.<pid>.<nanos>`), and
+    /// any in `dir` itself, where none may ever be left.
     fn trim_temp_names(dir: &Path) -> Vec<String> {
-        fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name.contains(".tmp."))
-            .collect()
+        let names_in = |dir: &Path| -> Vec<String> {
+            match fs::read_dir(dir) {
+                Ok(entries) => entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.contains(".tmp."))
+                    .collect(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(err) => panic!("listing {}: {err}", dir.display()),
+            }
+        };
+        let mut names = names_in(&dir.join(STAGING_DIR_NAME));
+        names.extend(names_in(dir));
+        names
     }
 
     /// Worker state over a fresh log in `dir`, for calling the trim directly
@@ -1611,17 +1622,29 @@ mod tests {
 
         let temp = crate::temp_guard::last_created_temp()
             .expect("the trim created its temp file through the shared helper");
-        let stem = state.policy.path.file_stem().unwrap().to_str().unwrap();
+        let log_name = state.policy.path.file_name().unwrap().to_str().unwrap();
         let name = temp.file_name().unwrap().to_str().unwrap();
         assert!(
-            parse_temp_sibling(stem, name).is_some(),
+            parse_staged_temp(log_name, name).is_some(),
             "the sweep must recognize the name the trim really uses: {name}"
         );
         assert!(
-            name.starts_with(&format!("{stem}.tmp.{}.", std::process::id())),
-            "the trim's temp name keeps its historical shape: {name}"
+            name.starts_with(&format!("{log_name}.tmp.{}.", std::process::id())),
+            "the trim's temp name carries the whole file name of its log: {name}"
         );
-        assert_eq!(temp.parent(), state.policy.path.parent());
+        assert_eq!(
+            temp.parent(),
+            Some(
+                state
+                    .policy
+                    .path
+                    .parent()
+                    .unwrap()
+                    .join(STAGING_DIR_NAME)
+                    .as_path()
+            ),
+            "the trim stages its temp file in the staging directory, not next to the log"
+        );
     }
 
     /// Installs an action that runs on this thread inside the trim, after its
@@ -1656,35 +1679,48 @@ mod tests {
     }
 
     #[test]
-    fn a_sweep_that_judges_a_live_trim_temp_old_makes_the_trim_fail_and_keeps_the_log() {
+    fn a_sweep_whose_clock_is_far_ahead_cannot_take_the_temp_file_of_a_live_trim() {
         // The sweep compares its own clock with the time in the temp file's
         // name and with the file's modification time. A clock far enough ahead
-        // makes the live temp file look abandoned by both; the consequence must
-        // be a failed trim and an untouched active log, never a damaged log.
+        // makes the live temp file look abandoned by both. The trim still holds
+        // the lock on its file, so the sweep keeps it and the trim completes:
+        // before the lock, this made the trim fail.
         let _guard = WRITER_TEST_LOCK.lock();
         let tmp = tempfile::tempdir().unwrap();
         let state = trim_state(tmp.path(), 2);
         write_numbered_lines(&state.policy.path, 5);
-        let before = fs::read(&state.policy.path).unwrap();
 
         let (outcome, removed) =
             trim_with_a_sweep_ahead_by(&state, ORPHAN_MIN_AGE + Duration::from_secs(3600), false);
 
-        assert_eq!(removed, 1, "the sweep must have taken the trim's temp file");
-        let err = outcome.expect_err("a trim whose temp file was removed cannot rename it");
-        assert!(
-            format!("{err:#}").contains("renaming trim temp"),
-            "unexpected error: {err:#}"
-        );
+        assert_eq!(removed, 0, "a file with an owner is not an orphan");
+        outcome.unwrap();
         assert_eq!(
-            fs::read(&state.policy.path).unwrap(),
-            before,
-            "the active log must be untouched"
+            fs::read_to_string(&state.policy.path).unwrap(),
+            "{\"n\":3}\n{\"n\":4}\n"
         );
         assert_eq!(
             trim_temp_names(state.policy.path.parent().unwrap()),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn a_trim_that_stalls_for_longer_than_the_threshold_keeps_its_temp_file() {
+        // A trim stopped for far longer than the threshold (a suspended
+        // machine) and a sweep that runs a day later: the lock, not the age,
+        // is what keeps its file.
+        let _guard = WRITER_TEST_LOCK.lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let state = trim_state(tmp.path(), 2);
+        write_numbered_lines(&state.policy.path, 5);
+
+        let (outcome, removed) =
+            trim_with_a_sweep_ahead_by(&state, Duration::from_secs(24 * 3600), false);
+
+        assert_eq!(removed, 0);
+        outcome.unwrap();
+        assert_eq!(count_lines(&state.policy.path), 2);
     }
 
     #[test]
@@ -1736,27 +1772,28 @@ mod tests {
         );
     }
 
-    /// Seeds `<name>` next to the log the writer will use, creating its
-    /// directory (the default path sits in a `state/` subdirectory).
+    /// Seeds `<name>` in the staging directory of the log the writer will use,
+    /// creating the directories (the default path sits in a `state/`
+    /// subdirectory), and returns the staging directory.
     fn seed_in_log_dir(cfg: &LogConfig, workspace: &Path, names: &[&str]) -> PathBuf {
-        let dir = ResolvedPolicy::from_config(cfg, workspace)
+        let staging = ResolvedPolicy::from_config(cfg, workspace)
             .path
             .parent()
             .unwrap()
-            .to_path_buf();
-        fs::create_dir_all(&dir).unwrap();
+            .join(STAGING_DIR_NAME);
+        fs::create_dir_all(&staging).unwrap();
         for name in names {
-            let path = dir.join(name);
+            let path = staging.join(name);
             fs::write(&path, "orphan\n").unwrap();
             // Last modified when its name says it was created, as a file that
             // a killed writer left behind would be.
-            if let Some(stamp) = parse_temp_sibling("runtime-trace", name)
-                .and_then(|nanos| u64::try_from(nanos).ok())
+            if let Some(stamp) =
+                parse_staged_temp(LOG_FILE, name).and_then(|nanos| u64::try_from(nanos).ok())
             {
                 set_modified(&path, UNIX_EPOCH + Duration::from_nanos(stamp));
             }
         }
-        dir
+        staging
     }
 
     fn nanos_ago_from_now(age: Duration) -> i64 {
@@ -1765,11 +1802,10 @@ mod tests {
 
     #[test]
     fn startup_goes_on_when_the_migration_fails_and_the_next_start_completes_it() {
-        // The migration that startup runs can fail (here: a sweep that takes its
-        // live temp file, as `a_sweep_that_judges_a_live_migration_temp_old...`
-        // shows). Startup must go on with the log as it was and write to it,
-        // and the next start, finding the file still in legacy shape, must
-        // migrate it.
+        // The migration that startup runs can fail (here: its temp file is
+        // removed from under it, which leaves nothing to rename). Startup must
+        // go on with the log as it was and write to it, and the next start,
+        // finding the file still in legacy shape, must migrate it.
         let _guard = WRITER_TEST_LOCK.lock();
         let tmp = tempfile::tempdir().unwrap();
         let cfg = LogConfig {
@@ -1785,16 +1821,28 @@ mod tests {
             "\n"
         );
         fs::write(&log, legacy).unwrap();
+        // Leftovers would sit in the staging directory, never next to the log.
         let migrate_temps = |dir: &Path| -> Vec<String> {
-            fs::read_dir(dir)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|name| name.contains(".migrate."))
-                .collect()
+            fs::read_dir(dir.join(STAGING_DIR_NAME))
+                .map(|entries| {
+                    entries
+                        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                        .filter(|name| name.contains(".migrate."))
+                        .collect()
+                })
+                .unwrap_or_default()
         };
 
-        let (action, removed) =
-            sweep_ahead_action(&log, ORPHAN_MIN_AGE + Duration::from_secs(3600), false);
+        let removed = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let action = {
+            let removed = std::rc::Rc::clone(&removed);
+            move || {
+                let temp = crate::temp_guard::last_created_temp()
+                    .expect("the migration created its temp file before this action runs");
+                fs::remove_file(&temp).unwrap();
+                removed.set(removed.get() + 1);
+            }
+        };
         let during = crate::migrate::BeforeMigrateRenameAction::install(action);
         let warnings = CapturedWarnings::default();
         let subscriber = tracing_subscriber::fmt()
@@ -1812,7 +1860,7 @@ mod tests {
         assert_eq!(
             removed.get(),
             1,
-            "the sweep must have taken the migration's temp file"
+            "the action must have removed the migration's temp file"
         );
 
         let mut ev = LogEvent::new(Severity::Info, "test", EventCategory::Agent);
@@ -1862,11 +1910,11 @@ mod tests {
             };
             let old = nanos_ago_from_now(ORPHAN_MIN_AGE + Duration::from_secs(3600));
             let fresh = nanos_ago_from_now(Duration::from_secs(60));
-            let old_trim = format!("runtime-trace.tmp.99999.{old}");
-            let old_migrate = format!("runtime-trace.migrate.99999.{old}");
-            let fresh_trim = format!("runtime-trace.tmp.99999.{fresh}");
+            let old_trim = format!("{LOG_FILE}.tmp.99999.{old}");
+            let old_migrate = format!("{LOG_FILE}.migrate.99999.{old}");
+            let fresh_trim = format!("{LOG_FILE}.tmp.99999.{fresh}");
             for name in [&old_trim, &old_migrate, &fresh_trim] {
-                assert!(parse_temp_sibling("runtime-trace", name).is_some());
+                assert!(parse_staged_temp(LOG_FILE, name).is_some());
             }
             let dir = seed_in_log_dir(&cfg, tmp.path(), &[&old_trim, &old_migrate, &fresh_trim]);
 
@@ -1899,8 +1947,8 @@ mod tests {
             ..LogConfig::default()
         };
         let old = nanos_ago_from_now(ORPHAN_MIN_AGE + Duration::from_secs(3600));
-        let before_start = format!("runtime-trace.tmp.99998.{old}");
-        let before_reload = format!("runtime-trace.tmp.99999.{old}");
+        let before_start = format!("{LOG_FILE}.tmp.99998.{old}");
+        let before_reload = format!("{LOG_FILE}.tmp.99999.{old}");
         let dir = seed_in_log_dir(&cfg, tmp.path(), &[&before_start]);
 
         init_from_config(&cfg, tmp.path());
@@ -1928,7 +1976,7 @@ mod tests {
             ..LogConfig::default()
         };
         let old = nanos_ago_from_now(ORPHAN_MIN_AGE + Duration::from_secs(3600));
-        let old_trim = format!("runtime-trace.tmp.99999.{old}");
+        let old_trim = format!("{LOG_FILE}.tmp.99999.{old}");
         let dir = seed_in_log_dir(&cfg, tmp.path(), &[&old_trim]);
 
         init_from_config(&cfg, tmp.path());

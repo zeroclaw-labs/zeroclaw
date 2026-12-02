@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::event::LogEvent;
-use crate::temp_guard::{TempKind, create_exclusive_temp, temp_sibling_path};
+use crate::temp_guard::{TempKind, create_staged_temp};
 
 /// Detect-and-migrate. No-op when the file contains no recognized legacy rows.
 pub fn migrate_legacy_jsonl_in_place(path: &Path) -> Result<()> {
@@ -20,12 +20,10 @@ pub fn migrate_legacy_jsonl_in_place(path: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let tmp = temp_sibling_path(
-        path,
-        TempKind::Migrate,
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default(),
-    );
-    let (out_file, mut temp_cleanup) = create_exclusive_temp(&tmp, "migration")?;
+    // Staged in the log's staging directory and locked while the guard lives:
+    // that lock is what tells the orphan sweep this file has an owner.
+    let (out_file, tmp, mut temp_cleanup) =
+        create_staged_temp(path, TempKind::Migrate, "migration")?;
     let mut out = BufWriter::new(out_file);
 
     let in_file =
@@ -93,6 +91,7 @@ pub fn migrate_legacy_jsonl_in_place(path: &Path) -> Result<()> {
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
     before_migrate_rename_hook();
+    temp_cleanup.before_rename();
     fs::rename(&tmp, path).with_context(|| {
         format!(
             "renaming migration temp {} → {}",
@@ -446,37 +445,58 @@ mod tests {
             .expect("the migration created its temp file through the shared helper");
         let name = temp.file_name().unwrap().to_str().unwrap();
         assert!(
-            crate::temp_guard::parse_temp_sibling("trace", name).is_some(),
+            crate::temp_guard::parse_staged_temp("trace.jsonl", name).is_some(),
             "the sweep must recognize the name the migration really uses: {name}"
         );
         assert!(
-            name.starts_with(&format!("trace.migrate.{}.", std::process::id())),
-            "the migration's temp name keeps its historical shape: {name}"
+            name.starts_with(&format!("trace.jsonl.migrate.{}.", std::process::id())),
+            "the migration's temp name carries the whole file name of its log: {name}"
         );
-        assert_eq!(temp.parent(), path.parent());
+        assert_eq!(
+            temp.parent(),
+            Some(
+                path.parent()
+                    .unwrap()
+                    .join(crate::temp_guard::STAGING_DIR_NAME)
+                    .as_path()
+            ),
+            "the migration stages its temp file in the staging directory, not next to the log"
+        );
     }
 
     const LEGACY_ROW: &str = r#"{"id":"id-1","timestamp":"2026-05-15T19:00:00Z","event_type":"agent_end","success":true}"#;
 
-    /// Names in `dir` other than `keep`.
+    /// Names in `dir` other than `keep` and the staging directory, and every
+    /// name inside the staging directory: what a migration must not leave.
     fn other_names(dir: &Path, keep: &str) -> Vec<String> {
-        fs::read_dir(dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name != keep)
-            .collect()
+        let listed = |dir: &Path| -> Vec<String> {
+            fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let staging = crate::temp_guard::STAGING_DIR_NAME;
+        let mut names: Vec<String> = listed(dir)
+            .into_iter()
+            .filter(|name| name != keep && name != staging)
+            .collect();
+        names.extend(listed(&dir.join(staging)));
+        names
     }
 
     #[test]
-    fn a_sweep_that_judges_a_live_migration_temp_old_makes_the_migration_fail_and_keeps_the_log() {
+    fn a_sweep_whose_clock_is_far_ahead_cannot_take_the_temp_file_of_a_live_migration() {
         // The sweep compares its own clock with the time in the temp file's
         // name and with the file's modification time. A clock far enough ahead
-        // makes the live temp file look abandoned by both; the consequence must
-        // be a failed migration and an untouched log, never a damaged one.
+        // makes the live temp file look abandoned by both. The migration still
+        // holds the lock on its file, so the sweep keeps it and the migration
+        // completes: before the lock, this made the migration fail.
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("trace.jsonl");
         write_jsonl(&path, &[LEGACY_ROW]);
-        let before = fs::read(&path).unwrap();
         let (action, removed) = sweep_ahead_action(
             &path,
             ORPHAN_MIN_AGE + std::time::Duration::from_secs(3600),
@@ -484,10 +504,32 @@ mod tests {
         );
         let _during = BeforeMigrateRenameAction::install(action);
 
+        migrate_legacy_jsonl_in_place(&path).unwrap();
+
+        assert_eq!(removed.get(), 0, "a file with an owner is not an orphan");
+        let row: Value = serde_json::from_str(&read_all_lines(&path)[0]).unwrap();
+        assert_eq!(row["schema_version"], LogEvent::SCHEMA_VERSION);
+        assert_eq!(other_names(tmp.path(), "trace.jsonl"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_migration_whose_temp_file_is_removed_fails_and_keeps_the_log() {
+        // Whatever removes the temp file from under the migration (a person, a
+        // cleaner that ignores the lock), the rename fails and the log it was
+        // replacing is left intact.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("trace.jsonl");
+        write_jsonl(&path, &[LEGACY_ROW]);
+        let before = fs::read(&path).unwrap();
+        let _during = BeforeMigrateRenameAction::install(|| {
+            let temp = crate::temp_guard::last_created_temp()
+                .expect("the migration created its temp file before this action runs");
+            fs::remove_file(temp).unwrap();
+        });
+
         let err = migrate_legacy_jsonl_in_place(&path)
             .expect_err("a migration whose temp file was removed cannot rename it");
 
-        assert_eq!(removed.get(), 1, "the sweep must have taken the temp file");
         assert!(
             format!("{err:#}").contains("renaming migration temp"),
             "unexpected error: {err:#}"
