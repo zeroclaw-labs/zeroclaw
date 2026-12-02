@@ -20,7 +20,7 @@ async fn audio_keeps_flowing_during_barge_in_and_final_waits_for_playback_stop()
         let endpoint = format!("ws://{}/speech", listener.local_addr().unwrap());
         let fed = std::sync::Arc::new(Notify::new());
         let server_fed = fed.clone();
-        let server = tokio::spawn(async move {
+        let server = zeroclaw_spawn::spawn!(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
             socket
@@ -105,7 +105,7 @@ async fn audio_keeps_flowing_during_barge_in_and_final_waits_for_playback_stop()
             .unwrap()
             .unwrap();
         let audio = session.audio();
-        let runner = tokio::spawn({
+        let runner = zeroclaw_spawn::spawn!({
             let call = call.clone();
             async move { session.run(call.as_ref()).await }
         });
