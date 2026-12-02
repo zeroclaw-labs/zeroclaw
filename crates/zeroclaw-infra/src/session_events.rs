@@ -31,6 +31,7 @@ fn committed_event_bytes(used: usize, event_len: usize) -> Result<usize, AppendE
 }
 
 mod filesystem;
+mod jsonl;
 mod sqlite_history;
 
 type SqlitePayloadRow = (String, String, Option<Vec<u8>>);
@@ -814,6 +815,7 @@ pub fn open_event_store(
 ) -> Result<Arc<dyn SessionEventStore>, AppendError> {
     match backend {
         "sqlite" => Ok(Arc::new(SqliteEventStore::open(data_dir)?)),
+        "jsonl" => Ok(Arc::new(jsonl::JsonlEventStore::open(data_dir)?)),
         other => Err(AppendError::StorageUnavailable(format!(
             "unsupported event backend `{other}`"
         ))),
@@ -824,7 +826,11 @@ pub fn open_event_store(
 mod crash_tests;
 
 #[cfg(test)]
-const TEST_BACKENDS: &[&str] = &["sqlite"];
+const TEST_BACKENDS: &[&str] = if cfg!(unix) {
+    &["sqlite", "jsonl"]
+} else {
+    &["sqlite"]
+};
 
 #[cfg(test)]
 mod tests {
