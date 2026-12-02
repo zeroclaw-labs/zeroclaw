@@ -838,12 +838,24 @@ async fn execute_job_now_with_runtime(
 
 fn cron_agent_run_policy(base: &SecurityPolicy, job: &CronJob) -> SecurityPolicy {
     let mut policy = base.clone();
-    if !matches!(job.job_type, JobType::Agent) || job.allowed_tools.is_some() {
+    if !matches!(job.job_type, JobType::Agent) {
         return policy;
     }
 
+    // By default, exclude scheduler mutation tools so unattended cron runs
+    // cannot recursively schedule/modify/trigger jobs. When a job supplies an
+    // explicit `allowed_tools` allowlist, only scheduler mutation tools that
+    // are explicitly requested AND permitted by the owning agent's base policy
+    // are opted back in; any unrequested scheduler mutation tools remain
+    // excluded, and base-policy exclusions are never weakened.
+    let explicit_allowed = job.allowed_tools.as_deref();
     let excluded = policy.excluded_tools.get_or_insert_with(Vec::new);
     for tool in CRON_AGENT_DEFAULT_EXCLUDED_TOOLS {
+        let explicitly_requested =
+            explicit_allowed.is_some_and(|list| list.iter().any(|name| name == tool));
+        if explicitly_requested && base.is_tool_allowed(tool) {
+            continue;
+        }
         if !excluded.iter().any(|existing| existing == tool) {
             excluded.push((*tool).to_string());
         }
@@ -2228,6 +2240,32 @@ mod tests {
             policy.is_tool_allowed("cron_add"),
             "explicit cron job allowed_tools should remain the override for intentional scheduler automation"
         );
+        assert!(
+            !policy.is_tool_allowed("schedule"),
+            "unrequested scheduler mutation tools must stay excluded even when allowed_tools is set"
+        );
+    }
+
+    #[test]
+    fn cron_agent_run_policy_keeps_scheduler_tools_excluded_when_unrequested_or_base_denied() {
+        let security = SecurityPolicy {
+            excluded_tools: Some(vec!["cron_add".into()]),
+            ..SecurityPolicy::default()
+        };
+        let mut job = test_job("");
+        job.job_type = JobType::Agent;
+        job.allowed_tools = Some(vec!["file_read".into(), "cron_add".into()]);
+
+        let policy = cron_agent_run_policy(&security, &job);
+        assert!(
+            !policy.is_tool_allowed("cron_add"),
+            "base-policy excluded scheduler tool must not be re-enabled by job allowed_tools"
+        );
+        assert!(
+            !policy.is_tool_allowed("cron_run"),
+            "unrequested scheduler mutation tool must remain excluded"
+        );
+        assert!(policy.is_tool_allowed("file_read"));
     }
 
     #[test]
