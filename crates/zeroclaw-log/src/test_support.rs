@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::orphan_sweep::{ORPHAN_MIN_AGE, Throttle, sweep_orphans};
+use crate::orphan_sweep::{ORPHAN_MIN_AGE, SweepReport, Throttle, sweep_orphans};
 
 /// Set the last-modified time of `path`, for tests that need a file to look as
 /// if it was last written at a given moment.
@@ -22,8 +22,11 @@ pub(crate) fn set_modified(path: &Path, time: SystemTime) {
 
 /// For a test that runs a sweep inside a trim or a migration: an action that
 /// sweeps the directory of `active` once, with a clock `ahead` of the real one,
-/// and the count of files it removed. A clock far enough ahead makes a live
-/// temp file look abandoned by both of its readings.
+/// and the report of that pass (take it with `RefCell::take` once the action
+/// has run). A clock far enough ahead makes a live temp file look abandoned by
+/// both of its readings. The test says which counter the file must land in
+/// (`kept_owned`, `kept_recent`), so a sweep that looks at the wrong directory
+/// or the wrong name, and so sees nothing, does not pass for one that kept it.
 ///
 /// With `still_written` the action first stamps the temp file the writer just
 /// created as modified one minute before the swept "now": a writer that has run
@@ -33,9 +36,12 @@ pub(crate) fn sweep_ahead_action(
     active: &Path,
     ahead: Duration,
     still_written: bool,
-) -> (impl FnMut() + 'static, std::rc::Rc<std::cell::Cell<usize>>) {
-    let removed = std::rc::Rc::new(std::cell::Cell::new(0usize));
-    let seen = std::rc::Rc::clone(&removed);
+) -> (
+    impl FnMut() + 'static,
+    std::rc::Rc<std::cell::RefCell<SweepReport>>,
+) {
+    let swept = std::rc::Rc::new(std::cell::RefCell::new(SweepReport::default()));
+    let seen = std::rc::Rc::clone(&swept);
     let active = active.to_path_buf();
     let action = move || {
         let now = chrono::Utc::now().timestamp_nanos_opt().unwrap()
@@ -53,9 +59,9 @@ pub(crate) fn sweep_ahead_action(
             pause: Duration::ZERO,
         };
         let report = sweep_orphans(&active, now, ORPHAN_MIN_AGE, &no_pause).unwrap();
-        seen.set(report.deleted);
+        *seen.borrow_mut() = report;
     };
-    (action, removed)
+    (action, swept)
 }
 
 /// What a fmt subscriber writes, so a test can read the log lines it emitted.

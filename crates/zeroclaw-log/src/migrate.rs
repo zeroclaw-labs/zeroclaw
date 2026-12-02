@@ -497,7 +497,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("trace.jsonl");
         write_jsonl(&path, &[LEGACY_ROW]);
-        let (action, removed) = sweep_ahead_action(
+        let (action, swept) = sweep_ahead_action(
             &path,
             ORPHAN_MIN_AGE + std::time::Duration::from_secs(3600),
             false,
@@ -506,7 +506,10 @@ mod tests {
 
         migrate_legacy_jsonl_in_place(&path).unwrap();
 
-        assert_eq!(removed.get(), 0, "a file with an owner is not an orphan");
+        let report = swept.take();
+        assert_eq!(report.deleted, 0, "a file with an owner is not an orphan");
+        assert_eq!(report.kept_owned, 1, "the sweep saw the file and its lock");
+        assert_eq!(report.errors, 0, "{:?}", report.first_error);
         let row: Value = serde_json::from_str(&read_all_lines(&path)[0]).unwrap();
         assert_eq!(row["schema_version"], LogEvent::SCHEMA_VERSION);
         assert_eq!(other_names(tmp.path(), "trace.jsonl"), Vec::<String>::new());
@@ -550,16 +553,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("trace.jsonl");
         write_jsonl(&path, &[LEGACY_ROW]);
-        let (action, removed) = sweep_ahead_action(&path, std::time::Duration::ZERO, false);
+        let (action, swept) = sweep_ahead_action(&path, std::time::Duration::ZERO, false);
         let _during = BeforeMigrateRenameAction::install(action);
 
         migrate_legacy_jsonl_in_place(&path).unwrap();
 
+        let report = swept.take();
         assert_eq!(
-            removed.get(),
-            0,
+            report.deleted, 0,
             "a young temp file may belong to a live process"
         );
+        assert_eq!(report.kept_recent, 1, "the sweep saw the file and its age");
+        assert_eq!(report.errors, 0, "{:?}", report.first_error);
         let row: Value = serde_json::from_str(&read_all_lines(&path)[0]).unwrap();
         assert_eq!(row["schema_version"], LogEvent::SCHEMA_VERSION);
         assert_eq!(other_names(tmp.path(), "trace.jsonl"), Vec::<String>::new());
@@ -574,7 +579,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("trace.jsonl");
         write_jsonl(&path, &[LEGACY_ROW]);
-        let (action, removed) = sweep_ahead_action(
+        let (action, swept) = sweep_ahead_action(
             &path,
             ORPHAN_MIN_AGE + std::time::Duration::from_secs(3600),
             true,
@@ -583,11 +588,13 @@ mod tests {
 
         migrate_legacy_jsonl_in_place(&path).unwrap();
 
+        let report = swept.take();
         assert_eq!(
-            removed.get(),
-            0,
+            report.deleted, 0,
             "a file still being written is not abandoned"
         );
+        assert_eq!(report.kept_recent, 1, "the sweep saw the file and its age");
+        assert_eq!(report.errors, 0, "{:?}", report.first_error);
         let row: Value = serde_json::from_str(&read_all_lines(&path)[0]).unwrap();
         assert_eq!(row["schema_version"], LogEvent::SCHEMA_VERSION);
         assert_eq!(other_names(tmp.path(), "trace.jsonl"), Vec::<String>::new());

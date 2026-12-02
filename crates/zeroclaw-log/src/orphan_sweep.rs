@@ -25,10 +25,33 @@
 //!   producer creating its file and locking it, and the instant on Windows
 //!   between it releasing the lock and renaming.
 //! * **Through a directory handle.** The staging directory is opened once,
-//!   without following a link, and every later operation is relative to that
-//!   handle. A log directory that is moved or replaced during the sweep
-//!   redirects nothing. Before removing, the file that was opened and locked is
-//!   compared with what the name points at now, and anything else is kept.
+//!   without following a link, and every later operation goes through that
+//!   handle. On Unix the operations are relative to it, so a log directory that
+//!   is moved or replaced during the sweep redirects nothing. On Windows
+//!   `cap-std` removes by a path rebuilt from the handle, so what the sweep
+//!   relies on is that the handle is opened without delete access, which keeps
+//!   the directory from being renamed or replaced while the sweep holds it. Before
+//!   removing, the file that was opened and locked is compared with what the
+//!   name points at now, and anything else is kept.
+//!
+//! What it does not cover, declared rather than closed:
+//!
+//! * **Leftovers from earlier versions.** `runtime-trace.tmp.<pid>.<nanos>`
+//!   files that sit next to the log are never listed, so they are never removed
+//!   by this sweep. They are removed by hand (see the operator docs).
+//! * **Writers with write access to the staging directory.** Such a process can
+//!   already replace the log itself. Among other things it can put a FIFO in
+//!   place of a temp file after the sweep looked at it; the sweep's open would
+//!   then wait for a writer, which stalls that sweep and, since one runs at a
+//!   time, every later one in this process (read from the code, not
+//!   reproduced). It can also leave the directory with a mode or
+//!   owner the producer does not check: an existing staging directory is only
+//!   required to be a real directory.
+//! * **File systems whose locks do not behave as `flock`/`LockFileEx`**, such as
+//!   NFS or SMB. Not tested. The sweep opens a file read-only to lock it, which
+//!   the standard library documents as unspecified for some systems. A lock
+//!   error keeps the file and is counted in `errors`; whether a lock there can
+//!   wrongly look free to the sweep of the same process is not verified.
 
 use std::fs::TryLockError;
 use std::io;
@@ -42,7 +65,9 @@ use cap_fs_ext::DirExt;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, Metadata};
 
-use crate::temp_guard::{STAGING_DIR_NAME, parse_staged_temp, try_lock_file};
+use crate::temp_guard::{
+    STAGING_DIR_NAME, log_dir_of, parse_staged_temp, staging_dir, try_lock_file,
+};
 
 /// A temp file younger than this may belong to a producer that has not locked
 /// it yet, so it is kept. Two readings must both reach it: the creation time in
@@ -95,7 +120,8 @@ pub(crate) struct SweepReport {
     /// the future or not representable. Kept, because deleting on a doubtful
     /// age is the destructive choice.
     pub(crate) kept_future: usize,
-    /// Orphan-shaped entries that are not regular files: links and directories.
+    /// Orphan-shaped entries that are not regular files: links, directories and
+    /// anything else that is not a regular file (FIFOs, sockets, devices).
     pub(crate) kept_not_regular: usize,
     /// Old orphan-shaped files whose lock is held: a live owner.
     pub(crate) kept_owned: usize,
@@ -125,7 +151,12 @@ impl SweepReport {
 /// What the file system says a file is, to tell the one that was opened from
 /// what its name points at later. Device and inode on Unix. `cap-std` does not
 /// expose a file index on Windows, so there it is the length and the creation
-/// time: a weaker check that can only err towards keeping the file.
+/// time: a weaker check. Equal values count as "the same file", so a weaker
+/// check errs towards removing, not keeping: a file that was renamed away and
+/// replaced by another of the same length and creation time (NTFS may carry a
+/// creation time over to a file created under the same name soon after) would
+/// be taken for the one that was locked. Doing that needs write access to the
+/// staging directory.
 #[cfg(unix)]
 type FileIdentity = (u64, u64);
 #[cfg(not(unix))]
@@ -169,15 +200,12 @@ fn sweep_with_pause(
     throttle: &Throttle,
     mut pause: impl FnMut(Duration),
 ) -> Result<SweepReport> {
-    let dir = match active.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
+    let dir = log_dir_of(active);
     let log_name = active
         .file_name()
         .and_then(|name| name.to_str())
         .with_context(|| format!("log path {} has no UTF-8 file name", active.display()))?;
-    let staging_path = dir.join(STAGING_DIR_NAME);
+    let staging_path = staging_dir(active);
     let top = match Dir::open_ambient_dir(dir, ambient_authority()) {
         Ok(top) => top,
         // The writer creates the log directory on its first write, so on a
@@ -264,7 +292,14 @@ fn sweep_with_pause(
             continue;
         }
 
-        match judge_and_remove(&staging, &staging_path, name, now_nanos, threshold) {
+        match judge_and_remove(
+            &staging,
+            #[cfg(test)]
+            &staging_path,
+            name,
+            now_nanos,
+            threshold,
+        ) {
             Outcome::Deleted => {
                 report.deleted += 1;
                 removals += 1;
@@ -304,7 +339,7 @@ enum Outcome {
 fn judge_and_remove(
     staging: &Dir,
     // Only the test seam needs it: the path of `staging` as the test sees it.
-    #[cfg_attr(not(test), allow(unused_variables))] staging_path: &Path,
+    #[cfg(test)] staging_path: &Path,
     name: &str,
     now_nanos: i64,
     threshold: Duration,
@@ -1230,9 +1265,10 @@ mod tests {
     /// into a later test on the same thread.
     ///
     /// The tests that use it change an entry while the sweep holds it open.
-    /// That is how Unix behaves; on Windows a file that is open cannot be
-    /// replaced under the same name (it stays delete-pending), so they are Unix
-    /// tests.
+    /// That is how Unix behaves. On Windows a file that is open can be renamed
+    /// or removed, but its name cannot be reused until the last handle closes
+    /// (it stays delete-pending), so a test cannot put a new file under the
+    /// same name there; they are Unix tests.
     #[cfg(unix)]
     struct BeforeRemove;
 

@@ -26,6 +26,7 @@ use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 
@@ -55,7 +56,7 @@ impl TempKind {
 }
 
 /// Directory that holds the active log.
-fn log_dir_of(active: &Path) -> &Path {
+pub(crate) fn log_dir_of(active: &Path) -> &Path {
     match active.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -118,6 +119,11 @@ fn ascii_digits(part: &str) -> Option<&str> {
 }
 
 /// Make sure the staging directory of `active` exists and is a real directory.
+///
+/// An existing directory is accepted as it is: its mode and owner are not
+/// checked, only that it is a real directory and not a link. Whoever can write
+/// in the log directory can already replace the log, so this is declared as a
+/// limit and not closed.
 ///
 /// Fails closed: a link (or any non-directory) at that name is an error, so a
 /// producer never stages through a link somebody planted, and the active log is
@@ -274,6 +280,30 @@ pub(crate) fn create_exclusive_temp(path: &Path, label: &str) -> Result<(File, T
     Ok((file, cleanup))
 }
 
+/// Set once this process has said that a temp file could not be locked.
+static UNOWNED_REPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Say, once per process, that a temp file at `path` has no lock and so no owner
+/// the sweep can see. `reported` is the once-flag, a parameter so a test can use
+/// its own.
+///
+/// Once, and not at every trim: the warning is written into the log that is being
+/// trimmed. Under `rolling` a trim runs after each append past the limit, so a
+/// warning per trim would be one more entry per trim, and the next trim would
+/// warn again. The first occurrence carries the cause, which does not change
+/// for a given file system.
+fn report_unowned(reported: &AtomicBool, path: &Path, cause: &dyn std::fmt::Display) {
+    if reported.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    tracing::warn!(
+        target: "zeroclaw_log",
+        path = %path.display(),
+        cause = %cause,
+        "log: could not lock a temp file, so the orphan sweep cannot tell that it is in use and only its age protects it; further occurrences in this process are not reported"
+    );
+}
+
 /// Stage a new temp file for the log at `active`: make sure the staging
 /// directory is sound, name the file, create it and lock it.
 pub(crate) fn create_staged_temp(
@@ -300,12 +330,20 @@ impl TempFileCleanup {
         }
     }
 
+    /// Take the lock on a clone of `file`. A failure does not stop the producer:
+    /// the file stays unowned and only its age protects it from a sweep. It is
+    /// said once per process (see [`report_unowned`]), so it is not silent.
     fn take_lock(&mut self, file: &File) {
-        let Ok(holder) = file.try_clone() else {
-            return;
+        let holder = match file.try_clone() {
+            Ok(holder) => holder,
+            Err(err) => {
+                report_unowned(&UNOWNED_REPORTED, &self.path, &err);
+                return;
+            }
         };
-        if try_lock_file(&holder).is_ok() {
-            self.lock = Some(holder);
+        match try_lock_file(&holder) {
+            Ok(()) => self.lock = Some(holder),
+            Err(err) => report_unowned(&UNOWNED_REPORTED, &self.path, &err),
         }
     }
 
@@ -317,9 +355,12 @@ impl TempFileCleanup {
 
     /// Call right before the rename. On Windows the lock is mandatory: kept
     /// across the rename it would make the renamed log unreadable to every
-    /// other handle, so it is released here (for the instant until the rename
-    /// the file looks unowned, which its age covers). On Unix the lock is
-    /// advisory, stays on the file through the rename and goes with the guard.
+    /// other handle, so it is released here. For the instant until the rename
+    /// the file looks unowned, and only its age protects it: a sweep whose
+    /// clock is ahead by more than the age threshold can remove it in that
+    /// instant, which makes the rename fail and leaves the log unchanged (the
+    /// next trim tries again). On Unix the lock is advisory, stays on the file
+    /// through the rename and goes with the guard.
     pub(crate) fn before_rename(&mut self) {
         #[cfg(windows)]
         {
@@ -548,6 +589,40 @@ mod tests {
         cleanup.before_rename();
         cleanup.disarm();
         assert_eq!(fs::read_to_string(&path).unwrap(), "data\n");
+    }
+
+    #[test]
+    fn a_temp_file_that_cannot_be_locked_is_reported_once() {
+        use crate::test_support::CapturedWarnings;
+
+        let reported = AtomicBool::new(false);
+        let warnings = CapturedWarnings::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(warnings.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let cause = io::Error::other("locking is not supported here");
+
+        tracing::subscriber::with_default(subscriber, || {
+            report_unowned(&reported, Path::new("staging/trace.jsonl.tmp.1.2"), &cause);
+            report_unowned(&reported, Path::new("staging/trace.jsonl.tmp.1.3"), &cause);
+        });
+
+        let text = warnings.text();
+        assert_eq!(
+            text.matches("could not lock a temp file").count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.contains("trace.jsonl.tmp.1.2"),
+            "the first file: {text}"
+        );
+        assert!(
+            text.contains("locking is not supported here"),
+            "the cause: {text}"
+        );
     }
 
     #[test]

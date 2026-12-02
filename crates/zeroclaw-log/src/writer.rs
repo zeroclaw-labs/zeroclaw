@@ -1234,7 +1234,7 @@ pub(crate) static WRITER_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex:
 mod tests {
     use super::*;
     use crate::event::{EventCategory, Severity};
-    use crate::orphan_sweep::ORPHAN_MIN_AGE;
+    use crate::orphan_sweep::{ORPHAN_MIN_AGE, SweepReport};
     use crate::test_support::{CapturedWarnings, set_modified, sweep_ahead_action};
     use std::time::UNIX_EPOCH;
     // Archive-name predicates live in `reader`; only the tests below exercise
@@ -1666,16 +1666,16 @@ mod tests {
 
     /// Runs one trim of `state` while a sweep of the log's directory runs
     /// inside it, with a clock `ahead` of the one the trim used to name its
-    /// temp file. Returns the trim's outcome and how many files the sweep removed.
+    /// temp file. Returns the trim's outcome and the report of that sweep.
     fn trim_with_a_sweep_ahead_by(
         state: &Arc<WorkerState>,
         ahead: Duration,
         still_written: bool,
-    ) -> (Result<()>, usize) {
-        let (action, removed) = sweep_ahead_action(&state.policy.path, ahead, still_written);
+    ) -> (Result<()>, SweepReport) {
+        let (action, swept) = sweep_ahead_action(&state.policy.path, ahead, still_written);
         let _during = SweepDuringTrim::install(action);
         let outcome = trim_to_last_entries(state);
-        (outcome, removed.get())
+        (outcome, swept.take())
     }
 
     #[test]
@@ -1690,10 +1690,12 @@ mod tests {
         let state = trim_state(tmp.path(), 2);
         write_numbered_lines(&state.policy.path, 5);
 
-        let (outcome, removed) =
+        let (outcome, report) =
             trim_with_a_sweep_ahead_by(&state, ORPHAN_MIN_AGE + Duration::from_secs(3600), false);
 
-        assert_eq!(removed, 0, "a file with an owner is not an orphan");
+        assert_eq!(report.deleted, 0, "a file with an owner is not an orphan");
+        assert_eq!(report.kept_owned, 1, "the sweep saw the file and its lock");
+        assert_eq!(report.errors, 0, "{:?}", report.first_error);
         outcome.unwrap();
         assert_eq!(
             fs::read_to_string(&state.policy.path).unwrap(),
@@ -1715,10 +1717,12 @@ mod tests {
         let state = trim_state(tmp.path(), 2);
         write_numbered_lines(&state.policy.path, 5);
 
-        let (outcome, removed) =
+        let (outcome, report) =
             trim_with_a_sweep_ahead_by(&state, Duration::from_secs(24 * 3600), false);
 
-        assert_eq!(removed, 0);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(report.kept_owned, 1, "the sweep saw the file and its lock");
+        assert_eq!(report.errors, 0, "{:?}", report.first_error);
         outcome.unwrap();
         assert_eq!(count_lines(&state.policy.path), 2);
     }
@@ -1733,9 +1737,14 @@ mod tests {
         let state = trim_state(tmp.path(), 2);
         write_numbered_lines(&state.policy.path, 5);
 
-        let (outcome, removed) = trim_with_a_sweep_ahead_by(&state, Duration::ZERO, false);
+        let (outcome, report) = trim_with_a_sweep_ahead_by(&state, Duration::ZERO, false);
 
-        assert_eq!(removed, 0, "a young temp file may belong to a live trim");
+        assert_eq!(
+            report.deleted, 0,
+            "a young temp file may belong to a live trim"
+        );
+        assert_eq!(report.kept_recent, 1, "the sweep saw the file and its age");
+        assert_eq!(report.errors, 0, "{:?}", report.first_error);
         outcome.unwrap();
         assert_eq!(
             fs::read_to_string(&state.policy.path).unwrap(),
@@ -1757,10 +1766,15 @@ mod tests {
         let state = trim_state(tmp.path(), 2);
         write_numbered_lines(&state.policy.path, 5);
 
-        let (outcome, removed) =
+        let (outcome, report) =
             trim_with_a_sweep_ahead_by(&state, ORPHAN_MIN_AGE + Duration::from_secs(3600), true);
 
-        assert_eq!(removed, 0, "a file still being written is not abandoned");
+        assert_eq!(
+            report.deleted, 0,
+            "a file still being written is not abandoned"
+        );
+        assert_eq!(report.kept_recent, 1, "the sweep saw the file and its age");
+        assert_eq!(report.errors, 0, "{:?}", report.first_error);
         outcome.unwrap();
         assert_eq!(
             fs::read_to_string(&state.policy.path).unwrap(),
