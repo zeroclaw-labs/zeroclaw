@@ -2010,7 +2010,7 @@ static HEARTBEAT_MCP_REGISTRY_TEST_HOOK: std::sync::Mutex<Option<HeartbeatMcpReg
 /// registry hook. The hook itself is process-global, so a
 /// test that installs the hook, runs assertions, and then resets
 /// cannot safely interleave with another test doing the same: a
-/// concurrent `reset_heartbeat_mcp_registry_test_hook` would clear
+/// concurrent hook reset (the guard's `Drop`) would clear
 /// the hook before the first test observes it, and a concurrent
 /// `set_heartbeat_mcp_registry_test_hook` from another test would
 /// swap in a hook whose counter Arc belongs to the other test. To
@@ -4477,6 +4477,7 @@ mod tests {
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -4786,6 +4787,7 @@ mod tests {
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -4821,6 +4823,7 @@ mod tests {
                 multi_message_delay_ms: 800,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 per_user_session: true,
                 passive_group_context: false,
@@ -4879,6 +4882,7 @@ mod tests {
                 draft_update_interval_ms: 1000,
                 interrupt_on_new_message: false,
                 mention_only: false,
+                trusted_groups: vec![],
                 unauthorized_message: None,
                 ack_reactions: None,
                 proxy_url: None,

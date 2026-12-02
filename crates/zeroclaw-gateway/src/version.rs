@@ -1,15 +1,15 @@
 //! Version-check and restart-classification helpers for the dashboard's
 //! upgrade affordance (RFC: In-app upgrade with optional supervised restart).
 //!
-//! Phase 1 (read-only): `GET /api/version/check` reports whether a newer
+//! `GET /api/version/check` reports whether a newer
 //! release exists, plus release notes, by shelling out to
 //! `zeroclaw update --check --json` — keeping a single source of truth for
 //! update logic. Results are cached for an hour to stay well under GitHub's
 //! unauthenticated rate limit.
 //!
-//! Restart classification is advisory only here: it tells the dashboard which
-//! restart command to show after an upgrade. The gateway never restarts itself
-//! in Phase 1.
+//! Restart classification tells the dashboard which restart command to show
+//! after an upgrade, and decides whether an upgrade request may opt into
+//! `auto_restart`.
 
 use super::AppState;
 use super::api::require_auth;
@@ -99,7 +99,7 @@ fn is_container() -> bool {
 
 /// Classify the runtime environment to pick exit-vs-manual and hint text.
 ///
-/// This only chooses what to *show*; the gateway does not act on it in Phase 1.
+/// The upgrade handler also uses it to refuse `auto_restart` where it is unavailable.
 /// The classification is static for the process lifetime (env vars + cgroup), so
 /// it is computed once and cached — `/api/status` calls this on every poll.
 pub fn detect_restart() -> RestartInfo {
@@ -286,10 +286,10 @@ pub async fn handle_version_check(
     }
 }
 
-// ── Upgrade (Phase 2/3) ──────────────────────────────────────────
+// ── Upgrade ──────────────────────────────────────────
 
 /// Lifecycle of an in-flight upgrade. `Restarting` is only reached when the
-/// caller opted into auto-restart under a supervisor (Phase 3).
+/// caller opted into auto-restart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UpgradeState {
     Running,
@@ -646,7 +646,7 @@ enum RestartAction {
     },
 }
 
-/// Drive `zeroclaw update`, then either mark done or (Phase 3) restart.
+/// Drive `zeroclaw update`, then either mark done or restart.
 async fn run_upgrade(
     progress: Arc<Mutex<UpgradeProgress>>,
     version: Option<String>,
