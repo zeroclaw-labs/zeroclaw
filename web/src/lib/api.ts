@@ -1361,7 +1361,7 @@ type HttpCredentialAuth =
 const httpCredentialsPath = "/api/config/http-credentials";
 
 export function listHttpCredentials() {
-  return apiFetch<{ encryption_enabled: boolean; credentials: HttpCredentialRow[] }>(
+  return apiFetch<{ encryption_enabled: boolean; credentials: HttpCredentialRow[]; unavailable_credentials?: string[] }>(
     httpCredentialsPath,
   );
 }

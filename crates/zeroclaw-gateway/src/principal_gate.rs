@@ -1566,6 +1566,85 @@ type = "string"
     }
 
     #[tokio::test]
+    async fn scoped_http_catalog_isolates_unreadable_records() {
+        use zeroclaw_config::secrets::SecretStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = paired_config();
+        config.config_path = tmp.path().join("config.toml");
+        config.data_dir = tmp.path().join("data");
+        config.secrets.encrypt = true;
+        let store = SecretStore::new(tmp.path(), true);
+        let record = serde_json::json!({
+            "origin": "https://example.com", "http_allowed": false,
+            "auth": {"kind": "api_key", "value": "synthetic-hidden-value"}
+        });
+        config
+            .http_request
+            .scoped_credentials
+            .insert("VALID".into(), store.encrypt(&record.to_string()).unwrap());
+        config
+            .http_request
+            .scoped_credentials
+            .insert("BAD_CIPHER".into(), "enc2:not-valid-ciphertext".into());
+        config.http_request.scoped_credentials.insert(
+            "BAD_RECORD".into(),
+            store.encrypt("synthetic-invalid-record").unwrap(),
+        );
+        let router = router_for(config);
+        let path = "/api/config/http-credentials";
+        let (status, body) = send(&router, "GET", path, OPERATOR.0, OPERATOR.1, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["credentials"].as_array().unwrap().len(), 1);
+        assert_eq!(body["credentials"][0]["name"], "VALID");
+        assert_eq!(
+            body["unavailable_credentials"],
+            serde_json::json!(["BAD_CIPHER", "BAD_RECORD"])
+        );
+        for hidden in [
+            "synthetic-hidden-value",
+            "synthetic-invalid-record",
+            "enc2:",
+        ] {
+            assert!(!body.to_string().contains(hidden));
+        }
+        // An unreadable record cannot gain a grant, but can still be removed.
+        let grant = serde_json::json!({"name": "BAD_CIPHER", "operation": "replace", "permissions": {"http_allowed": true}});
+        assert_eq!(
+            send(&router, "POST", path, OPERATOR.0, OPERATOR.1, Some(grant))
+                .await
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        for name in ["BAD_CIPHER", "BAD_RECORD"] {
+            let delete = serde_json::json!({"name": name, "operation": "delete"});
+            assert_eq!(
+                send(&router, "POST", path, OPERATOR.0, OPERATOR.1, Some(delete))
+                    .await
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+        }
+        let (status, body) = send(&router, "GET", path, OPERATOR.0, OPERATOR.1, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["unavailable_credentials"], serde_json::json!([]));
+        assert_eq!(body["credentials"][0]["name"], "VALID");
+        let missing_grant = serde_json::json!({"name": "ABSENT", "operation": "replace", "permissions": {"http_allowed": true}});
+        assert_eq!(
+            send(
+                &router,
+                "POST",
+                path,
+                OPERATOR.0,
+                OPERATOR.1,
+                Some(missing_grant)
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT
+        );
+    }
+
+    #[tokio::test]
     async fn scoped_http_rotation_preserves_only_same_origin_grants() {
         use zeroclaw_config::secrets::SecretStore;
         let tmp = tempfile::tempdir().unwrap();

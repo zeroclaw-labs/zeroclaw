@@ -154,6 +154,10 @@ In **Settings → Secrets**, operators can create, replace, and delete
 credentials** (Bearer or `X-API-Key`). Each alias is bound to one exact HTTPS
 origin, including any non-default port. The tool's existing domain policy
 still applies. The editor lists only aliases, types, and origins.
+If a stored record cannot be read, other credentials remain visible. The
+unreadable alias is listed separately with deletion as its only action; delete
+and recreate it to restore access. Secret values and decoding errors are never
+included in the catalog response.
 
 For example, register an API token as `INVENTORY_API` for
 `https://inventory.example.com`. In chat, ask: “Read the inventory status at

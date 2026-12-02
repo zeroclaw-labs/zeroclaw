@@ -8,7 +8,7 @@ type Catalog = Awaited<ReturnType<typeof listHttpCredentials>>;
 export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) {
   const [catalog, setCatalog] = useState<Catalog>();
   const [editing, setEditing] = useState<HttpCredentialRow | "new" | null>(null);
-  const [removing, setRemoving] = useState<HttpCredentialRow | null>(null);
+  const [removing, setRemoving] = useState<Pick<HttpCredentialRow, "name"> | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
 
@@ -61,7 +61,16 @@ export default function HttpCredentials({ kind }: { kind: HttpCredentialKind }) 
       {message && <p role="status">{message}</p>}
       {!catalog && !message && <p>{t("plugin_tls.loading")}</p>}
       {catalog && !catalog.encryption_enabled && <p>{t("plugin_tls.encryption")}</p>}
-      {catalog && rows.length === 0 && <p>{t("http_credentials.empty")}</p>}
+      {catalog && rows.length === 0 && !catalog.unavailable_credentials?.length && <p>{t("http_credentials.empty")}</p>}
+      {(catalog?.unavailable_credentials ?? []).map((name) => (
+        <div key={`unavailable-${name}`} className="space-y-2 rounded-md border p-3">
+          <p className="break-all font-medium">{name}</p>
+          <p role="status" className="text-sm">{t("http_credentials.unavailable")}</p>
+          <Button size="sm" variant="ghost" disabled={disabled} onClick={() => { setEditing(null); setRemoving({ name }); }}>
+            {t("plugin_tls.delete")}
+          </Button>
+        </div>
+      ))}
       {rows.map((row) => (
         <div key={row.name} className="space-y-2 rounded-md border p-3">
           <p className="break-all font-medium">{row.name}</p>

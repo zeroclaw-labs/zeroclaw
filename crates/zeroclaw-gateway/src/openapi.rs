@@ -235,9 +235,10 @@ pub fn build_spec() -> serde_json::Value {
                     "description": "Credential metadata. Secret values and references are omitted.",
                     "content": {"application/json": {"schema": {
                         "type": "object",
-                        "required": ["encryption_enabled", "credentials"],
+                        "required": ["encryption_enabled", "credentials", "unavailable_credentials"],
                         "properties": {
                             "encryption_enabled": {"type": "boolean"},
+                            "unavailable_credentials": {"type": "array", "items": {"type": "string"}, "description": "Aliases with unreadable records. Only deletion is available; no secret material or decoding error is returned."},
                             "credentials": {"type": "array", "items": {
                                 "type": "object",
                                 "required": ["name", "origin", "kind", "http_allowed"],
@@ -299,8 +300,7 @@ pub fn build_spec() -> serde_json::Value {
                 "204": {"description": "Mutation saved"},
                 "400": {"description": "Invalid credential or grant"},
                 "403": {"description": "Authenticated operator required"},
-                "404": {"description": "Credential not found for grant update"},
-                "409": {"description": "Credential state conflicts with the operation"},
+                "409": {"description": "Alias already exists on create, or is absent on replace (including grant updates) or delete"},
                 "412": {"description": "Initialized encryption required"}
             }
         }
@@ -1180,6 +1180,13 @@ mod tests {
         let path = &spec["paths"]["/api/config/http-credentials"];
         assert!(path["get"]["responses"]["200"].is_object());
         assert!(path["post"]["responses"]["204"].is_object());
+        assert!(path["post"]["responses"]["409"].is_object());
+        assert!(path["post"]["responses"]["404"].is_null());
+        assert_eq!(
+            path["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"]
+                ["unavailable_credentials"]["items"]["type"],
+            "string"
+        );
         let auth = &path["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]
             ["credential"]["properties"]["auth"]["properties"];
         for name in ["value", "password", "username"] {

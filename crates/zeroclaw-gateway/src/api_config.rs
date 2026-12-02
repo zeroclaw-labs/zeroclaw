@@ -1425,6 +1425,7 @@ pub async fn list_http_credentials(
             };
             let store = SecretStore::new(dir, config.secrets.encrypt);
             let mut rows = Vec::new();
+            let mut unavailable = Vec::new();
             for (name, stored) in &config.http_request.scoped_credentials {
                 let decoded = if stored.starts_with("enc2:") {
                     store.decrypt(stored)
@@ -1435,7 +1436,10 @@ pub async fn list_http_credentials(
                 let Ok(record) = decoded.and_then(|value| {
                     serde_json::from_str::<ScopedHttpCredential>(&value).map_err(Into::into)
                 }) else {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    // Report only the alias: never expose ciphertext or parser errors.
+                    // The operator can delete it without decoding the stored record.
+                    unavailable.push(name);
+                    continue;
                 };
                 let kind = match &record.auth {
                     ScopedHttpAuth::ApiKey { .. } => "api_key",
@@ -1454,9 +1458,11 @@ pub async fn list_http_credentials(
                 ));
             }
             rows.sort_by_key(|(name, _)| *name);
+            unavailable.sort();
             Json(serde_json::json!({
                 "encryption_enabled": config.secrets.encrypt,
-                "credentials": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>()
+                "credentials": rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+                "unavailable_credentials": unavailable
             }))
             .into_response()
         }
