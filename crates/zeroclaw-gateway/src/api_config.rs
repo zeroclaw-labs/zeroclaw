@@ -4736,8 +4736,25 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn live_goal_policy_gateway_pause_now_keeps_resumable_pause_after_refused_tool_batch() {
+    #[test]
+    fn live_goal_policy_gateway_pause_now_keeps_resumable_pause_after_refused_tool_batch() {
+        // Match the daemon-sized stack for the full native turn fixture.
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(assert_goal_gateway_pause_after_refused_tool_batch())
+            })
+            .unwrap()
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    #[cfg(unix)]
+    async fn assert_goal_gateway_pause_after_refused_tool_batch() {
         if !live_goal_policy_gateway_child("api_config::tests::live_goal_policy_gateway_pause_now_keeps_resumable_pause_after_refused_tool_batch").await { return; }
         // An immediate pause commits while the admitted model call is held. The
         // batch that call returns is a new executable admission, so the fenced
