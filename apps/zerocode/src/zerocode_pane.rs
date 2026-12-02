@@ -1,7 +1,8 @@
 //! The local `zerocode` config pane: theme selector, keybinding list,
 //! and preset picker, plus the chord-capture modal for per-action
-//! rebinding. All surfaces walk the canonical registries (`theme_names`,
-//! `KEY_PRESETS`, each action enum's `variants()`) — nothing is
+//! rebinding. The theme, preset and keybinding lists walk the canonical
+//! registries (`theme_names`, `KEY_PRESETS`, each action enum's
+//! `variants()`) instead of hand-written copies.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -98,7 +99,7 @@ impl ConnField {
     }
 }
 
-// ── Todo tracker fields (Task 7) ────────────────────────────────────────
+// ── Todo tracker fields ────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TrackerField {
@@ -191,7 +192,7 @@ pub(crate) struct ZerocodePane {
     conn: WssSection,
     conn_cursor: usize,
     conn_edit: Option<ConnEdit>,
-    // ── UI heading (Task 7) ────────────────────────────────────────
+    // ── UI heading ────────────────────────────────────────
     tracker: TodoTrackerSection,
     tracker_cursor: usize,
     /// Set when the persisted `[todotracker]` section exists but does not
@@ -862,7 +863,7 @@ impl ZerocodePane {
         );
     }
 
-    // ── Todo tracker section (Task 7) ───────────────────────────────
+    // ── Todo tracker section ───────────────────────────────
 
     fn tracker_field_value(&self, field: TrackerField) -> String {
         match field {
@@ -1460,7 +1461,7 @@ impl ZerocodePane {
         }
     }
 
-    // ── Todo tracker activate / edit (Task 7) ───────────────────────
+    // ── Todo tracker activate / edit ───────────────────────
 
     fn activate_tracker(&mut self) {
         let Some(field) = TRACKER_FIELDS.get(self.tracker_cursor).copied() else {
