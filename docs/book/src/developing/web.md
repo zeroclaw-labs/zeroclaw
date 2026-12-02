@@ -168,12 +168,19 @@ http://127.0.0.1:42617/agent/<alias>?q=<text>
 
 Opening it puts the text in the message box, with the caret after it. Nothing is
 sent until you press Enter or click Send, so a link can fill the box but cannot
-make the agent act. Once the text is in the box, `q` is removed from the address
-bar, and a reload does not add it again.
+make the agent act. Dictation's automatic send after a silence waits for that
+too: while the link's text is in the box, what you dictate is added after it,
+and both are sent when you press Enter. Once you delete or rewrite the link's
+text, or send it, dictation sends on its own again. If the box already held an
+unsent draft, the link's text goes above it, and Enter sends both. Once the
+text is in the box, `q` is removed from the address bar, and a reload does not
+add it again.
 
-The text goes into the conversation the link opens, which is the one that agent
-last showed in this browser. `q` is read when the page loads. On the dashboard's
-home page, `q` stays the search filter.
+If the chat already has a tab for that agent, the text goes into that tab's
+conversation (the selected tab, or else the first). Otherwise it goes into the
+conversation you last used with that agent in this browser. `q` is read when the
+chat page opens, not when you switch between agents inside it. On the
+dashboard's home page, `q` stays the search filter.
 
 This is what a browser needs to ask an agent from the address bar. Add the
 dashboard as a custom search engine, with `%s` where the browser puts the query:

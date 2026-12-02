@@ -21,6 +21,7 @@ import {
 import { Button, Card } from '@/components/ui';
 import { NotAvailable } from '@/components/auth/NotAvailable';
 import ChatWorkspace from '@/pages/ChatWorkspace';
+import { awaitsExplicitSend, holdForExplicitSend, releaseExplicitSend } from '@/pages/chatUrlPrompt.logic';
 
 import ToolCallCard from '@/components/ToolCallCard';
 import ApprovalBanner from '@/components/ApprovalBanner';
@@ -41,13 +42,13 @@ const markdownComponents: Components = {
     ),
 };
 
-/** Format token count with commas (e.g., 12345 -> "12,345"). */
 /** Grow the message box to fit its text, up to the height at which it scrolls. */
 function fitComposerHeight(field: HTMLTextAreaElement): void {
   field.style.height = 'auto';
   field.style.height = `${Math.min(field.scrollHeight, 200)}px`;
 }
 
+/** Format token count with commas (e.g., 12345 -> "12,345"). */
 function fmtTokens(n: number): string {
   return n.toLocaleString();
 }
@@ -241,6 +242,11 @@ export function AgentChatInner({
   // agent's workspace.
   const operator = useNavAccess().operatorPages;
   const commands = useMemo(() => commandsFor(operator), [operator]);
+  // The command popover shows while the box holds only a command token (a
+  // single leading '/' with no space yet) that matches at least one command.
+  const commandHintFor = useCallback((value: string): boolean => (
+    /^\/[^/\s]*$/.test(value) && matchCommands(value.slice(1), commands).length > 0
+  ), [commands]);
   // With one conversation per socket, no socket is open between
   // conversations, and a message is what opens the next one.
   const canSend = connected || startsConversationOnSend;
@@ -347,29 +353,40 @@ export function AgentChatInner({
   }, [unsentMessage, prependToComposer, takeUnsentMessage]);
 
   // A prompt the page URL carried (`?q=`) is put in the composer and left
-  // there: a link can fill the box, and only the operator's Enter sends it.
-  const [focusComposerWhenReady, setFocusComposerWhenReady] = useState(false);
+  // there: a link can fill the box, and only the operator's Enter or Send
+  // sends it. Until then the prompt is held, and dictation's silence timeout
+  // does not send a box that contains it (see below).
+  // The conversation whose composer gets the caret once it can be typed in.
+  const [caretPendingFor, setCaretPendingFor] = useState<string | null>(null);
   useEffect(() => {
     const prompt = takeUrlPrompt?.();
     if (!prompt) return;
     prependToComposer(prompt);
-    setFocusComposerWhenReady(true);
-  }, [takeUrlPrompt, prependToComposer]);
+    holdForExplicitSend(draftKey, prompt);
+    setCaretPendingFor(draftKey);
+  }, [takeUrlPrompt, prependToComposer, draftKey]);
 
-  // A disabled field cannot take focus, so the caret goes to the end of the
-  // prompt once the conversation has loaded and the composer can be typed in.
-  // The box grows to the prompt as it does for typed text, so a prompt of
-  // several lines is in view before it can be sent.
+  // The box grows to the prompt at once, as it does for typed text, so a
+  // prompt of several lines is in view even before the conversation loads. A
+  // disabled field cannot take focus, so the caret waits until the composer
+  // can be typed in, and is dropped if the conversation changes first or the
+  // operator has put focus somewhere else in the meantime.
   useEffect(() => {
-    if (!focusComposerWhenReady || composerDisabled) return;
+    if (caretPendingFor === null) return;
     const field = inputRef.current;
-    if (field) {
-      fitComposerHeight(field);
-      field.focus();
-      field.setSelectionRange(field.value.length, field.value.length);
+    if (caretPendingFor !== draftKey || !field) {
+      setCaretPendingFor(null);
+      return;
     }
-    setFocusComposerWhenReady(false);
-  }, [focusComposerWhenReady, composerDisabled]);
+    fitComposerHeight(field);
+    if (composerDisabled) return;
+    setCaretPendingFor(null);
+    setShowCommandHint(commandHintFor(field.value));
+    const focused = document.activeElement;
+    if (focused && focused !== document.body && focused !== field) return;
+    field.focus();
+    field.setSelectionRange(field.value.length, field.value.length);
+  }, [caretPendingFor, draftKey, composerDisabled, commandHintFor]);
 
   // Report live status (typing + message count) up to the host workspace so it
   // can render streaming / unread indicators in the tab bar. Fires on every
@@ -564,6 +581,7 @@ export function AgentChatInner({
     setShowCommandHint(false);
     writeInput('');
     clearDraft();
+    releaseExplicitSend(draftKey, input);
     if (inputRef.current) {
       inputRef.current.style.height = 'auto';
       inputRef.current.focus();
@@ -573,8 +591,10 @@ export function AgentChatInner({
   useEffect(() => {
     if (!voiceSubmitRequested) return;
     setVoiceSubmitRequested(null);
-    // A voice timeout submits a normal ready draft, never a local slash command.
-    if (voiceSubmitRequested === draftKey && canSend && (hydrated || startsConversationOnSend) && !typing && input.trim() && !isSlashCommand(input.trim())) handleSend();
+    // A voice timeout submits a normal ready draft, never a local slash command,
+    // and never a box that still holds a prompt a link put there: that waits
+    // for the operator's own Enter or Send, with the dictated text after it.
+    if (voiceSubmitRequested === draftKey && !awaitsExplicitSend(draftKey, input) && canSend && (hydrated || startsConversationOnSend) && !typing && input.trim() && !isSlashCommand(input.trim())) handleSend();
   });
 
   const isComposingRef = useRef(false);
@@ -663,11 +683,9 @@ export function AgentChatInner({
   const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
     applyInput(value);
-    // Show the command popover while typing the command token (a single
-    // leading '/' with no space yet). Hide once the user moves to arguments or
-    // the token no longer matches any command.
-    const showHint = /^\/[^/\s]*$/.test(value) && matchCommands(value.slice(1), commands).length > 0;
-    setShowCommandHint(showHint);
+    // Hide the command popover once the user moves to arguments or the token
+    // no longer matches any command.
+    setShowCommandHint(commandHintFor(value));
     fitComposerHeight(e.target);
   };
 
