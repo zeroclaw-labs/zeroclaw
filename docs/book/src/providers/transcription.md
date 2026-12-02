@@ -71,3 +71,16 @@ The backend must implement this protocol:
 [Soniox](https://soniox.com/docs/stt/api-reference/websocket-api) uses a
 different protocol: a session configuration message followed by token results
 and endpoint markers. Its WebSocket URL requires a Soniox adapter.
+
+## Live call integration
+
+A call adapter can use `zeroclaw_channels::voice::live::LiveVoiceSession` after
+admitting a caller and resolving the agent that owns the call. The session
+provides independent handles for sending PCM and reading ordered speech events.
+Keep audio ingestion running while processing those events so that a pause
+followed by more speech does not lose audio. Treat a send timeout or stream
+failure as a call error. Dropping the session closes recognition.
+
+This interface is the recognition portion of a live call. Media transport,
+authorization, playback, and agent turn dispatch still belong to the adapter
+and existing runtime paths. It does not open a microphone listener.
