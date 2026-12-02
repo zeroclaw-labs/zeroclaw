@@ -1530,7 +1530,7 @@ pub struct GenerateOptions<'a> {
     /// Encrypt secret-bearing string values in the output. Works at every
     /// schema version via [`encrypt_secret_strings`], which walks the TOML
     /// and ChaCha20-Poly1305-encrypts any leaf whose key name appears in
-    /// `SECRET_KEY_NAMES`.
+    /// `secret_key_names()`.
     pub encrypt_secrets: bool,
     /// Directory containing (or to receive) the `.secret_key` used for
     /// `enc2:` encryption. Required when `encrypt_secrets` is true. The
@@ -2054,18 +2054,21 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
     let backup_path = parent.join(format!("{file_name}.backup"));
     let temp_path = parent.join(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
 
-    // 1. Write migrated content to temp + fsync.
+    // 1. Write migrated content to temp with owner-only permissions + fsync.
     {
-        let mut temp = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp_path)
-            .with_context(|| {
-                format!(
-                    "failed to create temporary migrated config at {}",
-                    temp_path.display()
-                )
-            })?;
+        let mut temp_opts = std::fs::OpenOptions::new();
+        temp_opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            temp_opts.mode(0o600);
+        }
+        let mut temp = temp_opts.open(&temp_path).with_context(|| {
+            format!(
+                "failed to create temporary migrated config at {}",
+                temp_path.display()
+            )
+        })?;
         std::io::Write::write_all(&mut temp, migrated.as_bytes()).with_context(|| {
             format!(
                 "failed to write migrated config to {}",
@@ -2080,15 +2083,14 @@ pub fn migrate_file_in_place(path: &Path) -> Result<Option<MigrateReport>> {
         })?;
     }
 
-    // 2. Backup original BEFORE touching the destination. Copy gets a fresh inode.
-    std::fs::copy(path, &backup_path).with_context(|| {
+    // 2. Publish a private backup before touching the destination.
+    replace_private_backup(path, &backup_path).with_context(|| {
         format!(
             "failed to write backup {} before migration (temp file intact at {})",
             backup_path.display().to_string(),
             temp_path.display().to_string(),
         )
     })?;
-
     // 3. Atomic rename. On failure, restore from backup so the operator
     //    never observes a partial write.
     if let Err(rename_err) = std::fs::rename(&temp_path, path) {
@@ -2330,6 +2332,18 @@ struct PrivateCopy {
 }
 
 impl PrivateCopy {
+    fn create(path: std::path::PathBuf) -> std::io::Result<(Self, std::fs::File)> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path)?;
+        Ok((Self { path }, file))
+    }
+
     fn write(config_path: &Path, version: u32, original: &[u8]) -> Result<Self> {
         use std::io::Write as _;
         let file_name = config_file_name(config_path)?;
@@ -2338,15 +2352,7 @@ impl PrivateCopy {
             uuid::Uuid::new_v4()
         ));
         let failed = || backup_failed(config_path, &path);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&path).with_context(failed)?;
-        let copy = Self { path: path.clone() };
+        let (copy, mut file) = Self::create(path.clone()).with_context(failed)?;
         #[cfg(test)]
         tests::run_version_backup_hook(config_path, tests::BackupStage::Copying);
         file.write_all(original)
@@ -2354,6 +2360,18 @@ impl PrivateCopy {
             .with_context(failed)?;
         Ok(copy)
     }
+}
+
+/// Publish a durable backup without inheriting the source file's permissions.
+pub(crate) fn replace_private_backup(source: &Path, backup: &Path) -> Result<()> {
+    let temp_path = backup.with_extension(format!("backup.tmp-{}", uuid::Uuid::new_v4()));
+    let mut original = std::fs::File::open(source)?;
+    let (copy, mut file) = PrivateCopy::create(temp_path)?;
+    std::io::copy(&mut original, &mut file)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&copy.path, backup)?;
+    sync_parent(backup)
 }
 
 impl Drop for PrivateCopy {
@@ -2416,7 +2434,9 @@ fn hard_link_for_backup(original: &Path, link: &Path) -> std::io::Result<()> {
 }
 
 /// Fsync the directory entry so a subsequent rename inside it is durable.
-/// No-op on platforms where directory fsync isn't a meaningful primitive.
+/// Uses `FILE_FLAG_BACKUP_SEMANTICS` on Windows, tolerating the expected
+/// `ERROR_ACCESS_DENIED` (5) from `FlushFileBuffers` on directory handles while
+/// propagating directory-open and all other flush errors.
 #[allow(clippy::unused_async)] // kept sync to mirror Config::save()'s helper
 fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
@@ -2431,12 +2451,36 @@ fn sync_directory(path: &Path) -> Result<()> {
             format!("failed to fsync directory: {}", path.display().to_string())
         })?;
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        // Best-effort: open + drop. Windows doesn't provide a portable
-        // directory-fsync primitive in std; the rename itself is durable
-        // on NTFS.
-        let _ = std::fs::File::open(path);
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .with_context(|| {
+                format!(
+                    "failed to open directory for fsync: {}",
+                    path.display().to_string()
+                )
+            })?;
+        if let Err(e) = dir.sync_all() {
+            if e.raw_os_error() != Some(5) {
+                return Err(e).with_context(|| {
+                    format!("failed to fsync directory: {}", path.display().to_string())
+                });
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = std::fs::File::open(path).with_context(|| {
+            format!(
+                "failed to open directory for fsync: {}",
+                path.display().to_string()
+            )
+        })?;
     }
     Ok(())
 }
@@ -5804,10 +5848,28 @@ enabled = "not-a-bool"
         // Minimal V1 input (no schema_version) so migration runs.
         std::fs::write(&path, "default_model_provider = \"openai\"\nfoo = 1\n").unwrap();
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
         let report = migrate_file_in_place(&path)
             .expect("migration succeeds")
             .expect("migration ran (V1 input)");
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&report.backup_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
         // Backup retains the original content verbatim.
         let backup = std::fs::read_to_string(&report.backup_path).unwrap();
         assert!(
