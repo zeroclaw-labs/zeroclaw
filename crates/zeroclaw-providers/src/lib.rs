@@ -1,4 +1,3 @@
-#![allow(clippy::to_string_in_format_args)]
 //! ModelProvider subsystem for model inference backends.
 
 pub(crate) mod acp_cli;
@@ -1578,7 +1577,6 @@ fn apply_factory_leaf_metadata(
 }
 
 /// Factory: create model_provider with optional base URL and runtime options.
-#[allow(clippy::too_many_lines)]
 fn create_model_provider_inner(
     config: Option<&zeroclaw_config::schema::Config>,
     raw_name: &str,
@@ -1625,8 +1623,7 @@ fn create_model_provider_inner(
     }
     let resolved_credential = resolve_model_provider_credential(provider_kind, api_key)
         .map(|v| String::from_utf8(v.into_bytes()).unwrap_or_default());
-    #[allow(clippy::option_as_ref_deref)]
-    let key = resolved_credential.as_ref().map(String::as_str);
+    let key = resolved_credential.as_deref();
 
     // Pre-flight: catch obvious API-key / model_provider mismatches early.
     if let Some(key_value) = key {
