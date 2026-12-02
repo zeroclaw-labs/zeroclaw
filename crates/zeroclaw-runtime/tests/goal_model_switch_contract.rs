@@ -39,6 +39,10 @@ use zeroclaw_runtime::{
 };
 
 #[path = "support/goal_transition_fault.rs"]
+#[allow(
+    dead_code,
+    reason = "shared fault fixture serves several integration targets"
+)]
 mod goal_transition_fault;
 use goal_transition_fault::{FinishFaultRegistry, GoalModelAdmissionGate, GoalRegistryObservation};
 

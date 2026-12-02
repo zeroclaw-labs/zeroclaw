@@ -92,6 +92,9 @@ pub(crate) async fn run_isolated(test_name: &str) -> bool {
         .arg("--exact")
         .arg("--test-threads=1")
         .env(CHILD_ENV, test_name)
+        // Exercise full IPC and WSS dispatch with the daemon worker stack
+        // budget, without changing the parent or unrelated tests.
+        .env("RUST_MIN_STACK", "8388608")
         .kill_on_drop(true)
         .spawn()
         .unwrap();
