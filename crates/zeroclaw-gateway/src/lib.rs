@@ -153,6 +153,7 @@ use uuid::Uuid;
 ))]
 use zeroclaw_api::channel::Channel;
 use zeroclaw_api::memory_traits::MemoryStrategy;
+use zeroclaw_api::session_backend::SessionBackend;
 use zeroclaw_api::tool::ToolSpec;
 #[cfg(feature = "channel-email")]
 use zeroclaw_channels::gmail_push::GmailPushChannel;
@@ -164,7 +165,6 @@ use zeroclaw_channels::nextcloud_talk::NextcloudTalkChannel;
 use zeroclaw_channels::whatsapp::WhatsAppChannel;
 use zeroclaw_config::policy::SecurityPolicy;
 use zeroclaw_config::schema::Config;
-use zeroclaw_infra::session_backend::SessionBackend;
 use zeroclaw_memory::{self, Memory, MemoryCategory};
 use zeroclaw_providers::{self, ModelProvider};
 use zeroclaw_runtime::agent::memory_strategy::DefaultMemoryStrategy;
@@ -12335,7 +12335,7 @@ data: [DONE]\n\n";
         let (mut state, _) =
             production_sse_state(&tmp, "http://127.0.0.1:9/v1/chat/completions", 1.0, false);
         let session_db = tempfile::tempdir().expect("legacy-resume session db");
-        let backend: std::sync::Arc<dyn zeroclaw_infra::session_backend::SessionBackend> =
+        let backend: std::sync::Arc<dyn zeroclaw_api::session_backend::SessionBackend> =
             std::sync::Arc::new(
                 zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(session_db.path())
                     .expect("sqlite session backend"),
@@ -12413,7 +12413,7 @@ data: [DONE]\n\n";
             zeroclaw_infra::session_sqlite::SqliteSessionBackend::new(session_db.path())
                 .expect("sqlite session backend"),
         )
-            as std::sync::Arc<dyn zeroclaw_infra::session_backend::SessionBackend>);
+            as std::sync::Arc<dyn zeroclaw_api::session_backend::SessionBackend>);
 
         let (gateway_addr, gateway_server) = spawn_test_ws_gateway(state.clone()).await;
         let session_id = "transport.api-delivery";

@@ -2531,7 +2531,7 @@ pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-    use zeroclaw_infra::session_backend::SessionBackend;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_infra::session_sqlite::SqliteSessionBackend;
     use zeroclaw_infra::session_store::SessionStore;
     use zeroclaw_memory::{Memory, MemoryCategory, MemoryEntry};

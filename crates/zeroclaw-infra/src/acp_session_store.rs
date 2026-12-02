@@ -207,7 +207,7 @@ impl AcpSessionStore {
     /// for import again.
     pub fn import_legacy_gateway_sessions(
         &self,
-        legacy: &dyn crate::session_backend::SessionBackend,
+        legacy: &dyn zeroclaw_api::session_backend::SessionBackend,
         resolve_agent: impl Fn(Option<&str>) -> (String, std::path::PathBuf),
     ) -> Result<usize> {
         let mut imported = 0;
@@ -4278,7 +4278,7 @@ mod tests {
 
     #[test]
     fn legacy_gateway_import_is_repeatable_and_preserves_history() {
-        use crate::session_backend::SessionBackend;
+        use zeroclaw_api::session_backend::SessionBackend;
         let (dir, store) = open_store();
         let legacy = crate::session_sqlite::SqliteSessionBackend::new(dir.path()).unwrap();
         legacy
@@ -4326,8 +4326,8 @@ mod tests {
 
     #[test]
     fn legacy_gateway_import_preserves_owner_name_and_timestamps() {
-        use crate::session_backend::SessionBackend;
         use crate::session_sqlite::SqliteSessionBackend;
+        use zeroclaw_api::session_backend::SessionBackend;
 
         let (dir, store) = open_store();
         let legacy = SqliteSessionBackend::new(dir.path()).unwrap();
@@ -4388,7 +4388,7 @@ mod tests {
 
     #[test]
     fn legacy_gateway_import_does_not_restore_deleted_sessions() {
-        use crate::session_backend::SessionBackend;
+        use zeroclaw_api::session_backend::SessionBackend;
 
         let (dir, store) = open_store();
         let legacy = crate::session_sqlite::SqliteSessionBackend::new(dir.path()).unwrap();
@@ -4424,7 +4424,7 @@ mod tests {
 
     #[test]
     fn legacy_gateway_import_preserves_trim_breadcrumb_provenance() {
-        use crate::session_backend::SessionBackend;
+        use zeroclaw_api::session_backend::SessionBackend;
 
         let (dir, store) = open_store();
         let legacy = crate::session_sqlite::SqliteSessionBackend::new(dir.path()).unwrap();
@@ -4454,7 +4454,7 @@ mod tests {
 
     #[test]
     fn legacy_gateway_import_preserves_existing_live_and_killed_collisions() {
-        use crate::session_backend::SessionBackend;
+        use zeroclaw_api::session_backend::SessionBackend;
         let (dir, store) = open_store();
         let legacy = crate::session_sqlite::SqliteSessionBackend::new(dir.path()).unwrap();
 
@@ -4521,7 +4521,7 @@ mod tests {
 
     #[test]
     fn legacy_gateway_import_rolls_back_session_row_when_transcript_load_fails() {
-        use crate::session_backend::{SessionBackend, SessionMetadata, TimestampedMessage};
+        use zeroclaw_api::session_backend::{SessionBackend, SessionMetadata, TimestampedMessage};
         struct FailingLegacyBackend;
         impl SessionBackend for FailingLegacyBackend {
             fn load(&self, _session_id: &str) -> Vec<ChatMessage> {

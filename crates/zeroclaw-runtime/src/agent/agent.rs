@@ -11823,7 +11823,7 @@ mod tests {
     #[tokio::test]
     async fn withholding_session_data_tools_removes_aliases_and_nested_executors() {
         let session_dir = tempfile::TempDir::new().unwrap();
-        let sessions: Arc<dyn zeroclaw_infra::session_backend::SessionBackend> =
+        let sessions: Arc<dyn zeroclaw_api::session_backend::SessionBackend> =
             Arc::new(zeroclaw_infra::session_store::SessionStore::new(session_dir.path()).unwrap());
         let history_calls = Arc::new(AtomicUsize::new(0));
         let history: Arc<dyn Tool> = Arc::new(SessionHistoryProbe {

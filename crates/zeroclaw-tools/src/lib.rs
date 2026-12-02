@@ -216,9 +216,9 @@ mod memory_tool_names_guard {
 #[cfg(test)]
 mod session_tool_marker_guard {
     use std::sync::Arc;
+    use zeroclaw_api::session_backend::SessionBackend;
     use zeroclaw_api::tool::Tool;
     use zeroclaw_config::policy::SecurityPolicy;
-    use zeroclaw_infra::session_backend::SessionBackend;
     use zeroclaw_infra::session_store::SessionStore;
 
     /// Every session tool that addresses a session other than the caller's

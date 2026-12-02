@@ -1458,7 +1458,7 @@ fn session_queue_ws_error_code(error: &crate::session_queue::SessionQueueError) 
 /// when the store disagrees. A skipped write (session already gone) returns
 /// `true`: there is nothing left to persist.
 fn replace_conversation_state_unless_deleted(
-    backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+    backend: &dyn zeroclaw_api::session_backend::SessionBackend,
     session_key: &str,
     durable: &[zeroclaw_providers::ChatMessage],
     breadcrumb_present: bool,
@@ -1488,7 +1488,7 @@ fn replace_conversation_state_unless_deleted(
 /// `agent.history()` keeps the store in sync with what the agent actually
 /// retains.
 fn persist_agent_conversation_state(
-    backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+    backend: &dyn zeroclaw_api::session_backend::SessionBackend,
     session_key: &str,
     agent: &zeroclaw_runtime::agent::Agent,
 ) -> bool {
@@ -1534,7 +1534,7 @@ struct RestoredHistory {
 /// `Err` means the history cannot be trusted and the caller must not run on
 /// it; the reason has already been logged.
 fn restore_agent_history(
-    backend: Option<&dyn zeroclaw_infra::session_backend::SessionBackend>,
+    backend: Option<&dyn zeroclaw_api::session_backend::SessionBackend>,
     agent: &mut zeroclaw_runtime::agent::Agent,
     session_key: &str,
     messages: &[zeroclaw_providers::ChatMessage],
@@ -1608,7 +1608,7 @@ fn restore_agent_history(
 /// cannot move again before the turn that follows. Clears before re-seeding
 /// so nothing is duplicated; returns the trim notice re-seeding may produce.
 fn refresh_history_if_advanced(
-    backend: &dyn zeroclaw_infra::session_backend::SessionBackend,
+    backend: &dyn zeroclaw_api::session_backend::SessionBackend,
     queue: &crate::session_queue::SessionActorQueue,
     agent: &mut zeroclaw_runtime::agent::Agent,
     session_key: &str,
@@ -3151,7 +3151,7 @@ data: {\"type\":\"message_stop\"}\n\n",
     }
 
     async fn websocket_connect_persists_a_restore_time_trim_before_going_live_inner() {
-        use zeroclaw_infra::session_backend::SessionBackend;
+        use zeroclaw_api::session_backend::SessionBackend;
 
         let tmp = tempfile::tempdir().expect("temporary gateway workspace");
         let workspace = tmp.path().join("workspace");
@@ -3384,7 +3384,7 @@ data: {{\"type\":\"message_stop\"}}\n\n"
     /// it, so a turn can be held in flight while the client goes away.
     struct ParkedTurnFixture {
         state: AppState,
-        backend: Arc<dyn zeroclaw_infra::session_backend::SessionBackend>,
+        backend: Arc<dyn zeroclaw_api::session_backend::SessionBackend>,
         gateway_addr: std::net::SocketAddr,
         /// The body of every streaming request the provider fixture receives,
         /// in arrival order.
@@ -6328,7 +6328,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         rewrite_calls: std::sync::Mutex<Vec<String>>,
     }
 
-    impl zeroclaw_infra::session_backend::SessionBackend for DeletedSessionBackend {
+    impl zeroclaw_api::session_backend::SessionBackend for DeletedSessionBackend {
         fn load(&self, _session_key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
             Vec::new()
         }
@@ -6394,7 +6394,7 @@ data: {\"type\":\"message_stop\"}\n\n",
         messages: std::sync::Mutex<Vec<zeroclaw_providers::ChatMessage>>,
     }
 
-    impl zeroclaw_infra::session_backend::SessionBackend for AppendOnlyBackend {
+    impl zeroclaw_api::session_backend::SessionBackend for AppendOnlyBackend {
         fn load(&self, _session_key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
             self.messages.lock().unwrap().clone()
         }
@@ -6453,7 +6453,7 @@ data: {\"type\":\"message_stop\"}\n\n",
     /// boundary.
     struct FailingReplaceBackend;
 
-    impl zeroclaw_infra::session_backend::SessionBackend for FailingReplaceBackend {
+    impl zeroclaw_api::session_backend::SessionBackend for FailingReplaceBackend {
         fn load(&self, _session_key: &str) -> Vec<zeroclaw_providers::ChatMessage> {
             Vec::new()
         }

@@ -8,8 +8,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::session_backend::SessionBackend;
 use crate::{session_sqlite, session_store};
+use zeroclaw_api::session_backend::SessionBackend;
 
 pub fn make_session_backend(
     workspace_dir: &Path,
