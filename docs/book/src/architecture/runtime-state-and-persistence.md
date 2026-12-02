@@ -127,6 +127,23 @@ must use these same rules. Unknown codecs stay readable but cannot authorize
 reference mutation or erasure. A previously observed tool start makes a turn
 ineligible for automatic requeue, even if its final outcome is unavailable.
 
+The shared read model is `catalog::Session`; `SessionDetail` adds a context
+reference without another metadata owner. `SessionReducer` resolves the latest
+metadata observations and derives running/message state. `HistoryProjection`
+tracks turns, invocations, content supersession, and unknown-event coverage
+over a contiguous prefix. A rejected page does not publish its partial state.
+Neither projection executes tools or grants access from historical attribution.
+
+`SessionIndexRecord` defines the disposable discovery row: session and stream
+IDs, owner, creation source, title, timestamps, first-user message ID/preview,
+cwd/Git information, provider/model, category/project, parent stream/agent,
+owning agent, lifecycle state, head sequence, message count, and extension
+metadata. Protocol source is metadata only. The record is a read model of
+events, not an independently writable session identity. This layer defines the
+row but does not yet persist the index or replace existing session lists.
+Backend-independent lifecycle and authorized-window search ports let callers
+use this model without choosing concrete files or databases.
+
 Concrete backends, execution recovery, caller wiring, and one-way legacy
 migration remain follow-up layers. Native capture and migration must
 preserve current session isolation and erasure contracts and remain subject to
