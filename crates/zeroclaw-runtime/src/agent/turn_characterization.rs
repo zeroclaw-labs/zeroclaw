@@ -519,32 +519,42 @@ async fn characterize_workspace_file_cap_per_entry_point() {
     );
 }
 
-/// Pins current behaviour; the turn-path convergence will change this deliberately.
-///
-/// Memory recall limit: A and B recall `memory_inject::DEFAULT_RECALL_LIMIT`
-/// (5) whatever the runtime profile sets; D recalls the profile's
-/// `memory_recall_limit` (`Config::effective_memory_recall_limit`).
+/// Converged: A, B and D all recall the runtime profile's
+/// `memory_recall_limit` through `Config::effective_memory_recall_limit`:
+/// the built-in default (5) when unset, the configured value when set, and
+/// no limit (`usize::MAX`) for `0`.
 #[tokio::test]
 async fn characterize_memory_recall_limit_per_entry_point() {
-    let h = Harness::new(
-        Script::Reply,
-        RuntimeProfileConfig {
-            memory_recall_limit: Some(9),
-            ..Default::default()
-        },
-    );
+    let mut requested = Vec::new();
+    for setting in [None, Some(9), Some(0)] {
+        let h = Harness::new(
+            Script::Reply,
+            RuntimeProfileConfig {
+                memory_recall_limit: setting,
+                ..Default::default()
+            },
+        );
 
-    h.run("hello").await.expect("A turn");
-    let a = h.take_recalls();
-    h.process_message("hello", None).await.expect("B turn");
-    let b = h.take_recalls();
-    h.agent().await.turn("hello").await.expect("D turn");
-    let d = h.take_recalls();
+        h.run("hello").await.expect("A turn");
+        let a = h.take_recalls();
+        h.process_message("hello", None).await.expect("B turn");
+        let b = h.take_recalls();
+        h.agent().await.turn("hello").await.expect("D turn");
+        let d = h.take_recalls();
+        requested.push((setting, [a, b, d]));
+    }
 
     assert_eq!(
-        [a, b, d],
-        [vec![5], vec![5], vec![9]],
-        "recall limits requested by A, B, D with memory_recall_limit = 9"
+        requested,
+        [
+            (None, [vec![5], vec![5], vec![5]]),
+            (Some(9), [vec![9], vec![9], vec![9]]),
+            (
+                Some(0),
+                [vec![usize::MAX], vec![usize::MAX], vec![usize::MAX]]
+            ),
+        ],
+        "recall limits requested by A, B, D per memory_recall_limit setting"
     );
 }
 
