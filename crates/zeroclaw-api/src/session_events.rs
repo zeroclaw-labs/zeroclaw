@@ -8,12 +8,16 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub mod catalog;
 pub mod codec;
 mod index;
 pub mod lineage;
+pub mod management;
 pub mod payloads;
+pub mod projection;
 mod provider_observation;
 pub mod rules;
+pub mod search;
 pub use codec::*;
 pub use provider_observation::order_provider_segments;
 use sha2::{Digest as ShaDigest, Sha256};
