@@ -528,7 +528,7 @@ pub struct Sop {
     #[serde(default)]
     pub deterministic: bool,
     /// How to handle a trigger that cannot be admitted immediately because this
-    /// SOP's execution slots are full (A2). Default `parallel`.
+    /// SOP's execution slots are full. Default `parallel`.
     #[serde(default)]
     pub admission_policy: SopAdmissionPolicy,
     /// Upper bound on runs of this SOP parked at a HITL approval at once
@@ -561,7 +561,7 @@ fn default_max_pending_approvals() -> u32 {
 }
 
 /// How concurrent triggers are handled when a SOP's execution slots are full. A
-/// run parked at a HITL approval releases its slot (A1), so this governs the
+/// run parked at a HITL approval releases its slot, so this governs the
 /// remaining case: too many runs actively *executing* at once. No variant ever
 /// silently drops a trigger except `Drop`, which is explicit opt-in.
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
