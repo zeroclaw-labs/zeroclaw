@@ -2,6 +2,7 @@
 //! canonical code registries: the channel inventory, the model-provider slots,
 //! and the default tool set. The registries are the single source of truth; the
 //! docs render whatever they carry so a channel/provider/tool add reflows the
+//! matrix without a hand edit.
 
 use anyhow::Result;
 use std::collections::BTreeMap;

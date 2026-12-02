@@ -2,6 +2,7 @@
 //! source: the board registry, transport kinds, the tool catalog, and the
 //! release target matrix. The registry is the single source of truth; the docs
 //! render whatever it carries so a board add, transport rename, tool rename, or
+//! release-target change needs no hand edit.
 
 use anyhow::Result;
 use std::fmt::Write as _;
@@ -63,7 +64,6 @@ fn render_transports() -> String {
             "Newline-delimited JSON over USB CDC serial",
         ),
         (TransportKind::Swd, "SWD debug probe (probe-rs)"),
-        (TransportKind::Uf2, "UF2 mass-storage firmware flashing"),
         (
             TransportKind::Native,
             "Direct Linux GPIO/I2C/SPI (rppal, sysfs)",
