@@ -63,9 +63,9 @@ pub fn run_if_due(config: &MemoryConfig, workspace_dir: &Path) -> Result<()> {
         purged_session_archives: purge_session_archives(workspace_dir, config.purge_after_days)?,
         ..Default::default()
     };
-    // Turso never owns memory/brain.db. This also applies to governance calls
-    // made outside the factory. File archival and audit retention are shared.
-    if crate::backend_kind_from_dotted(&config.backend) != "turso" {
+    // A previous store's brain.db can remain in the workspace after a backend switch.
+    let kind = crate::backend_kind_from_dotted(&config.backend);
+    if crate::memory_backend_profile(&kind).uses_sqlite_hygiene {
         // Use policy engine for per-category retention overrides.
         let enforcer = PolicyEnforcer::new(&config.policy);
         let conversation_retention = enforcer.retention_days_for_category(
@@ -740,7 +740,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prunes_old_conversation_rows_in_sqlite_backend() {
+    async fn prunes_brain_db_only_for_backends_that_use_it() {
+        for (backend, should_prune) in [
+            ("sqlite", true),
+            ("sqlite.local", true),
+            ("lucid", true),
+            ("postgres.remote", false),
+            ("markdown", false),
+            ("turso", false),
+        ] {
+            check_backend_retention(backend, should_prune).await;
+        }
+    }
+
+    async fn check_backend_retention(backend: &str, should_prune: bool) {
         let tmp = TempDir::new().unwrap();
         let workspace = tmp.path();
 
@@ -763,7 +776,9 @@ mod tests {
         .unwrap();
         drop(conn);
 
+        let audit_db = seed_audit_db(workspace);
         let mut cfg = default_cfg();
+        cfg.backend = backend.into();
         cfg.archive_after_days = 0;
         cfg.purge_after_days = 0;
         cfg.conversation_retention_days = 30;
@@ -771,13 +786,19 @@ mod tests {
         run_if_due(&cfg, workspace).unwrap();
 
         let mem2 = SqliteMemory::new("sqlite", workspace).unwrap();
-        assert!(
+        assert_eq!(
             mem2.get("conv_old").await.unwrap().is_none(),
-            "old conversation rows should be pruned"
+            should_prune,
+            "unexpected brain.db retention for {backend}"
         );
         assert!(
             mem2.get("core_keep").await.unwrap().is_some(),
             "core memory should remain"
+        );
+        assert_eq!(
+            audit_row_count(&audit_db),
+            1,
+            "audit retention for {backend}"
         );
     }
 

@@ -32,7 +32,7 @@ const SQLITE_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
 
 const TURSO_PROFILE: MemoryBackendProfile = MemoryBackendProfile {
     key: "turso",
-    label: "Experimental native Turso — local keyword or MiniLM hybrid search",
+    label: "Experimental native Turso — local keyword and hybrid search",
     auto_save_default: true,
     uses_sqlite_hygiene: false,
     sqlite_based: false,

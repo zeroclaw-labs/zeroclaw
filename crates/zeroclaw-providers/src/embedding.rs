@@ -68,7 +68,7 @@ impl OpenAiEmbedding {
         self
     }
 
-    /// A local-only preview must not send document text through a proxy or follow redirects.
+    /// Sends embedding requests without a proxy and does not follow redirects.
     #[cfg(feature = "local-direct-embedding")]
     pub fn direct_local(base_url: &str, model: &str, dims: usize) -> anyhow::Result<Self> {
         let mut provider = Self::new(base_url, "", model, dims);
