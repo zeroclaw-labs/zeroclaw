@@ -248,7 +248,10 @@ pub struct LogPage {
     pub incomplete: bool,
 }
 
-#[allow(deprecated)] // we still populate `next_cursor` for backwards compat
+#[expect(
+    deprecated,
+    reason = "load_page still fills the deprecated next_cursor for older clients"
+)]
 pub fn load_page(path: &Path, filter: &LogFilter, limit: usize) -> Result<LogPage> {
     let limit = limit.clamp(1, 10_000);
 
@@ -1161,7 +1164,10 @@ fn find_anchor_offset(seg: &SegmentMeta, anchor_id: &str, unreadable: &mut bool)
 /// next request.
 /// Scan `segs` up to and including `cursor_idx`, stopping at `cursor_off`
 /// bytes inside that segment. Returns the assembled `LogPage`.
-#[allow(deprecated)]
+#[expect(
+    deprecated,
+    reason = "the scan still fills the deprecated next_cursor for older clients"
+)]
 fn do_scan(
     segs: &[SegmentMeta],
     prepared: &PreparedFilter<'_>,
@@ -1476,7 +1482,10 @@ fn archive_set_moved(active: &Path, before: &[SegmentMeta]) -> Result<bool> {
 /// The empty page returned when a cursor addresses history that no longer
 /// exists. `at_end` keeps a paging client where it is instead of silently
 /// restarting it at the newest events.
-#[allow(deprecated)]
+#[expect(
+    deprecated,
+    reason = "the empty page still sets the deprecated next_cursor field"
+)]
 fn at_end_page() -> LogPage {
     LogPage {
         events: Vec::new(),
@@ -1853,7 +1862,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)] // legacy cursor is the subject under test
+    #[expect(
+        deprecated,
+        reason = "the deprecated next_cursor is the subject under test"
+    )]
     fn cursor_pagination_returns_older_pages() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("trace.jsonl");
@@ -1883,7 +1895,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)] // legacy cursor is the subject under test
+    #[expect(
+        deprecated,
+        reason = "the deprecated next_cursor is the subject under test"
+    )]
     fn same_timestamp_pagination_walks_all_events_exactly_once() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("trace.jsonl");
@@ -1947,7 +1962,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)] // legacy cursor is the subject under test
+    #[expect(
+        deprecated,
+        reason = "the deprecated next_cursor is the subject under test"
+    )]
     fn same_timestamp_cursor_does_not_duplicate_boundary_event() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("trace.jsonl");
