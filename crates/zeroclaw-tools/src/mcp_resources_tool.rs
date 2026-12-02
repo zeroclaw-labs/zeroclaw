@@ -296,4 +296,68 @@ mod tests {
             non_file.error
         );
     }
+
+    #[tokio::test]
+    async fn read_blocks_remote_host_file_uri_and_symlink_with_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("o.txt");
+        std::fs::write(&outside_file, "secret").unwrap();
+
+        let security = Arc::new(SecurityPolicy {
+            workspace_dir: workspace.clone(),
+            workspace_only: true,
+            ..Default::default()
+        });
+        let tool = McpResourcesTool::new(empty_registry().await).with_security(security);
+
+        let remote_uri = format!(
+            "fs__file://otherhost/{}",
+            outside_file
+                .to_string_lossy()
+                .trim_start_matches('/')
+                .replace('\\', "/")
+        );
+        let blocked_remote = tool
+            .execute(json!({ "action": "read", "uri": remote_uri }))
+            .await
+            .unwrap();
+        assert!(!blocked_remote.success);
+        assert!(
+            blocked_remote
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Path blocked by security policy")),
+            "expected remote host file URI block, got: {:?}",
+            blocked_remote.error
+        );
+
+        #[cfg(unix)]
+        {
+            let link = workspace.join("link.txt");
+            std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+            let link_uri = format!(
+                "fs__file:///{}?x=1",
+                link.to_string_lossy()
+                    .trim_start_matches('/')
+                    .replace('\\', "/")
+            );
+            let blocked_link = tool
+                .execute(json!({ "action": "read", "uri": link_uri }))
+                .await
+                .unwrap();
+            assert!(!blocked_link.success);
+            assert!(
+                blocked_link
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Path blocked by security policy")),
+                "expected symlink URI with query block, got: {:?}",
+                blocked_link.error
+            );
+        }
+    }
 }

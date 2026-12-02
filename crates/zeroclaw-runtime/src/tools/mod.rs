@@ -727,7 +727,9 @@ pub fn build_mcp_capability_tools(
         ));
     }
     if admit("mcp_prompts") {
-        out.push(Arc::new(McpPromptsTool::new(Arc::clone(registry))));
+        out.push(Arc::new(
+            McpPromptsTool::new(Arc::clone(registry)).with_security(Arc::clone(security)),
+        ));
     }
     out
 }
