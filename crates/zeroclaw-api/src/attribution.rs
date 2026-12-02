@@ -102,7 +102,6 @@ pub enum ChannelKind {
     /// Retained after the built-in IRC channel moved to the `irc` plugin so
     /// historical attribution records that name it still deserialize.
     Irc,
-    Xmpp,
     Lark,
     Line,
     Linq,
@@ -137,6 +136,7 @@ pub enum ChannelKind {
     WhatsappBusiness,
     WhatsappWeb,
     Plugin,
+    Xmpp,
 }
 
 impl ChannelKind {
@@ -488,6 +488,26 @@ mod tests {
         assert_eq!(
             <&'static str>::from(ChannelKind::WhatsappBusiness),
             "whatsapp_business"
+        );
+        assert_eq!(ChannelKind::Xmpp.as_wire(), "xmpp");
+    }
+
+    #[test]
+    fn xmpp_attribution_round_trips_as_a_string() {
+        #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+        struct StoredAttribution {
+            #[serde(with = "super::channel_kind_opt_serde")]
+            channel_type: Option<ChannelKind>,
+        }
+
+        let attribution = StoredAttribution {
+            channel_type: Some(ChannelKind::Xmpp),
+        };
+        let encoded = serde_json::to_string(&attribution).unwrap();
+        assert_eq!(encoded, r#"{"channel_type":"xmpp"}"#);
+        assert_eq!(
+            serde_json::from_str::<StoredAttribution>(&encoded).unwrap(),
+            attribution
         );
     }
 

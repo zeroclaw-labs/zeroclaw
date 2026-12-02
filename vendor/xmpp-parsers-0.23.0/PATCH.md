@@ -31,6 +31,27 @@ Other workspace chrono/chrono-tz users remain tracked separately. This patch
 removes the XMPP dependency edge without waiving the security gate.
 Remove the override when a compatible maintained parser release drops chrono.
 
+## Maintenance acceptance at merge
+
+Before merging, maintainers should explicitly accept responsibility for the
+local parser patch and the eight exact-version XMPP duplicate-crate allowances
+tracked in #12319.
+This is a maintainer decision; documenting the work does not claim that the
+acceptance has already been granted.
+
+Until the override can be removed, parser upgrades require reviewing upstream
+security and correctness changes, rebasing the local date/XML changes, and
+running both parser suites and the native XMPP interoperability lane. Retain
+the MPL-2.0 notices and source provenance on each update. Review every XMPP
+duplicate allowance when upgrading its consumers, removing it once the older
+generation is no longer required. Duplicate-version allowances do not waive
+advisory, license or source checks.
+
+The AES/CBC/ECB changes also touch Lark, WeChat and WeCom WebSocket consumers.
+Their feature-specific checks remain necessary; accepting the XMPP transport
+does not replace validation of those consumers. Maintainers may request that
+this mechanical dependency alignment be split before merge.
+
 
 ## Validation
 

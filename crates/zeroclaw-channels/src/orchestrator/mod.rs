@@ -14269,6 +14269,10 @@ fn build_channel_by_id(
         }
         #[cfg(feature = "channel-xmpp")]
         "xmpp" => {
+            // A bare one-shot channel id selects only `default`, matching
+            // send_channel_message's policy scope. Never pick an arbitrary account;
+            // named aliases require their registered live handle in the
+            // shared dotted-id announcement path (no standalone fallback).
             let xmpp = config
                 .channels
                 .xmpp
@@ -55408,6 +55412,51 @@ This is an example JSON object for profile settings."#;
                 .unwrap_or_else(|e| e.into_inner())
                 .as_slice(),
             &["code-model".to_string()]
+        );
+    }
+
+    #[cfg(feature = "channel-xmpp")]
+    #[test]
+    fn build_channel_by_id_xmpp_does_not_infer_a_named_account() {
+        let mut config = Config::default();
+        config.channels.xmpp.insert(
+            "support".into(),
+            zeroclaw_config::schema::XmppConfig {
+                enabled: true,
+                username: "support@example.test".into(),
+                ..Default::default()
+            },
+        );
+        let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
+        let Err(error) = build_channel_by_id(&config_arc, "xmpp") else {
+            panic!("a named account is not the default account");
+        };
+        assert!(error.to_string().contains("not configured"));
+    }
+
+    #[cfg(feature = "channel-xmpp")]
+    #[test]
+    fn build_channel_by_id_xmpp_selects_default_among_named_accounts() {
+        let mut config = Config::default();
+        for (alias, username) in [
+            ("support", "support@example.test"),
+            ("default", "default@example.test"),
+        ] {
+            config.channels.xmpp.insert(
+                alias.into(),
+                zeroclaw_config::schema::XmppConfig {
+                    enabled: true,
+                    username: username.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let config_arc = zeroclaw_config::live::LiveConfig::new(config).handle();
+        let channel = build_channel_by_id(&config_arc, "xmpp").unwrap();
+        assert_eq!(channel.alias(), "default");
+        assert_eq!(
+            channel.self_handle().as_deref(),
+            Some("default@example.test")
         );
     }
 

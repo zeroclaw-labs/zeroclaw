@@ -40,6 +40,22 @@ owns sessions, commands, tools, memory, cost tracking and replies.
    the settings, enable the channel with the toggle in its header, and reload
    the daemon.
 
+### Account selection
+
+The daemon starts each enabled `xmpp.<alias>` account that is bound to an
+enabled agent. Aliases are independent accounts with their own live peer
+policy, device pins and private state.
+
+The bare one-shot channel ID `xmpp` deliberately selects only the `default`
+alias, consistently with the shared one-shot sender's policy scope. It does
+not infer a different account, even when only one named alias exists.
+The shared announcement dispatcher can reuse a registered live
+`xmpp.<alias>` instance, but it does not construct a standalone XMPP instance
+for a named alias. Defining `support` does not implicitly authorize or
+configure `default`; named accounts remain supported by the daemon listener.
+
+### Transport defaults
+
 The default is **disabled**, Direct TLS, port **5223**, and OMEMO **off**.
 STARTTLS deployments normally use **5222**. A server may offer XMPP on **443**,
 but that is XMPP over TLS, not HTTPS. Port and transport are independent

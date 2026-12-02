@@ -1,4 +1,3 @@
-import { nextXmppPolicyKey } from "../lib/xmppPolicy";
 // Schema-driven config editor. Bare /config opens the section navigator, with
 // an empty-state detail pane on wider screens; selecting a section or entry
 // opens its settings. Pick a section in the sidebar, see what's currently
@@ -18,6 +17,7 @@ import { nextXmppPolicyKey } from "../lib/xmppPolicy";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { ArrowLeft, Check, ChevronRight, MessageSquare, Pencil, Plus, Sparkles, Trash2, X } from "lucide-react";
+import { nextXmppPolicyKey } from "../lib/xmppPolicy";
 import {
   ApiError,
   deleteMapKey,
