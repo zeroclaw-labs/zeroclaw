@@ -580,10 +580,7 @@ impl AuthProfilesStore {
     async fn acquire_lock(&self) -> Result<AuthProfileLockGuard> {
         if let Some(parent) = self.lock_path.parent() {
             fs::create_dir_all(parent).await.with_context(|| {
-                format!(
-                    "Failed to create lock directory at {}",
-                    parent.display().to_string()
-                )
+                format!("Failed to create lock directory at {}", parent.display())
             })?;
         }
 
