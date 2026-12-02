@@ -84,6 +84,7 @@ rustls-native-certs = { version = "0.8", optional = true }
 zeroize.workspace = true
 
 [dev-dependencies]
+wit-parser = { version = "0.254", default-features = false, features = ["std"] }
 wat = "1"
 rcgen = "0.13"
 tempfile = "3.26"
@@ -104,3 +105,7 @@ windows = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 [[example]]
 name = "sign_manifest"
 test = true
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"

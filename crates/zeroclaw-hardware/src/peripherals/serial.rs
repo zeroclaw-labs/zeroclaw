@@ -131,7 +131,6 @@ pub struct SerialPeripheral {
 
 impl SerialPeripheral {
     /// Create and connect to a serial peripheral.
-    #[allow(clippy::unused_async)]
     pub async fn connect(config: &PeripheralBoardConfig) -> anyhow::Result<Self> {
         let path = config.path.as_deref().ok_or_else(|| {
             ::zeroclaw_log::record!(

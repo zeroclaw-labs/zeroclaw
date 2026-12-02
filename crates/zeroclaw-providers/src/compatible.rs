@@ -43,7 +43,6 @@ fn exact_request_replay_active() -> bool {
 /// A model_provider that speaks the OpenAI-compatible chat completions API.
 /// Used by: Venice, Vercel AI Gateway, Cloudflare AI Gateway, Moonshot,
 /// Synthetic, `OpenCode` Zen, `OpenCode` Go, `Z.AI`, `GLM`, `MiniMax`, Bedrock, Qianfan, Groq, Mistral, `xAI`, etc.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone)]
 pub struct OpenAiCompatibleModelProvider {
     /// `[providers.models.<alias>]` key this provider was constructed
@@ -63,6 +62,7 @@ pub struct OpenAiCompatibleModelProvider {
     /// Operator `[multimodal]` policy for this provider's image-marker
     /// expansion pass. Resolved once at build time.
     multimodal: zeroclaw_config::schema::MultimodalConfig,
+    nat64_prefixes: Vec<String>,
     user_agent: Option<String>,
     /// When true, collect all `system` messages and prepend their content
     /// to the first `user` message, then drop the system messages.
@@ -220,7 +220,7 @@ fn zhipu_jwt_bearer(credential: &str) -> Result<String, String> {
         return Err("Zhipu API key must contain non-empty id and secret components".to_string());
     }
 
-    #[allow(clippy::cast_possible_truncation)] // millis won't exceed u64 until year 584 million
+    // millis won't exceed u64 until year 584 million
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -524,6 +524,7 @@ pub struct OpenAiCompatibleBuilder {
     supports_vision: bool,
     tool_result_image_policy: ToolResultImagePolicy,
     multimodal: zeroclaw_config::schema::MultimodalConfig,
+    nat64_prefixes: Vec<String>,
     user_agent: Option<String>,
     /// Set via [`OpenAiCompatibleBuilder::merge_system_into_user`] — the
     /// combined "merge + drop native tool calling" preset. Distinct from
@@ -579,6 +580,10 @@ impl OpenAiCompatibleBuilder {
     /// runtime already applied.
     pub fn multimodal(mut self, config: zeroclaw_config::schema::MultimodalConfig) -> Self {
         self.multimodal = config;
+        self
+    }
+    pub(crate) fn nat64_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        self.nat64_prefixes = prefixes;
         self
     }
 
@@ -876,6 +881,7 @@ impl OpenAiCompatibleBuilder {
             supports_vision: self.supports_vision,
             tool_result_image_policy: self.tool_result_image_policy,
             multimodal: self.multimodal,
+            nat64_prefixes: self.nat64_prefixes,
             user_agent: self.user_agent,
             native_tool_calling,
             merge_system_into_user,
@@ -919,6 +925,7 @@ impl OpenAiCompatibleModelProvider {
             supports_vision: false,
             tool_result_image_policy: ToolResultImagePolicy::default(),
             multimodal: zeroclaw_config::schema::MultimodalConfig::default(),
+            nat64_prefixes: Vec::new(),
             user_agent: None,
             merge_system_into_user: false,
             merge_system_into_user_preserve_native: false,
@@ -1136,7 +1143,7 @@ impl OpenAiCompatibleModelProvider {
             let builder = self.add_tls_cert_to_builder(builder);
             let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
                 builder,
-                "provider.compatible",
+                "model_provider.compatible",
             );
             return builder.build().unwrap_or_else(|error| {
                 ::zeroclaw_log::record!(
@@ -1156,8 +1163,10 @@ impl OpenAiCompatibleModelProvider {
             .connect_timeout(std::time::Duration::from_secs(10))
             .read_timeout(super::stream_idle_timeout(self.timeout_secs).duration());
         let builder = crate::opencode_session::restrict_redirects(builder, &endpoint);
-        let builder =
-            zeroclaw_config::schema::apply_runtime_proxy_to_builder(builder, "provider.compatible");
+        let builder = zeroclaw_config::schema::apply_runtime_proxy_to_builder(
+            builder,
+            "model_provider.compatible",
+        );
         builder.build().unwrap_or_else(|error| {
             ::zeroclaw_log::record!(
                 WARN,
@@ -2778,6 +2787,27 @@ fn parse_sse_line(line: &str) -> StreamResult<Option<StreamChunk>> {
     Ok(None)
 }
 
+/// Decode a complete SSE line from raw bytes. An HTTP read may split a UTF-8
+/// code point across reads, but the ASCII newline delimiter (`0x0A`) cannot
+/// occur inside any multi-byte UTF-8 sequence. Buffering raw bytes until `\n`
+/// avoids quadratic buffer shifting and decodes every complete line in one pass.
+fn decode_sse_line<'a>(
+    partial: &mut Vec<u8>,
+    segment: &'a [u8],
+) -> Option<std::borrow::Cow<'a, str>> {
+    let Some(line) = segment.strip_suffix(b"\n") else {
+        partial.extend_from_slice(segment);
+        return None;
+    };
+    if partial.is_empty() {
+        return Some(String::from_utf8_lossy(line));
+    }
+    partial.extend_from_slice(line);
+    let text = String::from_utf8_lossy(partial).into_owned();
+    partial.clear();
+    Some(std::borrow::Cow::Owned(text))
+}
+
 /// Convert SSE byte stream to text chunks.
 /// Convert an SSE byte stream into structured chunks. `idle_timeout` is the
 /// streaming client's read-idle bound; it names the bound that fired in
@@ -2790,7 +2820,7 @@ fn sse_bytes_to_chunks(
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamChunk>>(100);
 
     let handle = ::zeroclaw_spawn::spawn!(async move {
-        let mut buffer = String::new();
+        let mut partial_line = Vec::new();
 
         match response.error_for_status_ref() {
             Ok(_) => {}
@@ -2803,41 +2833,14 @@ fn sse_bytes_to_chunks(
         }
 
         let mut bytes_stream = response.bytes_stream();
-        // Accumulate partial UTF-8 sequences that may be split across
-        // HTTP/1.1 chunked transfer boundaries (e.g. 3-byte CJK chars).
-        let mut utf8_buf: Vec<u8> = Vec::new();
 
         'stream: while let Some(item) = bytes_stream.next().await {
             match item {
                 Ok(bytes) => {
-                    utf8_buf.extend_from_slice(&bytes);
-                    let text = match std::str::from_utf8(&utf8_buf) {
-                        Ok(s) => {
-                            let owned = s.to_string();
-                            utf8_buf.clear();
-                            owned
-                        }
-                        Err(e) => {
-                            let valid_up_to = e.valid_up_to();
-                            if valid_up_to == 0 && utf8_buf.len() < 4 {
-                                // Could still be an incomplete multi-byte char; wait for more data
-                                continue;
-                            }
-                            let valid =
-                                String::from_utf8_lossy(&utf8_buf[..valid_up_to]).into_owned();
-                            utf8_buf.drain(..valid_up_to);
-                            valid
-                        }
-                    };
-                    if text.is_empty() {
-                        continue;
-                    }
-
-                    buffer.push_str(&text);
-
-                    while let Some(pos) = buffer.find('\n') {
-                        let line = buffer[..pos].to_string();
-                        buffer.drain(..=pos);
+                    for segment in bytes.split_inclusive(|&byte| byte == b'\n') {
+                        let Some(line) = decode_sse_line(&mut partial_line, segment) else {
+                            continue;
+                        };
 
                         if line.trim().strip_prefix("data:").map(str::trim) == Some("[DONE]") {
                             break 'stream;
@@ -2906,7 +2909,7 @@ fn sse_bytes_to_events_for_contract(
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
 
     let handle = ::zeroclaw_spawn::spawn!(async move {
-        let mut buffer = String::new();
+        let mut partial_line = Vec::new();
         let mut tool_calls: Vec<StreamToolCallAccumulator> = Vec::new();
         let mut used_tool_call_ids = std::collections::HashSet::new();
         let mut emitted_tool_calls = false;
@@ -2923,38 +2926,13 @@ fn sse_bytes_to_events_for_contract(
         }
 
         let mut bytes_stream = response.bytes_stream();
-        // Accumulate partial UTF-8 sequences split across chunk boundaries.
-        let mut utf8_buf: Vec<u8> = Vec::new();
         'stream: while let Some(item) = bytes_stream.next().await {
             match item {
                 Ok(bytes) => {
-                    utf8_buf.extend_from_slice(&bytes);
-                    let text = match std::str::from_utf8(&utf8_buf) {
-                        Ok(s) => {
-                            let owned = s.to_string();
-                            utf8_buf.clear();
-                            owned
-                        }
-                        Err(e) => {
-                            let valid_up_to = e.valid_up_to();
-                            if valid_up_to == 0 && utf8_buf.len() < 4 {
-                                continue;
-                            }
-                            let valid =
-                                String::from_utf8_lossy(&utf8_buf[..valid_up_to]).into_owned();
-                            utf8_buf.drain(..valid_up_to);
-                            valid
-                        }
-                    };
-                    if text.is_empty() {
-                        continue;
-                    }
-
-                    buffer.push_str(&text);
-
-                    while let Some(pos) = buffer.find('\n') {
-                        let line = buffer[..pos].to_string();
-                        buffer.drain(..=pos);
+                    for segment in bytes.split_inclusive(|&byte| byte == b'\n') {
+                        let Some(line) = decode_sse_line(&mut partial_line, segment) else {
+                            continue;
+                        };
 
                         // Custom proxy events for pre-executed tool calls
                         // (e.g. claude-max-api-proxy streaming x_tool_start/x_tool_result)
@@ -3065,7 +3043,12 @@ fn sse_bytes_to_events_for_contract(
         // Some compatible endpoints close after a complete terminal sentinel
         // without a final newline. Do not infer completion from an unfinished
         // JSON response, partial sentinel, or trailing incomplete UTF-8 bytes.
-        if utf8_buf.is_empty() && buffer.strip_prefix("data:").map(str::trim) == Some("[DONE]") {
+        if std::str::from_utf8(&partial_line)
+            .ok()
+            .and_then(|line| line.strip_prefix("data:"))
+            .map(str::trim)
+            == Some("[DONE]")
+        {
             saw_completion = true;
         }
 
@@ -3402,8 +3385,11 @@ impl OpenAiCompatibleModelProvider {
         } else {
             messages
         };
-        let prepared =
-            multimodal::prepare_messages_for_provider(messages, &self.multimodal).await?;
+        let prepared = multimodal::prepare_messages_for_provider(
+            messages,
+            multimodal::ImagePreparationPolicy::new(&self.multimodal, &self.nat64_prefixes),
+        )
+        .await?;
         Ok(prepared.messages)
     }
 
@@ -3743,6 +3729,16 @@ impl OpenAiCompatibleModelProvider {
                 // request when `role=tool` arrives without `tool_call_id`. Read
                 // the id out of the leading JSON envelope, ignoring trailing
                 // bytes, and fall back to the most recent assistant tool call.
+                // Groq native tool calling also requires the tool `name` on
+                // every role-tool message. Resolve it with the same
+                // `tool_name_map` lookup the whole-envelope branch uses, keyed
+                // by the raw id recovered from the leading envelope.
+                let recovered_tool_name = if message.role == "tool" {
+                    recover_leading_tool_call_id(&message.content)
+                        .and_then(|raw_id| tool_name_map.get(raw_id.as_str()).cloned())
+                } else {
+                    None
+                };
                 let recovered_tool_call_id = (message.role == "tool").then(|| {
                     let recovered = recover_leading_tool_call_id(&message.content)
                         .map(|raw_id| {
@@ -3787,7 +3783,7 @@ impl OpenAiCompatibleModelProvider {
                     reasoning_content: None,
                     reasoning: None,
                     thinking_blocks: None,
-                    name: None,
+                    name: recovered_tool_name,
                 }
             })
             .collect();
@@ -11764,6 +11760,43 @@ mod tests {
         );
     }
 
+    /// A recovered tool result must also carry the paired assistant
+    /// tool-call's `name`: Groq requires it on every role-tool message, so
+    /// leaving it unset would keep replaying damaged envelopes failing there
+    /// even after the id is restored.
+    #[test]
+    fn convert_messages_for_native_recovers_tool_result_name_from_tool_name_map() {
+        let input = vec![
+            ChatMessage::user("run it"),
+            ChatMessage::assistant(
+                r#"{"content":null,"tool_calls":[{"id":"call_1","name":"shell","arguments":"{}"}]}"#,
+            ),
+            ChatMessage::tool(
+                "{\"tool_call_id\":\"call_1\",\"content\":\"out\",\"attachments\":[]}\n\ngo again",
+            ),
+        ];
+        let provider = make_model_provider("test", "https://example.com", None);
+        let converted = provider.convert_messages_for_native(&input, true);
+
+        let carrier_call_id = converted[1]
+            .tool_calls
+            .as_ref()
+            .expect("the assistant turn keeps its tool call")[0]
+            .id
+            .clone()
+            .expect("the assistant call carries an id");
+        assert_eq!(
+            converted[2].tool_call_id.as_deref(),
+            Some(carrier_call_id.as_str()),
+            "a recovered result id must be resolved through the same map as the call"
+        );
+        assert_eq!(
+            converted[2].name.as_deref(),
+            Some("shell"),
+            "a recovered result must carry the paired assistant tool-call's name"
+        );
+    }
+
     #[tokio::test]
     async fn operator_max_images_bounds_the_outbound_request() {
         // Behaviour boundary: the number of images that survive into the
@@ -18114,5 +18147,125 @@ mod tests {
             !text.contains("[Tool attachments: 1]"),
             "the declared count header must not ride the delivered text: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn sse_decoders_drain_final_events_after_invalid_utf8_and_split_multibyte() {
+        use axum::{Router, body::Body, routing::get};
+        use futures_util::StreamExt;
+
+        // Build two network chunks:
+        // Chunk 1: a malformed 0xFF byte, followed immediately in the SAME read by a
+        // complete SSE event, followed by the first 2 bytes of a 3-byte UTF-8 char ('中' = E4 B8 AD).
+        // Chunk 2: the final byte (0xAD) completing '中' and closing the SSE event + [DONE].
+        let mut chunk1 = Vec::new();
+        chunk1.push(0xFF);
+        chunk1.extend_from_slice(
+            b"\ndata: {\"choices\":[{\"delta\":{\"content\":\"after-bad\"}}]}\n",
+        );
+        chunk1.extend_from_slice(b"data: {\"choices\":[{\"delta\":{\"content\":\"");
+        chunk1.extend_from_slice(&[0xE4, 0xB8]); // first 2 bytes of '中'
+
+        let mut chunk2 = Vec::new();
+        chunk2.push(0xAD); // final byte of '中'
+        chunk2.extend_from_slice(b"\"}}]}\ndata: [DONE]\n");
+
+        let c1 = chunk1.clone();
+        let c2 = chunk2.clone();
+        let app = Router::new().route(
+            "/sse",
+            get(move || {
+                let c1 = c1.clone();
+                let c2 = c2.clone();
+                async move {
+                    let s = futures_util::stream::iter(vec![
+                        Ok::<_, std::io::Error>(c1),
+                        Ok::<_, std::io::Error>(c2),
+                    ]);
+                    Body::from_stream(s)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = zeroclaw_spawn::spawn!(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let bound = crate::StreamIdleBound::Configurable(crate::STREAM_IDLE_TIMEOUT);
+
+        // 1. Verify sse_bytes_to_chunks
+        let resp = client
+            .get(format!("http://{addr}/sse"))
+            .send()
+            .await
+            .unwrap();
+        let chunks: Vec<String> = sse_bytes_to_chunks(resp, false, bound)
+            .filter_map(|item| async move {
+                let c = item.ok()?;
+                (!c.is_final && !c.delta.is_empty()).then_some(c.delta)
+            })
+            .collect()
+            .await;
+        assert_eq!(chunks, vec!["after-bad".to_string(), "中".to_string()]);
+
+        // 2. Verify sse_bytes_to_events_for_contract
+        let resp2 = client
+            .get(format!("http://{addr}/sse"))
+            .send()
+            .await
+            .unwrap();
+        let events: Vec<String> = sse_bytes_to_events_for_contract(resp2, false, false, bound)
+            .filter_map(|item| async move {
+                match item.ok()? {
+                    StreamEvent::TextDelta(c) if !c.delta.is_empty() => Some(c.delta),
+                    _ => None,
+                }
+            })
+            .collect()
+            .await;
+        assert_eq!(events, vec!["after-bad".to_string(), "中".to_string()]);
+
+        // 3. Verify single-read, 1-byte, and 7-byte chunking across mixed invalid UTF-8 + valid
+        // multi-byte chars + completion sentinel on both streaming APIs.
+        {
+            use futures_util::TryStreamExt as _;
+            const WIRE: &[u8] =
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"a\xff\xc3\xa9\xfez\"}}]}\r\n\
+                \r\ndata: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}\n\ndata: [DONE]\n\n";
+            for width in [WIRE.len(), 1, 7] {
+                let response = || {
+                    let reads = stream::iter(WIRE.chunks(width).map(Ok::<_, std::io::Error>));
+                    let body = reqwest::Body::wrap_stream(reads);
+                    reqwest::Response::from(axum::http::Response::new(body))
+                };
+                let chunks: Vec<_> = sse_bytes_to_chunks(
+                    response(),
+                    false,
+                    crate::StreamIdleBound::Fixed(crate::STREAM_IDLE_TIMEOUT),
+                )
+                .try_collect()
+                .await
+                .unwrap();
+                assert!(
+                    matches!(chunks.as_slice(), [first, tail, end]
+                        if first.delta == "a\u{FFFD}é\u{FFFD}z" && !first.is_final
+                            && tail.delta == "tail" && !tail.is_final && end.is_final),
+                    "width {width}: {chunks:?}"
+                );
+                let events: Vec<_> = sse_bytes_to_events(response(), false)
+                    .try_collect()
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(events.as_slice(), [StreamEvent::TextDelta(first), StreamEvent::TextDelta(tail), StreamEvent::Final]
+                        if first.delta == "a\u{FFFD}é\u{FFFD}z" && tail.delta == "tail"),
+                    "width {width}: {events:?}"
+                );
+            }
+        }
+
+        server.abort();
     }
 }
