@@ -454,7 +454,27 @@ fn run_text_tool(tool: &TextTool) -> Option<Vec<u8>> {
     Some(output.stdout)
 }
 
-/// Generate a temp file path for a clipboard image.
+/// Write clipboard image bytes to a private, unique temp file (`0600` on Unix)
+/// to avoid predictable `/tmp/clipboard_<ms>.png` symlink clobber and world-readable leaks.
+pub(crate) fn write_clipboard_temp_file(ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    let safe_ext =
+        if !ext.is_empty() && ext.len() <= 16 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            ext
+        } else {
+            "png"
+        };
+    let mut tmp = tempfile::Builder::new()
+        .prefix("zerocode-clipboard-")
+        .suffix(&format!(".{safe_ext}"))
+        .tempfile()?;
+    std::io::Write::write_all(&mut tmp, bytes)?;
+    tmp.as_file().sync_all()?;
+    let (_file, path) = tmp.keep().map_err(|e| e.error)?;
+    Ok(path)
+}
+
+/// Generate a temp file path for a clipboard image (test/helper compatibility).
+#[cfg(test)]
 pub(crate) fn clipboard_temp_path(ext: &str) -> PathBuf {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
