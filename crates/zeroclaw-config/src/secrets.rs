@@ -2206,10 +2206,28 @@ exit 65
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn read_only_snapshot_resolves_selected_fake_op_without_local_key() {
+    #[test]
+    fn read_only_snapshot_resolves_selected_fake_op_without_local_key() {
         use std::os::unix::fs::PermissionsExt;
-        let _guard = crate::env_overrides::env_test_lock().await;
+        const CHILD_STATE_ENV: &str = "ZEROCLAW_READ_ONLY_SNAPSHOT_FAKE_OP_TEST_STATE";
+        const TEST_NAME: &str =
+            "secrets::tests::read_only_snapshot_resolves_selected_fake_op_without_local_key";
+
+        // Resolve the fake `op` in a child whose PATH and state are supplied
+        // before it starts, without changing either test process's environment.
+        if let Some(state) = std::env::var_os(CHILD_STATE_ENV) {
+            let state = PathBuf::from(state);
+            let store = SecretStore::for_read_only_profile_snapshot(&state)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                store.decrypt("op://vault/item/field").unwrap(),
+                "synthetic-selected-value"
+            );
+            assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+            return;
+        }
+
         let tmp = TempDir::new().unwrap();
         let bin = tmp.path().join("bin");
         let state = tmp.path().join("state");
@@ -2226,13 +2244,20 @@ fi
 exit 65
 "#,
         );
-        let _path_guard = EnvValueGuard::set("PATH", bin.as_os_str());
-        let store = SecretStore::for_read_only_profile_snapshot(&state)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            store.decrypt("op://vault/item/field").unwrap(),
-            "synthetic-selected-value"
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("test executable must be available"),
+        )
+        .args(["--exact", TEST_NAME, "--nocapture"])
+        .env(CHILD_STATE_ENV, &state)
+        .env("PATH", &bin)
+        .output()
+        .expect("spawn read-only snapshot test subprocess");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "snapshot test subprocess failed with status {}:\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
     }
