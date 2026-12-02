@@ -10870,6 +10870,10 @@ async fn process_channel_message_body(
                 if let Some(guarded) = apply_multi_message_narration_policy(
                     progress_ctx.hooks.as_deref(),
                     &progress_ctx.prompt_config.security.leak_detection,
+                    outbound_content_format_for_channel(
+                        progress_ctx.prompt_config.as_ref(),
+                        &progress_msg.channel,
+                    ),
                     &progress_msg.channel,
                     &progress_msg.reply_target,
                     "",
