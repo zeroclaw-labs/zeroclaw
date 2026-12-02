@@ -2642,7 +2642,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "the test still pins the deprecated get_default_url shim"
+    )]
     fn atlascloud_default_url_matches_schema_endpoint() {
         use zeroclaw_config::schema::{AtlasCloudEndpoint, ModelEndpoint};
         assert_eq!(
