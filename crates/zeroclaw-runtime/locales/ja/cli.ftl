@@ -959,6 +959,7 @@ cli-config-retired-reason-node-transport = 旧来の HMAC ノードトランス�
 cli-config-retired-reason-wati = WATI のサポートは削除されました。Cloud API または WhatsApp Web を使って `[channels.whatsapp.<alias>]` に移行し、使わなくなった WATI の API トークンを失効させてください
 cli-config-retired-reason-irc = 組み込みの IRC チャネルは `irc` プラグインに移行しました。`zeroclaw plugin install irc` と `zeroclaw plugin bind irc --channel-alias <alias>` を実行し、設定とパスワードを改めて設定したうえで、エージェントのチャネルとピアグループの `irc.<alias>` を `plugin.<alias>` に置き換えてください
 cli-config-retired-reason-twitch = 組み込みの Twitch チャネルは `twitch` プラグインに移行しました。`zeroclaw plugin install twitch` と `zeroclaw plugin bind twitch --channel-alias <alias> --egress declared` を実行し、設定と OAuth トークンを改めて設定したうえで、エージェントのチャネルとピアグループの `twitch.<alias>` を `plugin.<alias>` に置き換えてください
+cli-config-retired-reason-voice-duplex = 実験的な音声デュプレックス WebSocket プロトコルは削除されました。リリース版のビルドはそのイベントを処理していませんでした
 cli-config-retired-reason-twitter = トップレベルの `[twitter]` セクションは読み込まれません。Twitter チャネルは `[channels.twitter.<alias>]` として設定してください
 cli-config-retired-reason-reddit = トップレベルの `[reddit]` セクションは読み込まれません。Reddit チャネルは `[channels.reddit.<alias>]` として設定してください
 cli-config-retired-reason-notion = `[channels.notion]` テーブルは読み込まれません。Notion はトップレベルの `[notion]` セクションで設定し、そのデータベースポーラーが `notion` チャネルです

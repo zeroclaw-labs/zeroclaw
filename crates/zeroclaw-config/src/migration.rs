@@ -213,6 +213,13 @@ pub const RETIRED_KEYS: &[RetiredKey] = &[
         reason: RETIRED_TWITCH,
         reason_id: "cli-config-retired-reason-twitch",
     },
+    RetiredKey {
+        retired_in: 4,
+        path: &["channels", "voice_duplex"],
+        reason: "the experimental voice duplex WebSocket protocol was removed; no released \
+                 build handled its events",
+        reason_id: "cli-config-retired-reason-voice-duplex",
+    },
     // Spellings no schema field reads, so serde would ignore them silently.
     // Twitter and Reddit stay channels (`[channels.twitter.<alias>]`,
     // `[channels.reddit.<alias>]`) and Notion stays the top-level `[notion]`
@@ -7741,6 +7748,14 @@ mention_only = false
             "channels_config.twitch",
             "[channels_config.twitch]\nbot_username = \"x\"\n",
         ),
+        (
+            "channels.voice_duplex",
+            "[channels.voice_duplex]\nenabled = true\n",
+        ),
+        (
+            "channels_config.voice_duplex",
+            "[channels_config.voice_duplex]\nenabled = true\n",
+        ),
         ("twitter", "[twitter]\nbearer_token = \"x\"\n"),
         ("reddit", "[reddit]\nclient_id = \"x\"\n"),
         ("channels.notion", "[channels.notion]\ntoken = \"x\"\n"),
@@ -8865,6 +8880,65 @@ summary_model = "opus"
             |n| matches!(n, MigrationNotice::Removed { path, .. } if path == "channels.wati")
         ));
         assert!(!migrated.contains("SENTINEL"), "{migrated}");
+    }
+
+    #[test]
+    fn voice_duplex_sections_are_retired_on_every_path() {
+        let sections = [
+            (
+                "[channels.voice_duplex]\nenabled = true\n",
+                "channels.voice_duplex",
+            ),
+            (
+                "[channels.voice_duplex.default]\nenabled = true\nexcluded_tools = [\"shell\"]\n\n\
+                 [channels.voice_duplex.lobby]\nenabled = false\n",
+                "channels.voice_duplex",
+            ),
+            (
+                "[channels_config.voice_duplex]\nenabled = true\n",
+                "channels_config.voice_duplex",
+            ),
+        ];
+        for (section, expected) in sections {
+            for version in [3, CURRENT_SCHEMA_VERSION] {
+                let raw = format!("schema_version = {version}\nlocale = \"en\"\n\n{section}");
+                let (migrated, notices) = migrate_file_with_notices(&raw)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("V{version}: {expected} must trigger a rewrite"));
+                assert_eq!(removed_paths(&notices), [expected], "V{version}");
+                assert!(notices.iter().all(|notice| matches!(
+                    notice,
+                    MigrationNotice::Removed { reason, .. }
+                        if retirement_reason_id(reason)
+                            == Some("cli-config-retired-reason-voice-duplex")
+                )));
+                assert!(
+                    !migrated.contains("voice_duplex"),
+                    "V{version}:\n{migrated}"
+                );
+                migrate_to_current(&raw)
+                    .unwrap_or_else(|err| panic!("V{version} {expected} must load: {err:#}"));
+                let load = migrate_to_current_salvaged(&raw);
+                assert_eq!(removed_paths(&load.notices), [expected], "V{version} load");
+                assert!(load.dropped.is_empty() && load.dropped_security.is_empty());
+
+                let (out, notices) = apply_doc(&raw);
+                assert_eq!(removed_paths(&notices), [expected], "V{version} document");
+                assert!(!out.contains("voice_duplex"), "{out}");
+            }
+        }
+
+        // A legacy V1 file is renamed by the V1 step, then retired.
+        let (migrated, notices) =
+            migrate_file_with_notices("[channels_config.voice_duplex]\nenabled = true\n")
+                .unwrap()
+                .unwrap();
+        assert!(notices.contains(&MigrationNotice::AssumedV1));
+        assert!(notices.iter().any(|n| matches!(
+            n,
+            MigrationNotice::Removed { path, .. } if path == "channels.voice_duplex"
+        )));
+        assert!(!migrated.contains("voice_duplex"), "{migrated}");
     }
 
     // ── F3: `config migrate` from V3 or later edits the file in place ──
