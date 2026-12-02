@@ -512,7 +512,10 @@ mod tests {
 
         assert_eq!(first, second);
         assert_eq!(first, tmp.path().join(STAGING_DIR_NAME));
-        assert!(second.join("keep").exists(), "a second call keeps its content");
+        assert!(
+            second.join("keep").exists(),
+            "a second call keeps its content"
+        );
     }
 
     #[cfg(unix)]
@@ -554,7 +557,8 @@ mod tests {
     fn a_staged_temp_is_locked_while_its_guard_lives_and_free_after() {
         let tmp = tempfile::tempdir().unwrap();
         let active = tmp.path().join("trace.jsonl");
-        let (file, path, mut cleanup) = create_staged_temp(&active, TempKind::Trim, "trim").unwrap();
+        let (file, path, mut cleanup) =
+            create_staged_temp(&active, TempKind::Trim, "trim").unwrap();
         assert!(cleanup.holds_lock(), "the temp file must be created locked");
         drop(file); // the writer's own handle goes first, as in the producers
 

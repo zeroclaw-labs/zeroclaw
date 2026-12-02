@@ -1040,7 +1040,10 @@ mod tests {
         let report = sweep_orphans(&active, NOW, ORPHAN_MIN_AGE, &NO_PAUSE).unwrap();
 
         assert_eq!(report.deleted, 0);
-        assert!(loose.exists(), "the new name outside staging is not ours to judge");
+        assert!(
+            loose.exists(),
+            "the new name outside staging is not ours to judge"
+        );
     }
 
     #[test]
@@ -1058,13 +1061,8 @@ mod tests {
             set_modified(&path, modified_at(old));
         }
 
-        let report = sweep_orphans(
-            &tmp.path().join("x.jsonl"),
-            NOW,
-            ORPHAN_MIN_AGE,
-            &NO_PAUSE,
-        )
-        .unwrap();
+        let report =
+            sweep_orphans(&tmp.path().join("x.jsonl"), NOW, ORPHAN_MIN_AGE, &NO_PAUSE).unwrap();
 
         assert_eq!(report.deleted, 1);
         assert_eq!(names(tmp.path()), BTreeSet::from([theirs]));
@@ -1408,7 +1406,10 @@ mod tests {
         let report = sweep_orphans(&active, NOW, ORPHAN_MIN_AGE, &NO_PAUSE).unwrap();
 
         assert_eq!(report.errors, 0);
-        assert_eq!(report.kept_changed, 1, "what was locked is not what the name is");
+        assert_eq!(
+            report.kept_changed, 1,
+            "what was locked is not what the name is"
+        );
         assert_eq!(report.deleted, 1, "the sweep goes on to the next orphan");
         assert_eq!(names(tmp.path()), BTreeSet::from([swapped.clone()]));
         assert_eq!(
