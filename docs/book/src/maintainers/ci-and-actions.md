@@ -105,6 +105,10 @@ Runs `cargo deny check advisories` and `cargo audit` daily at 09:00 UTC against 
 
 Runs `npm audit --audit-level=high` daily at 09:23 UTC against `web/package-lock.json`. Opens one deduplicated `security` + `dependencies` issue when high-severity npm advisories affect the committed web lockfile.
 
+### npm Dependency Review (`npm-deps-review.yml`)
+
+Runs on pull requests to `master` that change `web/package-lock.json`. It runs `actions/dependency-review-action` with `fail-on-severity: high`, and the action checks runtime dependencies only by default, so the check fails when a lockfile change introduces a runtime dependency with a high or critical advisory. It has `contents: read` permission only and is a separate workflow, outside `CI Required Gate`.
+
 ### Weekly Trivy Image Scan (`trivy-scheduled.yml`)
 
 Scans the published `dist` and `default-features` GHCR images every Saturday and uploads HIGH/CRITICAL findings to the Security tab as SARIF. The scan is report-first (`exit-code: 0` for findings), but a missing expected image fails the job before Trivy setup with the absent tag and the owning publisher workflow named in the error.
@@ -165,6 +169,10 @@ Runs on every PR open/edit/synchronize. Runs the validator unit tests (`scripts/
 ### Deploy mdBook docs to Pages (`docs-deploy.yml`)
 
 Triggered on tag push (and `workflow_dispatch`); builds and publishes versioned docs to the `gh-pages` branch. See [Release Runbook → Versioned documentation deployment](./release-runbook.md#step-7-versioned-documentation-deployment) for the version-floor and bootstrap rules.
+
+### Validate Translations Pin (`validate-translations-pin.yml`)
+
+Runs on pull requests that move the `docs/book/po` submodule gitlink, change `.gitmodules`, or change this workflow. It checks out the catalogues at the pinned submodule commit and fails if that commit holds no `.po` files, if any catalogue fails `msgfmt --check-format`, or if any catalogue's set of source strings (`msgid` entries) differs from the others. `scripts/release/bump-version.sh` leaves the pin alone. After the version bump, `scripts/release/refresh-translations.sh` tags the catalogues and pins the gitlink to that tag (see [Release Runbook → Refresh and pin translations](./release-runbook.md#refresh-and-pin-translations)), and this check validates that pin before it merges.
 
 ### Docker Image PR Check (`docker-image-pr.yml`)
 
@@ -277,7 +285,7 @@ Required Linux Clippy, advisory cross-platform Clippy, and targeted Windows Clip
 
 ### Release Stable (`release-stable-manual.yml`)
 
-Manual trigger for the full release pipeline. Builds all targets, creates the GitHub Release, pushes the prebuilt `latest`, versioned, and `debian` Docker images to GHCR, calls the generated Docker variant matrix at the release tag, triggers the website redeploy, and invokes the distribution sub-workflows (Scoop, AUR, Discord, tweet). Homebrew Core detects new releases through its own autobump service. Two environment gates require maintainer approval mid-run: `github-releases` (the `publish` job) and `docker`.
+Manual trigger for the full release pipeline. Builds all targets, creates the GitHub Release, pushes the prebuilt `latest`, versioned, and `debian` Docker images to GHCR, calls the generated Docker variant matrix at the release tag, triggers the website redeploy, and invokes the distribution sub-workflows (Scoop, AUR, Discord, tweet). Homebrew Core detects new releases through its own autobump service. Three environment gates require maintainer approval mid-run: `github-releases` (the `publish` job), `docker` (the `docker` job), and `crates-io` (the crates.io upload in `pub-crates.yml`).
 
 Downloadable assets use GitHub-hosted Build Level 2 attestations. Offline
 bundles and trusted-root material ship inside one verification archive, and
@@ -417,7 +425,7 @@ Most Rust-heavy jobs in `ci.yml` cache through the local `./.github/actions/rust
 - **Recovery saves only on success.** Its `cache-on-failure: 'false'` keeps failed recovery runs from seeding its cache. Other composite-cache compile jobs retain `cache-on-failure: true`, so a partial master run can still seed their next attempt warm.
 - **Windows build cache is enabled.** The Windows build leg runs the same pinned Rust cache action as Linux and macOS. If Windows cache behavior flakes or regresses, revert the workflow change and document the failing restore/save evidence in the cache issue.
 - **Incremental compilation is disabled.** `CARGO_INCREMENTAL: 0` at the workflow level. Incremental builds inflate cache size and produce non-reproducible artifacts under partial-stale conditions.
-- **`cargo-deny` and `cargo-nextest` are installed fresh each run.** The `security` job runs `cargo install cargo-deny --locked`; the Linux `test` job and both scheduled `platform-tests.yml` legs pull the appropriate `cargo-nextest` binary from `get.nexte.st`. The advisory PR Windows job instead downloads its pinned nextest release archive and verifies a hardcoded SHA-256 before extraction because it runs on a much larger set of untrusted PRs. Neither tool is cached, so each install adds a fixed cost to its job. Switching either to `taiki-e/install-action` would let them be cached, but that action is not in the allowlist today.
+- **`cargo-deny`, `cargo-audit` and `cargo-nextest` are installed fresh each run.** The `security` job downloads pinned `cargo-deny` and `cargo-audit` release archives; the Linux test jobs and both scheduled `platform-tests.yml` legs pull the current `cargo-nextest` binary from `get.nexte.st`. Each download is written to a file with `curl --retry 5 --retry-delay 3 --retry-all-errors` and extracted afterwards, so a transient 5xx or a dropped connection is retried instead of failing the job at its install step. Extracting from a file, not a pipe, is what makes the retry safe: a retried transfer restarts the file. The advisory PR Windows job instead downloads its pinned nextest release archive and verifies a hardcoded SHA-256 before extraction because it runs on a much larger set of untrusted PRs. None of these tools is cached, so each install adds a fixed cost to its job. Switching either to `taiki-e/install-action` would let them be cached, but that action is not in the allowlist today.
 
 ## When the gate goes red
 
