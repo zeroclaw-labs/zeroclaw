@@ -1,0 +1,54 @@
+name: Compare v0.9.1 patch binaries
+on:
+  push:
+    branches: [codex/v0.9.1-size-comparison]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [foundation, agent-runtime, root-default, standard-distribution]
+    env:
+      PROFILE: ${{ matrix.profile }}
+      RUSTUP_TOOLCHAIN: 1.98.0
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: 88f7be3539daa398c450227ba1ef1699883c35c5
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare two clean worktrees
+        run: |
+          test "$(git rev-parse HEAD)" = 88f7be3539daa398c450227ba1ef1699883c35c5
+          test "$(git rev-parse 'v0.9.0^{commit}')" = 6c78ba59bce6a3d5079cf0c0310488770e264ad4
+          rustup toolchain install 1.98.0 --profile minimal --no-self-update
+          bash scripts/ci/apt_install.sh libudev-dev libasound2-dev mold protobuf-compiler
+          git worktree add --detach "$RUNNER_TEMP/prev" v0.9.0
+          git worktree add --detach "$RUNNER_TEMP/next" HEAD
+          mkdir -p "$RUNNER_TEMP/reports"
+          df -h "$RUNNER_TEMP"
+      - name: Measure and compare with the repository tool
+        run: |
+          set -euo pipefail
+          for side in prev next; do
+            src="$RUNNER_TEMP/$side"
+            mkdir -p "$src/web/dist"
+            touch "$src/web/dist/.gitkeep"
+            test -z "$(git -C "$src" status --porcelain)"
+            scripts/ci/binary_size_report.sh measure --repo-root "$src" \
+              --profile "$PROFILE" --target-dir "$RUNNER_TEMP/build-$side" \
+              --output "$RUNNER_TEMP/reports/$side.json"
+          done
+          scripts/ci/binary_size_report.sh compare "$RUNNER_TEMP/reports/prev.json" \
+            "$RUNNER_TEMP/reports/next.json" --output "$RUNNER_TEMP/reports/compare.json" \
+            | tee "$RUNNER_TEMP/reports/table.txt"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: size-${{ matrix.profile }}
+          path: ${{ runner.temp }}/reports/
+          if-no-files-found: error
+          retention-days: 30
