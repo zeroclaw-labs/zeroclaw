@@ -291,6 +291,19 @@ pub fn stream_id(family: &str) -> Result<SessionStreamId, ContractError> {
     opaque_session_id(legacy_identity(family).0)
 }
 
+/// Return the canonical public session identifier represented by a legacy
+/// transcript key.  Wrapper prefixes are migration metadata and never become
+/// part of the native identifier.
+pub fn session_id(family: &str) -> Result<SessionId, ContractError> {
+    let (id, _) = legacy_identity(family);
+    SessionId::parse(id.to_owned()).or_else(|_| {
+        SessionId::parse(format!(
+            "legacy-{}",
+            Digest::from_bytes(id.as_bytes()).as_str()
+        ))
+    })
+}
+
 // ACP and file-based CLI sessions already use their public ID, without the
 // transcript wrappers. Do not interpret a user-chosen ID as a protocol tag.
 pub(super) fn opaque_session_id(id: &str) -> Result<SessionStreamId, ContractError> {
