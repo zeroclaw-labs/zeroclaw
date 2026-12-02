@@ -60,7 +60,7 @@ There are two kinds of ignored advisory:
 These ignores mark advisories with an exploitable bug. They are
 **temporary** and must be removed when a fix lands.
 
-There is no active exploitable-advisory waiver in this branch. The
+The audit-only `cookie` waiver below remains active. The
 `rusqlite` 0.41.1 / `libsqlite3-sys` 0.39.1 upgrade supplies patched SQLite
 3.54.1 and removes `RUSTSEC-2026-0459` from both tool files. The published
 Matrix SDK 0.20.0 dependency resolves the publication hold tracked in #12322.
