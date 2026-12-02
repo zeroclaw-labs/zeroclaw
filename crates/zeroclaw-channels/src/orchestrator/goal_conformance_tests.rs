@@ -24,6 +24,8 @@ const COMPLETION: &str = "Option A is applied; the declared Goal is complete.";
 const PREVIOUS_RESPONSE: &str = "The earlier request is complete.";
 
 const CHILD_ENV: &str = "ZEROCLAW_MATRIX_GOAL_CONFORMANCE_CHILD";
+// Give the isolated test threads the same stack budget as daemon workers.
+const CHILD_STACK_BYTES: &str = "8388608";
 const PHASE_ENV: &str = "ZEROCLAW_MATRIX_GOAL_CONFORMANCE_PHASE";
 const PHASE_DATA_DIR_ENV: &str = "ZEROCLAW_MATRIX_GOAL_CONFORMANCE_DATA_DIR";
 const PHASE_MOCK_URI_ENV: &str = "ZEROCLAW_MATRIX_GOAL_CONFORMANCE_MOCK_URI";
@@ -248,6 +250,7 @@ async fn isolated(test_name: &str) -> bool {
         .arg("--exact")
         .arg("--test-threads=1")
         .env(CHILD_ENV, test_name)
+        .env("RUST_MIN_STACK", CHILD_STACK_BYTES)
         .kill_on_drop(true)
         .spawn()
         .unwrap();
@@ -284,6 +287,7 @@ async fn isolated_phase<F>(
         .arg("--exact")
         .arg("--test-threads=1")
         .env(CHILD_ENV, test_name)
+        .env("RUST_MIN_STACK", CHILD_STACK_BYTES)
         .env(PHASE_ENV, phase)
         .env(PHASE_DATA_DIR_ENV, data_dir)
         .env(PHASE_MOCK_URI_ENV, mock_uri)

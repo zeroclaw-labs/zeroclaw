@@ -44508,12 +44508,14 @@ mod tests {
             .await;
     }
 
-    #[tokio::test]
-    async fn session_goal_deferred_explicit_budget_preserves_malformed_unused_defaults() {
-        assert_goal_deferred_failure_after_acknowledgement(
-            GoalDeferredFixtureFailure::UnusedDefaults,
-        )
-        .await;
+    #[test]
+    fn session_goal_deferred_explicit_budget_preserves_malformed_unused_defaults() {
+        run_on_a_large_stack(|| async {
+            assert_goal_deferred_failure_after_acknowledgement(
+                GoalDeferredFixtureFailure::UnusedDefaults,
+            )
+            .await;
+        });
     }
 
     #[tokio::test]
@@ -68987,18 +68989,16 @@ mod tests {
             .expect("the narrowed policy compiles");
     }
 
-    /// Run one config-mutation scenario on a thread with a larger stack.
+    /// Run one RPC scenario on a thread with a larger stack.
     ///
-    /// The debug profile's config-handler frames do not fit the default test
-    /// thread stack; that is a build characteristic of these handlers, not a
-    /// property of the recheck under test. The release binary and the daemon's
-    /// own worker threads are unaffected.
+    /// Debug handler frames can exceed the default test thread stack.
+    /// The release binary and the daemon's own worker threads are unaffected.
     fn run_on_a_large_stack<F>(body: impl FnOnce() -> F + Send + 'static)
     where
         F: std::future::Future<Output = ()>,
     {
         let handle = std::thread::Builder::new()
-            .name("config-authority-recheck".into())
+            .name("rpc-contract-fixture".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
