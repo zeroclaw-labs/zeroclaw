@@ -2,7 +2,7 @@ name: Quality Gate
 
 on:
   pull_request:
-    branches: [master]
+    branches: [master, codex/v0.9.1-patch-preflight]
   push:
     branches: [master]
   # Merge queue: GitHub builds a temporary `gh-readonly-queue/master/…` branch
