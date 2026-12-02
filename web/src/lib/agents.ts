@@ -64,11 +64,18 @@ export async function loadAgentSummaries(): Promise<AgentSummary[]> {
   const { keys } = await getMapKeys('agents');
   if (keys.length === 0) return [];
 
-  // Fetch sessions + cost + memories in parallel with per-agent prop
-  // lookups. Falls back to empty/null if any endpoint errors so a partial
-  // outage doesn't blank the agents page.
+  // Keep the dashboard month aligned with UTC cost reporting in the gateway.
+  const now = new Date();
+  const year = now.getUTCFullYear();
+  const month = now.getUTCMonth();
+  const monthStart = new Date(Date.UTC(year, month, 1));
+  const nextMonthStart = new Date(Date.UTC(year, month + 1, 1));
+
+  // Fetch sessions, cost, and memories in parallel with configuration lookups.
+  // A partial outage should not blank the agents page.
   const sessionsPromise = getSessions().catch(() => []);
-  const costPromise = getCost().catch(() => null);
+  const costPromise = getCost(monthStart, nextMonthStart).catch(() => null);
+  const costConfigPromise = listProps('cost').then(({ entries }) => entries).catch(() => []);
   const memoriesPromise = getMemory().catch(() => []);
 
   // Reverse-build agent → peer_groups in parallel with the per-agent walks.
@@ -123,12 +130,16 @@ export async function loadAgentSummaries(): Promise<AgentSummary[]> {
     }),
   );
 
-  const [sessions, cost, peerGroups, memories] = await Promise.all([
+  const [sessions, cost, costConfig, peerGroups, memories] = await Promise.all([
     sessionsPromise,
     costPromise,
+    costConfigPromise,
     peerGroupsPromise,
     memoriesPromise,
   ]);
+  const costEnabled = costConfig.find((entry) => entry.path === 'cost.enabled')?.value;
+  const trackPerAgent = costConfig.find((entry) => entry.path === 'cost.track_per_agent')?.value;
+  const tracksAgentCost = costEnabled === 'true' && trackPerAgent === 'true';
   const memoriesByAgent = memories.reduce<Record<string, number>>((acc, m) => {
     if (m.agent_alias) {
       acc[m.agent_alias] = (acc[m.agent_alias] ?? 0) + 1;
@@ -143,8 +154,10 @@ export async function loadAgentSummaries(): Promise<AgentSummary[]> {
       return s.last_activity > acc ? s.last_activity : acc;
     }, null);
 
-    const agentCost = cost?.by_agent?.[summary.alias];
-    summary.monthCostUsd = agentCost ? agentCost.cost_usd : null;
+    if (cost && costEnabled !== 'false' && trackPerAgent !== 'false') {
+      const agentCost = cost.by_agent?.[summary.alias];
+      summary.monthCostUsd = agentCost?.cost_usd ?? (tracksAgentCost ? 0 : null);
+    }
     summary.peerGroups = peerGroups[summary.alias] ?? [];
     summary.memoryCount = memoriesByAgent[summary.alias] ?? 0;
   }
