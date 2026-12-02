@@ -3423,7 +3423,7 @@ impl TelegramChannel {
         body.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
     }
 
-    async fn answer_model_picker_callback(&self, callback_id: &str, text: String) {
+    async fn answer_callback(&self, callback_id: &str, text: String) {
         let mut body = serde_json::json!({ "callback_query_id": callback_id });
         if !text.is_empty() {
             body["text"] = serde_json::Value::String(text.chars().take(180).collect());
@@ -3452,7 +3452,7 @@ impl TelegramChannel {
                                 "status": status.as_u16(),
                                 "telegram_ok": envelope_ok,
                             })),
-                        "Telegram model picker callback acknowledgement failed"
+                        "Telegram callback acknowledgement failed"
                     );
                 }
             }
@@ -3464,7 +3464,7 @@ impl TelegramChannel {
                         .with_attrs(::serde_json::json!({
                             "error": zeroclaw_runtime::security::scrub(&error.to_string()),
                         })),
-                    "Telegram model picker callback acknowledgement failed"
+                    "Telegram callback acknowledgement failed"
                 );
             }
         }
@@ -3642,7 +3642,7 @@ impl TelegramChannel {
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
         if !self.prevalidate_model_picker_callback(callback).await {
-            self.answer_model_picker_callback(
+            self.answer_callback(
                 callback_id,
                 i18n::get_required_cli_string("channel-telegram-model-picker-rejected"),
             )
@@ -3653,7 +3653,7 @@ impl TelegramChannel {
             match tx.try_reserve() {
                 Ok(permit) => Some(permit),
                 Err(_) => {
-                    self.answer_model_picker_callback(
+                    self.answer_callback(
                         callback_id,
                         i18n::get_required_cli_string("channel-telegram-model-picker-unavailable"),
                     )
@@ -3669,7 +3669,7 @@ impl TelegramChannel {
             ModelPickerCallbackOutcome::Queued(message) => {
                 let Some(permit) = permit else {
                     self.restore_model_picker_keyboard(previous_keyboard).await;
-                    self.answer_model_picker_callback(
+                    self.answer_callback(
                         callback_id,
                         i18n::get_required_cli_string("channel-telegram-model-picker-unavailable"),
                     )
@@ -3691,7 +3691,7 @@ impl TelegramChannel {
                 if Self::deliver_model_picker_selection(tx, message).is_err() {
                     crate::model_picker_delivery::cancel(&message_id);
                     self.restore_model_picker_keyboard(previous_keyboard).await;
-                    self.answer_model_picker_callback(
+                    self.answer_callback(
                         callback_id,
                         i18n::get_required_cli_string("channel-telegram-model-picker-unavailable"),
                     )
@@ -3715,7 +3715,7 @@ impl TelegramChannel {
                 if matches!(confirmed, Ok(Ok(()))) {
                     tokio::join!(
                         self.disable_model_picker_keyboard(callback),
-                        self.answer_model_picker_callback(
+                        self.answer_callback(
                             callback_id,
                             i18n::get_required_cli_string("channel-telegram-model-picker-queued"),
                         ),
@@ -3730,7 +3730,7 @@ impl TelegramChannel {
                     match crate::model_picker_delivery::revoke(&message_id) {
                         crate::model_picker_delivery::RevokeOutcome::Won => {
                             self.restore_model_picker_keyboard(previous_keyboard).await;
-                            self.answer_model_picker_callback(
+                            self.answer_callback(
                                 callback_id,
                                 i18n::get_required_cli_string(
                                     "channel-telegram-model-picker-unavailable",
@@ -3748,7 +3748,7 @@ impl TelegramChannel {
                             // instead of a phantom queued state.
                             if tx.is_closed() {
                                 self.restore_model_picker_keyboard(previous_keyboard).await;
-                                self.answer_model_picker_callback(
+                                self.answer_callback(
                                     callback_id,
                                     i18n::get_required_cli_string(
                                         "channel-telegram-model-picker-unavailable",
@@ -3758,7 +3758,7 @@ impl TelegramChannel {
                             } else {
                                 tokio::join!(
                                     self.disable_model_picker_keyboard(callback),
-                                    self.answer_model_picker_callback(
+                                    self.answer_callback(
                                         callback_id,
                                         i18n::get_required_cli_string(
                                             "channel-telegram-model-picker-queued",
@@ -3776,11 +3776,10 @@ impl TelegramChannel {
                     .edit_model_picker_message(callback, text, reply_markup)
                     .await
                 {
-                    self.answer_model_picker_callback(callback_id, String::new())
-                        .await;
+                    self.answer_callback(callback_id, String::new()).await;
                 } else {
                     self.restore_model_picker_keyboard(previous_keyboard).await;
-                    self.answer_model_picker_callback(
+                    self.answer_callback(
                         callback_id,
                         i18n::get_required_cli_string("channel-telegram-model-picker-unavailable"),
                     )
@@ -3791,7 +3790,7 @@ impl TelegramChannel {
                 drop(permit);
                 tokio::join!(
                     self.disable_model_picker_keyboard(callback),
-                    self.answer_model_picker_callback(
+                    self.answer_callback(
                         callback_id,
                         i18n::get_required_cli_string("channel-telegram-model-picker-cancelled"),
                     ),
@@ -3799,7 +3798,7 @@ impl TelegramChannel {
             }
             ModelPickerCallbackOutcome::Rejected => {
                 drop(permit);
-                self.answer_model_picker_callback(
+                self.answer_callback(
                     callback_id,
                     i18n::get_required_cli_string("channel-telegram-model-picker-rejected"),
                 )
@@ -7333,6 +7332,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
     /// `callback_query` updates carry no `message` text of their own, so the
     /// tap is synthesized as `callback_data: <data>` (the OpenClaw contract)
     /// before it reaches the agent. Authorization uses the tap's author.
+    ///
+    /// A tap on the bot's own keyboard counts as addressed, so the
+    /// `mention_only` / passive gating that applies to room chatter is
+    /// deliberately skipped here.
     fn callback_tap_message(&self, cb: &serde_json::Value, data: &str) -> Option<ChannelMessage> {
         let message = cb.get("message")?;
         let chat_id = message
@@ -7344,6 +7347,13 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .get("message_id")
             .and_then(serde_json::Value::as_i64)
             .unwrap_or(0);
+        // `callback_query.id` is unique per tap: two taps on one keyboard are
+        // distinct user inputs, and conversation autosave keys on `msg.id`.
+        // Without it the second tap overwrites the first in memory.
+        let callback_id = cb
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
         // The tap's author is `callback_query.from`; the message may predate it.
         let mut sender_source = message.clone();
         if let Some(from) = cb.get("from") {
@@ -7359,7 +7369,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             None => chat_id.clone(),
         };
         Some(ChannelMessage {
-            id: format!("telegram_{chat_id}_{message_id}_callback"),
+            id: format!("telegram_{chat_id}_{message_id}_{callback_id}_callback"),
             sender,
             platform_sender_id,
             reply_target,
@@ -9003,10 +9013,17 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 && !cb_data.starts_with("approval:")
                 && let Some(msg) = self.callback_tap_message(cb, cb_data)
             {
-                let _ = self.dispatch_incoming_message(tx, update, msg).await;
+                // Answer first: the client spinner clears even when the
+                // downstream receiver applies backpressure, and a delivery
+                // retry must not re-answer (Telegram rejects stale ids).
                 if let Some(callback_id) = cb.get("id").and_then(serde_json::Value::as_str) {
-                    self.answer_model_picker_callback(callback_id, String::new())
-                        .await;
+                    self.answer_callback(callback_id, String::new()).await;
+                }
+                // A closed receiver means the tap was never delivered. Report
+                // it instead of `Advanced` so the queue keeps the offset and
+                // the next poll retries, as the ordinary-message path does.
+                if !self.dispatch_incoming_message(tx, update, msg).await {
+                    return UpdateOutcome::ReceiverClosed;
                 }
                 if uid.is_some() {
                     *transient_retry = None;
@@ -17736,7 +17753,7 @@ mod tests {
         while rx.try_recv().is_ok() {}
 
         channel
-            .answer_model_picker_callback("callback-secret-id", "queued".into())
+            .answer_callback("callback-secret-id", "queued".into())
             .await;
         channel.disable_model_picker_keyboard_at(-10042, 77).await;
 
@@ -17752,7 +17769,7 @@ mod tests {
                         .is_some_and(|message| {
                             matches!(
                                 message,
-                                "Telegram model picker callback acknowledgement failed"
+                                "Telegram callback acknowledgement failed"
                                     | "Telegram model picker keyboard cleanup failed"
                             )
                         });
@@ -17765,7 +17782,7 @@ mod tests {
             }
         }
         let serialized = serde_json::to_string(&failure_events).unwrap();
-        assert!(serialized.contains("Telegram model picker callback acknowledgement failed"));
+        assert!(serialized.contains("Telegram callback acknowledgement failed"));
         assert!(serialized.contains("Telegram model picker keyboard cleanup failed"));
         assert!(serialized.contains("503"));
         assert!(serialized.contains("502"));
@@ -28642,6 +28659,120 @@ mod tests {
         assert_eq!(delivered.content, "callback_data: deploy:rollback");
         assert_eq!(delivered.reply_target, "12345");
         assert_eq!(delivered.platform_sender_id.as_deref(), Some("1001"));
+        assert_eq!(delivered.id, "telegram_12345_88_cb-external_callback");
+    }
+
+    #[tokio::test]
+    async fn two_taps_on_one_keyboard_get_distinct_message_ids() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/answerCallbackQuery$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": true
+            })))
+            .expect(2)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendChatAction$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": true
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let ch = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri());
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ChannelMessage>(4);
+        let mut transient_retry = None;
+        let tap = |update_id: i64, callback_id: &str, data: &str| {
+            serde_json::json!({
+                "update_id": update_id,
+                "callback_query": {
+                    "id": callback_id,
+                    "from": { "id": 1001, "first_name": "zeroclaw_operator" },
+                    "message": { "message_id": 88, "chat": { "id": 12345 } },
+                    "data": data
+                }
+            })
+        };
+
+        for update in [
+            tap(1, "cb-a", "deploy:rollback"),
+            tap(2, "cb-b", "deploy:retry"),
+        ] {
+            let outcome = ch.process_update(&update, &tx, &mut transient_retry).await;
+            assert!(matches!(outcome, UpdateOutcome::Advanced));
+        }
+
+        let first = rx.try_recv().expect("first tap must be delivered");
+        let second = rx.try_recv().expect("second tap must be delivered");
+        assert_ne!(
+            first.id, second.id,
+            "two taps on one keyboard must not share a message id"
+        );
+        assert_eq!(first.content, "callback_data: deploy:rollback");
+        assert_eq!(second.content, "callback_data: deploy:retry");
+    }
+
+    #[tokio::test]
+    async fn undelivered_tap_reports_receiver_closed() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/answerCallbackQuery$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": true
+            })))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendChatAction$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": true
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let ch = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["*".into()]),
+            false,
+        )
+        .with_mock_api_base(mock_server.uri());
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<ChannelMessage>(1);
+        drop(rx);
+        let mut transient_retry = None;
+        let update = serde_json::json!({
+            "update_id": 43,
+            "callback_query": {
+                "id": "cb-closed",
+                "from": { "id": 1001, "first_name": "zeroclaw_operator" },
+                "message": { "message_id": 88, "chat": { "id": 12345 } },
+                "data": "deploy:rollback"
+            }
+        });
+
+        let outcome = ch.process_update(&update, &tx, &mut transient_retry).await;
+        assert!(matches!(outcome, UpdateOutcome::ReceiverClosed));
     }
 
     #[tokio::test]
