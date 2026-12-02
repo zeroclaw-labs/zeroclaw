@@ -38,7 +38,8 @@ test('unreadable aliases offer confirmed deletion without hiding healthy credent
     await act(async () => { broken.querySelector('button')!.click(); });
     assert.deepEqual(mutations, [], 'opening confirmation must not delete');
     const buttons = Array.from(container.querySelectorAll('button'));
-    const confirm = buttons.filter((button) => button.textContent === 'Delete').at(-1)!;
+    const deleteButtons = buttons.filter((button) => button.textContent === 'Delete');
+    const confirm = deleteButtons[deleteButtons.length - 1]!;
     await act(async () => { confirm.click(); });
     assert.deepEqual(mutations, [{ name: 'BROKEN', operation: 'delete' }]);
     assert.doesNotMatch(container.textContent ?? '', /BROKEN/);
