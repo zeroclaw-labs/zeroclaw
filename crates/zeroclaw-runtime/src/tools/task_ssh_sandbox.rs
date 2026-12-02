@@ -147,7 +147,7 @@ mod tests {
         // tasks deliberately lack the owning turn's task-local identity.
         for executor in ["shell", "coding-cli", "git"] {
             let sandbox = sandbox.clone();
-            tokio::spawn(async move {
+            ::zeroclaw_spawn::spawn!(async move {
                 assert!(zeroclaw_tools::task_ssh::current().is_none());
                 let mut command = Command::new(executor);
                 assert_eq!(
