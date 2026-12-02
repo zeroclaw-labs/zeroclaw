@@ -1,12 +1,31 @@
-//! Preserve the sandbox boundary while the host-side SSH broker owns a turn.
+//! Keep host task SSH and OS-sandboxed executors in separate runtimes.
 use crate::security::Sandbox;
 use std::{ffi::OsStr, process::Command, sync::Arc};
 
-pub(super) struct TaskSshSandbox(pub(super) Arc<dyn Sandbox>);
+pub(super) fn host_broker_configured() -> bool {
+    std::env::var_os("ZEROCLAW_SSH_TASK_HELPER").is_some()
+}
+
+pub(super) struct TaskSshSandbox {
+    sandbox: Arc<dyn Sandbox>,
+    broker_configured: fn() -> bool,
+}
 
 impl TaskSshSandbox {
+    pub(super) fn new(sandbox: Arc<dyn Sandbox>) -> Self {
+        Self {
+            sandbox,
+            broker_configured: host_broker_configured,
+        }
+    }
+
     fn check_task(&self) -> std::io::Result<()> {
-        if self.0.name() != "none" && zeroclaw_tools::task_ssh::current().is_some() {
+        // The daemon's helper opt-in applies across every turn, including work
+        // without the broker owner's task-local state. Deny before wrapping,
+        // even before a broker starts, rather than race an active-owner count.
+        if self.sandbox.name() != "none"
+            && ((self.broker_configured)() || zeroclaw_tools::task_ssh::current().is_some())
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 crate::i18n::get_required_cli_string("tool-shell-ssh-broker-sandbox-unsupported"),
@@ -19,7 +38,7 @@ impl TaskSshSandbox {
 impl Sandbox for TaskSshSandbox {
     fn wrap_command(&self, command: &mut Command) -> std::io::Result<()> {
         self.check_task()?;
-        self.0.wrap_command(command)
+        self.sandbox.wrap_command(command)
     }
     fn wrap_shell_command(
         &self,
@@ -27,22 +46,22 @@ impl Sandbox for TaskSshSandbox {
         shell: Option<&OsStr>,
     ) -> std::io::Result<()> {
         self.check_task()?;
-        self.0.wrap_shell_command(command, shell)
+        self.sandbox.wrap_shell_command(command, shell)
     }
     fn check_initialization(&self) -> std::io::Result<()> {
-        self.0.check_initialization()
+        self.sandbox.check_initialization()
     }
     fn is_available(&self) -> bool {
-        self.0.is_available()
+        self.sandbox.is_available()
     }
     fn name(&self) -> &str {
-        self.0.name()
+        self.sandbox.name()
     }
     fn description(&self) -> &str {
-        self.0.description()
+        self.sandbox.description()
     }
     fn coding_cli_unsupported_reason(&self) -> Option<&'static str> {
-        self.0.coding_cli_unsupported_reason()
+        self.sandbox.coding_cli_unsupported_reason()
     }
 }
 
@@ -72,10 +91,13 @@ mod tests {
     #[tokio::test]
     async fn ssh_task_blocks_all_sandboxed_subprocess_wrappers_before_launch() {
         let wraps = Arc::new(AtomicUsize::new(0));
-        let sandbox = TaskSshSandbox(Arc::new(Witness {
-            wraps: wraps.clone(),
-            backend: "firejail",
-        }));
+        let sandbox = TaskSshSandbox {
+            sandbox: Arc::new(Witness {
+                wraps: wraps.clone(),
+                backend: "firejail",
+            }),
+            broker_configured: || false,
+        };
         let mut command = Command::new("synthetic-not-executed");
         sandbox.wrap_command(&mut command).unwrap();
         zeroclaw_tools::task_ssh::scope_inherited(
@@ -96,15 +118,53 @@ mod tests {
                     std::io::ErrorKind::PermissionDenied
                 );
                 assert_eq!(wraps.load(Ordering::SeqCst), 1);
-                let unsandboxed = TaskSshSandbox(Arc::new(Witness {
-                    wraps: wraps.clone(),
-                    backend: "none",
-                }));
+                let unsandboxed = TaskSshSandbox {
+                    sandbox: Arc::new(Witness {
+                        wraps: wraps.clone(),
+                        backend: "none",
+                    }),
+                    broker_configured: || true,
+                };
                 unsandboxed.wrap_command(&mut command).unwrap();
             },
         )
         .await;
         sandbox.wrap_command(&mut command).unwrap();
         assert_eq!(wraps.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn configured_host_broker_blocks_foreign_turns_before_any_executor_wrap() {
+        let wraps = Arc::new(AtomicUsize::new(0));
+        let sandbox = Arc::new(TaskSshSandbox {
+            sandbox: Arc::new(Witness {
+                wraps: wraps.clone(),
+                backend: "firejail",
+            }),
+            broker_configured: || true,
+        });
+        // No broker, network or environment mutation is needed. Fresh Tokio
+        // tasks deliberately lack the owning turn's task-local identity.
+        for executor in ["shell", "coding-cli", "git"] {
+            let sandbox = sandbox.clone();
+            tokio::spawn(async move {
+                assert!(zeroclaw_tools::task_ssh::current().is_none());
+                let mut command = Command::new(executor);
+                assert_eq!(
+                    sandbox.wrap_command(&mut command).unwrap_err().kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+                assert_eq!(
+                    sandbox
+                        .wrap_shell_command(&mut command, None)
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::PermissionDenied
+                );
+            })
+            .await
+            .unwrap();
+        }
+        assert_eq!(wraps.load(Ordering::SeqCst), 0);
     }
 }
