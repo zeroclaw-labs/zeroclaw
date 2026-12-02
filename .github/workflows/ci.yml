@@ -208,6 +208,16 @@ jobs:
 
       - name: Test CLI and hardware path-label ownership
         run: bash scripts/ci/path_labeler_matrix.test.sh
+      # Bespoke gate: see "Dead Path Rules" in the gate registry in README.md.
+      - name: Dead path rules gate (labeler globs and CODEOWNERS patterns match tracked files)
+        run: |
+          bash scripts/ci/dead_path_rules_gate.test.sh
+          bash scripts/ci/dead_path_rules_gate.sh
+      # Bespoke gate: see "Unused Dashboard i18n Keys" in the gate registry in README.md.
+      - name: Unused dashboard i18n keys gate
+        run: |
+          python3 scripts/ci/unused_i18n_keys_gate_test.py
+          python3 scripts/ci/unused_i18n_keys_gate.py
       - name: Test hardware feature test-lane contract
         run: bash scripts/ci/hardware_feature_test_lane.test.sh
 
@@ -336,6 +346,12 @@ jobs:
             --log-name cargo-clippy.log
         env:
           RUST_CACHE_HIT: ${{ steps.rust-cache.outputs.cache-hit }}
+      # Bespoke gate: see "Orphan Rust Sources" in the gate registry in README.md.
+      # It reads the dep-info the Clippy step above writes, so it must run after it.
+      - name: Orphan Rust sources gate (every tracked src/ file is compiled by the Clippy above)
+        run: |
+          python3 scripts/ci/orphan_rust_sources_gate_test.py
+          python3 scripts/ci/orphan_rust_sources_gate.py
       - name: Rustdoc warnings gate
         # Exclude zeroclaw-desktop: same surface as xtask build_api / docs-deploy.
         # Desktop pulls glib-sys on Linux; the lint runner does not install GTK libs.
