@@ -443,7 +443,7 @@ sandbox-landlock = ["zeroclaw-runtime/sandbox-landlock"]
 sandbox-bubblewrap = ["zeroclaw-runtime/sandbox-bubblewrap"]
 browser-native = ["tools-external", "zeroclaw-tools/browser-native"]
 plugins-wasm = [
-    "dep:zeroclaw-plugins",
+    "dep:zeroclaw-plugins", "dep:zeroclaw-tools",
     "dep:semver",
     "zeroclaw-runtime/plugins-wasm",
     "zeroclaw-gateway?/plugins-wasm",

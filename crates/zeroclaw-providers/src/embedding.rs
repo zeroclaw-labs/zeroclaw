@@ -163,7 +163,6 @@ impl EmbeddingProvider for OpenAiEmbedding {
                     anyhow::Error::msg("Invalid embedding item")
                 })?;
 
-            #[allow(clippy::cast_possible_truncation)]
             let vec: Vec<f32> = embedding
                 .iter()
                 .filter_map(|v| v.as_f64().map(|f| f as f32))
