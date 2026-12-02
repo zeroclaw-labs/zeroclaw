@@ -75,7 +75,7 @@ macro_rules! opaque_id {
 opaque_id!(SessionId);
 
 /// One root or derived agent stream, independently ordered within a logical
-/// session. This is the UUID wire identity published by #12820.
+/// session. This retains the published UUID wire identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[serde(transparent)]
