@@ -1,7 +1,7 @@
 //! Trait abstraction for session persistence backends.
 
+use crate::model_provider::ChatMessage;
 use chrono::{DateTime, Utc};
-use zeroclaw_api::model_provider::ChatMessage;
 
 /// Metadata about a persisted session.
 #[derive(Debug, Clone)]
