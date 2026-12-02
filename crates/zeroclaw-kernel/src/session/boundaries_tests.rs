@@ -7,13 +7,13 @@ use zeroclaw_infra::session_events::open_event_store;
 
 struct Policy {
     allowed: AtomicBool,
-    denied_scope: Option<SessionId>,
+    denied_scope: Option<SessionStreamId>,
 }
 impl SessionAccessPolicy for Policy {
     fn authorize(
         &self,
         _principal: &PrincipalId,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         _access: SessionAccess,
     ) -> Result<(), SessionError> {
         if !self.allowed.load(Ordering::SeqCst) || self.denied_scope.as_ref() == Some(stream) {
@@ -24,10 +24,11 @@ impl SessionAccessPolicy for Policy {
         Ok(())
     }
 }
-fn root(stream: &SessionId) -> SessionEvent {
+fn root(stream: &SessionStreamId) -> SessionEvent {
     let mut root = SessionEvent::typed(
-        stream.clone(),
+        *stream,
         EventData::SessionStarted {
+            session_id: zeroclaw_api::session_events::SessionId::from(stream.to_string()),
             owning_agent: "fixture".into(),
             capture_mode: CaptureMode::Native,
             owner_principal_id: None,
@@ -40,12 +41,12 @@ fn root(stream: &SessionId) -> SessionEvent {
 }
 fn batch(
     store: &dyn SessionEventStore,
-    stream: &SessionId,
+    stream: &SessionStreamId,
     events: Vec<SessionEvent>,
     payloads: Vec<PayloadRecord>,
 ) -> AppendRequest {
     AppendRequest {
-        session_id: stream.clone(),
+        stream_id: *stream,
         expected_head: store.head(stream).expect("head"),
         idempotency_key: EventId::new().to_string(),
         events,
@@ -53,9 +54,9 @@ fn batch(
         erasure_reference_commitment: None,
     }
 }
-fn metadata(stream: &SessionId, reference: StoredPayloadRef) -> SessionEvent {
+fn metadata(stream: &SessionStreamId, reference: StoredPayloadRef) -> SessionEvent {
     SessionEvent::typed(
-        stream.clone(),
+        *stream,
         EventData::SessionMetadataChanged {
             field: "title".into(),
             new_value_ref: reference,
@@ -68,18 +69,22 @@ fn metadata(stream: &SessionId, reference: StoredPayloadRef) -> SessionEvent {
 #[tokio::test]
 async fn child_settlement_requires_the_bound_turn_after_reopen() {
     fn fact(
-        stream: &SessionId,
+        stream: &SessionStreamId,
         branch: &BranchId,
         turn: Option<&TurnId>,
         data: EventData,
     ) -> SessionEvent {
-        let mut event =
-            SessionEvent::typed(stream.clone(), data, EventActor::default()).expect("event");
+        let mut event = SessionEvent::typed(*stream, data, EventActor::default()).expect("event");
         event.branch_id = Some(branch.clone());
         event.turn_id = turn.cloned();
         event
     }
-    fn start(store: &dyn SessionEventStore, stream: &SessionId, branch: &BranchId, turn: &TurnId) {
+    fn start(
+        store: &dyn SessionEventStore,
+        stream: &SessionStreamId,
+        branch: &BranchId,
+        turn: &TurnId,
+    ) {
         let record =
             PayloadRecord::json("session.evidence/v1", &serde_json::json!({})).expect("binding");
         let reference = StoredPayloadRef::from(&record);
@@ -108,7 +113,7 @@ async fn child_settlement_requires_the_bound_turn_after_reopen() {
     }
     fn finish(
         store: &dyn SessionEventStore,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         branch: &BranchId,
         turn: &TurnId,
     ) -> SessionEvent {
@@ -139,7 +144,7 @@ async fn child_settlement_requires_the_bound_turn_after_reopen() {
         for reconcile in [false, true] {
             let directory = tempfile::TempDir::new().expect("directory");
             let mut store = open_event_store(directory.path(), backend).expect("store");
-            let parent = SessionId::new();
+            let parent = SessionStreamId::new();
             let parent_root = root(&parent);
             let branch = parent_root.branch_id.clone().expect("branch");
             store
@@ -173,7 +178,7 @@ async fn child_settlement_requires_the_bound_turn_after_reopen() {
                     vec![evidence],
                 ))
                 .expect("request");
-            let child = SessionId::new();
+            let child = SessionStreamId::new();
             let child_branch = BranchId::new();
             let bound_turn = TurnId::new();
             let mut derived = fact(
@@ -237,7 +242,7 @@ async fn child_settlement_requires_the_bound_turn_after_reopen() {
             store = open_event_store(directory.path(), backend).expect("reopen");
             let settlement = |terminal: &SessionEvent, wrong_resolution: bool| {
                 let cursor = EventCursor {
-                    session_id: child.clone(),
+                    stream_id: child,
                     sequence: terminal.sequence,
                 };
                 let (data, payloads) = if let Some(unknown_event_id) = &unknown {
@@ -317,7 +322,7 @@ async fn erased_middle_part_preserves_other_text_without_inventing_search_terms(
     for backend in ["sqlite", "jsonl"] {
         let directory = tempfile::TempDir::new().expect("directory");
         let store = open_event_store(directory.path(), backend).expect("store");
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         let root = root(&stream);
         let branch = root.branch_id.clone().expect("branch");
         let actor = EventActor::Principal {
@@ -328,7 +333,7 @@ async fn erased_middle_part_preserves_other_text_without_inventing_search_terms(
         let ingress =
             PayloadRecord::json("session.ingress/v1", &serde_json::json!({})).expect("ingress");
         let mut admitted = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::ControlInputRecorded {
                 control_ref: StoredPayloadRef::from(&control),
                 expected_target_ref: TargetRef::Branch {
@@ -367,7 +372,7 @@ async fn erased_middle_part_preserves_other_text_without_inventing_search_terms(
         )
         .expect("content");
         let mut message = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::AssistantContentRecorded {
                 content_ref: StoredPayloadRef::from(&content),
                 provenance_refs: vec![],
@@ -395,7 +400,7 @@ async fn erased_middle_part_preserves_other_text_without_inventing_search_terms(
         });
         let query = owner.query(PrincipalId::shared_operator(), policy.clone());
         let intent = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::PayloadErasureRequested {
                 targets: vec![target],
                 reason_category: "operator_requested".into(),
@@ -411,13 +416,13 @@ async fn erased_middle_part_preserves_other_text_without_inventing_search_terms(
             )
             .await
             .expect("erase");
-        let messages = query.messages(stream.clone()).await.expect("history");
+        let messages = query.messages(stream).await.expect("history");
         assert_eq!(messages[0].message_id, id);
         assert_eq!(messages[0].text, "left\nright");
         assert_eq!(messages[0].unavailable_parts[0].part_index, 1);
         assert!(
             query
-                .search_messages(stream.clone(), "leftright", 10)
+                .search_messages(stream, "leftright", 10)
                 .await
                 .expect("search")
                 .is_empty()
@@ -438,7 +443,7 @@ async fn read_authorization_is_current_and_payload_paths_are_bounded() {
     for backend in ["sqlite", "jsonl"] {
         let dir = tempfile::TempDir::new().expect("dir");
         let store = open_event_store(dir.path(), backend).expect("store");
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         let title = PayloadRecord::new(
             PayloadId::new(),
             "session.text/v1".into(),
@@ -468,7 +473,7 @@ async fn read_authorization_is_current_and_payload_paths_are_bounded() {
         };
         assert_eq!(
             query
-                .read_payload(stream.clone(), selector.clone())
+                .read_payload(stream, selector.clone())
                 .await
                 .expect("read"),
             PayloadRead::Present(title)
@@ -476,7 +481,7 @@ async fn read_authorization_is_current_and_payload_paths_are_bounded() {
         assert!(matches!(
             query
                 .read_payload(
-                    stream.clone(),
+                    stream,
                     PayloadSelector {
                         event_sequence: 2,
                         reference_path: vec![1]
@@ -487,12 +492,12 @@ async fn read_authorization_is_current_and_payload_paths_are_bounded() {
         ));
         policy.allowed.store(false, Ordering::SeqCst);
         assert!(matches!(
-            query.read_payload(stream.clone(), selector).await,
+            query.read_payload(stream, selector).await,
             Err(SessionError::PermissionDenied(_))
         ));
         assert!(matches!(
             query
-                .read_page(stream.clone(), EventCursor::beginning(stream), None, 10)
+                .read_page(stream, EventCursor::beginning(stream), None, 10)
                 .await,
             Err(SessionError::PermissionDenied(_))
         ));
@@ -504,8 +509,8 @@ async fn shared_leaf_erasure_requires_every_scope_and_freezes_indirect_reads() {
     for backend in ["sqlite", "jsonl"] {
         let dir = tempfile::TempDir::new().expect("dir");
         let store = open_event_store(dir.path(), backend).expect("store");
-        let a = SessionId::new();
-        let b = SessionId::new();
+        let a = SessionStreamId::new();
+        let b = SessionStreamId::new();
         let leaf = PayloadRecord::new(
             PayloadId::new(),
             "session.text/v1".into(),
@@ -536,7 +541,7 @@ async fn shared_leaf_erasure_requires_every_scope_and_freezes_indirect_reads() {
             ))
             .expect("b");
         let intent = SessionEvent::typed(
-            a.clone(),
+            a,
             EventData::PayloadErasureRequested {
                 targets: vec![leaf_ref],
                 reason_category: "operator_requested".into(),
@@ -592,7 +597,7 @@ async fn shared_leaf_erasure_requires_every_scope_and_freezes_indirect_reads() {
 async fn subscription_uses_history_and_requires_acknowledgement() {
     let dir = tempfile::TempDir::new().expect("dir");
     let store = open_event_store(dir.path(), "sqlite").expect("store");
-    let stream = SessionId::new();
+    let stream = SessionStreamId::new();
     let coordinator = Arc::new(SessionCoordinator::new(Arc::clone(&store)));
     let policy = Arc::new(Policy {
         allowed: AtomicBool::new(true),
@@ -600,11 +605,11 @@ async fn subscription_uses_history_and_requires_acknowledgement() {
     });
     let mut subscription = coordinator
         .query(PrincipalId::shared_operator(), policy.clone())
-        .subscribe(EventCursor::beginning(stream.clone()));
+        .subscribe(EventCursor::beginning(stream));
     assert!(
         subscription
             .acknowledge(EventCursor {
-                session_id: stream.clone(),
+                stream_id: stream,
                 sequence: 1
             })
             .is_err()
@@ -625,7 +630,7 @@ async fn subscription_uses_history_and_requires_acknowledgement() {
     assert!(
         subscription
             .acknowledge(EventCursor {
-                session_id: stream.clone(),
+                stream_id: stream,
                 sequence: 2
             })
             .is_err()
@@ -643,7 +648,7 @@ async fn ordinary_history_permission_does_not_disclose_reasoning_leaves() {
     for backend in ["sqlite", "jsonl"] {
         let dir = tempfile::tempdir().expect("directory");
         let store = open_event_store(dir.path(), backend).expect("store");
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         let leaf = PayloadRecord::new(
             PayloadId::new(),
             "session.text/v1".into(),
@@ -686,7 +691,7 @@ async fn ordinary_history_permission_does_not_disclose_reasoning_leaves() {
         assert!(
             query
                 .read_payload(
-                    stream.clone(),
+                    stream,
                     PayloadSelector {
                         event_sequence: 2,
                         reference_path: vec![0]
@@ -698,7 +703,7 @@ async fn ordinary_history_permission_does_not_disclose_reasoning_leaves() {
         assert!(matches!(
             query
                 .read_payload(
-                    stream.clone(),
+                    stream,
                     PayloadSelector {
                         event_sequence: 2,
                         reference_path: vec![0, 0]
@@ -724,27 +729,31 @@ impl SessionEventStore for FutureResponseStore {
     }
     fn read_page(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         after: &EventCursor,
         through: Option<&EventCursor>,
         _: usize,
     ) -> Result<EventPage, ReadError> {
         Ok(EventPage {
-            session_id: stream.clone(),
-            after: after.clone(),
+            stream_id: *stream,
+            after: *after,
             through: through.cloned().unwrap_or(self.head(stream)?),
             events: vec![self.event.clone()],
             raw_events: vec![self.event.canonical_bytes().expect("fixture event")],
             has_more: false,
         })
     }
-    fn head(&self, stream: &SessionId) -> Result<EventCursor, ReadError> {
+    fn head(&self, stream: &SessionStreamId) -> Result<EventCursor, ReadError> {
         Ok(EventCursor {
-            session_id: stream.clone(),
+            stream_id: *stream,
             sequence: self.event.sequence,
         })
     }
-    fn lookup_receipt(&self, _: &SessionId, _: &str) -> Result<Option<AppendReceipt>, ReadError> {
+    fn lookup_receipt(
+        &self,
+        _: &SessionStreamId,
+        _: &str,
+    ) -> Result<Option<AppendReceipt>, ReadError> {
         Ok(None)
     }
     fn read_payload(&self, id: &PayloadId) -> Result<PayloadRead, ReadError> {
@@ -757,7 +766,7 @@ impl SessionEventStore for FutureResponseStore {
     fn erasure_scope(
         &self,
         _: &[StoredPayloadRef],
-    ) -> Result<(Vec<SessionId>, Digest), AppendError> {
+    ) -> Result<(Vec<SessionStreamId>, Digest), AppendError> {
         Err(AppendError::UnresolvedReachability(
             "future response fixture".into(),
         ))
@@ -766,7 +775,7 @@ impl SessionEventStore for FutureResponseStore {
 
 #[tokio::test]
 async fn future_response_blocks_do_not_hide_later_text_or_grant_payload_access() {
-    let stream = SessionId::new();
+    let stream = SessionStreamId::new();
     let text = PayloadRecord::new(
         PayloadId::new(),
         "session.text/v1".into(),
@@ -805,7 +814,7 @@ async fn future_response_blocks_do_not_hide_later_text_or_grant_payload_access()
         reference_path: path,
     };
     let PayloadRead::Present(text) = query
-        .read_payload(stream.clone(), read(vec![0, 1]))
+        .read_payload(stream, read(vec![0, 1]))
         .await
         .expect("known block after unknown")
     else {
@@ -813,7 +822,7 @@ async fn future_response_blocks_do_not_hide_later_text_or_grant_payload_access()
     };
     assert_eq!(text.body, b"after");
     assert!(matches!(
-        query.read_payload(stream.clone(), read(vec![0, 0])).await,
+        query.read_payload(stream, read(vec![0, 0])).await,
         Err(SessionError::Read(ReadError::AccessDenied(_)))
     ));
     assert!(matches!(

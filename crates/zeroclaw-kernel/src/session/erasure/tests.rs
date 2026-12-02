@@ -9,7 +9,7 @@ impl SessionAccessPolicy for Policy {
     fn authorize(
         &self,
         _: &PrincipalId,
-        _: &SessionId,
+        _: &SessionStreamId,
         _: SessionAccess,
     ) -> Result<(), SessionError> {
         if self.0 {
@@ -24,7 +24,7 @@ struct Fixture {
     directory: tempfile::TempDir,
     owner: Arc<SessionCoordinator>,
     store: Arc<dyn SessionEventStore>,
-    stream: SessionId,
+    stream: SessionStreamId,
     message: MessageId,
     target: StoredPayloadRef,
     request: AppendRequest,
@@ -34,7 +34,7 @@ fn fixture(backend: &str) -> Fixture {
     let directory = tempfile::tempdir().expect("directory");
     let store = open_event_store(directory.path(), backend).expect("store");
     let owner = Arc::new(SessionCoordinator::new(store.clone()));
-    let stream = SessionId::new();
+    let stream = SessionStreamId::new();
     let branch = BranchId::new();
     let turn = TurnId::new();
     let message = MessageId::new();
@@ -61,8 +61,9 @@ fn fixture(backend: &str) -> Fixture {
     let ingress =
         PayloadRecord::json("session.evidence/v1", &serde_json::json!({})).expect("ingress");
     let mut root = SessionEvent::typed(
-        stream.clone(),
+        stream,
         EventData::SessionStarted {
+            session_id: zeroclaw_api::session_events::SessionId::from(stream.to_string()),
             owning_agent: "fixture".into(),
             capture_mode: CaptureMode::Native,
             owner_principal_id: None,
@@ -72,7 +73,7 @@ fn fixture(backend: &str) -> Fixture {
     .expect("root");
     root.branch_id = Some(branch.clone());
     let mut accepted = SessionEvent::typed(
-        stream.clone(),
+        stream,
         EventData::TurnAccepted {
             input_ref: StoredPayloadRef::from(&content),
             ingress_ref: StoredPayloadRef::from(&ingress),
@@ -84,7 +85,7 @@ fn fixture(backend: &str) -> Fixture {
     accepted.branch_id = Some(branch.clone());
     accepted.turn_id = Some(turn.clone());
     let mut recorded = SessionEvent::typed(
-        stream.clone(),
+        stream,
         EventData::UserContentRecorded {
             accepted_event_id: accepted.event_id.clone(),
             content_ref: StoredPayloadRef::from(&content),
@@ -97,8 +98,8 @@ fn fixture(backend: &str) -> Fixture {
     recorded.causation_id = Some(accepted.event_id.clone());
     owner
         .append(AppendRequest {
-            session_id: stream.clone(),
-            expected_head: EventCursor::beginning(stream.clone()),
+            stream_id: stream,
+            expected_head: EventCursor::beginning(stream),
             idempotency_key: "fixture".into(),
             events: vec![root, accepted, recorded],
             payloads: vec![text, content, ingress],
@@ -106,7 +107,7 @@ fn fixture(backend: &str) -> Fixture {
         })
         .expect("initialize");
     let mut intent = SessionEvent::typed(
-        stream.clone(),
+        stream,
         EventData::PayloadErasureRequested {
             targets: vec![target.clone()],
             reason_category: "operator_requested".into(),
@@ -116,7 +117,7 @@ fn fixture(backend: &str) -> Fixture {
     .expect("intent");
     intent.event_id = EventId::parse("e".repeat(256)).expect("maximum-length intent identity");
     let request = AppendRequest {
-        session_id: stream.clone(),
+        stream_id: stream,
         expected_head: store.head(&stream).expect("head"),
         idempotency_key: "erase-request".into(),
         events: vec![intent],
@@ -171,7 +172,7 @@ async fn erasure_request_completes_cleanup_and_retries_keep_the_intent_receipt()
             .expect("same request retry");
         assert_eq!(receipt, retry);
         f.owner
-            .resume_pending_erasures(f.stream.clone())
+            .resume_pending_erasures(f.stream)
             .await
             .expect("repeat cleanup");
         assert_eq!(f.store.head(&f.stream).expect("stable head"), head);
@@ -207,7 +208,7 @@ async fn erasure_intent_only_reopen_resumes_once_and_unauthorized_request_never_
             Err(SessionError::PermissionDenied(_))
         ));
         f.owner
-            .resume_pending_erasures(f.stream.clone())
+            .resume_pending_erasures(f.stream)
             .await
             .expect("no authorized work");
         assert_eq!(
@@ -243,14 +244,11 @@ async fn erasure_intent_only_reopen_resumes_once_and_unauthorized_request_never_
             store.read_payload(&target.payload_id).expect("frozen"),
             PayloadRead::ErasurePending
         ));
-        owner
-            .resume_pending_erasures(stream.clone())
-            .await
-            .expect("resume");
+        owner.resume_pending_erasures(stream).await.expect("resume");
         let completed = store.head(&stream).expect("completed head");
         assert_eq!(completed.sequence, pending.sequence + 1);
         owner
-            .resume_pending_erasures(stream.clone())
+            .resume_pending_erasures(stream)
             .await
             .expect("idempotent resume");
         assert_eq!(store.head(&stream).expect("stable head"), completed);
@@ -296,7 +294,7 @@ async fn jsonl_physical_erasure_failure_is_typed_and_the_same_intent_can_resume(
     std::fs::remove_dir(&path).expect("remove transient obstruction");
     std::fs::rename(&backup, &path).expect("restore fixture object");
     f.owner
-        .resume_pending_erasures(f.stream.clone())
+        .resume_pending_erasures(f.stream)
         .await
         .expect("resume same authorization");
     assert!(!path.exists());

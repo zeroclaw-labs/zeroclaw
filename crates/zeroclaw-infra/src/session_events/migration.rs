@@ -9,7 +9,7 @@ mod sqlite;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct NativeBatch {
-    pub stream: SessionId,
+    pub stream: SessionStreamId,
     pub key: String,
     pub commitment: Digest,
     pub raw: Vec<Vec<u8>>,
@@ -47,7 +47,7 @@ impl NativeImage {
             commitment: &'a Digest,
             key: &'a str,
             raw: &'a Vec<Vec<u8>>,
-            stream: &'a SessionId,
+            stream: &'a SessionStreamId,
         }
         #[derive(Serialize)]
         struct Image<'a> {
@@ -106,12 +106,12 @@ impl NativeImage {
         let mut heads = BTreeMap::new();
         let mut receipts = BTreeSet::new();
         for batch in &self.batches {
-            if batch.raw.is_empty() || !receipts.insert((batch.stream.clone(), batch.key.clone())) {
+            if batch.raw.is_empty() || !receipts.insert((batch.stream, batch.key.clone())) {
                 return Err(AppendError::Corrupt(
                     "empty or duplicate migration receipt".into(),
                 ));
             }
-            let head = heads.entry(batch.stream.clone()).or_insert(0_u64);
+            let head = heads.entry(batch.stream).or_insert(0_u64);
             for raw in &batch.raw {
                 let event =
                     parse_event(raw).map_err(|error| AppendError::Corrupt(error.to_string()))?;
@@ -190,12 +190,12 @@ pub(super) fn raw_payload_refs(
 // leaves and validate the complete image before exposing it.
 pub(super) fn select_family(
     mut image: NativeImage,
-    root: Option<&SessionId>,
+    root: Option<&SessionStreamId>,
 ) -> Result<NativeImage, AppendError> {
     let events = image.events()?;
     if root.is_some_and(|root| {
         !events.iter().any(|event| {
-            event.session_id == *root
+            event.stream_id == *root
                 && event.sequence == 1
                 && matches!(event.body.data, EventData::SessionStarted { .. })
         })
@@ -207,13 +207,8 @@ pub(super) fn select_family(
         .map(|event| (event.event_id.clone(), event))
         .collect();
     let mut streams: BTreeSet<_> = root.map_or_else(
-        || {
-            events
-                .iter()
-                .map(|event| event.session_id.clone())
-                .collect()
-        },
-        |root| BTreeSet::from([root.clone()]),
+        || events.iter().map(|event| event.stream_id).collect(),
+        |root| BTreeSet::from([*root]),
     );
     loop {
         let before = streams.len();
@@ -223,9 +218,9 @@ pub(super) fn select_family(
                     .causation_id
                     .as_ref()
                     .and_then(|id| by_id.get(id))
-                    .is_some_and(|parent| streams.contains(&parent.session_id))
+                    .is_some_and(|parent| streams.contains(&parent.stream_id))
             {
-                streams.insert(event.session_id.clone());
+                streams.insert(event.stream_id);
             }
         }
         if streams.len() == before {
@@ -237,7 +232,7 @@ pub(super) fn select_family(
     // doing so would make the source family and the target family disagree on
     // the same payload identity.  Require the caller to migrate the complete
     // reference component instead.
-    let mut payload_streams: BTreeMap<PayloadId, BTreeSet<SessionId>> = BTreeMap::new();
+    let mut payload_streams: BTreeMap<PayloadId, BTreeSet<SessionStreamId>> = BTreeMap::new();
     for batch in &image.batches {
         for raw in &batch.raw {
             let value = serde_json::from_slice(raw)
@@ -248,7 +243,7 @@ pub(super) fn select_family(
                 payload_streams
                     .entry(reference.payload_id)
                     .or_default()
-                    .insert(batch.stream.clone());
+                    .insert(batch.stream);
             }
         }
     }
@@ -324,7 +319,7 @@ pub(super) fn select_family(
         }
     }
     let mut dependencies = vec![BTreeSet::new(); image.batches.len()];
-    let mut stream_batches: BTreeMap<SessionId, Vec<(u64, usize)>> = BTreeMap::new();
+    let mut stream_batches: BTreeMap<SessionStreamId, Vec<(u64, usize)>> = BTreeMap::new();
     for (index, batch) in image.batches.iter().enumerate() {
         let first = batch
             .raw
@@ -332,7 +327,7 @@ pub(super) fn select_family(
             .ok_or_else(|| AppendError::Corrupt("migration receipt is empty".into()))?;
         let event = parse_event(first).map_err(|error| AppendError::Corrupt(error.to_string()))?;
         stream_batches
-            .entry(batch.stream.clone())
+            .entry(batch.stream)
             .or_default()
             .push((event.sequence, index));
         let mut references = BTreeSet::new();
@@ -396,7 +391,7 @@ pub(super) fn select_family(
             .causation_id
             .as_ref()
             .and_then(|id| by_id.get(id))
-            .is_some_and(|cause| !streams.contains(&cause.session_id))
+            .is_some_and(|cause| !streams.contains(&cause.stream_id))
         {
             return Err(AppendError::InvalidReference(
                 "migration references another family".into(),
@@ -444,7 +439,7 @@ pub(super) fn select_family(
 pub(super) fn export(
     data_dir: &Path,
     backend: NativeBackend,
-    root: Option<&SessionId>,
+    root: Option<&SessionStreamId>,
 ) -> Result<NativeImage, AppendError> {
     match backend {
         NativeBackend::Sqlite => SqliteEventStore::open(data_dir)?.export_native(root),
@@ -501,7 +496,7 @@ pub(super) fn migrate_locked(
         .map_err(|error| AppendError::StorageUnavailable(error.to_string()))?
         .read_records()
         .map_err(|error| AppendError::StorageUnavailable(error.to_string()))?;
-    let families = installation::session_ids(data_dir, source)?;
+    let families = installation::root_streams(data_dir, source)?;
     let _leases = families
         .keys()
         .map(|family| ownership::SessionExecutionLease::acquire(data_dir, family))

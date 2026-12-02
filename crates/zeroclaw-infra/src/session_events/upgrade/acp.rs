@@ -352,8 +352,14 @@ fn import_one(
         }
     } else {
         let mut root = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::SessionStarted {
+                session_id: SessionId::parse(family.to_owned()).or_else(|_| {
+                    SessionId::parse(format!(
+                        "legacy-{}",
+                        Digest::from_bytes(family.as_bytes()).as_str()
+                    ))
+                })?,
                 owning_agent: data.agent_alias,
                 capture_mode: zeroclaw_api::session_events::CaptureMode::LegacyMessageOnly,
                 owner_principal_id: data
@@ -365,7 +371,7 @@ fn import_one(
         )?;
         root.branch_id = Some(branch.clone());
         let imported = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::LegacyHistoryImported {
                 source_kind: "legacy-acp".into(),
                 import_receipt_ref: StoredPayloadRef::from(&evidence),
@@ -393,7 +399,7 @@ fn import_one(
         {
             let payload = PayloadRecord::json("session.authority/v1", &value)?;
             events.push(SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::SessionMetadataChanged {
                     field,
                     new_value_ref: StoredPayloadRef::from(&payload),
@@ -458,12 +464,12 @@ fn import_one(
     )?;
     let mut final_context = projection(&stream, &branch, &body, "legacy_acp_context")?;
     final_context.event_id = EventId::parse(format!("legacy-acp-final-{stream}"))?;
-    let (source, source_payload) = creation_source(stream.clone(), "acp")?;
+    let (source, source_payload) = creation_source(stream, "acp")?;
     let mut events = Vec::new();
     let mut payloads = vec![body, source_payload];
     if let Some(checkpoint) = checkpoint {
         events.push(SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::LegacyHistoryImported {
                 source_kind: "legacy-acp-checkpoint".into(),
                 import_receipt_ref: StoredPayloadRef::from(&checkpoint),
@@ -476,7 +482,7 @@ fn import_one(
     }
     if closed {
         events.push(SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::SessionClosed {
                 reason_key: "legacy_acp_session_killed".into(),
             },
@@ -495,7 +501,7 @@ fn import_one(
 
 fn import_metadata(
     store: &dyn SessionEventStore,
-    stream: &SessionId,
+    stream: &SessionStreamId,
     fields: &[(String, serde_json::Value)],
 ) -> Result<(), AppendError> {
     let mut offset = 0;
@@ -512,7 +518,7 @@ fn import_metadata(
             }
             bytes += body.body.len();
             events.push(SessionEvent::typed(
-                stream.clone(),
+                *stream,
                 EventData::SessionMetadataChanged {
                     field: field.clone(),
                     new_value_ref: StoredPayloadRef::from(&body),
@@ -539,7 +545,7 @@ fn import_metadata(
 
 struct ImportWriter<'a> {
     store: &'a dyn SessionEventStore,
-    stream: &'a SessionId,
+    stream: &'a SessionStreamId,
     branch: &'a BranchId,
     refs: Vec<MessageRef>,
     trim: bool,
@@ -636,13 +642,13 @@ impl ImportWriter<'_> {
 }
 
 fn projection(
-    stream: &SessionId,
+    stream: &SessionStreamId,
     branch: &BranchId,
     body: &PayloadRecord,
     reason: &str,
 ) -> Result<SessionEvent, AppendError> {
     let mut event = SessionEvent::typed(
-        stream.clone(),
+        *stream,
         EventData::ContextProjectionCreated {
             source_ranges: vec![],
             summary_ref: None,
@@ -661,13 +667,13 @@ fn projection(
 
 fn append(
     store: &dyn SessionEventStore,
-    stream: &SessionId,
+    stream: &SessionStreamId,
     key: String,
     events: Vec<SessionEvent>,
     payloads: Vec<PayloadRecord>,
 ) -> Result<(), AppendError> {
     store.append_batch(AppendRequest {
-        session_id: stream.clone(),
+        stream_id: *stream,
         expected_head: store.head(stream).map_err(storage)?,
         idempotency_key: key,
         events,

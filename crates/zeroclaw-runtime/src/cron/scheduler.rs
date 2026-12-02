@@ -1417,50 +1417,51 @@ async fn run_agent_job_for_occurrence(
         spawn_site = "cron",
     );
 
-    let history =
-        if let Some(source) = zeroclaw_kernel::session::engine::current_engine_session_source() {
-            let Some(admission) = execution_admission.clone() else {
-                return Some((false, "cron_history_target_admission_missing".into()));
-            };
-            let family = match job.session_target {
-                SessionTarget::Main => format!("main-{agent_alias}"),
-                SessionTarget::Isolated => run_session_id.clone(),
-            };
-            let opened = async {
-                let actor = zeroclaw_api::session_events::EventActor::System {
-                    component: "cron_scheduler".into(),
-                };
-                let authority = Arc::new(crate::live_config_authority::AgentHistoryAuthority {
-                    admission: admission.clone().into(),
-                    actor,
-                    stream: zeroclaw_api::session_events::SessionId::parse(family.to_owned())?,
-                    origin: zeroclaw_api::ingress::TurnOrigin::Cron,
-                    parent_alias: None,
-                });
-                source
-                    .open_system(
-                        family,
-                        "cron",
-                        agent_alias.into(),
-                        "cron_scheduler".into(),
-                        authority,
-                        zeroclaw_api::session_events::capture::ContextSnapshot {
-                            messages: vec![],
-                            history_has_trim_breadcrumb: Some(false),
-                        },
-                    )
-                    .await
-            }
-            .await;
-            match opened {
-                Ok(port) => Some(port),
-                Err(error) => {
-                    return Some((false, format!("cron_history_admission_failed: {error}")));
-                }
-            }
-        } else {
-            None
+    let history = if let Some(source) =
+        zeroclaw_kernel::session::engine::current_engine_session_source()
+    {
+        let Some(admission) = execution_admission.clone() else {
+            return Some((false, "cron_history_target_admission_missing".into()));
         };
+        let family = match job.session_target {
+            SessionTarget::Main => format!("main-{agent_alias}"),
+            SessionTarget::Isolated => run_session_id.clone(),
+        };
+        let opened = async {
+            let actor = zeroclaw_api::session_events::EventActor::System {
+                component: "cron_scheduler".into(),
+            };
+            let authority = Arc::new(crate::live_config_authority::AgentHistoryAuthority {
+                admission: admission.clone().into(),
+                actor,
+                stream: zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())?,
+                origin: zeroclaw_api::ingress::TurnOrigin::Cron,
+                parent_alias: None,
+            });
+            source
+                .open_system(
+                    family,
+                    "cron",
+                    agent_alias.into(),
+                    "cron_scheduler".into(),
+                    authority,
+                    zeroclaw_api::session_events::capture::ContextSnapshot {
+                        messages: vec![],
+                        history_has_trim_breadcrumb: Some(false),
+                    },
+                )
+                .await
+        }
+        .await;
+        match opened {
+            Ok(port) => Some(port),
+            Err(error) => {
+                return Some((false, format!("cron_history_admission_failed: {error}")));
+            }
+        }
+    } else {
+        None
+    };
 
     let engine_input = if let Some(history) = history.as_ref() {
         match prepare_cron_history_input(
@@ -3717,15 +3718,15 @@ mod tests {
                 "{backend}"
             );
             let family = format!("main-{TEST_AGENT}");
-            let stream =
-                zeroclaw_api::session_events::SessionId::parse(family.to_owned()).expect("stream");
+            let stream = zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
+                .expect("stream");
             let store = zeroclaw_infra::session_events::scoped::ScopedEventStore::open(
                 &config.data_dir,
                 &family,
             )
             .expect("family");
             let page = store
-                .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+                .read_page(&stream, &EventCursor::beginning(stream), None, 256)
                 .expect("events");
             let count = |kind| {
                 page.events

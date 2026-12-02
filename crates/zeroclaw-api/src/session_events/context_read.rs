@@ -12,11 +12,11 @@ pub struct CopySource {
 }
 
 pub fn copy_source(body: &serde_json::Value) -> Result<Option<CopySource>, ReadError> {
-    let Some(id) = body.get("copy_source_session_id") else {
+    let Some(id) = body.get("copy_source_stream_id") else {
         return Ok(None);
     };
     let corrupt = || ReadError::Corrupt("copy source coordinate missing or invalid".into());
-    let session_id = SessionId::parse(id.as_str().ok_or_else(corrupt)?.to_owned())
+    let stream_id = SessionStreamId::parse(id.as_str().ok_or_else(corrupt)?)
         .map_err(|error| ReadError::Corrupt(error.to_string()))?;
     let sequence = body
         .get("copy_source_sequence")
@@ -32,7 +32,7 @@ pub fn copy_source(body: &serde_json::Value) -> Result<Option<CopySource>, ReadE
     .map_err(|error| ReadError::Corrupt(error.to_string()))?;
     Ok(Some(CopySource {
         cursor: EventCursor {
-            session_id,
+            stream_id,
             sequence,
         },
         branch_id,
@@ -45,13 +45,13 @@ pub fn projection_at(
     source: &CopySource,
 ) -> Result<SessionEvent, ReadError> {
     let cursor = &source.cursor;
-    if cursor.sequence > store.head(&cursor.session_id)?.sequence {
+    if cursor.sequence > store.head(&cursor.stream_id)?.sequence {
         return Err(ReadError::Gap("copy source prefix unavailable".into()));
     }
-    let mut after = EventCursor::beginning(cursor.session_id.clone());
+    let mut after = EventCursor::beginning(cursor.stream_id);
     let mut history = Vec::new();
     loop {
-        let page = store.read_page(&cursor.session_id, &after, Some(cursor), 256)?;
+        let page = store.read_page(&cursor.stream_id, &after, Some(cursor), 256)?;
         if let Some(last) = page.events.last() {
             after.sequence = last.sequence;
         } else if page.has_more {
@@ -64,7 +64,7 @@ pub fn projection_at(
     }
     let lineage = lineage::frozen_lineage(
         &history,
-        &cursor.session_id,
+        &cursor.stream_id,
         &source.branch_id,
         cursor.sequence,
     )?;
@@ -95,7 +95,7 @@ pub fn present(
 
 pub fn resolve_message(
     store: &dyn SessionEventStore,
-    stream: &SessionId,
+    stream: &SessionStreamId,
     item: &MessageRef,
 ) -> Result<Option<ConversationMessage>, ReadError> {
     match &item.source {
@@ -118,7 +118,7 @@ pub fn resolve_message(
             let event = store
                 .read_event(content_event_id)?
                 .ok_or_else(|| ReadError::Gap("context content event absent".into()))?;
-            if event.session_id != *stream {
+            if event.stream_id != *stream {
                 return Err(ReadError::Corrupt(
                     "context reference outside stream".into(),
                 ));

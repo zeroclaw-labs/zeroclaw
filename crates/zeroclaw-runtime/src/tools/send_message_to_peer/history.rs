@@ -47,7 +47,7 @@ impl SessionAccessPolicy for PeerAuthority {
     fn authorize(
         &self,
         principal: &PrincipalId,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         access: SessionAccess,
     ) -> Result<(), SessionError> {
         self.current()?;
@@ -56,7 +56,7 @@ impl SessionAccessPolicy for PeerAuthority {
     fn authorize_actor(
         &self,
         actor: &EventActor,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         access: SessionAccess,
     ) -> Result<(), SessionError> {
         self.current()?;
@@ -76,7 +76,11 @@ impl PermissionResolver for PeerAuthority {
         self.current()?;
         PermissionResolver::authorize(self.base.as_ref(), intent)
     }
-    fn authorize_context(&self, stream: &SessionId, branch: &BranchId) -> Result<(), SessionError> {
+    fn authorize_context(
+        &self,
+        stream: &SessionStreamId,
+        branch: &BranchId,
+    ) -> Result<(), SessionError> {
         self.current()?;
         self.base.authorize_context(stream, branch)
     }
@@ -92,7 +96,7 @@ impl PermissionResolver for PeerAuthority {
     fn child_authority(
         &self,
         target: &str,
-        stream: &SessionId,
+        stream: &SessionStreamId,
     ) -> Result<Arc<dyn EngineSessionAuthority>, SessionError> {
         self.current()?;
         Ok(Arc::new(Self {
@@ -133,7 +137,7 @@ pub(super) async fn open(
         actor: EventActor::System {
             component: "peer_inbox".into(),
         },
-        stream: zeroclaw_api::session_events::SessionId::parse(family.to_owned())?,
+        stream: zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())?,
         origin: zeroclaw_api::ingress::TurnOrigin::AgentDirect,
         parent_alias: None,
     });
@@ -200,7 +204,7 @@ mod tests {
                 actor: EventActor::System {
                     component: "peer_inbox".into(),
                 },
-                stream: stream.clone(),
+                stream,
                 origin: zeroclaw_api::ingress::TurnOrigin::AgentDirect,
                 parent_alias: None,
             }),

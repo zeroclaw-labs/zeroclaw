@@ -314,7 +314,7 @@ impl SessionAccessPolicy for IngressAuthority {
     fn authorize(
         &self,
         principal: &PrincipalId,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         access: SessionAccess,
     ) -> Result<(), SessionError> {
         self.current()?;
@@ -323,7 +323,7 @@ impl SessionAccessPolicy for IngressAuthority {
     fn authorize_actor(
         &self,
         actor: &EventActor,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         access: SessionAccess,
     ) -> Result<(), SessionError> {
         self.current()?;
@@ -341,13 +341,9 @@ impl PermissionResolver for IngressAuthority {
     }
     fn authorize_context(
         &self,
-        stream: &SessionId,
-        name: &str,
-    ) -> Result<serde_json::Value, SessionError> {
-        self.current()?;
-        self.base.tool_authority_evidence(stream, name)
-    }
-    fn authorize_context(&self, stream: &SessionId, branch: &BranchId) -> Result<(), SessionError> {
+        stream: &SessionStreamId,
+        branch: &BranchId,
+    ) -> Result<(), SessionError> {
         self.current()?;
         self.base.authorize_context(stream, branch)
     }
@@ -367,7 +363,7 @@ impl PermissionResolver for IngressAuthority {
     fn child_authority(
         &self,
         target: &str,
-        stream: &SessionId,
+        stream: &SessionStreamId,
     ) -> Result<Arc<dyn EngineSessionAuthority>, SessionError> {
         self.current()?;
         Ok(Arc::new(Self {
@@ -422,7 +418,7 @@ pub(crate) async fn open_ingress(
             actor: EventActor::System {
                 component: component.into(),
             },
-            stream: zeroclaw_api::session_events::SessionId::parse(family.to_owned())?,
+            stream: zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())?,
             origin,
             parent_alias: None,
         }),
@@ -503,7 +499,7 @@ impl SessionAccessPolicy for GatewayAuthority {
     fn authorize_reasoning(
         &self,
         actor: &EventActor,
-        stream: &SessionId,
+        stream: &SessionStreamId,
     ) -> Result<(), SessionError> {
         self.current()?;
         self.base
@@ -512,7 +508,7 @@ impl SessionAccessPolicy for GatewayAuthority {
     fn authorize(
         &self,
         principal: &PrincipalId,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         access: SessionAccess,
     ) -> Result<(), SessionError> {
         self.current()?;
@@ -521,7 +517,7 @@ impl SessionAccessPolicy for GatewayAuthority {
     fn authorize_actor(
         &self,
         actor: &EventActor,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         access: SessionAccess,
     ) -> Result<(), SessionError> {
         self.current()?;
@@ -539,13 +535,9 @@ impl PermissionResolver for GatewayAuthority {
     }
     fn authorize_context(
         &self,
-        stream: &SessionId,
-        name: &str,
-    ) -> Result<serde_json::Value, SessionError> {
-        self.current()?;
-        self.base.tool_authority_evidence(stream, name)
-    }
-    fn authorize_context(&self, stream: &SessionId, branch: &BranchId) -> Result<(), SessionError> {
+        stream: &SessionStreamId,
+        branch: &BranchId,
+    ) -> Result<(), SessionError> {
         self.current()?;
         self.base.authorize_context(stream, branch)
     }
@@ -565,7 +557,7 @@ impl PermissionResolver for GatewayAuthority {
     fn child_authority(
         &self,
         target: &str,
-        stream: &SessionId,
+        stream: &SessionStreamId,
     ) -> Result<Arc<dyn EngineSessionAuthority>, SessionError> {
         self.current()?;
         Ok(Arc::new(Self {
@@ -590,7 +582,7 @@ impl EngineSessionAuthority for GatewayAuthority {
 }
 pub(crate) fn authority(
     state: &AppState,
-    stream: SessionId,
+    stream: SessionStreamId,
     alias: &str,
     subject: Option<&str>,
 ) -> anyhow::Result<Arc<dyn EngineSessionAuthority>> {
@@ -645,7 +637,12 @@ pub(crate) async fn open(
     let Some(source) = &state.native_sessions else {
         return Ok(None);
     };
-    let authority = authority(state, source.stream_id(family).await?, alias, subject)?;
+    let authority = authority(
+        state,
+        zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())?,
+        alias,
+        subject,
+    )?;
     Ok(Some(
         source
             .open(
@@ -776,7 +773,7 @@ impl SessionAccessPolicy for GatewayHistoryDiscovery {
                     .map_err(|error| SessionError::PermissionDenied(error.to_string()))?
                     .into(),
                 actor: actor.clone(),
-                stream: summary.head.session_id.clone(),
+                stream: summary.head.stream_id,
                 origin: zeroclaw_api::ingress::TurnOrigin::Interactive,
                 parent_alias: None,
             }),
@@ -785,13 +782,13 @@ impl SessionAccessPolicy for GatewayHistoryDiscovery {
             dashboard: self.dashboard.clone(),
             live: self.state.config.clone(),
         };
-        authority.authorize_actor(actor, &summary.head.session_id, SessionAccess::Read)
+        authority.authorize_actor(actor, &summary.head.stream_id, SessionAccess::Read)
     }
 
     fn authorize(
         &self,
         _: &PrincipalId,
-        _: &SessionId,
+        _: &SessionStreamId,
         _: SessionAccess,
     ) -> Result<(), SessionError> {
         Err(SessionError::PermissionDenied(
@@ -826,7 +823,11 @@ pub(crate) async fn list(
         )
         .await?;
     for summary in summaries {
-        let session_id = summary.head.session_id.to_string();
+        let session_id = summary
+            .session_id
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("logical session identity missing"))?
+            .to_string();
         if summary.closed || (running_only && !summary.running) {
             continue;
         }
@@ -888,7 +889,7 @@ pub(crate) mod tests {
             .authenticate_and_hash("fixture-bearer")
             .expect("authenticate");
         let stream = SessionStreamId::new();
-        let gateway = authority(&state, stream.clone(), "web", Some(&subject)).expect("authority");
+        let gateway = authority(&state, stream, "web", Some(&subject)).expect("authority");
         let ingress = IngressAuthority {
             base: gateway.clone(),
             proof: IngressProof::Paired {
@@ -997,7 +998,7 @@ pub(crate) mod tests {
     // Only application family routing is reduced to one fixture family.
     pub(crate) struct Source {
         pub owner: Arc<SessionCoordinator>,
-        pub stream: SessionId,
+        pub stream: SessionStreamId,
         branch: BranchId,
         family: String,
         query_calls: std::sync::atomic::AtomicUsize,
@@ -1008,11 +1009,13 @@ pub(crate) mod tests {
                 zeroclaw_infra::session_events::open_event_store(directory, backend)
                     .expect("store"),
             ));
-            let stream = SessionId::parse(family.to_owned()).expect("canonical session id");
+            let stream =
+                SessionStreamId::from_key(family.to_owned()).expect("canonical session id");
             let branch = BranchId::new();
             let mut root = SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::SessionStarted {
+                    session_id: zeroclaw_api::session_events::SessionId::from(family),
                     owning_agent: "web".into(),
                     capture_mode: CaptureMode::Native,
                     owner_principal_id: None,
@@ -1029,7 +1032,7 @@ pub(crate) mod tests {
             )
             .expect("context");
             let mut projection = SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::ContextProjectionCreated {
                     source_ranges: vec![],
                     summary_ref: None,
@@ -1046,8 +1049,8 @@ pub(crate) mod tests {
             projection.branch_id = Some(branch.clone());
             owner
                 .append(AppendRequest {
-                    session_id: stream.clone(),
-                    expected_head: EventCursor::beginning(stream.clone()),
+                    stream_id: stream,
+                    expected_head: EventCursor::beginning(stream),
                     idempotency_key: "fixture-root".into(),
                     events: vec![root, projection],
                     payloads: vec![context],
@@ -1080,7 +1083,7 @@ pub(crate) mod tests {
                     PrincipalId::shared_operator(),
                     Arc::new(UnrestrictedFixture),
                 )
-                .summary(self.stream.clone())
+                .summary(self.stream)
                 .await?;
             policy.authorize_summary(&actor, &summary)?;
             Ok(vec![summary])
@@ -1090,7 +1093,7 @@ pub(crate) mod tests {
         }
         async fn describe(&self, family: String) -> anyhow::Result<Option<SessionDescriptor>> {
             Ok((family == self.family).then(|| SessionDescriptor {
-                stream: self.stream.clone(),
+                stream: self.stream,
                 owning_agent: "web".into(),
                 owner: Some(PrincipalId::shared_operator().0),
             }))
@@ -1110,7 +1113,7 @@ pub(crate) mod tests {
             );
             Ok(Arc::new(EngineSession::new(
                 self.owner.clone(),
-                self.stream.clone(),
+                self.stream,
                 self.branch.clone(),
                 principal,
                 authority,
@@ -1131,7 +1134,7 @@ pub(crate) mod tests {
             );
             Ok(Arc::new(EngineSession::with_actor(
                 self.owner.clone(),
-                self.stream.clone(),
+                self.stream,
                 self.branch.clone(),
                 EventActor::System { component },
                 authority,
@@ -1150,7 +1153,7 @@ pub(crate) mod tests {
             }
             policy.authorize(&principal, &self.stream, SessionAccess::Read)?;
             Ok(Some(SessionReadHandle {
-                stream: self.stream.clone(),
+                stream: self.stream,
                 query: self.owner.query(principal, policy),
             }))
         }
@@ -1229,8 +1232,8 @@ pub(crate) mod tests {
                 .query(PrincipalId::shared_operator(), policy.clone());
             let page = query
                 .read_page(
-                    source.stream.clone(),
-                    EventCursor::beginning(source.stream.clone()),
+                    source.stream,
+                    EventCursor::beginning(source.stream),
                     None,
                     100,
                 )
@@ -1243,7 +1246,7 @@ pub(crate) mod tests {
                 .expect("message");
             let PayloadRead::Present(leaf) = query
                 .read_payload(
-                    source.stream.clone(),
+                    source.stream,
                     zeroclaw_kernel::session::query::PayloadSelector {
                         event_sequence: message.sequence,
                         reference_path: vec![0, 0],
@@ -1255,7 +1258,7 @@ pub(crate) mod tests {
                 panic!("present")
             };
             let intent = SessionEvent::typed(
-                source.stream.clone(),
+                source.stream,
                 EventData::PayloadErasureRequested {
                     targets: vec![StoredPayloadRef::from(&leaf)],
                     reason_category: "operator_requested".into(),
@@ -1271,7 +1274,7 @@ pub(crate) mod tests {
                     PrincipalId::shared_operator(),
                     policy,
                     AppendRequest {
-                        session_id: source.stream.clone(),
+                        stream_id: source.stream,
                         expected_head: page.through,
                         idempotency_key: "erase-gateway-message".into(),
                         events: vec![intent],
@@ -1340,8 +1343,8 @@ pub(crate) mod tests {
             );
             let page = query
                 .read_page(
-                    source.stream.clone(),
-                    EventCursor::beginning(source.stream.clone()),
+                    source.stream,
+                    EventCursor::beginning(source.stream),
                     None,
                     256,
                 )
@@ -1469,19 +1472,13 @@ pub(crate) mod tests {
                 );
                 assert_eq!(
                     query
-                        .messages(source.stream.clone())
+                        .messages(source.stream)
                         .await
                         .expect("retained history")
                         .len(),
                     3
                 );
-                assert!(
-                    query
-                        .summary(source.stream.clone())
-                        .await
-                        .expect("summary")
-                        .closed
-                );
+                assert!(query.summary(source.stream).await.expect("summary").closed);
             }
         }
     }
@@ -1532,8 +1529,8 @@ pub(crate) mod tests {
             );
             let head = query
                 .read_page(
-                    source.stream.clone(),
-                    EventCursor::beginning(source.stream.clone()),
+                    source.stream,
+                    EventCursor::beginning(source.stream),
                     None,
                     256,
                 )
@@ -1547,7 +1544,7 @@ pub(crate) mod tests {
             ));
             assert!(
                 query
-                    .read_page(source.stream.clone(), head.clone(), None, 256)
+                    .read_page(source.stream, head, None, 256)
                     .await
                     .expect("dropped body")
                     .events
@@ -1574,7 +1571,7 @@ pub(crate) mod tests {
                     PrincipalId::shared_operator(),
                     Arc::new(UnrestrictedFixture),
                 )
-                .read_page(source.stream.clone(), head, None, 256)
+                .read_page(source.stream, head, None, 256)
                 .await
                 .expect("events");
             assert_eq!(page.events.len(), 2);
@@ -1587,7 +1584,7 @@ pub(crate) mod tests {
         fn authorize(
             &self,
             _principal: &PrincipalId,
-            _stream: &SessionId,
+            _stream: &SessionStreamId,
             _access: SessionAccess,
         ) -> Result<(), SessionError> {
             Ok(())

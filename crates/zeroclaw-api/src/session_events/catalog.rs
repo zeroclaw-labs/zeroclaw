@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
 pub struct Session {
+    /// Logical conversation membership. Derived streams inherit this from
+    /// their immutable parent invocation when the catalog resolves them.
+    pub session_id: Option<SessionId>,
     /// Derived sessions resolve their agent attribution from the committed
     /// parent request until a local attribution event exists.
     pub owning_agent: Option<String>,
@@ -26,6 +29,7 @@ pub struct Session {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionIndexRecord {
     pub session_id: SessionId,
+    pub stream_id: SessionStreamId,
     /// `None` is retained for legacy and unscoped sessions.
     pub owner_principal_id: Option<crate::principal::PrincipalId>,
     pub creation_source: Option<String>,
@@ -42,7 +46,7 @@ pub struct SessionIndexRecord {
     pub model: Option<String>,
     pub category: Option<String>,
     pub project: Option<String>,
-    pub parent_session_id: Option<SessionId>,
+    pub parent_stream_id: Option<SessionStreamId>,
     pub parent_agent: Option<String>,
     pub owning_agent: Option<String>,
     pub closed: bool,
@@ -54,8 +58,8 @@ pub struct SessionIndexRecord {
 }
 
 impl Session {
-    pub fn stream(&self) -> &SessionId {
-        &self.head.session_id
+    pub fn stream(&self) -> &SessionStreamId {
+        &self.head.stream_id
     }
     pub fn title(&self) -> Option<&str> {
         self.fields.get("title").and_then(Value::as_str)
@@ -95,7 +99,7 @@ impl std::ops::Deref for SessionDetail {
 /// Storage-independent reduction of a contiguous event prefix. Only the last
 /// effective value of each metadata field is resolved, avoiding repeated plan/body reads.
 pub struct SessionReducer {
-    stream: SessionId,
+    stream: SessionStreamId,
     record: Option<SessionDetail>,
     metadata: BTreeMap<String, (u64, StoredPayloadRef, bool)>,
     importing: bool,
@@ -108,9 +112,9 @@ pub struct SessionReducer {
 }
 
 impl SessionReducer {
-    pub fn new(stream: SessionId, include_context: bool) -> Self {
+    pub fn new(stream: SessionStreamId, include_context: bool) -> Self {
         Self {
-            history: projection::HistoryProjection::empty(stream.clone()),
+            history: projection::HistoryProjection::empty(stream),
             imported_messages: 0,
             stream,
             record: None,
@@ -130,7 +134,7 @@ impl SessionReducer {
         event: &SessionEvent,
         seed_count: Option<usize>,
     ) -> Result<(), ReadError> {
-        if event.session_id != self.stream || self.sequence.checked_add(1) != Some(event.sequence) {
+        if event.stream_id != self.stream || self.sequence.checked_add(1) != Some(event.sequence) {
             return Err(ReadError::Gap(
                 "session projection received noncontiguous events".into(),
             ));
@@ -164,6 +168,10 @@ impl SessionReducer {
             };
             self.record = Some(SessionDetail {
                 session: Session {
+                    session_id: match &event.body.data {
+                        EventData::SessionStarted { session_id, .. } => Some(session_id.clone()),
+                        _ => None,
+                    },
                     owning_agent: owning_agent.map(str::to_owned),
                     owner_principal_id,
                     fields,
@@ -171,7 +179,7 @@ impl SessionReducer {
                     deleted: false,
                     created_at: event.committed_at,
                     last_activity: event.committed_at,
-                    head: EventCursor::beginning(self.stream.clone()),
+                    head: EventCursor::beginning(self.stream),
                     message_count: 0,
                     running: false,
                 },
@@ -265,7 +273,7 @@ impl SessionReducer {
         if include {
             return self.apply(event, seed_count);
         }
-        if event.session_id != self.stream || self.sequence.checked_add(1) != Some(event.sequence) {
+        if event.stream_id != self.stream || self.sequence.checked_add(1) != Some(event.sequence) {
             return Err(ReadError::Gap(
                 "session projection received noncontiguous event".into(),
             ));
@@ -403,19 +411,19 @@ impl SessionReducer {
 mod tests {
     use super::*;
 
-    fn event(stream: &SessionId, sequence: u64, data: EventData) -> SessionEvent {
-        let mut event =
-            SessionEvent::typed(stream.clone(), data, EventActor::default()).expect("event");
+    fn event(stream: &SessionStreamId, sequence: u64, data: EventData) -> SessionEvent {
+        let mut event = SessionEvent::typed(*stream, data, EventActor::default()).expect("event");
         event.sequence = sequence;
         event.committed_at = sequence as i64 * 100;
         event
     }
 
-    fn root(stream: &SessionId, legacy: bool) -> SessionEvent {
+    fn root(stream: &SessionStreamId, legacy: bool) -> SessionEvent {
         event(
             stream,
             1,
             EventData::SessionStarted {
+                session_id: SessionId::from(stream.to_string()),
                 owning_agent: "agent".into(),
                 owner_principal_id: None,
                 capture_mode: if legacy {
@@ -429,7 +437,7 @@ mod tests {
 
     #[test]
     fn durable_owner_is_independent_of_event_actor() {
-        let session = SessionId::new();
+        let session = SessionStreamId::new();
         let mut root = root(&session, false);
         root.actor = EventActor::Principal {
             principal_id: "administrator".into(),
@@ -451,7 +459,7 @@ mod tests {
     }
 
     fn metadata(
-        stream: &SessionId,
+        stream: &SessionStreamId,
         sequence: u64,
         field: &str,
         value: Value,
@@ -487,7 +495,7 @@ mod tests {
     fn ingress_attribution_preserves_order_and_ignores_late_legacy_metadata() {
         for explicit_override in [false, true] {
             let stream = SessionStreamId::new();
-            let mut reducer = SessionReducer::new(stream.clone(), false);
+            let mut reducer = SessionReducer::new(stream, false);
             reducer.apply(&root(&stream, false), None).expect("root");
             let (old, old_value) = metadata(&stream, 2, "channel_id", serde_json::json!("old"));
             reducer.apply(&old, None).expect("old metadata");
@@ -544,9 +552,9 @@ mod tests {
 
     #[test]
     fn summary_and_detail_share_metadata_and_resolve_only_latest_fields() {
-        let stream = SessionId::new();
-        let mut summary = SessionReducer::new(stream.clone(), false);
-        let mut detail = SessionReducer::new(stream.clone(), true);
+        let stream = SessionStreamId::new();
+        let mut summary = SessionReducer::new(stream, false);
+        let mut detail = SessionReducer::new(stream, true);
         let payload =
             PayloadRecord::json("session.context/v1", &serde_json::json!({})).expect("context");
         let events = vec![
@@ -584,8 +592,8 @@ mod tests {
 
     #[test]
     fn imported_metadata_fills_missing_fields_without_replacing_native_values() {
-        let stream = SessionId::new();
-        let mut reducer = SessionReducer::new(stream.clone(), false);
+        let stream = SessionStreamId::new();
+        let mut reducer = SessionReducer::new(stream, false);
         reducer.apply(&root(&stream, false), None).expect("root");
         let mut values = BTreeMap::new();
         for (sequence, field, value, imported) in [
@@ -628,7 +636,7 @@ mod tests {
 
     #[test]
     fn summary_matches_paged_history_for_content_and_supersession() {
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         let payload =
             PayloadRecord::json("session.content/v1", &serde_json::json!({})).expect("content");
         let content = event(
@@ -653,15 +661,15 @@ mod tests {
                 },
             ),
         ];
-        let mut history = projection::HistoryProjection::empty(stream.clone());
+        let mut history = projection::HistoryProjection::empty(stream);
         for (index, item) in events.iter().enumerate() {
-            let after = history.source_cursor.clone();
+            let after = history.source_cursor;
             history
                 .apply_page(&EventPage {
-                    session_id: stream.clone(),
+                    stream_id: stream,
                     after,
                     through: EventCursor {
-                        session_id: stream.clone(),
+                        stream_id: stream,
                         sequence: item.sequence,
                     },
                     events: vec![item.clone()],
@@ -672,7 +680,7 @@ mod tests {
             if history.source_cursor.sequence == 2 {
                 assert_eq!(history.content.len(), 1);
             }
-            let mut reducer = SessionReducer::new(stream.clone(), false);
+            let mut reducer = SessionReducer::new(stream, false);
             for item in &events[..=index] {
                 reducer.apply(item, None).expect("reduce");
             }
@@ -684,8 +692,8 @@ mod tests {
 
     #[test]
     fn derived_session_does_not_invent_an_owner() {
-        let stream = SessionId::new();
-        let mut reducer = SessionReducer::new(stream.clone(), false);
+        let stream = SessionStreamId::new();
+        let mut reducer = SessionReducer::new(stream, false);
         reducer
             .apply(
                 &event(
@@ -706,8 +714,8 @@ mod tests {
 
     #[test]
     fn imported_timestamps_do_not_override_later_native_activity() {
-        let stream = SessionId::new();
-        let mut reducer = SessionReducer::new(stream.clone(), true);
+        let stream = SessionStreamId::new();
+        let mut reducer = SessionReducer::new(stream, true);
         reducer.apply(&root(&stream, true), None).expect("root");
         let (created, _) = metadata(&stream, 2, "created_at", serde_json::json!(7));
         let (activity, _) = metadata(&stream, 3, "last_activity", serde_json::json!(9));
@@ -762,7 +770,7 @@ mod tests {
     fn ttl_observations_keep_family_open_and_do_not_undo_explicit_closure() {
         for explicit in [false, true] {
             let stream = SessionStreamId::new();
-            let mut reducer = SessionReducer::new(stream.clone(), false);
+            let mut reducer = SessionReducer::new(stream, false);
             reducer.apply(&root(&stream, false), None).expect("root");
             reducer
                 .apply(
@@ -799,8 +807,8 @@ mod tests {
 
     #[test]
     fn missing_root_and_noncontiguous_prefix_are_errors() {
-        let stream = SessionId::new();
-        let mut reducer = SessionReducer::new(stream.clone(), false);
+        let stream = SessionStreamId::new();
+        let mut reducer = SessionReducer::new(stream, false);
         assert!(matches!(
             reducer.apply(
                 &event(
@@ -814,7 +822,7 @@ mod tests {
             ),
             Err(ReadError::Corrupt(_))
         ));
-        let mut reducer = SessionReducer::new(stream.clone(), false);
+        let mut reducer = SessionReducer::new(stream, false);
         reducer.apply(&root(&stream, false), None).expect("root");
         assert!(matches!(
             reducer.apply(

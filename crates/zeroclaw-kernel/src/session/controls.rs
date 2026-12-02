@@ -28,7 +28,7 @@ impl EngineSession {
         let operation = operation.to_owned();
         let owner = self.owner.clone();
         let authority = self.authority.clone();
-        let stream = self.stream.clone();
+        let stream = self.stream;
         let branch = self.branch.clone();
         let actor = self.actor.clone();
         self.owner.blocking(move || {
@@ -38,7 +38,7 @@ impl EngineSession {
             authority.authorize_context(&stream,&branch)?;
             let key=format!("file-observation:{}:{operation}",file.file_id);
             if let Some(receipt)=owner.store.lookup_receipt(&stream,&key)? {
-                let page=owner.store.read_page(&stream,&EventCursor {session_id:stream.clone(),sequence:receipt.first.sequence-1},Some(&receipt.last),16)?;
+                let page=owner.store.read_page(&stream,&EventCursor {stream_id:stream,sequence:receipt.first.sequence-1},Some(&receipt.last),16)?;
                 let previous=page.events.iter().find_map(|event|match &event.body.data {
                     EventData::FileUsed {representation_ref,..}=>Some(representation_ref),_=>None
                 }).ok_or_else(||SessionError::StoreUnhealthy("file receipt missing rendition".into()))?;
@@ -55,7 +55,7 @@ impl EngineSession {
             }
             let mut events=Vec::new();
             let mut payloads=vec![file.representation.clone(),evidence.clone()];
-            let mut cursor=EventCursor::beginning(stream.clone());
+            let mut cursor=EventCursor::beginning(stream);
             let through=owner.store.head(&stream)?;
             let mut registered=false;
             loop {
@@ -65,15 +65,15 @@ impl EngineSession {
                 cursor.sequence=page.events.last().ok_or_else(||SessionError::StoreUnhealthy("file scan empty page".into()))?.sequence;
             }
             if !registered {
-                let mut event=SessionEvent::typed(stream.clone(),EventData::FileRegistered {file_id:file.file_id.clone(),registration_ref:StoredPayloadRef::from(&registration)},actor.clone()).map_err(AppendError::from)?;
+                let mut event=SessionEvent::typed(stream,EventData::FileRegistered {file_id:file.file_id.clone(),registration_ref:StoredPayloadRef::from(&registration)},actor.clone()).map_err(AppendError::from)?;
                 event.branch_id=Some(branch.clone());
                 events.push(event);
                 payloads.extend([registration,metadata]);
             }
-            let mut used=SessionEvent::typed(stream.clone(),EventData::FileUsed {file_id:file.file_id,operation,representation_ref:StoredPayloadRef::from(&file.representation),policy_evidence_ref:StoredPayloadRef::from(&evidence)},actor).map_err(AppendError::from)?;
+            let mut used=SessionEvent::typed(stream,EventData::FileUsed {file_id:file.file_id,operation,representation_ref:StoredPayloadRef::from(&file.representation),policy_evidence_ref:StoredPayloadRef::from(&evidence)},actor).map_err(AppendError::from)?;
             used.branch_id=Some(branch);
             events.push(used);
-            owner.store.append_batch(AppendRequest {session_id:stream.clone(),expected_head:through,idempotency_key:key,events,payloads,erasure_reference_commitment:None})?;
+            owner.store.append_batch(AppendRequest {stream_id:stream,expected_head:through,idempotency_key:key,events,payloads,erasure_reference_commitment:None})?;
             let _=owner.wakeups.send(stream);
             Ok(())
         }).await?;
@@ -96,7 +96,7 @@ impl EngineSession {
             serde_json::json!({"command":"elicitation_request", "request_id":request_id}),
         )?;
         let mut event = SessionEvent::typed(
-            self.stream.clone(),
+            self.stream,
             EventData::ElicitationRequested {
                 request_id: request_id.into(),
                 prompt_ref: StoredPayloadRef::from(&prompt),
@@ -122,7 +122,7 @@ impl EngineSession {
             serde_json::json!({"command":"elicitation_resolution", "request_id":request_id}),
         )?;
         let mut event = SessionEvent::typed(
-            self.stream.clone(),
+            self.stream,
             EventData::ElicitationResolved {
                 request_id: request_id.into(),
                 resolution_ref: StoredPayloadRef::from(&payload),
@@ -142,7 +142,7 @@ impl EngineSession {
         let (control, payloads) =
             self.control_input(serde_json::json!({"command":"close", "reason_key":reason_key}))?;
         let mut closed = SessionEvent::typed(
-            self.stream.clone(),
+            self.stream,
             EventData::SessionClosed {
                 reason_key: reason_key.into(),
             },
@@ -172,7 +172,7 @@ impl EngineSession {
         let evidence = PayloadRecord::json("session.evidence/v1", &evidence)?;
         let owner = self.owner.clone();
         let authority = self.authority.clone();
-        let stream = self.stream.clone();
+        let stream = self.stream;
         let branch = self.branch.clone();
         let actor = self.actor.clone();
         self.owner
@@ -187,7 +187,7 @@ impl EngineSession {
                 )?;
                 authority.authorize_context(&stream, &branch)?;
                 let mut event = SessionEvent::typed(
-                    stream.clone(),
+                    stream,
                     EventData::ApprovalReplyRejected {
                         request_id,
                         subject_reply_event_id: None,
@@ -200,7 +200,7 @@ impl EngineSession {
                 event.branch_id = Some(branch);
                 let key = format!("approval-reply-rejected:{}", event.event_id);
                 owner.store.append_batch(AppendRequest {
-                    session_id: stream.clone(),
+                    stream_id: stream,
                     expected_head: owner.store.head(&stream)?,
                     idempotency_key: key,
                     events: vec![event],
@@ -227,7 +227,7 @@ impl EngineSession {
         // Receipt is an implementation detail of the authenticated command;
         // current authorization has already been resolved by input_command.
         let owner = self.owner.clone();
-        let stream = self.stream.clone();
+        let stream = self.stream;
         let key = outcome_key.clone();
         let complete = self
             .owner
@@ -241,9 +241,9 @@ impl EngineSession {
         if let Some(receipt) = complete {
             let page = query
                 .read_page(
-                    self.stream.clone(),
+                    self.stream,
                     EventCursor {
-                        session_id: self.stream.clone(),
+                        stream_id: self.stream,
                         sequence: receipt.first.sequence - 1,
                     },
                     Some(receipt.last),
@@ -257,7 +257,7 @@ impl EngineSession {
                 .ok_or_else(|| anyhow::Error::msg("context_input_projection_missing"))?;
             let PayloadRead::Present(structure) = query
                 .read_payload(
-                    self.stream.clone(),
+                    self.stream,
                     super::query::PayloadSelector {
                         event_sequence: projection.sequence,
                         reference_path: vec![0],
@@ -270,7 +270,7 @@ impl EngineSession {
             let value: serde_json::Value = serde_json::from_slice(&structure.body)?;
             let owner = self.owner.clone();
             let projection_copy = projection.clone();
-            let stream = self.stream.clone();
+            let stream = self.stream;
             let messages = self
                 .owner
                 .blocking(move || {
@@ -309,7 +309,7 @@ impl EngineSession {
             ));
         let accepted = query
             .latest_event(
-                self.stream.clone(),
+                self.stream,
                 self.branch.clone(),
                 Some(command.turn_id.clone()),
                 EventKind::TurnAccepted,
@@ -337,7 +337,7 @@ impl EngineSession {
             },
         )?;
         let build = |data| -> Result<SessionEvent, ContractError> {
-            let mut event = SessionEvent::typed(self.stream.clone(), data, self.actor.clone())?;
+            let mut event = SessionEvent::typed(self.stream, data, self.actor.clone())?;
             event.branch_id = Some(self.branch.clone());
             event.turn_id = Some(command.turn_id.clone());
             event.causation_id = Some(accepted.event_id.clone());
@@ -396,7 +396,7 @@ impl EngineSession {
         let owner = self.owner.clone();
         let authority = self.authority.clone();
         let actor = self.actor.clone();
-        let stream = self.stream.clone();
+        let stream = self.stream;
         let prior_id = prior.event_id;
         let branch = self.branch.clone();
         self.owner
@@ -413,7 +413,7 @@ impl EngineSession {
                     ));
                 }
                 owner.store.append_batch(AppendRequest {
-                    session_id: stream.clone(),
+                    stream_id: stream,
                     expected_head: owner.store.head(&stream)?,
                     idempotency_key: outcome_key,
                     events,
@@ -444,11 +444,11 @@ impl EngineSession {
             &serde_json::json!({"source":"authenticated_session_command", "execution_binding_ref":StoredPayloadRef::from(&binding)}),
         )?;
         let mut event = SessionEvent::typed(
-            self.stream.clone(),
+            self.stream,
             EventData::ControlInputRecorded {
                 control_ref: StoredPayloadRef::from(&control),
-                expected_target_ref: TargetRef::Session {
-                    session_id: self.stream.clone(),
+                expected_target_ref: TargetRef::Stream {
+                    stream_id: self.stream,
                 },
                 ingress_ref: StoredPayloadRef::from(&ingress),
             },
@@ -465,7 +465,7 @@ impl EngineSession {
         let owner = self.owner.clone();
         let authority = self.authority.clone();
         let principal = self.actor.clone();
-        let stream = self.stream.clone();
+        let stream = self.stream;
         self.owner
             .blocking(move || {
                 let lock = owner.lock_for(&stream);
@@ -503,7 +503,7 @@ impl EngineSession {
                     }
                 }
                 owner.store.append_batch(AppendRequest {
-                    session_id: stream.clone(),
+                    stream_id: stream,
                     expected_head: owner.store.head(&stream)?,
                     idempotency_key: format!("session-control:{key}"),
                     events,
@@ -530,7 +530,7 @@ impl EngineSession {
             serde_json::json!({"command":"rename", "value_ref":StoredPayloadRef::from(&value)}),
         )?;
         let mut changed = SessionEvent::typed(
-            self.stream.clone(),
+            self.stream,
             EventData::SessionMetadataChanged {
                 field: "title".into(),
                 new_value_ref: StoredPayloadRef::from(&value),
@@ -563,7 +563,7 @@ impl EngineSession {
         };
         let value = PayloadRecord::json(codec, &value)?;
         let mut changed = SessionEvent::typed(
-            self.stream.clone(),
+            self.stream,
             EventData::SessionMetadataChanged {
                 field: field.into(),
                 new_value_ref: StoredPayloadRef::from(&value),
@@ -605,7 +605,7 @@ impl EngineSession {
         )?;
         let (control, mut payloads) = self.control_input(serde_json::json!({"command":"append_assistant", "content_ref":StoredPayloadRef::from(&content)}))?;
         let mut recorded = SessionEvent::typed(
-            self.stream.clone(),
+            self.stream,
             EventData::AssistantContentRecorded {
                 content_ref: StoredPayloadRef::from(&content),
                 provenance_refs: vec![],
@@ -625,7 +625,7 @@ impl EngineSession {
             &serde_json::json!({"reason_key":"operator_message_append", "algorithm_version":"session-command/v1", "budget":0}),
         )?;
         let mut started = SessionEvent::typed(
-            self.stream.clone(),
+            self.stream,
             EventData::ContextTransformStarted {
                 input_projection_event_id: input.event_id.clone(),
                 transform_spec_ref: StoredPayloadRef::from(&spec),
@@ -662,10 +662,10 @@ impl EngineSession {
             }),
         )?;
         let mut projection = SessionEvent::typed(
-            self.stream.clone(),
+            self.stream,
             EventData::ContextProjectionCreated {
                 source_ranges: vec![SourceRange {
-                    session_id: self.stream.clone(),
+                    stream_id: self.stream,
                     from_seq: input.sequence,
                     to_seq: input.sequence,
                     disposition: RangeDisposition::Included,
@@ -700,8 +700,8 @@ impl EngineSession {
         );
         let turn = turn.map(TurnId::parse).transpose()?;
         let target = turn.as_ref().map_or_else(
-            || TargetRef::Session {
-                session_id: self.stream.clone(),
+            || TargetRef::Stream {
+                stream_id: self.stream,
             },
             |turn| TargetRef::Turn {
                 turn_id: turn.clone(),
@@ -709,7 +709,7 @@ impl EngineSession {
         );
         let (control, payloads) = self.control_input(serde_json::json!({"command":"cancel", "target_turn_id":turn,"expected_incarnation":incarnation}))?;
         let mut requested = SessionEvent::typed(
-            self.stream.clone(),
+            self.stream,
             EventData::CancellationRequested {
                 target_ref: target,
                 expected_incarnation: incarnation.into(),

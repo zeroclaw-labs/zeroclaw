@@ -188,18 +188,25 @@ async fn discovery_recovers_crashed_root_and_child_tools_before_any_continuation
                 )
                 .await
                 .unwrap();
-            assert_eq!(summaries.len(), if child { 2 } else { 1 });
+            assert_eq!(summaries.len(), 1);
             assert!(summaries.iter().all(|summary| !summary.running));
             let catalog = SessionCatalog::open(directory.path(), &hub.stores)
                 .unwrap()
                 .unwrap();
             let mut unknown_tools = 0;
-            for summary in &summaries {
+            let streams = catalog.query().index_records().unwrap();
+            assert_eq!(streams.len(), if child { 2 } else { 1 });
+            assert!(
+                streams
+                    .iter()
+                    .all(|record| record.session_id.as_str() == "abandoned")
+            );
+            for record in &streams {
                 let page = catalog
                     .store()
                     .read_page(
-                        &summary.head.session_id,
-                        &EventCursor::beginning(summary.head.session_id.clone()),
+                        &record.stream_id,
+                        &EventCursor::beginning(record.stream_id),
                         None,
                         256,
                     )
@@ -317,8 +324,8 @@ async fn discovery_does_not_recover_an_execution_owned_by_another_host() {
         let page = catalog
             .store()
             .read_page(
-                &summaries[0].head.session_id,
-                &EventCursor::beginning(summaries[0].head.session_id.clone()),
+                &summaries[0].head.stream_id,
+                &EventCursor::beginning(summaries[0].head.stream_id),
                 None,
                 256,
             )
@@ -339,10 +346,10 @@ async fn index_listing_filters_authority_before_limit_and_preserves_source_metad
         fn authorize(
             &self,
             _: &PrincipalId,
-            id: &SessionId,
+            id: &SessionStreamId,
             _: SessionAccess,
         ) -> Result<(), SessionError> {
-            if id.as_str() == "visible" {
+            if *id == SessionStreamId::from("visible") {
                 Ok(())
             } else {
                 Err(SessionError::PermissionDenied("fixture_scope".into()))
@@ -382,7 +389,14 @@ async fn index_listing_filters_authority_before_limit_and_preserves_source_metad
             .await
             .unwrap();
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].head.session_id.as_str(), "visible");
+        assert_eq!(
+            found[0]
+                .session_id
+                .as_ref()
+                .expect("logical session")
+                .as_str(),
+            "visible"
+        );
         assert_eq!(found[0].creation_source(), Some("rpc"));
         assert!(
             hub.list(actor.clone(), authority.clone(), 0)
@@ -436,9 +450,13 @@ async fn temporary_copy_restores_shared_context_hides_children_and_disappears_on
                 .await
                 .expect("summary")
                 .head,
-            branch_id: BranchId::parse("branch-source").expect("branch"),
+            branch_id: BranchId::parse(format!(
+                "branch-{}",
+                SessionStreamId::from_key("source").expect("source stream")
+            ))
+            .expect("branch"),
         };
-        let id = SessionId::parse("temporary").expect("id");
+        let id = SessionStreamId::from_key("temporary").expect("id");
         {
             let catalog = SessionCatalog::open(directory.path(), &hub.stores)
                 .expect("catalog")
@@ -446,7 +464,7 @@ async fn temporary_copy_restores_shared_context_hides_children_and_disappears_on
             catalog
                 .commands()
                 .create_temporary(SessionCopy {
-                    session_id: &id,
+                    session_id: &SessionId::from("temporary"),
                     source: &source,
                     creation_source: "rpc",
                     owning_agent: "fixture",
@@ -455,7 +473,7 @@ async fn temporary_copy_restores_shared_context_hides_children_and_disappears_on
         }
         let port = hub
             .open(
-                id.to_string(),
+                "temporary".into(),
                 "rpc",
                 "fixture".into(),
                 PrincipalId::shared_operator(),
@@ -507,7 +525,14 @@ async fn temporary_copy_restores_shared_context_hides_children_and_disappears_on
                                 .list(20)
                                 .await?;
                         assert_eq!(visible.len(), 1);
-                        assert_eq!(visible[0].head.session_id.as_str(), "source");
+                        assert_eq!(
+                            visible[0]
+                                .session_id
+                                .as_ref()
+                                .expect("logical session")
+                                .as_str(),
+                            "source"
+                        );
                         Ok("temporary child result".into())
                     }))
                     .await?;
@@ -524,13 +549,20 @@ async fn temporary_copy_restores_shared_context_hides_children_and_disappears_on
             .await
             .expect("visible history sessions");
         assert_eq!(visible.len(), 1);
-        assert_eq!(visible[0].head.session_id.as_str(), "source");
+        assert_eq!(
+            visible[0]
+                .session_id
+                .as_ref()
+                .expect("logical session")
+                .as_str(),
+            "source"
+        );
         let catalog = SessionCatalog::open(directory.path(), &hub.stores)
             .expect("catalog")
             .expect("native");
         let events = catalog
             .store()
-            .read_page(&id, &EventCursor::beginning(id.clone()), None, 256)
+            .read_page(&id, &EventCursor::beginning(id), None, 256)
             .expect("history")
             .events;
         let child = events
@@ -539,7 +571,7 @@ async fn temporary_copy_restores_shared_context_hides_children_and_disappears_on
                 EventData::ChildInvocationCompleted {
                     child_terminal_cursor,
                     ..
-                } => Some(child_terminal_cursor.session_id.clone()),
+                } => Some(child_terminal_cursor.stream_id),
                 _ => None,
             })
             .expect("child");
@@ -691,7 +723,7 @@ async fn creation_source_is_preserved_on_reopen() {
             )
             .await
             .expect("create without protocol prefix");
-        let stream = SessionId::parse(key.to_owned()).expect("stream");
+        let stream = SessionStreamId::from_key(key.to_owned()).expect("stream");
         drop(port);
         drop(hub);
 
@@ -711,7 +743,7 @@ async fn creation_source_is_preserved_on_reopen() {
             .await
             .expect("reopen through another entrance");
         assert_eq!(
-            SessionId::parse(key.to_owned()).expect("same stream"),
+            SessionStreamId::from_key(key.to_owned()).expect("same stream"),
             stream
         );
         assert_eq!(
@@ -731,7 +763,7 @@ async fn creation_source_is_preserved_on_reopen() {
             .expect("native store");
         let records = catalog.query().index_records().expect("index");
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].session_id, stream);
+        assert_eq!(records[0].stream_id, stream);
         assert_eq!(records[0].creation_source.as_deref(), Some("cron"));
         let summaries = catalog
             .query()
@@ -741,12 +773,12 @@ async fn creation_source_is_preserved_on_reopen() {
         let store = catalog.store();
         let head = store.head(&stream).expect("head");
         let (event, payload) =
-            zeroclaw_infra::session_events::installation::creation_source(stream.clone(), "rpc")
+            zeroclaw_infra::session_events::installation::creation_source(stream, "rpc")
                 .expect("replacement source");
         assert!(matches!(
             store.append_batch(AppendRequest {
-                session_id: stream.clone(),
-                expected_head: head.clone(),
+                stream_id: stream,
+                expected_head: head,
                 idempotency_key: format!("replace-{}", event.event_id),
                 events: vec![event],
                 payloads: vec![payload],
@@ -1017,11 +1049,7 @@ async fn upgrade_is_read_visible_and_retention_preserves_history_and_imported_ac
             .await
             .expect("query")
             .expect("imported family");
-        let summary = query
-            .query
-            .summary(query.stream.clone())
-            .await
-            .expect("summary");
+        let summary = query.query.summary(query.stream).await.expect("summary");
         assert_eq!(summary.created_at, original.created_at.timestamp_millis());
         assert_eq!(
             summary.last_activity,
@@ -1060,7 +1088,7 @@ async fn upgrade_is_read_visible_and_retention_preserves_history_and_imported_ac
         assert!(
             !query
                 .query
-                .summary(query.stream.clone())
+                .summary(query.stream)
                 .await
                 .expect("TTL keeps session open")
                 .closed
@@ -1211,7 +1239,7 @@ impl SessionAccessPolicy for Authority {
     fn authorize(
         &self,
         _: &PrincipalId,
-        _: &SessionId,
+        _: &SessionStreamId,
         _: SessionAccess,
     ) -> Result<(), SessionError> {
         if self.0.load(Ordering::SeqCst) {
@@ -1225,7 +1253,7 @@ impl PermissionResolver for Authority {
     fn child_authority(
         &self,
         _: &str,
-        _: &SessionId,
+        _: &SessionStreamId,
     ) -> Result<Arc<dyn EngineSessionAuthority>, SessionError> {
         Ok(Arc::new(Authority(AtomicBool::new(
             self.0.load(Ordering::SeqCst),
@@ -1235,11 +1263,15 @@ impl PermissionResolver for Authority {
         SessionAccessPolicy::authorize(
             self,
             &PrincipalId::shared_operator(),
-            &intent.session_id,
+            &intent.stream_id,
             SessionAccess::Write,
         )
     }
-    fn authorize_context(&self, stream: &SessionId, _: &BranchId) -> Result<(), SessionError> {
+    fn authorize_context(
+        &self,
+        stream: &SessionStreamId,
+        _: &BranchId,
+    ) -> Result<(), SessionError> {
         SessionAccessPolicy::authorize(
             self,
             &PrincipalId::shared_operator(),
@@ -1317,11 +1349,12 @@ async fn drained_family_migration_preserves_derived_streams_and_receipts_in_both
         .expect("turn");
         drop(port);
         drop(hub);
-        let stream = zeroclaw_api::session_events::SessionId::parse(("child-fixture").to_owned())
-            .expect("root");
+        let stream =
+            zeroclaw_api::session_events::SessionStreamId::from_key(("child-fixture").to_owned())
+                .expect("root");
         let source = ScopedEventStore::open(directory.path(), "child-fixture").expect("source");
         let parent = source
-            .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+            .read_page(&stream, &EventCursor::beginning(stream), None, 256)
             .expect("parent");
         let terminal = parent
             .events
@@ -1330,14 +1363,14 @@ async fn drained_family_migration_preserves_derived_streams_and_receipts_in_both
                 EventData::ChildInvocationCompleted {
                     child_terminal_cursor,
                     ..
-                } => Some(child_terminal_cursor.clone()),
+                } => Some(*child_terminal_cursor),
                 _ => None,
             })
             .expect("child terminal");
         let child = source
             .read_page(
-                &terminal.session_id,
-                &EventCursor::beginning(terminal.session_id.clone()),
+                &terminal.stream_id,
+                &EventCursor::beginning(terminal.stream_id),
                 None,
                 256,
             )
@@ -1348,7 +1381,7 @@ async fn drained_family_migration_preserves_derived_streams_and_receipts_in_both
         let child_start = child.events.first().expect("derived start");
         let hub = NativeSessionHub::new(live.handle());
         let descriptor = hub
-            .describe(terminal.session_id.to_string())
+            .describe(terminal.stream_id.to_string())
             .await
             .expect("describe derived session")
             .expect("child descriptor");
@@ -1358,7 +1391,7 @@ async fn drained_family_migration_preserves_derived_streams_and_receipts_in_both
             hub.sessions()
                 .await
                 .expect("session list")
-                .contains(&terminal.session_id.to_string())
+                .contains(&"child-fixture".to_owned())
         );
         drop(hub);
         assert_eq!(child_start.body.kind(), EventKind::DerivedSessionStarted);
@@ -1372,12 +1405,12 @@ async fn drained_family_migration_preserves_derived_streams_and_receipts_in_both
         migrate_installation(directory.path(), target).expect("migration");
         let migrated = ScopedEventStore::open(directory.path(), "child-fixture").expect("target");
         let after = migrated
-            .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+            .read_page(&stream, &EventCursor::beginning(stream), None, 256)
             .expect("parent after");
         let child_after = migrated
             .read_page(
-                &terminal.session_id,
-                &EventCursor::beginning(terminal.session_id.clone()),
+                &terminal.stream_id,
+                &EventCursor::beginning(terminal.stream_id),
                 None,
                 256,
             )
@@ -1477,10 +1510,10 @@ async fn family_startup_resumes_root_and_derived_erasure_without_reexecuting_wor
         drop(hub);
         let store: Arc<dyn SessionEventStore> =
             Arc::new(ScopedEventStore::open(directory.path(), family).expect("family store"));
-        let root = zeroclaw_api::session_events::SessionId::parse((family).to_owned())
+        let root = zeroclaw_api::session_events::SessionStreamId::from_key((family).to_owned())
             .expect("root stream");
         let before = store
-            .read_page(&root, &EventCursor::beginning(root.clone()), None, 256)
+            .read_page(&root, &EventCursor::beginning(root), None, 256)
             .expect("parent history");
         let child = before
             .events
@@ -1489,13 +1522,13 @@ async fn family_startup_resumes_root_and_derived_erasure_without_reexecuting_wor
                 EventData::ChildInvocationCompleted {
                     child_terminal_cursor,
                     ..
-                } => Some(child_terminal_cursor.session_id.clone()),
+                } => Some(child_terminal_cursor.stream_id),
                 _ => None,
             })
             .expect("derived stream");
         let owner = SessionCoordinator::new(store.clone());
         let mut pending = Vec::new();
-        for stream in [root.clone(), child] {
+        for stream in [root, child] {
             let text = PayloadRecord::new(
                 PayloadId::new(),
                 "session.text/v1".into(),
@@ -1504,7 +1537,7 @@ async fn family_startup_resumes_root_and_derived_erasure_without_reexecuting_wor
             .expect("text");
             let target = StoredPayloadRef::from(&text);
             let metadata = SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::SessionMetadataChanged {
                     field: "title".into(),
                     new_value_ref: target.clone(),
@@ -1515,7 +1548,7 @@ async fn family_startup_resumes_root_and_derived_erasure_without_reexecuting_wor
             let metadata_id = metadata.event_id.clone();
             owner
                 .append(AppendRequest {
-                    session_id: stream.clone(),
+                    stream_id: stream,
                     expected_head: store.head(&stream).expect("head"),
                     idempotency_key: format!("erasure-fixture-metadata:{stream}"),
                     events: vec![metadata],
@@ -1527,7 +1560,7 @@ async fn family_startup_resumes_root_and_derived_erasure_without_reexecuting_wor
                 .erasure_scope(std::slice::from_ref(&target))
                 .expect("authorized fixture scope");
             let intent = SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::PayloadErasureRequested {
                     targets: vec![target.clone()],
                     reason_category: "operator_requested".into(),
@@ -1539,7 +1572,7 @@ async fn family_startup_resumes_root_and_derived_erasure_without_reexecuting_wor
             .expect("intent");
             owner
                 .append(AppendRequest {
-                    session_id: stream.clone(),
+                    stream_id: stream,
                     expected_head: store.head(&stream).expect("head"),
                     idempotency_key: format!("erasure-fixture-intent:{stream}"),
                     events: vec![intent],
@@ -1548,7 +1581,7 @@ async fn family_startup_resumes_root_and_derived_erasure_without_reexecuting_wor
                 })
                 .expect("durable intent before process loss");
             pending.push((
-                stream.clone(),
+                stream,
                 metadata_id,
                 target,
                 store.head(&stream).expect("pending head"),
@@ -1625,7 +1658,7 @@ async fn family_startup_resumes_root_and_derived_erasure_without_reexecuting_wor
             }
         }
         let after = store
-            .read_page(&root, &EventCursor::beginning(root.clone()), None, 256)
+            .read_page(&root, &EventCursor::beginning(root), None, 256)
             .expect("after cleanup");
         assert_eq!(
             before
@@ -1728,7 +1761,7 @@ async fn host_seed_preserves_canonical_context_and_stable_public_ids_without_rea
             .expect("family");
         let first = native
             .query
-            .messages(native.stream.clone())
+            .messages(native.stream)
             .await
             .expect("messages");
         assert_eq!(
@@ -1740,21 +1773,21 @@ async fn host_seed_preserves_canonical_context_and_stable_public_ids_without_rea
         );
         let last = native
             .query
-            .message_page(native.stream.clone(), None, 1)
+            .message_page(native.stream, None, 1)
             .await
             .expect("page");
         assert_eq!(last.messages[0].message_id, first[1].message_id);
         let prior = native
             .query
-            .message_page(native.stream.clone(), last.next_cursor, 1)
+            .message_page(native.stream, last.next_cursor, 1)
             .await
             .expect("prior");
         assert_eq!(prior.messages[0].message_id, first[0].message_id);
         let page = native
             .query
             .read_page(
-                native.stream.clone(),
-                EventCursor::beginning(native.stream.clone()),
+                native.stream,
+                EventCursor::beginning(native.stream),
                 None,
                 20,
             )
@@ -1769,7 +1802,7 @@ async fn host_seed_preserves_canonical_context_and_stable_public_ids_without_rea
             native
                 .query
                 .read_payload(
-                    native.stream.clone(),
+                    native.stream,
                     PayloadSelector {
                         event_sequence: context.sequence,
                         reference_path: vec![0, 0]
@@ -1789,7 +1822,7 @@ async fn host_seed_preserves_canonical_context_and_stable_public_ids_without_rea
             .expect("family");
         let second = native
             .query
-            .messages(native.stream.clone())
+            .messages(native.stream)
             .await
             .expect("cold messages");
         assert_eq!(
@@ -1813,8 +1846,8 @@ async fn host_seed_preserves_canonical_context_and_stable_public_ids_without_rea
         let events = native
             .query
             .read_page(
-                native.stream.clone(),
-                EventCursor::beginning(native.stream.clone()),
+                native.stream,
+                EventCursor::beginning(native.stream),
                 None,
                 100,
             )
@@ -1836,7 +1869,7 @@ async fn host_seed_preserves_canonical_context_and_stable_public_ids_without_rea
         let target: StoredPayloadRef =
             serde_json::from_value(value["messages_ref"].clone()).expect("ref");
         let intent = SessionEvent::typed(
-            native.stream.clone(),
+            native.stream,
             EventData::PayloadErasureRequested {
                 targets: vec![target],
                 reason_category: "operator_requested".into(),
@@ -1851,7 +1884,7 @@ async fn host_seed_preserves_canonical_context_and_stable_public_ids_without_rea
                 PrincipalId::shared_operator(),
                 authority.clone(),
                 AppendRequest {
-                    session_id: native.stream.clone(),
+                    stream_id: native.stream,
                     expected_head: store.head(&native.stream).expect("head"),
                     idempotency_key: "erase-host-seed".into(),
                     events: vec![intent],
@@ -1885,7 +1918,7 @@ async fn host_seed_preserves_canonical_context_and_stable_public_ids_without_rea
         drop(catalog);
         let erased = native
             .query
-            .messages(native.stream.clone())
+            .messages(native.stream)
             .await
             .expect("erased seed history");
         assert_eq!(erased.len(), 2);
@@ -1900,7 +1933,7 @@ async fn host_seed_preserves_canonical_context_and_stable_public_ids_without_rea
         }
         let old_page = native
             .query
-            .message_page(native.stream.clone(), prior.next_cursor, 1)
+            .message_page(native.stream, prior.next_cursor, 1)
             .await
             .expect("erased seed page");
         assert!(old_page.messages[0].text.is_empty());

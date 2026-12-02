@@ -182,7 +182,7 @@ async fn audit(backend: &str, adapter: &str, field: &str, reasoning: &str) {
             .expect("unknown content reference");
         let read = query
             .read_payload(
-                h.stream.clone(),
+                h.stream,
                 PayloadSelector {
                     event_sequence: completed.sequence,
                     reference_path: vec![response_index, index],

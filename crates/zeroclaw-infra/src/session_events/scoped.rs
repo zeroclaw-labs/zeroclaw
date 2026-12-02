@@ -44,9 +44,9 @@ impl EventStorePool {
         // A session ID selects one deterministic event stream. The source
         // marker is metadata on the root event; it is never consulted for
         // routing or enumeration.
-        let root_stream = super::upgrade::session_id(family)
+        let stream_id = SessionStreamId::from_key(family.to_owned())
             .map_err(|error| AppendError::InvalidReference(error.to_string()))?;
-        let head = store.head(&session_id).map_err(super::upgrade::storage)?;
+        let head = store.head(&stream_id).map_err(super::upgrade::storage)?;
         if head.sequence == 0 {
             return Err(AppendError::InvalidReference(
                 "native session missing".into(),
@@ -54,7 +54,7 @@ impl EventStorePool {
         }
         Ok(ScopedEventStore {
             directory,
-            session_id,
+            stream_id,
             backend,
             generation,
             store,
@@ -88,7 +88,7 @@ impl EventStorePool {
 
 pub struct ScopedEventStore {
     directory: PathBuf,
-    session_id: SessionId,
+    stream_id: SessionStreamId,
     backend: NativeBackend,
     generation: u64,
     store: Arc<dyn SessionEventStore>,
@@ -96,8 +96,8 @@ pub struct ScopedEventStore {
     execution_lease: Option<Arc<super::ownership::SessionExecutionLease>>,
 }
 impl ScopedEventStore {
-    pub fn session_id(&self) -> &SessionId {
-        &self.session_id
+    pub fn stream_id(&self) -> &SessionStreamId {
+        &self.stream_id
     }
     pub fn open(data_dir: &Path, family: &str) -> Result<Self, AppendError> {
         EventStorePool::default().open_session(data_dir, family, None)
@@ -140,11 +140,11 @@ impl ScopedEventStore {
         )?));
         Ok(store)
     }
-    fn root(&self, guard: &InstallationGuard) -> Result<SessionId, AppendError> {
+    fn root(&self, guard: &InstallationGuard) -> Result<SessionStreamId, AppendError> {
         if self.execution_lease.as_ref().is_some_and(|lease| {
             !lease.matches(
                 self.directory.parent().unwrap_or(&self.directory),
-                self.session_id.as_str(),
+                &self.stream_id.to_string(),
             )
         }) {
             return Err(AppendError::InvalidReference(
@@ -152,9 +152,10 @@ impl ScopedEventStore {
             ));
         }
         if let Some(lease) = &self.cli_state_lease
-            && lease
-                .binding()
-                .is_none_or(|binding| binding.session_id != self.session_id.as_str())
+            && lease.binding().is_none_or(|binding| {
+                SessionStreamId::from_key(binding.session_id.clone())
+                    .map_or(true, |stream| stream != self.stream_id)
+            })
         {
             return Err(AppendError::InvalidReference(
                 "CLI state ownership binding missing".into(),
@@ -166,21 +167,25 @@ impl ScopedEventStore {
                 "native writer generation changed".into(),
             ));
         }
-        Ok(self.session_id.clone())
+        Ok(self.stream_id)
     }
-    fn require_member(&self, root: &SessionId, request: &AppendRequest) -> Result<(), AppendError> {
-        let mut stream = request.session_id.clone();
+    fn require_member(
+        &self,
+        root: &SessionStreamId,
+        request: &AppendRequest,
+    ) -> Result<(), AppendError> {
+        let mut stream = request.stream_id;
         let mut seen = HashSet::new();
         for _ in 0..64 {
             if stream == *root {
                 return Ok(());
             }
-            if !seen.insert(stream.clone()) {
+            if !seen.insert(stream) {
                 return Err(AppendError::Corrupt("cyclic session source".into()));
             }
             let mut page = self
                 .store
-                .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 1)
+                .read_page(&stream, &EventCursor::beginning(stream), None, 1)
                 .map_err(|error| AppendError::Corrupt(error.to_string()))?;
             let origin = page
                 .events
@@ -190,7 +195,7 @@ impl ScopedEventStore {
                         .events
                         .iter()
                         .find(|event| {
-                            event.session_id == stream
+                            event.stream_id == stream
                                 && event.body.kind() == EventKind::DerivedSessionStarted
                         })
                         .cloned()
@@ -215,7 +220,7 @@ impl ScopedEventStore {
             if parent.body.kind() != EventKind::ChildInvocationRequested {
                 return Err(AppendError::InvalidReference("invalid child origin".into()));
             }
-            stream = parent.session_id;
+            stream = parent.stream_id;
         }
         Err(AppendError::InvalidReference(
             "session source depth exceeded".into(),
@@ -225,7 +230,7 @@ impl ScopedEventStore {
 impl SessionEventStore for ScopedEventStore {
     fn read_latest_event(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         branch: &zeroclaw_api::session_events::BranchId,
         turn: Option<&zeroclaw_api::session_events::TurnId>,
         kind: &EventKind,
@@ -251,7 +256,7 @@ impl SessionEventStore for ScopedEventStore {
             .events
             .iter()
             .any(|event| matches!(event.body.data, EventData::SessionClosed { .. }));
-        let session_id = request.session_id.clone();
+        let stream_id = request.stream_id;
         // Hold the same cross-process publication lock through the commit,
         // so freeze cannot race an already-open native handle.
         let receipt = self.store.append_batch(request)?;
@@ -262,7 +267,7 @@ impl SessionEventStore for ScopedEventStore {
                 })?,
                 self.backend,
                 self.store.as_ref(),
-                &session_id,
+                &stream_id,
             )?;
         }
         Ok(receipt)
@@ -272,19 +277,19 @@ impl SessionEventStore for ScopedEventStore {
     }
     fn read_page(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         after: &EventCursor,
         through: Option<&EventCursor>,
         events: usize,
     ) -> Result<EventPage, ReadError> {
         self.store.read_page(stream, after, through, events)
     }
-    fn head(&self, stream: &SessionId) -> Result<EventCursor, ReadError> {
+    fn head(&self, stream: &SessionStreamId) -> Result<EventCursor, ReadError> {
         self.store.head(stream)
     }
     fn lookup_receipt(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         key: &str,
     ) -> Result<Option<AppendReceipt>, ReadError> {
         self.store.lookup_receipt(stream, key)
@@ -295,7 +300,7 @@ impl SessionEventStore for ScopedEventStore {
     fn erasure_scope(
         &self,
         targets: &[zeroclaw_api::session_events::StoredPayloadRef],
-    ) -> Result<(Vec<SessionId>, Digest), AppendError> {
+    ) -> Result<(Vec<SessionStreamId>, Digest), AppendError> {
         self.store.erasure_scope(targets)
     }
 }

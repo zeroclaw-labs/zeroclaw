@@ -14,7 +14,7 @@ mod tests;
 
 struct ToolScope {
     owner: Arc<SessionCoordinator>,
-    stream: SessionId,
+    stream: SessionStreamId,
     branch: BranchId,
     turn: TurnId,
     resolver: Arc<dyn PermissionResolver>,
@@ -36,7 +36,7 @@ struct PreparedTool {
 impl SessionCoordinator {
     pub fn tool_capture(
         self: &Arc<Self>,
-        stream: SessionId,
+        stream: SessionStreamId,
         branch: BranchId,
         turn: TurnId,
         resolver: Arc<dyn PermissionResolver>,
@@ -53,7 +53,7 @@ impl SessionCoordinator {
 impl ToolScope {
     fn event(&self, invocation: &InvocationId, data: EventData) -> anyhow::Result<SessionEvent> {
         let mut event = SessionEvent::typed(
-            self.stream.clone(),
+            self.stream,
             data,
             EventActor::System {
                 component: "tool_execution".into(),
@@ -79,14 +79,14 @@ impl ToolScope {
         payloads: Vec<PayloadRecord>,
     ) -> anyhow::Result<AppendReceipt> {
         let receipt = self.owner.store.append_batch(AppendRequest {
-            session_id: self.stream.clone(),
+            stream_id: self.stream,
             expected_head: self.owner.store.head(&self.stream)?,
             idempotency_key: key,
             events,
             payloads,
             erasure_reference_commitment: None,
         })?;
-        let _ = self.owner.wakeups.send(self.stream.clone());
+        let _ = self.owner.wakeups.send(self.stream);
         Ok(receipt)
     }
     /// Associate the proposal with the current committed response. Arguments
@@ -158,7 +158,7 @@ impl ToolAdmissionPort for ToolScope {
     ) -> anyhow::Result<Arc<dyn PreparedToolPort>> {
         let scope = Arc::new(ToolScope {
             owner: Arc::clone(&self.owner),
-            stream: self.stream.clone(),
+            stream: self.stream,
             branch: self.branch.clone(),
             turn: self.turn.clone(),
             resolver: Arc::clone(&self.resolver),
@@ -456,7 +456,7 @@ impl PreparedToolPort for PreparedTool {
                         let page = scope.owner.store.read_page(
                             &scope.stream,
                             &EventCursor {
-                                session_id: scope.stream.clone(),
+                                stream_id: scope.stream,
                                 sequence: receipt.first.sequence - 1,
                             },
                             Some(&receipt.last),
@@ -484,7 +484,7 @@ impl PreparedToolPort for PreparedTool {
                     let key = format!("tool-start:{policy_id}");
                     scope.resolver.authorize_tool(
                         &EffectIntent {
-                            session_id: scope.stream.clone(),
+                            stream_id: scope.stream,
                             expected_head: head,
                             idempotency_key: key.clone(),
                             event: started.clone(),
@@ -520,7 +520,7 @@ impl PreparedToolPort for PreparedTool {
                     Ok(EffectObservationHandle {
                         started_event_id,
                         coordinator: Arc::clone(&scope.owner),
-                        session_id: scope.stream.clone(),
+                        stream_id: scope.stream,
                         branch_id: Some(scope.branch.clone()),
                         turn_id: Some(scope.turn.clone()),
                         invocation_id: invocation,
@@ -539,7 +539,7 @@ impl ToolObservationPort for EffectObservationHandle {
     }
     async fn has_outcome(&self) -> anyhow::Result<bool> {
         let owner = self.coordinator.clone();
-        let stream = self.session_id.clone();
+        let stream = self.stream_id;
         let invocation = self.invocation_id.clone();
         Ok(self
             .coordinator
@@ -565,7 +565,7 @@ impl ToolObservationPort for EffectObservationHandle {
         evidence: serde_json::Value,
     ) -> anyhow::Result<AppendReceipt> {
         let owner = self.coordinator.clone();
-        let stream = self.session_id.clone();
+        let stream = self.stream_id;
         let branch = self.branch_id.clone();
         let turn = self.turn_id.clone();
         let invocation = self.invocation_id.clone();
@@ -595,7 +595,7 @@ impl ToolObservationPort for EffectObservationHandle {
                     component: "tool_process_owner".into(),
                 };
                 let mut requested = SessionEvent::typed(
-                    stream.clone(),
+                    stream,
                     EventData::CancellationRequested {
                         target_ref: TargetRef::Invocation {
                             invocation_id: invocation.clone(),
@@ -611,7 +611,7 @@ impl ToolObservationPort for EffectObservationHandle {
                 requested.invocation_id = Some(invocation.clone());
                 requested.causation_id = Some(started);
                 let mut cancelled = SessionEvent::typed(
-                    stream.clone(),
+                    stream,
                     EventData::InvocationCancelled {
                         cancellation_event_id: requested.event_id.clone(),
                         verification_evidence_ref: StoredPayloadRef::from(&proof),
@@ -625,7 +625,7 @@ impl ToolObservationPort for EffectObservationHandle {
                 cancelled.invocation_id = Some(invocation.clone());
                 cancelled.causation_id = Some(requested.event_id.clone());
                 let receipt = owner.store.append_batch(AppendRequest {
-                    session_id: stream.clone(),
+                    stream_id: stream,
                     expected_head: owner.store.head(&stream)?,
                     idempotency_key: key,
                     events: vec![requested, cancelled],
@@ -652,7 +652,7 @@ impl ToolObservationPort for EffectObservationHandle {
             anyhow::bail!("tool_observation_kind_mismatch");
         }
         let mut event = SessionEvent::typed(
-            self.session_id.clone(),
+            self.stream_id,
             data,
             EventActor::System {
                 component: "tool_capture".into(),
@@ -662,7 +662,7 @@ impl ToolObservationPort for EffectObservationHandle {
         event.turn_id = self.turn_id.clone();
         event.invocation_id = Some(self.invocation_id.clone());
         let owner = Arc::clone(&self.coordinator);
-        let stream = self.session_id.clone();
+        let stream = self.stream_id;
         let invocation = self.invocation_id.clone();
         Ok(self
             .coordinator

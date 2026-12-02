@@ -1,10 +1,10 @@
 use super::*;
-use zeroclaw_api::session_events::{BranchId, CaptureMode, EventActor, SessionId};
+use zeroclaw_api::session_events::{BranchId, CaptureMode, EventActor, SessionStreamId};
 
 fn seed(
     dir: &Path,
     backend: NativeBackend,
-) -> (SessionId, AppendRequest, Arc<dyn SessionEventStore>) {
+) -> (SessionStreamId, AppendRequest, Arc<dyn SessionEventStore>) {
     let name = match backend {
         NativeBackend::Sqlite => "sqlite",
         NativeBackend::Jsonl => "jsonl",
@@ -12,11 +12,12 @@ fn seed(
     super::super::upgrade::upgrade_installation(dir, backend, |_| "fixture".into())
         .expect("format");
     let store = open_event_store(dir, name).expect("store");
-    let stream = super::super::upgrade::session_id("fixture").expect("stream");
+    let stream = super::super::upgrade::stream_id("fixture").expect("stream");
     let branch = BranchId::new();
     let mut event = SessionEvent::typed(
-        stream.clone(),
+        stream,
         EventData::SessionStarted {
+            session_id: zeroclaw_api::session_events::SessionId::from("fixture"),
             owning_agent: "fixture".into(),
             capture_mode: CaptureMode::Native,
             owner_principal_id: None,
@@ -28,8 +29,8 @@ fn seed(
     .expect("event");
     event.branch_id = Some(branch);
     let request = AppendRequest {
-        session_id: stream.clone(),
-        expected_head: EventCursor::beginning(stream.clone()),
+        stream_id: stream,
+        expected_head: EventCursor::beginning(stream),
         idempotency_key: "root".into(),
         events: vec![event],
         payloads: vec![],
@@ -49,7 +50,7 @@ fn native_roundtrip_preserves_raw_bytes_receipts_and_stale_writer_fence() {
         let (root, request, store) = seed(dir.path(), source);
         let old = scoped::ScopedEventStore::open(dir.path(), "fixture").expect("old handle");
         let before = store
-            .read_page(&root, &EventCursor::beginning(root.clone()), None, 100)
+            .read_page(&root, &EventCursor::beginning(root), None, 100)
             .expect("before");
         let receipt = store.lookup_receipt(&root, "root").expect("receipt");
         migrate_installation(dir.path(), target).expect("migrate");
@@ -59,7 +60,7 @@ fn native_roundtrip_preserves_raw_bytes_receipts_and_stale_writer_fence() {
         );
         let migrated = scoped::ScopedEventStore::open(dir.path(), "fixture").expect("target");
         let after = migrated
-            .read_page(&root, &EventCursor::beginning(root.clone()), None, 100)
+            .read_page(&root, &EventCursor::beginning(root), None, 100)
             .expect("after");
         assert_eq!(before.raw_events, after.raw_events);
         assert_eq!(
@@ -83,7 +84,7 @@ fn native_roundtrip_preserves_raw_bytes_receipts_and_stale_writer_fence() {
         assert_eq!(
             before.raw_events,
             reopened
-                .read_page(&root, &EventCursor::beginning(root.clone()), None, 100)
+                .read_page(&root, &EventCursor::beginning(root), None, 100)
                 .expect("roundtrip bytes")
                 .raw_events
         );
@@ -250,7 +251,7 @@ fn frozen_native_migration_rejects_a_changed_source_commitment() {
     )
     .expect("payload");
     let event = SessionEvent::typed(
-        root.clone(),
+        root,
         EventData::SessionMetadataChanged {
             field: "title".into(),
             new_value_ref: StoredPayloadRef::from(&payload),
@@ -260,7 +261,7 @@ fn frozen_native_migration_rejects_a_changed_source_commitment() {
     .expect("event");
     store
         .append_batch(AppendRequest {
-            session_id: root.clone(),
+            stream_id: root,
             expected_head: store.head(&root).expect("head"),
             idempotency_key: "damage".into(),
             events: vec![event],
@@ -287,7 +288,7 @@ fn migration_preserves_future_event_bytes_and_its_explicit_payload_references() 
     )
     .expect("payload");
     let mut event = SessionEvent::typed(
-        root.clone(),
+        root,
         EventData::SessionMetadataChanged {
             field: "title".into(),
             new_value_ref: StoredPayloadRef::from(&leaf),
@@ -299,7 +300,7 @@ fn migration_preserves_future_event_bytes_and_its_explicit_payload_references() 
         .events()
         .expect("source events")
         .iter()
-        .filter(|event| event.session_id == root)
+        .filter(|event| event.stream_id == root)
         .map(|event| event.sequence)
         .max()
         .unwrap_or(0)
@@ -316,7 +317,7 @@ fn migration_preserves_future_event_bytes_and_its_explicit_payload_references() 
         zeroclaw_api::session_events::EventKind::Unknown
     );
     image.batches.push(NativeBatch {
-        stream: root.clone(),
+        stream: root,
         key: "future".into(),
         commitment: Digest::from_bytes(&raw),
         raw: vec![raw.clone()],
@@ -332,7 +333,7 @@ fn migration_preserves_future_event_bytes_and_its_explicit_payload_references() 
     migrate_installation(dir.path(), NativeBackend::Jsonl).expect("migration");
     let store = scoped::ScopedEventStore::open(dir.path(), "fixture").expect("target");
     let page = store
-        .read_page(&root, &EventCursor::beginning(root.clone()), None, 10)
+        .read_page(&root, &EventCursor::beginning(root), None, 10)
         .expect("page");
     assert_eq!(page.raw_events.last(), Some(&raw));
     assert_eq!(
@@ -346,10 +347,11 @@ fn installation_migration_preserves_shared_nested_content() {
     for backend in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
         let dir = tempfile::TempDir::new().expect("dir");
         let (root, _, store) = seed(dir.path(), backend);
-        let other = SessionId::new();
+        let other = SessionStreamId::new();
         let mut start = SessionEvent::typed(
-            other.clone(),
+            other,
             EventData::SessionStarted {
+                session_id: zeroclaw_api::session_events::SessionId::from(other.to_string()),
                 owning_agent: "other".into(),
                 capture_mode: CaptureMode::Native,
                 owner_principal_id: None,
@@ -360,8 +362,8 @@ fn installation_migration_preserves_shared_nested_content() {
         start.branch_id = Some(BranchId::new());
         store
             .append_batch(AppendRequest {
-                session_id: other.clone(),
-                expected_head: EventCursor::beginning(other.clone()),
+                stream_id: other,
+                expected_head: EventCursor::beginning(other),
                 idempotency_key: "other-root".into(),
                 events: vec![start],
                 payloads: vec![],
@@ -381,7 +383,7 @@ fn installation_migration_preserves_shared_nested_content() {
             )
             .expect("structure");
             let event = SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::SessionMetadataChanged {
                     field: "description".into(),
                     new_value_ref: StoredPayloadRef::from(&evidence),
@@ -395,7 +397,7 @@ fn installation_migration_preserves_shared_nested_content() {
             }
             store
                 .append_batch(AppendRequest {
-                    session_id: stream.clone(),
+                    stream_id: stream,
                     expected_head: store.head(stream).expect("head"),
                     idempotency_key: "shared".into(),
                     events: vec![event],
@@ -419,7 +421,7 @@ fn installation_migration_preserves_shared_nested_content() {
 fn migration_commitment_streams_identical_canonical_bytes_without_cloning_payloads() {
     let dir = tempfile::TempDir::new().expect("directory");
     let store = SqliteEventStore::open(dir.path()).expect("store");
-    let root = SessionId::new();
+    let root = SessionStreamId::new();
     store
         .append_batch(super::super::tests::request(&root, "fixture", 0))
         .expect("root");
@@ -475,7 +477,7 @@ fn migration_refuses_target_extra_tail_and_conflicting_receipt() {
                 )
                 .expect("payload");
                 let event = SessionEvent::typed(
-                    root.clone(),
+                    root,
                     EventData::SessionMetadataChanged {
                         field: "title".into(),
                         new_value_ref: StoredPayloadRef::from(&title),
@@ -485,7 +487,7 @@ fn migration_refuses_target_extra_tail_and_conflicting_receipt() {
                 .expect("event");
                 target_store
                     .append_batch(AppendRequest {
-                        session_id: root.clone(),
+                        stream_id: root,
                         expected_head: target_store.head(&root).expect("head"),
                         idempotency_key: "target-only".into(),
                         events: vec![event],
@@ -528,7 +530,7 @@ fn migration_retains_erasure_skeleton_and_never_restores_deleted_bytes() {
         .expect("leaf");
         let reference = StoredPayloadRef::from(&leaf);
         let title = SessionEvent::typed(
-            root.clone(),
+            root,
             EventData::SessionMetadataChanged {
                 field: "title".into(),
                 new_value_ref: reference.clone(),
@@ -538,7 +540,7 @@ fn migration_retains_erasure_skeleton_and_never_restores_deleted_bytes() {
         .expect("event");
         store
             .append_batch(AppendRequest {
-                session_id: root.clone(),
+                stream_id: root,
                 expected_head: store.head(&root).expect("head"),
                 idempotency_key: "title".into(),
                 events: vec![title],
@@ -547,7 +549,7 @@ fn migration_retains_erasure_skeleton_and_never_restores_deleted_bytes() {
             })
             .expect("title");
         let intent = SessionEvent::typed(
-            root.clone(),
+            root,
             EventData::PayloadErasureRequested {
                 targets: vec![reference.clone()],
                 reason_category: "fixture_erasure".into(),
@@ -561,7 +563,7 @@ fn migration_retains_erasure_skeleton_and_never_restores_deleted_bytes() {
             .expect("scope");
         store
             .append_batch(AppendRequest {
-                session_id: root.clone(),
+                stream_id: root,
                 expected_head: store.head(&root).expect("head"),
                 idempotency_key: "erase-intent".into(),
                 events: vec![intent],
@@ -570,7 +572,7 @@ fn migration_retains_erasure_skeleton_and_never_restores_deleted_bytes() {
             })
             .expect("intent");
         let confirmed = SessionEvent::typed(
-            root.clone(),
+            root,
             EventData::PayloadRedacted {
                 erasure_requested_event_id: intent_id,
             },
@@ -579,7 +581,7 @@ fn migration_retains_erasure_skeleton_and_never_restores_deleted_bytes() {
         .expect("confirm");
         store
             .append_batch(AppendRequest {
-                session_id: root.clone(),
+                stream_id: root,
                 expected_head: store.head(&root).expect("head"),
                 idempotency_key: "erase-confirm".into(),
                 events: vec![confirmed],

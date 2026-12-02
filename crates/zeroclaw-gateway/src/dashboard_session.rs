@@ -3881,6 +3881,39 @@ mod tests {
                 .unwrap();
             port.restore_context().await.unwrap();
 
+            // Reopen the physical backend: identity and authentication are
+            // durable facts, not values supplied by the test-only source.
+            state.native_sessions = Some(Arc::new(zeroclaw_session_host::NativeSessionHub::new(
+                state.config.clone(),
+            )));
+            scope_history(Some(admission.clone()), async {
+                use zeroclaw_api::session_events::{EventActor, EventCursor, EventData, PayloadRead};
+                let read = crate::session_history::query(&state, "signed-history", None)
+                    .await.unwrap().unwrap();
+                let page = read.query.read_page(
+                    read.stream, EventCursor::beginning(read.stream), None, 100,
+                ).await.unwrap();
+                let root = &page.events[0];
+                assert!(matches!(&root.body.data, EventData::SessionStarted { owner_principal_id: Some(owner), .. }
+                    if owner == &session.principal().id));
+                let binding = page.events.iter().find(|event| matches!(event.body.data,
+                    EventData::AuthorityRevisionObserved { .. })).expect("durable auth binding");
+                assert_eq!(binding.actor, EventActor::Principal {
+                    principal_id: session.principal().id.0.clone(),
+                });
+                let PayloadRead::Present(payload) = read.query.read_payload(
+                    read.stream, zeroclaw_kernel::session::query::PayloadSelector {
+                        event_sequence: binding.sequence, reference_path: vec![0],
+                    },
+                ).await.unwrap() else { panic!("binding present") };
+                let value: serde_json::Value = serde_json::from_slice(&payload.body).unwrap();
+                assert_eq!(value["authentication"], serde_json::to_value(&observation).unwrap());
+                assert_eq!(value["authentication"]["auth_method"], "oidc");
+                for excluded in ["claims", "token", "access_token", "refresh_token", "expires_at", "revalidate_by"] {
+                    assert!(value["authentication"].get(excluded).is_none());
+                }
+            }).await;
+
             admission.current(&config).unwrap();
             let mut removed = config.clone();
             removed.gateway.dashboard_sign_in.oidc.clear();

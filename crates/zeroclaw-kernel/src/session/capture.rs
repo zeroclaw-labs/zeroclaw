@@ -11,7 +11,7 @@ use zeroclaw_api::session_events::{
 /// capability snapshot or stored permission grant lives in this handle.
 pub(super) struct ProviderCaptureScope {
     pub(super) coordinator: Arc<SessionCoordinator>,
-    pub(super) stream: SessionId,
+    pub(super) stream: SessionStreamId,
     pub(super) branch: BranchId,
     pub(super) turn: Option<TurnId>,
     pub(super) context_event_id: EventId,
@@ -23,7 +23,7 @@ pub(super) struct ProviderCaptureScope {
 impl SessionCoordinator {
     pub fn provider_capture(
         self: &Arc<Self>,
-        stream: SessionId,
+        stream: SessionStreamId,
         branch: BranchId,
         turn: TurnId,
         context_event_id: EventId,
@@ -55,7 +55,7 @@ impl ProviderAdmissionPort for ProviderCaptureScope {
             .ok_or_else(|| anyhow::Error::msg("child consumption requires admitted turn"))?;
         self.coordinator
             .consume_child_result(
-                self.stream.clone(),
+                self.stream,
                 self.branch.clone(),
                 turn,
                 task_id.into(),
@@ -81,7 +81,7 @@ impl ProviderAdmissionPort for ProviderCaptureScope {
             .coordinator
             .begin_child(
                 super::children::ChildDispatchCommand {
-                    stream: self.stream.clone(),
+                    stream: self.stream,
                     branch: self.branch.clone(),
                     turn,
                     context: self.context_event_id.clone(),
@@ -107,7 +107,7 @@ impl ProviderAdmissionPort for ProviderCaptureScope {
             .ok_or_else(|| anyhow::Error::msg("model_change_requires_bound_turn"))?;
         let owner = self.coordinator.clone();
         let resolver = self.resolver.clone();
-        let stream = self.stream.clone();
+        let stream = self.stream;
         let branch = self.branch.clone();
         let (control, payload) = self.coordinator.blocking(move || {
             resolver.authorize_context(&stream,&branch)?;
@@ -119,8 +119,8 @@ impl ProviderAdmissionPort for ProviderCaptureScope {
             let accepted=owner.store.read_event(&accepted_event_id)?.ok_or_else(||SessionError::StaleTarget("model change ingress missing".into()))?;
             let EventData::TurnAccepted {ingress_ref,..}=accepted.body.data else {return Err(SessionError::InvalidAdmission("model change ingress kind mismatch".into()));};
             let payload=PayloadRecord::json("session.control/v1",&serde_json::json!({"command":"model_override","selection":selection,"source":"admitted_engine"})).map_err(AppendError::from)?;
-            let mut control=SessionEvent::typed(stream.clone(),EventData::ControlInputRecorded {
-                control_ref:StoredPayloadRef::from(&payload),expected_target_ref:TargetRef::Session {session_id:stream},ingress_ref,
+            let mut control=SessionEvent::typed(stream,EventData::ControlInputRecorded {
+                control_ref:StoredPayloadRef::from(&payload),expected_target_ref:TargetRef::Stream {stream_id:stream},ingress_ref,
             },EventActor::System {component:"model_selection".into()}).map_err(AppendError::from)?;
             control.branch_id=Some(branch);control.turn_id=Some(turn);
             Ok((control,payload))
@@ -140,7 +140,7 @@ impl ProviderAdmissionPort for ProviderCaptureScope {
             self.coordinator
                 .begin_context_transform(
                     super::context::ContextTransformCommand {
-                        stream: self.stream.clone(),
+                        stream: self.stream,
                         branch: self.branch.clone(),
                         turn: self.turn.clone(),
                         expected_projection: None,
@@ -170,7 +170,7 @@ impl ProviderAdmissionPort for ProviderCaptureScope {
         )?;
         let invocation = InvocationId::new();
         let mut prepared = SessionEvent::typed(
-            self.stream.clone(),
+            self.stream,
             EventData::ProviderRequestPrepared {
                 context_event_id: self.context_event_id.clone(),
                 request_ref: StoredPayloadRef::from(&request),
@@ -186,7 +186,7 @@ impl ProviderAdmissionPort for ProviderCaptureScope {
         prepared.causation_id = self.transform_event_id.clone();
         prepared.invocation_id = Some(invocation.clone());
         let mut started = SessionEvent::typed(
-            self.stream.clone(),
+            self.stream,
             EventData::ProviderAttemptStarted {
                 prepared_event_id: prepared.event_id.clone(),
                 previous_attempt_event_id: intent.previous_attempt_event_id.clone(),
@@ -203,7 +203,7 @@ impl ProviderAdmissionPort for ProviderCaptureScope {
         let mut payloads = vec![messages, tools, request, route];
         let branch = self.branch.clone();
         let turn = self.turn.clone();
-        let stream = self.stream.clone();
+        let stream = self.stream;
         let observer = self
             .coordinator
             .blocking(move || {
@@ -259,26 +259,26 @@ impl ProviderAdmissionPort for ProviderCaptureScope {
                 }
                 let key = format!("provider-start:{}", started.event_id);
                 resolver.authorize(&EffectIntent {
-                    session_id: stream.clone(),
-                    expected_head: head.clone(),
+                    stream_id: stream,
+                    expected_head: head,
                     idempotency_key: key.clone(),
                     event: started.clone(),
                     payloads: payloads.clone(),
                 })?;
                 let started_event_id = started.event_id.clone();
                 coordinator.store.append_batch(AppendRequest {
-                    session_id: stream.clone(),
+                    stream_id: stream,
                     expected_head: head,
                     idempotency_key: key,
                     events: vec![prepared, started],
                     payloads,
                     erasure_reference_commitment: None,
                 })?;
-                let _ = coordinator.wakeups.send(stream.clone());
+                let _ = coordinator.wakeups.send(stream);
                 Ok(EffectObservationHandle {
                     started_event_id,
                     coordinator,
-                    session_id: stream,
+                    stream_id: stream,
                     branch_id: Some(branch),
                     turn_id: turn,
                     invocation_id: invocation,
@@ -312,7 +312,7 @@ impl ProviderObservationPort for EffectObservationHandle {
             .into());
         }
         let mut event = SessionEvent::typed(
-            self.session_id.clone(),
+            self.stream_id,
             data,
             EventActor::System {
                 component: "provider_capture".into(),
@@ -322,7 +322,7 @@ impl ProviderObservationPort for EffectObservationHandle {
         event.turn_id = self.turn_id.clone();
         event.invocation_id = Some(self.invocation_id.clone());
         let coordinator = Arc::clone(&self.coordinator);
-        let stream = self.session_id.clone();
+        let stream = self.stream_id;
         let invocation = self.invocation_id.clone();
         Ok(self
             .coordinator

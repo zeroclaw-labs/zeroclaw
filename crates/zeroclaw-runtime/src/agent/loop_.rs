@@ -20706,7 +20706,8 @@ Let me check the result."#;
             let live = LiveConfigAuthority::new(config);
             let source = zeroclaw_session_host::NativeSessionHub::new(live.live_handle());
             let family = "native-post-turn-skills";
-            let stream = zeroclaw_api::session_events::SessionId::parse(family.to_owned()).unwrap();
+            let stream =
+                zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned()).unwrap();
             let principal = zeroclaw_api::principal::PrincipalId::shared_operator();
             let authority = Arc::new(AgentHistoryAuthority {
                 admission: live
@@ -20717,7 +20718,7 @@ Let me check the result."#;
                 actor: EventActor::Principal {
                     principal_id: principal.0.clone(),
                 },
-                stream: stream.clone(),
+                stream,
                 origin: TurnOrigin::Interactive,
                 parent_alias: None,
             });
@@ -20867,7 +20868,7 @@ Let me check the result."#;
                 zeroclaw_infra::session_events::scoped::ScopedEventStore::open(&data_dir, family)
                     .unwrap();
             let parent = store
-                .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+                .read_page(&stream, &EventCursor::beginning(stream), None, 256)
                 .unwrap();
             let requested: Vec<_> = parent
                 .events
@@ -20906,7 +20907,7 @@ Let me check the result."#;
                             index > committed,
                             "post-turn child completed before main response committed"
                         );
-                        Some(child_terminal_cursor.session_id.clone())
+                        Some(child_terminal_cursor.stream_id)
                     }
                     _ => None,
                 })
@@ -21105,7 +21106,8 @@ Let me check the result."#;
                 let source = zeroclaw_session_host::NativeSessionHub::new(live.live_handle());
                 let family = "native-skill-child-interruption";
                 let stream =
-                    zeroclaw_api::session_events::SessionId::parse(family.to_owned()).unwrap();
+                    zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
+                        .unwrap();
                 let principal = zeroclaw_api::principal::PrincipalId::shared_operator();
                 let authority = Arc::new(AgentHistoryAuthority {
                     admission: live
@@ -21116,7 +21118,7 @@ Let me check the result."#;
                     actor: EventActor::Principal {
                         principal_id: principal.0.clone(),
                     },
-                    stream: stream.clone(),
+                    stream,
                     origin: TurnOrigin::Interactive,
                     parent_alias: None,
                 });
@@ -21202,7 +21204,7 @@ Let me check the result."#;
                 )
                 .unwrap();
                 let parent = store
-                    .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+                    .read_page(&stream, &EventCursor::beginning(stream), None, 256)
                     .unwrap();
                 let expected_children = if prepare_fails { 1 } else { 2 };
                 let requested: Vec<_> = parent
@@ -21238,7 +21240,7 @@ Let me check the result."#;
                         EventData::ChildInvocationCompleted {
                             child_terminal_cursor,
                             ..
-                        } => (child_terminal_cursor.clone(), None),
+                        } => (*child_terminal_cursor, None),
                         EventData::InvocationCancelled {
                             cancellation_event_id,
                             verification_evidence_ref,
@@ -21272,8 +21274,8 @@ Let me check the result."#;
                     };
                     let page = store
                         .read_page(
-                            &cursor.session_id,
-                            &EventCursor::beginning(cursor.session_id.clone()),
+                            &cursor.stream_id,
+                            &EventCursor::beginning(cursor.stream_id),
                             Some(&cursor),
                             256,
                         )

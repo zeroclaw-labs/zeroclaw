@@ -196,7 +196,7 @@ pub fn erasure_scope(
     history: &[SessionEvent],
     payloads: &[StoredPayload],
     targets: &[StoredPayloadRef],
-) -> Result<(Vec<SessionId>, Digest), AppendError> {
+) -> Result<(Vec<SessionStreamId>, Digest), AppendError> {
     let target_ids: HashSet<_> = targets
         .iter()
         .map(|target| target.payload_id.clone())
@@ -250,14 +250,11 @@ pub fn erasure_scope(
                 &mut HashSet::new(),
             )
         }) {
-            references.push((event.session_id.clone(), event.event_id.clone()));
+            references.push((event.stream_id, event.event_id.clone()));
         }
     }
     references.sort();
-    let mut scopes: Vec<_> = references
-        .iter()
-        .map(|(stream, _)| stream.clone())
-        .collect();
+    let mut scopes: Vec<_> = references.iter().map(|(stream, _)| *stream).collect();
     scopes.dedup();
     Ok((scopes, Digest::from_bytes(&canonical_json(&references)?)))
 }
@@ -276,14 +273,14 @@ struct ApprovalState {
 pub struct PayloadIndex {
     records: HashMap<PayloadId, StoredPayload>,
     message_ids: HashSet<MessageId>,
-    approvals: HashMap<(SessionId, String), ApprovalState>,
+    approvals: HashMap<(SessionStreamId, String), ApprovalState>,
     dispositions: HashMap<PayloadId, PayloadDisposition>,
     provider_observations: super::provider_observation::ObservationIndex,
 }
 pub struct PayloadDelta {
     records: HashMap<PayloadId, StoredPayload>,
     message_ids: HashSet<MessageId>,
-    approvals: HashMap<(SessionId, String), ApprovalState>,
+    approvals: HashMap<(SessionStreamId, String), ApprovalState>,
     dispositions: HashMap<PayloadId, PayloadDisposition>,
     deleting: Vec<PayloadId>,
     provider_observations: super::provider_observation::ObservationDelta,
@@ -380,7 +377,7 @@ impl PayloadIndex {
                 }
                 EventData::ApprovalRequested { request_id, .. } => {
                     self.approvals.insert(
-                        (event.session_id.clone(), request_id.clone()),
+                        (event.stream_id, request_id.clone()),
                         ApprovalState {
                             requested: event.event_id.clone(),
                             resolved: false,
@@ -391,7 +388,7 @@ impl PayloadIndex {
                 EventData::ApprovalResolved { request_id, .. } => {
                     if let Some(state) = self
                         .approvals
-                        .get_mut(&(event.session_id.clone(), request_id.clone()))
+                        .get_mut(&(event.stream_id, request_id.clone()))
                     {
                         state.resolved = true;
                     }
@@ -399,7 +396,7 @@ impl PayloadIndex {
                 EventData::ApprovalInvalidated { request_id, .. } => {
                     if let Some(state) = self
                         .approvals
-                        .get_mut(&(event.session_id.clone(), request_id.clone()))
+                        .get_mut(&(event.stream_id, request_id.clone()))
                     {
                         state.invalidated = true;
                     }
@@ -589,7 +586,7 @@ impl PayloadIndex {
                 }
                 EventData::ApprovalRequested { request_id, .. } => {
                     approvals.insert(
-                        (event.session_id.clone(), request_id.clone()),
+                        (event.stream_id, request_id.clone()),
                         ApprovalState {
                             requested: event.event_id.clone(),
                             resolved: false,
@@ -598,16 +595,12 @@ impl PayloadIndex {
                     );
                 }
                 EventData::ApprovalResolved { request_id, .. } => {
-                    if let Some(value) =
-                        approvals.get_mut(&(event.session_id.clone(), request_id.clone()))
-                    {
+                    if let Some(value) = approvals.get_mut(&(event.stream_id, request_id.clone())) {
                         value.resolved = true;
                     }
                 }
                 EventData::ApprovalInvalidated { request_id, .. } => {
-                    if let Some(value) =
-                        approvals.get_mut(&(event.session_id.clone(), request_id.clone()))
-                    {
+                    if let Some(value) = approvals.get_mut(&(event.stream_id, request_id.clone())) {
                         value.invalidated = true;
                     }
                 }
@@ -710,7 +703,7 @@ fn validate_semantic_payloads(
     history: &super::index::OverlayMap<'_, EventId, SessionEvent>,
     payloads: &super::index::OverlayMap<'_, PayloadId, StoredPayload>,
     message_ids: &super::index::OverlaySet<'_, MessageId>,
-    approvals: &super::index::OverlayMap<'_, (SessionId, String), ApprovalState>,
+    approvals: &super::index::OverlayMap<'_, (SessionStreamId, String), ApprovalState>,
     event: &SessionEvent,
     request: &AppendRequest,
 ) -> Result<(), AppendError> {
@@ -785,14 +778,13 @@ fn validate_semantic_payloads(
                 return Err(invalid("invalid session creation source"));
             }
             if !history.values().any(|prior| {
-                prior.session_id == event.session_id
-                    && prior.body.kind() == EventKind::SessionStarted
+                prior.stream_id == event.stream_id && prior.body.kind() == EventKind::SessionStarted
             }) {
                 return Err(invalid("session creation source requires a root stream"));
             }
             if history.values().any(|prior| {
                 prior.event_id != event.event_id
-                    && prior.session_id == event.session_id
+                    && prior.stream_id == event.stream_id
                     && matches!(&prior.body.data, EventData::SessionMetadataChanged { field, .. } if field == "creation_source")
             }) {
                 return Err(invalid("session creation source is immutable"));
@@ -850,7 +842,7 @@ fn validate_semantic_payloads(
                     .map(|branch| {
                         super::lineage::frozen_lineage(
                             history.values(),
-                            &event.session_id,
+                            &event.stream_id,
                             branch,
                             u64::MAX,
                         )
@@ -941,7 +933,7 @@ fn validate_semantic_payloads(
                                 && let Some(source) = history.get(&origin)
                                 && source.event_id != event.event_id
                                 && source.sequence > 0
-                                && source.session_id == event.session_id
+                                && source.stream_id == event.stream_id
                                 && lineage.as_ref().is_some_and(|lineage| {
                                     super::lineage::includes(lineage, source)
                                 })
@@ -1079,13 +1071,13 @@ fn validate_semantic_payloads(
             let EventData::ApprovalRequested { request_id, .. } = &requested.body.data else {
                 return Err(invalid("approval reply cause is not its request"));
             };
-            if event.session_id != requested.session_id
+            if event.stream_id != requested.stream_id
                 || event.branch_id != requested.branch_id
                 || event.turn_id != requested.turn_id
                 || event.invocation_id != requested.invocation_id
                 || !matches!(expected_target_ref, TargetRef::Invocation { invocation_id } if Some(invocation_id) == event.invocation_id.as_ref())
                 || approvals
-                    .get(&(event.session_id.clone(), request_id.clone()))
+                    .get(&(event.stream_id, request_id.clone()))
                     .is_none_or(|state| {
                         state.requested != requested.event_id || state.resolved || state.invalidated
                     })
@@ -1151,7 +1143,7 @@ fn validate_semantic_payloads(
                 ));
             }
             if approvals
-                .get(&(event.session_id.clone(), request_id.clone()))
+                .get(&(event.stream_id, request_id.clone()))
                 .is_none_or(|state| state.resolved || state.invalidated)
             {
                 return Err(invalid("approval request absent or already resolved"));
@@ -1167,9 +1159,9 @@ fn validate_semantic_payloads(
                     decode(payloads, control_ref, "session.approval-reply/v1")?;
                 validate_replacement(&reply_payload, payloads)?;
                 let approval = approvals
-                    .get(&(event.session_id.clone(), request_id.clone()))
+                    .get(&(event.stream_id, request_id.clone()))
                     .ok_or_else(|| invalid("approval request absent"))?;
-                if reply.session_id != event.session_id
+                if reply.stream_id != event.stream_id
                     || reply.branch_id != event.branch_id
                     || reply.turn_id != event.turn_id
                     || reply.invocation_id != event.invocation_id
@@ -1229,7 +1221,7 @@ fn validate_semantic_payloads(
                 }
             };
             let approval = approvals
-                .get(&(event.session_id.clone(), request_id.clone()))
+                .get(&(event.stream_id, request_id.clone()))
                 .ok_or_else(|| invalid("approval request absent"))?;
             let approved_request = history
                 .get(&approval.requested)
@@ -1274,7 +1266,7 @@ fn validate_semantic_payloads(
                     .child_derivation(&origin.event_id)
                     .ok_or_else(|| invalid("child derivation missing"))?;
                 super::rules::validate_child_terminal(origin, derived, terminal)?;
-                if terminal.session_id != evidence.child_terminal_cursor.session_id
+                if terminal.stream_id != evidence.child_terminal_cursor.stream_id
                     || terminal.sequence != evidence.child_terminal_cursor.sequence
                 {
                     return Err(invalid("child terminal evidence cursor mismatch"));
@@ -1317,7 +1309,7 @@ fn validate_semantic_payloads(
             };
             for id in ids {
                 if history.get(&id).is_none_or(|item| {
-                    item.session_id != event.session_id || item.turn_id != event.turn_id
+                    item.stream_id != event.stream_id || item.turn_id != event.turn_id
                 }) {
                     return Err(invalid("turn completion result belongs to another turn"));
                 }

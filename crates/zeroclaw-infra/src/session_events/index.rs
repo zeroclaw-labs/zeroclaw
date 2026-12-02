@@ -18,7 +18,8 @@ pub(crate) fn ensure_sqlite_schema(connection: &Connection) -> Result<(), Append
     connection
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS session_index (
-               session_id TEXT PRIMARY KEY,
+               stream_id TEXT PRIMARY KEY,
+               session_id TEXT NOT NULL,
                owner_principal_id TEXT,
                creation_source TEXT,
                title TEXT,
@@ -34,7 +35,7 @@ pub(crate) fn ensure_sqlite_schema(connection: &Connection) -> Result<(), Append
                model TEXT,
                category TEXT,
                project TEXT,
-               parent_session_id TEXT,
+               parent_stream_id TEXT,
                parent_agent TEXT,
                owning_agent TEXT,
                closed INTEGER NOT NULL,
@@ -46,6 +47,8 @@ pub(crate) fn ensure_sqlite_schema(connection: &Connection) -> Result<(), Append
              );
              CREATE INDEX IF NOT EXISTS session_index_activity
                ON session_index(deleted, closed, last_activity DESC);
+             CREATE INDEX IF NOT EXISTS session_index_membership
+               ON session_index(session_id, stream_id);
              CREATE INDEX IF NOT EXISTS session_index_filter
                ON session_index(deleted, category, project, provider, model);",
         )
@@ -64,11 +67,11 @@ pub(crate) fn synchronize<F>(
     data_dir: &Path,
     backend: NativeBackend,
     store: &dyn SessionEventStore,
-    streams: &[SessionId],
+    streams: &[SessionStreamId],
     project: F,
 ) -> Result<(), AppendError>
 where
-    F: Fn(&SessionId) -> Result<Option<SessionIndexRecord>, ReadError>,
+    F: Fn(&SessionStreamId) -> Result<Option<SessionIndexRecord>, ReadError>,
 {
     match backend {
         NativeBackend::Sqlite => synchronize_sqlite(data_dir, store, streams, project),
@@ -109,7 +112,7 @@ pub(crate) fn read_records(
         right
             .last_activity
             .cmp(&left.last_activity)
-            .then_with(|| left.session_id.cmp(&right.session_id))
+            .then_with(|| left.stream_id.cmp(&right.stream_id))
     });
     Ok(records)
 }
@@ -117,11 +120,11 @@ pub(crate) fn read_records(
 fn synchronize_sqlite<F>(
     data_dir: &Path,
     store: &dyn SessionEventStore,
-    streams: &[SessionId],
+    streams: &[SessionStreamId],
     project: F,
 ) -> Result<(), AppendError>
 where
-    F: Fn(&SessionId) -> Result<Option<SessionIndexRecord>, ReadError>,
+    F: Fn(&SessionStreamId) -> Result<Option<SessionIndexRecord>, ReadError>,
 {
     let native = SqliteEventStore::open(data_dir)?;
     let connection = native.conn.lock();
@@ -133,20 +136,20 @@ where
     let tx = connection.unchecked_transaction().map_err(map_sqlite)?;
     let mut seen = BTreeSet::new();
     for stream in streams {
-        seen.insert(stream.as_str().to_owned());
+        seen.insert(stream.to_string());
         let head = store
             .head(stream)
             .map_err(crate::session_events::upgrade::storage)?;
         if existing
-            .get(stream.as_str())
+            .get(&stream.to_string())
             .is_some_and(|record| record.head_sequence == head.sequence)
         {
             continue;
         }
         let Some(record) = project(stream).map_err(append_read_error)? else {
             tx.execute(
-                "DELETE FROM session_index WHERE session_id=?1",
-                params![stream.as_str()],
+                "DELETE FROM session_index WHERE stream_id=?1",
+                params![stream.to_string()],
             )
             .map_err(map_sqlite)?;
             continue;
@@ -154,7 +157,7 @@ where
         upsert_sqlite(&tx, &record)?;
     }
     let mut statement = tx
-        .prepare("SELECT session_id FROM session_index")
+        .prepare("SELECT stream_id FROM session_index")
         .map_err(map_sqlite)?;
     let stale = statement
         .query_map([], |row| row.get::<_, String>(0))
@@ -165,7 +168,7 @@ where
     for stream in stale {
         if !seen.contains(&stream) {
             tx.execute(
-                "DELETE FROM session_index WHERE session_id=?1",
+                "DELETE FROM session_index WHERE stream_id=?1",
                 params![stream],
             )
             .map_err(map_sqlite)?;
@@ -177,11 +180,11 @@ where
 fn synchronize_jsonl<F>(
     data_dir: &Path,
     store: &dyn SessionEventStore,
-    streams: &[SessionId],
+    streams: &[SessionStreamId],
     project: F,
 ) -> Result<(), AppendError>
 where
-    F: Fn(&SessionId) -> Result<Option<SessionIndexRecord>, ReadError>,
+    F: Fn(&SessionStreamId) -> Result<Option<SessionIndexRecord>, ReadError>,
 {
     let path = data_dir
         .join("sessions/session-events-jsonl")
@@ -189,14 +192,14 @@ where
     let existing = rebuildable(load_jsonl_records(&path))?;
     let mut records = BTreeMap::new();
     for stream in streams {
-        if let Some(record) = existing.get(stream.as_str())
+        if let Some(record) = existing.get(&stream.to_string())
             && store.head(stream).map_err(append_read_error)?.sequence == record.head_sequence
         {
-            records.insert(stream.as_str().to_owned(), record.clone());
+            records.insert(stream.to_string(), record.clone());
             continue;
         }
         if let Some(record) = project(stream).map_err(append_read_error)? {
-            records.insert(stream.as_str().to_owned(), record);
+            records.insert(stream.to_string(), record);
         }
     }
     if records == existing && path.try_exists().map_err(jsonl::storage)? {
@@ -226,25 +229,26 @@ fn upsert_sqlite(
         .map_err(|error| AppendError::Corrupt(error.to_string()))?;
     tx.execute(
         "INSERT INTO session_index (
-            session_id,owner_principal_id,creation_source,title,created_at,last_activity,
+            stream_id,owner_principal_id,creation_source,title,created_at,last_activity,
             first_user_message_id,first_user_preview,cwd,git_remote,git_branch,git_commit,
-            provider,model,category,project,parent_session_id,parent_agent,
-            owning_agent,closed,deleted,head_sequence,message_count,running,metadata_json
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)
-         ON CONFLICT(session_id) DO UPDATE SET
+            provider,model,category,project,parent_stream_id,parent_agent,
+            owning_agent,closed,deleted,head_sequence,message_count,running,metadata_json,session_id
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)
+         ON CONFLICT(stream_id) DO UPDATE SET
+            session_id=excluded.session_id,
             owner_principal_id=excluded.owner_principal_id,
             creation_source=excluded.creation_source,title=excluded.title,
             created_at=excluded.created_at,last_activity=excluded.last_activity,
             first_user_message_id=excluded.first_user_message_id,first_user_preview=excluded.first_user_preview,
             cwd=excluded.cwd,git_remote=excluded.git_remote,git_branch=excluded.git_branch,
             git_commit=excluded.git_commit,provider=excluded.provider,model=excluded.model,
-            category=excluded.category,project=excluded.project,parent_session_id=excluded.parent_session_id,
+            category=excluded.category,project=excluded.project,parent_stream_id=excluded.parent_stream_id,
             parent_agent=excluded.parent_agent,
             owning_agent=excluded.owning_agent,closed=excluded.closed,deleted=excluded.deleted,
             head_sequence=excluded.head_sequence,message_count=excluded.message_count,
             running=excluded.running,metadata_json=excluded.metadata_json",
         params![
-            record.session_id.as_str(),
+            record.stream_id.to_string(),
             record.owner_principal_id.as_ref().map(|owner| owner.as_str()),
             record.creation_source,
             record.title,
@@ -260,7 +264,7 @@ fn upsert_sqlite(
             record.model,
             record.category,
             record.project,
-            record.parent_session_id.as_ref().map(ToString::to_string),
+            record.parent_stream_id.as_ref().map(ToString::to_string),
             record.parent_agent,
             record.owning_agent,
             record.closed,
@@ -269,6 +273,7 @@ fn upsert_sqlite(
             i64::try_from(record.message_count).map_err(|_| AppendError::Corrupt("message count exceeds SQLite integer".into()))?,
             record.running,
             metadata,
+            record.session_id.as_str(),
         ],
     )
     .map_err(map_sqlite)?;
@@ -290,7 +295,7 @@ fn load_sqlite_records(
         return Ok(BTreeMap::new());
     }
     let mut sql = String::from(
-        "SELECT session_id,owner_principal_id,creation_source,title,created_at,last_activity,first_user_message_id,first_user_preview,cwd,git_remote,git_branch,git_commit,provider,model,category,project,parent_session_id,parent_agent,owning_agent,closed,deleted,head_sequence,message_count,running,metadata_json FROM session_index",
+        "SELECT stream_id,owner_principal_id,creation_source,title,created_at,last_activity,first_user_message_id,first_user_preview,cwd,git_remote,git_branch,git_commit,provider,model,category,project,parent_stream_id,parent_agent,owning_agent,closed,deleted,head_sequence,message_count,running,metadata_json,session_id FROM session_index",
     );
     if owner.is_some() {
         sql.push_str(" WHERE owner_principal_id=?1");
@@ -309,6 +314,16 @@ fn load_sqlite_records(
                     .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(22, message_count))?;
                 Ok(SessionIndexRecord {
                     session_id: zeroclaw_api::session_events::SessionId::parse(
+                        row.get::<_, String>(25)?,
+                    )
+                    .map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            25,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?,
+                    stream_id: zeroclaw_api::session_events::SessionStreamId::parse(
                         row.get::<_, String>(0)?,
                     )
                     .map_err(|error| {
@@ -333,7 +348,7 @@ fn load_sqlite_records(
                     model: row.get(13)?,
                     category: row.get(14)?,
                     project: row.get(15)?,
-                    parent_session_id: parse_optional(row.get(16)?),
+                    parent_stream_id: parse_optional(row.get(16)?),
                     parent_agent: row.get(17)?,
                     owning_agent: row.get(18)?,
                     closed: row.get(19)?,
@@ -355,7 +370,7 @@ fn load_sqlite_records(
     let mut out = BTreeMap::new();
     for row in rows {
         let record = row.map_err(read_error)?;
-        out.insert(record.session_id.as_str().to_owned(), record);
+        out.insert(record.stream_id.to_string(), record);
     }
     Ok(out)
 }
@@ -380,7 +395,7 @@ fn load_jsonl_records(path: &Path) -> Result<BTreeMap<String, SessionIndexRecord
     {
         let record: SessionIndexRecord =
             serde_json::from_slice(line).map_err(|error| ReadError::Corrupt(error.to_string()))?;
-        out.insert(record.session_id.as_str().to_owned(), record);
+        out.insert(record.stream_id.to_string(), record);
     }
     Ok(out)
 }
@@ -494,22 +509,22 @@ mod tests {
             Connection::open(directory.path().join("sessions/session-events.db")).expect("db");
         let row: (String, String, String) = connection
             .query_row(
-                "SELECT session_id,cwd,category FROM session_index WHERE session_id=?1",
-                params![indexed.session_id.as_str()],
+                "SELECT stream_id,cwd,category FROM session_index WHERE stream_id=?1",
+                params![indexed.stream_id.to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .expect("index row");
         assert_eq!(
             row,
             (
-                indexed.session_id.to_string(),
+                indexed.stream_id.to_string(),
                 "/workspace".into(),
                 "project".into()
             )
         );
         let session = catalog
             .query()
-            .summary(&indexed.session_id)
+            .summary(&indexed.stream_id)
             .expect("summary")
             .expect("session");
         catalog
@@ -575,7 +590,7 @@ mod tests {
         assert!(
             String::from_utf8(bytes)
                 .expect("utf8")
-                .contains("\"session_id\":\"gw_jsonl\"")
+                .contains("\"stream_id\":\"gw_jsonl\"")
         );
         let index = directory
             .path()
@@ -624,7 +639,7 @@ mod tests {
             assert_eq!(rows[0].title.as_deref(), Some("Migrated title"));
             let session = catalog
                 .query()
-                .summary(&rows[0].session_id)
+                .summary(&rows[0].stream_id)
                 .expect("summary")
                 .expect("session");
             assert_eq!(session.title(), Some("Migrated title"));

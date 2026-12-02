@@ -21844,7 +21844,8 @@ model_provider = "custom.only"
                 let source = zeroclaw_session_host::NativeSessionHub::new(live.live_handle());
                 let family = "agent-thinking";
                 let stream =
-                    zeroclaw_api::session_events::SessionId::parse(family.to_owned()).unwrap();
+                    zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
+                        .unwrap();
                 let principal = zeroclaw_api::principal::PrincipalId::shared_operator();
                 let port = source
                     .open(
@@ -21857,7 +21858,7 @@ model_provider = "custom.only"
                             actor: EventActor::Principal {
                                 principal_id: principal.0,
                             },
-                            stream: stream.clone(),
+                            stream,
                             origin: TurnOrigin::Interactive,
                             parent_alias: None,
                         }),
@@ -22000,7 +22001,7 @@ model_provider = "custom.only"
                 )
                 .unwrap();
                 let events = store
-                    .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 1024)
+                    .read_page(&stream, &EventCursor::beginning(stream), None, 1024)
                     .unwrap()
                     .events;
                 let frozen = events
@@ -22069,7 +22070,8 @@ model_provider = "custom.only"
             let live = LiveConfigAuthority::new(config);
             let source = zeroclaw_session_host::NativeSessionHub::new(live.live_handle());
             let family = "observed-model-switch";
-            let stream = zeroclaw_api::session_events::SessionId::parse(family.to_owned()).unwrap();
+            let stream =
+                zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned()).unwrap();
             let principal = zeroclaw_api::principal::PrincipalId::shared_operator();
             let port = source
                 .open(
@@ -22082,7 +22084,7 @@ model_provider = "custom.only"
                         actor: EventActor::Principal {
                             principal_id: principal.0,
                         },
-                        stream: stream.clone(),
+                        stream,
                         origin: TurnOrigin::Interactive,
                         parent_alias: None,
                     }),
@@ -22157,7 +22159,7 @@ model_provider = "custom.only"
             )
             .unwrap();
             let events = store
-                .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+                .read_page(&stream, &EventCursor::beginning(stream), None, 256)
                 .unwrap()
                 .events;
             assert_eq!(
@@ -22937,7 +22939,8 @@ model_provider = "custom.only"
                 let source = zeroclaw_session_host::NativeSessionHub::new(live.live_handle());
                 let family = "scoped-model-switch";
                 let stream =
-                    zeroclaw_api::session_events::SessionId::parse(family.to_owned()).unwrap();
+                    zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
+                        .unwrap();
                 let principal = zeroclaw_api::principal::PrincipalId::shared_operator();
                 let port = source
                     .open(
@@ -22950,7 +22953,7 @@ model_provider = "custom.only"
                             actor: EventActor::Principal {
                                 principal_id: principal.0,
                             },
-                            stream: stream.clone(),
+                            stream,
                             origin: TurnOrigin::Interactive,
                             parent_alias: None,
                         }),
@@ -23066,7 +23069,7 @@ model_provider = "custom.only"
                 )
                 .unwrap();
                 let events = store
-                    .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 512)
+                    .read_page(&stream, &EventCursor::beginning(stream), None, 512)
                     .unwrap()
                     .events;
                 assert_eq!(

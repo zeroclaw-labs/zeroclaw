@@ -2,6 +2,7 @@ use super::*;
 use zeroclaw_infra::session_events::installation::creation_source;
 
 pub(super) struct SessionSeed<'a> {
+    pub session_id: SessionId,
     pub source: &'a str,
     pub alias: &'a str,
     pub actor: EventActor,
@@ -10,14 +11,19 @@ pub(super) struct SessionSeed<'a> {
 }
 
 impl SessionSeed<'_> {
-    pub fn publish(self, store: &dyn SessionEventStore, stream: &SessionId) -> anyhow::Result<()> {
+    pub fn publish(
+        self,
+        store: &dyn SessionEventStore,
+        stream: &SessionStreamId,
+    ) -> anyhow::Result<()> {
         if store.head(stream)?.sequence != 0 {
             return Ok(());
         }
         let branch = BranchId::parse(format!("branch-{stream}"))?;
         let mut root = SessionEvent::typed(
-            stream.clone(),
+            *stream,
             EventData::SessionStarted {
+                session_id: self.session_id,
                 owning_agent: self.alias.into(),
                 capture_mode: CaptureMode::Native,
                 owner_principal_id: self.owner_principal_id,
@@ -47,7 +53,7 @@ impl SessionSeed<'_> {
             }),
         )?;
         let mut projection = SessionEvent::typed(
-            stream.clone(),
+            *stream,
             EventData::ContextProjectionCreated {
                 source_ranges: vec![],
                 summary_ref: None,
@@ -66,7 +72,7 @@ impl SessionSeed<'_> {
             self.actor.clone(),
         )?;
         projection.branch_id = Some(branch);
-        let (source, source_payload) = creation_source(stream.clone(), self.source)?;
+        let (source, source_payload) = creation_source(*stream, self.source)?;
         let mut events = vec![root, source];
         let mut payloads = vec![source_payload];
         if seeded {
@@ -75,7 +81,7 @@ impl SessionSeed<'_> {
                 &serde_json::json!({"source_kind":"host_supplied_seed","source_message_count":messages.len()}),
             )?;
             events.push(SessionEvent::typed(
-                stream.clone(),
+                *stream,
                 EventData::LegacyHistoryImported {
                     source_kind: "host_supplied_seed".into(),
                     import_receipt_ref: StoredPayloadRef::from(&evidence),
@@ -89,8 +95,8 @@ impl SessionSeed<'_> {
         events.push(projection);
         payloads.extend([conversation, context]);
         store.append_batch(AppendRequest {
-            session_id: stream.clone(),
-            expected_head: EventCursor::beginning(stream.clone()),
+            stream_id: *stream,
+            expected_head: EventCursor::beginning(*stream),
             idempotency_key: format!("native-family-create:{stream}"),
             events,
             payloads,

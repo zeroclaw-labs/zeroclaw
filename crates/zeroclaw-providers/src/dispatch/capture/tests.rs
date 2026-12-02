@@ -16,7 +16,7 @@ async fn provider_content_metadata_survives_complete_and_interrupted_capture() {
             let h = Harness::new(backend);
             let provider = Leaf {
                 store: h.store.clone(),
-                stream: h.stream.clone(),
+                stream: h.stream,
                 error: false,
             };
             let mut recorder = scope_provider_capture(
@@ -136,7 +136,7 @@ async fn cli_deadline_cannot_cancel_an_inflight_durable_checkpoint() {
         let h = Harness::new(backend);
         let provider = Leaf {
             store: h.store.clone(),
-            stream: h.stream.clone(),
+            stream: h.stream,
             error: false,
         };
         let mut recorder = scope_provider_capture(
@@ -553,7 +553,7 @@ async fn ordinary_reasoning_keeps_credential_classification_without_signed_adapt
         let h = Harness::new(backend);
         let provider = Leaf {
             store: h.store.clone(),
-            stream: h.stream.clone(),
+            stream: h.stream,
             error: false,
         };
         let mut recorder = scope_provider_capture(
@@ -596,7 +596,7 @@ async fn signed_reasoning_projection_is_consumed_once_and_only_when_adjacent() {
         let h = Harness::new(backend);
         let provider = Leaf {
             store: h.store.clone(),
-            stream: h.stream.clone(),
+            stream: h.stream,
             error: false,
         };
         let mut recorder = scope_provider_capture(
@@ -675,11 +675,10 @@ async fn native_codex_buffered_api_checkpoints_wire_reasoning_and_never_retries_
                 let calls = Arc::new(AtomicUsize::new(0));
                 let seen = calls.clone();
                 let store = h.store.clone();
-                let session_id = h.stream.clone();
+                let session_id = h.stream;
                 let app = axum::Router::new().route("/responses", axum::routing::post(move || {
                     let seen = seen.clone();
                     let store = store.clone();
-                    let session_id = session_id.clone();
                     async move {
                         seen.fetch_add(1, Ordering::SeqCst);
                         let output = serde_json::json!([
@@ -694,7 +693,7 @@ async fn native_codex_buffered_api_checkpoints_wire_reasoning_and_never_retries_
                         let first = "data: {\"type\":\"response.output_audio.delta\",\"delta\":\"AAEC\"}\n\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"reason-1\",\"delta\":\"thinking fixture\"}\n\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"answer fixture\"}\n\n".to_string();
                         let second = format!("data: {}\n\ndata: {}\n\n", serde_json::json!({"type":"response.output_item.done","item":output[0]}), serde_json::json!({"type":"response.completed","response":{"status":"completed","output":output,"usage":{"input_tokens":7,"output_tokens":9}}}));
                         let chunks = futures_util::stream::unfold(0, move |phase| {
-                            let first=first.clone(); let second=second.clone(); let store=store.clone(); let session_id=session_id.clone();
+                            let first=first.clone(); let second=second.clone(); let store=store.clone();
                             async move {
                                 if phase == 0 {
                                     return Some((Ok::<_, std::io::Error>(first.into_bytes()), 1));
@@ -705,7 +704,7 @@ async fn native_codex_buffered_api_checkpoints_wire_reasoning_and_never_retries_
                                     // earlier deltas are durable, while chat() is pending.
                                     tokio::time::timeout(std::time::Duration::from_secs(10), async {
                                         loop {
-                                            let page=store.read_page(&session_id,&EventCursor::beginning(session_id.clone()),None,100).expect("history");
+                                            let page=store.read_page(&session_id,&EventCursor::beginning(session_id),None,100).expect("history");
                                             if page.events.iter().filter(|e|e.body.kind()==EventKind::ProviderResponseProgressObserved).count() >= 3 { break; }
                                             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                                         }
@@ -977,14 +976,14 @@ impl PermissionResolver for Allow {
 struct Harness {
     _dir: tempfile::TempDir,
     store: Arc<dyn SessionEventStore>,
-    stream: SessionId,
+    stream: SessionStreamId,
     admission: Arc<dyn zeroclaw_api::session_events::capture::ProviderAdmissionPort>,
 }
 impl Harness {
     fn new(backend: &str) -> Self {
         let dir = tempfile::TempDir::new().expect("dir");
         let store = open_event_store(dir.path(), backend).expect("store");
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         let branch = BranchId::new();
         let turn = TurnId::new();
         let ingress = PayloadRecord::json(
@@ -1012,7 +1011,7 @@ impl Harness {
         .expect("context");
         let make = |data: EventData, is_turn: bool| {
             let mut event =
-                SessionEvent::typed(stream.clone(), data, EventActor::default()).expect("event");
+                SessionEvent::typed(stream, data, EventActor::default()).expect("event");
             event.branch_id = Some(branch.clone());
             if is_turn {
                 event.turn_id = Some(turn.clone());
@@ -1021,6 +1020,7 @@ impl Harness {
         };
         let root = make(
             EventData::SessionStarted {
+                session_id: zeroclaw_api::session_events::SessionId::from(stream.to_string()),
                 owning_agent: "fixture".into(),
                 capture_mode: CaptureMode::Native,
                 owner_principal_id: None,
@@ -1058,8 +1058,8 @@ impl Harness {
         let context_id = projection.event_id.clone();
         store
             .append_batch(AppendRequest {
-                session_id: stream.clone(),
-                expected_head: EventCursor::beginning(stream.clone()),
+                stream_id: stream,
+                expected_head: EventCursor::beginning(stream),
                 idempotency_key: "fixture".into(),
                 events: vec![root, accepted, started, projection],
                 payloads: vec![ingress, binding, content, context],
@@ -1068,7 +1068,7 @@ impl Harness {
             .expect("fixture commit");
         let coordinator = Arc::new(SessionCoordinator::new(Arc::clone(&store)));
         let admission =
-            coordinator.provider_capture(stream.clone(), branch, turn, context_id, Arc::new(Allow));
+            coordinator.provider_capture(stream, branch, turn, context_id, Arc::new(Allow));
         Self {
             _dir: dir,
             store,
@@ -1080,7 +1080,7 @@ impl Harness {
         self.store
             .read_page(
                 &self.stream,
-                &EventCursor::beginning(self.stream.clone()),
+                &EventCursor::beginning(self.stream),
                 None,
                 1000,
             )
@@ -1111,7 +1111,7 @@ impl Harness {
 
 struct Leaf {
     store: Arc<dyn SessionEventStore>,
-    stream: SessionId,
+    stream: SessionStreamId,
     error: bool,
 }
 impl Attributable for Leaf {
@@ -1141,7 +1141,7 @@ impl ModelProvider for Leaf {
     ) -> anyhow::Result<ChatResponse> {
         let events = self.store.read_page(
             &self.stream,
-            &EventCursor::beginning(self.stream.clone()),
+            &EventCursor::beginning(self.stream),
             None,
             1000,
         )?;
@@ -1241,7 +1241,7 @@ async fn session_capture_forwards_and_freezes_tool_round_policy() {
                 let h = Harness::new(backend);
                 let leaf = Arc::new(PolicyLeaf(Leaf {
                     store: h.store.clone(),
-                    stream: h.stream.clone(),
+                    stream: h.stream,
                     error: false,
                 }));
                 let messages = [ChatMessage::user("single tool fixture")];
@@ -1347,7 +1347,7 @@ async fn session_capture_preserves_per_request_native_thinking_parameters() {
                     let h = Harness::new(backend);
                     let leaf = Arc::new(Leaf {
                         store: Arc::clone(&h.store),
-                        stream: h.stream.clone(),
+                        stream: h.stream,
                         error: false,
                     });
                     let messages = [ChatMessage::user("fixture")];
@@ -1429,7 +1429,7 @@ async fn session_capture_commits_start_and_preserves_callless_reasoning() {
         let h = Harness::new(backend);
         let leaf = Leaf {
             store: Arc::clone(&h.store),
-            stream: h.stream.clone(),
+            stream: h.stream,
             error: false,
         };
         let messages = [ChatMessage::user("fixture")];
@@ -1481,7 +1481,7 @@ async fn session_capture_http_failure_is_definite_and_secrets_are_scrubbed() {
     let h = Harness::new("sqlite");
     let leaf = Leaf {
         store: Arc::clone(&h.store),
-        stream: h.stream.clone(),
+        stream: h.stream,
         error: true,
     };
     let messages = [ChatMessage::user("fixture")];
@@ -1527,7 +1527,7 @@ async fn session_capture_stream_checkpoints_precede_display() {
         let h = Harness::new(backend);
         let leaf = Leaf {
             store: Arc::clone(&h.store),
-            stream: h.stream.clone(),
+            stream: h.stream,
             error: false,
         };
         let messages = [ChatMessage::user("fixture")];
@@ -2343,11 +2343,11 @@ async fn native_stream_does_not_dispatch_before_durable_admission_or_when_unpoll
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = calls.clone();
         let store = h.store.clone();
-        let stream = h.stream.clone();
+        let stream = h.stream;
         let app = axum::Router::new().route("/chat/completions", axum::routing::post(move || {
-            let calls=seen.clone(); let store=store.clone(); let stream=stream.clone();
+            let calls=seen.clone(); let store=store.clone();
             async move {
-                let events=store.read_page(&stream,&EventCursor::beginning(stream.clone()),None,100).expect("history");
+                let events=store.read_page(&stream,&EventCursor::beginning(stream),None,100).expect("history");
                 assert!(events.events.iter().any(|e| e.body.kind()==EventKind::ProviderAttemptStarted), "request must follow durable start");
                 calls.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
                 "data: {\"choices\":[{\"delta\":{\"content\":\"fixture\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"

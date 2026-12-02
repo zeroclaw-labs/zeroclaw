@@ -3,17 +3,15 @@ use super::*;
 use zeroclaw_api::session_events::ModelResolution;
 
 impl SessionQuery {
-    pub async fn summary(&self, stream: SessionId) -> Result<SessionSummary, SessionError> {
+    pub async fn summary(&self, stream: SessionStreamId) -> Result<SessionSummary, SessionError> {
         use zeroclaw_api::session_events::catalog::SessionReducer;
-        let mut reducer = SessionReducer::new(stream.clone(), false);
-        let mut after = EventCursor::beginning(stream.clone());
+        let mut reducer = SessionReducer::new(stream, false);
+        let mut after = EventCursor::beginning(stream);
         let mut through = None;
         let mut has_copy_seed = false;
         loop {
-            let page = self
-                .read_page(stream.clone(), after, through.clone(), 256)
-                .await?;
-            through = Some(page.through.clone());
+            let page = self.read_page(stream, after, through, 256).await?;
+            through = Some(page.through);
             for event in &page.events {
                 has_copy_seed |= matches!(&event.body.data,
                     EventData::ContextProjectionCreated { reason_key, .. } if reason_key == "copy_on_write_seed");
@@ -23,7 +21,7 @@ impl SessionQuery {
                 {
                     let PayloadRead::Present(record) = self
                         .read_payload(
-                            stream.clone(),
+                            stream,
                             PayloadSelector {
                                 event_sequence: event.sequence,
                                 reference_path: vec![0],
@@ -61,7 +59,7 @@ impl SessionQuery {
                         .ok_or_else(|| ReadError::Corrupt("ingress reference missing".into()))?;
                     let PayloadRead::Present(record) = self
                         .read_payload(
-                            stream.clone(),
+                            stream,
                             PayloadSelector {
                                 event_sequence: event.sequence,
                                 reference_path: vec![reference_index],
@@ -77,13 +75,10 @@ impl SessionQuery {
                     reducer.observe_ingress(&value)?;
                 }
             }
-            after = page
-                .events
-                .last()
-                .map_or(page.after.clone(), |event| EventCursor {
-                    session_id: stream.clone(),
-                    sequence: event.sequence,
-                });
+            after = page.events.last().map_or(page.after, |event| EventCursor {
+                stream_id: stream,
+                sequence: event.sequence,
+            });
             if !page.has_more {
                 break;
             }
@@ -95,7 +90,7 @@ impl SessionQuery {
         for (field, sequence, reference) in pending {
             let value = match self
                 .read_payload(
-                    stream.clone(),
+                    stream,
                     PayloadSelector {
                         event_sequence: sequence,
                         reference_path: vec![0],
@@ -128,6 +123,13 @@ impl SessionQuery {
             .finish()?
             .ok_or_else(|| ReadError::Gap("session root missing".into()))?
             .session;
+        let store = self.coordinator.store.clone();
+        let member_stream = stream;
+        summary.session_id = Some(
+            self.coordinator
+                .blocking(move || Ok(store.session_id(&member_stream)?))
+                .await?,
+        );
         if has_copy_seed {
             summary.message_count = self
                 .message_window(stream, through, None, Some(0))
@@ -135,6 +137,8 @@ impl SessionQuery {
                 .next_cursor
                 .map_or(0, |cursor| cursor.before);
         }
+        self.policy
+            .authorize_actor(&self.actor, &stream, SessionAccess::Read)?;
         Ok(summary)
     }
 }
@@ -143,24 +147,22 @@ impl SessionQuery {
     /// Rejected selections are observations, never the effective override.
     pub async fn model_selection(
         &self,
-        mut stream: SessionId,
+        mut stream: SessionStreamId,
     ) -> Result<Option<zeroclaw_api::session_events::capture::ModelOverrideSelection>, SessionError>
     {
         let mut frozen = None;
         let mut selected_branch = self.branch.clone();
         let mut visited = std::collections::HashSet::new();
         loop {
-            if !visited.insert(stream.clone()) {
+            if !visited.insert(stream) {
                 return Err(ReadError::Corrupt("copy source cycle".into()).into());
             }
-            let mut after = EventCursor::beginning(stream.clone());
+            let mut after = EventCursor::beginning(stream);
             let mut through = frozen.take();
             let mut history = Vec::new();
             loop {
-                let page = self
-                    .read_page(stream.clone(), after.clone(), through.clone(), 256)
-                    .await?;
-                through = Some(page.through.clone());
+                let page = self.read_page(stream, after, through, 256).await?;
+                through = Some(page.through);
                 if let Some(last) = page.events.last() {
                     after.sequence = last.sequence;
                 }
@@ -237,7 +239,7 @@ impl SessionQuery {
                     self.policy
                         .authorize_actor(&self.actor, &stream, SessionAccess::Read)?;
                     if let Some(source) = body {
-                        stream = source.cursor.session_id.clone();
+                        stream = source.cursor.stream_id;
                         selected_branch = Some(source.branch_id);
                         frozen = Some(source.cursor);
                         continue;
@@ -258,8 +260,7 @@ impl SessionQuery {
                 .await?;
             self.policy
                 .authorize_actor(&self.actor, &stream, SessionAccess::Read)?;
-            if control.session_id != stream
-                || control.body.kind() != EventKind::ControlInputRecorded
+            if control.stream_id != stream || control.body.kind() != EventKind::ControlInputRecorded
             {
                 return Err(
                     ReadError::Corrupt("model selection input scope mismatch".into()).into(),

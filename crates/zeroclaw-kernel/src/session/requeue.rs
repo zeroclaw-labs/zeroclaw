@@ -77,7 +77,7 @@ fn present(
 impl SessionCoordinator {
     pub(super) async fn requeue_for_dispatch(
         self: &Arc<Self>,
-        stream: SessionId,
+        stream: SessionStreamId,
         branch: BranchId,
         turn: TurnId,
     ) -> Result<Option<SessionEvent>, SessionError> {
@@ -118,7 +118,7 @@ impl SessionCoordinator {
 
     pub(super) fn turn_execution_binding(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         branch: &BranchId,
         turn: &TurnId,
     ) -> Result<StoredPayloadRef, SessionError> {
@@ -243,7 +243,7 @@ impl EngineSession {
                     ));
                 }
                 let mut cancelled = SessionEvent::typed(
-                    session.stream.clone(),
+                    session.stream,
                     EventData::TurnCancelled {
                         reason_key: reason,
                         unresolved_invocation_ids: vec![],
@@ -255,7 +255,7 @@ impl EngineSession {
                 cancelled.turn_id = Some(turn.clone());
                 cancelled.causation_id = Some(recovered.event_id.clone());
                 session.owner.store.append_batch(AppendRequest {
-                    session_id: session.stream.clone(),
+                    stream_id: session.stream,
                     expected_head: session.owner.store.head(&session.stream)?,
                     idempotency_key: format!("turn-outcome:{turn}"),
                     events: vec![cancelled],

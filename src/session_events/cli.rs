@@ -5,7 +5,7 @@ use zeroclaw_api::principal::PrincipalId;
 use zeroclaw_api::session_events::capture::{EngineTurnInput, SessionExecutionPort};
 use zeroclaw_api::session_events::{
     AppendRequest, BranchId, CaptureMode, Digest, EventActor, EventCursor, EventData, EventKind,
-    PayloadRecord, SessionEvent, SessionId, SessionStreamId, StoredPayloadRef,
+    PayloadRecord, SessionEvent, SessionStreamId, StoredPayloadRef,
 };
 use zeroclaw_infra::session_events::installation::{
     InstallationGuard, NativeBackend, creation_source,
@@ -18,7 +18,7 @@ use zeroclaw_runtime::live_config_authority::AgentExecutionCapability;
 struct CliAuthority {
     capability: AgentExecutionCapability,
     alias: String,
-    stream: SessionId,
+    stream: SessionStreamId,
     origin: zeroclaw_api::ingress::TurnOrigin,
     parent_alias: Option<String>,
 }
@@ -43,14 +43,14 @@ impl SessionAccessPolicy for CliAuthority {
     fn authorize_reasoning(
         &self,
         actor: &EventActor,
-        stream: &SessionId,
+        stream: &SessionStreamId,
     ) -> Result<(), SessionError> {
         self.authorize_actor(actor, stream, SessionAccess::Read)
     }
     fn authorize(
         &self,
         principal: &PrincipalId,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         access: SessionAccess,
     ) -> Result<(), SessionError> {
         if *principal != PrincipalId::shared_operator()
@@ -67,7 +67,7 @@ impl SessionAccessPolicy for CliAuthority {
 impl PermissionResolver for CliAuthority {
     fn tool_authority_evidence(
         &self,
-        stream: &zeroclaw_api::session_events::SessionId,
+        stream: &zeroclaw_api::session_events::SessionStreamId,
         name: &str,
     ) -> Result<serde_json::Value, zeroclaw_kernel::session::SessionError> {
         if stream != &self.stream {
@@ -97,7 +97,7 @@ impl PermissionResolver for CliAuthority {
     fn child_authority(
         &self,
         target: &str,
-        stream: &SessionId,
+        stream: &SessionStreamId,
     ) -> Result<Arc<dyn EngineSessionAuthority>, SessionError> {
         self.current()?;
         let handle = self.capability.config_handle();
@@ -111,7 +111,7 @@ impl PermissionResolver for CliAuthority {
         let child = Self {
             capability: self.capability.clone(),
             alias: target.into(),
-            stream: stream.clone(),
+            stream: *stream,
             origin: zeroclaw_api::ingress::TurnOrigin::SubTurn,
             parent_alias: Some(self.alias.clone()),
         };
@@ -119,7 +119,11 @@ impl PermissionResolver for CliAuthority {
         Ok(Arc::new(child))
     }
 
-    fn authorize_context(&self, stream: &SessionId, _: &BranchId) -> Result<(), SessionError> {
+    fn authorize_context(
+        &self,
+        stream: &SessionStreamId,
+        _: &BranchId,
+    ) -> Result<(), SessionError> {
         if stream != &self.stream {
             return Err(SessionError::PermissionDenied(
                 "CLI context scope mismatch".into(),
@@ -128,7 +132,7 @@ impl PermissionResolver for CliAuthority {
         self.current()
     }
     fn authorize(&self, intent: &EffectIntent) -> Result<(), SessionError> {
-        if intent.session_id != self.stream
+        if intent.stream_id != self.stream
             || !matches!(
                 intent.event.body.kind(),
                 EventKind::ProviderAttemptStarted
@@ -215,11 +219,11 @@ pub async fn open_cli_session(
             format!("cli-state-{}", Digest::from_bytes(&zeroclaw_api::session_events::canonical_json(
                 &serde_json::json!({"path":lease.path(),"agent":alias}),
             )?).as_str())
-        } else { SessionId::new().to_string() };
+        } else { SessionStreamId::new().to_string() };
         let family = format!("cli-{alias}-{identity}");
-        let stream = SessionId::parse(family.clone())?;
+        let stream = SessionStreamId::from_key(family.clone())?;
         let branch = BranchId::parse(format!("branch-{stream}"))?;
-        let session_id = stream.clone();
+        let session_id = zeroclaw_api::session_events::SessionId::parse(family.clone())?;
         zeroclaw_infra::session_events::upgrade::upgrade_installation(&data_dir, backend, |channel| {
             zeroclaw_session_host::legacy_session_owner(&capability.config_handle().read(), channel)
         })?;
@@ -239,7 +243,7 @@ pub async fn open_cli_session(
         if legacy {
             let state_path = lease.as_ref().ok_or_else(|| anyhow::Error::msg("CLI legacy import lease missing"))?.path().to_owned();
             let imported = import_legacy_snapshot(&data_dir, LegacyImport {
-                family:&family, owning_agent:&alias, target:backend, stream:stream.clone(), branch:branch.clone(),
+                family:&family, creation_source:"cli", owning_agent:&alias, target:backend, stream, branch:branch.clone(),
                 session:session_id.clone(), source_kind:"cli-state-json",
             }, || {
                 let mut options = std::fs::OpenOptions::new();
@@ -267,20 +271,22 @@ pub async fn open_cli_session(
             let store = open_event_store(&data_dir, match backend {NativeBackend::Sqlite=>"sqlite", NativeBackend::Jsonl=>"jsonl"})?;
             let key = format!("native-family-create:{stream}");
             if store.lookup_receipt(&stream, &key)?.is_none() {
-                let mut root = SessionEvent::typed(stream.clone(), EventData::SessionStarted {
+                let mut root = SessionEvent::typed(stream, EventData::SessionStarted {
+                    session_id:session_id.clone(),
                     owning_agent:alias.clone(), capture_mode:CaptureMode::Native,
+                    owner_principal_id:Some(PrincipalId::shared_operator()),
                 }, EventActor::Principal {principal_id:PrincipalId::shared_operator().0})?;
                 root.branch_id=Some(branch.clone());
                 let context_payload=PayloadRecord::json("session.context/v1", &serde_json::json!({"messages":[],"history_has_trim_breadcrumb":false}))?;
-                let mut context=SessionEvent::typed(stream.clone(), EventData::ContextProjectionCreated {
+                let mut context=SessionEvent::typed(stream, EventData::ContextProjectionCreated {
                     source_ranges:vec![], summary_ref:None, budget:0, reason_key:"initial_context".into(),
                     algorithm_version:"native-cli/v1".into(), result_ref:StoredPayloadRef::from(&context_payload),
                     summary_source_refs:vec![], transform_started_event_id:None,
                 }, EventActor::default())?;
                 context.branch_id=Some(branch.clone());
-                let (source, source_payload) = creation_source(stream.clone(), "cli")?;
+                let (source, source_payload) = creation_source(stream, "cli")?;
                 SessionCoordinator::new(Arc::clone(&store)).append(AppendRequest {
-                    session_id:stream.clone(), expected_head:EventCursor::beginning(stream.clone()), idempotency_key:key.clone(),
+                    stream_id: stream, expected_head:EventCursor::beginning(stream), idempotency_key:key.clone(),
                     events:vec![root,source,context], payloads:vec![context_payload,source_payload], erasure_reference_commitment:None,
                 })?;
             }
@@ -294,7 +300,7 @@ pub async fn open_cli_session(
             Some(lease) => Arc::new(ScopedEventStore::open_with_cli_lease(&data_dir, &family, Arc::new(lease))?),
             None => Arc::new(ScopedEventStore::open_with_execution_lease(&data_dir, &family, Arc::new(zeroclaw_infra::session_events::ownership::SessionExecutionLease::acquire(&data_dir,&family)?))?),
         };
-        let page=store.read_page(&stream,&EventCursor::beginning(stream.clone()),None,4)?;
+        let page=store.read_page(&stream,&EventCursor::beginning(stream),None,4)?;
         anyhow::ensure!(matches!(page.events.first().map(|event|&event.body.data),Some(EventData::SessionStarted {owning_agent,..}) if owning_agent==&alias),"CLI persisted owning agent differs");
         anyhow::ensure!(store.read_latest_event(&stream, &branch, None, &EventKind::ContextProjectionCreated)?.is_some(),"CLI initial context missing");
         Ok(CliSession {owner:Arc::new(SessionCoordinator::new(store).with_search(Arc::new(zeroclaw_infra::session_events::search::FullTextSearch))),authority:Arc::new(CliAuthority {capability,alias,stream,origin:zeroclaw_api::ingress::TurnOrigin::Interactive,parent_alias:None}),branch})
@@ -304,15 +310,12 @@ pub async fn open_cli_session(
     if persistent {
         session
             .owner
-            .recover_family(
-                session.authority.stream.clone(),
-                Arc::new(CliOwnershipRecovery),
-            )
+            .recover_session(session.authority.stream, Arc::new(CliOwnershipRecovery))
             .await?;
     }
     Ok(Arc::new(EngineSession::new(
         session.owner,
-        session.authority.stream.clone(),
+        session.authority.stream,
         session.branch,
         PrincipalId::shared_operator(),
         session.authority,
@@ -322,7 +325,7 @@ struct CliOwnershipRecovery;
 impl zeroclaw_kernel::session::recovery::StreamExecutionLossVerifier for CliOwnershipRecovery {
     fn verify_stream_loss(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         through: &EventCursor,
     ) -> Result<PayloadRecord, SessionError> {
         Ok(PayloadRecord::json(

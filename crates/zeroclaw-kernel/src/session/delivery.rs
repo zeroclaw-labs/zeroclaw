@@ -26,7 +26,7 @@ impl EngineSession {
             }),
         )?;
         let mut started = SessionEvent::typed(
-            self.stream.clone(),
+            self.stream,
             EventData::DeliveryStarted {
                 authorized_intent_ref: StoredPayloadRef::from(&payload),
             },
@@ -36,7 +36,7 @@ impl EngineSession {
         started.turn_id = turn;
         started.invocation_id = Some(InvocationId::new());
         let owner = self.owner.clone();
-        let stream = self.stream.clone();
+        let stream = self.stream;
         let authority = self.authority.clone();
         let event = started.clone();
         self.owner
@@ -59,7 +59,7 @@ impl EngineSession {
                 // Delivery reports already observed execution, including an
                 // uncertain result. It cannot restart a provider/tool effect.
                 owner.store.append_batch(AppendRequest {
-                    session_id: stream.clone(),
+                    stream_id: stream,
                     expected_head: owner.store.head(&stream)?,
                     idempotency_key: format!("delivery-start:{}", event.event_id),
                     events: vec![event],
@@ -115,13 +115,13 @@ impl EngineSession {
                 }
             }
         };
-        let mut outcome = SessionEvent::typed(self.stream.clone(), data, self.actor.clone())?;
+        let mut outcome = SessionEvent::typed(self.stream, data, self.actor.clone())?;
         outcome.branch_id = started.branch_id;
         outcome.turn_id = started.turn_id;
         outcome.invocation_id = started.invocation_id.clone();
         outcome.causation_id = Some(started.event_id);
         let owner = self.owner.clone();
-        let stream = self.stream.clone();
+        let stream = self.stream;
         let invocation = started
             .invocation_id
             .ok_or(SessionError::InvocationMismatch)?;

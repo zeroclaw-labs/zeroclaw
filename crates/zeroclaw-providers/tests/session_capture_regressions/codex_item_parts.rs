@@ -143,12 +143,7 @@ fn assert_reopened(
 ) {
     let reopened = open_event_store(h._dir.path(), backend).unwrap();
     let page = reopened
-        .read_page(
-            &h.stream,
-            &EventCursor::beginning(h.stream.clone()),
-            None,
-            1000,
-        )
+        .read_page(&h.stream, &EventCursor::beginning(h.stream), None, 1000)
         .unwrap();
     assert_eq!(page.events, events);
     let restored: ProviderResponsePayload =

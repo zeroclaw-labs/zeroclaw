@@ -17,7 +17,7 @@ pub struct LegacyImport<'a> {
     pub creation_source: &'a str,
     pub owning_agent: &'a str,
     pub target: NativeBackend,
-    pub stream: SessionId,
+    pub stream: SessionStreamId,
     pub branch: BranchId,
     pub session: SessionId,
     pub source_kind: &'a str,
@@ -34,7 +34,7 @@ pub fn import_legacy_snapshot(
     data_dir: &Path,
     command: LegacyImport<'_>,
     read_source: impl FnOnce() -> Result<LegacySnapshot, AppendError>,
-) -> Result<SessionId, AppendError> {
+) -> Result<SessionStreamId, AppendError> {
     let guard = installation::InstallationGuard::acquire(&data_dir.join("sessions"))?;
     if guard.active()?.0 != command.target {
         return Err(AppendError::InvalidTransition(
@@ -49,7 +49,7 @@ pub(super) fn import_snapshot(
     store: &dyn SessionEventStore,
     command: LegacyImport<'_>,
     snapshot: LegacySnapshot,
-) -> Result<SessionId, AppendError> {
+) -> Result<SessionStreamId, AppendError> {
     let completed = format!("legacy-family-import:{}", command.stream);
     if store
         .lookup_receipt(&command.stream, &completed)
@@ -80,7 +80,7 @@ pub(super) fn import_snapshot(
         let page = store
             .read_page(
                 &command.stream,
-                &EventCursor::beginning(command.stream.clone()),
+                &EventCursor::beginning(command.stream),
                 Some(&receipt.last),
                 32,
             )
@@ -102,8 +102,9 @@ pub(super) fn import_snapshot(
         };
         let value: serde_json::Value = serde_json::from_slice(&record.body).map_err(corrupt)?;
         let root_matches = matches!(page.events.first(),
-            Some(event) if event.session_id == command.session
-                && matches!(&event.body.data, EventData::SessionStarted { owning_agent, .. } if owning_agent == command.owning_agent));
+            Some(event) if event.stream_id == command.stream
+                && matches!(&event.body.data, EventData::SessionStarted { session_id, owning_agent, .. }
+                    if session_id == &command.session && owning_agent == command.owning_agent));
         if !root_matches
             || page
                 .events
@@ -122,8 +123,9 @@ pub(super) fn import_snapshot(
         }
     } else {
         let mut root = SessionEvent::typed(
-            command.stream.clone(),
+            command.stream,
             EventData::SessionStarted {
+                session_id: command.session.clone(),
                 owning_agent: command.owning_agent.into(),
                 capture_mode: CaptureMode::LegacyMessageOnly,
                 owner_principal_id: metadata
@@ -148,7 +150,7 @@ pub(super) fn import_snapshot(
             }),
         )?;
         let mut imported = SessionEvent::typed(
-            command.stream.clone(),
+            command.stream,
             EventData::LegacyHistoryImported {
                 source_kind: command.source_kind.into(),
                 import_receipt_ref: StoredPayloadRef::from(&evidence),
@@ -175,7 +177,7 @@ pub(super) fn import_snapshot(
             };
             let value = PayloadRecord::json(codec, &value)?;
             let mut event = SessionEvent::typed(
-                command.stream.clone(),
+                command.stream,
                 EventData::SessionMetadataChanged {
                     field,
                     new_value_ref: StoredPayloadRef::from(&value),
@@ -268,7 +270,7 @@ pub(super) fn import_snapshot(
         }))?,
     )?;
     let mut projection = SessionEvent::typed(
-        command.stream.clone(),
+        command.stream,
         EventData::ContextProjectionCreated {
             source_ranges: vec![],
             summary_ref: None,
@@ -282,8 +284,7 @@ pub(super) fn import_snapshot(
         EventActor::default(),
     )?;
     projection.branch_id = Some(command.branch.clone());
-    let (source, source_payload) =
-        creation_source(command.stream.clone(), command.creation_source)?;
+    let (source, source_payload) = creation_source(command.stream, command.creation_source)?;
     append(
         store,
         &command.stream,
@@ -297,18 +298,18 @@ pub(super) fn import_snapshot(
 fn corrupt(error: impl std::fmt::Display) -> AppendError {
     AppendError::Corrupt(error.to_string())
 }
-fn stable_payload(stream: &SessionId, kind: &str) -> Result<PayloadId, AppendError> {
+fn stable_payload(stream: &SessionStreamId, kind: &str) -> Result<PayloadId, AppendError> {
     Ok(PayloadId::parse(format!("legacy-{stream}-{kind}"))?)
 }
 fn append(
     store: &dyn SessionEventStore,
-    stream: &SessionId,
+    stream: &SessionStreamId,
     key: String,
     events: Vec<SessionEvent>,
     payloads: Vec<PayloadRecord>,
 ) -> Result<(), AppendError> {
     store.append_batch(AppendRequest {
-        session_id: stream.clone(),
+        stream_id: *stream,
         expected_head: store.head(stream).map_err(corrupt)?,
         idempotency_key: key,
         events,
@@ -355,7 +356,7 @@ fn flush_chunk(
         }))?,
     )?;
     let event = SessionEvent::typed(
-        command.stream.clone(),
+        command.stream,
         EventData::LegacyHistoryImported {
             source_kind: command.source_kind.into(),
             import_receipt_ref: StoredPayloadRef::from(&evidence),

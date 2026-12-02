@@ -523,7 +523,7 @@ mod tests {
             assert_eq!(acp.list_session_ids().expect("ACP list"), vec!["same"]);
             assert_eq!(rpc.list_session_ids().expect("RPC list"), vec!["same"]);
             let catalog = acp.catalog().expect("catalog");
-            let id = zeroclaw_api::session_events::SessionId::parse("same").expect("id");
+            let id = zeroclaw_api::session_events::SessionStreamId::from_key("same").expect("id");
             let record = catalog
                 .query()
                 .summary(&id)
@@ -554,10 +554,10 @@ mod tests {
             upgrade_installation(directory.path(), backend, |_| "agent".into()).expect("upgrade");
             let repository = SessionRepository::new(directory.path()).expect("repository");
             let catalog = repository.catalog().expect("catalog");
-            let original = SessionId::parse("original").expect("id");
-            let copied = SessionId::parse("copied").expect("id");
-            let nested = SessionId::parse("nested").expect("id");
-            for (target, source) in [(&copied, &original), (&nested, &copied)] {
+            let original = SessionStreamId::from_key("original").expect("id");
+            let copied = SessionStreamId::from_key("copied").expect("id");
+            let nested = SessionStreamId::from_key("nested").expect("id");
+            for (target, source) in [("copied", &original), ("nested", &copied)] {
                 let row = catalog
                     .query()
                     .summary(source)
@@ -566,7 +566,7 @@ mod tests {
                 catalog
                     .commands()
                     .create_copy(crate::session_events::catalog::SessionCopy {
-                        session_id: target,
+                        session_id: &SessionId::from(target),
                         source: &context_read::CopySource {
                             cursor: row.head,
                             branch_id: BranchId::parse(format!("branch-{source}")).expect("branch"),
@@ -582,7 +582,7 @@ mod tests {
             )
             .expect("later empty context");
             let mut context = SessionEvent::typed(
-                original.clone(),
+                original,
                 EventData::ContextProjectionCreated {
                     source_ranges: vec![],
                     summary_ref: None,
@@ -596,11 +596,12 @@ mod tests {
                 EventActor::default(),
             )
             .expect("context");
-            context.branch_id = Some(BranchId::parse("branch-original").expect("branch"));
+            context.branch_id =
+                Some(BranchId::parse(format!("branch-{original}")).expect("branch"));
             catalog
                 .store()
                 .append_batch(AppendRequest {
-                    session_id: original.clone(),
+                    stream_id: original,
                     expected_head: catalog.store().head(&original).expect("head"),
                     idempotency_key: "later-source-context".into(),
                     events: vec![context],

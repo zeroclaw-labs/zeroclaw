@@ -8,7 +8,7 @@ impl SessionAccessPolicy for Authority {
     fn authorize(
         &self,
         _: &PrincipalId,
-        _: &SessionId,
+        _: &SessionStreamId,
         _: SessionAccess,
     ) -> Result<(), SessionError> {
         Ok(())
@@ -18,13 +18,13 @@ impl PermissionResolver for Authority {
     fn authorize(&self, _: &EffectIntent) -> Result<(), SessionError> {
         Ok(())
     }
-    fn authorize_context(&self, _: &SessionId, _: &BranchId) -> Result<(), SessionError> {
+    fn authorize_context(&self, _: &SessionStreamId, _: &BranchId) -> Result<(), SessionError> {
         Ok(())
     }
     fn child_authority(
         &self,
         _: &str,
-        _: &SessionId,
+        _: &SessionStreamId,
     ) -> Result<Arc<dyn EngineSessionAuthority>, SessionError> {
         Ok(Arc::new(Self))
     }
@@ -81,19 +81,19 @@ impl SessionEventStore for PausedChildStore {
     }
     fn read_page(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         after: &EventCursor,
         through: Option<&EventCursor>,
         max_events: usize,
     ) -> Result<EventPage, ReadError> {
         self.inner.read_page(stream, after, through, max_events)
     }
-    fn head(&self, stream: &SessionId) -> Result<EventCursor, ReadError> {
+    fn head(&self, stream: &SessionStreamId) -> Result<EventCursor, ReadError> {
         self.inner.head(stream)
     }
     fn lookup_receipt(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         key: &str,
     ) -> Result<Option<AppendReceipt>, ReadError> {
         self.inner.lookup_receipt(stream, key)
@@ -104,18 +104,19 @@ impl SessionEventStore for PausedChildStore {
     fn erasure_scope(
         &self,
         targets: &[StoredPayloadRef],
-    ) -> Result<(Vec<SessionId>, Digest), AppendError> {
+    ) -> Result<(Vec<SessionStreamId>, Digest), AppendError> {
         self.inner.erasure_scope(targets)
     }
 }
 
 fn session(store: Arc<dyn SessionEventStore>) -> EngineSession {
     let owner = Arc::new(SessionCoordinator::new(store));
-    let stream = SessionId::new();
+    let stream = SessionStreamId::new();
     let branch = BranchId::new();
     let mut root = SessionEvent::typed(
-        stream.clone(),
+        stream,
         EventData::SessionStarted {
+            session_id: zeroclaw_api::session_events::SessionId::from(stream.to_string()),
             owning_agent: "fixture".into(),
             capture_mode: CaptureMode::Native,
             owner_principal_id: Some(PrincipalId("parent-owner".into())),
@@ -130,7 +131,7 @@ fn session(store: Arc<dyn SessionEventStore>) -> EngineSession {
     )
     .expect("context");
     let mut projection = SessionEvent::typed(
-        stream.clone(),
+        stream,
         EventData::ContextProjectionCreated {
             source_ranges: vec![],
             summary_ref: None,
@@ -147,8 +148,8 @@ fn session(store: Arc<dyn SessionEventStore>) -> EngineSession {
     projection.branch_id = Some(branch.clone());
     owner
         .append(AppendRequest {
-            session_id: stream.clone(),
-            expected_head: EventCursor::beginning(stream.clone()),
+            stream_id: stream,
+            expected_head: EventCursor::beginning(stream),
             idempotency_key: "root".into(),
             events: vec![root, projection],
             payloads: vec![context],
@@ -245,12 +246,28 @@ async fn dropped_child_initializer_waiter_settles_a_later_worker_result() {
                 .find(|event| event.body.kind() == EventKind::TurnCommitted)
                 .expect("parent terminal");
             assert!(committed.sequence < terminals[0].sequence);
-            let child = SessionId::parse(format!(
+            let child = SessionStreamId::from_key(format!(
                 "child-{}",
                 requested.invocation_id.as_ref().expect("invocation")
             ))
             .expect("child stream");
             let child_history = port.owner.stream_history(&child).expect("child history");
+            assert_eq!(history[0].sequence, 1);
+            assert_eq!(child_history[0].sequence, 1);
+            assert_ne!(port.stream, child);
+            assert!(
+                port.owner
+                    .store
+                    .read_page(&child, &EventCursor::beginning(port.stream), None, 1,)
+                    .is_err()
+            );
+            assert_eq!(
+                port.owner.store.session_id(&child).expect("child session"),
+                port.owner
+                    .store
+                    .session_id(&port.stream)
+                    .expect("parent session")
+            );
             assert!(matches!(
                 &child_history[0].body.data,
                 EventData::DerivedSessionStarted { owner_principal_id: Some(owner), .. }

@@ -6,7 +6,7 @@ use std::fs::File;
 
 pub struct SessionExecutionLease {
     directory: std::path::PathBuf,
-    session_id: String,
+    stream_id: String,
     lock: File,
 }
 impl SessionExecutionLease {
@@ -16,11 +16,12 @@ impl SessionExecutionLease {
         })
     }
     pub fn try_acquire(data_dir: &Path, family: &str) -> Result<Option<Self>, AppendError> {
+        let stream = SessionStreamId::from_key(family.to_owned())?;
         let directory = data_dir.join("sessions");
         filesystem::directory(&directory)?;
         let locks = directory.join("execution-owners");
         filesystem::directory(&locks)?;
-        let name = format!("{}.lock", Digest::from_bytes(family.as_bytes()).as_str());
+        let name = format!("{}.lock", stream);
         let lock = filesystem::file(&locks.join(name), false).map_err(jsonl::storage)?;
         match lock.try_lock() {
             Ok(()) => {}
@@ -29,12 +30,14 @@ impl SessionExecutionLease {
         }
         Ok(Some(Self {
             directory,
-            session_id: family.into(),
+            stream_id: stream.to_string(),
             lock,
         }))
     }
     pub(super) fn matches(&self, data_dir: &Path, family: &str) -> bool {
-        self.directory == data_dir.join("sessions") && self.session_id == family
+        self.directory == data_dir.join("sessions")
+            && SessionStreamId::from_key(family.to_owned())
+                .is_ok_and(|stream| self.stream_id == stream.to_string())
     }
 }
 impl Drop for SessionExecutionLease {

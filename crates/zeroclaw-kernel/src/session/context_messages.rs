@@ -19,7 +19,7 @@ pub(super) fn context_refs(
 
 pub(super) fn resolve_message(
     store: &dyn SessionEventStore,
-    stream: &SessionId,
+    stream: &SessionStreamId,
     item: &MessageRef,
 ) -> Result<Option<ConversationMessage>, SessionError> {
     zeroclaw_api::session_events::context_read::resolve_message(store, stream, item)
@@ -47,7 +47,7 @@ impl SessionCoordinator {
     /// Context projections and final settlement only reference that creation.
     pub(super) fn record_context_assistants(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         branch: &BranchId,
         turn: &TurnId,
         creation: &EventId,
@@ -144,7 +144,7 @@ impl SessionCoordinator {
                 },
             )?;
             let mut event = SessionEvent::typed(
-                stream.clone(),
+                *stream,
                 EventData::AssistantContentRecorded {
                     content_ref: StoredPayloadRef::from(&content),
                     provenance_refs: if matching_provider || Some(index) == final_index {
@@ -183,7 +183,7 @@ impl SessionCoordinator {
         extra: &[SessionEvent],
         extra_payloads: &[PayloadRecord],
     ) -> Result<ContextPlan, SessionError> {
-        let stream = &input.session_id;
+        let stream = &input.stream_id;
         let mut candidates = Vec::new();
         for item in context_refs(self.store.as_ref(), input)? {
             let Some(message) = resolve_message(self.store.as_ref(), stream, &item)? else {
@@ -323,7 +323,7 @@ impl SessionCoordinator {
         let ranges = coordinates
             .into_iter()
             .map(|(sequence, included)| SourceRange {
-                session_id: stream.clone(),
+                stream_id: *stream,
                 from_seq: sequence,
                 to_seq: sequence,
                 disposition: if included {

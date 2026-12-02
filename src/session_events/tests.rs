@@ -12,7 +12,7 @@ impl SessionAccessPolicy for Access {
     fn authorize(
         &self,
         _: &zeroclaw_api::principal::PrincipalId,
-        _: &SessionId,
+        _: &SessionStreamId,
         _: SessionAccess,
     ) -> Result<(), SessionError> {
         Ok(())
@@ -22,13 +22,13 @@ impl PermissionResolver for Access {
     fn child_authority(
         &self,
         _target: &str,
-        _stream: &SessionId,
+        _stream: &SessionStreamId,
     ) -> Result<Arc<dyn zeroclaw_kernel::session::engine::EngineSessionAuthority>, SessionError>
     {
         Ok(Arc::new(Access))
     }
 
-    fn authorize_context(&self, _: &SessionId, _: &BranchId) -> Result<(), SessionError> {
+    fn authorize_context(&self, _: &SessionStreamId, _: &BranchId) -> Result<(), SessionError> {
         Ok(())
     }
     fn authorize(&self, _: &EffectIntent) -> Result<(), SessionError> {
@@ -375,13 +375,15 @@ async fn existing_agent_executes_through_coordinator_and_does_not_replay_effects
     for backend in ["sqlite", "jsonl"] {
         let dir = tempfile::TempDir::new().expect("dir");
         let store = open_event_store(dir.path(), backend).expect("store");
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         let branch = BranchId::new();
         let mut root = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::SessionStarted {
+                session_id: zeroclaw_api::session_events::SessionId::from(stream.to_string()),
                 owning_agent: "fixture".into(),
                 capture_mode: CaptureMode::Native,
+                owner_principal_id: None,
             },
             EventActor::default(),
         )
@@ -401,7 +403,7 @@ async fn existing_agent_executes_through_coordinator_and_does_not_replay_effects
             PayloadRecord::json("session.context/v1", &serde_json::json!({"messages":[]}))
                 .expect("context");
         let mut projection = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::ContextProjectionCreated {
                 source_ranges: vec![],
                 summary_ref: None,
@@ -419,8 +421,8 @@ async fn existing_agent_executes_through_coordinator_and_does_not_replay_effects
         let context_event_id = projection.event_id.clone();
         store
             .append_batch(AppendRequest {
-                session_id: stream.clone(),
-                expected_head: EventCursor::beginning(stream.clone()),
+                stream_id: stream,
+                expected_head: EventCursor::beginning(stream),
                 idempotency_key: "root".into(),
                 events: vec![root, projection],
                 payloads: vec![ingress.clone(), binding.clone(), context],
@@ -507,7 +509,7 @@ async fn existing_agent_executes_through_coordinator_and_does_not_replay_effects
         let mut executor = EmbeddedTurnExecutor::new(&mut agent);
         let owner = Arc::new(SessionCoordinator::new(Arc::clone(&store)));
         let command = UserTurnCommand {
-            session_id: stream.clone(),
+            stream_id: stream,
             branch_id: branch,
             turn_id: TurnId::new(),
             message_id: MessageId::new(),
@@ -547,7 +549,7 @@ async fn existing_agent_executes_through_coordinator_and_does_not_replay_effects
         assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
         assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
         let events = store
-            .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 100)
+            .read_page(&stream, &EventCursor::beginning(stream), None, 100)
             .expect("events")
             .events;
         assert_eq!(
@@ -913,8 +915,8 @@ async fn child_capture_uses_a_distinct_stream_and_parent_receipt_never_replays()
         let events = native
             .query
             .read_page(
-                native.stream.clone(),
-                EventCursor::beginning(native.stream.clone()),
+                native.stream,
+                EventCursor::beginning(native.stream),
                 None,
                 100,
             )
@@ -934,13 +936,13 @@ async fn child_capture_uses_a_distinct_stream_and_parent_receipt_never_replays()
                     ..
                 } = &event.body.data
                 {
-                    Some(child_terminal_cursor.clone())
+                    Some(*child_terminal_cursor)
                 } else {
                     None
                 }
             })
             .expect("parent child settlement");
-        assert_ne!(completed.session_id, native.stream);
+        assert_ne!(completed.stream_id, native.stream);
         assert_eq!(
             events
                 .iter()
@@ -955,8 +957,8 @@ async fn child_capture_uses_a_distinct_stream_and_parent_receipt_never_replays()
         .expect("family store");
         let child = store
             .read_page(
-                &completed.session_id,
-                &EventCursor::beginning(completed.session_id.clone()),
+                &completed.stream_id,
+                &EventCursor::beginning(completed.stream_id),
                 Some(&completed),
                 100,
             )
@@ -1134,27 +1136,23 @@ async fn interrupted_child_is_recovered_without_replay(cli: bool) {
                 .await
                 .is_err()
         );
-        let family = if cli {
-            reopened
-                .families()
-                .await
-                .expect("families")
-                .into_iter()
-                .find(|family| family.starts_with("cli:"))
-                .expect("CLI family")
-        } else {
-            "interrupted-family".to_owned()
-        };
-        let store = zeroclaw_infra::session_events::family::FamilyEventStore::open(
+        let family = session
+            .history_reader()
+            .expect("bound history reader")
+            .current()
+            .await
+            .expect("current session")
+            .head
+            .stream_id
+            .to_string();
+        let store = zeroclaw_infra::session_events::scoped::ScopedEventStore::open(
             directory.path(),
             &family,
         )
         .expect("store");
-        let root = EngineSessionSource::stream_id(&reopened, &family)
-            .await
-            .expect("root");
+        let root = SessionStreamId::from_key(family.clone()).expect("root");
         let parent = store
-            .read_page(&root, &EventCursor::beginning(root.clone()), None, 256)
+            .read_page(&root, &EventCursor::beginning(root), None, 256)
             .expect("parent")
             .events;
         let invocation = parent
@@ -1162,9 +1160,9 @@ async fn interrupted_child_is_recovered_without_replay(cli: bool) {
             .find(|event| event.body.kind() == EventKind::ChildInvocationRequested)
             .and_then(|event| event.invocation_id.as_ref())
             .expect("child invocation");
-        let child = SessionId::parse(format!("child-{invocation}")).expect("child stream");
+        let child = SessionStreamId::from_key(format!("child-{invocation}")).expect("child stream");
         let events = store
-            .read_page(&child, &EventCursor::beginning(child.clone()), None, 256)
+            .read_page(&child, &EventCursor::beginning(child), None, 256)
             .expect("child")
             .events;
         assert_eq!(

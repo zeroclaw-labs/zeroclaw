@@ -7,7 +7,7 @@ pub(super) struct RepositoryView(pub SessionCatalog);
 
 impl RepositoryView {
     pub fn record(&self, id: &str) -> Result<Option<Session>> {
-        let stream = zeroclaw_api::session_events::SessionId::parse(id)?;
+        let stream = zeroclaw_api::session_events::SessionStreamId::from_key(id)?;
         Ok(self
             .0
             .query()
@@ -16,7 +16,7 @@ impl RepositoryView {
     }
 
     pub fn detail(&self, id: &str) -> Result<Option<SessionDetail>> {
-        let stream = zeroclaw_api::session_events::SessionId::parse(id)?;
+        let stream = zeroclaw_api::session_events::SessionStreamId::from_key(id)?;
         Ok(self
             .0
             .query()
@@ -36,8 +36,15 @@ impl RepositoryView {
         alias: &str,
         fields: Vec<(&str, serde_json::Value)>,
     ) -> Result<i64> {
-        let stream = zeroclaw_api::session_events::SessionId::parse(id)?;
+        let stream = zeroclaw_api::session_events::SessionStreamId::from_key(id)?;
         if let Some(record) = self.0.query().summary(&stream)? {
+            anyhow::ensure!(
+                record
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|session| session.as_str() == id),
+                "session logical identity differs"
+            );
             anyhow::ensure!(!record.closed && !record.deleted, "session already exists");
             anyhow::ensure!(
                 record.owning_agent.as_deref() == Some(alias),
@@ -103,8 +110,8 @@ impl RepositoryView {
         let mut messages = Vec::new();
         let mut trim_breadcrumb = false;
         let mut context = record.context.clone();
-        let mut session_id = record.stream().clone();
-        let mut visited = std::collections::HashSet::from([session_id.clone()]);
+        let mut session_id = *record.stream();
+        let mut visited = std::collections::HashSet::from([session_id]);
         while let Some(event) = context.as_ref() {
             let EventData::ContextProjectionCreated { result_ref, .. } = &event.body.data else {
                 anyhow::bail!("context source kind mismatch");
@@ -114,11 +121,8 @@ impl RepositoryView {
             let Some(source) = context_read::copy_source(&body)? else {
                 break;
             };
-            anyhow::ensure!(
-                visited.insert(source.cursor.session_id.clone()),
-                "copy source cycle"
-            );
-            session_id = source.cursor.session_id.clone();
+            anyhow::ensure!(visited.insert(source.cursor.stream_id), "copy source cycle");
+            session_id = source.cursor.stream_id;
             context = Some(context_read::projection_at(self.0.store(), &source)?);
         }
         if let Some(context) = &context {

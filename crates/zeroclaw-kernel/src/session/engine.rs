@@ -31,7 +31,7 @@ pub trait EngineSessionSource: Send + Sync {
     async fn stream_id(&self, family: &str) -> Result<SessionStreamId, ContractError>;
     /// Routing metadata for the trusted authorization resolver. A transport
     /// must authorize before disclosing this descriptor to a caller.
-    async fn describe(&self, session_id: String) -> anyhow::Result<Option<SessionDescriptor>>;
+    async fn describe(&self, stream_id: String) -> anyhow::Result<Option<SessionDescriptor>>;
     async fn sessions(&self) -> anyhow::Result<Vec<String>>;
     /// Discovery uses the rebuildable metadata index, never one history replay
     /// per session. Filter with current authority before applying the limit.
@@ -54,10 +54,10 @@ pub trait EngineSessionSource: Send + Sync {
     }
     /// `creation_source` records the initial entrance protocol when creating
     /// a session. Reopening preserves that value; identity and routing use
-    /// only the supplied canonical `session_id`.
+    /// only the supplied canonical `stream_id`.
     async fn open(
         &self,
-        session_id: String,
+        stream_id: String,
         creation_source: &str,
         alias: String,
         principal: PrincipalId,
@@ -82,7 +82,7 @@ pub trait EngineSessionSource: Send + Sync {
     /// querying never creates a session or re-executes a prior effect.
     async fn query(
         &self,
-        session_id: String,
+        stream_id: String,
         principal: PrincipalId,
         policy: Arc<dyn SessionAccessPolicy>,
     ) -> anyhow::Result<Option<SessionReadHandle>>;
@@ -90,20 +90,20 @@ pub trait EngineSessionSource: Send + Sync {
 
 #[derive(Clone, Debug)]
 pub struct SessionDescriptor {
-    pub stream: SessionId,
+    pub stream: SessionStreamId,
     pub owning_agent: String,
     pub owner: Option<String>,
 }
 
 pub struct SessionReadHandle {
-    pub stream: SessionId,
+    pub stream: SessionStreamId,
     pub query: SessionQuery,
 }
 
 #[async_trait::async_trait]
 impl views::SessionHistoryReadPort for EngineSession {
     async fn current(&self) -> anyhow::Result<views::SessionSummary> {
-        Ok(self.query().summary(self.stream.clone()).await?)
+        Ok(self.query().summary(self.stream).await?)
     }
 
     async fn list(&self, limit: usize) -> anyhow::Result<Vec<views::SessionSummary>> {
@@ -124,7 +124,7 @@ impl views::SessionHistoryReadPort for EngineSession {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let current = self.query().summary(self.stream.clone()).await?;
+        let current = self.query().summary(self.stream).await?;
         if current.closed
             || current
                 .fields
@@ -139,19 +139,18 @@ impl views::SessionHistoryReadPort for EngineSession {
 
     async fn history(
         &self,
-        session_id: &str,
+        stream_id: &str,
         limit: usize,
     ) -> anyhow::Result<Option<views::HistoricalMessagePage>> {
-        if session_id == self.stream.as_str() {
+        if stream_id == self.stream.to_string() {
             return Ok(Some(
-                self.query()
-                    .message_page(self.stream.clone(), None, limit)
-                    .await?,
+                self.query().message_page(self.stream, None, limit).await?,
             ));
         }
         if let (Some(source), EventActor::Principal { principal_id }) = (&self.source, &self.actor)
         {
-            let stream = zeroclaw_api::session_events::SessionId::parse(session_id.to_owned())?;
+            let stream =
+                zeroclaw_api::session_events::SessionStreamId::from_key(stream_id.to_owned())?;
             match SessionAccessPolicy::authorize_actor(
                 self.authority.as_ref(),
                 &self.actor,
@@ -164,7 +163,7 @@ impl views::SessionHistoryReadPort for EngineSession {
             }
             if let Some(native) = source
                 .query(
-                    session_id.into(),
+                    stream_id.into(),
                     PrincipalId(principal_id.clone()),
                     self.authority.clone(),
                 )
@@ -185,7 +184,7 @@ impl views::SessionHistoryReadPort for EngineSession {
 #[derive(Clone)]
 pub struct EngineSession {
     pub(super) owner: Arc<SessionCoordinator>,
-    pub(super) stream: SessionId,
+    pub(super) stream: SessionStreamId,
     pub(super) branch: BranchId,
     pub(super) actor: EventActor,
     pub(super) authority: Arc<dyn EngineSessionAuthority>,
@@ -212,7 +211,7 @@ impl EngineSession {
     }
     pub fn new(
         owner: Arc<SessionCoordinator>,
-        stream: SessionId,
+        stream: SessionStreamId,
         branch: BranchId,
         principal: PrincipalId,
         authority: Arc<dyn EngineSessionAuthority>,
@@ -260,7 +259,7 @@ impl EngineSession {
         input_payloads.extend(route);
         let context = self.latest_context().await?;
         Ok(UserTurnCommand {
-            session_id: self.stream.clone(),
+            stream_id: self.stream,
             branch_id: self.branch.clone(),
             turn_id: turn.clone(),
             message_id: MessageId::parse(format!("message-{turn}"))?,
@@ -275,7 +274,7 @@ impl EngineSession {
     }
     pub fn with_actor(
         owner: Arc<SessionCoordinator>,
-        stream: SessionId,
+        stream: SessionStreamId,
         branch: BranchId,
         actor: EventActor,
         authority: Arc<dyn EngineSessionAuthority>,
@@ -307,7 +306,7 @@ impl EngineSession {
         self.authority
             .authorize_context(&self.stream, &self.branch)?;
         let owner = self.owner.clone();
-        let stream = self.stream.clone();
+        let stream = self.stream;
         let branch = self.branch.clone();
         let event = self
             .owner
@@ -377,7 +376,7 @@ impl zeroclaw_api::session_events::capture::SessionContextPort for EngineSession
             .await
     }
     async fn restore_model_override(&self) -> anyhow::Result<Option<ModelOverrideSelection>> {
-        Ok(self.query().model_selection(self.stream.clone()).await?)
+        Ok(self.query().model_selection(self.stream).await?)
     }
 
     async fn restore_context(&self) -> anyhow::Result<Option<ContextSnapshot>> {
@@ -430,7 +429,7 @@ impl zeroclaw_api::session_events::capture::SessionContextPort for EngineSession
         self.owner
             .replace_context(
                 super::ContextMaintenanceCommand {
-                    stream: self.stream.clone(),
+                    stream: self.stream,
                     branch: self.branch.clone(),
                     input_projection: input.event_id,
                     execution_binding: binding,
@@ -613,7 +612,7 @@ impl zeroclaw_api::session_events::capture::SessionExecutionPort for EngineSessi
         );
         let rejected_input = input.clone();
         let execution = ACTIVE_ENGINE_SESSION.scope(
-            (self.stream.clone(), self.branch.clone()),
+            (self.stream, self.branch.clone()),
             zeroclaw_api::session_events::capture::scope_engine_input(input, execution),
         );
         let receipt = match &self.source {
@@ -670,9 +669,9 @@ impl zeroclaw_api::session_events::capture::SessionExecutionPort for EngineSessi
             .on_branch(self.branch.clone());
         let page = query
             .read_page(
-                self.stream.clone(),
+                self.stream,
                 EventCursor {
-                    session_id: self.stream.clone(),
+                    stream_id: self.stream,
                     sequence: receipt.first.sequence - 1,
                 },
                 Some(receipt.last),
@@ -685,7 +684,7 @@ impl zeroclaw_api::session_events::capture::SessionExecutionPort for EngineSessi
             .ok_or_else(|| anyhow::Error::msg("turn terminal missing"))?;
         let PayloadRead::Present(completion) = query
             .read_payload(
-                self.stream.clone(),
+                self.stream,
                 PayloadSelector {
                     event_sequence: terminal.sequence,
                     reference_path: vec![0],
@@ -715,7 +714,7 @@ impl zeroclaw_api::session_events::capture::SessionExecutionPort for EngineSessi
                 .await?;
         let PayloadRead::Present(content) = query
             .read_payload(
-                self.stream.clone(),
+                self.stream,
                 PayloadSelector {
                     event_sequence: content_event.sequence,
                     reference_path: vec![0],
@@ -731,7 +730,7 @@ impl zeroclaw_api::session_events::capture::SessionExecutionPort for EngineSessi
             if matches!(part, RecordedContentPart::Text { .. }) {
                 let PayloadRead::Present(leaf) = query
                     .read_payload(
-                        self.stream.clone(),
+                        self.stream,
                         PayloadSelector {
                             event_sequence: content_event.sequence,
                             reference_path: vec![0, index],
@@ -754,7 +753,7 @@ tokio::task_local! {
     static ENGINE_SESSION_SOURCE: Arc<dyn EngineSessionSource>;
     // A task-bound execution coordinate, derived from the admitted command.
     // It never owns history, policy or scheduling state.
-    static ACTIVE_ENGINE_SESSION: (SessionId, BranchId);
+    static ACTIVE_ENGINE_SESSION: (SessionStreamId, BranchId);
 }
 pub async fn scope_engine_session_source<F: std::future::Future>(
     source: Arc<dyn EngineSessionSource>,
@@ -794,7 +793,7 @@ impl SessionAccessPolicy for EngineContextReader {
     fn authorize(
         &self,
         principal: &PrincipalId,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         access: SessionAccess,
     ) -> Result<(), SessionError> {
         SessionAccessPolicy::authorize(self.authority.as_ref(), principal, stream, access)
@@ -802,7 +801,7 @@ impl SessionAccessPolicy for EngineContextReader {
     fn authorize_actor(
         &self,
         actor: &EventActor,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         access: SessionAccess,
     ) -> Result<(), SessionError> {
         self.authority.authorize_actor(actor, stream, access)
@@ -810,7 +809,7 @@ impl SessionAccessPolicy for EngineContextReader {
     fn authorize_reasoning(
         &self,
         actor: &EventActor,
-        stream: &SessionId,
+        stream: &SessionStreamId,
     ) -> Result<(), SessionError> {
         self.authority
             .authorize_actor(actor, stream, SessionAccess::Read)?;

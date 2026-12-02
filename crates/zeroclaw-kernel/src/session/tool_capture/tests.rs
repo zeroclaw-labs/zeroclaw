@@ -7,7 +7,7 @@ mod approval_replacement;
 
 struct Authority(AtomicBool);
 impl PermissionResolver for Authority {
-    fn authorize_context(&self, _: &SessionId, _: &BranchId) -> Result<(), SessionError> {
+    fn authorize_context(&self, _: &SessionStreamId, _: &BranchId) -> Result<(), SessionError> {
         if self.0.load(Ordering::SeqCst) {
             Ok(())
         } else {
@@ -53,19 +53,19 @@ impl SessionEventStore for RejectionFailureStore {
     }
     fn read_page(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         after: &EventCursor,
         through: Option<&EventCursor>,
         max_events: usize,
     ) -> Result<EventPage, ReadError> {
         self.inner.read_page(stream, after, through, max_events)
     }
-    fn head(&self, stream: &SessionId) -> Result<EventCursor, ReadError> {
+    fn head(&self, stream: &SessionStreamId) -> Result<EventCursor, ReadError> {
         self.inner.head(stream)
     }
     fn lookup_receipt(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         key: &str,
     ) -> Result<Option<AppendReceipt>, ReadError> {
         self.inner.lookup_receipt(stream, key)
@@ -76,7 +76,7 @@ impl SessionEventStore for RejectionFailureStore {
     fn erasure_scope(
         &self,
         targets: &[StoredPayloadRef],
-    ) -> Result<(Vec<SessionId>, Digest), AppendError> {
+    ) -> Result<(Vec<SessionStreamId>, Digest), AppendError> {
         self.inner.erasure_scope(targets)
     }
 }
@@ -85,7 +85,7 @@ struct Harness {
     _dir: tempfile::TempDir,
     store: Arc<dyn SessionEventStore>,
     owner: Arc<SessionCoordinator>,
-    stream: SessionId,
+    stream: SessionStreamId,
     branch: BranchId,
     turn: TurnId,
     context: EventId,
@@ -103,7 +103,7 @@ impl Harness {
             fail_rejection: Arc::clone(&fail_rejection),
             append_time: Arc::clone(&append_time),
         });
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         let branch = BranchId::new();
         let turn = TurnId::new();
         let content = PayloadRecord::json(
@@ -118,8 +118,9 @@ impl Harness {
             PayloadRecord::json("session.evidence/v1", &serde_json::json!({"fixture":true}))
                 .expect("evidence");
         let mut root = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::SessionStarted {
+                session_id: zeroclaw_api::session_events::SessionId::from(stream.to_string()),
                 owning_agent: "fixture".into(),
                 capture_mode: CaptureMode::Native,
                 owner_principal_id: None,
@@ -130,7 +131,7 @@ impl Harness {
         root.branch_id = Some(branch.clone());
         let make = |data| {
             let mut event =
-                SessionEvent::typed(stream.clone(), data, EventActor::default()).expect("event");
+                SessionEvent::typed(stream, data, EventActor::default()).expect("event");
             event.branch_id = Some(branch.clone());
             event.turn_id = Some(turn.clone());
             event
@@ -162,8 +163,8 @@ impl Harness {
         let context = projection.event_id.clone();
         store
             .append_batch(AppendRequest {
-                session_id: stream.clone(),
-                expected_head: EventCursor::beginning(stream.clone()),
+                stream_id: stream,
+                expected_head: EventCursor::beginning(stream),
                 idempotency_key: "fixture".into(),
                 events: vec![root, accepted, started, projection],
                 payloads: vec![content, evidence, context_record],
@@ -187,7 +188,7 @@ impl Harness {
         self.store
             .read_page(
                 &self.stream,
-                &EventCursor::beginning(self.stream.clone()),
+                &EventCursor::beginning(self.stream),
                 None,
                 100,
             )
@@ -209,7 +210,7 @@ impl Harness {
         execution_arguments: serde_json::Value,
     ) -> Arc<dyn PreparedToolPort> {
         let provider = self.owner.provider_capture(
-            self.stream.clone(),
+            self.stream,
             self.branch.clone(),
             self.turn.clone(),
             self.context.clone(),
@@ -273,7 +274,7 @@ impl Harness {
             .await
             .expect("provider completed");
         let tools = self.owner.tool_capture(
-            self.stream.clone(),
+            self.stream,
             self.branch.clone(),
             self.turn.clone(),
             self.authority.clone(),
@@ -364,7 +365,7 @@ async fn proposal_still_requires_current_provider_call_identity() {
             let h = Harness::new(backend);
             let _prepared = h.prepare(text_protocol).await;
             let tools = h.owner.tool_capture(
-                h.stream.clone(),
+                h.stream,
                 h.branch.clone(),
                 h.turn.clone(),
                 h.authority.clone(),
@@ -492,7 +493,7 @@ async fn approval_deadlines_follow_owner_intent_and_preserve_legacy_values() {
 struct ApprovalOwnerChannel {
     unsupported: bool,
     store: Arc<dyn SessionEventStore>,
-    stream: SessionId,
+    stream: SessionStreamId,
     append_time: Arc<AtomicI64>,
     response_time: Timestamp,
     source: zeroclaw_api::channel::ApprovalSource,
@@ -528,7 +529,7 @@ impl zeroclaw_api::channel::Channel for ApprovalOwnerChannel {
     ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
         let events = self.store.read_page(
             &self.stream,
-            &EventCursor::beginning(self.stream.clone()),
+            &EventCursor::beginning(self.stream),
             None,
             100,
         )?;
@@ -591,7 +592,7 @@ async fn approval_gate_preserves_owner_outcome_and_long_wait_without_invented_ex
             let channel = ApprovalOwnerChannel {
                 unsupported: source_key == "unsupported_backchannel",
                 store: Arc::clone(&h.store),
-                stream: h.stream.clone(),
+                stream: h.stream,
                 append_time: Arc::clone(&h.append_time),
                 response_time: requested_at + 301_000,
                 source,
@@ -748,7 +749,7 @@ async fn rejected_replies_keep_bound_approval_identity_without_resolving_it() {
         assert_eq!(rejections.len(), 2);
         assert_ne!(rejections[0].event_id, rejections[1].event_id);
         for event in rejections {
-            assert_eq!(event.session_id, request.session_id);
+            assert_eq!(event.stream_id, request.stream_id);
             assert_eq!(event.branch_id, request.branch_id);
             assert_eq!(event.turn_id, request.turn_id);
             assert_eq!(event.invocation_id, request.invocation_id);
@@ -1060,7 +1061,7 @@ async fn approval_resolution_preserves_the_exact_authenticated_reply_decision() 
                 let resolution = PayloadRecord::json("session.approval-resolution/v1", &resolution)
                     .expect("resolution payload");
                 let mut event = SessionEvent::typed(
-                    h.stream.clone(),
+                    h.stream,
                     EventData::ApprovalResolved {
                         request_id: request_id.clone(),
                         resolution_ref: StoredPayloadRef::from(&resolution),
@@ -1075,8 +1076,8 @@ async fn approval_resolution_preserves_the_exact_authenticated_reply_decision() 
                 let error = h
                     .store
                     .append_batch(AppendRequest {
-                        session_id: h.stream.clone(),
-                        expected_head: head.clone(),
+                        stream_id: h.stream,
+                        expected_head: head,
                         idempotency_key: format!("mismatched-resolution:{attempted_decision:?}"),
                         events: vec![event],
                         payloads: vec![evidence, resolution],
@@ -1226,7 +1227,7 @@ async fn approval_resolution_rejects_another_invocations_delivered_reply() {
         let second = h
             .owner
             .tool_capture(
-                h.stream.clone(),
+                h.stream,
                 h.branch.clone(),
                 h.turn.clone(),
                 h.authority.clone(),
@@ -1466,7 +1467,7 @@ struct OwnershipLost;
 impl super::super::recovery::StreamExecutionLossVerifier for OwnershipLost {
     fn verify_stream_loss(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         through: &EventCursor,
     ) -> Result<PayloadRecord, SessionError> {
         PayloadRecord::json(
@@ -1499,7 +1500,7 @@ async fn recovery_invalidates_pending_and_unconsumed_approvals() {
             }
             h.owner
                 .recover_interrupted_stream(
-                    h.stream.clone(),
+                    h.stream,
                     "approval-owner-lost".into(),
                     Arc::new(OwnershipLost),
                 )

@@ -4,8 +4,8 @@ use super::installation::{InstallationGuard, creation_source};
 use super::*;
 use std::collections::BTreeMap;
 use zeroclaw_api::session_events::{
-    BranchId, CaptureMode, EventActor, EventData, RangeDisposition, SessionId, SourceRange,
-    StoredPayloadRef,
+    BranchId, CaptureMode, EventActor, EventData, RangeDisposition, SessionId, SessionStreamId,
+    SourceRange, StoredPayloadRef,
 };
 
 fn string_field(fields: &BTreeMap<String, serde_json::Value>, keys: &[&str]) -> Option<String> {
@@ -194,7 +194,7 @@ impl SessionCatalog {
 impl SessionQuery<'_> {
     pub(crate) fn index_record(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
     ) -> Result<Option<SessionIndexRecord>, ReadError> {
         if self.temporary_root(stream)?.is_some() {
             return Ok(None);
@@ -204,11 +204,14 @@ impl SessionQuery<'_> {
 
     /// A child's lifetime follows its canonical parent request. Protocol
     /// metadata and user-provided parent labels cannot extend that lifetime.
-    fn temporary_root(&self, stream: &SessionId) -> Result<Option<SessionId>, ReadError> {
-        let mut current = stream.clone();
+    fn temporary_root(
+        &self,
+        stream: &SessionStreamId,
+    ) -> Result<Option<SessionStreamId>, ReadError> {
+        let mut current = *stream;
         let mut visited = std::collections::HashSet::new();
         loop {
-            if !visited.insert(current.clone()) {
+            if !visited.insert(current) {
                 return Err(ReadError::Corrupt("cyclic session derivation".into()));
             }
             let Some(detail) = self.project_at(&current, false, None, None)? else {
@@ -225,7 +228,7 @@ impl SessionQuery<'_> {
             let root = self
                 .catalog
                 .store
-                .read_page(&current, &EventCursor::beginning(current.clone()), None, 1)?
+                .read_page(&current, &EventCursor::beginning(current), None, 1)?
                 .events
                 .into_iter()
                 .next()
@@ -242,18 +245,18 @@ impl SessionQuery<'_> {
                     })?,
                 )?
                 .ok_or_else(|| ReadError::Gap("derived session parent request missing".into()))?;
-            current = request.session_id;
+            current = request.stream_id;
         }
     }
 
     fn index_record_at(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         through: Option<&EventCursor>,
         branch: Option<&BranchId>,
-        visited: &mut std::collections::HashSet<SessionId>,
+        visited: &mut std::collections::HashSet<SessionStreamId>,
     ) -> Result<Option<SessionIndexRecord>, ReadError> {
-        if !visited.insert(stream.clone()) {
+        if !visited.insert(*stream) {
             return Err(ReadError::Corrupt("copy source cycle".into()));
         }
         let Some(detail) = self.project_at(stream, false, through, branch)? else {
@@ -262,12 +265,12 @@ impl SessionQuery<'_> {
         let session = &detail.session;
         let mut first_user_message_id = None;
         let mut first_user_preview = None;
-        let mut parent_session_id = None;
+        let mut parent_stream_id = None;
         let mut parent_agent = None;
         let mut derived_child = false;
         let mut inherited_message_count = 0;
-        if let Some(value) = session.fields.get("parent_session_id") {
-            parent_session_id = serde_json::from_value(value.clone()).ok();
+        if let Some(value) = session.fields.get("parent_stream_id") {
+            parent_stream_id = serde_json::from_value(value.clone()).ok();
         }
         let mut indexed_cwd = None;
         let mut indexed_provider = None;
@@ -276,7 +279,7 @@ impl SessionQuery<'_> {
         let lineage = branch
             .map(|branch| self.branch_lineage(stream, &head, branch))
             .transpose()?;
-        let mut cursor = EventCursor::beginning(stream.clone());
+        let mut cursor = EventCursor::beginning(*stream);
         while cursor.sequence < head.sequence {
             let page = self
                 .catalog
@@ -301,9 +304,9 @@ impl SessionQuery<'_> {
                                 .ok_or_else(|| {
                                     ReadError::Corrupt("copy source coordinate missing".into())
                                 })?;
-                        parent_session_id = Some(source.cursor.session_id.clone());
+                        parent_stream_id = Some(source.cursor.stream_id);
                         if let Some(source) = self.index_record_at(
-                            &source.cursor.session_id,
+                            &source.cursor.stream_id,
                             Some(&source.cursor),
                             Some(&source.branch_id),
                             visited,
@@ -437,8 +440,8 @@ impl SessionQuery<'_> {
                         if let Some(causation) = &event.causation_id
                             && let Some(parent) = self.catalog.store.read_event(causation)?
                         {
-                            parent_session_id = Some(parent.session_id.clone());
-                            if let Some(parent_session) = self.project(&parent.session_id, false)? {
+                            parent_stream_id = Some(parent.stream_id);
+                            if let Some(parent_session) = self.project(&parent.stream_id, false)? {
                                 parent_agent = parent_session.owning_agent.clone();
                             }
                         }
@@ -458,7 +461,8 @@ impl SessionQuery<'_> {
             metadata["session_kind"] = serde_json::json!("child_agent");
         }
         Ok(Some(SessionIndexRecord {
-            session_id: stream.clone(),
+            session_id: self.catalog.store.session_id(stream)?,
+            stream_id: *stream,
             owner_principal_id: session.owner_principal_id.clone(),
             creation_source: session.creation_source().map(str::to_owned),
             title: session
@@ -489,7 +493,7 @@ impl SessionQuery<'_> {
                 .or_else(|| string_field(&session.fields, &["model", "model_name"])),
             category: string_field(&session.fields, &["category", "session_category"]),
             project: string_field(&session.fields, &["project", "project_id"]),
-            parent_session_id,
+            parent_stream_id,
             owning_agent: session
                 .owning_agent
                 .clone()
@@ -550,7 +554,15 @@ impl SessionQuery<'_> {
     ) -> Result<Vec<(String, zeroclaw_api::session_events::catalog::Session)>, ReadError> {
         let mut result = Vec::new();
         for record in self.index_records_for_owner(owner)? {
-            let key = record.session_id.as_str().to_owned();
+            if record
+                .metadata
+                .get("session_kind")
+                .and_then(serde_json::Value::as_str)
+                == Some("child_agent")
+            {
+                continue;
+            }
+            let key = record.session_id.to_string();
             let mut fields = match record.metadata {
                 serde_json::Value::Object(values) => values.into_iter().collect(),
                 _ => BTreeMap::new(),
@@ -586,6 +598,7 @@ impl SessionQuery<'_> {
             result.push((
                 key,
                 zeroclaw_api::session_events::catalog::Session {
+                    session_id: Some(record.session_id),
                     owning_agent: record.owning_agent,
                     owner_principal_id: record.owner_principal_id,
                     fields,
@@ -594,7 +607,7 @@ impl SessionQuery<'_> {
                     created_at: record.created_at,
                     last_activity: record.last_activity,
                     head: EventCursor {
-                        session_id: record.session_id,
+                        stream_id: record.stream_id,
                         sequence: record.head_sequence,
                     },
                     message_count: record.message_count,
@@ -624,33 +637,33 @@ impl SessionQuery<'_> {
         Ok(bounded_preview(&preview))
     }
 
-    pub fn detail(&self, stream: &SessionId) -> Result<Option<SessionDetail>, ReadError> {
+    pub fn detail(&self, stream: &SessionStreamId) -> Result<Option<SessionDetail>, ReadError> {
         self.project(stream, true)
     }
 
-    pub fn summary(&self, stream: &SessionId) -> Result<Option<Session>, ReadError> {
+    pub fn summary(&self, stream: &SessionStreamId) -> Result<Option<Session>, ReadError> {
         Ok(self.project(stream, false)?.map(|detail| detail.session))
     }
 
     fn project(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         include_context: bool,
     ) -> Result<Option<SessionDetail>, ReadError> {
         let Some(mut detail) = self.project_at(stream, include_context, None, None)? else {
             return Ok(None);
         };
         if detail.session.owning_agent.is_none() {
-            let mut current = stream.clone();
+            let mut current = *stream;
             let mut visited = std::collections::HashSet::new();
             loop {
-                if !visited.insert(current.clone()) {
+                if !visited.insert(current) {
                     return Err(ReadError::Corrupt("cyclic session derivation".into()));
                 }
                 let root = self
                     .catalog
                     .store
-                    .read_page(&current, &EventCursor::beginning(current.clone()), None, 1)?
+                    .read_page(&current, &EventCursor::beginning(current), None, 1)?
                     .events
                     .into_iter()
                     .next()
@@ -675,12 +688,13 @@ impl SessionQuery<'_> {
                         "derived session parent kind invalid".into(),
                     ));
                 }
-                current = request.session_id;
+                current = request.stream_id;
                 let parent = self
                     .project_at(&current, false, None, None)?
                     .ok_or_else(|| ReadError::Gap("derived session parent missing".into()))?;
                 if let Some(agent) = parent.session.owning_agent {
                     detail.session.owning_agent = Some(agent);
+                    detail.session.session_id = parent.session.session_id;
                     break;
                 }
             }
@@ -690,14 +704,14 @@ impl SessionQuery<'_> {
 
     fn project_at(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         include_context: bool,
         through: Option<&EventCursor>,
         branch: Option<&BranchId>,
     ) -> Result<Option<SessionDetail>, ReadError> {
         let actual = self.catalog.store.head(stream)?;
-        let head = through.cloned().unwrap_or(actual.clone());
-        if head.session_id != *stream || head.sequence > actual.sequence {
+        let head = through.cloned().unwrap_or(actual);
+        if head.stream_id != *stream || head.sequence > actual.sequence {
             return Err(ReadError::Gap(
                 "session projection prefix unavailable".into(),
             ));
@@ -708,8 +722,8 @@ impl SessionQuery<'_> {
         let lineage = branch
             .map(|branch| self.branch_lineage(stream, &head, branch))
             .transpose()?;
-        let mut reducer = SessionReducer::new(stream.clone(), include_context);
-        let mut after = EventCursor::beginning(stream.clone());
+        let mut reducer = SessionReducer::new(*stream, include_context);
+        let mut after = EventCursor::beginning(*stream);
         loop {
             let page = self
                 .catalog
@@ -774,22 +788,26 @@ impl SessionQuery<'_> {
             let value = self.metadata_value(&reference)?;
             reducer.resolve_metadata(&field, value)?;
         }
-        reducer.finish()
+        let mut detail = reducer.finish()?;
+        if let Some(detail) = &mut detail {
+            detail.session.session_id = Some(self.catalog.store.session_id(stream)?);
+        }
+        Ok(detail)
     }
 
     fn branch_lineage(
         &self,
-        session_id: &SessionId,
+        stream_id: &SessionStreamId,
         through: &EventCursor,
         branch_id: &BranchId,
     ) -> Result<BTreeMap<BranchId, u64>, ReadError> {
         let mut origins = Vec::new();
-        let mut after = EventCursor::beginning(session_id.clone());
+        let mut after = EventCursor::beginning(*stream_id);
         loop {
             let page = self
                 .catalog
                 .store
-                .read_page(session_id, &after, Some(through), 256)?;
+                .read_page(stream_id, &after, Some(through), 256)?;
             if let Some(last) = page.events.last() {
                 after.sequence = last.sequence;
             }
@@ -807,7 +825,7 @@ impl SessionQuery<'_> {
         }
         zeroclaw_api::session_events::lineage::frozen_lineage(
             &origins,
-            session_id,
+            stream_id,
             branch_id,
             through.sequence,
         )
@@ -880,10 +898,11 @@ impl SessionCommand<'_> {
             creation_source: source,
             owning_agent: alias,
         } = request;
+        let stream_id = SessionStreamId::for_session(session_id)?;
         let source_cursor = &coordinate.cursor;
-        let source_session_id = &coordinate.cursor.session_id;
+        let source_session_id = &coordinate.cursor.stream_id;
         let source_branch_id = &coordinate.branch_id;
-        if source_cursor.session_id != *source_session_id || source_cursor.sequence == 0 {
+        if source_cursor.stream_id != *source_session_id || source_cursor.sequence == 0 {
             return Err(AppendError::InvalidReference(
                 "copy source cursor is invalid".into(),
             ));
@@ -899,7 +918,7 @@ impl SessionCommand<'_> {
             ));
         }
         let mut history = Vec::new();
-        let mut after = EventCursor::beginning(source_session_id.clone());
+        let mut after = EventCursor::beginning(*source_session_id);
         loop {
             let page = self
                 .catalog
@@ -992,17 +1011,17 @@ impl SessionCommand<'_> {
         let body = PayloadRecord::json(
             "session.context/v1",
             &serde_json::json!({
-                "copy_source_session_id": source_session_id,
+                "copy_source_stream_id": source_session_id,
                 "copy_source_sequence": source_cursor.sequence,
                 "copy_source_branch_id": source_branch_id,
                 "history_has_trim_breadcrumb": false
             }),
         )?;
         let mut context = SessionEvent::typed(
-            session_id.clone(),
+            stream_id,
             EventData::ContextProjectionCreated {
                 source_ranges: vec![SourceRange {
-                    session_id: source_session_id.clone(),
+                    stream_id: *source_session_id,
                     from_seq: 1,
                     to_seq: source_cursor.sequence,
                     disposition: RangeDisposition::Included,
@@ -1019,7 +1038,7 @@ impl SessionCommand<'_> {
                 component: "session_catalog".into(),
             },
         )?;
-        context.branch_id = Some(BranchId::parse(format!("branch-{session_id}"))?);
+        context.branch_id = Some(BranchId::parse(format!("branch-{stream_id}"))?);
         self.create_with_context(session_id.as_str(), source, alias, fields, (context, body))
     }
 
@@ -1030,13 +1049,13 @@ impl SessionCommand<'_> {
         alias: &str,
         fields: Vec<(&str, serde_json::Value)>,
     ) -> Result<(), AppendError> {
-        let stream = SessionId::parse(family.to_owned())?;
+        let stream = SessionStreamId::from_key(family.to_owned())?;
         let body = PayloadRecord::json(
             "session.context/v1",
             &serde_json::json!({"message_refs":[],"history_has_trim_breadcrumb":false}),
         )?;
         let mut context = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::ContextProjectionCreated {
                 source_ranges: vec![],
                 summary_ref: None,
@@ -1055,13 +1074,13 @@ impl SessionCommand<'_> {
 
     fn create_with_context(
         &self,
-        session_id: &str,
+        stream_id: &str,
         source: &str,
         alias: &str,
         fields: Vec<(&str, serde_json::Value)>,
         context: (SessionEvent, PayloadRecord),
     ) -> Result<(), AppendError> {
-        let stream = SessionId::parse(session_id.to_owned())?;
+        let stream = SessionStreamId::from_key(stream_id.to_owned())?;
         if self
             .catalog
             .store
@@ -1089,8 +1108,9 @@ impl SessionCommand<'_> {
             .collect();
         let branch = BranchId::parse(format!("branch-{stream}"))?;
         let mut root = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::SessionStarted {
+                session_id: SessionId::parse(stream_id.to_owned())?,
                 owning_agent: alias.into(),
                 capture_mode: CaptureMode::Native,
                 owner_principal_id,
@@ -1100,18 +1120,13 @@ impl SessionCommand<'_> {
             },
         )?;
         root.branch_id = Some(branch.clone());
-        let (source, source_payload) = creation_source(stream.clone(), source)?;
+        let (source, source_payload) = creation_source(stream, source)?;
         let (context, body) = context;
         let mut events = vec![root, source];
         let mut payloads = vec![source_payload, body];
         Self::metadata_events(&stream, fields, &mut events, &mut payloads)?;
         events.push(context);
-        self.append(
-            &stream,
-            EventCursor::beginning(stream.clone()),
-            events,
-            payloads,
-        )
+        self.append(&stream, EventCursor::beginning(stream), events, payloads)
     }
 
     pub fn change(
@@ -1132,11 +1147,11 @@ impl SessionCommand<'_> {
         let mut events = Vec::new();
         let mut payloads = Vec::new();
         Self::metadata_events(record.stream(), fields, &mut events, &mut payloads)?;
-        self.append(record.stream(), record.head.clone(), events, payloads)
+        self.append(record.stream(), record.head, events, payloads)
     }
 
     fn metadata_events(
-        stream: &SessionId,
+        stream: &SessionStreamId,
         fields: Vec<(&str, serde_json::Value)>,
         events: &mut Vec<SessionEvent>,
         payloads: &mut Vec<PayloadRecord>,
@@ -1149,7 +1164,7 @@ impl SessionCommand<'_> {
             }
             let body = metadata_payload(field, value)?;
             events.push(SessionEvent::typed(
-                stream.clone(),
+                *stream,
                 EventData::SessionMetadataChanged {
                     field: field.into(),
                     new_value_ref: StoredPayloadRef::from(&body),
@@ -1165,7 +1180,7 @@ impl SessionCommand<'_> {
 
     pub fn close(&self, record: &Session, reason: &str) -> Result<(), AppendError> {
         let event = SessionEvent::typed(
-            record.stream().clone(),
+            *record.stream(),
             EventData::SessionClosed {
                 reason_key: reason.into(),
             },
@@ -1173,12 +1188,12 @@ impl SessionCommand<'_> {
                 component: "session_catalog".into(),
             },
         )?;
-        self.append(record.stream(), record.head.clone(), vec![event], vec![])
+        self.append(record.stream(), record.head, vec![event], vec![])
     }
 
     fn append(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         head: EventCursor,
         events: Vec<SessionEvent>,
         payloads: Vec<PayloadRecord>,
@@ -1190,7 +1205,7 @@ impl SessionCommand<'_> {
             .iter()
             .any(|event| matches!(event.body.data, EventData::SessionClosed { .. }));
         self.catalog.store.append_batch(AppendRequest {
-            session_id: stream.clone(),
+            stream_id: *stream,
             expected_head: head,
             idempotency_key: format!("catalog:{}", EventId::new()),
             events,
@@ -1235,7 +1250,7 @@ mod tests {
         let catalog = SessionCatalog::open(directory.path(), &pool)
             .expect("catalog")
             .expect("native catalog");
-        let source_id = SessionId::parse("source-session").expect("source id");
+        let source_id = SessionStreamId::from_key("source-session").expect("source id");
         catalog
             .commands()
             .create(
@@ -1250,14 +1265,14 @@ mod tests {
             .summary(&source_id)
             .expect("source summary")
             .expect("source exists");
-        let copied_id = SessionId::parse("copied-session").expect("copy id");
+        let copied_id = SessionStreamId::from_key("copied-session").expect("copy id");
         assert!(
             catalog
                 .commands()
                 .create_copy(SessionCopy {
-                    session_id: &copied_id,
+                    session_id: &SessionId::from("copied-session"),
                     source: &zeroclaw_api::session_events::context_read::CopySource {
-                        cursor: source.head.clone(),
+                        cursor: source.head,
                         branch_id: BranchId::new(),
                     },
                     creation_source: "rpc",
@@ -1276,9 +1291,9 @@ mod tests {
         catalog
             .commands()
             .create_copy(SessionCopy {
-                session_id: &copied_id,
+                session_id: &SessionId::from("copied-session"),
                 source: &zeroclaw_api::session_events::context_read::CopySource {
-                    cursor: source.head.clone(),
+                    cursor: source.head,
                     branch_id: BranchId::parse(format!("branch-{source_id}")).expect("branch"),
                 },
                 creation_source: "rpc",
@@ -1287,12 +1302,7 @@ mod tests {
             .expect("copy");
         let copied_history = catalog
             .store()
-            .read_page(
-                &copied_id,
-                &EventCursor::beginning(copied_id.clone()),
-                None,
-                256,
-            )
+            .read_page(&copied_id, &EventCursor::beginning(copied_id), None, 256)
             .expect("copy events");
         assert_eq!(
             copied_history
@@ -1305,13 +1315,13 @@ mod tests {
                 .count(),
             1
         );
-        let temporary_id = SessionId::parse("temporary-session").expect("temporary id");
+        let temporary_id = SessionStreamId::from_key("temporary-session").expect("temporary id");
         catalog
             .commands()
             .create_temporary(SessionCopy {
-                session_id: &temporary_id,
+                session_id: &SessionId::from("temporary-session"),
                 source: &zeroclaw_api::session_events::context_read::CopySource {
-                    cursor: source.head.clone(),
+                    cursor: source.head,
                     branch_id: BranchId::parse(format!("branch-{source_id}")).expect("branch"),
                 },
                 creation_source: "rpc",
@@ -1322,26 +1332,26 @@ mod tests {
         assert_eq!(rows.len(), 2);
         let copied = rows
             .iter()
-            .find(|(id, _)| id == copied_id.as_str())
+            .find(|(id, _)| id == "copied-session")
             .expect("copy row");
         assert_eq!(
             copied.1.fields.get("session_kind").and_then(|v| v.as_str()),
             Some("copy")
         );
-        assert!(!copied.1.fields.contains_key("copy_source_session_id"));
+        assert!(!copied.1.fields.contains_key("copy_source_stream_id"));
         assert!(!copied.1.fields.contains_key("copy_source_sequence"));
         assert!(!copied.1.fields.contains_key("copy_source_branch_id"));
         let index_rows = catalog.query().index_records().expect("index rows");
         assert_eq!(
             index_rows
                 .iter()
-                .find(|row| row.session_id == copied_id)
+                .find(|row| row.stream_id == copied_id)
                 .expect("copy index")
-                .parent_session_id
+                .parent_stream_id
                 .as_ref(),
             Some(&source_id)
         );
-        assert!(!rows.iter().any(|(id, _)| id == temporary_id.as_str()));
+        assert!(!rows.iter().any(|(id, _)| id == "temporary-session"));
         let temporary = catalog
             .query()
             .summary(&temporary_id)

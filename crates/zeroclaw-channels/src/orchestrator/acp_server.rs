@@ -201,7 +201,7 @@ enum ConfigSource {
 pub type SessionHistoryAuthorityFactory = Arc<
     dyn Fn(
             &str,
-            zeroclaw_api::session_events::SessionId,
+            zeroclaw_api::session_events::SessionStreamId,
         )
             -> anyhow::Result<Arc<dyn zeroclaw_kernel::session::engine::EngineSessionAuthority>>
         + Send
@@ -1546,24 +1546,65 @@ impl AcpServer {
             message: "ACP session storage is unavailable".into(),
             data: None,
         })?;
-        let id = session_id.to_owned();
-        let persisted_name = name.to_owned();
+        let _reclaim = self.restore_gate(session_id);
+        let gate = self.session_gate(session_id);
+        let _guard = gate.lock().await;
+        let id = zeroclaw_api::session_events::SessionStreamId::from_key(session_id).map_err(
+            |error| RpcError {
+                code: INVALID_PARAMS,
+                message: error.to_string(),
+                data: None,
+            },
+        )?;
         let result = tokio::task::spawn_blocking(move || {
             store.rename_session_authorized(&id, &persisted_name, None, |_| Ok(()))
         })
         .await;
-        match result {
-            Ok(Ok(true)) => Ok(serde_json::json!({"sessionId": session_id, "name": name})),
-            Ok(Ok(false)) => Err(RpcError {
-                code: FORBIDDEN,
-                message: "Session cannot be renamed".into(),
-                data: None,
-            }),
-            _ => Err(RpcError {
-                code: INTERNAL_ERROR,
-                message: "Failed to rename ACP session".into(),
-                data: None,
-            }),
+        let record = match result {
+            Ok(Ok(Some(record)))
+                if record.owner_principal_id.is_none() && !record.closed && !record.deleted =>
+            {
+                record
+            }
+            Ok(Ok(_)) => {
+                return Err(RpcError {
+                    code: FORBIDDEN,
+                    message: "Session cannot be renamed".into(),
+                    data: None,
+                });
+            }
+            _ => {
+                return Err(RpcError {
+                    code: INTERNAL_ERROR,
+                    message: "Failed to rename ACP session".into(),
+                    data: None,
+                });
+            }
+        };
+        let command = async {
+            let (source, factory) = self
+                .native_history
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("native session history is unavailable"))?;
+            let alias = record
+                .owning_agent
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("session owning agent is unavailable"))?;
+            let authority = factory(alias, record.head.stream_id)?;
+            let port = source
+                .open(
+                    session_id.to_owned(),
+                    "acp",
+                    alias.to_owned(),
+                    zeroclaw_api::principal::PrincipalId::shared_operator(),
+                    authority,
+                    zeroclaw_api::session_events::capture::ContextSnapshot {
+                        messages: vec![],
+                        history_has_trim_breadcrumb: None,
+                    },
+                )
+                .await?;
+            port.rename(name).await
         }
     }
 
@@ -2501,7 +2542,7 @@ impl AcpServer {
             let admitted = async {
                 let authority = factory(
                     &agent_alias,
-                    zeroclaw_api::session_events::SessionId::parse(family.to_owned())?,
+                    zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())?,
                 )?;
                 source
                     .open(
@@ -7678,15 +7719,15 @@ mod tests {
             let result = response(&mut rx, 2).await;
             assert!(result.get("error").is_none(), "{backend}: {result}");
             let family = sid.to_owned();
-            let stream =
-                zeroclaw_api::session_events::SessionId::parse(family.to_owned()).expect("stream");
+            let stream = zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
+                .expect("stream");
             let native = zeroclaw_infra::session_events::scoped::ScopedEventStore::open(
                 directory.path(),
                 &family,
             )
             .expect("store");
             let page = native
-                .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+                .read_page(&stream, &EventCursor::beginning(stream), None, 256)
                 .expect("events");
             assert_eq!(
                 page.events

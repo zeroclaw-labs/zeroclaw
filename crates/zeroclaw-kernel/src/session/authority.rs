@@ -5,7 +5,7 @@ use zeroclaw_api::session_events::*;
 impl SessionCoordinator {
     pub(super) fn authority_observation(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         branch: &BranchId,
         actor: &EventActor,
         binding: &PayloadRecord,
@@ -73,14 +73,12 @@ impl SessionCoordinator {
             }
         }
         let mut event = SessionEvent::typed(
-            stream.clone(),
+            *stream,
             EventData::AuthorityRevisionObserved {
                 revision_evidence_ref: StoredPayloadRef::from(binding),
                 previous_observation_event_id: previous.map(|event| event.event_id),
                 change_record_ref: None,
-                affected_scope_ref: TargetRef::Session {
-                    session_id: stream.clone(),
-                },
+                affected_scope_ref: TargetRef::Stream { stream_id: *stream },
                 reason_key: "current_authority_revision_observed".into(),
             },
             actor.clone(),
@@ -103,11 +101,12 @@ mod tests {
             let store = zeroclaw_infra::session_events::open_event_store(directory.path(), backend)
                 .expect("store");
             let owner = SessionCoordinator::new(store);
-            let stream = SessionId::new();
+            let stream = SessionStreamId::new();
             let branch = BranchId::new();
             let mut root = SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::SessionStarted {
+                    session_id: zeroclaw_api::session_events::SessionId::from(stream.to_string()),
                     owning_agent: "fixture".into(),
                     capture_mode: CaptureMode::Native,
                     owner_principal_id: None,
@@ -118,8 +117,8 @@ mod tests {
             root.branch_id = Some(branch.clone());
             owner
                 .append(AppendRequest {
-                    session_id: stream.clone(),
-                    expected_head: EventCursor::beginning(stream.clone()),
+                    stream_id: stream,
+                    expected_head: EventCursor::beginning(stream),
                     idempotency_key: "root".into(),
                     events: vec![root],
                     payloads: vec![],
@@ -146,7 +145,7 @@ mod tests {
                     let EventData::AuthorityRevisionObserved {revision_evidence_ref, ..} = &event.body.data else {unreachable!()};
                     assert_eq!(*revision_evidence_ref, StoredPayloadRef::from(&binding));
                     owner.append(AppendRequest {
-                        session_id:stream.clone(), expected_head:owner.store.head(&stream).expect("head"),
+                        stream_id:stream, expected_head:owner.store.head(&stream).expect("head"),
                         idempotency_key:format!("revision-{index}"), events:vec![event],
                         payloads:vec![binding], erasure_reference_commitment:None,
                     }).expect("commit observation");

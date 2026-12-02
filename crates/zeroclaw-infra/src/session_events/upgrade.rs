@@ -5,7 +5,7 @@ use super::import::{LegacyImport, LegacySnapshot, TimestampedMessage, import_sna
 use super::installation::{FormatPhase, InstallationGuard, NativeBackend};
 use super::*;
 use std::collections::BTreeSet;
-use zeroclaw_api::session_events::{BranchId, SessionId};
+use zeroclaw_api::session_events::{BranchId, SessionStreamId};
 mod acp;
 #[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
@@ -36,7 +36,8 @@ pub fn upgrade_installation(
         }
     };
     let store = open_event_store(data_dir, target.name())?;
-    let mut existing = installation::session_ids(data_dir, target)?;
+    let mut existing = installation::root_streams(data_dir, target)?;
+    let imported_gateway_keys = readers::imported_gateway_keys(&directory).map_err(storage)?;
     let mut sqlite_keys = BTreeSet::new();
     if directory
         .join("sessions.db")
@@ -98,7 +99,8 @@ pub fn upgrade_installation(
                     metadata: fields,
                 },
             )?;
-            existing.insert(family.clone(), session_id(&family)?);
+            let id = stream_id(&family)?;
+            existing.insert(id.to_string(), id);
         }
     }
     // Inspect disk directly: listing a corrupt source must never become an
@@ -119,7 +121,9 @@ pub fn upgrade_installation(
                 .file_stem()
                 .and_then(|name| name.to_str())
                 .ok_or_else(|| AppendError::Corrupt("non-UTF-8 trim source key".into()))?;
-            if !existing.contains_key(family) {
+            if !existing.contains_key(&stream_id(family)?.to_string())
+                && !imported_gateway_keys.contains(family)
+            {
                 return Err(AppendError::Corrupt(
                     "trim source has no completed history import".into(),
                 ));
@@ -196,6 +200,8 @@ pub fn upgrade_installation(
                 },
             )?;
         }
+        let id = stream_id(family)?;
+        existing.insert(id.to_string(), id);
         backups.push(path.clone());
         backups.push(path.with_extension("trim_breadcrumb"));
     }
@@ -230,7 +236,20 @@ fn import_one(
     source_kind: &str,
     snapshot: LegacySnapshot,
 ) -> Result<(), AppendError> {
-    let stream = session_id(family)?;
+    let stream = stream_id(family)?;
+    let (_, source) = legacy_identity(family);
+    let source = if source == "legacy" {
+        snapshot
+            .metadata
+            .iter()
+            .find_map(|(key, value)| (key == "channel_id").then(|| value.as_str()).flatten())
+            .and_then(|channel| channel.split('.').next())
+            .filter(|channel| !channel.is_empty())
+            .unwrap_or(source)
+            .to_owned()
+    } else {
+        source.to_owned()
+    };
     import_snapshot(
         store,
         LegacyImport {
@@ -239,7 +258,12 @@ fn import_one(
             owning_agent: alias,
             target,
             branch: BranchId::parse(format!("branch-{stream}"))?,
-            session: stream.clone(),
+            session: SessionId::parse(legacy_identity(family).0.to_owned()).or_else(|_| {
+                SessionId::parse(format!(
+                    "legacy-{}",
+                    Digest::from_bytes(legacy_identity(family).0.as_bytes()).as_str()
+                ))
+            })?,
             stream,
             source_kind,
         },
@@ -260,11 +284,17 @@ fn import_pending(store: &dyn SessionEventStore, family: &str) -> Result<bool, A
             .is_none())
 }
 
-pub fn session_id(family: &str) -> Result<SessionId, ContractError> {
+pub fn stream_id(family: &str) -> Result<SessionStreamId, ContractError> {
+    opaque_session_id(legacy_identity(family).0)
+}
+
+// ACP and file-based CLI sessions already use their public ID, without the
+// transcript wrappers. Do not interpret a user-chosen ID as a protocol tag.
+pub(super) fn opaque_session_id(id: &str) -> Result<SessionStreamId, ContractError> {
     // Old storage accepted keys outside the native ID grammar. Normal paths
     // parse their session ID directly; only import normalizes a legacy key.
-    SessionId::parse(family.to_owned()).or_else(|_| {
-        SessionId::parse(format!(
+    SessionStreamId::from_key(id.to_owned()).or_else(|_| {
+        SessionStreamId::from_key(format!(
             "legacy-{}",
             Digest::from_bytes(family.as_bytes()).as_str()
         ))

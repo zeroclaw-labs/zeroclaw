@@ -10,7 +10,7 @@ use zeroclaw_api::session_events::{EventData, RecoveryDisposition, StoredPayload
 pub trait StreamExecutionLossVerifier: Send + Sync {
     fn verify_stream_loss(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         through: &EventCursor,
     ) -> Result<PayloadRecord, SessionError>;
 }
@@ -21,7 +21,7 @@ pub trait StreamExecutionLossVerifier: Send + Sync {
 pub trait ExecutionLossVerifier: Send + Sync {
     fn verify_loss(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         invocation: &InvocationId,
     ) -> Result<StoredPayloadRef, SessionError>;
 }
@@ -34,9 +34,9 @@ impl SessionCoordinator {
         verifier: Arc<dyn StreamExecutionLossVerifier>,
     ) -> Result<(), SessionError> {
         let recovery_key = format!("family-owner-{}", EventId::new());
-        let mut streams = vec![stream.clone()];
-        let mut pending = vec![stream.clone()];
-        let mut visited = std::collections::HashSet::from([stream.clone()]);
+        let mut streams = vec![stream];
+        let mut pending = vec![stream];
+        let mut visited = std::collections::HashSet::from([stream]);
         while let Some(parent) = pending.pop() {
             let proof = verifier.verify_stream_loss(&parent, &self.head(&parent)?)?;
             if proof.codec != "session.evidence/v1" {
@@ -44,14 +44,14 @@ impl SessionCoordinator {
                     "family recovery requires ownership proof".into(),
                 ));
             }
-            self.resume_pending_erasures(parent.clone()).await?;
-            let mut after = EventCursor::beginning(parent.clone());
+            self.resume_pending_erasures(parent).await?;
+            let mut after = EventCursor::beginning(parent);
             let mut through = None;
             loop {
                 let owner = Arc::clone(self);
-                let scope = parent.clone();
-                let cursor = after.clone();
-                let limit = through.clone();
+                let scope = parent;
+                let cursor = after;
+                let limit = through;
                 let page = self
                     .blocking(move || {
                         Ok(owner.store.read_page(
@@ -63,14 +63,14 @@ impl SessionCoordinator {
                         )?)
                     })
                     .await?;
-                through = Some(page.through.clone());
+                through = Some(page.through);
                 for event in &page.events {
                     if matches!(event.body.data, EventData::ChildInvocationRequested { .. }) {
                         let invocation = event
                             .invocation_id
                             .as_ref()
                             .ok_or(SessionError::InvocationMismatch)?;
-                        let child = SessionStreamId::parse(format!("child-{invocation}"))
+                        let child = SessionStreamId::from_key(format!("child-{invocation}"))
                             .map_err(AppendError::from)?;
                         let child = if self.head(&child)?.sequence == 0 {
                             self.recover_requested_child(event.clone(), Arc::clone(&verifier))
@@ -78,13 +78,8 @@ impl SessionCoordinator {
                         } else {
                             child
                         };
-                        if self.head(&child)?.sequence > 0 && visited.insert(child.clone()) {
-                            if streams.len() >= 100_000 {
-                                return Err(SessionError::InvalidAdmission(
-                                    "session family recovery limit exceeded".into(),
-                                ));
-                            }
-                            streams.push(child.clone());
+                        if self.head(&child)?.sequence > 0 && visited.insert(child) {
+                            streams.push(child);
                             pending.push(child);
                         }
                     }
@@ -118,7 +113,7 @@ impl SessionCoordinator {
     /// `recovery_key` identifies the ownership recovery command across retries.
     pub async fn recover_interrupted_stream(
         self: &Arc<Self>,
-        stream: SessionId,
+        stream: SessionStreamId,
         recovery_key: String,
         verifier: Arc<dyn StreamExecutionLossVerifier>,
     ) -> Result<Option<AppendReceipt>, SessionError> {
@@ -144,7 +139,7 @@ impl SessionCoordinator {
                     "recovery requires typed ownership evidence".into(),
                 ));
             }
-            let mut projection = HistoryProjection::empty(stream.clone());
+            let mut projection = HistoryProjection::empty(stream);
             let mut transforms = BTreeMap::new();
             let mut approvals = super::approvals::UnconsumedApprovals::default();
             let mut elicitations = BTreeMap::new();
@@ -207,11 +202,11 @@ impl SessionCoordinator {
                 component: "execution_recovery".into(),
             };
             let event = |data: EventData| {
-                SessionEvent::typed(stream.clone(), data, actor.clone()).map_err(AppendError::from)
+                SessionEvent::typed(stream, data, actor.clone()).map_err(AppendError::from)
             };
             let mut recovered = event(EventData::RecoveryObserved {
                 prior_execution_ref: None,
-                through_cursor: through.clone(),
+                through_cursor: through,
                 disposition: RecoveryDisposition::Interrupted,
                 evidence_ref: StoredPayloadRef::from(&evidence),
             })?;
@@ -221,7 +216,7 @@ impl SessionCoordinator {
                 .store
                 .read_page(
                     &stream,
-                    &EventCursor::beginning(stream.clone()),
+                    &EventCursor::beginning(stream),
                     Some(&through),
                     1)?
                 .events
@@ -311,7 +306,7 @@ impl SessionCoordinator {
                     });
                     let mut requeued = event(EventData::RecoveryObserved {
                         prior_execution_ref,
-                        through_cursor: through.clone(),
+                        through_cursor: through,
                         disposition: RecoveryDisposition::Requeued,
                         evidence_ref: StoredPayloadRef::from(&evidence),
                     })?;
@@ -348,7 +343,7 @@ impl SessionCoordinator {
                 events.push(terminal);
             }
             let receipt = owner.store.append_batch(AppendRequest {
-                session_id: stream.clone(),
+                stream_id: stream,
                 expected_head: through,
                 idempotency_key: key,
                 events,
@@ -366,7 +361,7 @@ impl SessionCoordinator {
     /// its bound observer; this path handles only verified worker loss.
     pub async fn recover_interrupted_invocation(
         self: &Arc<Self>,
-        stream: SessionId,
+        stream: SessionStreamId,
         invocation: InvocationId,
         verifier: Arc<dyn ExecutionLossVerifier>,
     ) -> Result<AppendReceipt, SessionError> {
@@ -380,7 +375,7 @@ impl SessionCoordinator {
             }
             let evidence = verifier.verify_loss(&stream, &invocation)?;
             let head = coordinator.store.head(&stream)?;
-            let mut projection = HistoryProjection::empty(stream.clone());
+            let mut projection = HistoryProjection::empty(stream);
             loop {
                 let page = coordinator.store.read_page(
                     &stream,
@@ -410,10 +405,10 @@ impl SessionCoordinator {
                 component: "execution_recovery".into(),
             };
             let mut recovered = SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::RecoveryObserved {
                     prior_execution_ref: None,
-                    through_cursor: head.clone(),
+                    through_cursor: head,
                     disposition: RecoveryDisposition::ClassifiedUnknown,
                     evidence_ref: evidence.clone(),
                 },
@@ -424,7 +419,7 @@ impl SessionCoordinator {
             recovered.turn_id = state.turn_id.clone();
             recovered.causation_id = Some(state.last_event_id.clone());
             let mut unknown = SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::InvocationOutcomeUnknown {
                     last_observed_event_id: state.last_event_id.clone(),
                     reason_key: "execution_owner_lost".into(),
@@ -439,7 +434,7 @@ impl SessionCoordinator {
             unknown.invocation_id = Some(invocation.clone());
             unknown.causation_id = Some(recovered.event_id.clone());
             let receipt = coordinator.store.append_batch(AppendRequest {
-                session_id: stream.clone(),
+                stream_id: stream,
                 expected_head: head,
                 idempotency_key: key,
                 events: vec![recovered, unknown],

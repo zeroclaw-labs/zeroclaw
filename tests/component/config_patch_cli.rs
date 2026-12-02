@@ -1136,7 +1136,7 @@ fn seed_native_provider_rename_family(
 ) {
     use zeroclaw_api::session_events::{
         AppendRequest, BranchId, CaptureMode, EventActor, EventCursor, EventData, SessionEvent,
-        SessionId,
+        SessionStreamId,
     };
     use zeroclaw_infra::session_events::installation::NativeBackend;
 
@@ -1153,10 +1153,11 @@ fn seed_native_provider_rename_family(
         },
     )
     .expect("open native store");
-    let stream = SessionId::new();
+    let stream = SessionStreamId::new();
     let mut event = SessionEvent::typed(
-        stream.clone(),
+        stream,
         EventData::SessionStarted {
+            session_id: zeroclaw_api::session_events::SessionId::from(stream.to_string()),
             owning_agent: "fixture".into(),
             capture_mode: CaptureMode::Native,
             owner_principal_id: None,
@@ -1169,8 +1170,8 @@ fn seed_native_provider_rename_family(
     event.branch_id = Some(BranchId::new());
     store
         .append_batch(AppendRequest {
-            session_id: stream.clone(),
-            expected_head: EventCursor::beginning(stream.clone()),
+            stream_id: stream,
+            expected_head: EventCursor::beginning(stream),
             idempotency_key: "initialize".into(),
             events: vec![event],
             payloads: vec![],

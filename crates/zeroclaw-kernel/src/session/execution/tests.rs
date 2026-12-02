@@ -7,14 +7,14 @@ impl SessionAccessPolicy for Access {
     fn authorize(
         &self,
         _: &PrincipalId,
-        _: &SessionId,
+        _: &SessionStreamId,
         _: SessionAccess,
     ) -> Result<(), SessionError> {
         Ok(())
     }
 }
 impl PermissionResolver for Access {
-    fn authorize_context(&self, _: &SessionId, _: &BranchId) -> Result<(), SessionError> {
+    fn authorize_context(&self, _: &SessionStreamId, _: &BranchId) -> Result<(), SessionError> {
         Ok(())
     }
     fn authorize(&self, _: &EffectIntent) -> Result<(), SessionError> {
@@ -261,7 +261,7 @@ struct LossProof;
 impl crate::session::recovery::StreamExecutionLossVerifier for LossProof {
     fn verify_stream_loss(
         &self,
-        _: &SessionId,
+        _: &SessionStreamId,
         through: &EventCursor,
     ) -> Result<PayloadRecord, SessionError> {
         Ok(PayloadRecord::json(
@@ -300,11 +300,12 @@ async fn input_retry_returns_original_receipt_without_reexecuting() {
     for backend in ["sqlite", "jsonl"] {
         let dir = tempfile::TempDir::new().expect("dir");
         let store = open_event_store(dir.path(), backend).expect("store");
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         let branch = BranchId::new();
         let mut root = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::SessionStarted {
+                session_id: zeroclaw_api::session_events::SessionId::from(stream.to_string()),
                 owning_agent: "fixture".into(),
                 capture_mode: CaptureMode::Native,
                 owner_principal_id: None,
@@ -327,7 +328,7 @@ async fn input_retry_returns_original_receipt_without_reexecuting() {
             PayloadRecord::json("session.context/v1", &serde_json::json!({"messages":[]}))
                 .expect("empty context");
         let mut projection = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::ContextProjectionCreated {
                 source_ranges: vec![],
                 summary_ref: None,
@@ -345,8 +346,8 @@ async fn input_retry_returns_original_receipt_without_reexecuting() {
         let context_event_id = projection.event_id.clone();
         store
             .append_batch(AppendRequest {
-                session_id: stream.clone(),
-                expected_head: EventCursor::beginning(stream.clone()),
+                stream_id: stream,
+                expected_head: EventCursor::beginning(stream),
                 idempotency_key: "root".into(),
                 events: vec![root, projection],
                 payloads: vec![context, ingress.clone(), binding.clone()],
@@ -355,7 +356,7 @@ async fn input_retry_returns_original_receipt_without_reexecuting() {
             .expect("initialize");
         let coordinator = Arc::new(SessionCoordinator::new(store));
         let command = UserTurnCommand {
-            session_id: stream.clone(),
+            stream_id: stream,
             branch_id: branch,
             turn_id: TurnId::new(),
             message_id: MessageId::new(),
@@ -551,7 +552,7 @@ async fn input_retry_returns_original_receipt_without_reexecuting() {
             Err(SessionError::Append(AppendError::IdempotencyConflict(_)))
         ));
         let file_events = coordinator
-            .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+            .read_page(&stream, &EventCursor::beginning(stream), None, 256)
             .expect("file events")
             .events;
         assert_eq!(
@@ -573,7 +574,7 @@ async fn input_retry_returns_original_receipt_without_reexecuting() {
         );
         let projected = coordinator
             .query(PrincipalId::shared_operator(), Arc::new(Access))
-            .messages(stream.clone())
+            .messages(stream)
             .await
             .expect("file message projection");
         assert!(
@@ -624,7 +625,7 @@ async fn input_retry_returns_original_receipt_without_reexecuting() {
             .expect("channel attachment turn");
         let projected = coordinator
             .query(PrincipalId::shared_operator(), Arc::new(Access))
-            .messages(stream.clone())
+            .messages(stream)
             .await
             .expect("channel history");
         assert!(
@@ -726,7 +727,7 @@ async fn input_retry_returns_original_receipt_without_reexecuting() {
             .read_page(
                 &stream,
                 &EventCursor {
-                    session_id: stream.clone(),
+                    stream_id: stream,
                     sequence: context_receipt.first.sequence - 1,
                 },
                 Some(&context_receipt.last),
@@ -776,18 +777,14 @@ async fn input_retry_returns_original_receipt_without_reexecuting() {
         }
         drop(execution);
         let recovered = coordinator
-            .recover_interrupted_stream(stream.clone(), "fixture-loss".into(), Arc::new(LossProof))
+            .recover_interrupted_stream(stream, "fixture-loss".into(), Arc::new(LossProof))
             .await
             .expect("recover")
             .expect("receipt");
         assert_eq!(
             Some(recovered),
             coordinator
-                .recover_interrupted_stream(
-                    stream.clone(),
-                    "fixture-loss".into(),
-                    Arc::new(LossProof)
-                )
+                .recover_interrupted_stream(stream, "fixture-loss".into(), Arc::new(LossProof))
                 .await
                 .expect("recovery retry")
         );
@@ -805,7 +802,7 @@ async fn input_retry_returns_original_receipt_without_reexecuting() {
             "interrupted effects cannot execute again"
         );
         let page = coordinator
-            .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+            .read_page(&stream, &EventCursor::beginning(stream), None, 256)
             .expect("recovered history");
         let interrupted_events: Vec<_> = page
             .events
@@ -827,7 +824,7 @@ async fn input_retry_returns_original_receipt_without_reexecuting() {
             EventKind::TurnOutcomeUnknown
         );
         let events = coordinator
-            .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+            .read_page(&stream, &EventCursor::beginning(stream), None, 256)
             .expect("history")
             .events;
         let selections: Vec<_> = events
@@ -912,7 +909,7 @@ async fn input_retry_returns_original_receipt_without_reexecuting() {
             .read_page(
                 &stream,
                 &EventCursor {
-                    session_id: stream.clone(),
+                    stream_id: stream,
                     sequence: receipt.first.sequence - 1,
                 },
                 Some(&receipt.last),

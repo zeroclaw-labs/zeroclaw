@@ -97,7 +97,7 @@ async fn assert_reasoning_requires_disclosure(h: &Harness) {
     assert!(matches!(
         query
             .read_payload(
-                h.stream.clone(),
+                h.stream,
                 PayloadSelector {
                     event_sequence: completed.sequence,
                     reference_path: vec![root_index, nested_index],

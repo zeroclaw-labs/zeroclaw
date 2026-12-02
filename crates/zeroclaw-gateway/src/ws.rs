@@ -3409,6 +3409,92 @@ data: {\"type\":\"message_stop\"}\n\n",
             .expect("turn settles within the deadline");
         }
 
+        /// Native execution rechecks transport authority before another model
+        /// or tool effect. Losing it settles the admitted turn as a durable
+        /// failure instead of issuing the legacy loop's follow-up request.
+        async fn assert_revoked_turn_settles(&mut self, session_id: &str, steering: &str) {
+            use zeroclaw_api::session_events::{
+                EventCursor, EventKind, PayloadRead, TurnCompletion,
+            };
+            use zeroclaw_kernel::session::query::PayloadSelector;
+
+            self.wait_for_turn_to_settle(session_id).await;
+            assert!(
+                self.request_seen.try_recv().is_err(),
+                "revoked transport authority must not start another model request"
+            );
+            assert_eq!(
+                self.session_state(session_id).await.as_deref(),
+                Some("idle")
+            );
+            for message in self.transcript(session_id).await {
+                assert!(
+                    !message.content.contains(APPROVED_READ),
+                    "approval was honored"
+                );
+                assert!(!message.content.contains(steering), "steering was admitted");
+            }
+            let subject = self
+                .state
+                .pairing
+                .authenticate_and_hash("zc_fixture_history_reader");
+            let native = crate::session_history::query(&self.state, session_id, subject.as_deref())
+                .await
+                .expect("history remains available to an authorized reader")
+                .expect("session");
+            let page = native
+                .query
+                .read_page(
+                    native.stream,
+                    EventCursor::beginning(native.stream),
+                    None,
+                    256,
+                )
+                .await
+                .expect("settled events");
+            assert!(
+                page.events
+                    .iter()
+                    .any(|event| event.body.kind() == EventKind::ApprovalRequested)
+            );
+            assert!(
+                page.events
+                    .iter()
+                    .all(|event| event.body.kind() != EventKind::ToolEffectStarted)
+            );
+            let terminal: Vec<_> = page
+                .events
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event.body.kind(),
+                        EventKind::TurnCommitted
+                            | EventKind::TurnCancelled
+                            | EventKind::TurnOutcomeUnknown
+                    )
+                })
+                .collect();
+            assert_eq!(terminal.len(), 1, "the turn settles exactly once");
+            assert_eq!(terminal[0].body.kind(), EventKind::TurnCommitted);
+            let PayloadRead::Present(record) = native
+                .query
+                .read_payload(
+                    native.stream,
+                    PayloadSelector {
+                        event_sequence: terminal[0].sequence,
+                        reference_path: vec![0],
+                    },
+                )
+                .await
+                .expect("completion remains readable")
+            else {
+                panic!("completion missing");
+            };
+            let completion: TurnCompletion =
+                serde_json::from_slice(&record.body).expect("completion");
+            assert!(matches!(completion, TurnCompletion::Failed { .. }));
+        }
+
         fn shutdown(self) {
             for server in self.servers {
                 server.abort();
@@ -4519,8 +4605,8 @@ data: {\"type\":\"message_stop\"}\n\n",
                 let page = native
                     .query
                     .read_page(
-                        native.stream.clone(),
-                        EventCursor::beginning(native.stream.clone()),
+                        native.stream,
+                        EventCursor::beginning(native.stream),
                         None,
                         256,
                     )
@@ -4544,7 +4630,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                         let PayloadRead::Present(record) = native
                             .query
                             .read_payload(
-                                native.stream.clone(),
+                                native.stream,
                                 PayloadSelector {
                                     event_sequence: terminals[0].sequence,
                                     reference_path: vec![0],
@@ -4615,10 +4701,8 @@ data: {\"type\":\"message_stop\"}\n\n",
                     let page = native
                         .query
                         .read_page(
-                            native.stream.clone(),
-                            zeroclaw_api::session_events::EventCursor::beginning(
-                                native.stream.clone(),
-                            ),
+                            native.stream,
+                            zeroclaw_api::session_events::EventCursor::beginning(native.stream),
                             None,
                             256,
                         )
@@ -4686,7 +4770,7 @@ data: {\"type\":\"message_stop\"}\n\n",
                 .expect("family");
             let messages = native
                 .query
-                .messages(native.stream.clone())
+                .messages(native.stream)
                 .await
                 .expect("messages");
             assert_eq!(messages.len(), 2);
@@ -4694,15 +4778,15 @@ data: {\"type\":\"message_stop\"}\n\n",
             assert_eq!(messages[1].text, PARKED_TURN_RESPONSE);
             let history = native
                 .query
-                .project_history(native.stream.clone())
+                .project_history(native.stream)
                 .await
                 .expect("history");
             assert_eq!(history.turns.len(), 1);
             let page = native
                 .query
                 .read_page(
-                    native.stream.clone(),
-                    zeroclaw_api::session_events::EventCursor::beginning(native.stream.clone()),
+                    native.stream,
+                    zeroclaw_api::session_events::EventCursor::beginning(native.stream),
                     None,
                     256,
                 )

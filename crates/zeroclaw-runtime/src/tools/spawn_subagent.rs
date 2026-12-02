@@ -735,7 +735,8 @@ mod tests {
                         zeroclaw_session_host::NativeSessionHub::new(authority.live_handle());
                     let family = "subagent-capture-failure";
                     let stream =
-                        zeroclaw_api::session_events::SessionId::parse(family.to_owned()).unwrap();
+                        zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
+                            .unwrap();
                     let principal = zeroclaw_api::principal::PrincipalId::shared_operator();
                     let port = source
                         .open(
@@ -752,7 +753,7 @@ mod tests {
                                 actor: EventActor::Principal {
                                     principal_id: principal.0,
                                 },
-                                stream: stream.clone(),
+                                stream,
                                 origin: TurnOrigin::Interactive,
                                 parent_alias: None,
                             }),
@@ -808,7 +809,7 @@ mod tests {
                     )
                     .unwrap();
                     let events = store
-                        .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+                        .read_page(&stream, &EventCursor::beginning(stream), None, 256)
                         .unwrap()
                         .events;
                     let started = events

@@ -7,10 +7,10 @@ use zeroclaw_api::session_events::*;
 impl SessionCoordinator {
     pub(super) fn stream_history(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
     ) -> Result<Vec<SessionEvent>, SessionError> {
         let head = self.store.head(stream)?;
-        let mut after = EventCursor::beginning(stream.clone());
+        let mut after = EventCursor::beginning(*stream);
         let mut events = Vec::new();
         loop {
             let page = self.store.read_page(stream, &after, Some(&head), 256)?;
@@ -25,7 +25,7 @@ impl SessionCoordinator {
     }
     pub(super) fn branch_context(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         branch: &BranchId,
     ) -> Result<Option<SessionEvent>, SessionError> {
         // The common path remains indexed; ancestors need a frozen lookup.
@@ -48,7 +48,7 @@ impl SessionCoordinator {
 impl EngineSession {
     pub(super) async fn existing_branches(&self) -> anyhow::Result<Vec<BranchId>> {
         let owner = self.owner.clone();
-        let stream = self.stream.clone();
+        let stream = self.stream;
         let authority = self.authority.clone();
         let actor = self.actor.clone();
         let branches = self
@@ -94,7 +94,7 @@ impl EngineSession {
     pub async fn fork(&self, branch: BranchId, cursor: EventCursor) -> anyhow::Result<Self> {
         let owner = self.owner.clone();
         let authority = self.authority.clone();
-        let stream = self.stream.clone();
+        let stream = self.stream;
         let parent = self.branch.clone();
         let actor = self.actor.clone();
         let child = branch.clone();
@@ -105,7 +105,7 @@ impl EngineSession {
             authority.authorize_context(&stream, &parent)?;
             let lock = owner.lock_for(&stream);
             let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-            let mut event = SessionEvent::typed(stream.clone(), EventData::BranchCreated { parent_branch_id: parent, parent_cursor: cursor }, actor).map_err(AppendError::from)?;
+            let mut event = SessionEvent::typed(stream, EventData::BranchCreated { parent_branch_id: parent, parent_cursor: cursor }, actor).map_err(AppendError::from)?;
             event.branch_id = Some(child.clone());
             let empty = matches!(&event.body.data, EventData::BranchCreated { parent_cursor, .. } if parent_cursor.sequence == 0);
             let key = format!("branch-create:{child}");
@@ -119,13 +119,13 @@ impl EngineSession {
             let mut events = vec![event]; let mut payloads = Vec::new();
             if empty {
                 let context = PayloadRecord::json("session.context/v1", &serde_json::json!({"message_refs":[], "history_has_trim_breadcrumb":false})).map_err(AppendError::from)?;
-                let mut projection = SessionEvent::typed(stream.clone(), EventData::ContextProjectionCreated {
+                let mut projection = SessionEvent::typed(stream, EventData::ContextProjectionCreated {
                     source_ranges: vec![], summary_ref: None, budget: 0, reason_key: "empty_branch_context".into(), algorithm_version: "branch/v1".into(), result_ref: StoredPayloadRef::from(&context), summary_source_refs: vec![], transform_started_event_id: None,
                 }, events[0].actor.clone()).map_err(AppendError::from)?;
                 projection.branch_id = Some(child); projection.causation_id = Some(events[0].event_id.clone());
                 events.push(projection); payloads.push(context);
             }
-            owner.store.append_batch(AppendRequest { session_id: stream.clone(), expected_head: owner.store.head(&stream)?, idempotency_key: key, events, payloads, erasure_reference_commitment: None })?;
+            owner.store.append_batch(AppendRequest { stream_id: stream, expected_head: owner.store.head(&stream)?, idempotency_key: key, events, payloads, erasure_reference_commitment: None })?;
             let _ = owner.wakeups.send(stream); Ok(())
         }).await?;
         let mut fork = self.clone();
@@ -162,7 +162,7 @@ impl EngineSession {
     ) -> anyhow::Result<()> {
         let owner = self.owner.clone();
         let authority = self.authority.clone();
-        let stream = self.stream.clone();
+        let stream = self.stream;
         let branch = self.branch.clone();
         let actor = self.actor.clone();
         let lane = self.owner.foreground_lock(&self.stream);
@@ -207,7 +207,7 @@ impl EngineSession {
                     }
                 }
                 let mut event = SessionEvent::typed(
-                    stream.clone(),
+                    stream,
                     EventData::ContentSuperseded {
                         target_event_ids: vec![target.clone()],
                         disposition: disposition.clone(),
@@ -253,15 +253,15 @@ impl EngineSession {
                     };
                     let binding = authority.maintenance_binding()?;
                     let spec = PayloadRecord::json("session.transform/v1", &serde_json::json!({"reason_key":"content_superseded","algorithm_version":"branch-edit/v1","budget":0})).map_err(AppendError::from)?;
-                    let mut started = SessionEvent::typed(stream.clone(), EventData::ContextTransformStarted {input_projection_event_id:input.event_id,transform_spec_ref:StoredPayloadRef::from(&spec),execution_binding_ref:StoredPayloadRef::from(&binding)},events[0].actor.clone()).map_err(AppendError::from)?;
+                    let mut started = SessionEvent::typed(stream, EventData::ContextTransformStarted {input_projection_event_id:input.event_id,transform_spec_ref:StoredPayloadRef::from(&spec),execution_binding_ref:StoredPayloadRef::from(&binding)},events[0].actor.clone()).map_err(AppendError::from)?;
                     started.branch_id=Some(branch.clone());started.causation_id=Some(events[0].event_id.clone());
                     let context = PayloadRecord::json("session.context/v1", &serde_json::json!({"message_refs":refs,"history_has_trim_breadcrumb":true})).map_err(AppendError::from)?;
-                    let mut projection = SessionEvent::typed(stream.clone(),EventData::ContextProjectionCreated {source_ranges:vec![SourceRange {session_id:stream.clone(),from_seq:target_event.sequence,to_seq:target_event.sequence,disposition:RangeDisposition::Superseded}],summary_ref,budget:0,reason_key:"content_superseded".into(),algorithm_version:"branch-edit/v1".into(),result_ref:StoredPayloadRef::from(&context),summary_source_refs,transform_started_event_id:Some(started.event_id.clone())},events[0].actor.clone()).map_err(AppendError::from)?;
+                    let mut projection = SessionEvent::typed(stream,EventData::ContextProjectionCreated {source_ranges:vec![SourceRange {stream_id:stream,from_seq:target_event.sequence,to_seq:target_event.sequence,disposition:RangeDisposition::Superseded}],summary_ref,budget:0,reason_key:"content_superseded".into(),algorithm_version:"branch-edit/v1".into(),result_ref:StoredPayloadRef::from(&context),summary_source_refs,transform_started_event_id:Some(started.event_id.clone())},events[0].actor.clone()).map_err(AppendError::from)?;
                     projection.branch_id=Some(branch.clone());projection.causation_id=Some(started.event_id.clone());
                     events.extend([started,projection]);payloads.extend([binding,spec,context]);
                 }
                 owner.store.append_batch(AppendRequest {
-                    session_id: stream.clone(),
+                    stream_id: stream,
                     expected_head: owner.store.head(&stream)?,
                     idempotency_key: key,
                     events,

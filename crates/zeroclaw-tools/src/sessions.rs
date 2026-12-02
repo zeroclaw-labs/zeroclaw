@@ -72,9 +72,7 @@ fn render_native_summary(summary: &zeroclaw_api::session_events::views::SessionS
         &[
             (
                 "session_id",
-                summary
-                    .family_key()
-                    .unwrap_or(summary.head.stream_id.as_str()),
+                summary.session_id.as_ref().map_or("", |id| id.as_str()),
             ),
             ("channel", summary.channel_id().unwrap_or("")),
             ("messages", &summary.message_count.to_string()),
@@ -481,14 +479,20 @@ mod tests {
         async fn current(
             &self,
         ) -> anyhow::Result<zeroclaw_api::session_events::views::SessionSummary> {
-            use zeroclaw_api::session_events::{EventCursor, SessionId, views::SessionSummary};
+            use zeroclaw_api::session_events::{
+                EventCursor, SessionStreamId, views::SessionSummary,
+            };
             anyhow::ensure!(
                 self.0.load(std::sync::atomic::Ordering::SeqCst),
                 "native_read_revoked"
             );
             Ok(SessionSummary {
-                head: EventCursor::beginning(SessionId::parse("native").expect("fixture id")),
+                session_id: Some(zeroclaw_api::session_events::SessionId::from("native")),
+                head: EventCursor::beginning(
+                    SessionStreamId::from_key("native").expect("fixture id"),
+                ),
                 owning_agent: Some("fixture".into()),
+                owner_principal_id: None,
                 fields: std::collections::BTreeMap::new(),
                 created_at: 1,
                 last_activity: 2,

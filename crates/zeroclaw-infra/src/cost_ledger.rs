@@ -222,7 +222,10 @@ impl CostLedger {
                     continue;
                 };
                 if let Ok(source) = serde_json::from_slice::<String>(&payload.body) {
-                    sources.insert(stream.as_str().to_owned(), source);
+                    let session = store
+                        .session_id(&stream)
+                        .map_err(|error| anyhow::Error::msg(error.to_string()))?;
+                    sources.insert(session.to_string(), source);
                 }
             }
         }
@@ -507,7 +510,7 @@ mod tests {
     use tempfile::TempDir;
     use zeroclaw_api::session_events::{
         AppendRequest, BranchId, CaptureMode, EventActor, EventCursor, EventData, SessionEvent,
-        SessionId,
+        SessionStreamId,
     };
 
     fn seed_native_session(dir: &Path, backend: Backend, id: &str, source: &str) {
@@ -515,12 +518,13 @@ mod tests {
             Backend::Sqlite => "sqlite",
             Backend::Jsonl => "jsonl",
         };
-        let stream = SessionId::parse(id.to_owned()).unwrap();
+        let stream = SessionStreamId::from_key(id.to_owned()).unwrap();
         let store = open_event_store(dir, backend_name).unwrap();
         let branch = BranchId::new();
         let mut started = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::SessionStarted {
+                session_id: zeroclaw_api::session_events::SessionId::from(id),
                 owning_agent: "cost-test".into(),
                 capture_mode: CaptureMode::Native,
             },
@@ -531,12 +535,14 @@ mod tests {
         .unwrap();
         started.branch_id = Some(branch.clone());
         let (mut source_event, source_payload) =
-            installation::creation_source(stream.clone(), source).unwrap();
+            installation::creation_source(stream, source).unwrap();
         source_event.branch_id = Some(branch);
         store
             .append_batch(AppendRequest {
-                session_id: stream,
-                expected_head: EventCursor::beginning(SessionId::parse(id.to_owned()).unwrap()),
+                stream_id: stream,
+                expected_head: EventCursor::beginning(
+                    SessionStreamId::from_key(id.to_owned()).unwrap(),
+                ),
                 idempotency_key: format!("seed-{id}"),
                 events: vec![started, source_event],
                 payloads: vec![source_payload],

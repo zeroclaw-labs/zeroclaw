@@ -1990,8 +1990,8 @@ mod tests {
             );
             let family = task_id.clone();
             assert!(source.is_some(), "native source");
-            let stream =
-                zeroclaw_api::session_events::SessionId::parse(family.clone()).expect("stream");
+            let stream = zeroclaw_api::session_events::SessionStreamId::from_key(family.clone())
+                .expect("stream");
             let store = zeroclaw_infra::session_events::scoped::ScopedEventStore::open(
                 workspace.path(),
                 &family,
@@ -2000,7 +2000,7 @@ mod tests {
             let page = zeroclaw_api::session_events::SessionEventStore::read_page(
                 &store,
                 &stream,
-                &zeroclaw_api::session_events::EventCursor::beginning(stream.clone()),
+                &zeroclaw_api::session_events::EventCursor::beginning(stream),
                 None,
                 256,
             )
@@ -2080,8 +2080,8 @@ mod tests {
         assert_eq!(terminal_snapshot.task.status, TaskStatus::Completed);
         if source.is_some() {
             let family = task_id.clone();
-            let stream =
-                zeroclaw_api::session_events::SessionId::parse(family.clone()).expect("stream");
+            let stream = zeroclaw_api::session_events::SessionStreamId::from_key(family.clone())
+                .expect("stream");
             let store = zeroclaw_infra::session_events::scoped::ScopedEventStore::open(
                 workspace.path(),
                 &family,
@@ -2090,7 +2090,7 @@ mod tests {
             let page = zeroclaw_api::session_events::SessionEventStore::read_page(
                 &store,
                 &stream,
-                &zeroclaw_api::session_events::EventCursor::beginning(stream.clone()),
+                &zeroclaw_api::session_events::EventCursor::beginning(stream),
                 None,
                 256,
             )

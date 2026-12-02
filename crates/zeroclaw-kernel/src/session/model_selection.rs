@@ -92,7 +92,7 @@ impl SessionCoordinator {
     ) -> Result<(), SessionError> {
         let owner = self.clone();
         self.blocking(move || {
-            let stream = control.stream_id.clone();
+            let stream = control.stream_id;
             let branch = control
                 .branch_id
                 .clone()
@@ -136,7 +136,7 @@ impl SessionCoordinator {
                 },
             };
             let mut changed = SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::SessionModelOverrideChanged { resolution },
                 control.actor.clone(),
             )
@@ -155,7 +155,7 @@ impl SessionCoordinator {
                 events.push(revision);
             }
             let request = AppendRequest {
-                stream_id: stream.clone(),
+                stream_id: stream,
                 expected_head: head,
                 idempotency_key: key,
                 events,

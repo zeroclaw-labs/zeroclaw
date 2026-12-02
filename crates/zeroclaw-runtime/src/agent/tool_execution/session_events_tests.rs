@@ -16,14 +16,14 @@ impl ToolObservationPort for CaptureFixture {
         payloads: Vec<PayloadRecord>,
     ) -> anyhow::Result<AppendReceipt> {
         self.0.lock().expect("observations").push((data, payloads));
-        let stream = SessionId::from("fixture-stream");
+        let stream = SessionStreamId::from("fixture-stream");
         Ok(AppendReceipt {
             first: EventCursor {
-                session_id: stream.clone(),
+                stream_id: stream,
                 sequence: 1,
             },
             last: EventCursor {
-                session_id: stream,
+                stream_id: stream,
                 sequence: 1,
             },
             event_ids: vec![EventId::new()],

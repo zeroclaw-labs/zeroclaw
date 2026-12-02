@@ -11,7 +11,7 @@ impl SessionAccessPolicy for Authority {
     fn authorize_actor(
         &self,
         actor: &EventActor,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         access: SessionAccess,
     ) -> Result<(), SessionError> {
         if matches!(actor,EventActor::System {component} if component=="fixture_system")
@@ -31,7 +31,7 @@ impl SessionAccessPolicy for Authority {
     fn authorize(
         &self,
         _: &PrincipalId,
-        _: &SessionId,
+        _: &SessionStreamId,
         _: SessionAccess,
     ) -> Result<(), SessionError> {
         if self.0.load(Ordering::SeqCst) {
@@ -46,11 +46,15 @@ impl PermissionResolver for Authority {
         SessionAccessPolicy::authorize(
             self,
             &PrincipalId::shared_operator(),
-            &intent.session_id,
+            &intent.stream_id,
             SessionAccess::Write,
         )
     }
-    fn authorize_context(&self, stream: &SessionId, _: &BranchId) -> Result<(), SessionError> {
+    fn authorize_context(
+        &self,
+        stream: &SessionStreamId,
+        _: &BranchId,
+    ) -> Result<(), SessionError> {
         SessionAccessPolicy::authorize(
             self,
             &PrincipalId::shared_operator(),
@@ -61,7 +65,7 @@ impl PermissionResolver for Authority {
     fn child_authority(
         &self,
         target: &str,
-        _: &SessionId,
+        _: &SessionStreamId,
     ) -> Result<Arc<dyn EngineSessionAuthority>, SessionError> {
         if target == "denied-fixture" {
             return Err(SessionError::PermissionDenied(
@@ -101,11 +105,12 @@ fn session(directory: &std::path::Path, backend: &str) -> (EngineSession, Arc<Au
     let owner = Arc::new(SessionCoordinator::new(store).with_search(Arc::new(
         zeroclaw_infra::session_events::search::FullTextSearch,
     )));
-    let stream = SessionId::new();
+    let stream = SessionStreamId::new();
     let branch = BranchId::new();
     let mut root = SessionEvent::typed(
-        stream.clone(),
+        stream,
         EventData::SessionStarted {
+            session_id: zeroclaw_api::session_events::SessionId::from(stream.to_string()),
             owning_agent: "fixture".into(),
             capture_mode: CaptureMode::Native,
             owner_principal_id: None,
@@ -120,7 +125,7 @@ fn session(directory: &std::path::Path, backend: &str) -> (EngineSession, Arc<Au
     )
     .expect("context");
     let mut projection = SessionEvent::typed(
-        stream.clone(),
+        stream,
         EventData::ContextProjectionCreated {
             source_ranges: vec![],
             summary_ref: None,
@@ -137,8 +142,8 @@ fn session(directory: &std::path::Path, backend: &str) -> (EngineSession, Arc<Au
     projection.branch_id = Some(branch.clone());
     owner
         .append(AppendRequest {
-            session_id: stream.clone(),
-            expected_head: EventCursor::beginning(stream.clone()),
+            stream_id: stream,
+            expected_head: EventCursor::beginning(stream),
             idempotency_key: "root".into(),
             events: vec![root, projection],
             payloads: vec![initial],
@@ -220,7 +225,7 @@ async fn execution_metadata_serializes_with_commands_and_rechecks_live_authority
             .store
             .read_page(
                 &session.stream,
-                &EventCursor::beginning(session.stream.clone()),
+                &EventCursor::beginning(session.stream),
                 None,
                 128,
             )
@@ -295,7 +300,7 @@ async fn stale_maintenance_source_is_rejected_before_any_event_is_appended() {
             .owner
             .replace_context(
                 ContextMaintenanceCommand {
-                    stream: session.stream.clone(),
+                    stream: session.stream,
                     branch: session.branch.clone(),
                     input_projection: old.event_id,
                     execution_binding: authority.maintenance_binding().expect("binding"),
@@ -377,7 +382,7 @@ async fn complete_context_restores_tool_pairing_and_reasoning_without_disclosure
             session
                 .query()
                 .read_payload(
-                    session.stream.clone(),
+                    session.stream,
                     PayloadSelector {
                         event_sequence: projection.sequence,
                         reference_path: vec![0, 0],
@@ -446,7 +451,7 @@ async fn inherited_model_selection_round_trips_without_freezing_configured_route
             assert!(control["selection"].get("provider_ref").is_none());
             assert!(control["selection"].get("model").is_none());
             assert!(control["selection"].get("route_mode").is_none());
-            let stream = port.stream.clone();
+            let stream = port.stream;
             let branch = port.branch.clone();
             drop(port);
             port = EngineSession::new(
@@ -698,7 +703,7 @@ async fn turn_model_selection_keeps_session_mode_across_turns_branches_and_reope
                 }))
                 .unwrap();
             let mut invalid = SessionEvent::typed(
-                bound.stream.clone(),
+                bound.stream,
                 EventData::SessionModelOverrideChanged {
                     resolution: ModelResolution::Applied {
                         previous_selection_event_id: Some(invalid_previous.clone()),
@@ -715,8 +720,8 @@ async fn turn_model_selection_keeps_session_mode_across_turns_branches_and_reope
                     .owner
                     .store
                     .append_batch(AppendRequest {
-                        session_id: bound.stream.clone(),
-                        expected_head: head.clone(),
+                        stream_id: bound.stream,
+                        expected_head: head,
                         idempotency_key: format!("invalid-previous:{}", invalid.event_id),
                         events: vec![control, invalid],
                         payloads,
@@ -737,7 +742,7 @@ async fn turn_model_selection_keeps_session_mode_across_turns_branches_and_reope
                 ModelResolution::AppliedForTurn,
             ] {
                 let mut invalid = SessionEvent::typed(
-                    port.stream.clone(),
+                    port.stream,
                     EventData::SessionModelOverrideChanged { resolution },
                     EventActor::default(),
                 )
@@ -750,8 +755,8 @@ async fn turn_model_selection_keeps_session_mode_across_turns_branches_and_reope
                     port.owner
                         .store
                         .append_batch(AppendRequest {
-                            session_id: port.stream.clone(),
-                            expected_head: head.clone(),
+                            stream_id: port.stream,
+                            expected_head: head,
                             idempotency_key: format!("invalid-model:{}", invalid.event_id),
                             events: vec![invalid],
                             payloads: vec![],
@@ -763,7 +768,7 @@ async fn turn_model_selection_keeps_session_mode_across_turns_branches_and_reope
             }
         }
 
-        let stream = port.stream.clone();
+        let stream = port.stream;
         let branch = port.branch.clone();
         drop(child);
         drop(port);
@@ -855,7 +860,7 @@ async fn idle_commands_project_canonical_messages_and_recheck_revocation() {
             .expect("append");
         let messages = session
             .query()
-            .messages(session.stream.clone())
+            .messages(session.stream)
             .await
             .expect("messages");
         assert_eq!(messages.len(), 1);
@@ -917,7 +922,7 @@ async fn idle_commands_project_canonical_messages_and_recheck_revocation() {
             .expect("session cancellation intent");
         let summary = session
             .query()
-            .summary(session.stream.clone())
+            .summary(session.stream)
             .await
             .expect("canonical list metadata");
         assert_eq!(summary.message_count, 1);
@@ -980,7 +985,7 @@ async fn late_child_terminal_reconciles_unknown_without_second_outcome_or_replay
         );
         let history = session
             .query()
-            .project_history(session.stream.clone())
+            .project_history(session.stream)
             .await
             .expect("history");
         assert!(
@@ -993,8 +998,8 @@ async fn late_child_terminal_reconciles_unknown_without_second_outcome_or_replay
         let page = session
             .query()
             .read_page(
-                session.stream.clone(),
-                EventCursor::beginning(session.stream.clone()),
+                session.stream,
+                EventCursor::beginning(session.stream),
                 None,
                 100,
             )
@@ -1096,7 +1101,7 @@ async fn joined_child_interruption_retains_started_provider_as_unknown() {
             .expect("interruption retry");
         let projection = session
             .query()
-            .project_history(session.stream.clone())
+            .project_history(session.stream)
             .await
             .expect("projection");
         assert!(
@@ -1145,8 +1150,8 @@ async fn system_actor_is_explicitly_admitted_and_never_becomes_a_principal() {
         let page = session
             .query()
             .read_page(
-                session.stream.clone(),
-                EventCursor::beginning(session.stream.clone()),
+                session.stream,
+                EventCursor::beginning(session.stream),
                 None,
                 256,
             )
@@ -1236,7 +1241,7 @@ async fn context_only_input_preserves_identity_without_engine_or_model_output() 
         );
         let messages = session
             .query()
-            .messages(session.stream.clone())
+            .messages(session.stream)
             .await
             .expect("messages");
         assert_eq!(messages.len(), 1);
@@ -1255,8 +1260,8 @@ async fn context_only_input_preserves_identity_without_engine_or_model_output() 
         let page = session
             .query()
             .read_page(
-                session.stream.clone(),
-                EventCursor::beginning(session.stream.clone()),
+                session.stream,
+                EventCursor::beginning(session.stream),
                 None,
                 256,
             )
@@ -1272,7 +1277,7 @@ async fn context_only_input_preserves_identity_without_engine_or_model_output() 
         assert!(
             !session
                 .query()
-                .summary(session.stream.clone())
+                .summary(session.stream)
                 .await
                 .expect("summary")
                 .running
@@ -1316,18 +1321,12 @@ async fn close_preserves_history_and_blocks_execution_without_polling_engine() {
         );
         let messages = session
             .query()
-            .messages(session.stream.clone())
+            .messages(session.stream)
             .await
             .expect("history");
         assert_eq!(messages[0].text, "retained historical fact");
         authority.0.store(false, Ordering::SeqCst);
-        assert!(
-            session
-                .query()
-                .messages(session.stream.clone())
-                .await
-                .is_err()
-        );
+        assert!(session.query().messages(session.stream).await.is_err());
     }
 }
 
@@ -1360,7 +1359,7 @@ async fn child_session_close_cannot_be_reported_as_execution_completion() {
             .store
             .read_page(
                 &session.stream,
-                &EventCursor::beginning(session.stream.clone()),
+                &EventCursor::beginning(session.stream),
                 None,
                 100,
             )
@@ -1370,13 +1369,13 @@ async fn child_session_close_cannot_be_reported_as_execution_completion() {
             .iter()
             .find(|event| event.body.kind() == EventKind::ChildInvocationRequested)
             .expect("request");
-        let child = SessionId::parse(format!(
+        let child = SessionStreamId::from_key(format!(
             "child-{}",
             request.invocation_id.as_ref().expect("invocation")
         ))
         .expect("child stream");
         let mut close = SessionEvent::typed(
-            child.clone(),
+            child,
             EventData::SessionClosed {
                 reason_key: "fixture_closed".into(),
             },
@@ -1386,14 +1385,14 @@ async fn child_session_close_cannot_be_reported_as_execution_completion() {
         let child_page = session
             .owner
             .store
-            .read_page(&child, &EventCursor::beginning(child.clone()), None, 100)
+            .read_page(&child, &EventCursor::beginning(child), None, 100)
             .expect("child history");
         close.branch_id = child_page.events[0].branch_id.clone();
         let closed = session
             .owner
             .store
             .append_batch(AppendRequest {
-                session_id: child.clone(),
+                stream_id: child,
                 expected_head: session.owner.store.head(&child).expect("child head"),
                 idempotency_key: "fixture-child-close".into(),
                 events: vec![close],
@@ -1402,7 +1401,7 @@ async fn child_session_close_cannot_be_reported_as_execution_completion() {
             })
             .expect("close is valid lifecycle evidence");
         let mut completed = SessionEvent::typed(
-            session.stream.clone(),
+            session.stream,
             EventData::ChildInvocationCompleted {
                 child_terminal_cursor: closed.last,
                 consumed_result_ref: None,
@@ -1420,8 +1419,8 @@ async fn child_session_close_cannot_be_reported_as_execution_completion() {
                 .owner
                 .store
                 .append_batch(AppendRequest {
-                    session_id: session.stream.clone(),
-                    expected_head: head.clone(),
+                    stream_id: session.stream,
+                    expected_head: head,
                     idempotency_key: "fixture-false-child-completion".into(),
                     events: vec![completed],
                     payloads: vec![],
@@ -1436,7 +1435,7 @@ async fn child_session_close_cannot_be_reported_as_execution_completion() {
         );
         session
             .query()
-            .project_history(session.stream.clone())
+            .project_history(session.stream)
             .await
             .expect("readable parent history");
     }
@@ -1460,8 +1459,8 @@ async fn child_completion_and_actual_consumption_are_separate_and_retry_safe() {
         let page = session
             .query()
             .read_page(
-                session.stream.clone(),
-                EventCursor::beginning(session.stream.clone()),
+                session.stream,
+                EventCursor::beginning(session.stream),
                 None,
                 100,
             )
@@ -1504,8 +1503,8 @@ async fn delivery_admission_is_durable_and_uncertain_network_errors_remain_unkno
                     let page = session
                         .query()
                         .read_page(
-                            session.stream.clone(),
-                            EventCursor::beginning(session.stream.clone()),
+                            session.stream,
+                            EventCursor::beginning(session.stream),
                             None,
                             100,
                         )
@@ -1545,7 +1544,7 @@ async fn delivery_admission_is_durable_and_uncertain_network_errors_remain_unkno
         );
         let history = session
             .query()
-            .project_history(session.stream.clone())
+            .project_history(session.stream)
             .await
             .expect("history");
         assert_eq!(
@@ -1595,8 +1594,8 @@ async fn rejected_approval_reply_is_audit_only_and_survives_both_backends() {
         let page = session
             .query()
             .read_page(
-                session.stream.clone(),
-                EventCursor::beginning(session.stream.clone()),
+                session.stream,
+                EventCursor::beginning(session.stream),
                 None,
                 100,
             )
@@ -1618,7 +1617,7 @@ async fn rejected_approval_reply_is_audit_only_and_survives_both_backends() {
         ));
         let projection = session
             .query()
-            .project_history(session.stream.clone())
+            .project_history(session.stream)
             .await
             .expect("history");
         assert!(projection.invocations.is_empty());
@@ -1672,8 +1671,8 @@ async fn active_engine_context_replacement_uses_its_owned_lane_without_deadlock(
         let page = session
             .query()
             .read_page(
-                session.stream.clone(),
-                EventCursor::beginning(session.stream.clone()),
+                session.stream,
+                EventCursor::beginning(session.stream),
                 None,
                 256,
             )
@@ -1738,19 +1737,19 @@ impl SessionEventStore for ContextWriteFailureStore {
     }
     fn read_page(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         after: &EventCursor,
         through: Option<&EventCursor>,
         max_events: usize,
     ) -> Result<EventPage, ReadError> {
         self.inner.read_page(stream, after, through, max_events)
     }
-    fn head(&self, stream: &SessionId) -> Result<EventCursor, ReadError> {
+    fn head(&self, stream: &SessionStreamId) -> Result<EventCursor, ReadError> {
         self.inner.head(stream)
     }
     fn lookup_receipt(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         key: &str,
     ) -> Result<Option<AppendReceipt>, ReadError> {
         self.inner.lookup_receipt(stream, key)
@@ -1761,7 +1760,7 @@ impl SessionEventStore for ContextWriteFailureStore {
     fn erasure_scope(
         &self,
         targets: &[StoredPayloadRef],
-    ) -> Result<(Vec<SessionId>, Digest), AppendError> {
+    ) -> Result<(Vec<SessionStreamId>, Digest), AppendError> {
         self.inner.erasure_scope(targets)
     }
 }
@@ -2291,7 +2290,7 @@ async fn elicitation_admission_uses_committed_turn_and_stream_lifecycle() {
                     .detach_for_recovery();
                 if state != "accepted" {
                     let mut started = SessionEvent::typed(
-                        port.stream.clone(),
+                        port.stream,
                         EventData::TurnStarted {
                             accepted_event_id: accepted,
                             execution_binding_ref: command.execution_binding_ref.clone(),
@@ -2303,7 +2302,7 @@ async fn elicitation_admission_uses_committed_turn_and_stream_lifecycle() {
                     started.turn_id = Some(command.turn_id.clone());
                     port.owner
                         .append(AppendRequest {
-                            session_id: port.stream.clone(),
+                            stream_id: port.stream,
                             expected_head: port.owner.store.head(&port.stream).expect("head"),
                             idempotency_key: format!("turn-start:{}", command.turn_id),
                             events: vec![started],
@@ -2323,7 +2322,7 @@ async fn elicitation_admission_uses_committed_turn_and_stream_lifecycle() {
                     PayloadRecord::json("session.bytes/v1", &serde_json::json!({"type":"string"}))
                         .expect("schema");
                 let mut requested = SessionEvent::typed(
-                    port.stream.clone(),
+                    port.stream,
                     EventData::ElicitationRequested {
                         request_id: "delayed-request".into(),
                         prompt_ref: StoredPayloadRef::from(&prompt),
@@ -2342,7 +2341,7 @@ async fn elicitation_admission_uses_committed_turn_and_stream_lifecycle() {
                 match state {
                     "cancelled" => {
                         let mut terminal = SessionEvent::typed(
-                            port.stream.clone(),
+                            port.stream,
                             EventData::TurnCancelled {
                                 reason_key: "fixture_owner_cancelled".into(),
                                 unresolved_invocation_ids: vec![],
@@ -2354,7 +2353,7 @@ async fn elicitation_admission_uses_committed_turn_and_stream_lifecycle() {
                         terminal.turn_id = Some(command.turn_id.clone());
                         port.owner
                             .append(AppendRequest {
-                                session_id: port.stream.clone(),
+                                stream_id: port.stream,
                                 expected_head: port.owner.store.head(&port.stream).expect("head"),
                                 idempotency_key: "fixture-cancelled".into(),
                                 events: vec![terminal],
@@ -2366,7 +2365,7 @@ async fn elicitation_admission_uses_committed_turn_and_stream_lifecycle() {
                     "requeued" => {
                         port.owner
                             .recover_interrupted_stream(
-                                port.stream.clone(),
+                                port.stream,
                                 "fixture-owner-lost".into(),
                                 Arc::new(ElicitationOwnerLost),
                             )
@@ -2581,12 +2580,7 @@ async fn elicitation_records_input_and_one_resolution_without_taking_foreground_
         );
         let page = port
             .query()
-            .read_page(
-                port.stream.clone(),
-                EventCursor::beginning(port.stream.clone()),
-                None,
-                256,
-            )
+            .read_page(port.stream, EventCursor::beginning(port.stream), None, 256)
             .await
             .expect("history");
         assert_eq!(
@@ -2623,7 +2617,7 @@ struct ElicitationOwnerLost;
 impl super::super::recovery::StreamExecutionLossVerifier for ElicitationOwnerLost {
     fn verify_stream_loss(
         &self,
-        _: &SessionId,
+        _: &SessionStreamId,
         through: &EventCursor,
     ) -> Result<PayloadRecord, SessionError> {
         Ok(PayloadRecord::json(
@@ -2650,7 +2644,7 @@ async fn recovery_settles_pending_elicitation_once_and_rejects_late_answer() {
         let receipt = port
             .owner
             .recover_interrupted_stream(
-                port.stream.clone(),
+                port.stream,
                 "fixture-owner-loss".into(),
                 Arc::new(ElicitationOwnerLost),
             )
@@ -2660,7 +2654,7 @@ async fn recovery_settles_pending_elicitation_once_and_rejects_late_answer() {
         assert_eq!(
             port.owner
                 .recover_interrupted_stream(
-                    port.stream.clone(),
+                    port.stream,
                     "fixture-owner-loss".into(),
                     Arc::new(ElicitationOwnerLost)
                 )
@@ -2678,12 +2672,7 @@ async fn recovery_settles_pending_elicitation_once_and_rejects_late_answer() {
         );
         let page = port
             .query()
-            .read_page(
-                port.stream.clone(),
-                EventCursor::beginning(port.stream.clone()),
-                None,
-                256,
-            )
+            .read_page(port.stream, EventCursor::beginning(port.stream), None, 256)
             .await
             .expect("events");
         let resolved: Vec<_> = page
@@ -2775,8 +2764,8 @@ async fn unknown_delivery_stops_same_turn_provider_and_child_admission() {
         let page = session
             .query()
             .read_page(
-                session.stream.clone(),
-                EventCursor::beginning(session.stream.clone()),
+                session.stream,
+                EventCursor::beginning(session.stream),
                 None,
                 256,
             )
@@ -2836,15 +2825,15 @@ async fn ordered_opaque_input_round_trips_and_retry_does_not_execute() {
         );
         let messages = session
             .query()
-            .messages(session.stream.clone())
+            .messages(session.stream)
             .await
             .expect("messages");
         assert_eq!(messages[0].text, "beforeafter");
         let page = session
             .query()
             .read_page(
-                session.stream.clone(),
-                EventCursor::beginning(session.stream.clone()),
+                session.stream,
+                EventCursor::beginning(session.stream),
                 None,
                 256,
             )
@@ -2858,7 +2847,7 @@ async fn ordered_opaque_input_round_trips_and_retry_does_not_execute() {
         let PayloadRead::Present(record) = session
             .query()
             .read_payload(
-                session.stream.clone(),
+                session.stream,
                 super::super::query::PayloadSelector {
                     event_sequence: event.sequence,
                     reference_path: vec![0],
@@ -2877,7 +2866,7 @@ async fn ordered_opaque_input_round_trips_and_retry_does_not_execute() {
         let PayloadRead::Present(body) = session
             .query()
             .read_payload(
-                session.stream.clone(),
+                session.stream,
                 super::super::query::PayloadSelector {
                     event_sequence: event.sequence,
                     reference_path: vec![0, 1],
@@ -2951,8 +2940,8 @@ async fn file_owner_identity_and_bytes_survive_idle_registration_and_retry() {
         let page = session
             .query()
             .read_page(
-                session.stream.clone(),
-                EventCursor::beginning(session.stream.clone()),
+                session.stream,
+                EventCursor::beginning(session.stream),
                 None,
                 256,
             )
@@ -2966,7 +2955,7 @@ async fn file_owner_identity_and_bytes_survive_idle_registration_and_retry() {
         let PayloadRead::Present(bytes) = session
             .query()
             .read_payload(
-                session.stream.clone(),
+                session.stream,
                 super::super::query::PayloadSelector {
                     event_sequence: registered.sequence,
                     reference_path: vec![0, 1],
@@ -2987,8 +2976,8 @@ async fn file_owner_identity_and_bytes_survive_idle_registration_and_retry() {
         let page = session
             .query()
             .read_page(
-                session.stream.clone(),
-                EventCursor::beginning(session.stream.clone()),
+                session.stream,
+                EventCursor::beginning(session.stream),
                 None,
                 256,
             )
@@ -3056,8 +3045,8 @@ async fn cooperative_turn_stop_retains_uncertain_effects_without_claiming_remote
             let page = session
                 .query()
                 .read_page(
-                    session.stream.clone(),
-                    EventCursor::beginning(session.stream.clone()),
+                    session.stream,
+                    EventCursor::beginning(session.stream),
                     None,
                     256,
                 )
@@ -3108,7 +3097,7 @@ async fn message_pages_freeze_selection_preserve_ids_and_recheck_authority() {
         let b = session.append_assistant("second").await.expect("second");
         let page = session
             .query()
-            .message_page(session.stream.clone(), None, 1)
+            .message_page(session.stream, None, 1)
             .await
             .expect("last page");
         assert_eq!(page.messages.len(), 1);
@@ -3117,18 +3106,18 @@ async fn message_pages_freeze_selection_preserve_ids_and_recheck_authority() {
         session.append_assistant("later").await.expect("later");
         let prior = session
             .query()
-            .message_page(session.stream.clone(), Some(cursor.clone()), 1)
+            .message_page(session.stream, Some(cursor.clone()), 1)
             .await
             .expect("prior page");
         assert_eq!(prior.messages.len(), 1);
         assert_eq!(prior.messages[0].message_id, a);
         assert!(prior.next_cursor.is_none());
         let mut foreign = cursor.clone();
-        foreign.through.session_id = SessionId::new();
+        foreign.through.stream_id = SessionStreamId::new();
         assert!(
             session
                 .query()
-                .message_page(session.stream.clone(), Some(foreign), 1)
+                .message_page(session.stream, Some(foreign), 1)
                 .await
                 .is_err()
         );
@@ -3136,7 +3125,7 @@ async fn message_pages_freeze_selection_preserve_ids_and_recheck_authority() {
         assert!(
             session
                 .query()
-                .message_page(session.stream.clone(), Some(cursor), 1)
+                .message_page(session.stream, Some(cursor), 1)
                 .await
                 .is_err()
         );
@@ -3158,14 +3147,14 @@ async fn native_search_uses_visible_messages_and_current_authority_and_erasure()
             .expect("second");
         let query = session.query();
         let hits = query
-            .search_messages(session.stream.clone(), "token", 1)
+            .search_messages(session.stream, "token", 1)
             .await
             .expect("search");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].message_id, first);
         assert_eq!(
             query
-                .search_messages(session.stream.clone(), "文会", 1)
+                .search_messages(session.stream, "文会", 1)
                 .await
                 .expect("unicode")[0]
                 .message_id,
@@ -3173,9 +3162,7 @@ async fn native_search_uses_visible_messages_and_current_authority_and_erasure()
         );
         authority.0.store(false, Ordering::SeqCst);
         assert!(matches!(
-            query
-                .search_messages(session.stream.clone(), "TOKEN", 1)
-                .await,
+            query.search_messages(session.stream, "TOKEN", 1).await,
             Err(SessionError::PermissionDenied(_))
         ));
         authority.0.store(true, Ordering::SeqCst);
@@ -3184,7 +3171,7 @@ async fn native_search_uses_visible_messages_and_current_authority_and_erasure()
             .store
             .read_page(
                 &session.stream,
-                &EventCursor::beginning(session.stream.clone()),
+                &EventCursor::beginning(session.stream),
                 None,
                 100,
             )
@@ -3210,7 +3197,7 @@ async fn native_search_uses_visible_messages_and_current_authority_and_erasure()
             panic!("text")
         };
         let intent = SessionEvent::typed(
-            session.stream.clone(),
+            session.stream,
             EventData::PayloadErasureRequested {
                 targets: vec![text_ref.clone()],
                 reason_category: "operator_requested".into(),
@@ -3224,7 +3211,7 @@ async fn native_search_uses_visible_messages_and_current_authority_and_erasure()
                 PrincipalId::shared_operator(),
                 authority.clone(),
                 AppendRequest {
-                    session_id: session.stream.clone(),
+                    stream_id: session.stream,
                     expected_head: page.through,
                     idempotency_key: "erase-search-leaf".into(),
                     events: vec![intent],
@@ -3236,21 +3223,21 @@ async fn native_search_uses_visible_messages_and_current_authority_and_erasure()
             .expect("erase intent");
         assert!(
             query
-                .search_messages(session.stream.clone(), "TOKEN", 1)
+                .search_messages(session.stream, "TOKEN", 1)
                 .await
                 .expect("search after erasure")
                 .is_empty()
         );
         assert_eq!(
             query
-                .search_messages(session.stream.clone(), "unrelated", 1)
+                .search_messages(session.stream, "unrelated", 1)
                 .await
                 .expect("remaining search")[0]
                 .message_id,
             second
         );
         let messages = query
-            .messages(session.stream.clone())
+            .messages(session.stream)
             .await
             .expect("remaining history");
         assert_eq!(messages.len(), 2);
@@ -3263,12 +3250,12 @@ async fn native_search_uses_visible_messages_and_current_authority_and_erasure()
         );
         assert_eq!(messages[1].text, "unrelated answer");
         let latest = query
-            .message_page(session.stream.clone(), None, 1)
+            .message_page(session.stream, None, 1)
             .await
             .expect("latest");
         let frozen = latest.next_cursor.expect("older cursor");
         let older = query
-            .message_page(session.stream.clone(), Some(frozen.clone()), 1)
+            .message_page(session.stream, Some(frozen.clone()), 1)
             .await
             .expect("older erased row");
         assert_eq!(older.messages[0].message_id, first);
@@ -3283,12 +3270,12 @@ async fn native_search_uses_visible_messages_and_current_authority_and_erasure()
         session
             .owner
             .append(AppendRequest {
-                session_id: session.stream.clone(),
+                stream_id: session.stream,
                 expected_head: session.owner.store.head(&session.stream).expect("head"),
                 idempotency_key: "confirm-search-erasure".into(),
                 events: vec![
                     SessionEvent::typed(
-                        session.stream.clone(),
+                        session.stream,
                         EventData::PayloadRedacted {
                             erasure_requested_event_id: intent.event_id.clone(),
                         },
@@ -3301,7 +3288,7 @@ async fn native_search_uses_visible_messages_and_current_authority_and_erasure()
             })
             .expect("confirm erasure");
         let older = query
-            .message_page(session.stream.clone(), Some(frozen), 1)
+            .message_page(session.stream, Some(frozen), 1)
             .await
             .expect("frozen cursor after confirmation");
         assert_eq!(
@@ -3310,20 +3297,20 @@ async fn native_search_uses_visible_messages_and_current_authority_and_erasure()
         );
         authority.0.store(false, Ordering::SeqCst);
         assert!(matches!(
-            query.messages(session.stream.clone()).await,
+            query.messages(session.stream).await,
             Err(SessionError::PermissionDenied(_))
         ));
     }
 }
 
 fn copied_session(source: &EngineSession) -> EngineSession {
-    let session_id = SessionId::new();
+    let stream_id = SessionStreamId::new();
     let branch = BranchId::new();
     let cursor = source.owner.head(&source.stream).expect("source head");
     let body = PayloadRecord::json(
         "session.context/v1",
         &serde_json::json!({
-            "copy_source_session_id":source.stream,
+            "copy_source_stream_id":source.stream,
             "copy_source_sequence":cursor.sequence,
             "copy_source_branch_id":source.branch,
             "history_has_trim_breadcrumb":false,
@@ -3331,8 +3318,9 @@ fn copied_session(source: &EngineSession) -> EngineSession {
     )
     .expect("copy seed");
     let mut root = SessionEvent::typed(
-        session_id.clone(),
+        stream_id,
         EventData::SessionStarted {
+            session_id: zeroclaw_api::session_events::SessionId::from(stream_id.to_string()),
             owning_agent: "fixture".into(),
             capture_mode: CaptureMode::Native,
             owner_principal_id: None,
@@ -3342,10 +3330,10 @@ fn copied_session(source: &EngineSession) -> EngineSession {
     .expect("root");
     root.branch_id = Some(branch.clone());
     let mut projection = SessionEvent::typed(
-        session_id.clone(),
+        stream_id,
         EventData::ContextProjectionCreated {
             source_ranges: vec![SourceRange {
-                session_id: source.stream.clone(),
+                stream_id: source.stream,
                 from_seq: 1,
                 to_seq: cursor.sequence,
                 disposition: RangeDisposition::Included,
@@ -3365,9 +3353,9 @@ fn copied_session(source: &EngineSession) -> EngineSession {
     source
         .owner
         .append(AppendRequest {
-            session_id: session_id.clone(),
-            expected_head: EventCursor::beginning(session_id.clone()),
-            idempotency_key: format!("copy:{session_id}"),
+            stream_id,
+            expected_head: EventCursor::beginning(stream_id),
+            idempotency_key: format!("copy:{stream_id}"),
             events: vec![root, projection],
             payloads: vec![body],
             erasure_reference_commitment: None,
@@ -3375,7 +3363,7 @@ fn copied_session(source: &EngineSession) -> EngineSession {
         .expect("create copy");
     EngineSession::new(
         source.owner.clone(),
-        session_id,
+        stream_id,
         branch,
         PrincipalId::shared_operator(),
         source.authority.clone(),
@@ -3413,7 +3401,7 @@ async fn copy_catalog_counts_only_the_frozen_branch_history() {
         let copy = copied_session(&branch);
         assert_eq!(
             copy.query()
-                .messages(copy.stream.clone())
+                .messages(copy.stream)
                 .await
                 .expect("messages")
                 .len(),
@@ -3426,7 +3414,7 @@ async fn copy_catalog_counts_only_the_frozen_branch_history() {
         let rows = catalog.query().index_records().expect("index");
         let row = rows
             .iter()
-            .find(|row| row.session_id == copy.stream)
+            .find(|row| row.stream_id == copy.stream)
             .expect("copy row");
         assert_eq!(row.message_count, 1);
     }
@@ -3446,7 +3434,7 @@ async fn nested_copies_restore_frozen_branched_context_across_pages_and_writes()
         let events = (0..260)
             .map(|_| {
                 SessionEvent::typed(
-                    source.stream.clone(),
+                    source.stream,
                     EventData::SessionMetadataChanged {
                         field: "fixture".into(),
                         new_value_ref: StoredPayloadRef::from(&metadata),
@@ -3459,7 +3447,7 @@ async fn nested_copies_restore_frozen_branched_context_across_pages_and_writes()
         source
             .owner
             .append(AppendRequest {
-                session_id: source.stream.clone(),
+                stream_id: source.stream,
                 expected_head: source.owner.head(&source.stream).expect("head"),
                 idempotency_key: "padding".into(),
                 events,
@@ -3498,13 +3486,13 @@ async fn nested_copies_restore_frozen_branched_context_across_pages_and_writes()
             .await
             .expect("later source model");
         let empty = copy
-            .fork(BranchId::new(), EventCursor::beginning(copy.stream.clone()))
+            .fork(BranchId::new(), EventCursor::beginning(copy.stream))
             .await
             .expect("empty branch");
         assert!(
             empty
                 .query()
-                .messages(empty.stream.clone())
+                .messages(empty.stream)
                 .await
                 .expect("empty history")
                 .is_empty()
@@ -3524,7 +3512,7 @@ async fn nested_copies_restore_frozen_branched_context_across_pages_and_writes()
             assert_eq!(
                 current
                     .query()
-                    .summary(current.stream.clone())
+                    .summary(current.stream)
                     .await
                     .expect("copy summary")
                     .message_count,
@@ -3546,7 +3534,7 @@ async fn nested_copies_restore_frozen_branched_context_across_pages_and_writes()
             assert_eq!(texts, ["first source message", "frozen source message"]);
             let rows = current
                 .query()
-                .messages(current.stream.clone())
+                .messages(current.stream)
                 .await
                 .expect("history");
             assert_eq!(
@@ -3566,7 +3554,7 @@ async fn nested_copies_restore_frozen_branched_context_across_pages_and_writes()
         assert_eq!(snapshot.messages.len(), 3);
         let rows = nested
             .query()
-            .messages(nested.stream.clone())
+            .messages(nested.stream)
             .await
             .expect("history after write");
         assert_eq!(
@@ -3588,7 +3576,7 @@ async fn frozen_branches_keep_parent_messages_ids_and_ignore_later_parent_edits(
         session.append_assistant("inherited").await.expect("append");
         let inherited = session
             .query()
-            .messages(session.stream.clone())
+            .messages(session.stream)
             .await
             .expect("messages");
         let inherited_selection = ModelOverrideSelection::Set {
@@ -3602,10 +3590,7 @@ async fn frozen_branches_keep_parent_messages_ids_and_ignore_later_parent_edits(
             .await
             .expect("initial model");
         let cursor = session.owner.head(&session.stream).expect("head");
-        let child = session
-            .fork(BranchId::new(), cursor.clone())
-            .await
-            .expect("fork");
+        let child = session.fork(BranchId::new(), cursor).await.expect("fork");
         session
             .observe_model_change(
                 ModelOverrideSelection::Clear,
@@ -3664,17 +3649,13 @@ async fn frozen_branches_keep_parent_messages_ids_and_ignore_later_parent_edits(
         assert_eq!(
             session
                 .query()
-                .messages(session.stream.clone())
+                .messages(session.stream)
                 .await
                 .expect("parent")[0]
                 .text,
             "parent later"
         );
-        let child_messages = child
-            .query()
-            .messages(child.stream.clone())
-            .await
-            .expect("child");
+        let child_messages = child.query().messages(child.stream).await.expect("child");
         assert_eq!(child_messages.len(), 1);
         assert_eq!(child_messages[0].message_id, inherited[0].message_id);
         assert_eq!(
@@ -3695,7 +3676,7 @@ async fn frozen_branches_keep_parent_messages_ids_and_ignore_later_parent_edits(
         assert_eq!(
             nested
                 .query()
-                .messages(nested.stream.clone())
+                .messages(nested.stream)
                 .await
                 .expect("nested")[0]
                 .message_id,
@@ -3713,20 +3694,17 @@ async fn frozen_branches_keep_parent_messages_ids_and_ignore_later_parent_edits(
         );
         let empty_branch = BranchId::new();
         let empty = session
-            .fork(
-                empty_branch.clone(),
-                EventCursor::beginning(session.stream.clone()),
-            )
+            .fork(empty_branch.clone(), EventCursor::beginning(session.stream))
             .await
             .expect("empty fork");
         session
-            .fork(empty_branch, EventCursor::beginning(session.stream.clone()))
+            .fork(empty_branch, EventCursor::beginning(session.stream))
             .await
             .expect("idempotent empty fork");
         assert!(
             empty
                 .query()
-                .messages(empty.stream.clone())
+                .messages(empty.stream)
                 .await
                 .expect("empty")
                 .is_empty()
@@ -3793,7 +3771,7 @@ async fn context_sources_keep_ids_unknown_positions_and_validate_references() {
         )
         .expect("bad context");
         let mut event = SessionEvent::typed(
-            session.stream.clone(),
+            session.stream,
             EventData::ContextProjectionCreated {
                 source_ranges: vec![],
                 summary_ref: None,
@@ -3813,7 +3791,7 @@ async fn context_sources_keep_ids_unknown_positions_and_validate_references() {
                 .owner
                 .store
                 .append_batch(AppendRequest {
-                    session_id: session.stream.clone(),
+                    stream_id: session.stream,
                     expected_head: session.owner.head(&session.stream).expect("head"),
                     idempotency_key: "invalid-context".into(),
                     events: vec![event],
@@ -3849,7 +3827,7 @@ async fn queued_turn_drop_settles_without_polling_executor() {
             loop {
                 let projection = session
                     .query()
-                    .project_history(session.stream.clone())
+                    .project_history(session.stream)
                     .await
                     .expect("projection");
                 if projection.turns.get(&turn).is_some_and(|view| {
@@ -3882,9 +3860,9 @@ async fn child_rejection_and_interrupted_initialization_are_durable_without_disp
             let seed=PayloadRecord::json("session.bytes/v1",&serde_json::json!({"prompt":"frozen recovery prompt","parent_projection_event_id":context.event_id}))?;
             let evidence=PayloadRecord::json("session.evidence/v1",&serde_json::json!({"source":"fixture_admission"}))?;
             let invocation=InvocationId::new();
-            let mut request=SessionEvent::typed(active.stream.clone(),EventData::ChildInvocationRequested {relation:"delegate".into(),execution_mode:ChildExecutionMode::Sync,target_agent_ref:StoredPayloadRef::from(&target),input_projection_ref:StoredPayloadRef::from(&seed),policy_evidence_ref:StoredPayloadRef::from(&evidence),task_id:None},EventActor::System {component:"child_executor".into()})?;
+            let mut request=SessionEvent::typed(active.stream,EventData::ChildInvocationRequested {relation:"delegate".into(),execution_mode:ChildExecutionMode::Sync,target_agent_ref:StoredPayloadRef::from(&target),input_projection_ref:StoredPayloadRef::from(&seed),policy_evidence_ref:StoredPayloadRef::from(&evidence),task_id:None},EventActor::System {component:"child_executor".into()})?;
             request.branch_id=Some(active.branch.clone());request.turn_id=Some(turn);request.invocation_id=Some(invocation.clone());
-            active.owner.store.append_batch(AppendRequest {session_id:active.stream.clone(),expected_head:active.owner.head(&active.stream)?,idempotency_key:"fixture-child-boundary".into(),events:vec![request.clone()],payloads:vec![target,seed,evidence],erasure_reference_commitment:None})?;
+            active.owner.store.append_batch(AppendRequest {stream_id:active.stream,expected_head:active.owner.head(&active.stream)?,idempotency_key:"fixture-child-boundary".into(),events:vec![request.clone()],payloads:vec![target,seed,evidence],erasure_reference_commitment:None})?;
             let request=active.owner.store.read_event(&request.event_id)?.expect("committed request");
             let child=active.owner.recover_requested_child(request.clone(),Arc::new(ElicitationOwnerLost)).await?;
             let head=active.owner.head(&child)?;
@@ -4024,7 +4002,7 @@ async fn reopened_queued_inputs_preserve_order_parts_and_current_authorization()
                     .detach_for_recovery();
                 if had_started && index == 0 {
                     let mut started = SessionEvent::typed(
-                        port.stream.clone(),
+                        port.stream,
                         EventData::TurnStarted {
                             accepted_event_id: accepted,
                             execution_binding_ref: command.execution_binding_ref.clone(),
@@ -4037,7 +4015,7 @@ async fn reopened_queued_inputs_preserve_order_parts_and_current_authorization()
                     port.owner
                         .store
                         .append_batch(AppendRequest {
-                            session_id: port.stream.clone(),
+                            stream_id: port.stream,
                             expected_head: port.owner.store.head(&port.stream).expect("head"),
                             idempotency_key: format!("turn-start:{}", command.turn_id),
                             events: vec![started],
@@ -4047,7 +4025,7 @@ async fn reopened_queued_inputs_preserve_order_parts_and_current_authorization()
                         .expect("start committed before engine poll");
                 }
             }
-            let stream = port.stream.clone();
+            let stream = port.stream;
             let branch = port.branch.clone();
             drop(port);
             let store = zeroclaw_infra::session_events::open_event_store(dir.path(), backend)
@@ -4055,7 +4033,7 @@ async fn reopened_queued_inputs_preserve_order_parts_and_current_authorization()
             let owner = Arc::new(SessionCoordinator::new(store));
             owner
                 .recover_interrupted_stream(
-                    stream.clone(),
+                    stream,
                     "fixture-restart".into(),
                     Arc::new(ElicitationOwnerLost),
                 )
@@ -4063,7 +4041,7 @@ async fn reopened_queued_inputs_preserve_order_parts_and_current_authorization()
                 .expect("recover");
             let port = EngineSession::new(
                 owner,
-                stream.clone(),
+                stream,
                 branch,
                 PrincipalId::shared_operator(),
                 authority.clone(),
@@ -4122,7 +4100,7 @@ async fn reopened_queued_inputs_preserve_order_parts_and_current_authorization()
                 .clone();
             let spec = PayloadRecord::json("session.transform/v1", &serde_json::json!({"reason_key":"fixture", "algorithm_version":"fixture/v1", "budget":0})).expect("spec");
             let mut early_transform = SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::ContextTransformStarted {
                     input_projection_event_id: command.context_event_id.clone(),
                     transform_spec_ref: StoredPayloadRef::from(&spec),
@@ -4137,8 +4115,8 @@ async fn reopened_queued_inputs_preserve_order_parts_and_current_authorization()
                 .owner
                 .store
                 .append_batch(AppendRequest {
-                    session_id: stream.clone(),
-                    expected_head: head.clone(),
+                    stream_id: stream,
+                    expected_head: head,
                     idempotency_key: "invalid-queued-transform".into(),
                     events: vec![early_transform],
                     payloads: vec![spec, binding.clone()],
@@ -4165,11 +4143,11 @@ async fn reopened_queued_inputs_preserve_order_parts_and_current_authorization()
                     unreachable!()
                 };
                 let mut rescheduled = SessionEvent::typed(
-                    stream.clone(),
+                    stream,
                     EventData::RecoveryObserved {
                         prior_execution_ref: None,
                         through_cursor: EventCursor {
-                            session_id: stream.clone(),
+                            stream_id: stream,
                             sequence: requeued.sequence,
                         },
                         disposition: RecoveryDisposition::Rescheduled {
@@ -4187,8 +4165,8 @@ async fn reopened_queued_inputs_preserve_order_parts_and_current_authorization()
                     .owner
                     .store
                     .append_batch(AppendRequest {
-                        session_id: stream.clone(),
-                        expected_head: head.clone(),
+                        stream_id: stream,
+                        expected_head: head,
                         idempotency_key: "invalid-first-reschedule".into(),
                         events: vec![rescheduled],
                         payloads: vec![binding],
@@ -4300,7 +4278,7 @@ async fn recovered_queued_input_resolves_the_current_canonical_agent_alias() {
             .detach_for_recovery();
         let body = PayloadRecord::json("session.authority/v1", &"renamed-agent").unwrap();
         let event = SessionEvent::typed(
-            port.stream.clone(),
+            port.stream,
             EventData::SessionMetadataChanged {
                 field: "owning_agent".into(),
                 new_value_ref: StoredPayloadRef::from(&body),
@@ -4311,7 +4289,7 @@ async fn recovered_queued_input_resolves_the_current_canonical_agent_alias() {
         port.owner
             .store
             .append_batch(AppendRequest {
-                session_id: port.stream.clone(),
+                stream_id: port.stream,
                 expected_head: port.owner.store.head(&port.stream).unwrap(),
                 idempotency_key: "agent-rename".into(),
                 events: vec![event],
@@ -4319,18 +4297,14 @@ async fn recovered_queued_input_resolves_the_current_canonical_agent_alias() {
                 erasure_reference_commitment: None,
             })
             .unwrap();
-        let stream = port.stream.clone();
+        let stream = port.stream;
         let branch = port.branch.clone();
         drop(port);
         let store =
             zeroclaw_infra::session_events::open_event_store(directory.path(), backend).unwrap();
         let owner = Arc::new(SessionCoordinator::new(store));
         owner
-            .recover_interrupted_stream(
-                stream.clone(),
-                "restart".into(),
-                Arc::new(ElicitationOwnerLost),
-            )
+            .recover_interrupted_stream(stream, "restart".into(), Arc::new(ElicitationOwnerLost))
             .await
             .unwrap();
         let port = EngineSession::new(
@@ -4386,7 +4360,7 @@ async fn recovery_never_requeues_a_started_provider_effect() {
         drop(execution);
         port.owner
             .recover_interrupted_stream(
-                port.stream.clone(),
+                port.stream,
                 "effect-owner-loss".into(),
                 Arc::new(ElicitationOwnerLost),
             )
@@ -4424,7 +4398,7 @@ async fn closed_sessions_cancel_recoverable_inputs_without_dispatch() {
         port.close("fixture_closed").await.expect("close");
         port.owner
             .recover_interrupted_stream(
-                port.stream.clone(),
+                port.stream,
                 "closed-recovery".into(),
                 Arc::new(ElicitationOwnerLost),
             )
@@ -4461,7 +4435,7 @@ async fn ttl_observation_preserves_recoverable_inputs() {
         port.close("session_ttl_expired").await.expect("close");
         port.owner
             .recover_interrupted_stream(
-                port.stream.clone(),
+                port.stream,
                 "closed-recovery".into(),
                 Arc::new(ElicitationOwnerLost),
             )
@@ -4502,7 +4476,7 @@ async fn recovered_input_rejection_requires_current_authority_and_unblocks_queue
         }
         port.owner
             .recover_interrupted_stream(
-                port.stream.clone(),
+                port.stream,
                 "rejected-recovery".into(),
                 Arc::new(ElicitationOwnerLost),
             )
@@ -4518,7 +4492,7 @@ async fn recovered_input_rejection_requires_current_authority_and_unblocks_queue
         assert_eq!(port.owner.store.head(&port.stream).expect("head"), before);
         let other = EngineSession::new(
             port.owner.clone(),
-            port.stream.clone(),
+            port.stream,
             port.branch.clone(),
             PrincipalId("other-actor".into()),
             authority.clone(),
@@ -4621,7 +4595,7 @@ async fn child_initialization_failure_settles_parent_without_a_child_handle() {
 
         fn read_page(
             &self,
-            stream: &SessionId,
+            stream: &SessionStreamId,
             after: &EventCursor,
             through: Option<&EventCursor>,
             max_events: usize,
@@ -4629,13 +4603,13 @@ async fn child_initialization_failure_settles_parent_without_a_child_handle() {
             self.inner.read_page(stream, after, through, max_events)
         }
 
-        fn head(&self, stream: &SessionId) -> Result<EventCursor, ReadError> {
+        fn head(&self, stream: &SessionStreamId) -> Result<EventCursor, ReadError> {
             self.inner.head(stream)
         }
 
         fn lookup_receipt(
             &self,
-            stream: &SessionId,
+            stream: &SessionStreamId,
             key: &str,
         ) -> Result<Option<AppendReceipt>, ReadError> {
             self.inner.lookup_receipt(stream, key)
@@ -4648,7 +4622,7 @@ async fn child_initialization_failure_settles_parent_without_a_child_handle() {
         fn erasure_scope(
             &self,
             targets: &[StoredPayloadRef],
-        ) -> Result<(Vec<SessionId>, Digest), AppendError> {
+        ) -> Result<(Vec<SessionStreamId>, Digest), AppendError> {
             self.inner.erasure_scope(targets)
         }
     }
@@ -4740,7 +4714,7 @@ async fn child_initialization_failure_settles_parent_without_a_child_handle() {
                             .contains("fixture child initialization write failed")
                     );
                 }
-                let child_stream = SessionId::parse(format!(
+                let child_stream = SessionStreamId::from_key(format!(
                     "child-{}",
                     request.invocation_id.as_ref().expect("invocation")
                 ))
@@ -4808,7 +4782,7 @@ async fn unadmitted_child_interruption_closes_stream_without_inventing_a_turn() 
             if previously_unknown {
                 port.owner
                     .recover_interrupted_stream(
-                        port.stream.clone(),
+                        port.stream,
                         "prepared-child-parent-loss".into(),
                         Arc::new(ElicitationOwnerLost),
                     )
@@ -4841,7 +4815,7 @@ async fn unadmitted_child_interruption_closes_stream_without_inventing_a_turn() 
                 .iter()
                 .find(|event| event.body.kind() == EventKind::ChildInvocationRequested)
                 .expect("request");
-            let child_stream = SessionId::parse(format!(
+            let child_stream = SessionStreamId::from_key(format!(
                 "child-{}",
                 request.invocation_id.as_ref().expect("invocation")
             ))
@@ -4912,7 +4886,7 @@ async fn unadmitted_child_interruption_closes_stream_without_inventing_a_turn() 
                 let cursor: EventCursor =
                     serde_json::from_value(evidence["child_closed_cursor"].clone())
                         .expect("closed cursor");
-                assert_eq!(cursor.session_id, child_stream);
+                assert_eq!(cursor.stream_id, child_stream);
                 assert_eq!(
                     cursor.sequence,
                     child_history.last().expect("closed").sequence
@@ -4970,7 +4944,7 @@ async fn stopped_child_without_effect_is_cancelled_and_settles_parent() {
             .expect("child settled");
         let child = port
             .owner
-            .stream_history(&terminal.session_id)
+            .stream_history(&terminal.stream_id)
             .expect("child history");
         assert!(child.iter().any(|event| matches!(&event.body.data, EventData::TurnCancelled {reason_key, ..} if reason_key == "child_execution_owner_lost_before_effect")));
         assert!(!child.iter().any(|event| matches!(
@@ -5017,7 +4991,7 @@ async fn legally_erased_recovered_inputs_are_cancelled_without_blocking_later_wo
                 }
                 port.owner
                     .recover_interrupted_stream(
-                        port.stream.clone(),
+                        port.stream,
                         "erased-recovery".into(),
                         Arc::new(ElicitationOwnerLost),
                     )
@@ -5055,7 +5029,7 @@ async fn legally_erased_recovered_inputs_are_cancelled_without_blocking_later_wo
                     text_ref.clone()
                 };
                 let intent = SessionEvent::typed(
-                    port.stream.clone(),
+                    port.stream,
                     EventData::PayloadErasureRequested {
                         targets: vec![target],
                         reason_category: "operator_requested".into(),
@@ -5069,7 +5043,7 @@ async fn legally_erased_recovered_inputs_are_cancelled_without_blocking_later_wo
                         PrincipalId::shared_operator(),
                         authority.clone(),
                         AppendRequest {
-                            session_id: port.stream.clone(),
+                            stream_id: port.stream,
                             expected_head: port.owner.store.head(&port.stream).expect("head"),
                             idempotency_key: "erase-queued-input".into(),
                             events: vec![intent],
@@ -5082,12 +5056,12 @@ async fn legally_erased_recovered_inputs_are_cancelled_without_blocking_later_wo
                 if confirm {
                     port.owner
                         .append(AppendRequest {
-                            session_id: port.stream.clone(),
+                            stream_id: port.stream,
                             expected_head: port.owner.store.head(&port.stream).expect("head"),
                             idempotency_key: "confirm-erased-queued-input".into(),
                             events: vec![
                                 SessionEvent::typed(
-                                    port.stream.clone(),
+                                    port.stream,
                                     EventData::PayloadRedacted {
                                         erasure_requested_event_id: intent_id,
                                     },
@@ -5136,7 +5110,7 @@ async fn dropped_admission_waiter_settles_a_later_worker_commit() {
         fn authorize(
             &self,
             _: &PrincipalId,
-            _: &SessionId,
+            _: &SessionStreamId,
             _: SessionAccess,
         ) -> Result<(), SessionError> {
             self.entered.notify_one();
@@ -5233,7 +5207,7 @@ async fn dropping_duplicate_queued_waiter_does_not_cancel_the_original() {
                     .detach_for_recovery();
                 port.owner
                     .recover_interrupted_stream(
-                        port.stream.clone(),
+                        port.stream,
                         "duplicate-waiter-recovery".into(),
                         Arc::new(ElicitationOwnerLost),
                     )

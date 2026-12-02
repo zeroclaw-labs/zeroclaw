@@ -293,12 +293,7 @@ async fn codex_crlf_frames_are_durable_before_connection_close_both_backends() {
                     h.store.head(&h.stream).unwrap()
                 );
                 let replay = reopened
-                    .read_page(
-                        &h.stream,
-                        &EventCursor::beginning(h.stream.clone()),
-                        None,
-                        1000,
-                    )
+                    .read_page(&h.stream, &EventCursor::beginning(h.stream), None, 1000)
                     .expect("reopened events");
                 assert_eq!(replay.events, events);
                 server.abort();
@@ -597,12 +592,7 @@ async fn audit(backend: &str, mode: &'static str, ending: &str, streaming: bool)
         h.store.head(&h.stream).unwrap()
     );
     let replay = reopened
-        .read_page(
-            &h.stream,
-            &EventCursor::beginning(h.stream.clone()),
-            None,
-            1000,
-        )
+        .read_page(&h.stream, &EventCursor::beginning(h.stream), None, 1000)
         .expect("reopened events");
     assert_eq!(replay.events, events);
     let restored: ProviderResponsePayload =

@@ -38,7 +38,7 @@ fn million_event_append_read_and_index_reconstruction() {
     assert!(count >= 1000);
     for backend in ["sqlite", "jsonl"] {
         let directory = tempfile::TempDir::new().expect("directory");
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         let store = open_event_store(directory.path(), backend).expect("store");
         store
             .append_batch(super::tests::request(&stream, "root", 0))
@@ -57,7 +57,7 @@ fn million_event_append_read_and_index_reconstruction() {
             let events = (0..amount)
                 .map(|_| {
                     SessionEvent::typed(
-                        stream.clone(),
+                        stream,
                         EventData::SessionMetadataChanged {
                             field: "title".into(),
                             new_value_ref: StoredPayloadRef::from(&body),
@@ -70,9 +70,9 @@ fn million_event_append_read_and_index_reconstruction() {
             let started = Instant::now();
             store
                 .append_batch(AppendRequest {
-                    session_id: stream.clone(),
+                    stream_id: stream,
                     expected_head: EventCursor {
-                        session_id: stream.clone(),
+                        stream_id: stream,
                         sequence,
                     },
                     idempotency_key: format!("measurement-{batch}"),
@@ -99,7 +99,7 @@ fn million_event_append_read_and_index_reconstruction() {
         times.sort_unstable();
         let started = Instant::now();
         let through = store.head(&stream).expect("head");
-        let mut cursor = EventCursor::beginning(stream.clone());
+        let mut cursor = EventCursor::beginning(stream);
         let mut read = 0;
         loop {
             let page = store
@@ -123,7 +123,7 @@ fn million_event_append_read_and_index_reconstruction() {
         // A new write forces SQLite's lazy validator reconstruction too.
         let started = Instant::now();
         let event = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::SessionMetadataChanged {
                 field: "title".into(),
                 new_value_ref: StoredPayloadRef::from(&body),
@@ -133,7 +133,7 @@ fn million_event_append_read_and_index_reconstruction() {
         .expect("event");
         reopened
             .append_batch(AppendRequest {
-                session_id: stream.clone(),
+                stream_id: stream,
                 expected_head: through,
                 idempotency_key: "measurement-reopen".into(),
                 events: vec![event],
@@ -165,7 +165,7 @@ fn payload_read_peak_and_complete_content() {
     for backend in ["sqlite", "jsonl"] {
         let directory = tempfile::TempDir::new().expect("directory");
         let store = open_event_store(directory.path(), backend).expect("store");
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         store
             .append_batch(super::tests::request(&stream, "root", 0))
             .expect("root");
@@ -177,7 +177,7 @@ fn payload_read_peak_and_complete_content() {
         .expect("payload");
         let id = payload.payload_id.clone();
         let event = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::SessionMetadataChanged {
                 field: "fixture".into(),
                 new_value_ref: StoredPayloadRef::from(&payload),
@@ -187,7 +187,7 @@ fn payload_read_peak_and_complete_content() {
         .expect("event");
         store
             .append_batch(AppendRequest {
-                session_id: stream.clone(),
+                stream_id: stream,
                 expected_head: store.head(&stream).expect("head"),
                 idempotency_key: "payload".into(),
                 events: vec![event],

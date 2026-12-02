@@ -37,7 +37,7 @@ fn message_identity(msg: &ChannelMessage) -> anyhow::Result<Digest> {
 struct ChannelAuthority {
     ctx: Arc<ChannelRuntimeContext>,
     message: ChannelMessage,
-    stream: SessionId,
+    stream: SessionStreamId,
     agent: String,
     child: bool,
 }
@@ -97,7 +97,7 @@ impl SessionAccessPolicy for ChannelAuthority {
     fn authorize(
         &self,
         _: &PrincipalId,
-        _: &SessionId,
+        _: &SessionStreamId,
         _: SessionAccess,
     ) -> Result<(), SessionError> {
         Err(SessionError::PermissionDenied(
@@ -107,7 +107,7 @@ impl SessionAccessPolicy for ChannelAuthority {
     fn authorize_actor(
         &self,
         actor: &EventActor,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         access: SessionAccess,
     ) -> Result<(), SessionError> {
         if stream != &self.stream
@@ -122,7 +122,11 @@ impl SessionAccessPolicy for ChannelAuthority {
     }
 }
 impl PermissionResolver for ChannelAuthority {
-    fn authorize_context(&self, stream: &SessionId, _: &BranchId) -> Result<(), SessionError> {
+    fn authorize_context(
+        &self,
+        stream: &SessionStreamId,
+        _: &BranchId,
+    ) -> Result<(), SessionError> {
         if stream != &self.stream {
             return Err(SessionError::PermissionDenied(
                 "channel context scope mismatch".into(),
@@ -133,7 +137,7 @@ impl PermissionResolver for ChannelAuthority {
     fn authorize(&self, intent: &EffectIntent) -> Result<(), SessionError> {
         PermissionResolver::authorize_context(
             self,
-            &intent.session_id,
+            &intent.stream_id,
             intent
                 .event
                 .branch_id
@@ -165,7 +169,7 @@ impl PermissionResolver for ChannelAuthority {
     fn child_authority(
         &self,
         target: &str,
-        stream: &SessionId,
+        stream: &SessionStreamId,
     ) -> Result<Arc<dyn EngineSessionAuthority>, SessionError> {
         self.current()?;
         let config = self.ctx.live_config.read();
@@ -177,7 +181,7 @@ impl PermissionResolver for ChannelAuthority {
         Ok(Arc::new(Self {
             ctx: self.ctx.clone(),
             message: self.message.clone(),
-            stream: stream.clone(),
+            stream: *stream,
             agent: target.into(),
             child: true,
         }))
@@ -220,7 +224,7 @@ pub(super) async fn open(
     let authority = Arc::new(ChannelAuthority {
         ctx: ctx.clone(),
         message: msg.clone(),
-        stream: zeroclaw_api::session_events::SessionId::parse(family.to_owned())?,
+        stream: zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())?,
         agent: ctx.agent_alias.to_string(),
         child: false,
     });

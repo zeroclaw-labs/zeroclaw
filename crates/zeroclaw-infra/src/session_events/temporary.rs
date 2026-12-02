@@ -13,14 +13,14 @@ static LEASES: std::sync::LazyLock<Mutex<BTreeMap<std::path::PathBuf, std::fs::F
 pub(super) fn candidates(
     data_dir: &Path,
     backend: installation::NativeBackend,
-) -> Result<Vec<SessionId>, AppendError> {
+) -> Result<Vec<SessionStreamId>, AppendError> {
     match backend {
         installation::NativeBackend::Sqlite => {
             let store = SqliteEventStore::open(data_dir)?;
             let raw_events = {
                 let connection = store.conn.lock();
                 let mut statement = connection
-                    .prepare("SELECT event_json FROM session_events ORDER BY session_id, sequence")
+                    .prepare("SELECT event_json FROM session_events ORDER BY stream_id, sequence")
                     .map_err(map_sqlite)?;
                 statement
                     .query_map([], |row| row.get::<_, Vec<u8>>(0))
@@ -50,7 +50,7 @@ pub(super) fn candidates(
                         .as_str()
                         == Some("temporary")
                 {
-                    sessions.insert(event.session_id);
+                    sessions.insert(event.stream_id);
                 }
             }
             Ok(sessions.into_iter().collect())
@@ -92,15 +92,15 @@ pub(super) fn discard_if_closed(
     data_dir: &Path,
     backend: installation::NativeBackend,
     store: &dyn SessionEventStore,
-    session_id: &SessionId,
+    stream_id: &SessionStreamId,
 ) -> Result<(), AppendError> {
-    let mut after = EventCursor::beginning(session_id.clone());
-    let head = store.head(session_id).map_err(upgrade::storage)?;
+    let mut after = EventCursor::beginning(*stream_id);
+    let head = store.head(stream_id).map_err(upgrade::storage)?;
     let mut temporary = false;
     let mut closed = false;
     loop {
         let page = store
-            .read_page(session_id, &after, Some(&head), 256)
+            .read_page(stream_id, &after, Some(&head), 256)
             .map_err(upgrade::storage)?;
         for event in &page.events {
             match &event.body.data {
@@ -132,7 +132,7 @@ pub(super) fn discard_if_closed(
             .sequence;
     }
     if temporary && closed {
-        discard(data_dir, backend, session_id)?;
+        discard(data_dir, backend, stream_id)?;
     }
     Ok(())
 }
@@ -140,13 +140,13 @@ pub(super) fn discard_if_closed(
 pub(super) fn discard(
     data_dir: &Path,
     backend: installation::NativeBackend,
-    session_id: &SessionId,
+    stream_id: &SessionStreamId,
 ) -> Result<(), AppendError> {
     match backend {
         installation::NativeBackend::Sqlite => {
             let store = SqliteEventStore::open(data_dir)?;
             let image = store.export_native(None)?;
-            let (retained, removed) = without_session(image, session_id)?;
+            let (retained, removed) = without_session(image, stream_id)?;
             let payloads: BTreeSet<_> = retained
                 .payloads
                 .iter()
@@ -159,8 +159,8 @@ pub(super) fn discard(
             for id in removed {
                 for table in ["session_events", "session_append_receipts", "session_index"] {
                     tx.execute(
-                        &format!("DELETE FROM {table} WHERE session_id=?1"),
-                        params![id.as_str()],
+                        &format!("DELETE FROM {table} WHERE stream_id=?1"),
+                        params![id.to_string()],
                     )
                     .map_err(map_sqlite)?;
                 }
@@ -189,7 +189,7 @@ pub(super) fn discard(
         }
         installation::NativeBackend::Jsonl => {
             let store = JsonlEventStore::open(data_dir)?;
-            let (retained, _) = without_session(store.export_native(None)?, session_id)?;
+            let (retained, _) = without_session(store.export_native(None)?, stream_id)?;
             store.replace_native(&retained)
         }
     }
@@ -197,14 +197,14 @@ pub(super) fn discard(
 
 fn without_session(
     mut image: migration::NativeImage,
-    session_id: &SessionId,
-) -> Result<(migration::NativeImage, BTreeSet<SessionId>), AppendError> {
+    stream_id: &SessionStreamId,
+) -> Result<(migration::NativeImage, BTreeSet<SessionStreamId>), AppendError> {
     let events = image.events()?;
     let by_id: BTreeMap<_, _> = events
         .iter()
         .map(|event| (&event.event_id, event))
         .collect();
-    let mut removed = BTreeSet::from([session_id.clone()]);
+    let mut removed = BTreeSet::from([*stream_id]);
     loop {
         let before = removed.len();
         for event in &events {
@@ -213,9 +213,9 @@ fn without_session(
                     .causation_id
                     .as_ref()
                     .and_then(|id| by_id.get(id))
-                    .is_some_and(|parent| removed.contains(&parent.session_id))
+                    .is_some_and(|parent| removed.contains(&parent.stream_id))
             {
-                removed.insert(event.session_id.clone());
+                removed.insert(event.stream_id);
             }
         }
         if before == removed.len() {
@@ -279,16 +279,20 @@ mod tests {
             .commands()
             .create("source", "rpc", "fixture", vec![])
             .expect("source");
-        let id = SessionId::parse("source").expect("id");
+        let id = SessionStreamId::from_key("source").expect("id");
         let source = CopySource {
             cursor: catalog.store().head(&id).expect("head"),
-            branch_id: BranchId::parse("branch-source").expect("branch"),
+            branch_id: BranchId::parse(format!(
+                "branch-{}",
+                SessionStreamId::from_key("source").expect("source stream")
+            ))
+            .expect("branch"),
         };
-        let temporary_id = SessionId::parse("temporary").expect("id");
+        let temporary_id = SessionStreamId::from_key("temporary").expect("id");
         catalog
             .commands()
             .create_temporary(SessionCopy {
-                session_id: &temporary_id,
+                session_id: &SessionId::from("temporary"),
                 source: &source,
                 creation_source: "rpc",
                 owning_agent: "fixture",
@@ -341,7 +345,7 @@ mod tests {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            let id = SessionId::parse("temporary").expect("id");
+            let id = SessionStreamId::from_key("temporary").expect("id");
             let pool = EventStorePool::default();
             let catalog = SessionCatalog::open(directory.path(), &pool)
                 .expect("catalog")
@@ -372,12 +376,12 @@ mod tests {
         for backend in [NativeBackend::Sqlite, NativeBackend::Jsonl] {
             let directory = tempfile::tempdir().expect("directory");
             create(directory.path(), backend);
-            let id = SessionId::parse("temporary").expect("id");
+            let id = SessionStreamId::from_key("temporary").expect("id");
             let store = ScopedEventStore::open(directory.path(), "temporary").expect("store");
             let payload = PayloadRecord::json("session.bytes/v1", &"private temporary value")
                 .expect("payload");
             let event = SessionEvent::typed(
-                id.clone(),
+                id,
                 EventData::SessionMetadataChanged {
                     field: "title".into(),
                     new_value_ref: StoredPayloadRef::from(&payload),
@@ -387,7 +391,7 @@ mod tests {
             .expect("event");
             store
                 .append_batch(AppendRequest {
-                    session_id: id.clone(),
+                    stream_id: id,
                     expected_head: store.head(&id).expect("head"),
                     idempotency_key: "temporary-title".into(),
                     events: vec![event],
@@ -396,7 +400,7 @@ mod tests {
                 })
                 .expect("private value");
             let closed = SessionEvent::typed(
-                id.clone(),
+                id,
                 EventData::SessionClosed {
                     reason_key: "user_closed".into(),
                 },
@@ -404,7 +408,7 @@ mod tests {
             )
             .expect("close");
             let request = AppendRequest {
-                session_id: id.clone(),
+                stream_id: id,
                 expected_head: store.head(&id).expect("head"),
                 idempotency_key: "close".into(),
                 events: vec![closed],
@@ -421,7 +425,7 @@ mod tests {
                 store.append_batch(request),
                 Err(AppendError::WriterFenced(_))
             ));
-            let source = SessionId::parse("source").expect("source");
+            let source = SessionStreamId::from_key("source").expect("source");
             assert!(store.head(&source).expect("source retained").sequence > 0);
         }
     }

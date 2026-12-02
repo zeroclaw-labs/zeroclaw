@@ -205,10 +205,9 @@ pub(crate) fn legacy_guard(directory: &Path) -> std::io::Result<InstallationGuar
     Ok(guard)
 }
 
-/// Enumerate native sessions from their canonical root event. Legacy session keys
-/// are resolved only by the migration readers before they become SessionStarted IDs.
+/// Record the immutable creation protocol independently of both identities.
 pub fn creation_source(
-    session_id: SessionId,
+    stream_id: SessionStreamId,
     source: &str,
 ) -> Result<(SessionEvent, PayloadRecord), AppendError> {
     if source.is_empty() || source.len() > 128 {
@@ -218,7 +217,7 @@ pub fn creation_source(
     }
     let value = PayloadRecord::json("session.authority/v1", &source)?;
     let event = SessionEvent::typed(
-        session_id,
+        stream_id,
         EventData::SessionMetadataChanged {
             field: "creation_source".into(),
             new_value_ref: StoredPayloadRef::from(&value),
@@ -230,39 +229,38 @@ pub fn creation_source(
     Ok((event, value))
 }
 
-pub fn session_ids(
+/// Root stream inventory for upgrade and backend transfer. Logical session
+/// discovery uses the catalog and must not expose these UUID keys as session IDs.
+pub fn root_streams(
     data_dir: &Path,
     backend: NativeBackend,
-) -> Result<BTreeMap<String, SessionId>, AppendError> {
-    let (store, streams): (Arc<dyn SessionEventStore>, Vec<SessionId>) = match backend {
+) -> Result<BTreeMap<String, SessionStreamId>, AppendError> {
+    let streams: Vec<SessionStreamId> = match backend {
         NativeBackend::Sqlite => {
             let store = SqliteEventStore::open(data_dir)?;
-            let streams = {
+            {
                 let conn = store.conn.lock();
                 let mut stmt = conn
-                    .prepare("SELECT session_id FROM session_events WHERE sequence=1 AND json_extract(event_json,'$.kind')='session_started'")
+                    .prepare("SELECT stream_id FROM session_events WHERE sequence=1 AND json_extract(event_json,'$.kind')='session_started'")
                     .map_err(map_sqlite)?;
                 let rows = stmt
                     .query_map([], |row| row.get::<_, String>(0))
                     .map_err(map_sqlite)?;
                 rows.map(|row| {
-                    SessionId::parse(row.map_err(map_sqlite)?).map_err(AppendError::from)
+                    SessionStreamId::parse(row.map_err(map_sqlite)?).map_err(AppendError::from)
                 })
                 .collect::<Result<Vec<_>, _>>()?
-            };
-            (Arc::new(store), streams)
+            }
         }
         NativeBackend::Jsonl => {
             let store = JsonlEventStore::open(data_dir)?;
-            let streams = store.root_sessions()?;
-            (Arc::new(store), streams)
+            store.root_sessions()?
         }
     };
     let mut result = BTreeMap::new();
-    for session_id in streams {
-        result.insert(session_id.as_str().to_owned(), session_id);
+    for stream_id in streams {
+        result.insert(stream_id.to_string(), stream_id);
     }
-    let _ = store;
     Ok(result)
 }
 
@@ -271,20 +269,20 @@ pub fn session_ids(
 pub(crate) fn streams(
     data_dir: &Path,
     backend: NativeBackend,
-) -> Result<Vec<SessionId>, AppendError> {
+) -> Result<Vec<SessionStreamId>, AppendError> {
     match backend {
         NativeBackend::Sqlite => {
             let store = SqliteEventStore::open(data_dir)?;
             let conn = store.conn.lock();
             let mut statement = conn
-                .prepare(
-                    "SELECT session_id FROM session_events WHERE sequence=1 ORDER BY session_id",
-                )
+                .prepare("SELECT stream_id FROM session_events WHERE sequence=1 ORDER BY stream_id")
                 .map_err(map_sqlite)?;
             statement
                 .query_map([], |row| row.get::<_, String>(0))
                 .map_err(map_sqlite)?
-                .map(|row| SessionId::parse(row.map_err(map_sqlite)?).map_err(AppendError::from))
+                .map(|row| {
+                    SessionStreamId::parse(row.map_err(map_sqlite)?).map_err(AppendError::from)
+                })
                 .collect()
         }
         NativeBackend::Jsonl => JsonlEventStore::open(data_dir)?.session_streams(),

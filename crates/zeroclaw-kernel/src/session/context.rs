@@ -15,12 +15,12 @@ use zeroclaw_api::session_events::*;
 impl EngineSession {
     fn resolve_copy_context(
         &self,
-        source: &SessionId,
+        source: &SessionStreamId,
         sequence: u64,
         branch: &BranchId,
-        visited: &mut std::collections::HashSet<SessionId>,
+        visited: &mut std::collections::HashSet<SessionStreamId>,
     ) -> Result<ContextSnapshot, SessionError> {
-        if !visited.insert(source.clone()) {
+        if !visited.insert(*source) {
             return Err(SessionError::InvalidAdmission("copy source cycle".into()));
         }
         let owner = &self.owner;
@@ -31,7 +31,7 @@ impl EngineSession {
             owner.store.as_ref(),
             &context_read::CopySource {
                 cursor: EventCursor {
-                    session_id: source.clone(),
+                    stream_id: *source,
                     sequence,
                 },
                 branch_id: branch.clone(),
@@ -49,7 +49,7 @@ impl EngineSession {
         .map_err(|error| ReadError::Corrupt(error.to_string()))?;
         if let Some(nested) = context_read::copy_source(&body)? {
             let snapshot = self.resolve_copy_context(
-                &nested.cursor.session_id,
+                &nested.cursor.stream_id,
                 nested.cursor.sequence,
                 &nested.branch_id,
                 visited,
@@ -89,7 +89,7 @@ impl EngineSession {
 
 struct Transform {
     owner: Arc<SessionCoordinator>,
-    stream: SessionId,
+    stream: SessionStreamId,
     branch: BranchId,
     turn: Option<TurnId>,
     input: EventId,
@@ -99,7 +99,7 @@ struct Transform {
 }
 
 pub struct ContextMaintenanceCommand {
-    pub stream: SessionId,
+    pub stream: SessionStreamId,
     pub branch: BranchId,
     pub input_projection: EventId,
     pub execution_binding: PayloadRecord,
@@ -107,7 +107,7 @@ pub struct ContextMaintenanceCommand {
 }
 
 pub(super) struct ContextTransformCommand {
-    pub stream: SessionId,
+    pub stream: SessionStreamId,
     pub branch: BranchId,
     pub turn: Option<TurnId>,
     /// None selects the current projection inside the admitted turn. A result
@@ -148,13 +148,13 @@ impl SessionCoordinator {
     }
     pub(super) fn latest_context(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         branch: &BranchId,
     ) -> Result<SessionEvent, SessionError> {
         let latest = self
             .branch_context(stream, branch)?
             .ok_or_else(|| SessionError::StaleTarget("context projection missing".into()))?;
-        if latest.session_id != *stream || latest.body.kind() != EventKind::ContextProjectionCreated
+        if latest.stream_id != *stream || latest.body.kind() != EventKind::ContextProjectionCreated
         {
             return Err(SessionError::InvalidAdmission(
                 "context scope mismatch".into(),
@@ -202,13 +202,13 @@ impl SessionCoordinator {
             } else {
                 return Err(SessionError::InvalidAdmission("idle maintenance requires an explicit execution binding".into()));
             };
-            let mut started = SessionEvent::typed(stream.clone(), EventData::ContextTransformStarted {
+            let mut started = SessionEvent::typed(stream, EventData::ContextTransformStarted {
                 input_projection_event_id:input.event_id.clone(),transform_spec_ref:StoredPayloadRef::from(&spec),execution_binding_ref:binding,
             },EventActor::System {component:"context_transform".into()}).map_err(AppendError::from)?;
             started.branch_id=Some(branch.clone());started.turn_id=turn.clone();
             let started_id=started.event_id.clone();
-            owner.store.append_batch(AppendRequest {session_id:stream.clone(),expected_head:through.clone(),idempotency_key:format!("context-transform:{started_id}"),events:vec![started],payloads,erasure_reference_commitment:None})?;
-            let _=owner.wakeups.send(stream.clone());
+            owner.store.append_batch(AppendRequest {stream_id:stream,expected_head:through,idempotency_key:format!("context-transform:{started_id}"),events:vec![started],payloads,erasure_reference_commitment:None})?;
+            let _=owner.wakeups.send(stream);
             Ok(Arc::new(Transform {owner:Arc::clone(&owner),stream,branch,turn,input:input.event_id,started:started_id,intent,resolver}) as Arc<dyn ContextTransformPort>)
         }).await
     }
@@ -261,7 +261,7 @@ impl Transform {
         preceding: Vec<SessionEvent>,
     ) -> anyhow::Result<()> {
         let owner = Arc::clone(&self.owner);
-        let stream = self.stream.clone();
+        let stream = self.stream;
         let branch = self.branch.clone();
         let turn = self.turn.clone();
         let started = self.started.clone();
@@ -275,7 +275,7 @@ impl Transform {
                 let lock = owner.lock_for(&stream);
                 let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let mut event = SessionEvent::typed(
-                    stream.clone(),
+                    stream,
                     data,
                     EventActor::System {
                         component: "context_transform".into(),
@@ -360,7 +360,7 @@ impl Transform {
                 events.extend(preceding);
                 events.push(event);
                 owner.store.append_batch(AppendRequest {
-                    session_id: stream.clone(),
+                    stream_id: stream,
                     expected_head: owner.store.head(&stream)?,
                     idempotency_key: key,
                     events,
@@ -389,7 +389,7 @@ impl ContextTransformPort for Transform {
     async fn complete_snapshot(&self, snapshot: ContextSnapshot) -> anyhow::Result<()> {
         let result: anyhow::Result<()> = async {
         let owner = self.owner.clone();
-        let stream = self.stream.clone();
+        let stream = self.stream;
         let branch = self.branch.clone();
         let input_id = self.input.clone();
         let creation = self.started.clone();
@@ -451,7 +451,7 @@ impl ContextTransformPort for Transform {
         let result: anyhow::Result<()> = async {
         anyhow::ensure!(!summary.trim().is_empty(), "empty_context_summary");
         let owner = self.owner.clone();
-        let stream = self.stream.clone();
+        let stream = self.stream;
         let branch = self.branch.clone();
         let input_id = self.input.clone();
         let started = self.started.clone();
@@ -580,7 +580,7 @@ impl ContextTransformPort for Transform {
         );
         Ok(Arc::new(super::capture::ProviderCaptureScope {
             coordinator: self.owner.clone(),
-            stream: self.stream.clone(),
+            stream: self.stream,
             branch: self.branch.clone(),
             turn: self.turn.clone(),
             context_event_id: self.input.clone(),
@@ -599,7 +599,7 @@ impl EngineSession {
         let query = self.context_query();
         let read = |path| {
             query.read_payload(
-                self.stream.clone(),
+                self.stream,
                 PayloadSelector {
                     event_sequence: event.sequence,
                     reference_path: path,
@@ -611,10 +611,39 @@ impl EngineSession {
             anyhow::bail!("engine context projection has been erased");
         };
         let value: serde_json::Value = serde_json::from_slice(&context.body)?;
+        if let (Some(source_id), Some(sequence)) = (
+            value
+                .get("copy_source_stream_id")
+                .and_then(serde_json::Value::as_str),
+            value
+                .get("copy_source_sequence")
+                .and_then(serde_json::Value::as_u64),
+        ) {
+            let source = SessionStreamId::parse(source_id)?;
+            let source_branch = value
+                .get("copy_source_branch_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| ReadError::Corrupt("copy source branch missing".into()))?;
+            let source_branch = BranchId::parse(source_branch.to_owned())?;
+            let owner = self.owner.clone();
+            let session = self.clone();
+            let snapshot = owner
+                .clone()
+                .blocking(move || {
+                    session.resolve_copy_context(
+                        &source,
+                        sequence,
+                        &source_branch,
+                        &mut std::collections::HashSet::new(),
+                    )
+                })
+                .await?;
+            return Ok(Some(snapshot));
+        }
         let messages = if let Some(items) = value.get("message_refs") {
             let refs: Vec<MessageRef> = serde_json::from_value(items.clone())?;
             let owner = self.owner.clone();
-            let stream = self.stream.clone();
+            let stream = self.stream;
             let authority = self.authority.clone();
             let branch = self.branch.clone();
             self.owner
@@ -720,7 +749,7 @@ impl EngineSession {
             .owner
             .begin_context_transform(
                 super::context::ContextTransformCommand {
-                    stream: self.stream.clone(),
+                    stream: self.stream,
                     branch: self.branch.clone(),
                     turn,
                     expected_projection: Some(input.event_id),

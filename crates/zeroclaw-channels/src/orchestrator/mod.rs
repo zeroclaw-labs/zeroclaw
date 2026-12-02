@@ -32171,10 +32171,10 @@ api_key = "other-key"
                 &family,
             )
             .expect("store");
-            let stream =
-                zeroclaw_api::session_events::SessionId::parse(family.to_owned()).expect("stream");
+            let stream = zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
+                .expect("stream");
             let events = store
-                .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+                .read_page(&stream, &EventCursor::beginning(stream), None, 256)
                 .expect("events")
                 .events;
             assert_eq!(
@@ -32454,9 +32454,10 @@ api_key = "other-key"
                     )
                     .unwrap();
                     let stream =
-                        zeroclaw_api::session_events::SessionId::parse(family.to_owned()).unwrap();
+                        zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
+                            .unwrap();
                     let events = store
-                        .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+                        .read_page(&stream, &EventCursor::beginning(stream), None, 256)
                         .unwrap()
                         .events;
                     let rejected = events
@@ -37149,7 +37150,7 @@ api_key = "other-key"
                 _: ContextSnapshot,
             ) -> anyhow::Result<Arc<dyn SessionExecutionPort>> {
                 authority.authorize_context(
-                    &zeroclaw_api::session_events::SessionId::parse(family.to_owned())?,
+                    &zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())?,
                     &BranchId::parse("fixture-branch")?,
                 )?;
                 Ok(Arc::new(PendingPort {
@@ -37403,10 +37404,11 @@ api_key = "other-key"
                     &family,
                 )
                 .expect("published family");
-                let stream = zeroclaw_api::session_events::SessionId::parse(family.to_owned())
-                    .expect("stream");
+                let stream =
+                    zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
+                        .expect("stream");
                 let events = store
-                    .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+                    .read_page(&stream, &EventCursor::beginning(stream), None, 256)
                     .expect("events")
                     .events;
                 let count = |kind| {
@@ -37488,10 +37490,11 @@ api_key = "other-key"
                     &family,
                 )
                 .expect("family");
-                let stream = zeroclaw_api::session_events::SessionId::parse(family.to_owned())
-                    .expect("stream");
+                let stream =
+                    zeroclaw_api::session_events::SessionStreamId::from_key(family.to_owned())
+                        .expect("stream");
                 let events = store
-                    .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 256)
+                    .read_page(&stream, &EventCursor::beginning(stream), None, 256)
                     .expect("events")
                     .events;
                 let count = |kind| {

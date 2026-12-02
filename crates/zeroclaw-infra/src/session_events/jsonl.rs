@@ -21,7 +21,7 @@ struct Root {
 struct Commit {
     previous: Option<FileRef>,
     segment: FileRef,
-    session_id: SessionId,
+    stream_id: SessionStreamId,
     idempotency_key: String,
     commitment: Digest,
     first: u64,
@@ -72,7 +72,7 @@ pub struct JsonlEventStore {
     index: Mutex<Snapshot>,
 }
 impl JsonlEventStore {
-    pub(super) fn temporary_sessions(&self) -> Result<Vec<SessionId>, AppendError> {
+    pub(super) fn temporary_sessions(&self) -> Result<Vec<SessionStreamId>, AppendError> {
         let _guard = self.lock()?;
         let snapshot = self.snapshot()?;
         let mut sessions = std::collections::BTreeSet::new();
@@ -93,7 +93,7 @@ impl JsonlEventStore {
                 )
                 .map_err(|error| AppendError::Corrupt(error.to_string()))?;
                 if value.as_str() == Some("temporary") {
-                    sessions.insert(event.session_id.clone());
+                    sessions.insert(event.stream_id);
                 }
             }
         }
@@ -142,7 +142,7 @@ impl JsonlEventStore {
             let commit = Commit {
                 previous: tip,
                 segment,
-                session_id: batch.stream.clone(),
+                stream_id: batch.stream,
                 idempotency_key: batch.key.clone(),
                 commitment: batch.commitment.clone(),
                 first,
@@ -160,17 +160,17 @@ impl JsonlEventStore {
         self.reclaim_unreachable(&snapshot)?;
         Ok(())
     }
-    pub(super) fn session_streams(&self) -> Result<Vec<SessionId>, AppendError> {
+    pub(super) fn session_streams(&self) -> Result<Vec<SessionStreamId>, AppendError> {
         let _guard = self.lock()?;
         let snapshot = self.snapshot()?;
         snapshot
             .rows
             .keys()
-            .map(|stream| SessionId::parse(stream).map_err(AppendError::from))
+            .map(|stream| SessionStreamId::parse(stream).map_err(AppendError::from))
             .collect()
     }
 
-    pub(super) fn root_sessions(&self) -> Result<Vec<SessionId>, AppendError> {
+    pub(super) fn root_sessions(&self) -> Result<Vec<SessionStreamId>, AppendError> {
         let _guard = self.lock()?;
         let snapshot = self.snapshot()?;
         let mut result = Vec::new();
@@ -185,7 +185,7 @@ impl JsonlEventStore {
                     event.body.data,
                     zeroclaw_api::session_events::EventData::SessionStarted { .. }
                 ) {
-                    result.push(event.session_id.clone());
+                    result.push(event.stream_id);
                 }
             }
         }
@@ -193,7 +193,7 @@ impl JsonlEventStore {
     }
     pub(super) fn export_native(
         &self,
-        root: Option<&SessionId>,
+        root: Option<&SessionStreamId>,
     ) -> Result<super::migration::NativeImage, AppendError> {
         use super::migration::*;
         let _guard = self.lock()?;
@@ -209,7 +209,7 @@ impl JsonlEventStore {
                 .map(<[u8]>::to_vec)
                 .collect();
             chain.push(NativeBatch {
-                stream: commit.session_id,
+                stream: commit.stream_id,
                 key: commit.idempotency_key,
                 commitment: commit.commitment,
                 raw,
@@ -324,7 +324,7 @@ impl JsonlEventStore {
                     .ok_or_else(|| AppendError::Corrupt("empty migration batch".into()))?,
             )
             .map_err(|error| AppendError::Corrupt(error.to_string()))?;
-            expected.insert(batch.stream.clone(), last.sequence);
+            expected.insert(batch.stream, last.sequence);
             if let Some((commitment, receipt)) = snapshot
                 .receipts
                 .get(&(batch.stream.to_string(), batch.key.clone()))
@@ -355,7 +355,7 @@ impl JsonlEventStore {
             }
             if snapshot
                 .rows
-                .get(batch.stream.as_str())
+                .get(&batch.stream.to_string())
                 .is_some_and(|rows| rows.len() as u64 >= first.sequence)
             {
                 return Err(AppendError::Corrupt(
@@ -374,7 +374,7 @@ impl JsonlEventStore {
             let commit = Commit {
                 previous: tip,
                 segment,
-                session_id: batch.stream.clone(),
+                stream_id: batch.stream,
                 idempotency_key: batch.key.clone(),
                 commitment: batch.commitment.clone(),
                 first: first.sequence,
@@ -386,7 +386,7 @@ impl JsonlEventStore {
         for (stream, sequence) in expected {
             if snapshot
                 .rows
-                .get(stream.as_str())
+                .get(&stream.to_string())
                 .is_some_and(|rows| rows.len() as u64 > sequence)
             {
                 return Err(AppendError::Corrupt(
@@ -581,7 +581,7 @@ impl JsonlEventStore {
             }
             let rows = snapshot
                 .rows
-                .entry(commit.session_id.to_string())
+                .entry(commit.stream_id.to_string())
                 .or_default();
             let expected = (rows.len() as u64)
                 .checked_add(1)
@@ -648,7 +648,7 @@ impl JsonlEventStore {
                 snapshot.positions.insert(
                     event.event_id.clone(),
                     (
-                        commit.session_id.to_string(),
+                        commit.stream_id.to_string(),
                         rows.len(),
                         commit.segment.clone(),
                         commit_reference.clone(),
@@ -672,11 +672,11 @@ impl JsonlEventStore {
             }
             let receipt = AppendReceipt {
                 first: EventCursor {
-                    session_id: commit.session_id.clone(),
+                    stream_id: commit.stream_id,
                     sequence: commit.first,
                 },
                 last: EventCursor {
-                    session_id: commit.session_id.clone(),
+                    stream_id: commit.stream_id,
                     sequence: commit.last,
                 },
                 event_ids,
@@ -684,7 +684,7 @@ impl JsonlEventStore {
             if snapshot
                 .receipts
                 .insert(
-                    (commit.session_id.to_string(), commit.idempotency_key),
+                    (commit.stream_id.to_string(), commit.idempotency_key),
                     (commit.commitment, receipt),
                 )
                 .is_some()
@@ -811,7 +811,7 @@ fn as_read(error: AppendError) -> ReadError {
 impl SessionEventStore for JsonlEventStore {
     fn read_latest_event(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         branch: &zeroclaw_api::session_events::BranchId,
         turn: Option<&zeroclaw_api::session_events::TurnId>,
         kind: &zeroclaw_api::session_events::EventKind,
@@ -820,7 +820,7 @@ impl SessionEventStore for JsonlEventStore {
         let snapshot = self.snapshot().map_err(as_read)?;
         let event = snapshot
             .rows
-            .get(stream.as_str())
+            .get(&stream.to_string())
             .into_iter()
             .flat_map(|rows| rows.iter().rev())
             .filter_map(|(_, id)| snapshot.history.get_event(id))
@@ -849,7 +849,7 @@ impl SessionEventStore for JsonlEventStore {
         let snapshot = self.snapshot()?;
         let commitment = request.commitment()?;
         if let Some((old, receipt)) = snapshot.receipts.get(&(
-            request.session_id.to_string(),
+            request.stream_id.to_string(),
             request.idempotency_key.clone(),
         )) {
             if *old != commitment {
@@ -858,7 +858,7 @@ impl SessionEventStore for JsonlEventStore {
             self.verify_events(&snapshot, request.events.iter())?;
             return Ok(receipt.clone());
         }
-        let rows = snapshot.rows.get(request.session_id.as_str());
+        let rows = snapshot.rows.get(&request.stream_id.to_string());
         self.verify_events(
             &snapshot,
             rows.and_then(|rows| rows.last())
@@ -938,7 +938,7 @@ impl SessionEventStore for JsonlEventStore {
         let commit = Commit {
             previous: snapshot.tip.clone(),
             segment,
-            session_id: request.session_id.clone(),
+            stream_id: request.stream_id,
             idempotency_key: request.idempotency_key,
             commitment,
             first,
@@ -967,11 +967,11 @@ impl SessionEventStore for JsonlEventStore {
         super::crash_tests::crash_boundary("jsonl_root_published");
         Ok(AppendReceipt {
             first: EventCursor {
-                session_id: request.session_id.clone(),
+                stream_id: request.stream_id,
                 sequence: first,
             },
             last: EventCursor {
-                session_id: request.session_id,
+                stream_id: request.stream_id,
                 sequence: last,
             },
             event_ids,
@@ -979,7 +979,7 @@ impl SessionEventStore for JsonlEventStore {
     }
     fn read_page(
         &self,
-        session_id: &SessionId,
+        stream_id: &SessionStreamId,
         after: &EventCursor,
         through: Option<&EventCursor>,
         max_events: usize,
@@ -987,14 +987,14 @@ impl SessionEventStore for JsonlEventStore {
         validate_page_limits(max_events)?;
         let _guard = self.lock().map_err(as_read)?;
         let snapshot = self.snapshot().map_err(as_read)?;
-        let rows = snapshot.rows.get(session_id.as_str());
+        let rows = snapshot.rows.get(&stream_id.to_string());
         let sequence = rows.map_or(0, |rows| rows.len() as u64);
         let through = through.cloned().unwrap_or(EventCursor {
-            session_id: session_id.clone(),
+            stream_id: *stream_id,
             sequence,
         });
-        if after.session_id != *session_id
-            || through.session_id != *session_id
+        if after.stream_id != *stream_id
+            || through.stream_id != *stream_id
             || after.sequence > through.sequence
             || through.sequence > sequence
         {
@@ -1049,37 +1049,37 @@ impl SessionEventStore for JsonlEventStore {
             materialized.push((bytes, event));
         }
         event_page(
-            session_id.clone(),
-            after.clone(),
+            *stream_id,
+            *after,
             through,
             materialized,
             max_events,
             has_more,
         )
     }
-    fn head(&self, session_id: &SessionId) -> Result<EventCursor, ReadError> {
+    fn head(&self, stream_id: &SessionStreamId) -> Result<EventCursor, ReadError> {
         let _guard = self.lock().map_err(as_read)?;
         let snapshot = self.snapshot().map_err(as_read)?;
         self.verify_events(
             &snapshot,
             snapshot
                 .rows
-                .get(session_id.as_str())
+                .get(&stream_id.to_string())
                 .and_then(|rows| rows.last())
                 .and_then(|(_, id)| snapshot.history.get_event(id)),
         )
         .map_err(as_read)?;
         Ok(EventCursor {
-            session_id: session_id.clone(),
+            stream_id: *stream_id,
             sequence: snapshot
                 .rows
-                .get(session_id.as_str())
+                .get(&stream_id.to_string())
                 .map_or(0, |rows| rows.len() as u64),
         })
     }
     fn lookup_receipt(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         key: &str,
     ) -> Result<Option<AppendReceipt>, ReadError> {
         let _guard = self.lock().map_err(as_read)?;
@@ -1111,7 +1111,7 @@ impl SessionEventStore for JsonlEventStore {
     fn erasure_scope(
         &self,
         targets: &[zeroclaw_api::session_events::StoredPayloadRef],
-    ) -> Result<(Vec<SessionId>, Digest), AppendError> {
+    ) -> Result<(Vec<SessionStreamId>, Digest), AppendError> {
         let _guard = self.lock()?;
         let snapshot = self.snapshot()?;
         let history: Vec<_> = snapshot

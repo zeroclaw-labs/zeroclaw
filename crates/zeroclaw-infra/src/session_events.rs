@@ -10,7 +10,7 @@ use std::sync::Arc;
 use zeroclaw_api::session_events::{
     AppendError, AppendReceipt, AppendRequest, ContractError, Digest, EventCursor, EventId,
     EventPage, MAX_BATCH_BYTES, PayloadId, PayloadRead, PayloadRecord, ReadError, SessionEvent,
-    SessionEventStore, SessionId,
+    SessionEventStore, SessionId, SessionStreamId,
 };
 
 const MAX_PAGE_EVENTS: usize = 10_000;
@@ -104,7 +104,7 @@ fn checkpoint_erasure(conn: &Connection) -> Result<(), AppendError> {
 }
 
 fn event_page(
-    session_id: SessionId,
+    stream_id: SessionStreamId,
     after: EventCursor,
     through: EventCursor,
     rows: Vec<(Vec<u8>, SessionEvent)>,
@@ -156,7 +156,7 @@ fn event_page(
         events.push(event);
     }
     Ok(EventPage {
-        session_id,
+        stream_id,
         after,
         through,
         events,
@@ -214,11 +214,11 @@ impl SqliteEventStore {
             conn.execute_batch(
             "BEGIN IMMEDIATE;
              CREATE TABLE IF NOT EXISTS session_events(
-               session_id TEXT NOT NULL,
+               stream_id TEXT NOT NULL,
                sequence INTEGER NOT NULL CHECK(sequence > 0),
                event_id TEXT NOT NULL UNIQUE,
                event_json BLOB NOT NULL,
-               PRIMARY KEY(session_id, sequence)
+               PRIMARY KEY(stream_id, sequence)
              );
              CREATE TABLE IF NOT EXISTS event_payloads(
                payload_id TEXT PRIMARY KEY,
@@ -226,17 +226,17 @@ impl SqliteEventStore {
                body BLOB
              );
              CREATE TABLE IF NOT EXISTS session_append_receipts(
-               session_id TEXT NOT NULL,
+               stream_id TEXT NOT NULL,
                idempotency_key TEXT NOT NULL,
                request_commitment TEXT NOT NULL,
                first_seq INTEGER NOT NULL,
                last_seq INTEGER NOT NULL,
-               PRIMARY KEY(session_id, idempotency_key)
+               PRIMARY KEY(stream_id, idempotency_key)
              );
              CREATE INDEX IF NOT EXISTS session_events_latest_by_branch_kind
-               ON session_events(session_id, json_extract(event_json, '$.branch_id'), json_extract(event_json, '$.kind'), sequence DESC);
+               ON session_events(stream_id, json_extract(event_json, '$.branch_id'), json_extract(event_json, '$.kind'), sequence DESC);
              CREATE INDEX IF NOT EXISTS session_events_latest_by_turn_kind
-               ON session_events(session_id, json_extract(event_json, '$.branch_id'), json_extract(event_json, '$.turn_id'), json_extract(event_json, '$.kind'), sequence DESC);
+               ON session_events(stream_id, json_extract(event_json, '$.branch_id'), json_extract(event_json, '$.turn_id'), json_extract(event_json, '$.kind'), sequence DESC);
              PRAGMA user_version=1;
              COMMIT;",
         )
@@ -281,7 +281,7 @@ impl SqliteEventStore {
     fn current_head(conn: &Connection, stream: &SessionStreamId) -> Result<u64, ReadError> {
         conn.query_row(
             "SELECT COALESCE(MAX(sequence), 0) FROM session_events WHERE stream_id=?1",
-            params![stream.as_str()],
+            params![stream.to_string()],
             |row| row.get(0),
         )
         .map_err(read_error)
@@ -289,7 +289,7 @@ impl SqliteEventStore {
 
     fn receipt_range(
         conn: &Connection,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         first: u64,
         last: u64,
     ) -> Result<AppendReceipt, ReadError> {
@@ -302,7 +302,7 @@ impl SqliteEventStore {
         }
         let mut stmt = conn.prepare("SELECT sequence,event_id,event_json FROM session_events WHERE stream_id=?1 AND sequence>=?2 AND sequence<=?3 ORDER BY sequence").map_err(read_error)?;
         let mut rows = stmt
-            .query(params![stream.as_str(), first, last])
+            .query(params![stream.to_string(), first, last])
             .map_err(read_error)?;
         let mut ids = Vec::new();
         let mut expected = first;
@@ -328,11 +328,11 @@ impl SqliteEventStore {
         }
         Ok(AppendReceipt {
             first: EventCursor {
-                session_id: stream.clone(),
+                stream_id: *stream,
                 sequence: first,
             },
             last: EventCursor {
-                session_id: stream.clone(),
+                stream_id: *stream,
                 sequence: last,
             },
             event_ids: ids,
@@ -346,7 +346,7 @@ impl SqliteEventStore {
         let row: Option<(String, u64, u64)> = conn
             .query_row(
                 "SELECT request_commitment,first_seq,last_seq FROM session_append_receipts WHERE stream_id=?1 AND idempotency_key=?2",
-                params![request.stream_id.as_str(), request.idempotency_key.as_str()],
+                params![request.stream_id.to_string(), request.idempotency_key.as_str()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
@@ -368,7 +368,7 @@ impl SqliteEventStore {
 impl SessionEventStore for SqliteEventStore {
     fn read_latest_event(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         branch: &zeroclaw_api::session_events::BranchId,
         turn: Option<&zeroclaw_api::session_events::TurnId>,
         kind: &zeroclaw_api::session_events::EventKind,
@@ -381,13 +381,13 @@ impl SessionEventStore for SqliteEventStore {
         let id: Option<String> = {
             let conn = self.conn.lock();
 
-            let common = "SELECT event_id FROM session_events WHERE stream_id=?1 AND json_extract(event_json, '$.branch_id')=?2 AND json_extract(event_json, '$.body.kind')=?3";
+            let common = "SELECT event_id FROM session_events WHERE stream_id=?1 AND json_extract(event_json, '$.branch_id')=?2 AND json_extract(event_json, '$.kind')=?3 AND json_extract(event_json, '$.body.codec_version')=1";
             if let Some(turn) = turn {
-                conn.query_row(&format!("{common} AND json_extract(event_json, '$.turn_id')=?4 ORDER BY sequence DESC LIMIT 1"), params![stream.as_str(),branch.as_str(),kind_tag,turn.as_str()], |row|row.get(0)).optional().map_err(read_error)?
+                conn.query_row(&format!("{common} AND json_extract(event_json, '$.turn_id')=?4 ORDER BY sequence DESC LIMIT 1"), params![stream.to_string(),branch.as_str(),kind_tag,turn.as_str()], |row|row.get(0)).optional().map_err(read_error)?
             } else {
                 conn.query_row(
                     &format!("{common} ORDER BY sequence DESC LIMIT 1"),
-                    params![stream.as_str(), branch.as_str(), kind_tag],
+                    params![stream.to_string(), branch.as_str(), kind_tag],
                     |row| row.get(0),
                 )
                 .optional()
@@ -401,7 +401,7 @@ impl SessionEventStore for SqliteEventStore {
         let event = self
             .read_event(&id)?
             .ok_or_else(|| ReadError::Gap("latest event lookup missing".into()))?;
-        if event.session_id != *stream
+        if event.stream_id != *stream
             || event.branch_id.as_ref() != Some(branch)
             || turn.is_some_and(|turn| event.turn_id.as_ref() != Some(turn))
             || event.body.kind() != *kind
@@ -414,7 +414,7 @@ impl SessionEventStore for SqliteEventStore {
         let position: Option<(String, u64)> = {
             let conn = self.conn.lock();
             conn.query_row(
-                "SELECT session_id,sequence FROM session_events WHERE event_id=?1",
+                "SELECT stream_id,sequence FROM session_events WHERE event_id=?1",
                 params![event_id.as_str()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -424,18 +424,18 @@ impl SessionEventStore for SqliteEventStore {
         let Some((stream, sequence)) = position else {
             return Ok(None);
         };
-        let stream =
-            SessionId::parse(&stream).map_err(|error| ReadError::Corrupt(error.to_string()))?;
+        let stream = SessionStreamId::parse(&stream)
+            .map_err(|error| ReadError::Corrupt(error.to_string()))?;
         let page = self.read_page(
             &stream,
             &EventCursor {
-                session_id: stream.clone(),
+                stream_id: stream,
                 sequence: sequence
                     .checked_sub(1)
                     .ok_or_else(|| ReadError::Corrupt("invalid event index sequence".into()))?,
             },
             Some(&EventCursor {
-                session_id: stream.clone(),
+                stream_id: stream,
                 sequence,
             }),
             1,
@@ -563,10 +563,10 @@ impl SessionEventStore for SqliteEventStore {
             let raw = event.canonical_bytes()?;
             committed_bytes = committed_event_bytes(committed_bytes, raw.len())?;
             tx.execute(
-                "INSERT INTO session_events(session_id, sequence, event_id, event_json)
+                "INSERT INTO session_events(stream_id, sequence, event_id, event_json)
                  VALUES(?1, ?2, ?3, ?4)",
                 params![
-                    request.session_id.as_str(),
+                    request.stream_id.to_string(),
                     i64::try_from(event.sequence).map_err(|_| AppendError::Corrupt(
                         "sequence exceeds SQLite integer".to_owned()
                     ))?,
@@ -611,7 +611,7 @@ impl SessionEventStore for SqliteEventStore {
                     .map_err(|_| AppendError::Corrupt("sequence overflow".to_owned()))?,
             )
             .ok_or_else(|| AppendError::Corrupt("sequence overflow".into()))?;
-        tx.execute("INSERT INTO session_append_receipts(stream_id,idempotency_key,request_commitment,first_seq,last_seq) VALUES(?1,?2,?3,?4,?5)", params![request.stream_id.as_str(),request.idempotency_key,commitment.as_str(),i64::try_from(first_seq).map_err(|_|AppendError::Corrupt("sequence overflow".to_owned()))?,i64::try_from(last_seq).map_err(|_|AppendError::Corrupt("sequence overflow".to_owned()))?]).map_err(map_sqlite)?;
+        tx.execute("INSERT INTO session_append_receipts(stream_id,idempotency_key,request_commitment,first_seq,last_seq) VALUES(?1,?2,?3,?4,?5)", params![request.stream_id.to_string(),request.idempotency_key,commitment.as_str(),i64::try_from(first_seq).map_err(|_|AppendError::Corrupt("sequence overflow".to_owned()))?,i64::try_from(last_seq).map_err(|_|AppendError::Corrupt("sequence overflow".to_owned()))?]).map_err(map_sqlite)?;
         let erased = !deleting.is_empty();
         for id in deleting {
             tx.execute(
@@ -635,11 +635,11 @@ impl SessionEventStore for SqliteEventStore {
         crash_tests::crash_boundary("sqlite_after_commit");
         Ok(AppendReceipt {
             first: EventCursor {
-                session_id: request.session_id.clone(),
+                stream_id: request.stream_id,
                 sequence: first_seq,
             },
             last: EventCursor {
-                session_id: request.session_id,
+                stream_id: request.stream_id,
                 sequence: last_seq,
             },
             event_ids,
@@ -648,13 +648,13 @@ impl SessionEventStore for SqliteEventStore {
 
     fn read_page(
         &self,
-        session_id: &SessionId,
+        stream_id: &SessionStreamId,
         after: &EventCursor,
         through: Option<&EventCursor>,
         max_events: usize,
     ) -> Result<EventPage, ReadError> {
         validate_page_limits(max_events)?;
-        if &after.session_id != session_id {
+        if &after.stream_id != stream_id {
             return Err(ReadError::Gap(
                 "after cursor belongs to another stream".to_owned(),
             ));
@@ -663,7 +663,7 @@ impl SessionEventStore for SqliteEventStore {
         let conn = connection.transaction().map_err(read_error)?;
         let head = Self::current_head(&conn, stream_id)?;
         let through_seq = through.map_or(head, |cursor| {
-            if &cursor.session_id == session_id {
+            if &cursor.stream_id == stream_id {
                 cursor.sequence
             } else {
                 u64::MAX
@@ -675,12 +675,12 @@ impl SessionEventStore for SqliteEventStore {
         let mut statement = conn
             .prepare(
                 "SELECT event_json,event_id,sequence FROM session_events
-             WHERE session_id=?1 AND sequence>?2 AND sequence<=?3 ORDER BY sequence LIMIT ?4",
+             WHERE stream_id=?1 AND sequence>?2 AND sequence<=?3 ORDER BY sequence LIMIT ?4",
             )
             .map_err(read_error)?;
         let mut mapped = statement
             .query(params![
-                session_id.as_str(),
+                stream_id.to_string(),
                 after.sequence,
                 through_seq,
                 max_events + 1
@@ -706,10 +706,10 @@ impl SessionEventStore for SqliteEventStore {
             rows.push((raw, event));
         }
         event_page(
-            session_id.clone(),
-            after.clone(),
+            *stream_id,
+            *after,
             EventCursor {
-                session_id: session_id.clone(),
+                stream_id: *stream_id,
                 sequence: through_seq,
             },
             rows,
@@ -718,24 +718,24 @@ impl SessionEventStore for SqliteEventStore {
         )
     }
 
-    fn head(&self, session_id: &SessionId) -> Result<EventCursor, ReadError> {
+    fn head(&self, stream_id: &SessionStreamId) -> Result<EventCursor, ReadError> {
         let mut connection = self.conn.lock();
         let conn = connection.transaction().map_err(read_error)?;
         let sequence = Self::current_head(&conn, stream_id)?;
         Ok(EventCursor {
-            session_id: session_id.clone(),
+            stream_id: *stream_id,
             sequence,
         })
     }
 
     fn lookup_receipt(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         key: &str,
     ) -> Result<Option<AppendReceipt>, ReadError> {
         let mut connection = self.conn.lock();
         let conn = connection.transaction().map_err(read_error)?;
-        let range:Option<(i64,i64)>=conn.query_row("SELECT first_seq,last_seq FROM session_append_receipts WHERE session_id=?1 AND idempotency_key=?2",params![stream.as_str(),key],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(read_error)?;
+        let range:Option<(i64,i64)>=conn.query_row("SELECT first_seq,last_seq FROM session_append_receipts WHERE stream_id=?1 AND idempotency_key=?2",params![stream.to_string(),key],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(read_error)?;
         let Some((first, last)) = range else {
             return Ok(None);
         };
@@ -749,7 +749,7 @@ impl SessionEventStore for SqliteEventStore {
     fn erasure_scope(
         &self,
         targets: &[zeroclaw_api::session_events::StoredPayloadRef],
-    ) -> Result<(Vec<SessionId>, Digest), AppendError> {
+    ) -> Result<(Vec<SessionStreamId>, Digest), AppendError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction().map_err(map_sqlite)?;
         let history =
@@ -863,6 +863,54 @@ mod tests {
     use zeroclaw_api::session_events::{EventActor, EventKind};
 
     #[test]
+    fn latest_typed_lookup_skips_unsupported_body_codecs() {
+        use zeroclaw_api::session_events::*;
+        let dir = TempDir::new().expect("dir");
+        let store = SqliteEventStore::open(dir.path()).expect("store");
+        let stream = SessionStreamId::new();
+        let mut batch = request(&stream, "fixture", 0);
+        let branch = batch.events[0].branch_id.clone().expect("branch");
+        let title = PayloadRecord::new(
+            PayloadId::new(),
+            "session.text/v1".into(),
+            b"title".to_vec(),
+        )
+        .expect("title");
+        for _ in 0..2 {
+            let mut event = SessionEvent::typed(
+                stream,
+                EventData::SessionMetadataChanged {
+                    field: "title".into(),
+                    new_value_ref: StoredPayloadRef::from(&title),
+                },
+                EventActor::default(),
+            )
+            .expect("event");
+            event.branch_id = Some(branch.clone());
+            batch.events.push(event);
+        }
+        let previous = batch.events[1].event_id.clone();
+        batch.payloads.push(title);
+        store.append_batch(batch).expect("append");
+        let conn =
+            Connection::open(dir.path().join("sessions/session-events.db")).expect("connection");
+        conn.execute("UPDATE session_events SET event_json=CAST(json_set(event_json, '$.body.codec_version', 9) AS BLOB) WHERE sequence=3", []).expect("future codec");
+        let raw = store
+            .read_page(&stream, &EventCursor::beginning(stream), None, 10)
+            .expect("raw page");
+        assert_eq!(raw.events[2].body.kind(), EventKind::Unknown);
+        assert_eq!(raw.events[2].body.raw_kind(), "session_metadata_changed");
+        assert_eq!(
+            store
+                .read_latest_event(&stream, &branch, None, &EventKind::SessionMetadataChanged)
+                .expect("lookup")
+                .expect("known event")
+                .event_id,
+            previous
+        );
+    }
+
+    #[test]
     fn sqlite_body_projection_uses_shared_codec_classification() {
         use zeroclaw_api::session_events::payloads::{content_leaf, content_leaf_codecs};
         let conn = Connection::open_in_memory().expect("connection");
@@ -884,17 +932,17 @@ mod tests {
 
     pub(super) fn request(stream: &SessionStreamId, key: &str, expected: u64) -> AppendRequest {
         let mut event = SessionEvent::new(
-            stream.clone(),
+            *stream,
             EventKind::SessionStarted,
-            serde_json::json!({"session_id":"s","owning_agent":"test","capture_mode":"native"}),
+            serde_json::json!({"session_id":stream.to_string(),"owning_agent":"test","capture_mode":"native"}),
             EventActor::default(),
         )
         .expect("event");
         event.branch_id = Some(zeroclaw_api::session_events::BranchId::new());
         AppendRequest {
-            session_id: stream.clone(),
+            stream_id: *stream,
             expected_head: EventCursor {
-                session_id: stream.clone(),
+                stream_id: *stream,
                 sequence: expected,
             },
             idempotency_key: key.to_owned(),
@@ -905,7 +953,7 @@ mod tests {
     }
 
     fn exercise(store: &dyn SessionEventStore) {
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         let first_request = request(&stream, "first", 0);
         let receipt = store
             .append_batch(first_request.clone())
@@ -918,7 +966,7 @@ mod tests {
             .expect_err("head conflict");
         assert!(matches!(error, AppendError::HeadConflict { .. }));
         let page = store
-            .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 10)
+            .read_page(&stream, &EventCursor::beginning(stream), None, 10)
             .expect("page");
         assert_eq!(page.events.len(), 1);
         assert_eq!(page.raw_events.len(), 1);
@@ -940,7 +988,7 @@ mod tests {
         for backend in ["sqlite", "jsonl"] {
             let dir = TempDir::new().expect("temp");
             let store = open_event_store(dir.path(), backend).expect("store");
-            let stream = SessionId::new();
+            let stream = SessionStreamId::new();
             let root = request(&stream, "root", 0);
             let branch = root.events[0].branch_id.clone().expect("branch");
             store.append_batch(root).expect("root");
@@ -961,7 +1009,7 @@ mod tests {
                 )
                 .expect("ingress");
                 let mut event = SessionEvent::typed(
-                    stream.clone(),
+                    stream,
                     EventData::TurnAccepted {
                         input_ref: StoredPayloadRef::from(&content),
                         ingress_ref: StoredPayloadRef::from(&ingress),
@@ -975,7 +1023,7 @@ mod tests {
                 expected.push((turn, event.event_id.clone()));
                 store
                     .append_batch(AppendRequest {
-                        session_id: stream.clone(),
+                        stream_id: stream,
                         expected_head: store.head(&stream).expect("head"),
                         idempotency_key: format!("turn-{index}"),
                         events: vec![event],
@@ -1007,7 +1055,12 @@ mod tests {
             );
             assert!(
                 store
-                    .read_latest_event(&SessionId::new(), &branch, None, &EventKind::TurnAccepted)
+                    .read_latest_event(
+                        &SessionStreamId::new(),
+                        &branch,
+                        None,
+                        &EventKind::TurnAccepted
+                    )
                     .expect("foreign stream")
                     .is_none()
             );
@@ -1022,11 +1075,11 @@ mod tests {
                     .expect("connection");
                 for (sql, index_name) in [
                     (
-                        "EXPLAIN QUERY PLAN SELECT event_id FROM session_events WHERE session_id='fixture' AND json_extract(event_json, '$.branch_id')='branch' AND json_extract(event_json, '$.kind')='turn_accepted' ORDER BY sequence DESC LIMIT 1",
+                        "EXPLAIN QUERY PLAN SELECT event_id FROM session_events WHERE stream_id='fixture' AND json_extract(event_json, '$.branch_id')='branch' AND json_extract(event_json, '$.kind')='turn_accepted' ORDER BY sequence DESC LIMIT 1",
                         "session_events_latest_by_branch_kind",
                     ),
                     (
-                        "EXPLAIN QUERY PLAN SELECT event_id FROM session_events WHERE session_id='fixture' AND json_extract(event_json, '$.branch_id')='branch' AND json_extract(event_json, '$.turn_id')='turn' AND json_extract(event_json, '$.kind')='turn_accepted' ORDER BY sequence DESC LIMIT 1",
+                        "EXPLAIN QUERY PLAN SELECT event_id FROM session_events WHERE stream_id='fixture' AND json_extract(event_json, '$.branch_id')='branch' AND json_extract(event_json, '$.turn_id')='turn' AND json_extract(event_json, '$.kind')='turn_accepted' ORDER BY sequence DESC LIMIT 1",
                         "session_events_latest_by_turn_kind",
                     ),
                 ] {
@@ -1047,10 +1100,11 @@ mod conformance {
     use zeroclaw_api::session_events::payloads::{StoredPayload, erasure_scope};
     use zeroclaw_api::session_events::*;
 
-    fn root(stream: &SessionId) -> SessionEvent {
+    fn root(stream: &SessionStreamId) -> SessionEvent {
         let mut event = SessionEvent::typed(
-            stream.clone(),
+            *stream,
             EventData::SessionStarted {
+                session_id: zeroclaw_api::session_events::SessionId::from(stream.to_string()),
                 owning_agent: "fixture".into(),
                 capture_mode: CaptureMode::Native,
                 owner_principal_id: None,
@@ -1063,12 +1117,12 @@ mod conformance {
     }
     fn batch(
         store: &dyn SessionEventStore,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         events: Vec<SessionEvent>,
         payloads: Vec<PayloadRecord>,
     ) -> AppendRequest {
         AppendRequest {
-            session_id: stream.clone(),
+            stream_id: *stream,
             expected_head: store.head(stream).expect("head"),
             idempotency_key: EventId::new().to_string(),
             events,
@@ -1084,6 +1138,64 @@ mod conformance {
         }
     }
 
+    #[test]
+    fn payload_reads_have_no_byte_budget() {
+        with_backends(|store, dir, backend| {
+            let stream = SessionStreamId::new();
+            let payload = PayloadRecord::new(
+                PayloadId::new(),
+                "session.text/v1".into(),
+                b"title".to_vec(),
+            )
+            .expect("payload");
+            let event = SessionEvent::typed(
+                stream,
+                EventData::SessionMetadataChanged {
+                    field: "title".into(),
+                    new_value_ref: StoredPayloadRef::from(&payload),
+                },
+                EventActor::default(),
+            )
+            .expect("event");
+            store
+                .append_batch(batch(
+                    store,
+                    &stream,
+                    vec![root(&stream), event],
+                    vec![payload.clone()],
+                ))
+                .expect("append");
+            // Expand the persisted leaf independently of the write-batch budget:
+            // readers must return the full stored content without a size cap.
+            let size = MAX_BATCH_BYTES + 1;
+            if backend == "sqlite" {
+                let conn = Connection::open(dir.path().join("sessions/session-events.db"))
+                    .expect("connection");
+                conn.execute(
+                    "UPDATE event_payloads SET body=zeroblob(?1) WHERE payload_id=?2",
+                    params![size, payload.payload_id.as_str()],
+                )
+                .expect("expand payload");
+            } else {
+                let path = dir
+                    .path()
+                    .join("sessions/session-events-jsonl/payloads")
+                    .join(format!("{}.bin", payload.payload_id));
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .expect("payload file")
+                    .set_len(size as u64)
+                    .expect("expand payload");
+            }
+            let PayloadRead::Present(record) =
+                store.read_payload(&payload.payload_id).expect("read")
+            else {
+                panic!("present payload");
+            };
+            assert_eq!(record.body.len(), size);
+        });
+    }
     #[test]
     fn sqlite_reads_edited_event_without_a_content_hash() {
         let dir = TempDir::new().expect("dir");
@@ -1106,13 +1218,7 @@ mod conformance {
         )
         .expect("edit");
         let page = store
-            .read_page(
-                &stream,
-                &EventCursor::beginning(stream.clone()),
-                None,
-                10,
-                4096,
-            )
+            .read_page(&stream, &EventCursor::beginning(stream), None, 10)
             .expect("page");
         assert!(
             matches!(&page.events[0].body.data, EventData::SessionStarted { owning_agent, .. } if owning_agent == "edited")
@@ -1122,7 +1228,7 @@ mod conformance {
     #[test]
     fn count_limited_pages_return_every_committed_event() {
         with_backends(|store, _, _| {
-            let stream = SessionId::new();
+            let stream = SessionStreamId::new();
             store
                 .append_batch(batch(store, &stream, vec![root(&stream)], vec![]))
                 .expect("root");
@@ -1134,7 +1240,7 @@ mod conformance {
                 )
                 .expect("text");
                 let event = SessionEvent::typed(
-                    stream.clone(),
+                    stream,
                     EventData::SessionMetadataChanged {
                         field: "title".into(),
                         new_value_ref: StoredPayloadRef::from(&text),
@@ -1147,20 +1253,15 @@ mod conformance {
                     .expect("append");
             }
             let full = store
-                .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 10)
+                .read_page(&stream, &EventCursor::beginning(stream), None, 10)
                 .expect("full");
             for limit in [0, MAX_PAGE_EVENTS + 1] {
                 assert!(matches!(
-                    store.read_page(
-                        &stream,
-                        &EventCursor::beginning(stream.clone()),
-                        None,
-                        limit
-                    ),
+                    store.read_page(&stream, &EventCursor::beginning(stream), None, limit),
                     Err(ReadError::TooLarge)
                 ));
             }
-            let mut cursor = EventCursor::beginning(stream.clone());
+            let mut cursor = EventCursor::beginning(stream);
             let mut seen = Vec::new();
             loop {
                 let page = store
@@ -1206,7 +1307,7 @@ mod conformance {
             for (event_count, payload_bytes) in [(1, 0), (2, 0), (2, 1024)] {
                 let directory = TempDir::new().expect("directory");
                 let store = open_event_store(directory.path(), backend).expect("store");
-                let stream = SessionId::new();
+                let stream = SessionStreamId::new();
                 let mut events = vec![root(&stream)];
                 let payloads = if payload_bytes == 0 {
                     vec![]
@@ -1223,7 +1324,7 @@ mod conformance {
                 if event_count == 2 {
                     events.push(
                         SessionEvent::typed(
-                            stream.clone(),
+                            stream,
                             match payloads.first() {
                                 Some(payload) => EventData::SessionMetadataChanged {
                                     field: "title".into(),
@@ -1274,7 +1375,7 @@ mod conformance {
                 );
                 assert!(
                     store
-                        .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 10)
+                        .read_page(&stream, &EventCursor::beginning(stream), None, 10)
                         .expect("empty history")
                         .events
                         .is_empty()
@@ -1292,7 +1393,7 @@ mod conformance {
                 let store =
                     open_event_store(directory.path(), backend).expect("reopen boundary batch");
                 let page = store
-                    .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 10)
+                    .read_page(&stream, &EventCursor::beginning(stream), None, 10)
                     .expect("maximum-budget page remains readable");
                 assert_eq!(page.events.len(), event_count);
                 assert!(!page.has_more);
@@ -1321,7 +1422,7 @@ mod conformance {
     #[test]
     fn erasure_freezes_reads_and_physically_removes_content_after_confirmation() {
         with_backends(|store, dir, backend| {
-            let stream = SessionId::new();
+            let stream = SessionStreamId::new();
             let payload = PayloadRecord::new(
                 PayloadId::new(),
                 "session.text/v1".into(),
@@ -1330,7 +1431,7 @@ mod conformance {
             .expect("payload");
             let reference = StoredPayloadRef::from(&payload);
             let event = SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::SessionMetadataChanged {
                     field: "title".into(),
                     new_value_ref: reference.clone(),
@@ -1347,7 +1448,7 @@ mod conformance {
                 ))
                 .expect("create");
             let page = store
-                .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 100)
+                .read_page(&stream, &EventCursor::beginning(stream), None, 100)
                 .expect("page");
             let existing = vec![StoredPayload {
                 reference: reference.clone(),
@@ -1357,7 +1458,7 @@ mod conformance {
                 erasure_scope(&page.events, &existing, std::slice::from_ref(&reference))
                     .expect("scope");
             let intent = SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::PayloadErasureRequested {
                     targets: vec![reference.clone()],
                     reason_category: "operator_requested".into(),
@@ -1374,7 +1475,7 @@ mod conformance {
                 PayloadRead::ErasurePending
             );
             let reused = SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::SessionMetadataChanged {
                     field: "title".into(),
                     new_value_ref: reference,
@@ -1388,7 +1489,7 @@ mod conformance {
                     .is_err()
             );
             let confirm = SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::PayloadRedacted {
                     erasure_requested_event_id: intent_id,
                 },
@@ -1436,7 +1537,7 @@ mod conformance {
     fn sqlite_erasure_retry_purges_wal_after_pinned_reader_releases() {
         let dir = TempDir::new().expect("directory");
         let store = SqliteEventStore::open(dir.path()).expect("store");
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         let payload = PayloadRecord::new(
             PayloadId::new(),
             "session.text/v1".into(),
@@ -1445,7 +1546,7 @@ mod conformance {
         .expect("payload");
         let reference = StoredPayloadRef::from(&payload);
         let metadata = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::SessionMetadataChanged {
                 field: "title".into(),
                 new_value_ref: reference.clone(),
@@ -1462,7 +1563,7 @@ mod conformance {
             ))
             .expect("seed");
         let page = store
-            .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 100)
+            .read_page(&stream, &EventCursor::beginning(stream), None, 100)
             .expect("events");
         let (_, commitment) = erasure_scope(
             &page.events,
@@ -1474,7 +1575,7 @@ mod conformance {
         )
         .expect("scope");
         let intent = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::PayloadErasureRequested {
                 targets: vec![reference],
                 reason_category: "operator_requested".into(),
@@ -1492,7 +1593,7 @@ mod conformance {
             .execute_batch("BEGIN; SELECT count(*) FROM sqlite_master;")
             .expect("pinned reader");
         let confirm = SessionEvent::typed(
-            stream.clone(),
+            stream,
             EventData::PayloadRedacted {
                 erasure_requested_event_id: id,
             },
@@ -1552,7 +1653,7 @@ mod conformance {
     #[test]
     fn changed_head_is_not_part_of_idempotency_identity() {
         with_backends(|store, _, _| {
-            let stream = SessionId::new();
+            let stream = SessionStreamId::new();
             let mut request = batch(store, &stream, vec![root(&stream)], vec![]);
             let receipt = store.append_batch(request.clone()).expect("append");
             request.expected_head.sequence = receipt.last.sequence;
@@ -1565,7 +1666,7 @@ mod conformance {
     #[test]
     fn malformed_references_leave_no_events_or_payloads_visible() {
         with_backends(|store, _, _| {
-            let stream = SessionId::new();
+            let stream = SessionStreamId::new();
             store
                 .append_batch(batch(store, &stream, vec![root(&stream)], vec![]))
                 .expect("root");
@@ -1578,7 +1679,7 @@ mod conformance {
             let mut reference = StoredPayloadRef::from(&payload);
             reference.codec = "session.other/v1".into();
             let event = SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::SessionMetadataChanged {
                     field: "title".into(),
                     new_value_ref: reference,
@@ -1601,7 +1702,7 @@ mod conformance {
     #[test]
     fn contiguous_pagination_keeps_a_fixed_head() {
         with_backends(|store, _, _| {
-            let stream = SessionId::new();
+            let stream = SessionStreamId::new();
             store
                 .append_batch(batch(store, &stream, vec![root(&stream)], vec![]))
                 .expect("root");
@@ -1613,7 +1714,7 @@ mod conformance {
                 )
                 .expect("title");
                 let event = SessionEvent::typed(
-                    stream.clone(),
+                    stream,
                     EventData::SessionMetadataChanged {
                         field: "title".into(),
                         new_value_ref: StoredPayloadRef::from(&title),
@@ -1626,12 +1727,12 @@ mod conformance {
                     .expect("metadata append");
             }
             let first = store
-                .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 1)
+                .read_page(&stream, &EventCursor::beginning(stream), None, 1)
                 .expect("page1");
             assert!(first.has_more);
             assert_eq!(first.through.sequence, 6);
             let closed = SessionEvent::typed(
-                stream.clone(),
+                stream,
                 EventData::SessionClosed {
                     reason_key: "fixture_closed".into(),
                 },
@@ -1642,7 +1743,7 @@ mod conformance {
                 .append_batch(batch(store, &stream, vec![closed], vec![]))
                 .expect("close");
             let mut after = EventCursor {
-                session_id: stream.clone(),
+                stream_id: stream,
                 sequence: 1,
             };
             let mut seen = vec![1];
@@ -1664,7 +1765,7 @@ mod conformance {
     fn jsonl_orphan_segments_are_invisible_but_committed_loss_is_corrupt() {
         let dir = TempDir::new().expect("dir");
         let store = JsonlEventStore::open(dir.path()).expect("store");
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         store
             .append_batch(batch(&store, &stream, vec![root(&stream)], vec![]))
             .expect("root");
@@ -1682,7 +1783,7 @@ mod conformance {
     #[test]
     fn jsonl_independent_handles_serialize_same_head() {
         let dir = TempDir::new().expect("dir");
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         let first = JsonlEventStore::open(dir.path()).expect("first");
         let second = JsonlEventStore::open(dir.path()).expect("second");
         let one = batch(&first, &stream, vec![root(&stream)], vec![]);

@@ -6,7 +6,7 @@ impl SessionAccessPolicy for Authority {
     fn authorize(
         &self,
         _: &PrincipalId,
-        _: &SessionId,
+        _: &SessionStreamId,
         _: SessionAccess,
     ) -> Result<(), SessionError> {
         if self.0.load(Ordering::SeqCst) {
@@ -61,7 +61,7 @@ fn replacement_resolution(h: &Harness, reply: &SessionEvent) -> AppendRequest {
     )
     .expect("resolution");
     let mut event = SessionEvent::typed(
-        h.stream.clone(),
+        h.stream,
         EventData::ApprovalResolved {
             request_id,
             resolution_ref: StoredPayloadRef::from(&resolution),
@@ -74,7 +74,7 @@ fn replacement_resolution(h: &Harness, reply: &SessionEvent) -> AppendRequest {
     event.invocation_id = reply.invocation_id.clone();
     event.causation_id = Some(reply.event_id.clone());
     AppendRequest {
-        session_id: h.stream.clone(),
+        stream_id: h.stream,
         expected_head: h.store.head(&h.stream).expect("head"),
         idempotency_key: format!("direct-replacement-resolution:{}", event.event_id),
         events: vec![event],
@@ -118,7 +118,7 @@ async fn new_replacement_reply_requires_content_but_legacy_history_is_readable_a
         let error = h
             .store
             .append_batch(AppendRequest {
-                session_id: h.stream.clone(),
+                stream_id: h.stream,
                 expected_head: h.store.head(&h.stream).expect("head"),
                 idempotency_key: "new-incomplete-replacement".into(),
                 events: vec![incoming],
@@ -325,7 +325,7 @@ async fn replacement_replies_retain_all_original_content_and_selected_identity_a
             .all(|reference| reference.codec != "session.text/v1")
         );
 
-        let stream = h.stream.clone();
+        let stream = h.stream;
         drop(port);
         let Harness {
             _dir, store, owner, ..
@@ -386,17 +386,17 @@ async fn replacement_uses_live_payload_authorization_and_erasure_blocks_adoption
             reference_path: vec![0, 0],
         };
         assert!(matches!(
-            query.read_payload(h.stream.clone(), selector.clone()).await,
+            query.read_payload(h.stream, selector.clone()).await,
             Ok(PayloadRead::Present(_))
         ));
         h.authority.0.store(false, Ordering::SeqCst);
         assert!(matches!(
-            query.read_payload(h.stream.clone(), selector.clone()).await,
+            query.read_payload(h.stream, selector.clone()).await,
             Err(SessionError::PermissionDenied(_))
         ));
         h.authority.0.store(true, Ordering::SeqCst);
         let intent = SessionEvent::typed(
-            h.stream.clone(),
+            h.stream,
             EventData::PayloadErasureRequested {
                 targets: vec![target.clone()],
                 reason_category: "operator_requested".into(),
@@ -410,7 +410,7 @@ async fn replacement_uses_live_payload_authorization_and_erasure_blocks_adoption
                 principal,
                 h.authority.clone(),
                 AppendRequest {
-                    session_id: h.stream.clone(),
+                    stream_id: h.stream,
                     expected_head: h.store.head(&h.stream).expect("head"),
                     idempotency_key: "erase-approval-replacement".into(),
                     events: vec![intent],
@@ -430,7 +430,7 @@ async fn replacement_uses_live_payload_authorization_and_erasure_blocks_adoption
             "storage independently rejects a replacement frozen by erasure"
         );
         assert!(matches!(
-            query.read_payload(h.stream.clone(), selector).await,
+            query.read_payload(h.stream, selector).await,
             Ok(PayloadRead::ErasurePending)
         ));
         assert!(
@@ -446,12 +446,12 @@ async fn replacement_uses_live_payload_authorization_and_erasure_blocks_adoption
         assert_eq!(h.store.head(&h.stream).expect("unchanged head"), head);
         h.owner
             .append(AppendRequest {
-                session_id: h.stream.clone(),
+                stream_id: h.stream,
                 expected_head: head,
                 idempotency_key: "confirm-approval-replacement-erasure".into(),
                 events: vec![
                     SessionEvent::typed(
-                        h.stream.clone(),
+                        h.stream,
                         EventData::PayloadRedacted {
                             erasure_requested_event_id: intent_id,
                         },
@@ -463,7 +463,7 @@ async fn replacement_uses_live_payload_authorization_and_erasure_blocks_adoption
                 erasure_reference_commitment: None,
             })
             .expect("erase leaf");
-        let stream = h.stream.clone();
+        let stream = h.stream;
         drop(port);
         drop(query);
         let Harness {
@@ -483,7 +483,7 @@ async fn replacement_uses_live_payload_authorization_and_erasure_blocks_adoption
         assert_eq!(reply.decision, ApprovalReplyDecision::Replace);
         assert!(
             !reopened
-                .read_page(&stream, &EventCursor::beginning(stream.clone()), None, 100)
+                .read_page(&stream, &EventCursor::beginning(stream), None, 100)
                 .expect("reopened history")
                 .events
                 .iter()

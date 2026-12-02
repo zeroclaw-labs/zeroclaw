@@ -10,7 +10,7 @@ publish = true
 
 [dependencies]
 sha2 = "0.10"
-uuid = { version = "1.22", default-features = false, features = ["v4", "std"] }
+uuid = { version = "1.22", default-features = false, features = ["v4", "std", "serde"] }
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 async-trait = "0.1"

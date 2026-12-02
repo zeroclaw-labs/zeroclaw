@@ -250,7 +250,7 @@ pub async fn cascade_owned_state(
             .iter()
             .map(|session| -> anyhow::Result<_> {
                 Ok(serde_json::json!({
-                    "session_id": session.head.session_id,
+                    "session_id": session.session_id,
                     "agent_alias": session.owning_agent,
                     "workspace_dir": session.field("workspace_dir", String::new())?,
                     "latest_context_input_tokens": session.field("latest_context_input_tokens", 0u64)?,

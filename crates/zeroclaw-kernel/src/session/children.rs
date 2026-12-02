@@ -12,9 +12,9 @@ use zeroclaw_api::session_events::*;
 /// that happens to dispatch or recover a child.
 fn parent_owner(
     store: &dyn SessionEventStore,
-    session: &SessionId,
+    session: &SessionStreamId,
 ) -> Result<Option<zeroclaw_api::principal::PrincipalId>, SessionError> {
-    let root = store.read_page(session, &EventCursor::beginning(session.clone()), None, 1)?;
+    let root = store.read_page(session, &EventCursor::beginning(*session), None, 1)?;
     match root.events.first().map(|event| &event.body.data) {
         Some(
             EventData::SessionStarted {
@@ -35,7 +35,7 @@ mod tests;
 
 #[derive(Clone)]
 pub(super) struct ChildDispatchCommand {
-    pub stream: SessionId,
+    pub stream: SessionStreamId,
     pub branch: BranchId,
     pub turn: TurnId,
     pub context: EventId,
@@ -65,7 +65,7 @@ pub(super) struct ChildBinding {
     parent: SessionEvent,
     session: EngineSession,
     input: EngineTurnInput,
-    stream: SessionId,
+    stream: SessionStreamId,
     authority: Arc<dyn EngineSessionAuthority>,
     parent_resolver: Arc<dyn PermissionResolver>,
 }
@@ -107,15 +107,15 @@ impl SessionCoordinator {
         self: &Arc<Self>,
         request: SessionEvent,
         verifier: Arc<dyn super::recovery::StreamExecutionLossVerifier>,
-    ) -> Result<SessionId, SessionError> {
+    ) -> Result<SessionStreamId, SessionError> {
         let owner = self.clone();
         self.blocking(move || {
             let invocation = request
                 .invocation_id
                 .as_ref()
                 .ok_or(SessionError::InvocationMismatch)?;
-            let child =
-                SessionId::parse(format!("child-{invocation}")).map_err(AppendError::from)?;
+            let child = SessionStreamId::from_key(format!("child-{invocation}"))
+                .map_err(AppendError::from)?;
             let lock = owner.lock_for(&child);
             let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
             if owner.store.head(&child)?.sequence > 0 {
@@ -129,7 +129,7 @@ impl SessionCoordinator {
                 return Err(SessionError::InvocationMismatch);
             }
             if owner
-                .stream_history(&request.session_id)?
+                .stream_history(&request.stream_id)?
                 .iter()
                 .any(|event| {
                     event.invocation_id == request.invocation_id
@@ -139,7 +139,7 @@ impl SessionCoordinator {
                 return Ok(child);
             }
             let proof = verifier
-                .verify_stream_loss(&request.session_id, &owner.store.head(&request.session_id)?)?;
+                .verify_stream_loss(&request.stream_id, &owner.store.head(&request.stream_id)?)?;
             if proof.codec != "session.evidence/v1" {
                 return Err(SessionError::InvalidAdmission(
                     "child recovery requires ownership proof".into(),
@@ -147,10 +147,10 @@ impl SessionCoordinator {
             }
             let branch = BranchId::parse(format!("branch-{child}")).map_err(AppendError::from)?;
             let mut root = SessionEvent::typed(
-                child.clone(),
+                child,
                 EventData::DerivedSessionStarted {
                     execution_turn_id: Some(TurnId::new()),
-                    owner_principal_id: parent_owner(owner.store.as_ref(), &request.session_id)?,
+                    owner_principal_id: parent_owner(owner.store.as_ref(), &request.stream_id)?,
                 },
                 request.actor.clone(),
             )
@@ -163,7 +163,7 @@ impl SessionCoordinator {
             )
             .map_err(AppendError::from)?;
             let mut projection = SessionEvent::typed(
-                child.clone(),
+                child,
                 EventData::ContextProjectionCreated {
                     source_ranges: vec![],
                     summary_ref: None,
@@ -180,7 +180,7 @@ impl SessionCoordinator {
             projection.branch_id = Some(branch.clone());
             projection.causation_id = Some(root.event_id.clone());
             let mut evidence = SessionEvent::typed(
-                child.clone(),
+                child,
                 EventData::SessionMetadataChanged {
                     field: "initialization_recovery_evidence".into(),
                     new_value_ref: StoredPayloadRef::from(&proof),
@@ -191,14 +191,14 @@ impl SessionCoordinator {
             evidence.branch_id = Some(branch);
             evidence.causation_id = Some(root.event_id.clone());
             owner.store.append_batch(AppendRequest {
-                session_id: child.clone(),
-                expected_head: EventCursor::beginning(child.clone()),
+                stream_id: child,
+                expected_head: EventCursor::beginning(child),
                 idempotency_key: format!("child-create:{}", request.event_id),
                 events: vec![root, projection, evidence],
                 payloads: vec![context, proof],
                 erasure_reference_commitment: None,
             })?;
-            let _ = owner.wakeups.send(child.clone());
+            let _ = owner.wakeups.send(child);
             Ok(child)
         })
         .await
@@ -225,11 +225,11 @@ impl SessionCoordinator {
             let input=PayloadRecord::json("session.bytes/v1",&serde_json::json!({"prompt":intent.prompt.to_owned(),"parent_projection_event_id":context})).map_err(AppendError::from)?;
             let proof=PayloadRecord::json("session.evidence/v1",&serde_json::json!({"source":"current_child_admission","reason_key":"child_authority_denied"})).map_err(AppendError::from)?;
             let actor=EventActor::System {component:"child_executor".into()};
-            let mut requested=SessionEvent::typed(stream.clone(),EventData::ChildInvocationRequested {relation:intent.relation,execution_mode:intent.execution_mode,target_agent_ref:StoredPayloadRef::from(&target),input_projection_ref:StoredPayloadRef::from(&input),policy_evidence_ref:StoredPayloadRef::from(&proof),task_id:intent.task_id},actor.clone()).map_err(AppendError::from)?;
+            let mut requested=SessionEvent::typed(stream,EventData::ChildInvocationRequested {relation:intent.relation,execution_mode:intent.execution_mode,target_agent_ref:StoredPayloadRef::from(&target),input_projection_ref:StoredPayloadRef::from(&input),policy_evidence_ref:StoredPayloadRef::from(&proof),task_id:intent.task_id},actor.clone()).map_err(AppendError::from)?;
             requested.branch_id=Some(branch.clone());requested.turn_id=Some(turn.clone());requested.invocation_id=Some(invocation.clone());
-            let mut rejected=SessionEvent::typed(stream.clone(),EventData::ChildInvocationRejected {requested_event_id:requested.event_id.clone(),reason_key:"child_authority_denied".into(),policy_evidence_ref:Some(StoredPayloadRef::from(&proof))},actor).map_err(AppendError::from)?;
+            let mut rejected=SessionEvent::typed(stream,EventData::ChildInvocationRejected {requested_event_id:requested.event_id.clone(),reason_key:"child_authority_denied".into(),policy_evidence_ref:Some(StoredPayloadRef::from(&proof))},actor).map_err(AppendError::from)?;
             rejected.branch_id=Some(branch);rejected.turn_id=Some(turn);rejected.invocation_id=Some(invocation);rejected.causation_id=Some(requested.event_id.clone());
-            owner.store.append_batch(AppendRequest {session_id:stream.clone(),expected_head:owner.store.head(&stream)?,idempotency_key:format!("child-rejection:{}",requested.event_id),events:vec![requested,rejected],payloads:vec![target,input,proof],erasure_reference_commitment:None})?;let _=owner.wakeups.send(stream);Ok(())
+            owner.store.append_batch(AppendRequest {stream_id:stream,expected_head:owner.store.head(&stream)?,idempotency_key:format!("child-rejection:{}",requested.event_id),events:vec![requested,rejected],payloads:vec![target,input,proof],erasure_reference_commitment:None})?;let _=owner.wakeups.send(stream);Ok(())
         }).await
     }
     pub(super) async fn begin_child(
@@ -239,7 +239,7 @@ impl SessionCoordinator {
     ) -> Result<Arc<dyn ChildExecutionPort>, SessionError> {
         let invocation = InvocationId::new();
         let child_stream =
-            SessionId::parse(format!("child-{invocation}")).map_err(AppendError::from)?;
+            SessionStreamId::from_key(format!("child-{invocation}")).map_err(AppendError::from)?;
         let child_branch =
             BranchId::parse(format!("branch-{child_stream}")).map_err(AppendError::from)?;
         let authority = match resolver.child_authority(&command.intent.target_agent, &child_stream)
@@ -264,7 +264,7 @@ impl SessionCoordinator {
         let child_turn = execution_turn_id.clone();
         let target = intent.target_agent.clone();
         let prompt = intent.prompt.to_owned();
-        let child_scope = child_stream.clone();
+        let child_scope = child_stream;
         let child_initial_branch = child_branch.clone();
         let child_authority = authority.clone();
         let parent_resolver = resolver.clone();
@@ -290,7 +290,7 @@ impl SessionCoordinator {
                 )
                 .map_err(AppendError::from)?;
                 let mut requested = SessionEvent::typed(
-                    stream.clone(),
+                    stream,
                     EventData::ChildInvocationRequested {
                         relation: intent.relation,
                         execution_mode: intent.execution_mode,
@@ -359,7 +359,7 @@ impl SessionCoordinator {
                         .ok_or(SessionError::InvocationMismatch)?,
                     owner.store.head(&stream)?.sequence,
                 )?;
-                if seed.session_id != stream
+                if seed.stream_id != stream
                     || !lineage::includes(&lineage, &seed)
                     || seed.body.kind() != EventKind::ContextProjectionCreated
                 {
@@ -369,7 +369,7 @@ impl SessionCoordinator {
                 }
                 owner.admit_effect(
                     EffectIntent {
-                        session_id: stream.clone(),
+                        stream_id: stream,
                         expected_head: owner.store.head(&stream)?,
                         idempotency_key: format!("child-request:{}", requested.event_id),
                         event: requested.clone(),
@@ -378,12 +378,12 @@ impl SessionCoordinator {
                     resolver.as_ref(),
                 )?;
                 let mut derived = SessionEvent::typed(
-                    child_scope.clone(),
+                    child_scope,
                     EventData::DerivedSessionStarted {
                         execution_turn_id: Some(child_turn),
                         owner_principal_id: parent_owner(
                             owner.store.as_ref(),
-                            &requested.session_id,
+                            &requested.stream_id,
                         )?,
                     },
                     requested.actor.clone(),
@@ -397,10 +397,10 @@ impl SessionCoordinator {
                 )
                 .map_err(AppendError::from)?;
                 let mut projection = SessionEvent::typed(
-                    child_scope.clone(),
+                    child_scope,
                     EventData::ContextProjectionCreated {
                         source_ranges: vec![SourceRange {
-                            session_id: seed.session_id,
+                            stream_id: seed.stream_id,
                             from_seq: seed.sequence,
                             to_seq: seed.sequence,
                             disposition: RangeDisposition::Omitted,
@@ -418,7 +418,7 @@ impl SessionCoordinator {
                 .map_err(AppendError::from)?;
                 projection.branch_id = Some(child_initial_branch);
                 if let Err(error) = owner.append(AppendRequest {
-                    session_id: child_scope.clone(),
+                    stream_id: child_scope,
                     expected_head: EventCursor::beginning(child_scope),
                     idempotency_key: format!("child-create:{}", requested.event_id),
                     events: vec![derived, projection],
@@ -450,7 +450,7 @@ impl SessionCoordinator {
                 };
                 let mut session = EngineSession::with_actor(
                     owner.clone(),
-                    child_stream.clone(),
+                    child_stream,
                     child_branch,
                     actor,
                     authority.clone(),
@@ -493,10 +493,10 @@ impl SessionCoordinator {
         requested: &SessionEvent,
         error: &SessionError,
     ) -> Result<(), SessionError> {
-        let lock = self.lock_for(&requested.session_id);
+        let lock = self.lock_for(&requested.stream_id);
         let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
         if self
-            .stream_history(&requested.session_id)?
+            .stream_history(&requested.stream_id)?
             .iter()
             .any(|event| {
                 event.invocation_id == requested.invocation_id
@@ -515,7 +515,7 @@ impl SessionCoordinator {
         )
         .map_err(AppendError::from)?;
         let mut unknown = SessionEvent::typed(
-            requested.session_id.clone(),
+            requested.stream_id,
             EventData::InvocationOutcomeUnknown {
                 last_observed_event_id: requested.event_id.clone(),
                 reason_key: "child_initialization_write_failed".into(),
@@ -530,14 +530,14 @@ impl SessionCoordinator {
         unknown.invocation_id = requested.invocation_id.clone();
         unknown.causation_id = Some(requested.event_id.clone());
         self.store.append_batch(AppendRequest {
-            session_id: requested.session_id.clone(),
-            expected_head: self.store.head(&requested.session_id)?,
+            stream_id: requested.stream_id,
+            expected_head: self.store.head(&requested.stream_id)?,
             idempotency_key: format!("child-initialization-failed:{}", requested.event_id),
             events: vec![unknown],
             payloads: vec![detail],
             erasure_reference_commitment: None,
         })?;
-        let _ = self.wakeups.send(requested.session_id.clone());
+        let _ = self.wakeups.send(requested.stream_id);
         Ok(())
     }
 }
@@ -557,7 +557,7 @@ impl ChildExecutionPort for ChildBinding {
         {
             self.owner
                 .consume_child_request(
-                    self.parent.session_id.clone(),
+                    self.parent.stream_id,
                     self.parent
                         .branch_id
                         .clone()
@@ -582,16 +582,16 @@ impl ChildExecutionPort for ChildBinding {
         self.owner
             .blocking(move || {
                 resolver.authorize_context(
-                    &parent.session_id,
+                    &parent.stream_id,
                     parent
                         .branch_id
                         .as_ref()
                         .ok_or(SessionError::InvocationMismatch)?,
                 )?;
-                let lock = owner.lock_for(&parent.session_id);
+                let lock = owner.lock_for(&parent.stream_id);
                 let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
                 let mut event = SessionEvent::typed(
-                    parent.session_id.clone(),
+                    parent.stream_id,
                     EventData::ChildCancellationRequested {
                         requested_event_id: parent.event_id.clone(),
                         reason_key: reason,
@@ -612,14 +612,14 @@ impl ChildExecutionPort for ChildBinding {
                 let key = format!("child-cancel:{}", parent.event_id);
                 if owner.observation_retry(&key, &event)?.is_none() {
                     owner.store.append_batch(AppendRequest {
-                        session_id: parent.session_id.clone(),
-                        expected_head: owner.store.head(&parent.session_id)?,
+                        stream_id: parent.stream_id,
+                        expected_head: owner.store.head(&parent.stream_id)?,
                         idempotency_key: key,
                         events: vec![event],
                         payloads: vec![],
                         erasure_reference_commitment: None,
                     })?;
-                    let _ = owner.wakeups.send(parent.session_id);
+                    let _ = owner.wakeups.send(parent.stream_id);
                 }
                 Ok(())
             })
@@ -632,7 +632,7 @@ impl ChildExecutionPort for ChildBinding {
         }
         self.owner
             .recover_interrupted_stream(
-                self.stream.clone(),
+                self.stream,
                 format!("child-interruption:{}", self.parent.event_id),
                 Arc::new(StoppedChildFuture {
                     reason: reason_key.to_owned(),
@@ -649,7 +649,7 @@ struct StoppedChildFuture {
 impl super::recovery::StreamExecutionLossVerifier for StoppedChildFuture {
     fn verify_stream_loss(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         through: &EventCursor,
     ) -> Result<PayloadRecord, SessionError> {
         PayloadRecord::json(
@@ -667,7 +667,7 @@ impl ChildBinding {
     async fn cancel_unadmitted(&self, reason_key: &str) -> Result<bool, SessionError> {
         let owner = self.owner.clone();
         let parent = self.parent.clone();
-        let child = self.stream.clone();
+        let child = self.stream;
         let turn = TurnId::parse(&self.input.turn_id).map_err(AppendError::from)?;
         let reason = reason_key.to_owned();
         self.owner.blocking(move || {
@@ -690,25 +690,25 @@ impl ChildBinding {
                 let closed = if let Some(closed) = history.iter().find(|event| event.body.kind()==EventKind::SessionClosed) {
                     closed.clone()
                 } else {
-                    let mut closed = SessionEvent::typed(child.clone(), EventData::SessionClosed {
+                    let mut closed = SessionEvent::typed(child, EventData::SessionClosed {
                         reason_key:"child_owner_stopped_before_admission".into(),
                     }, EventActor::System {component:"child_executor".into()}).map_err(AppendError::from)?;
                     closed.branch_id=derived.branch_id.clone();
                     closed.causation_id=Some(derived.event_id.clone());
                     let receipt=owner.store.append_batch(AppendRequest {
-                        session_id:child.clone(), expected_head:owner.store.head(&child)?,
+                        stream_id:child, expected_head:owner.store.head(&child)?,
                         idempotency_key:format!("child-unadmitted-close:{}",parent.event_id),
                         events:vec![closed], payloads:vec![], erasure_reference_commitment:None,
                     })?;
-                    let _=owner.wakeups.send(child.clone());
+                    let _=owner.wakeups.send(child);
                     let closed_id=receipt.event_ids.first().ok_or_else(|| SessionError::StoreUnhealthy("child close receipt empty".into()))?;
                     owner.store.read_event(closed_id)?.ok_or_else(|| SessionError::StoreUnhealthy("child close event missing".into()))?
                 };
                 (derived.clone(),closed)
             };
-            let lock=owner.lock_for(&parent.session_id);
+            let lock=owner.lock_for(&parent.stream_id);
             let _guard=lock.lock().unwrap_or_else(|error|error.into_inner());
-            let history=owner.stream_history(&parent.session_id)?;
+            let history=owner.stream_history(&parent.stream_id)?;
             let mut cancellation=None;
             for event in history.iter().filter(|event|event.invocation_id==parent.invocation_id) {
                 match &event.body.data {
@@ -726,7 +726,7 @@ impl ChildBinding {
                 }
             }
             let build=|data| {
-                let mut event=SessionEvent::typed(parent.session_id.clone(),data,parent.actor.clone()).map_err(AppendError::from)?;
+                let mut event=SessionEvent::typed(parent.stream_id,data,parent.actor.clone()).map_err(AppendError::from)?;
                 event.branch_id=parent.branch_id.clone(); event.turn_id=parent.turn_id.clone();
                 event.invocation_id=parent.invocation_id.clone(); event.causation_id=Some(parent.event_id.clone());
                 Ok::<_,SessionError>(event)
@@ -745,17 +745,17 @@ impl ChildBinding {
             let evidence=super::retry::payload(&parent.event_id,"child-unadmitted-cancellation","session.evidence/v1",&serde_json::json!({
                 "source":"host_child_future_stopped_before_admission", "reason_key":reason,
                 "derived_event_id":derived.event_id, "closed_event_id":closed.event_id,
-                "child_closed_cursor":EventCursor {session_id:child,sequence:closed.sequence},
+                "child_closed_cursor":EventCursor {stream_id:child,sequence:closed.sequence},
             }))?;
             events.push(build(EventData::InvocationCancelled {
                 cancellation_event_id,verification_evidence_ref:StoredPayloadRef::from(&evidence),observed_partial_ref:None,
             })?);
             owner.store.append_batch(AppendRequest {
-                session_id:parent.session_id.clone(),expected_head:owner.store.head(&parent.session_id)?,
+                stream_id:parent.stream_id,expected_head:owner.store.head(&parent.stream_id)?,
                 idempotency_key:format!("child-unadmitted-outcome:{}",parent.event_id),
                 events,payloads:vec![evidence],erasure_reference_commitment:None,
             })?;
-            let _=owner.wakeups.send(parent.session_id);
+            let _=owner.wakeups.send(parent.stream_id);
             Ok(true)
         }).await
     }
@@ -765,7 +765,7 @@ impl ChildBinding {
         // If no terminal committed, the parent's effect stays unresolved.
         let owner = self.owner.clone();
         let parent = self.parent.clone();
-        let child = self.stream.clone();
+        let child = self.stream;
         let turn = TurnId::parse(&self.input.turn_id)?;
         let authority = self.authority.clone();
         let branch = self.session.branch.clone();
@@ -792,7 +792,7 @@ impl ChildBinding {
                     )?)
                 {
                     EventCursor {
-                        session_id: child.clone(),
+                        stream_id: child,
                         sequence: event.sequence,
                     }
                 } else {
@@ -801,7 +801,7 @@ impl ChildBinding {
                 let page = owner.store.read_page(
                     &child,
                     &EventCursor {
-                        session_id: child.clone(),
+                        stream_id: child,
                         sequence: terminal.sequence - 1,
                     },
                     Some(&terminal),
@@ -816,14 +816,14 @@ impl ChildBinding {
                         SessionError::StoreUnhealthy("child terminal branch missing".into())
                     })?,
                 )?;
-                let lock = owner.lock_for(&parent.session_id);
+                let lock = owner.lock_for(&parent.stream_id);
                 let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let committed = owner.store.read_event(&parent.event_id)?.ok_or_else(|| {
                     SessionError::StoreUnhealthy("parent child request missing".into())
                 })?;
-                let head = owner.store.head(&parent.session_id)?;
+                let head = owner.store.head(&parent.stream_id)?;
                 let mut after = EventCursor {
-                    session_id: parent.session_id.clone(),
+                    stream_id: parent.stream_id,
                     sequence: committed.sequence,
                 };
                 let mut unknown = None;
@@ -831,7 +831,7 @@ impl ChildBinding {
                     let page =
                         owner
                             .store
-                            .read_page(&parent.session_id, &after, Some(&head), 256)?;
+                            .read_page(&parent.stream_id, &after, Some(&head), 256)?;
                     for observed in &page.events {
                         if observed.invocation_id != parent.invocation_id {
                             continue;
@@ -923,9 +923,8 @@ impl ChildBinding {
                         consumed_result_ref: None,
                     }
                 };
-                let mut outcome =
-                    SessionEvent::typed(parent.session_id.clone(), data, parent.actor.clone())
-                        .map_err(AppendError::from)?;
+                let mut outcome = SessionEvent::typed(parent.stream_id, data, parent.actor.clone())
+                    .map_err(AppendError::from)?;
                 outcome.branch_id = parent.branch_id;
                 outcome.turn_id = parent.turn_id;
                 outcome.invocation_id = parent.invocation_id;
@@ -937,14 +936,14 @@ impl ChildBinding {
                     return Ok(());
                 }
                 owner.store.append_batch(AppendRequest {
-                    session_id: parent.session_id.clone(),
+                    stream_id: parent.stream_id,
                     expected_head: head,
                     idempotency_key: key,
                     events: vec![outcome],
                     payloads,
                     erasure_reference_commitment: None,
                 })?;
-                let _ = owner.wakeups.send(parent.session_id);
+                let _ = owner.wakeups.send(parent.stream_id);
                 Ok(())
             })
             .await?;
@@ -955,7 +954,7 @@ impl ChildBinding {
 impl SessionCoordinator {
     pub(super) async fn consume_child_result(
         self: &Arc<Self>,
-        stream: SessionId,
+        stream: SessionStreamId,
         branch: BranchId,
         turn: TurnId,
         task_id: String,
@@ -975,7 +974,7 @@ impl SessionCoordinator {
 
     async fn consume_child_request(
         self: &Arc<Self>,
-        stream: SessionId,
+        stream: SessionStreamId,
         branch: BranchId,
         turn: TurnId,
         target: ChildResultTarget,
@@ -988,7 +987,7 @@ impl SessionCoordinator {
             let lock = owner.lock_for(&stream);
             let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let head = owner.store.head(&stream)?;
-            let mut after = EventCursor::beginning(stream.clone());
+            let mut after = EventCursor::beginning(stream);
             let mut request = None;
             let mut outcome = None;
             let mut consumer_terminated = false;
@@ -1032,10 +1031,10 @@ impl SessionCoordinator {
                 if matches!(target, ChildResultTarget::Request(_)) { return Ok(()); }
                 return Err(SessionError::StaleTarget("consumer turn already terminal".into()));
             }
-            let mut event=SessionEvent::typed(stream.clone(),EventData::ChildResultConsumed {child_outcome_event_id:outcome.event_id,consumed_result_ref:StoredPayloadRef::from(&payload),consumer_event_id:accepted_event_id},EventActor::System {component:"child_result_consumer".into()}).map_err(AppendError::from)?;
+            let mut event=SessionEvent::typed(stream,EventData::ChildResultConsumed {child_outcome_event_id:outcome.event_id,consumed_result_ref:StoredPayloadRef::from(&payload),consumer_event_id:accepted_event_id},EventActor::System {component:"child_result_consumer".into()}).map_err(AppendError::from)?;
             event.branch_id=Some(branch.clone());event.turn_id=Some(turn);event.invocation_id=request.invocation_id;event.causation_id=Some(request.event_id);
             resolver.authorize_context(&stream,&branch)?;
-            owner.store.append_batch(AppendRequest {session_id:stream.clone(),expected_head:head,idempotency_key:key,events:vec![event],payloads:vec![payload],erasure_reference_commitment:None})?;
+            owner.store.append_batch(AppendRequest {stream_id:stream,expected_head:head,idempotency_key:key,events:vec![event],payloads:vec![payload],erasure_reference_commitment:None})?;
             let _=owner.wakeups.send(stream);
             Ok(())
         }).await

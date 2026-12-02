@@ -39,7 +39,7 @@ impl PermissionResolver for Allow {
 struct Harness {
     _dir: tempfile::TempDir,
     store: Arc<dyn SessionEventStore>,
-    stream: SessionId,
+    stream: SessionStreamId,
     admission: Arc<dyn zeroclaw_api::session_events::capture::ProviderAdmissionPort>,
 }
 
@@ -82,7 +82,7 @@ impl Harness {
     fn new(backend: &str) -> Self {
         let dir = tempfile::TempDir::new().expect("dir");
         let store = open_event_store(dir.path(), backend).expect("store");
-        let stream = SessionId::new();
+        let stream = SessionStreamId::new();
         let branch = BranchId::new();
         let turn = TurnId::new();
         let ingress = PayloadRecord::json(
@@ -110,7 +110,7 @@ impl Harness {
         .expect("context");
         let make = |data: EventData, is_turn: bool| {
             let mut event =
-                SessionEvent::typed(stream.clone(), data, EventActor::default()).expect("event");
+                SessionEvent::typed(stream, data, EventActor::default()).expect("event");
             event.branch_id = Some(branch.clone());
             if is_turn {
                 event.turn_id = Some(turn.clone());
@@ -119,6 +119,7 @@ impl Harness {
         };
         let root = make(
             EventData::SessionStarted {
+                session_id: zeroclaw_api::session_events::SessionId::from(stream.to_string()),
                 owning_agent: "fixture".into(),
                 capture_mode: CaptureMode::Native,
                 owner_principal_id: None,
@@ -156,8 +157,8 @@ impl Harness {
         let context_id = projection.event_id.clone();
         store
             .append_batch(AppendRequest {
-                session_id: stream.clone(),
-                expected_head: EventCursor::beginning(stream.clone()),
+                stream_id: stream,
+                expected_head: EventCursor::beginning(stream),
                 idempotency_key: "fixture".into(),
                 events: vec![root, accepted, started, projection],
                 payloads: vec![ingress, binding, content, context],
@@ -166,7 +167,7 @@ impl Harness {
             .expect("fixture commit");
         let coordinator = Arc::new(SessionCoordinator::new(Arc::clone(&store)));
         let admission =
-            coordinator.provider_capture(stream.clone(), branch, turn, context_id, Arc::new(Allow));
+            coordinator.provider_capture(stream, branch, turn, context_id, Arc::new(Allow));
         Self {
             _dir: dir,
             store,
@@ -178,7 +179,7 @@ impl Harness {
         self.store
             .read_page(
                 &self.stream,
-                &EventCursor::beginning(self.stream.clone()),
+                &EventCursor::beginning(self.stream),
                 None,
                 1000,
             )
@@ -291,21 +292,21 @@ async fn captured_session_regressions_both_backends() {
 }
 struct RevokeAfterAccepted {
     store: Arc<dyn SessionEventStore>,
-    stream: SessionId,
+    stream: SessionStreamId,
     turn: TurnId,
 }
 impl zeroclaw_kernel::session::query::SessionAccessPolicy for RevokeAfterAccepted {
     fn authorize(
         &self,
         _: &zeroclaw_api::principal::PrincipalId,
-        _: &SessionId,
+        _: &SessionStreamId,
         access: zeroclaw_kernel::session::query::SessionAccess,
     ) -> Result<(), SessionError> {
         let events = self
             .store
             .read_page(
                 &self.stream,
-                &EventCursor::beginning(self.stream.clone()),
+                &EventCursor::beginning(self.stream),
                 None,
                 1000,
             )?
@@ -328,7 +329,7 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for ReadAllow {
     fn authorize(
         &self,
         _: &zeroclaw_api::principal::PrincipalId,
-        _: &SessionId,
+        _: &SessionStreamId,
         _: zeroclaw_kernel::session::query::SessionAccess,
     ) -> Result<(), SessionError> {
         Ok(())
@@ -362,7 +363,7 @@ async fn audit_live(backend: &str) {
     };
     let turn = TurnId::new();
     let command = zeroclaw_kernel::session::execution::UserTurnCommand {
-        session_id: h.stream.clone(),
+        stream_id: h.stream,
         branch_id: events[0].branch_id.clone().unwrap(),
         turn_id: turn.clone(),
         message_id: MessageId::new(),
@@ -377,7 +378,7 @@ async fn audit_live(backend: &str) {
     let owner = Arc::new(SessionCoordinator::new(h.store.clone()));
     let policy = Arc::new(RevokeAfterAccepted {
         store: h.store.clone(),
-        stream: h.stream.clone(),
+        stream: h.stream,
         turn: turn.clone(),
     });
     let err = owner
@@ -391,7 +392,7 @@ async fn audit_live(backend: &str) {
         .await;
     let projection = owner
         .query(PrincipalId::shared_operator(), Arc::new(ReadAllow))
-        .project_history(h.stream.clone())
+        .project_history(h.stream)
         .await
         .unwrap();
     println!(
@@ -411,7 +412,7 @@ async fn audit_live(backend: &str) {
     .unwrap();
     let content=PayloadRecord::new(PayloadId::new(),"session.content/v1".into(),serde_json::to_vec(&serde_json::json!({"message_id":MessageId::new(),"parts":[{"kind":"future_part","coordinate":7},{"kind":"text","text_ref":StoredPayloadRef::from(&text)}]})).unwrap()).unwrap();
     let mut e = SessionEvent::typed(
-        h.stream.clone(),
+        h.stream,
         EventData::AssistantContentRecorded {
             content_ref: StoredPayloadRef::from(&content),
             provenance_refs: vec![],
@@ -423,7 +424,7 @@ async fn audit_live(backend: &str) {
     e.turn_id = events[1].turn_id.clone();
     h.store
         .append_batch(AppendRequest {
-            session_id: h.stream.clone(),
+            stream_id: h.stream,
             expected_head: h.store.head(&h.stream).unwrap(),
             idempotency_key: "audit-future-part".into(),
             events: vec![e],
@@ -433,7 +434,7 @@ async fn audit_live(backend: &str) {
         .unwrap();
     let messages = owner
         .query(PrincipalId::shared_operator(), Arc::new(ReadAllow))
-        .messages(h.stream.clone())
+        .messages(h.stream)
         .await;
     println!("UNKNOWN_PART {backend} {messages:?}");
     let messages = messages.unwrap();
@@ -598,7 +599,7 @@ async fn audit_replay_disclosure(backend: &str) {
     let query = owner.query(PrincipalId::shared_operator(), Arc::new(ReadAllow));
     let read = query
         .read_payload(
-            h.stream.clone(),
+            h.stream,
             PayloadSelector {
                 event_sequence: completed.sequence,
                 reference_path: vec![0, 0],
@@ -612,7 +613,7 @@ impl zeroclaw_kernel::session::query::SessionAccessPolicy for ChildAuthority {
     fn authorize(
         &self,
         _: &zeroclaw_api::principal::PrincipalId,
-        _: &SessionId,
+        _: &SessionStreamId,
         _: zeroclaw_kernel::session::query::SessionAccess,
     ) -> Result<(), SessionError> {
         Ok(())
@@ -622,13 +623,13 @@ impl PermissionResolver for ChildAuthority {
     fn authorize(&self, _: &EffectIntent) -> Result<(), SessionError> {
         Ok(())
     }
-    fn authorize_context(&self, _: &SessionId, _: &BranchId) -> Result<(), SessionError> {
+    fn authorize_context(&self, _: &SessionStreamId, _: &BranchId) -> Result<(), SessionError> {
         Ok(())
     }
     fn child_authority(
         &self,
         _: &str,
-        _: &SessionId,
+        _: &SessionStreamId,
     ) -> Result<Arc<dyn zeroclaw_kernel::session::engine::EngineSessionAuthority>, SessionError>
     {
         Ok(Arc::new(ChildAuthority))
@@ -670,7 +671,7 @@ async fn cancelled_provider_attempts_retain_durable_partial_and_never_retry() {
             let owner = Arc::new(SessionCoordinator::new(h.store.clone()));
             let session = zeroclaw_kernel::session::engine::EngineSession::new(
                 owner,
-                h.stream.clone(),
+                h.stream,
                 h.events()[0].branch_id.clone().unwrap(),
                 zeroclaw_api::principal::PrincipalId::shared_operator(),
                 Arc::new(ChildAuthority),
@@ -959,12 +960,7 @@ async fn cancelled_provider_attempts_retain_durable_partial_and_never_retry() {
             let reopened =
                 open_event_store(h._dir.path(), backend).expect("reopen committed cancellation");
             let replay = reopened
-                .read_page(
-                    &h.stream,
-                    &EventCursor::beginning(h.stream.clone()),
-                    None,
-                    1000,
-                )
+                .read_page(&h.stream, &EventCursor::beginning(h.stream), None, 1000)
                 .expect("replay");
             assert_eq!(
                 replay
@@ -990,7 +986,7 @@ async fn audit_late_child_failure(backend: &str) {
     let owner = Arc::new(SessionCoordinator::new(h.store.clone()));
     let session = zeroclaw_kernel::session::engine::EngineSession::new(
         owner.clone(),
-        h.stream.clone(),
+        h.stream,
         events[0].branch_id.clone().unwrap(),
         PrincipalId::shared_operator(),
         Arc::new(ChildAuthority),
@@ -1092,7 +1088,7 @@ async fn audit_request_reasoning_disclosure(backend: &str) {
     let read = owner
         .query(PrincipalId::shared_operator(), Arc::new(ReadAllow))
         .read_payload(
-            h.stream.clone(),
+            h.stream,
             PayloadSelector {
                 event_sequence: prepared.sequence,
                 reference_path: vec![0, 0],
@@ -1111,7 +1107,7 @@ async fn summary_policy_retains_system_context_and_captures_the_assembled_reques
         let events = h.events();
         let session = zeroclaw_kernel::session::engine::EngineSession::new(
             Arc::new(SessionCoordinator::new(h.store.clone())),
-            h.stream.clone(),
+            h.stream,
             events[0].branch_id.clone().unwrap(),
             PrincipalId::shared_operator(),
             Arc::new(ChildAuthority),
@@ -1205,7 +1201,7 @@ async fn audit_summary(backend: &str) {
     let owner = Arc::new(SessionCoordinator::new(h.store.clone()));
     let session = zeroclaw_kernel::session::engine::EngineSession::new(
         owner.clone(),
-        h.stream.clone(),
+        h.stream,
         events[0].branch_id.clone().unwrap(),
         PrincipalId::shared_operator(),
         Arc::new(ChildAuthority),
@@ -1875,12 +1871,7 @@ async fn codex_done_only_and_mixed_parts_preserve_order_both_backends() {
                     h.store.head(&h.stream).expect("original head")
                 );
                 let replay = reopened
-                    .read_page(
-                        &h.stream,
-                        &EventCursor::beginning(h.stream.clone()),
-                        None,
-                        1000,
-                    )
+                    .read_page(&h.stream, &EventCursor::beginning(h.stream), None, 1000)
                     .expect("reopened capture history");
                 assert_eq!(replay.events.len(), events.len());
                 let PayloadRead::Present(record) = reopened

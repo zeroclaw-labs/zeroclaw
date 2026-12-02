@@ -35,14 +35,14 @@ pub trait SessionAccessPolicy: Send + Sync {
         actor: &EventActor,
         summary: &SessionSummary,
     ) -> Result<(), SessionError> {
-        self.authorize_actor(actor, &summary.head.session_id, SessionAccess::Read)
+        self.authorize_actor(actor, &summary.head.stream_id, SessionAccess::Read)
     }
     /// Reading ordinary history does not disclose model reasoning or opaque
     /// continuation bytes. Hosts opt in using their current trusted authority.
     fn authorize_reasoning(
         &self,
         _actor: &EventActor,
-        _stream: &SessionId,
+        _stream: &SessionStreamId,
     ) -> Result<(), SessionError> {
         Err(SessionError::PermissionDenied(
             "reasoning disclosure denied".into(),
@@ -53,7 +53,7 @@ pub trait SessionAccessPolicy: Send + Sync {
     fn authorize_actor(
         &self,
         actor: &EventActor,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         access: SessionAccess,
     ) -> Result<(), SessionError> {
         match actor {
@@ -68,7 +68,7 @@ pub trait SessionAccessPolicy: Send + Sync {
     fn authorize(
         &self,
         principal: &PrincipalId,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         access: SessionAccess,
     ) -> Result<(), SessionError>;
 }
@@ -138,7 +138,7 @@ impl SessionCoordinator {
         mut request: AppendRequest,
         finish: bool,
     ) -> Result<AppendReceipt, SessionError> {
-        policy.authorize(&principal, &request.session_id, SessionAccess::Erase)?;
+        policy.authorize(&principal, &request.stream_id, SessionAccess::Erase)?;
         if request.events.iter().any(|event| {
             !matches!(&event.body.data, EventData::PayloadErasureRequested { .. })
                 || event.actor
@@ -166,7 +166,7 @@ impl SessionCoordinator {
         }
         let owner = Arc::clone(self);
         self.blocking(move || {
-            let lock = owner.lock_for(&request.session_id);
+            let lock = owner.lock_for(&request.stream_id);
             let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let (scopes, commitment) = owner.store.erasure_scope(&targets)?;
             if scopes.is_empty() {
@@ -174,15 +174,15 @@ impl SessionCoordinator {
                     "erasure target has no authorized event reference".into(),
                 ));
             }
-            policy.authorize(&principal, &request.session_id, SessionAccess::Erase)?;
+            policy.authorize(&principal, &request.stream_id, SessionAccess::Erase)?;
             for stream in scopes {
                 policy.authorize(&principal, &stream, SessionAccess::Erase)?;
             }
             request.erasure_reference_commitment = Some(commitment);
             // Backend rechecks the graph while holding the publication lock.
-            let stream = request.session_id.clone();
+            let stream = request.stream_id;
             let receipt = owner.store.append_batch(request)?;
-            let _ = owner.wakeups.send(stream.clone());
+            let _ = owner.wakeups.send(stream);
             if finish {
                 // This worker owns both durable phases even if its async
                 // caller stops waiting after the intent commits.
@@ -203,21 +203,16 @@ impl SessionQuery {
     /// page; concurrent appends cannot move this projection's frontier.
     pub async fn project_history(
         &self,
-        stream: SessionId,
+        stream: SessionStreamId,
     ) -> Result<zeroclaw_api::session_events::projection::HistoryProjection, SessionError> {
         let mut projection =
-            zeroclaw_api::session_events::projection::HistoryProjection::empty(stream.clone());
+            zeroclaw_api::session_events::projection::HistoryProjection::empty(stream);
         let mut through = None;
         loop {
             let page = self
-                .read_page(
-                    stream.clone(),
-                    projection.source_cursor.clone(),
-                    through.clone(),
-                    256,
-                )
+                .read_page(stream, projection.source_cursor, through, 256)
                 .await?;
-            through = Some(page.through.clone());
+            through = Some(page.through);
             projection.apply_page(&page)?;
             for event in &page.events {
                 if let EventData::ChildInvocationCompleted {
@@ -226,7 +221,7 @@ impl SessionQuery {
                 } = &event.body.data
                 {
                     let owner = self.coordinator.clone();
-                    let terminal = child_terminal_cursor.clone();
+                    let terminal = *child_terminal_cursor;
                     let status = self
                         .coordinator
                         .blocking(move || {
@@ -234,9 +229,9 @@ impl SessionQuery {
                                 TurnCompletion, projection::InvocationStatus,
                             };
                             let page = owner.store.read_page(
-                                &terminal.session_id,
+                                &terminal.stream_id,
                                 &EventCursor {
-                                    session_id: terminal.session_id.clone(),
+                                    stream_id: terminal.stream_id,
                                     sequence: terminal.sequence - 1,
                                 },
                                 Some(&terminal),
@@ -295,7 +290,7 @@ impl SessionQuery {
     /// returned independently; transports must not infer files from markers.
     pub async fn messages(
         &self,
-        stream: SessionId,
+        stream: SessionStreamId,
     ) -> Result<Vec<HistoricalMessage>, SessionError> {
         Ok(self
             .message_window(stream, None, None, None)
@@ -305,7 +300,7 @@ impl SessionQuery {
 
     pub async fn search_messages(
         &self,
-        stream: SessionId,
+        stream: SessionStreamId,
         keyword: &str,
         limit: usize,
     ) -> Result<Vec<HistoricalMessage>, SessionError> {
@@ -316,7 +311,7 @@ impl SessionQuery {
         }
         // Resolve the canonical visible messages with current authorization and
         // erasure before building the index; never filter global hits afterward.
-        let messages = self.messages(stream.clone()).await?;
+        let messages = self.messages(stream).await?;
         let search = self.coordinator.search.clone().ok_or_else(|| {
             SessionError::InvalidAdmission("session search capability is unavailable".into())
         })?;
@@ -362,7 +357,7 @@ impl SessionQuery {
     /// erasure afresh. Only page-selected native content leaves are loaded.
     pub async fn message_page(
         &self,
-        stream: SessionId,
+        stream: SessionStreamId,
         cursor: Option<MessageCursor>,
         limit: usize,
     ) -> Result<HistoricalMessagePage, SessionError> {
@@ -372,7 +367,7 @@ impl SessionQuery {
             ));
         }
         if cursor.as_ref().is_some_and(|cursor| {
-            cursor.through.session_id != stream || cursor.branch != self.branch
+            cursor.through.stream_id != stream || cursor.branch != self.branch
         }) {
             return Err(SessionError::InvalidAdmission(
                 "message cursor belongs to another stream".into(),
@@ -386,7 +381,7 @@ impl SessionQuery {
     }
     async fn message_window(
         &self,
-        stream: SessionId,
+        stream: SessionStreamId,
         frozen: Option<EventCursor>,
         before: Option<usize>,
         limit: Option<usize>,
@@ -403,23 +398,21 @@ impl SessionQuery {
 
     async fn message_window_inner(
         &self,
-        stream: SessionId,
+        stream: SessionStreamId,
         frozen: Option<EventCursor>,
         before: Option<usize>,
         limit: Option<usize>,
-        visited: &mut std::collections::HashSet<SessionId>,
+        visited: &mut std::collections::HashSet<SessionStreamId>,
     ) -> Result<HistoricalMessagePage, SessionError> {
-        if !visited.insert(stream.clone()) {
+        if !visited.insert(stream) {
             return Err(SessionError::InvalidAdmission("copy source cycle".into()));
         }
         let mut history = Vec::new();
-        let mut after = EventCursor::beginning(stream.clone());
+        let mut after = EventCursor::beginning(stream);
         let mut through = frozen;
         loop {
-            let page = self
-                .read_page(stream.clone(), after.clone(), through.clone(), 256)
-                .await?;
-            through = Some(page.through.clone());
+            let page = self.read_page(stream, after, through, 256).await?;
+            through = Some(page.through);
             if let Some(last) = page.events.last() {
                 after.sequence = last.sequence;
             }
@@ -473,9 +466,9 @@ impl SessionQuery {
             };
             let value: serde_json::Value = serde_json::from_slice(&record.body)
                 .map_err(|error| ReadError::Corrupt(error.to_string()))?;
-            let source = SessionId::parse(
+            let source = SessionStreamId::from_key(
                 value
-                    .get("copy_source_session_id")
+                    .get("copy_source_stream_id")
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| ReadError::Corrupt("copy source session id missing".into()))?
                     .to_owned(),
@@ -492,7 +485,7 @@ impl SessionQuery {
                 .transpose()
                 .map_err(|error| ReadError::Corrupt(error.to_string()))?;
             let source_cursor = EventCursor {
-                session_id: source.clone(),
+                stream_id: source,
                 sequence,
             };
             let mut source_query = self.clone();
@@ -523,7 +516,7 @@ impl SessionQuery {
                 {
                     let PayloadRead::Present(record) = self
                         .read_payload(
-                            stream.clone(),
+                            stream,
                             PayloadSelector {
                                 event_sequence: event.sequence,
                                 reference_path: vec![0],
@@ -693,8 +686,7 @@ impl SessionQuery {
             event_sequence: event.sequence,
             reference_path: vec![index],
         };
-        let PayloadRead::Present(record) =
-            self.read_payload(stream.clone(), selector.clone()).await?
+        let PayloadRead::Present(record) = self.read_payload(*stream, selector.clone()).await?
         else {
             return Ok(None);
         };
@@ -719,8 +711,7 @@ impl SessionQuery {
             .position(|child| child == &metadata)
             .ok_or_else(|| ReadError::Corrupt("file metadata reference missing".into()))?;
         selector.reference_path.push(index);
-        let PayloadRead::Present(record) = self.read_payload(stream.clone(), selector).await?
-        else {
+        let PayloadRead::Present(record) = self.read_payload(*stream, selector).await? else {
             return Ok(None);
         };
         let metadata: serde_json::Value = serde_json::from_slice(&record.body)
@@ -739,7 +730,7 @@ impl SessionQuery {
     /// context, reasoning continuation or opaque tool extensions to a viewer.
     async fn seed_messages_at(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         event: &SessionEvent,
     ) -> Result<Vec<HistoricalMessage>, SessionError> {
         self.policy
@@ -866,14 +857,14 @@ impl SessionQuery {
 
     async fn message_at(
         &self,
-        stream: &SessionId,
+        stream: &SessionStreamId,
         sequence: u64,
         path: Vec<usize>,
         role: &str,
     ) -> Result<HistoricalMessage, SessionError> {
         let PayloadRead::Present(record) = self
             .read_payload(
-                stream.clone(),
+                *stream,
                 PayloadSelector {
                     event_sequence: sequence,
                     reference_path: path.clone(),
@@ -905,7 +896,7 @@ impl SessionQuery {
                     reference += 1;
                     let content = self
                         .read_payload(
-                            stream.clone(),
+                            *stream,
                             PayloadSelector {
                                 event_sequence: sequence,
                                 reference_path: leaf,
@@ -972,7 +963,7 @@ impl SessionQuery {
     }
     pub async fn latest_event(
         &self,
-        stream: SessionId,
+        stream: SessionStreamId,
         branch: BranchId,
         turn: Option<TurnId>,
         kind: EventKind,
@@ -980,7 +971,7 @@ impl SessionQuery {
         self.policy
             .authorize_actor(&self.actor, &stream, SessionAccess::Read)?;
         let store = Arc::clone(&self.coordinator.store);
-        let scope = stream.clone();
+        let scope = stream;
         let event = self
             .coordinator
             .blocking(move || Ok(store.read_latest_event(&scope, &branch, turn.as_ref(), &kind)?))
@@ -991,7 +982,7 @@ impl SessionQuery {
     }
     pub async fn read_page(
         &self,
-        stream: SessionId,
+        stream: SessionStreamId,
         after: EventCursor,
         through: Option<EventCursor>,
         max_events: usize,
@@ -999,7 +990,7 @@ impl SessionQuery {
         self.policy
             .authorize_actor(&self.actor, &stream, SessionAccess::Read)?;
         let store = Arc::clone(&self.coordinator.store);
-        let scope = stream.clone();
+        let scope = stream;
         let page = self
             .coordinator
             .blocking(move || Ok(store.read_page(&scope, &after, through.as_ref(), max_events)?))
@@ -1011,7 +1002,7 @@ impl SessionQuery {
 
     pub async fn read_payload(
         &self,
-        stream: SessionId,
+        stream: SessionStreamId,
         selector: PayloadSelector,
     ) -> Result<PayloadRead, SessionError> {
         if selector.event_sequence == 0
@@ -1023,18 +1014,18 @@ impl SessionQuery {
         self.policy
             .authorize_actor(&self.actor, &stream, SessionAccess::Read)?;
         let store = Arc::clone(&self.coordinator.store);
-        let scope = stream.clone();
+        let scope = stream;
         let policy = self.policy.clone();
         let actor = self.actor.clone();
         let result = self
             .coordinator
             .blocking(move || {
                 let cursor = EventCursor {
-                    session_id: scope.clone(),
+                    stream_id: scope,
                     sequence: selector.event_sequence,
                 };
                 let after = EventCursor {
-                    session_id: scope.clone(),
+                    stream_id: scope,
                     sequence: selector.event_sequence - 1,
                 };
                 let page = store.read_page(&scope, &after, Some(&cursor), 1)?;
@@ -1178,18 +1169,13 @@ pub struct SessionSubscription {
     query: SessionQuery,
     cursor: EventCursor,
     offered_through: Option<EventCursor>,
-    wakeups: broadcast::Receiver<SessionId>,
+    wakeups: broadcast::Receiver<SessionStreamId>,
 }
 
 impl SessionSubscription {
     pub async fn validate_cursor(&self) -> Result<(), SessionError> {
         self.query
-            .read_page(
-                self.cursor.session_id.clone(),
-                self.cursor.clone(),
-                Some(self.cursor.clone()),
-                1,
-            )
+            .read_page(self.cursor.stream_id, self.cursor, Some(self.cursor), 1)
             .await?;
         Ok(())
     }
@@ -1198,14 +1184,14 @@ impl SessionSubscription {
     pub fn authorize_current(&self) -> Result<(), SessionError> {
         self.query.policy.authorize_actor(
             &self.query.actor,
-            &self.cursor.session_id,
+            &self.cursor.stream_id,
             SessionAccess::Read,
         )
     }
     /// Advance only after the caller has accepted a page. Cancellation of a
     /// wait never loses history or implicitly acknowledges delivery.
     pub fn acknowledge(&mut self, cursor: EventCursor) -> Result<(), SessionError> {
-        if cursor.session_id != self.cursor.session_id
+        if cursor.stream_id != self.cursor.stream_id
             || cursor.sequence < self.cursor.sequence
             || cursor.sequence
                 > self
@@ -1225,17 +1211,12 @@ impl SessionSubscription {
         loop {
             let page = match self
                 .query
-                .read_page(
-                    self.cursor.session_id.clone(),
-                    self.cursor.clone(),
-                    None,
-                    max_events,
-                )
+                .read_page(self.cursor.stream_id, self.cursor, None, max_events)
                 .await
             {
                 Err(SessionError::Read(ReadError::Gap(reason))) => {
                     return Ok(SubscriptionUpdate::ResyncRequired {
-                        resume_after: self.cursor.clone(),
+                        resume_after: self.cursor,
                         reason,
                     });
                 }
@@ -1243,14 +1224,14 @@ impl SessionSubscription {
             };
             if !page.events.is_empty() {
                 self.offered_through = page.events.last().map(|event| EventCursor {
-                    session_id: page.session_id.clone(),
+                    stream_id: page.stream_id,
                     sequence: event.sequence,
                 });
                 return Ok(SubscriptionUpdate::Page(page));
             }
             tokio::select! {
                 message = self.wakeups.recv() => match message {
-                    Err(broadcast::error::RecvError::Lagged(_)) => return Ok(SubscriptionUpdate::Lagged {resume_after:self.cursor.clone()}),
+                    Err(broadcast::error::RecvError::Lagged(_)) => return Ok(SubscriptionUpdate::Lagged {resume_after:self.cursor}),
                     Err(broadcast::error::RecvError::Closed) => return Err(SessionError::StoreUnhealthy("subscription writer closed".into())),
                     Ok(_) => {}
                 },
