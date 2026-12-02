@@ -1710,56 +1710,48 @@ enum HeldToolBatchControl {
 
 // `pause now` during a held parent call whose returned batch is refused stays
 // a resumable operator pause, and an explicit resume continues the same Goal.
-#[tokio::test]
-async fn matrix_goal_pause_now_keeps_resumable_pause_after_refused_tool_batch() {
-    if matrix_goal_ingress_delegated_to_fresh_process(stringify!(
-        matrix_goal_pause_now_keeps_resumable_pause_after_refused_tool_batch
-    ))
-    .await
-    {
-        return;
-    }
-    assert_matrix_held_tool_batch(HeldToolBatchControl::PauseNow).await;
+#[test]
+fn matrix_goal_pause_now_keeps_resumable_pause_after_refused_tool_batch() {
+    run_matrix_held_tool_batch_test(
+        stringify!(matrix_goal_pause_now_keeps_resumable_pause_after_refused_tool_batch),
+        HeldToolBatchControl::PauseNow,
+    );
 }
 
 // Matrix `/stop` is the Goal-aware immediate pause and keeps the same outcome.
-#[tokio::test]
-async fn matrix_goal_stop_keeps_resumable_pause_after_refused_tool_batch() {
-    if matrix_goal_ingress_delegated_to_fresh_process(stringify!(
-        matrix_goal_stop_keeps_resumable_pause_after_refused_tool_batch
-    ))
-    .await
-    {
-        return;
-    }
-    assert_matrix_held_tool_batch(HeldToolBatchControl::Stop).await;
+#[test]
+fn matrix_goal_stop_keeps_resumable_pause_after_refused_tool_batch() {
+    run_matrix_held_tool_batch_test(
+        stringify!(matrix_goal_stop_keeps_resumable_pause_after_refused_tool_batch),
+        HeldToolBatchControl::Stop,
+    );
 }
 
 // A daemon-restart pause that meets the refused batch stays `daemon_restarted`.
-#[tokio::test]
-async fn matrix_goal_restart_keeps_resumable_pause_after_refused_tool_batch() {
-    if matrix_goal_ingress_delegated_to_fresh_process(stringify!(
-        matrix_goal_restart_keeps_resumable_pause_after_refused_tool_batch
-    ))
-    .await
-    {
-        return;
-    }
-    assert_matrix_held_tool_batch(HeldToolBatchControl::Restart).await;
+#[test]
+fn matrix_goal_restart_keeps_resumable_pause_after_refused_tool_batch() {
+    run_matrix_held_tool_batch_test(
+        stringify!(matrix_goal_restart_keeps_resumable_pause_after_refused_tool_batch),
+        HeldToolBatchControl::Restart,
+    );
 }
 
 // Positive control: without a fence, the same returned batch is admitted and
 // its permitted tool runs once before the next model call is admitted.
-#[tokio::test]
-async fn matrix_goal_running_goal_executes_permitted_native_tool_batch() {
-    if matrix_goal_ingress_delegated_to_fresh_process(stringify!(
-        matrix_goal_running_goal_executes_permitted_native_tool_batch
-    ))
-    .await
-    {
-        return;
-    }
-    assert_matrix_held_tool_batch(HeldToolBatchControl::Unfenced).await;
+#[test]
+fn matrix_goal_running_goal_executes_permitted_native_tool_batch() {
+    run_matrix_held_tool_batch_test(
+        stringify!(matrix_goal_running_goal_executes_permitted_native_tool_batch),
+        HeldToolBatchControl::Unfenced,
+    );
+}
+
+fn run_matrix_held_tool_batch_test(name: &'static str, control: HeldToolBatchControl) {
+    run_channel_dispatch_test(move || async move {
+        if !matrix_goal_ingress_delegated_to_fresh_process(name).await {
+            assert_matrix_held_tool_batch(control).await;
+        }
+    });
 }
 
 async fn assert_matrix_held_tool_batch(control: HeldToolBatchControl) {
