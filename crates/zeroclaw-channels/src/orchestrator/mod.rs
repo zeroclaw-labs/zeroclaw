@@ -10824,7 +10824,8 @@ async fn process_channel_message_body(
         let safeguard = take_last_safeguard_fallback();
         (llm_result, fb, safeguard)
     }));
-    let (llm_result, fallback_info, safeguard_notice) = scope_safeguard_fallback(scoped_turn).await;
+    let (mut llm_result, fallback_info, safeguard_notice) =
+        scope_safeguard_fallback(scoped_turn).await;
 
     if matches!(llm_result, LlmExecutionResult::Completed(Ok(_)))
         && let Some(tx) = delta_tx.as_ref()
@@ -10839,7 +10840,7 @@ async fn process_channel_message_body(
     // Attribute the closing event to the final route and attach aggregate
     // usage. Explicit completion records the normal duration; the guard's
     // `Drop` path supplies the same matched end on panic or early unwind.
-    let history_resync_failed = resync_history_after_trim_or_evict_cache(
+    let mut history_resync_failed = resync_history_after_trim_or_evict_cache(
         ctx.as_ref(),
         &history_key,
         channel_history_before_turn_delta(
@@ -10914,13 +10915,9 @@ async fn process_channel_message_body(
         typing.pause().await;
     }
 
-    let reaction_done_emoji = match &llm_result {
-        LlmExecutionResult::Completed(Ok(_)) => "\u{2705}", // ✅
-        _ => "\u{26A0}\u{FE0F}",                            // ⚠️
-    };
-
     // Commit the runtime-owned delta before outbound hooks or any terminal path.
     // The final successful reply is saved separately after its delivery policy.
+    let mut checkpoint_failed = false;
     if !history_resync_failed && ctx.agent_cfg.resolved.keep_tool_context_turns > 0 {
         let messages = if matches!(&llm_result, LlmExecutionResult::Completed(Ok(_))) {
             canonical_channel_tool_messages(&completed_turn_messages)
@@ -10931,10 +10928,29 @@ async fn process_channel_message_body(
                 .cloned()
                 .collect()
         };
-        for message in messages {
-            append_sender_turn(ctx.as_ref(), &history_key, message);
+        if let Err(error) = append_bound_exchange(ctx.as_ref(), &history_key, &messages) {
+            // A partial durable checkpoint must not be followed by a success
+            // reply or a terminal marker that implies all results were saved.
+            // The exchange writer reconciles the cache under the sender lock.
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({"error": format!("{error:#}")})),
+                "channel_transcript_checkpoint_incomplete"
+            );
+            history_resync_failed = true;
+            checkpoint_failed = true;
+            llm_result = LlmExecutionResult::Completed(Err(
+                error.context("channel transcript checkpoint incomplete")
+            ));
         }
     }
+
+    let reaction_done_emoji = match &llm_result {
+        LlmExecutionResult::Completed(Ok(_)) => "\u{2705}", // ✅
+        _ => "\u{26A0}\u{FE0F}",                            // ⚠️
+    };
 
     match llm_result {
         LlmExecutionResult::Cancelled => {
@@ -11425,8 +11441,9 @@ async fn process_channel_message_body(
             }
         }
         LlmExecutionResult::Completed(Err(e)) => {
-            if zeroclaw_runtime::agent::loop_::is_tool_loop_cancelled(&e)
-                || cancellation_token.is_cancelled()
+            if !checkpoint_failed
+                && (zeroclaw_runtime::agent::loop_::is_tool_loop_cancelled(&e)
+                    || cancellation_token.is_cancelled())
             {
                 ::zeroclaw_log::record!(
                     INFO,
@@ -11591,7 +11608,13 @@ async fn process_channel_message_body(
                     );
                 }
                 if let Some(channel) = target_channel.as_ref() {
-                    let user_msg = channel_user_error_message(&e, &safe_error);
+                    let user_msg = if checkpoint_failed {
+                        zeroclaw_runtime::i18n::get_required_cli_string(
+                            "channel-runtime-checkpoint-incomplete",
+                        )
+                    } else {
+                        channel_user_error_message(&e, &safe_error)
+                    };
                     // Cancel any in-progress draft (don't finalize it with the
                     // error text, which would trigger TTS on the error message)
                     // then deliver the error as a plain suppressed send.
@@ -60052,6 +60075,153 @@ Done."#;
     #[tokio::test(start_paused = true)]
     async fn channel_recovery_resumes_native_results_after_deadline() {
         assert_channel_recovery_resume(true, false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn channel_recovery_checkpoint_failure_keeps_cache_and_reload_consistent() {
+        use zeroclaw_infra::session_backend::SessionBackend;
+
+        struct FailOneResult {
+            sqlite: SqliteSessionBackend,
+            failed: AtomicBool,
+            later_appends: AtomicUsize,
+        }
+        impl SessionBackend for FailOneResult {
+            fn load(&self, key: &str) -> Vec<ChatMessage> {
+                self.sqlite.load(key)
+            }
+            fn try_load(&self, key: &str) -> std::io::Result<Vec<ChatMessage>> {
+                self.sqlite.try_load(key)
+            }
+            fn append(&self, key: &str, message: &ChatMessage) -> std::io::Result<()> {
+                if (message.role == "tool" || message.content.starts_with("[Tool results]"))
+                    && !self.failed.swap(true, Ordering::SeqCst)
+                {
+                    return Err(std::io::Error::other(
+                        "synthetic transient result write failure",
+                    ));
+                }
+                if self.failed.load(Ordering::SeqCst) {
+                    self.later_appends.fetch_add(1, Ordering::SeqCst);
+                }
+                self.sqlite.append(key, message)
+            }
+            fn remove_last(&self, key: &str) -> std::io::Result<bool> {
+                self.sqlite.remove_last(key)
+            }
+            fn list_sessions(&self) -> Vec<String> {
+                self.sqlite.list_sessions()
+            }
+            fn rewrite_messages(&self, key: &str, messages: &[ChatMessage]) -> std::io::Result<()> {
+                self.sqlite.rewrite_messages(key, messages)
+            }
+            fn get_session_trim_breadcrumb(&self, key: &str) -> std::io::Result<Option<bool>> {
+                self.sqlite.get_session_trim_breadcrumb(key)
+            }
+            fn set_session_trim_breadcrumb(&self, key: &str, value: bool) -> std::io::Result<()> {
+                self.sqlite.set_session_trim_breadcrumb(key, value)
+            }
+        }
+
+        for native in [true, false] {
+            for summarize in [true, false] {
+                let tmp = tempfile::tempdir().unwrap();
+                let backend = Arc::new(FailOneResult {
+                    sqlite: SqliteSessionBackend::new(tmp.path()).unwrap(),
+                    failed: AtomicBool::new(false),
+                    later_appends: AtomicUsize::new(0),
+                });
+                let channel = Arc::new(RecordingChannel::default());
+                let executions = Arc::new(AtomicUsize::new(0));
+                let provider = Arc::new(RecoveryResumeProvider {
+                    summarize,
+                    native,
+                    calls: AtomicUsize::new(0),
+                    resumed: Mutex::new(Vec::new()),
+                });
+                let mut ctx = test_runtime_ctx_with_observer_and_tools(
+                    channel.clone(),
+                    provider,
+                    Default::default(),
+                    Default::default(),
+                    "test-provider",
+                    None,
+                    Arc::new(NoopObserver),
+                    vec![Box::new(RecoveryCountingTool(executions.clone()))],
+                );
+                {
+                    let c = Arc::get_mut(&mut ctx).unwrap();
+                    c.message_timeout_secs = 1;
+                    if summarize {
+                        c.max_tool_iterations = 1;
+                    }
+                    c.pacing.message_timeout_scale_max = Some(1);
+                    c.workspace_dir = Arc::new(tmp.path().to_path_buf());
+                    c.session_store = Some(backend.clone());
+                }
+                let message = ChannelMessage {
+                    id: "checkpoint-failure".into(),
+                    sender: "operator".into(),
+                    reply_target: "operator".into(),
+                    content: "Perform the synthetic operation.".into(),
+                    channel: channel.name().into(),
+                    ..Default::default()
+                };
+                let key = runtime_conversation_history_key(ctx.as_ref(), &message);
+                process_channel_message(ctx.clone(), message, CancellationToken::new()).await;
+
+                assert_eq!(executions.load(Ordering::SeqCst), 1);
+                assert!(backend.failed.load(Ordering::SeqCst));
+                assert_eq!(
+                    backend.later_appends.load(Ordering::SeqCst),
+                    0,
+                    "closeout must stop writing after the checkpoint fails"
+                );
+                let durable = backend.try_load(&key).unwrap();
+                let cached = ctx
+                    .conversation_histories
+                    .lock()
+                    .unwrap()
+                    .peek(&key)
+                    .cloned()
+                    .unwrap();
+                assert_eq!(
+                    serde_json::to_value(&cached).unwrap(),
+                    serde_json::to_value(&durable).unwrap()
+                );
+                assert!(durable.iter().all(|m| !m.content.contains("65000")
+                    && !m.content.contains("do not repeat completed changes")));
+                let sent = channel.sent_messages.lock().await;
+                let notice = channel_runtime_cli_string("channel-runtime-checkpoint-incomplete");
+                assert!(
+                    sent.iter().any(|m| m.contains(&notice)),
+                    "native={native} summarize={summarize}: {sent:?}; expected {notice:?}"
+                );
+                assert!(
+                    !sent
+                        .iter()
+                        .any(|m| m.contains("Summary of the completed operation."))
+                );
+                drop(sent);
+
+                // A new backend sees exactly the same accepted rows. The injected
+                // failure is transient: later writes would succeed, so an absent
+                // closeout marker cannot be explained by a permanently broken DB.
+                let reopened = SqliteSessionBackend::new(tmp.path()).unwrap();
+                assert_eq!(
+                    serde_json::to_value(reopened.try_load(&key).unwrap()).unwrap(),
+                    serde_json::to_value(&cached).unwrap()
+                );
+                backend
+                    .append(
+                        &key,
+                        &ChatMessage::assistant("Operator verified the incomplete operation."),
+                    )
+                    .unwrap();
+                assert_eq!(backend.later_appends.load(Ordering::SeqCst), 1);
+                assert_eq!(reopened.try_load(&key).unwrap().len(), cached.len() + 1);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
