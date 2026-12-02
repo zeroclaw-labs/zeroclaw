@@ -1260,7 +1260,7 @@ pub struct ModelProviderConfig {
 // - Family with computed-endpoint template: see `AzureModelProviderConfig`
 // - Multi-region family with a required `endpoint` field: see `MoonshotModelProviderConfig`
 //
-// The `ModelProviders` container in `crates/zeroclaw-config/src/model_providers.rs`
+// The `ModelProviders` container in `crates/zeroclaw-config/src/providers.rs`
 // holds a typed slot per family; the runtime impls in zeroclaw-providers
 // consume the typed configs directly.
 
@@ -2782,6 +2782,64 @@ pub struct CheaperInferenceModelProviderConfig {
     pub base: ModelProviderConfig,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Bf16Endpoint {
+    #[default]
+    Default,
+}
+
+impl Bf16Endpoint {
+    /// Canonical bf16.ai endpoint. Single source of truth:
+    /// `CompatFamilySpec::DEFAULT_URL` for `Bf16ModelProviderConfig`
+    /// references this const so the schema and factory surfaces never drift.
+    pub const DEFAULT_URI: &'static str = "https://api.bf16.ai/v1";
+}
+
+impl ModelEndpoint for Bf16Endpoint {
+    fn uri(&self) -> &'static str {
+        match self {
+            Self::Default => Self::DEFAULT_URI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
+#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
+#[prefix = "providers.models.bf16"]
+pub struct Bf16ModelProviderConfig {
+    #[nested]
+    #[serde(flatten)]
+    pub base: ModelProviderConfig,
+}
+
+#[cfg(test)]
+mod bf16_tests {
+    use super::*;
+
+    #[test]
+    fn bf16_endpoint_uri() {
+        assert_eq!(Bf16Endpoint::Default.uri(), "https://api.bf16.ai/v1");
+    }
+
+    #[test]
+    fn bf16_config_deserializes_with_defaults() {
+        let cfg: Bf16ModelProviderConfig = toml::from_str(
+            r#"
+            model = "deepseek/deepseek-v4.1-flash-uncensored"
+            api_key = "sk-bf16-v1-test"
+            "#,
+        )
+        .expect("bf16 config should deserialize");
+        assert_eq!(
+            cfg.base.model.as_deref(),
+            Some("deepseek/deepseek-v4.1-flash-uncensored")
+        );
+        assert_eq!(cfg.base.api_key.as_deref(), Some("sk-bf16-v1-test"));
+    }
+}
+
 #[cfg(test)]
 mod cheaperinference_tests {
     use super::*;
@@ -4032,6 +4090,7 @@ impl_default_family_endpoint! {
     CloudflareModelProviderConfig,
     AtlasCloudModelProviderConfig,
     CheaperInferenceModelProviderConfig,
+    Bf16ModelProviderConfig,
     OvhModelProviderConfig,
     CopilotModelProviderConfig,
     DoubaoModelProviderConfig,
@@ -8601,7 +8660,7 @@ pub struct GatewayClientAuthConfig {
     #[serde(default)]
     pub pinned_certs: Vec<String>,
     /// Optional path to a revoked-fingerprint list (one SHA-256 hex per line). A
-    /// client cert whose fingerprint is listed is refused at the handshake (A5);
+    /// client cert whose fingerprint is listed is refused at the handshake;
     /// the file is re-read when it changes. Empty disables the check.
     #[serde(default)]
     pub crl_path: String,
@@ -8646,7 +8705,7 @@ pub struct WssClientAuthConfig {
     #[serde(default)]
     pub pinned_certs: Vec<String>,
     /// Optional path to a revoked-fingerprint list (one SHA-256 hex per line). A
-    /// client cert whose fingerprint is listed is refused at the handshake (A5);
+    /// client cert whose fingerprint is listed is refused at the handshake;
     /// the file is re-read when it changes. Empty (default) makes the daemon use
     /// its ledger-materialized list at `<data_dir>/tls/revoked`.
     #[serde(default)]
@@ -9698,7 +9757,7 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), or "firecrawl" (requires API key)
+    /// Search provider: "duckduckgo" (free), "brave" (requires API key), "tavily" (requires API key), "searxng" (self-hosted), "jina" (requires API key), "bocha" (requires API key), "anysearch" (optional API key; anonymous requests use a lower quota), "serply" (Google web results, requires API key), "parallel" (keyless, rate-limited Unified MCP), "keenable" (works without a key; a key only lifts rate limits, <https://keenable.ai>), or "firecrawl" (requires API key)
     #[serde(default = "default_web_search_provider")]
     pub search_provider: String,
     /// Brave Search API key (required if search_provider is "brave")
@@ -45579,7 +45638,7 @@ high_entropy_tokens = false
 
     // The two `validate_*_transcription_default_provider` tests were removed
     // alongside the deleted `TranscriptionConfig.default_transcription_provider`
-    // field in. there is no global default-provider concept; the equivalent
+    // field. There is no global default-provider concept; the equivalent
     // dangling-reference enforcement now lives on the per-agent
     // `agent.transcription_provider` field (see
     // `Config::validate()` checks for `tts_provider` / `transcription_provider`).
@@ -52542,7 +52601,7 @@ allowed_users = []
     ///
     /// Mirrors the production boundary of
     /// `local_whisper_config_init_preserves_transcription_section`
-    /// (crates/zeroclaw-channels/src/transcription.rs) but drives a bare
+    /// (crates/zeroclaw-providers/src/transcription.rs) but drives a bare
     /// full init instead of an exact-prefix one.
     #[test]
     async fn config_init_full_produces_strict_roundtrippable_config() {
