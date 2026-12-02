@@ -326,7 +326,9 @@ impl ActivatedToolSet {
     }
 
     pub fn tool_specs(&self) -> Vec<ToolSpec> {
-        self.tools.values().map(|t| t.spec()).collect()
+        let mut entries: Vec<_> = self.tools.iter().collect();
+        entries.sort_by_key(|(name, _)| *name);
+        entries.into_iter().map(|(_, t)| t.spec()).collect()
     }
 
     /// Snapshot of the activated tool objects in lexicographic name order —

@@ -23,6 +23,7 @@ zeroclaw-runtime.workspace = true
 zeroclaw-tool-call-parser.workspace = true
 zeroclaw-tools = { workspace = true, optional = true }
 anyhow = "1.0"
+cap-std = "4"
 lru = "0.18.2"
 rumqttc = { package = "rumqttc-v4-next", version = "0.34", optional = true }
 notify = { version = "6", optional = true }
@@ -196,7 +197,6 @@ channels-full = [
   "channel-discord",
   "channel-git",
   "channel-imessage",
-  "channel-irc",
   "channel-xmpp",
   "channel-lark",
   "channel-line",
@@ -211,7 +211,6 @@ channels-full = [
   "channel-reddit",
   "channel-signal",
   "channel-slack",
-  "channel-twitch",
   "channel-twitter",
   "channel-voice-call",
   "channel-wecom",
@@ -279,8 +278,6 @@ channel-xmpp = [
   "dep:cbc",
   "dep:thiserror",
 ]
-channel-irc = ["tls-client"]
-channel-twitch = ["channel-irc"]
 channel-imessage = ["dep:rusqlite"]
 channel-dingtalk = ["ws-transport"]
 channel-qq = ["ws-transport"]
