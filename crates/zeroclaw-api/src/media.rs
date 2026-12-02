@@ -36,6 +36,25 @@ pub enum MediaKind {
     Unknown,
 }
 
+/// The explicit attachment reference carried by a structured message or
+/// history projection. Provider and channel adapters may render this as a
+/// path, URL, or native media part at their boundary; the core never parses
+/// the reference back out of message text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentReference {
+    pub target: String,
+    pub kind: AttachmentKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentKind {
+    Image,
+    Audio,
+    Video,
+    Document,
+}
+
 /// The disposition a receiving channel chose when it rendered an attachment's
 /// marker into the message text.
 ///
