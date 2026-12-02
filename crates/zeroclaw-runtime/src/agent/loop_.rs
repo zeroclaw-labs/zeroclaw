@@ -2614,7 +2614,7 @@ async fn run_inner(
                 let tool_calls = crate::skills::creator::extract_tool_calls_from_history(&history);
                 if tool_calls.len() >= 2 {
                     let creator = crate::skills::creator::SkillCreator::new(
-                        config.data_dir.clone(),
+                        config.agent_workspace_dir(agent_alias),
                         config.skills.skill_creation.clone(),
                     );
                     // Opt-in reflection synthesizes a `SKILL.md` from a bounded
@@ -26241,7 +26241,7 @@ mod capability_entry_point_tests {
     /// Runs one CLI turn that makes two supplied tool calls with skill creation
     /// and skill review both enabled; `native` selects the native recipe and
     /// `native_calls` native tool calls instead of XML ones. Returns (provider
-    /// chats, tool executions, skill files under the creator's directory).
+    /// chats, tool executions, generated skills visible to the selected agent).
     async fn run_skill_hook_turn(native: bool, native_calls: bool) -> (usize, usize, usize) {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut config = Config {
@@ -26283,10 +26283,13 @@ mod capability_entry_point_tests {
             AliasedAgentConfig {
                 model_provider: "openai.fast".into(),
                 risk_profile: "skill-hooks".into(),
+                workspace: zeroclaw_config::multi_agent::AgentWorkspaceConfig {
+                    path: Some(tmp.path().join("custom-workspace")),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
         );
-        let skills_dir = config.data_dir.join("skills");
         let chats = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut capabilities = recording_capabilities(
@@ -26302,7 +26305,7 @@ mod capability_entry_point_tests {
         let reply = tokio::time::timeout(
             std::time::Duration::from_secs(30),
             super::run_with_capabilities(
-                config,
+                config.clone(),
                 capabilities,
                 None,
                 "skill-agent",
@@ -26322,10 +26325,14 @@ mod capability_entry_point_tests {
         .expect("bounded skill hook turn")
         .expect("the supplied provider serves the turn");
         assert_eq!(reply, SKILL_HOOK_REPLY);
+        assert_eq!(skill_files(&config.data_dir.join("skills")), 0);
         (
             chats.load(std::sync::atomic::Ordering::SeqCst),
             executions.load(std::sync::atomic::Ordering::SeqCst),
-            skill_files(&skills_dir),
+            crate::skills::load_skills_for_agent_from_config(&config, "skill-agent")
+                .iter()
+                .filter(|skill| skill.name == "probe-the-supplied-tool-twice")
+                .count(),
         )
     }
 
@@ -26345,16 +26352,15 @@ mod capability_entry_point_tests {
         }
     }
 
-    /// The same turns with the native recipe still run both hooks, so the
-    /// supplied-only control above is not passing vacuously. Skill creation
-    /// reads XML calls from the history; skill review counts native tool
-    /// messages, so each hook is shown with the call style it reads.
+    /// Both call formats create a workspace skill with the native recipe.
+    /// The native tool messages also trigger the post-turn review.
     #[tokio::test]
     async fn run_native_compat_turn_keeps_post_turn_skill_creation_and_review() {
         let (_, executions, skills) = run_skill_hook_turn(true, false).await;
         assert_eq!(executions, 2, "the XML turn made both supplied tool calls");
         assert_eq!(skills, 1, "skill creation wrote one skill");
-        let (chats, executions, _) = run_skill_hook_turn(true, true).await;
+        let (chats, executions, skills) = run_skill_hook_turn(true, true).await;
+        assert_eq!(skills, 1, "the native turn wrote one workspace skill");
         assert_eq!(
             executions, 2,
             "the native turn made both supplied tool calls"
