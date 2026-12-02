@@ -2,7 +2,7 @@ name: Docker Image PR Check
 
 on:
   pull_request:
-    branches: [master]
+    branches: [master, codex/v0.9.1-patch-preflight]
     paths:
       - Dockerfile
       - Dockerfile.debian
