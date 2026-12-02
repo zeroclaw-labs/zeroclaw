@@ -41,7 +41,7 @@ struct ParityRow {
     evidence: &'static str,
 }
 
-/// Rows ship for the tool surface (Epic A). Each names its backing evidence;
+/// Rows ship for the tool-assembly surface. Each names its backing evidence;
 /// none encodes a per-path verdict that could rot.
 const MATRIX: &[ParityRow] = &[
     ParityRow {
