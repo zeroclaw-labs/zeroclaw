@@ -1020,6 +1020,7 @@ async fn handle_socket(
                             let client_gone = process_chat_message(
                                 &state,
                                 &mut agent,
+                                approval_channel.clone(),
                                 &mut sender,
                                 &mut receiver,
                                 &mut approval_event_rx,
