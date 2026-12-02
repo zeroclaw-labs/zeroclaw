@@ -239,7 +239,7 @@ async fn write_claim_config(config: &mut Config, claimed: &Claimed) -> Result<()
     let known: Vec<String> = config.prop_fields().into_iter().map(|f| f.name).collect();
     // Derive the outer-TLS SNI / `wss://` host from the freshly claimed relay
     // address the same way the daemon does — the host portion of `host:port`
-    // (see `handle_run`'s `relay_host` derivation). Persisting it OVERWRITES any
+    // (see the daemon's relay-bridge `relay_host` default). Persisting it OVERWRITES any
     // stale operator-set `[relay].relay_host`: the daemon prefers a non-empty
     // `relay_host` over deriving from `relay.url`, so leaving an old value in
     // place would make it dial the newly claimed relay under the OLD certificate

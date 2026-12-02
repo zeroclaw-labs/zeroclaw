@@ -167,6 +167,46 @@ fn child_run_overrides(
     }
 }
 
+/// Resolve the wall-clock timeout for an ephemeral subagent run using the exact
+/// same hierarchy as `delegate`'s agentic loop:
+/// 1. the parent agent's `runtime_profile.agentic_timeout_secs` if explicitly set,
+/// 2. otherwise `config.delegate.agentic_timeout_secs` (default 300s).
+fn resolve_subagent_timeout_secs(config: &Config, parent_alias: &str) -> u64 {
+    config
+        .runtime_profile_for_agent(parent_alias)
+        .and_then(|profile| profile.agentic_timeout_secs)
+        .unwrap_or(config.delegate.agentic_timeout_secs)
+        .max(1)
+}
+
+async fn run_with_subagent_timeout<F>(
+    run_future: F,
+    parent_alias: &str,
+    timeout_secs: u64,
+) -> Result<String>
+where
+    F: std::future::Future<Output = Result<String>>,
+{
+    match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), run_future).await {
+        Ok(res) => res,
+        Err(_) => {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Timeout)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                    .with_attrs(::serde_json::json!({
+                        "parent_alias": parent_alias,
+                        "timeout_secs": timeout_secs,
+                    })),
+                "spawn_subagent: subagent execution timed out"
+            );
+            Err(anyhow::Error::msg(format!(
+                "subagent timed out after {timeout_secs}s"
+            )))
+        }
+    }
+}
+
 #[cfg(test)]
 tokio::task_local! {
     /// Test-only: records the memory each child run is started with, so a
@@ -353,10 +393,13 @@ impl Tool for SpawnSubagentTool {
 
         // A bound parent passes its capabilities and principal to the child,
         // so the child cannot reach a provider or memory store the parent's
-        // sources would not have returned.
+        // sources would not have returned. Bound execution with the same
+        // configurable agentic timeout hierarchy used by `delegate`:
+        // agent runtime profile `agentic_timeout_secs` -> `[delegate].agentic_timeout_secs`.
         let bound = self.capabilities.get().cloned();
         let config = (*config).clone();
-        let run_result = Box::pin(scope!(
+        let timeout_secs = resolve_subagent_timeout_secs(&config, &self.parent_alias);
+        let run_future = Box::pin(scope!(
             agent_alias: parent_alias,
             session_key: run_id,
             =>
@@ -400,10 +443,11 @@ impl Tool for SpawnSubagentTool {
                     }
                 }
             }
-        ))
-        .await;
+        ));
+        let run_result =
+            run_with_subagent_timeout(run_future, &self.parent_alias, timeout_secs).await;
 
-        // EPIC-A supervision: mirror the subagent's terminal state into the control-plane.
+        // Supervision: mirror the subagent's terminal state into the control-plane.
         if let Some(cp) = crate::control_plane::control_plane() {
             let (status, output, error) = match &run_result {
                 Ok(resp) => (
@@ -1004,6 +1048,38 @@ mod tests {
         assert!(
             !Attributable::alias(tool.as_ref()).is_empty(),
             "Attributable::alias on a Tool must be non-empty so composite keys never produce `.<bare>`"
+        );
+    }
+
+    #[test]
+    fn resolve_subagent_timeout_matches_delegate_agentic_timeout_hierarchy() {
+        let mut cfg = config_with_agent("alpha");
+        cfg.delegate.agentic_timeout_secs = 420;
+        assert_eq!(resolve_subagent_timeout_secs(&cfg, "alpha"), 420);
+
+        cfg.agents.get_mut("alpha").unwrap().runtime_profile = "fast".into();
+        cfg.runtime_profiles
+            .entry("fast".to_string())
+            .or_default()
+            .agentic_timeout_secs = Some(90);
+        assert_eq!(resolve_subagent_timeout_secs(&cfg, "alpha"), 90);
+    }
+
+    #[tokio::test]
+    async fn run_with_subagent_timeout_fires_and_returns_error() {
+        let err = run_with_subagent_timeout(
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                Ok("late".to_string())
+            },
+            "alpha",
+            1,
+        )
+        .await
+        .expect_err("stalled subagent must time out");
+        assert!(
+            err.to_string().contains("subagent timed out after 1s"),
+            "unexpected error: {err}"
         );
     }
 }

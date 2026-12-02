@@ -248,6 +248,138 @@ expect_pass "stable contract vocabulary" b.rs
 printf '// deleted the old path (see\n#[cfg(test)]\nfn f() {}\n' > a.rs
 expect_fail "rust attribute is not a comment continuation" a.rs "dangling open-paren"
 
+# ── dangling trailing function words ────────────────────────────────────
+
+printf '// On Windows the quotes stay unescaped (the core issue in\n#[cfg(windows)]\nfn f() {}\n' > a.rs
+expect_fail "trailing preposition inside an open parenthesis" a.rs "dangling trailing function word"
+
+printf '/* Read the */\nfn f() {}\n' > a.rs
+expect_fail "trailing article in a block comment" a.rs "dangling trailing function word"
+
+printf '/* Read the\n */\nfn f() {}\n' > a.rs
+expect_fail "trailing article before a bare block closer" a.rs "dangling trailing function word"
+
+printf '// written by the caller (if enabled (and allowed) to\nfn f() {}\n' > a.rs
+expect_fail "trailing preposition past a closed inner parenthesis" a.rs "dangling trailing function word"
+
+printf '// When enabled (after setup\n// completes), write (the result to\nfn f() {}\n' > a.rs
+expect_fail "an earlier closer does not cancel a later opener" a.rs "dangling trailing function word"
+
+printf '/// tool calls without trial-and-error.  See\npub x: u8,\n' > a.rs
+expect_fail "trailing See before a field" a.rs "dangling trailing function word"
+
+printf '//! derives the command set from installed skills and\n\nuse std::fmt;\n' > a.rs
+expect_fail "trailing conjunction before a blank line" a.rs "dangling trailing function word"
+
+printf '# a board add, transport rename, or\nkey = 1\n' > a.toml
+expect_fail "trailing conjunction in a hash comment" a.toml "dangling trailing function word"
+
+printf '// re-parse after repair (orthogonal to\nlet x = 1;\n' > a.rs
+expect_fail "trailing to inside an open parenthesis" a.rs "dangling trailing function word"
+
+printf '/// Registry JSON URL to take versions from\npub url: String,\n/// Whether the user is logged in\npub logged_in: bool,\n' > b.rs
+expect_pass "unpunctuated doc lines ending in a preposition" b.rs
+
+printf '// wrapped across lines and\n// continues here.\nfn f() {}\n' > b.rs
+expect_pass "trailing word continued on the next comment line" b.rs
+
+printf '/// Read the\n// Cached for retries.\nfn f() {}\n' > a.rs
+expect_fail "doc line not continued by a plain comment" a.rs "dangling trailing function word"
+
+printf '// falls back through Option::or\nfn f() {}\n' > b.rs
+expect_pass "code path ending in a function word" b.rs
+
+printf '// Read the.\nfn f() {}\n' > b.rs
+expect_pass "function word followed by terminal punctuation" b.rs
+
+# ── planning and audit labels ───────────────────────────────────────────
+
+printf '//! Durable SOP run-state store (EPIC B), the keystone contract.\n' > a.rs
+expect_fail "EPIC planning label" a.rs "planning labels (EPIC"
+
+printf '// Backward-compat: pre-EPIC-A on-disk values deserialize unchanged.\n' > a.rs
+expect_fail "hyphenated EPIC planning label" a.rs "planning labels (EPIC"
+
+printf '// ── Todo tracker fields (Task 7) ──\n' > a.rs
+expect_fail "Task N planning label" a.rs "planning labels ((Task"
+
+printf '// TODO(PR C): route this steering message into the gate.\n' > a.rs
+expect_fail "PR-scoped TODO" a.rs "PR-scoped TODOs"
+
+printf '# Abuse caps (A6). Per-source-IP handshake rate.\n' > a.toml
+expect_fail "audit code in a hash comment" a.toml "audit codes ((A"
+
+printf '/// flooding a daemon by guessing ids (A6/A10).\n' > a.rs
+expect_fail "audit code pair with a slash" a.rs "audit codes ((A"
+
+printf '/// refused at the handshake (A5, A6).\n' > a.rs
+expect_fail "audit code pair with a comma" a.rs "audit codes ((A"
+
+printf '// Emit an ISO timestamp (A6).\n' > a.rs
+expect_fail "audit code beside an unrelated ISO" a.rs "audit codes ((A"
+
+printf '// Epic Games launcher path and an epic retry loop.\n' > b.rs
+expect_pass "epic as an ordinary word" b.rs
+
+printf '// Task 1 finishes before Task 2 starts.\n// TODO(compat): remove the fallback.\n' > b.rs
+expect_pass "ordinary Task and owner TODO prose" b.rs
+
+printf '// Default paper size (A4).\n// Compare spreadsheet cells (A1, A2).\n// Compare (A1, B2) by column.\n// A hex pair (A1B2) and an (A4-ish) label.\n' > b.rs
+expect_pass "paper sizes, cells and A-prefixed words" b.rs
+
+printf '// Fixture: "Phase 1/6: Preflight checks..." is real update output.\n' > b.rs
+expect_pass "Phase N update-output fixture prose" b.rs
+
+# ── stale repo path citations ───────────────────────────────────────────
+
+mkdir -p crates/zeroclaw-config/src apps/zerocode/src web/src/lib crates/demo/src crates/demo/scripts/ci docs/book/src
+printf 'pub fn f() {}\n' > crates/zeroclaw-config/src/providers.rs
+printf 'fn main() {}\n' > apps/zerocode/src/main.rs
+printf 'export {};\n' > web/src/lib/sops.ts
+printf 'echo ok\n' > crates/demo/scripts/ci/run.sh
+printf '# Intro\n' > docs/book/src/intro.md
+printf '/docs/book/book/\n' > .gitignore
+ln -s ../../docs crates/demo/docs-link
+git add crates/zeroclaw-config/src/providers.rs apps/zerocode/src/main.rs web/src/lib/sops.ts \
+    crates/demo/scripts/ci/run.sh docs/book/src/intro.md .gitignore crates/demo/docs-link
+
+# The three shapes this change fixed in the tree.
+printf '// The `ModelProviders` container in `crates/zeroclaw-config/src/model_providers.rs`\n// holds a typed slot per family.\n' > a.rs
+expect_fail "deleted file in a backticked path" a.rs "stale repo path citations"
+
+printf '/// TUI exposes. Mirrors `apps/zerocode/build.rs::snake_case`.\nfn f() {}\n' > a.rs
+expect_fail "deleted file with a symbol suffix" a.rs "stale repo path citations"
+
+printf '// mirrored verbatim in the web builder test\n// (web/src/lib/sops.condition.test.ts). The two surfaces must agree.\n' > a.rs
+expect_fail "deleted file in parentheses" a.rs "stale repo path citations"
+
+printf '// The parser lives in crates/demo/src/gone.rs.\n' > a.rs
+expect_fail "deleted file before a full stop" a.rs "stale repo path citations"
+
+printf '# See docs/book/src/missing.md:12 for the layout.\n' > a.toml
+expect_fail "deleted path with a line suffix in a hash comment" a.toml "stale repo path citations"
+
+printf '// See [docs/book/src/gone.md][guide].\n' > a.rs
+expect_fail "deleted path in a markdown link" a.rs "stale repo path citations"
+
+printf '// See crates/zeroclaw-config/src/providers.rs:237, `apps/zerocode/src/main.rs::main`,\n// the crates/demo/scripts/ directory and web/src/lib/sops.ts.\n' > b.rs
+expect_pass "tracked paths with line and symbol suffixes" b.rs
+
+printf '//! See `docs/hardware-peripherals-design.md`; two-segment paths are not checked.\n' > b.rs
+expect_pass "two-segment path" b.rs
+
+printf '// Skipped: crates/<crate>/src/lib.rs, crates/*/src/gone.rs, crates/demo/.../x.rs,\n// $ROOT/crates/gone/x.rs, ./.github/workflows/gone.yml, crates/../../outside.rs,\n// crates/demo/./docs-link/book/x.md, crates/demo//docs-link/book/x.md\n// and https://e.com/?f=crates/gone/x.rs\n' > b.rs
+expect_pass "placeholders, globs, dot segments, variable, cwd and url paths" b.rs
+
+printf '// The image crate keeps it in src/codecs/gif.rs; MCP tools/call/result; web/CLI/TUI.\n' > b.rs
+expect_pass "unchecked roots and slash-separated prose" b.rs
+
+printf '// docs/book/book/index.html is generated; crates/demo/docs-link/book/gone.md is linked.\n' > b.rs
+expect_pass "gitignored and symlinked paths" b.rs
+
+printf '// Runs scripts/ci/run.sh from the crate root.\n' > crates/demo/src/b.rs
+expect_pass "path relative to an ancestor of the citing file" crates/demo/src/b.rs
+
 set +e
 scanner_out="$(bash "$gate" '/nonexistent/dir/xyz' 2>&1)"
 scanner_status=$?

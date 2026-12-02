@@ -847,18 +847,35 @@ await __click('begin');
 if (__el('step-sas').hidden) throw new Error('did not reach the SAS step');
 
 // Step 2: confirm, with /enroll held open until we release it.
-let enrollRequested = false;
+let markEnrollStarted;
+const enrollStarted = new Promise((resolve) => { markEnrollStarted = resolve; });
 let release;
 const held = new Promise((res) => { release = res; });
 __fetch = async (path) => {
-  if (path === '/enroll') { enrollRequested = true; return held; }
+  if (path === '/enroll') {
+    markEnrollStarted();
+    return held;
+  }
   throw new Error('unexpected enroll fetch: ' + path);
 };
 const confirmDone = __click('confirm');
 
-// Wait until the enrollment POST is actually in flight.
-for (let i = 0; i < 10000 && !enrollRequested; i += 1) await __nextTick();
-if (!enrollRequested) throw new Error('the enrollment POST never started');
+// WebCrypto runs off the JS event loop; loop turns do not tell us when it is done.
+let deadline;
+try {
+  await Promise.race([
+    enrollStarted,
+    confirmDone.then(() => {
+      const detail = __el('error').textContent || 'no page error';
+      throw new Error('confirmation finished before the enrollment POST started: ' + detail);
+    }),
+    new Promise((_, reject) => {
+      deadline = setTimeout(() => reject(new Error('timed out waiting for the enrollment POST')), 10000);
+    }),
+  ]);
+} finally {
+  clearTimeout(deadline);
+}
 
 // The operator clicks Stop mid-flight. Invoked directly (bypassing the disabled
 // attribute) to prove the in-flight guard itself, not merely the disabled button.
