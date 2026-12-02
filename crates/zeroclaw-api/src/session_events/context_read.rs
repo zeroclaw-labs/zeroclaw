@@ -222,7 +222,7 @@ pub fn resolve_message(
             }
             let message: ChatMessage = serde_json::from_value(serde_json::Value::Object(fields))
                 .map_err(|error| ReadError::Corrupt(error.to_string()))?;
-            Ok(Some(message.into_conversation()))
+            Ok(Some(ConversationMessage::Chat(message)))
         }
     }
 }
