@@ -5,6 +5,10 @@
       "owner": "crates/zeroclaw-runtime/src/composition.rs",
       "reason": "Composition ports, model/tool/channel/memory traits, principal identity and observer events; this is the capability contract owner."
     },
+    "zeroclaw-kernel": {
+      "owner": "crates/zeroclaw-runtime/src/approval/mod.rs",
+      "reason": "The runtime approval bridge delegates policy, temporary allowlists and decision records to their extracted kernel owner. Terminal input and Fluent rendering remain in the bridge. The kernel has no runtime, storage or edge-adapter dependency and supplies no concrete adapter construction capability."
+    },
     "zeroclaw-config": {
       "owner": "crates/zeroclaw-runtime/src/live_config_authority.rs",
       "reason": "Authoritative schema3 config generation, policy resolution and admitted agent identity; the runtime keeps enforcement and resolves live state at use time."
