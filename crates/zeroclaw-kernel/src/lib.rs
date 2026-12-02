@@ -15,7 +15,7 @@ pub use zeroclaw_memory::rag;
 pub use zeroclaw_observability::cost;
 pub use zeroclaw_observability::observability;
 pub use zeroclaw_observability::process_stats;
-pub use zeroclaw_security::approval;
+pub mod approval;
 pub use zeroclaw_security::security;
 pub use zeroclaw_service as service;
 pub use zeroclaw_tools::verifiable_intent;
@@ -38,3 +38,6 @@ pub mod subagent;
 pub mod tools;
 
 pub use live_config_authority::{AgentExecutionCapability, LiveConfigAuthority};
+//! Core execution policy and state, independent of runtime and edge adapters.
+
+pub mod approval;
